@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -41,19 +42,44 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
 	t := topic.FromPbTopic(request.Topic)
-	if err = retryTopicConfChange(t, func() (err error) {
-		resp, err = b.configureTopic(ctx, t, request)
+	var replaced []*mq_pb.BrokerPartitionAssignment
+	err = retryTopicConfChange(t, func() (err error) {
+		resp, replaced, err = b.configureTopic(ctx, t, request)
 		return err
-	}); err != nil {
+	})
+	unlock()
+	if err != nil {
 		return nil, err
+	}
+	// topic.conf no longer names them, so their drain needs neither the lock nor its deadline
+	if len(replaced) > 0 {
+		b.drainReplacedPartitions(request.Topic, replaced)
 	}
 	return resp, nil
 }
 
+// replacedDrainTimeout covers a replaced range's last flush and its seal, which
+// may wait out fenceSealWait for a holder still renewing the fence.
+var replacedDrainTimeout = 2 * fenceSealWait
+
+// drainReplacedPartitions drains and seals the ranges a repartition replaced. One
+// it does not get to stays unsealed until the balancer's pass over orphaned
+// ranges finishes it.
+func (b *MessageQueueBroker) drainReplacedPartitions(t *schema_pb.Topic, replaced []*mq_pb.BrokerPartitionAssignment) {
+	parent := context.Background()
+	if b.ctx != nil {
+		parent = b.ctx
+	}
+	ctx, cancel := context.WithTimeout(parent, replacedDrainTimeout)
+	defer cancel()
+	if err := b.assignTopicPartitionsToBrokers(ctx, t, replaced, false); err != nil {
+		glog.Warningf("drain replaced topic %s partitions %v: %v", t, replaced, err)
+	}
+}
+
 // configureTopic makes one read-modify-write of t's topic.conf for request.
-func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, err error) {
+func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, replaced []*mq_pb.BrokerPartitionAssignment, err error) {
 	var readErr error
 	// entry stays nil unless read, so a save then requires topic.conf still absent
 	var entry *filer_pb.Entry
@@ -88,11 +114,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
-			return resp, nil
+			return resp, replaced, nil
 		}
 		if tableChanged && resp.Table != nil {
 			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if table != nil && (tableChanged || schemaChanged) {
@@ -102,7 +128,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			}
 			tableUUID, err := b.ensureTopicTable(ctx, t, table, recordType)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			table = withTableUUID(table, tableUUID)
 		}
@@ -118,14 +144,14 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		resp.Table = table
 
 		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
-			return nil, fmt.Errorf("update topic conf: %w", err)
+			return nil, nil, fmt.Errorf("update topic conf: %w", err)
 		}
 
 		// Invalidate topic cache since we just updated the topic
 		b.invalidateTopicCache(t)
 
 		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v table=%v)", request.Topic, repaired, schemaChanged, retentionChanged, tableChanged)
-		return resp, nil
+		return resp, replaced, nil
 	}
 
 	// Capture the prior retention before we overwrite resp so partition-count
@@ -141,25 +167,23 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	table := requestedTopicTable(request.Table, prevTable)
 	if prevTable != nil && !sameTopicTable(table, prevTable) {
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if table != nil {
 		tableUUID, err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		table = withTableUUID(table, tableUUID)
 	}
 
-	if resp != nil && len(resp.BrokerPartitionAssignments) > 0 {
-		if cancelErr := b.assignTopicPartitionsToBrokers(ctx, request.Topic, resp.BrokerPartitionAssignments, false); cancelErr != nil {
-			glog.V(1).Infof("cancel old topic %s partitions assignments %v : %v", request.Topic, resp.BrokerPartitionAssignments, cancelErr)
-		}
+	if resp != nil {
+		replaced = resp.BrokerPartitionAssignments
 	}
 	resp = &mq_pb.ConfigureTopicResponse{}
 	if b.PubBalancer.Brokers.IsEmpty() {
-		return nil, status.Errorf(codes.Unavailable, "no broker available: %v", pub_balancer.ErrNoBroker)
+		return nil, nil, status.Errorf(codes.Unavailable, "no broker available: %v", pub_balancer.ErrNoBroker)
 	}
 	resp.BrokerPartitionAssignments = pub_balancer.AllocateTopicPartitions(b.PubBalancer.Brokers, request.PartitionCount)
 	// Set flat schema format
@@ -175,7 +199,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 	// save the topic configuration on filer
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
-		return nil, fmt.Errorf("configure topic: %w", err)
+		return nil, nil, fmt.Errorf("configure topic: %w", err)
 	}
 
 	// Invalidate topic cache since we just created/updated the topic
@@ -191,5 +215,5 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 	glog.V(0).Infof("ConfigureTopic: topic %s partition assignments: %v", request.Topic, resp.BrokerPartitionAssignments)
 
-	return resp, nil
+	return resp, replaced, nil
 }

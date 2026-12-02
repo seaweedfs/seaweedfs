@@ -1,9 +1,11 @@
 package broker
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -43,6 +45,8 @@ type fencingFiler struct {
 	dropResponses int
 	// records a mutation failure for the next transactions, as a store error does
 	failMutations int
+	// transactions on this lock key record a mutation failure, as a store error does
+	failLockKey string
 	// lookups answer from these entries, as a filer that has not caught up with the owner does
 	lagging map[string]*filer_pb.Entry
 	// lookups wait for their caller to give up, as a stalled filer does
@@ -52,18 +56,30 @@ type fencingFiler struct {
 	failLists int
 	// listings wait for their caller to give up
 	stallLists bool
+	// onList runs before a listing is answered, with the directory listed
+	onList func(dir string)
 	// runs under the lock before a transaction applies, to interleave another writer
 	beforeApply func()
-	volume      *httptest.Server
-	uploads     atomic.Int32
+	// runs before a transaction takes the lock, so it can wait on other calls to the filer
+	beforeTxn func(req *filer_pb.ObjectTransactionRequest)
+	volume    *httptest.Server
+	uploads   atomic.Int32
 	// uploads wait for it while set
 	uploadGate chan struct{}
 	// the volume server answers reads of these file ids
 	chunks map[string][]byte
+	// keepUploads gives each upload its own file id and keeps what it sent in chunks
+	keepUploads bool
+	fileIds     atomic.Int32
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
+	if hook := f.onList; hook != nil {
+		f.mu.Unlock()
+		hook(req.Directory)
+		f.mu.Lock()
+	}
 	if f.stallLists {
 		f.mu.Unlock()
 		<-stream.Context().Done()
@@ -78,8 +94,17 @@ func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	children := map[string]*filer_pb.Entry{}
 	for path, entry := range f.entries {
 		if dir, name := util.FullPath(path).DirAndName(); dir == req.Directory {
-			names = append(names, name)
+			if children[name] == nil {
+				names = append(names, name)
+			}
 			children[name] = proto.Clone(entry).(*filer_pb.Entry)
+		} else if rest, found := strings.CutPrefix(path, strings.TrimSuffix(req.Directory, "/")+"/"); found {
+			// the directories an entry's path implies, as the filer creates them
+			name, _, _ := strings.Cut(rest, "/")
+			if children[name] == nil {
+				names = append(names, name)
+				children[name] = &filer_pb.Entry{Name: name, IsDirectory: true}
+			}
 		}
 	}
 	f.mu.Unlock()
@@ -121,6 +146,9 @@ func (f *fencingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 }
 
 func (f *fencingFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	if f.beforeTxn != nil {
+		f.beforeTxn(req)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.txns = append(f.txns, proto.Clone(req).(*filer_pb.ObjectTransactionRequest))
@@ -129,8 +157,8 @@ func (f *fencingFiler) ObjectTransaction(_ context.Context, req *filer_pb.Object
 		if f.beforeApply != nil {
 			f.beforeApply()
 		}
-		if f.failMutations > 0 {
-			f.failMutations--
+		if f.failMutations > 0 || (f.failLockKey != "" && req.LockKey == f.failLockKey) {
+			f.failMutations = max(f.failMutations-1, 0)
 			resp = &filer_pb.ObjectTransactionResponse{Error: "mutation 0: store unavailable"}
 		} else {
 			resp = f.apply(req)
@@ -204,7 +232,37 @@ func (f *fencingFiler) DistributedUnlock(context.Context, *filer_pb.UnlockReques
 }
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
-	return &filer_pb.AssignVolumeResponse{FileId: "3,01637037d6", Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
+	fileId := "3,01637037d6"
+	if f.keepUploads {
+		fileId = fmt.Sprintf("3,%02x637037d6", f.fileIds.Add(1)+1)
+	}
+	return &filer_pb.AssignVolumeResponse{FileId: fileId, Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
+}
+
+// keepUpload stores an upload's file part, as sent before any transfer encoding.
+func (f *fencingFiler) keepUpload(r *http.Request) (int, error) {
+	reader, err := r.MultipartReader()
+	if err != nil {
+		return 0, err
+	}
+	part, err := reader.NextPart()
+	if err != nil {
+		return 0, err
+	}
+	var body io.Reader = part
+	if part.Header.Get("Content-Encoding") == "gzip" {
+		if body, err = gzip.NewReader(part); err != nil {
+			return 0, err
+		}
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	f.chunks[strings.TrimPrefix(r.URL.Path, "/")] = data
+	f.mu.Unlock()
+	return len(data), nil
 }
 
 func (f *fencingFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -260,6 +318,16 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 		f.uploads.Add(1)
 		if f.uploadGate != nil {
 			<-f.uploadGate
+		}
+		if f.keepUploads {
+			size, err := f.keepUpload(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"size":%d}`, size)
+			return
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusCreated)

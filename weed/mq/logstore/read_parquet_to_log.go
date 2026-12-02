@@ -2,10 +2,12 @@ package logstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -63,7 +65,28 @@ func GenParquetReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic
 	}
 }
 
+// newParquetReader sets the reader up on its first read, and again on the next
+// read for as long as topic.conf cannot be read: one that found no compacted
+// rows because the filer failed would have its readers skip them.
 func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) parquetReadFunc {
+	var mu sync.Mutex
+	var readParquet parquetReadFunc
+	return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		mu.Lock()
+		if readParquet == nil {
+			var err error
+			if readParquet, err = setUpParquetReader(filerClient, t, p); err != nil {
+				mu.Unlock()
+				return startPosition, false, err
+			}
+		}
+		read := readParquet
+		mu.Unlock()
+		return read(startPosition, endOffset, stopTsNs, eachLogEntryFn)
+	}
+}
+
+func setUpParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) (parquetReadFunc, error) {
 	partitionDir := topic.PartitionDir(t, p)
 
 	lookupFileIdFn := filer.LookupFn(filerClient)
@@ -75,10 +98,13 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		topicConf, err = t.ReadConfFile(client)
 		return err
 	}); err != nil {
-		// Return a no-op function for test environments or when topic config can't be read
+		if !errors.Is(err, filer_pb.ErrNotFound) {
+			return nil, fmt.Errorf("parquet reader of %s: %w", t, err)
+		}
+		// a topic without topic.conf has no schema to have compacted with
 		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, nil
-		}
+		}, nil
 	}
 	// Get schema - prefer flat schema if available
 	var recordType *schema_pb.RecordType
@@ -91,7 +117,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		// Return a no-op function if no schema is available
 		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, nil
-		}
+		}, nil
 	}
 	// compaction keeps a schemaless message's bytes as they were in _value
 	isSchemaless := isSchemalessRecordType(recordType)
@@ -114,7 +140,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		setupErr := fmt.Errorf("parquet schema of %s: %w", t, err)
 		return func(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 			return startPosition, false, setupErr
-		}
+		}, nil
 	}
 
 	// eachFileFn reads a parquet file and calls eachLogEntryFn for each log entry
@@ -277,5 +303,5 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 		}
 		lastReadPosition = log_buffer.NewMessagePosition(processedTsNs, -2)
 		return
-	}
+	}, nil
 }
