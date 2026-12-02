@@ -2066,10 +2066,10 @@ func resultHead(h chunkHead) chunkHead { return cutResultHead(h, chunkV11Format)
 // whole (the ref table's image on the v1.1 format), to next, before next is
 // installed. Caller holds stMu.
 func (l *chunkLayerImpl) noteSettledFromHeadLocked(next chunkHead) {
-	if l.cfg.OnPublishSettled == nil || next.Gen == l.head.Gen {
+	if l.cfg.OnPublishSettled == nil {
 		return
 	}
-	l.noteSettled(l.wholeHeadLocked(), next)
+	l.noteSettled(l.wholeHeadLocked(), next) // it drops a report of an unchanged generation
 }
 
 // copyResultHead copies a cut's reported HEAD as it was reported: a result
@@ -2099,7 +2099,7 @@ func headLookup(h chunkHead) func(uint64) (chunkRef, bool) {
 // it. The publication report, when one is wanted, gets whole HEADs. Caller
 // holds stMu.
 func (l *chunkLayerImpl) applyCommitLocked(id chunkHead, changed []uint64) {
-	report := l.cfg.OnPublishSettled != nil && id.Gen != l.head.Gen
+	report := l.cfg.OnPublishSettled != nil // noteSettled drops an unchanged generation
 	var prev chunkHead
 	if report {
 		prev = l.wholeHeadLocked()
