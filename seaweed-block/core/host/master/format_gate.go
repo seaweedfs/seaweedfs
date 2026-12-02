@@ -73,6 +73,15 @@ func (r *readsLevels) liveLocked(server string, served map[string]bool) map[stri
 	return r.procs[server]
 }
 
+// entry is the level the process holding volume on server reported, and
+// whether it reported one (a live entry): the holder's own report.
+func (r *readsLevels) entry(server, volume string, served map[string]bool) (uint32, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.liveLocked(server, served)[volume]
+	return e.level, ok
+}
+
 // of is the lowest level of server's live entries, and whether it has any.
 func (r *readsLevels) of(server string, served map[string]bool) (uint32, bool) {
 	r.mu.Lock()
@@ -188,6 +197,26 @@ func (h *Host) formatRefusal(prefix, server string) error {
 		return nil
 	}
 	return lifecycleclient.WithReason(status.New(codes.FailedPrecondition, prefix+why), lifecycleclient.ReasonBinaryTooOld).Err()
+}
+
+// grantTooOld names why the process that will serve volume on server may not
+// be granted its line, or "" when it may: the grant reads that process's own
+// report (the (server, volume) entry), never a sibling process's, since
+// with one process per volume a sibling's report says nothing about this
+// one's binary. No report means no grant; a lower one is binary_too_old.
+func (h *Host) grantTooOld(server, volume string) string {
+	level := h.formatLevel()
+	if level == 0 {
+		return ""
+	}
+	reads, ok := h.reads.entry(server, volume, h.servedBy(server))
+	if !ok {
+		return fmt.Sprintf("node %q has not reported the format read level of its process for volume %q; the cluster's format level is %d (no grant before that process's report)", server, volume, level)
+	}
+	if reads < level {
+		return fmt.Sprintf("node %q's process for volume %q reads format level %d; the cluster's format level is %d (binary_too_old)", server, volume, reads, level)
+	}
+	return ""
 }
 
 // formatTooOld names why server is not format-eligible, or "" when it is.

@@ -142,3 +142,33 @@ func TestAnEmptyAuthorityStoreOverAnExistingInventoryStartsAtLevel0(t *testing.T
 		t.Fatalf("the master wrote an attestation file over an existing inventory: %v", err)
 	}
 }
+
+// The grant reads the holder's own report: on a server whose process for
+// volume u reported level 1, a new process for volume v that has not
+// reported yet is not granted v's line; once v's own process reports level
+// 1 it is (a sibling's report says nothing about this process's binary).
+func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r.createVolume(t, "u")
+	r.createVolume(t, "v")
+	r.place(t, "u", "node-b")
+	r.place(t, "v", "node-b")
+	if err := r.fgProcessHeartbeat("node-b", "proc-u", "u", 1); err != nil {
+		t.Fatal(err)
+	}
+	grant := func() (bool, error) {
+		published := false
+		err := r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: "127.0.0.1:19331", CtrlAddr: "127.0.0.1:19332", Intent: authority.IntentBind},
+			func() error { published = true; return nil })
+		return published, err
+	}
+	if published, err := grant(); err == nil || published {
+		t.Fatalf("v's grant on u's report only: err %v, published %v; want no grant", err, published)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "proc-v", "v", 1); err != nil {
+		t.Fatal(err)
+	}
+	if published, err := grant(); err != nil || !published {
+		t.Fatalf("v's grant after v's own report: err %v, published %v; want granted", err, published)
+	}
+}

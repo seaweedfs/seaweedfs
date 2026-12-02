@@ -290,7 +290,7 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 	// means no grant (the ask waits for it), and an ask decided on
 	// observations taken before its server reported a lower level is not
 	// published.
-	if why := h.formatTooOld(server); why != "" {
+	if why := h.grantTooOld(server, ask.VolumeID); why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}
