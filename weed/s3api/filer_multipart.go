@@ -1109,7 +1109,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		if committed == nil {
 			// this attempt's manifests are orphans unless a failed rollback left an entry holding them
 			if completionState != nil && !completionState.manifestsReferenced && len(completionState.newManifestChunks) > 0 {
-				s3a.deleteOrphanedChunks(completionState.newManifestChunks)
+				s3a.deleteOrphanedChunks(context.Background(), completionState.newManifestChunks)
 			}
 			return nil, finalizeCode
 		}
@@ -1164,7 +1164,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 		}
 		if len(completionState.supersededPartManifests) > 0 {
-			s3a.deleteOrphanedChunks(completionState.supersededPartManifests)
+			s3a.deleteOrphanedChunks(context.Background(), completionState.supersededPartManifests)
 		}
 	}
 	if parentErr != nil {
@@ -1216,7 +1216,7 @@ func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries 
 			plainChunks = append(plainChunks, entry.GetChunks()...)
 		}
 	}
-	s3a.deleteOrphanedChunksWithContext(ctx, plainChunks)
+	s3a.deleteOrphanedChunks(ctx, plainChunks)
 
 	var resolvedChunks []*filer_pb.FileChunk
 	for i, entry := range withManifests {
@@ -1232,7 +1232,7 @@ func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries 
 		resolvedChunks = append(resolvedChunks, dataChunks...)
 		resolvedChunks = append(resolvedChunks, manifestChunks...)
 	}
-	s3a.deleteOrphanedChunksWithContext(ctx, resolvedChunks)
+	s3a.deleteOrphanedChunks(ctx, resolvedChunks)
 }
 
 // committedCompletion returns this upload's completion result, and the object
