@@ -294,8 +294,11 @@ func TestAFreshStoreAtLevelOneRunsNoUpgradePass(t *testing.T) {
 	withV11Format(t)
 	withoutPassWait(t)
 	s, l, _ := lazyFreshVolume(t)
-	if st := l.Stats().UpgradePass; st.State == "running" {
-		t.Fatalf("a fresh store's upgrade pass: %+v, want none (nothing unknown to compare)", st)
+	l.stMu.Lock()
+	pass := l.pass
+	l.stMu.Unlock()
+	if pass != nil {
+		t.Fatalf("a fresh store started an upgrade pass (status %+v); want none: nothing unknown to compare", l.Stats().UpgradePass)
 	}
 	if _, err := s.Write(1, makeBlock(ctBlockSize, 0xF1)); err != nil {
 		t.Fatal(err)
