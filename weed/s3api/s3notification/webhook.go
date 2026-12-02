@@ -47,7 +47,7 @@ func newWebhook(t *Target) *webhook {
 			Transport: &http.Transport{
 				// no proxy, so the dialer checks the address actually connected to
 				Proxy:               nil,
-				DialContext:         netguard.DialContext(t.Endpoint, netguard.Local),
+				DialContext:         netguard.DialContext(redactedEndpoint(t.Endpoint), netguard.Local),
 				ForceAttemptHTTP2:   true,
 				MaxIdleConnsPerHost: 4,
 				IdleConnTimeout:     90 * time.Second,
@@ -76,9 +76,19 @@ func sameHostRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// redactedEndpoint names an endpoint in errors and logs without what it may
+// carry in its userinfo, query or fragment.
+func redactedEndpoint(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "unparsable endpoint"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
 func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) error {
 	if u, err := url.Parse(w.endpoint); err != nil {
-		return err
+		return errors.New("unparsable endpoint")
 	} else if netguard.IsMetadataHost(u.Hostname()) {
 		return fmt.Errorf("endpoint %s targets the instance metadata service", u.Hostname())
 	}
@@ -140,7 +150,7 @@ func (e *unrenderableError) Unwrap() error { return e.err }
 func (w *webhook) post(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("post to %s: invalid request", redactedEndpoint(w.endpoint))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if w.token != "" {

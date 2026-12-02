@@ -172,6 +172,32 @@ func TestWebhookTreatsAnythingButTwoHundredsAsFailed(t *testing.T) {
 	}
 }
 
+func TestWebhookErrorsCarryNoEndpointSecrets(t *testing.T) {
+	original := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = original })
+	netguard.LookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("169.254.10.1")}}, nil
+	}
+	for _, endpoint := range []string{
+		"http://user:hunter2@169.254.169.254/hook?token=sekrit",
+		"http://user:hunter2@rebound.example.com:8080/hook?token=sekrit",
+		"http://user:hunter2@[fe80::1]:8080/hook?token=sekrit#frag",
+	} {
+		err := newWebhook(webhookTarget(endpoint)).Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a")})
+		if err == nil {
+			t.Fatalf("%s: sent", endpoint)
+		}
+		for _, secret := range []string{"hunter2", "sekrit", "user"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error %q carries %q", err, secret)
+			}
+		}
+		if !strings.Contains(err.Error(), "/hook") {
+			t.Errorf("error %q no longer names the endpoint", err)
+		}
+	}
+}
+
 func TestWebhookFollowsOnlyRedirectsThatKeepThePost(t *testing.T) {
 	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		var mu sync.Mutex
