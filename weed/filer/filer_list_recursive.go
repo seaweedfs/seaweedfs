@@ -33,7 +33,8 @@ func (f *Filer) StreamListRecursiveEntries(ctx context.Context, p, startPath uti
 		var expiredEntries []*Entry
 		read, stopped := int64(0), false
 		page := min(limit, int64(PaginationSize))
-		lastPath, err = lister.ListRecursivePrefixedEntries(ctx, p, lastPath, prefix, page, func(entry *Entry) (bool, error) {
+		var pageLast util.FullPath
+		pageLast, err = lister.ListRecursivePrefixedEntries(ctx, p, lastPath, prefix, page, func(entry *Entry) (bool, error) {
 			read++
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return false, ctxErr
@@ -47,6 +48,9 @@ func (f *Filer) StreamListRecursiveEntries(ctx context.Context, p, startPath uti
 			stopped = !more || limit == 0
 			return !stopped, eachErr
 		})
+		if pageLast != "" {
+			lastPath = pageLast
+		}
 		for _, entry := range expiredEntries {
 			if delErr := f.deleteExpiredEntry(ctx, entry.FullPath); delErr != nil {
 				glog.ErrorfCtx(ctx, "list %s recursively: delete expired %s: %v", p, entry.FullPath, delErr)

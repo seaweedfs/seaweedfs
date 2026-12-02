@@ -115,6 +115,24 @@ func TestStreamListRecursiveEntries(t *testing.T) {
 		require.Equal(t, util.FullPath(want[4]), last)
 	})
 
+	t.Run("an empty last page keeps the cursor", func(t *testing.T) {
+		exact := &recursiveStubStore{stubFilerStore: newStubFilerStore()}
+		var last string
+		for i := 0; i < PaginationSize; i++ {
+			last = fmt.Sprintf("/buckets/e/f%05d", i)
+			exact.entries[last] = &Entry{FullPath: util.FullPath(last), Attr: Attr{Mode: 0644, Crtime: now, Mtime: now}}
+		}
+		count := 0
+		lastPath, err := (&Filer{Store: NewFilerStoreWrapper(exact)}).StreamListRecursiveEntries(ctx, "/buckets/e", "", "", 1<<20, func(*Entry) (bool, error) {
+			count++
+			return true, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, PaginationSize, count)
+		require.Equal(t, 2, exact.calls)
+		require.Equal(t, util.FullPath(last), lastPath)
+	})
+
 	t.Run("declined", func(t *testing.T) {
 		rs := NewFilerRemoteStorage()
 		rs.mapDirectoryToRemoteStorage("/buckets/b/d01", &remote_pb.RemoteStorageLocation{Name: "r"})
