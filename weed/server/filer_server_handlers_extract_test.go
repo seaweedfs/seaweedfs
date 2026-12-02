@@ -4,13 +4,16 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -315,4 +318,36 @@ func multipartWriter(t *testing.T, buf *bytes.Buffer, fileName string, data []by
 		t.Fatalf("close multipart: %v", err)
 	}
 	return mw.FormDataContentType()
+}
+
+// A member kept inline under /etc/ is held in memory whole, so it gets the
+// same bound as an upload saved inside the entry.
+func TestExtractZipArchiveInlineMemberIsBounded(t *testing.T) {
+	fs, f := newExtractTestServer(t)
+	zipBytes := buildTestZip(t, map[string]string{
+		"big.json":   strings.Repeat("z", saveInsideMaxBytes+1),
+		"small.json": "{}",
+	}, nil, nil)
+
+	r := httptest.NewRequest(http.MethodPut, "/etc/pack.zip?extract=zip", bytes.NewReader(zipBytes))
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, r, int64(len(zipBytes)))
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body: %s", w.Code, w.Body.String())
+	}
+	var result FilerExtractResult
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if len(result.Errors) != 1 || !strings.Contains(result.Errors[0], "big.json") {
+		t.Fatalf("member errors = %v, want big.json refused", result.Errors)
+	}
+	if _, err := f.FindEntry(r.Context(), "/etc/big.json"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("oversized member stored: %v", err)
+	}
+	small, err := f.FindEntry(r.Context(), "/etc/small.json")
+	if err != nil || string(small.Content) != "{}" || len(small.GetChunks()) != 0 {
+		t.Fatalf("small member: %v, want inline {}", err)
+	}
 }
