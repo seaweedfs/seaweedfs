@@ -878,6 +878,60 @@ func TestTopicTableStopsWhenTheTopicLeavesTheTable(t *testing.T) {
 	}
 }
 
+// Writing an attempt's manifests takes time a lease can lapse in, or a
+// detach can land in; the run looks again right before the table update.
+func TestTopicTableChecksAgainBeforeTheTableUpdate(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	setup := func(t *testing.T) (*topicTableFixture, string) {
+		f := newTopicTableFixture(t, nil)
+		p := partitionOf(gen2, 0, 4096)
+		f.writeLog(t, p, ts, entries(0, 4, ts)...)
+		f.writeLog(t, p, ts, entries(4, 6, ts)...)
+		return f, path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", topictable.PartitionName(f.topic, p))
+	}
+	stopped := func(t *testing.T, f *topicTableFixture, dataDir string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("the run committed")
+		}
+		if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+			t.Fatalf("snapshot %d committed", snapshot.SnapshotID)
+		}
+		if got := len(f.fs.listDir(dataDir)); got != 0 {
+			t.Fatalf("%d data files left behind", got)
+		}
+	}
+
+	t.Run("the lock lapsed", func(t *testing.T) {
+		f, dataDir := setup(t)
+		checks := 0
+		held := func() bool { checks++; return checks < 2 }
+		_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, held)
+		if checks != 2 {
+			t.Fatalf("the lock was checked %d times, want before and after the manifests", checks)
+		}
+		stopped(t, f, dataDir, err)
+	})
+
+	t.Run("the topic left the table", func(t *testing.T) {
+		f, dataDir := setup(t)
+		confReads := 0
+		f.fs.beforeLookup = func(fs *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+			// the run's first read, the attempt's first check, then its last
+			if req.Name == filer.TopicConfFile {
+				if confReads++; confReads == 3 {
+					f.writeConf(t, nil, nil)
+				}
+			}
+		}
+		_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+		if !errors.Is(err, errTopicTableDetached) {
+			t.Fatalf("got %v, want the detach", err)
+		}
+		stopped(t, f, dataDir, err)
+	})
+}
+
 func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)

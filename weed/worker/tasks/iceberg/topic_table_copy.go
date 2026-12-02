@@ -420,6 +420,10 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 		if err := builder.SetSnapshotRef(table.MainBranch, snapshotID, table.BranchRef); err != nil {
 			return err
 		}
+		// writing the manifests took time a lease can lapse in; this is the last look before the table update
+		if err := check(current); err != nil {
+			return err
+		}
 		result.committed = true
 		return nil
 	})
