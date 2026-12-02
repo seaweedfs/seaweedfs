@@ -103,15 +103,16 @@ func (f *fakeNotificationPublisher) published() []s3notification.Message {
 	return append([]s3notification.Message(nil), f.messages...)
 }
 
-func TestNotificationTargetsChangeSyncsThePublisher(t *testing.T) {
-	publisher := &fakeNotificationPublisher{}
-	s3a := &S3ApiServer{notificationPublisher: publisher}
+func TestNotificationTargetsChangeSyncsThePublisherAndForwarder(t *testing.T) {
+	publisher, forwarder := &fakeNotificationPublisher{}, &fakeNotificationPublisher{}
+	s3a := &S3ApiServer{notificationPublisher: publisher, notificationForwarder: forwarder}
 	dir, file := s3notification.TargetsDirectory, s3notification.TargetsFile
 
 	s3a.onNotificationTargetsChange(dir, nil, targetsEntry(file, testNotificationTargets))
 	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), targetsEntry(file, `{"targets":[{"name":"x","type":"nope"}]}`))
 	s3a.onNotificationTargetsChange(dir, targetsEntry(file, testNotificationTargets), nil)
 	require.Equal(t, [][]string{{"orders", "raw", "off"}, nil}, publisher.synced)
+	require.Equal(t, [][]string{{"orders", "raw", "off"}, nil}, forwarder.synced)
 }
 
 func TestLoadNotificationTargets(t *testing.T) {

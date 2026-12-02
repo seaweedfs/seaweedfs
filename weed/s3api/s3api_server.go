@@ -171,6 +171,7 @@ type S3ApiServer struct {
 
 	notificationTargets   atomic.Pointer[s3notification.Registry]
 	notificationPublisher notificationPublisher
+	notificationForwarder notificationForwarder
 }
 
 type objectWriteLock interface {
@@ -588,6 +589,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		watched = append(watched, dir)
 	}
 	s3ApiServer.notificationPublisher = s3ApiServer.newNotificationPublisher()
+	s3ApiServer.notificationForwarder = s3ApiServer.newNotificationForwarder()
 	s3ApiServer.loadNotificationTargets()
 	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, watched)
 
@@ -633,6 +635,9 @@ func (s3a *S3ApiServer) Shutdown() {
 	}
 	if s3a.notificationPublisher != nil {
 		s3a.notificationPublisher.Close()
+	}
+	if s3a.notificationForwarder != nil {
+		s3a.notificationForwarder.Close()
 	}
 }
 

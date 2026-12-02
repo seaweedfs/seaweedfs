@@ -176,7 +176,10 @@ func TestPublishGivesUpWaitingButKeepsTheRecord(t *testing.T) {
 	if waited := time.Since(start); waited < tp.ackWait || waited > tp.ackWait+time.Second {
 		t.Fatalf("waited %v, want about %v", waited, tp.ackWait)
 	}
-	waitUntil(t, "the record to reach the publisher", func() bool { return len(tp.topic("slow").published()) == 1 })
+	waitUntil(t, "the record to reach the publisher", func() bool {
+		f := tp.topic("slow")
+		return f != nil && len(f.published()) == 1
+	})
 	if d := dropped("slow"); d != 0 {
 		t.Fatalf("a late record was counted dropped %v times", d)
 	}
@@ -469,7 +472,8 @@ func TestStoppingATargetReleasesAPublisherBlockedOnAFullBuffer(t *testing.T) {
 }
 
 // fakeBroker is an in-process broker that refuses topic configuration while
-// it is "starting", then leads every partition and acks each message.
+// it is "starting", then leads every partition, acks each message, and serves
+// what it holds to FetchMessage.
 type fakeBroker struct {
 	mq_pb.UnimplementedSeaweedMessagingServer
 	addr        string
@@ -484,6 +488,28 @@ type fakeBroker struct {
 	recordType []*schema_pb.RecordType // every record type a ConfigureTopic carried
 	stored     map[string][]string
 	values     [][]byte
+	logs       map[fakeLogKey]*fakeLog
+	fetches    map[fakeLogKey]int
+	// version and partitionCount are the generation and number of the
+	// partitions lookups list; a repartition changes them
+	version        int64
+	partitionCount int32
+	// retired holds the partition count of each generation a repartition replaced
+	retired map[int64]int32
+	// unsealed retired generations are neither listed nor served, as before a drain seals them
+	unsealed map[int64]bool
+	// segment, when set, ends each fetch at the next multiple of it, as a
+	// flushed segment's boundary does
+	segment     int64
+	failFetches int
+	// holding makes a fetch at holdAt return no records, as a broker that
+	// cannot read a span it reports below its high-water mark does
+	holding bool
+	holdAt  int64
+	// onFetch runs as a fetch arrives
+	onFetch func()
+	// fetchErrorCode, when set, answers every fetch with that broker error, as a broker that cannot read the files does
+	fetchErrorCode int32
 }
 
 func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTopicRequest) (*mq_pb.ConfigureTopicResponse, error) {
@@ -509,19 +535,54 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 	if b.failLookups {
 		return nil, status.Error(codes.Unavailable, "no broker available")
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	resp := &mq_pb.LookupTopicBrokersResponse{Topic: req.Topic}
-	width := int32(pub_balancer.MaxPartitionCount / TopicPartitionCount)
-	for i := int32(0); i < TopicPartitionCount; i++ {
-		stop := (i + 1) * width
-		if i == TopicPartitionCount-1 {
-			stop = pub_balancer.MaxPartitionCount
-		}
+	for _, partition := range b.assignedLocked() {
 		resp.BrokerPartitionAssignments = append(resp.BrokerPartitionAssignments, &mq_pb.BrokerPartitionAssignment{
-			Partition:    &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop},
+			Partition:    partition,
 			LeaderBroker: b.addr,
 		})
 	}
+	if req.IncludeRetired {
+		for version, count := range b.retired {
+			if b.unsealed[version] {
+				continue
+			}
+			// listed as the broker finds them, from their directory names
+			for _, partition := range generationPartitions(atSecond(version), count) {
+				if log := b.logs[fakeLogKey{version, partition.RangeStart}]; log != nil && int64(len(log.values)) > log.start {
+					resp.RetiredPartitions = append(resp.RetiredPartitions, &mq_pb.RetiredPartition{
+						Partition: partition, LogStartOffset: log.start, HighWaterMark: int64(len(log.values)),
+					})
+				}
+			}
+		}
+	}
 	return resp, nil
+}
+
+// assignedLocked is the current generation's partitions, TopicPartitionCount
+// of them unless a repartition set partitionCount.
+func (b *fakeBroker) assignedLocked() []*schema_pb.Partition {
+	count := int32(TopicPartitionCount)
+	if b.partitionCount > 0 {
+		count = b.partitionCount
+	}
+	return generationPartitions(b.version, count)
+}
+
+func generationPartitions(version int64, count int32) []*schema_pb.Partition {
+	width := pub_balancer.MaxPartitionCount / count
+	var partitions []*schema_pb.Partition
+	for i := int32(0); i < count; i++ {
+		stop := (i + 1) * width
+		if i == count-1 {
+			stop = pub_balancer.MaxPartitionCount
+		}
+		partitions = append(partitions, &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop, UnixTimeNs: version})
+	}
+	return partitions
 }
 
 func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessageServer) error {
@@ -548,6 +609,8 @@ func (b *fakeBroker) PublishMessage(stream mq_pb.SeaweedMessaging_PublishMessage
 		b.mu.Lock()
 		b.stored[partition] = append(b.stored[partition], string(data.Key))
 		b.values = append(b.values, data.Value)
+		p := init.GetInit().GetPartition()
+		b.appendLocked(fakeLogKey{p.GetUnixTimeNs(), p.GetRangeStart()}, data.Value)
 		b.mu.Unlock()
 		if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: data.TsNs}); err != nil {
 			return err

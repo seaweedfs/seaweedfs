@@ -930,6 +930,46 @@ var (
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 12),
 		})
 
+	S3NotificationDeliveredCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_delivered_records_total",
+			Help:      "Bucket event records a forwarder delivered to its target.",
+		}, []string{"target"})
+
+	S3NotificationSendRetriesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_send_retries_total",
+			Help:      "Sends to a target that failed and are retried.",
+		}, []string{"target"})
+
+	S3NotificationRetentionGapCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_retention_gap_records_total",
+			Help:      "Bucket event records retention removed from a target's topic before they were delivered.",
+		}, []string{"target"})
+
+	S3NotificationSkippedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_skipped_records_total",
+			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered.",
+		}, []string{"target", "reason"})
+
+	S3NotificationLagGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_lag_records",
+			Help:      "Undelivered bucket event records the gateway forwarding a target can see: current ranges, ranges held back behind an older generation, and sealed retired ranges; an old range still being sealed after a repartition is not counted.",
+		}, []string{"target"})
+
 	S3BucketSizeBytesGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -1296,6 +1336,11 @@ func init() {
 	Gather.MustRegister(S3NotificationRecordsLateCounter)
 	Gather.MustRegister(S3NotificationQueueDepthGauge)
 	Gather.MustRegister(S3NotificationPublishWaitHistogram)
+	Gather.MustRegister(S3NotificationDeliveredCounter)
+	Gather.MustRegister(S3NotificationSendRetriesCounter)
+	Gather.MustRegister(S3NotificationRetentionGapCounter)
+	Gather.MustRegister(S3NotificationSkippedCounter)
+	Gather.MustRegister(S3NotificationLagGauge)
 	Gather.MustRegister(S3BucketSizeBytesGauge)
 	Gather.MustRegister(S3BucketPhysicalSizeBytesGauge)
 	Gather.MustRegister(S3BucketObjectCountGauge)
