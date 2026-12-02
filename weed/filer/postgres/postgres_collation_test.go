@@ -36,7 +36,7 @@ func TestConfigureListOrderingForcesBinaryOnLocalePostgres(t *testing.T) {
 	mock.ExpectQuery("SELECT version\\(\\)").WillReturnRows(
 		sqlmock.NewRows([]string{"version"}).AddRow("PostgreSQL 16.2 on x86_64-pc-linux-gnu"))
 	mock.ExpectQuery("datcollate").WillReturnRows(
-		sqlmock.NewRows([]string{"collation_name", "datcollate"}).AddRow(nil, "en_US.UTF-8"))
+		sqlmock.NewRows([]string{"collation_name", "datcollate", "datlocprovider", "datlocale"}).AddRow(nil, "en_US.UTF-8", "c", nil))
 
 	gen := &SqlGenPostgres{}
 	ConfigureListOrdering(db, gen)
@@ -58,9 +58,9 @@ func TestConfigureListOrderingChecksEveryOrderedColumn(t *testing.T) {
 	mock.ExpectQuery("SELECT version\\(\\)").WillReturnRows(
 		sqlmock.NewRows([]string{"version"}).AddRow("PostgreSQL 16.2 on x86_64-pc-linux-gnu"))
 	mock.ExpectQuery("datcollate").WithArgs("filemeta", "name").WillReturnRows(
-		sqlmock.NewRows([]string{"collation_name", "datcollate"}).AddRow("C", "en_US.UTF-8"))
+		sqlmock.NewRows([]string{"collation_name", "datcollate", "datlocprovider", "datlocale"}).AddRow("C", "en_US.UTF-8", "c", nil))
 	mock.ExpectQuery("datcollate").WithArgs("filemeta", "path").WillReturnRows(
-		sqlmock.NewRows([]string{"collation_name", "datcollate"}).AddRow(nil, "en_US.UTF-8"))
+		sqlmock.NewRows([]string{"collation_name", "datcollate", "datlocprovider", "datlocale"}).AddRow(nil, "en_US.UTF-8", "c", nil))
 
 	gen := &SqlGenPostgres{}
 	ConfigureListOrdering(db, gen, "name", "path")
@@ -69,5 +69,34 @@ func TestConfigureListOrderingChecksEveryOrderedColumn(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func TestConfigureListOrderingUsesDatabaseLocaleProvider(t *testing.T) {
+	for _, tc := range []struct {
+		provider, locale string
+		forced           bool
+	}{
+		{"i", "en-US", true},
+		{"b", "C.UTF-8", false},
+	} {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock: %v", err)
+		}
+		mock.ExpectQuery("SELECT version\\(\\)").WillReturnRows(
+			sqlmock.NewRows([]string{"version"}).AddRow("PostgreSQL 17.2 on x86_64-pc-linux-gnu"))
+		mock.ExpectQuery("datcollate").WillReturnRows(
+			sqlmock.NewRows([]string{"collation_name", "datcollate", "datlocprovider", "datlocale"}).AddRow(nil, "C", tc.provider, tc.locale))
+
+		gen := &SqlGenPostgres{}
+		ConfigureListOrdering(db, gen)
+		if gen.ForceBinaryCollation != tc.forced {
+			t.Errorf("provider %q locale %q with datcollate C: ForceBinaryCollation = %v, want %v", tc.provider, tc.locale, gen.ForceBinaryCollation, tc.forced)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Errorf("unmet expectations: %v", err)
+		}
+		db.Close()
 	}
 }

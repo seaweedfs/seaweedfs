@@ -50,18 +50,28 @@ func isCockroachDB(db *sql.DB) bool {
 func columnCollation(db *sql.DB, column string) (collation string, isBinary bool, err error) {
 	// to_regclass resolves the table along the search path, as the store's
 	// queries do. A column on the database default has the "default"
-	// collation, so fall back to datcollate for the effective ordering.
+	// collation, so fall back to the database locale. An ICU or builtin
+	// default (Postgres 15+) orders by its own locale, not datcollate; to_jsonb
+	// reads those columns without failing on older servers that lack them.
 	row := db.QueryRow(`SELECT
 		(SELECT NULLIF(c.collname, 'default') FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation
 			WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped),
-		(SELECT datcollate FROM pg_database WHERE datname = current_database())`, abstract_sql.DEFAULT_TABLE, column)
-	var declared, dbCollate sql.NullString
-	if err = row.Scan(&declared, &dbCollate); err != nil {
+		d.datcollate, to_jsonb(d)->>'datlocprovider', COALESCE(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale')
+		FROM pg_database d WHERE d.datname = current_database()`, abstract_sql.DEFAULT_TABLE, column)
+	var declared, dbCollate, dbProvider, dbLocale sql.NullString
+	if err = row.Scan(&declared, &dbCollate, &dbProvider, &dbLocale); err != nil {
 		return "", false, err
 	}
 	effective := declared.String
-	if !declared.Valid || effective == "" {
-		effective = dbCollate.String
+	if effective == "" {
+		switch dbProvider.String {
+		case "i":
+			return "ICU " + dbLocale.String, false, nil
+		case "b":
+			effective = dbLocale.String
+		default:
+			effective = dbCollate.String
+		}
 	}
 	return effective, isByteOrderedCollation(effective), nil
 }
