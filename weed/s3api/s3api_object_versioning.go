@@ -1349,11 +1349,24 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 		return nil
 	}
 
+	return s3a.deleteVersionFile(ctx, bucket, normalizedObject, versionId, metadataOnly)
+}
+
+// deleteVersionFile deletes the version stored under .versions, repointing the
+// latest pointer first when it names that version. A suspended delete's "null"
+// marker is such a file, unlike the null object deleteSpecificObjectVersion
+// removes for "null".
+func (s3a *S3ApiServer) deleteVersionFile(ctx context.Context, bucket, normalizedObject, versionId string, metadataOnly bool) error {
 	versionsDir := s3a.getVersionedObjectDir(bucket, normalizedObject)
 	versionFile := s3a.getVersionFileName(versionId)
 
 	// Check if this is the latest version before attempting deletion (for potential metadata update)
-	versionsEntry, dirErr := lookup(s3a.bucketDir(bucket), normalizedObject+s3_constants.VersionsFolder)
+	var versionsEntry *filer_pb.Entry
+	dirErr := retryFilerOp(ctx, "deleteVersionFile.getEntry "+versionsDir, func() error {
+		var getErr error
+		versionsEntry, getErr = s3a.getEntry(s3a.bucketDir(bucket), normalizedObject+s3_constants.VersionsFolder)
+		return getErr
+	})
 	if dirErr != nil && !errors.Is(dirErr, filer_pb.ErrNotFound) {
 		// Without the pointer we cannot tell whether this is the latest
 		// version, and deleting the latest without repointing it first
@@ -1399,7 +1412,7 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 		_, checkErr := s3a.getEntry(versionsDir, versionFile)
 		if errors.Is(checkErr, filer_pb.ErrNotFound) {
 			// File doesn't exist anymore, deletion was successful (another thread deleted it)
-			glog.V(2).Infof("deleteSpecificObjectVersion: version %s for %s/%s already deleted by another process", versionId, bucket, object)
+			glog.V(2).Infof("deleteVersionFile: version %s for %s/%s already deleted by another process", versionId, bucket, normalizedObject)
 			return nil
 		}
 		if checkErr != nil {
@@ -1417,7 +1430,7 @@ func (s3a *S3ApiServer) deleteSpecificObjectVersion(ctx context.Context, bucket,
 		// the directory in place for the empty-folder cleaner or our
 		// reconciler to handle.
 		if rmErr := s3a.rm(ctx, s3a.bucketDir(bucket), normalizedObject+s3_constants.VersionsFolder, true, false); rmErr != nil {
-			glog.V(2).Infof("deleteSpecificObjectVersion: deferring .versions/ teardown for %s/%s: %v", bucket, normalizedObject, rmErr)
+			glog.V(2).Infof("deleteVersionFile: deferring .versions/ teardown for %s/%s: %v", bucket, normalizedObject, rmErr)
 		}
 	case isLatestVersion && !prePointerRolled:
 		// Multi-version case where another version still exists, or the

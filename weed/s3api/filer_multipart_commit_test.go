@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -104,7 +105,8 @@ func (f *memCompleteFiler) remove(dir, name string, isDeleteData bool) {
 }
 
 // ObjectTransaction applies PUT and DELETE as given and points a recompute at
-// the transaction's PUT, the newest version.
+// the transaction's PUT, the newest version; without a PUT the recompute scans
+// by name as the filer does.
 func (f *memCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -116,7 +118,15 @@ func (f *memCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.
 			f.put(m.Directory, m.Entry)
 		case filer_pb.ObjectMutation_DELETE:
 			f.remove(m.Directory, m.Name, m.IsDeleteData)
+			if m.RemoveEmptyParent && len(f.entries[m.Directory]) == 0 {
+				dir, name := util.FullPath(m.Directory).DirAndName()
+				delete(f.entries[dir], name)
+			}
 		case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
+			if put == nil {
+				f.recomputeLatest(m)
+				continue
+			}
 			f.put(m.Directory, &filer_pb.Entry{Name: m.Name, IsDirectory: true, Extended: map[string][]byte{
 				s3_constants.ExtLatestVersionIdKey:       put.Extended[s3_constants.ExtVersionIdKey],
 				s3_constants.ExtLatestVersionFileNameKey: []byte(put.Name),
@@ -127,6 +137,33 @@ func (f *memCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.
 		return nil, f.createFailure
 	}
 	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
+func (f *memCompleteFiler) recomputeLatest(m *filer_pb.ObjectMutation) {
+	rc := m.Recompute
+	pointer := f.entries[m.Directory][m.Name]
+	if pointer == nil || rc.OnlyIfCurrentName != "" && string(pointer.Extended[rc.NameToKey]) != rc.OnlyIfCurrentName {
+		return
+	}
+	if pointer.Extended == nil {
+		pointer.Extended = map[string][]byte{}
+	}
+	var chosen *filer_pb.Entry
+	for name, entry := range f.entries[rc.ScanDir] {
+		if name != rc.ExcludeName && (chosen == nil || (name > chosen.Name) == rc.Descending) {
+			chosen = entry
+		}
+	}
+	delete(pointer.Extended, rc.NameToKey)
+	for pointerKey, sourceKey := range rc.CopyExtended {
+		delete(pointer.Extended, pointerKey)
+		if chosen != nil && chosen.Extended[sourceKey] != nil {
+			pointer.Extended[pointerKey] = chosen.Extended[sourceKey]
+		}
+	}
+	if chosen != nil {
+		pointer.Extended[rc.NameToKey] = []byte(chosen.Name)
+	}
 }
 
 func newCompleteTestServer(t *testing.T, f *memCompleteFiler) *S3ApiServer {
