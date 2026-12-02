@@ -47,3 +47,31 @@ func deadlineCausesOnly(err error) bool {
 	}
 	return deadlineCausesOnly(errors.Unwrap(err))
 }
+
+// WithBackendWriteBudget lets a durable backend apply its command-wide WAL
+// hold policy before installing a legacy internal deadline. Earlier caller
+// deadlines and cancellation are always retained.
+func WithBackendWriteBudget(ctx context.Context, arrival time.Time, b Backend) (context.Context, context.CancelFunc) {
+	if budget, ok := b.(interface {
+		WriteCommandContext(context.Context, time.Time) (context.Context, context.CancelFunc)
+	}); ok {
+		return budget.WriteCommandContext(ctx, arrival)
+	}
+	return WithWriteBudget(ctx, arrival)
+}
+
+type legacyWriteBudgetKey struct{}
+
+// WithLegacyWriteBudget keeps final-error device bridges outside the retryable
+// WAL hold policy until their device timeout and no-retry policy are wired.
+func WithLegacyWriteBudget(ctx context.Context, arrival time.Time) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, legacyWriteBudgetKey{}, true)
+	return WithWriteBudget(ctx, arrival)
+}
+
+// UsesLegacyWriteBudget reports an explicit transport choice; backends must not
+// replace it with the retryable-protocol WAL hold policy.
+func UsesLegacyWriteBudget(ctx context.Context) bool {
+	legacy, _ := ctx.Value(legacyWriteBudgetKey{}).(bool)
+	return legacy
+}

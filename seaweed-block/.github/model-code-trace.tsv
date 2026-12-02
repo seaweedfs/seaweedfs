@@ -126,3 +126,7 @@ core/transport/replica.go	ReplicationPeer.Ship
 core/storage/chunk_coverage.go	SlotFence.Publish
 core/storage/chunk_coverage_map.go	MoveWide2.Write
 core/storage/walstore_v3.go	SlotFence2.OpenNew
+
+core/storage/wal_admission_fast.go	WALHold.FastArrive
+core/storage/wal_admission_fast.go	WALHold.FastReEnter
+core/storage/wal_admission_fast.go	WALHold.FastResubmit

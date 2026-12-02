@@ -40,6 +40,8 @@ func TestBackendErrorClassesAcrossFrontends(t *testing.T) {
 		status, key, asc, ascq, sct, sc uint8
 		deadline                        bool
 	}{
+		{name: "wal-hold-cap", err: fmt.Errorf("%w: %w", frontend.ErrBackendBusy, storage.ErrWALHoldCap), status: 0x08, sct: 0, sc: 0x82},
+		{name: "wal-reclaim-stalled", err: fmt.Errorf("%w: %w", frontend.ErrBackendBusy, storage.ErrWALReclaimStalled), status: 0x08, sct: 0, sc: 0x82},
 		{name: "wal-pressure", err: fmt.Errorf("%w: %w", frontend.ErrBackendBusy, storage.ErrWALPressureTimeout), status: 0x08, sct: 0, sc: 0x82},
 		{name: "hydration-pending", err: fmt.Errorf("%w: %w", frontend.ErrBackendBusy, storage.ErrChunkHydrationPending), status: 0x08, sct: 0, sc: 0x82},
 		{name: "observer-deadline", err: fmt.Errorf("%w: %w: %w", frontend.ErrBackendBusy, durable.ErrReplicationAckUnavailable, context.DeadlineExceeded), status: 0x08, sct: 0, sc: 0x82, deadline: true},

@@ -121,6 +121,7 @@ var ErrDetachOutcomeUnknown = errors.New("durable: detach outcome unknown; I/O s
 
 // ProviderConfig configures a DurableProvider.
 type ProviderConfig struct {
+	WALHold frontend.WALHoldConfig
 	// RecoveryProgress observes completed local-create and local-open work
 	// before RecoverVolume.
 	RecoveryProgress func(storage.RecoveryPhase, uint64)
@@ -397,6 +398,8 @@ type volHandle struct {
 // handle. It intentionally exposes lineage and readiness facts without giving
 // callers a control surface.
 type VolumeStatus struct {
+	WALHold               *storage.WALHoldStatus               `json:",omitempty"` // WAL-pressure hold health and cumulative metrics
+	Degraded              bool                                 // diagnostic WAL reclaim stall; does not alter authority or readiness
 	UnknownOutcome        map[layout.HeadWriteCause]uint64     // unknown HEAD-write answers by cause since catalog start; never implies persistence
 	HeadWrites            map[layout.HeadWriteCause]uint64     // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
@@ -458,6 +461,12 @@ type CutScheduleStatus struct {
 // source of authority lineage the provider is allowed to consult
 // (sketch §9 boundary).
 func NewDurableProvider(cfg ProviderConfig, view frontend.ProjectionView) (*DurableProvider, error) {
+	if cfg.WALHold == (frontend.WALHoldConfig{}) {
+		cfg.WALHold = frontend.DefaultWALHoldConfig()
+	}
+	if err := cfg.WALHold.Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.StorageRoot == "" {
 		return nil, fmt.Errorf("durable: ProviderConfig.StorageRoot required")
 	}
@@ -1135,6 +1144,7 @@ func (p *DurableProvider) wrap(volumeID, path string, impl ImplName, s storage.L
 		EndpointVersion: proj.EndpointVersion,
 	}
 	b := NewStorageBackend(s, p.view, id)
+	b.walHold = p.cfg.WALHold
 	return &volHandle{storage: s, backend: b, path: path, impl: impl}, nil
 }
 
@@ -1284,3 +1294,21 @@ func chunkSidecars(path string) ([]string, error) {
 
 // Compile-time check.
 var _ frontend.Provider = (*DurableProvider)(nil)
+
+// WALHoldStatuses exposes only atomic hold/reclaim observations. It avoids the
+// general durable status path's frontier locks while a slow disk is diagnosed.
+func (p *DurableProvider) WALHoldStatuses() map[string]storage.WALHoldStatus {
+	p.mu.Lock()
+	stores := make(map[string]storage.LogicalStorage, len(p.volumes))
+	for id, h := range p.volumes {
+		stores[id] = h.storage
+	}
+	p.mu.Unlock()
+	out := make(map[string]storage.WALHoldStatus, len(stores))
+	for id, s := range stores {
+		if reporter, ok := s.(interface{ WALHoldStatus() storage.WALHoldStatus }); ok {
+			out[id] = reporter.WALHoldStatus()
+		}
+	}
+	return out
+}
