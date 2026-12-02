@@ -25,6 +25,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"google.golang.org/protobuf/proto"
 )
 
 const thresholdVolumeSize = 1.01
@@ -939,7 +940,10 @@ func adjustAfterMove(v *master_pb.VolumeInformationMessage, volumeReplicas map[u
 				addDiskFreeBytes(fullDisk, int64(v.Size))
 			}
 			if emptyDisk, found := emptyNode.info.DiskInfos[v.DiskType]; found {
-				emptyDisk.VolumeInfos = append(emptyDisk.VolumeInfos, v)
+				// the target server picks its own disk
+				moved := proto.Clone(v).(*master_pb.VolumeInformationMessage)
+				moved.DiskId = 0
+				emptyDisk.VolumeInfos = append(emptyDisk.VolumeInfos, moved)
 				addVolumeCount(emptyDisk, 1)
 				addDiskFreeBytes(emptyDisk, -int64(v.Size))
 			}
