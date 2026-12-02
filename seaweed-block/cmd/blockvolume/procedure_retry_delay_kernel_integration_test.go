@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -43,27 +44,46 @@ func TestProcedureKernelReadinessRetryDelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanup := func() {
-		controllers, _ := filepath.Glob("/sys/class/nvme/nvme*")
-		for _, controller := range controllers {
-			got, _ := os.ReadFile(filepath.Join(controller, "subsysnqn"))
-			if strings.TrimSpace(string(got)) == nqn {
-				if err := os.WriteFile(filepath.Join(controller, "delete_controller"), []byte("1"), 0200); err != nil {
-					t.Errorf("disconnect own controller: %v", err)
-				}
-			}
-		}
-	}
-	t.Cleanup(cleanup)
 	fabric, err := os.OpenFile("/dev/nvme-fabrics", os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var controller string
+	connected := false
+	// Keep the fabrics fd (and its kernel controller reference) until teardown.
+	t.Cleanup(func() {
+		defer func() {
+			if err := fabric.Close(); err != nil {
+				t.Errorf("close fabrics handle: %v", err)
+			}
+		}()
+		if controller == "" {
+			if connected {
+				t.Error("connected controller identity unresolved; cleanup not proven")
+			}
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := disconnectRetryController(ctx, controller, nqn); err != nil {
+			t.Errorf("owned controller teardown unresolved: %v", err)
+		}
+	})
 	_, err = fabric.WriteString(fmt.Sprintf("transport=tcp,traddr=%s,trsvcid=%s,nqn=%s,hostnqn=nqn.2026-12.io.seaweedfs:host-%s,hostid=%s,nr_io_queues=1", host, port, nqn, token, token))
-	closeErr := fabric.Close()
-	if err != nil || closeErr != nil {
-		t.Fatalf("kernel connect: write=%v close=%v", err, closeErr)
+	if err != nil {
+		t.Fatalf("kernel connect: %v", err)
 	}
+	connected = true
+	answer, err := io.ReadAll(io.LimitReader(fabric, 4096))
+	if err != nil {
+		t.Fatalf("read acquired controller identity: %v", err)
+	}
+	instance, err := retryControllerInstance(string(answer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller = filepath.Join("/sys/class/nvme", fmt.Sprintf("nvme%d", instance))
+	t.Logf("acquired own controller %s answer=%q", controller, answer)
 	var device string
 	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		blocks, _ := filepath.Glob("/sys/block/nvme*n*")

@@ -80,14 +80,24 @@ type retryDelayBackend struct {
 	err error
 }
 
-func (b *retryDelayBackend) Read(context.Context, int64, []byte) (int, error)  { return 0, b.err }
-func (b *retryDelayBackend) Write(context.Context, int64, []byte) (int, error) { return 0, b.err }
-func (b *retryDelayBackend) Sync(context.Context) error                        { return b.err }
+func (b *retryDelayBackend) Read(ctx context.Context, offset int64, data []byte) (int, error) {
+	if b.err == nil {
+		return b.Backend.Read(ctx, offset, data)
+	}
+	return 0, b.err
+}
+func (b *retryDelayBackend) Write(ctx context.Context, offset int64, data []byte) (int, error) {
+	if b.err == nil {
+		return b.Backend.Write(ctx, offset, data)
+	}
+	return 0, b.err
+}
+func (b *retryDelayBackend) Sync(context.Context) error { return b.err }
 
 func TestSessionRetryDelayOnEveryRetryableIO(t *testing.T) {
 	for _, opcode := range []uint8{ioRead, ioWrite, ioFlush} {
 		for _, enable := range []bool{false, true} {
-			for _, cause := range []error{frontend.ErrNotReady, frontend.ErrBackendBusy, frontend.ErrStalePrimary, frontend.ErrBackendClosed, errors.New("disk fault")} {
+			for _, cause := range []error{nil, frontend.ErrNotReady, frontend.ErrBackendBusy, frontend.ErrStalePrimary, frontend.ErrBackendClosed, errors.New("disk fault")} {
 				t.Run(fmt.Sprintf("opcode=%d/acre=%t/%v", opcode, enable, cause), func(t *testing.T) {
 					b := &retryDelayBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}), err: cause}
 					s := &Session{handler: NewIOHandler(HandlerConfig{Backend: b}), ctrl: &adminController{}, respCh: make(chan *response, 1), done: make(chan struct{})}
@@ -105,6 +115,9 @@ func TestSessionRetryDelayOnEveryRetryableIO(t *testing.T) {
 					req.capsule.NSID = 1
 					s.dispatchIO(context.Background(), req)
 					status := (<-s.respCh).resp.Status
+					if cause == nil && status != 0 {
+						t.Fatalf("successful IO has status=%#x", status)
+					}
 					crd := (status >> 12) & 3
 					transient := cause == frontend.ErrNotReady || cause == frontend.ErrBackendBusy
 					want := uint16(0)
@@ -124,41 +137,45 @@ func TestSessionRetryDelayOnEveryRetryableIO(t *testing.T) {
 }
 
 func TestHostBehaviorRejectsUnsupportedPayloadWithoutChangingACRE(t *testing.T) {
-	s := &Session{ctrl: &adminController{}, respCh: make(chan *response, 1), done: make(chan struct{})}
-	for _, tc := range []struct {
-		name     string
-		size     int
-		offset   int
-		value    byte
-		d10, d11 uint32
-	}{
-		{"empty", 0, 0, 0, 0, 0}, {"short", 511, 0, 0, 0, 0}, {"long", 513, 0, 0, 0, 0},
-		{"bad-acre", 512, 0, 2, 0, 0}, {"etdas", 512, 1, 1, 0, 0}, {"lbafee", 512, 2, 1, 0, 0}, {"reserved", 512, 511, 1, 0, 0},
-		{"save", 512, 0, 1, 1 << 31, 0}, {"cdw11", 512, 0, 1, 0, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			enable := &Request{payload: make([]byte, 512)}
-			enable.payload[0] = 1
-			enable.capsule.D10 = 0x16
-			s.handleSetFeatures(enable)
-			if (<-s.respCh).resp.Status != 0 {
-				t.Fatal("enable failed")
-			}
-			req := &Request{payload: make([]byte, tc.size)}
-			req.capsule.D10 = 0x16 | tc.d10
-			req.capsule.D11 = tc.d11
-			if tc.size > tc.offset {
-				req.payload[tc.offset] = tc.value
-			}
-			s.handleSetFeatures(req)
-			if got := (<-s.respCh).resp.Status; got != MakeStatusField(SCTGeneric, SCInvalidField, true) {
-				t.Fatalf("invalid payload accepted: %#x", got)
-			}
-			get := &Request{}
-			get.capsule.D10 = 0x16
-			s.handleGetFeatures(get)
-			if got := (<-s.respCh).c2hData; len(got) != 512 || got[0] != 1 {
-				t.Fatalf("refusal changed ACRE=%v", got)
+	for _, initial := range []byte{0, 1} {
+		t.Run(fmt.Sprintf("initial=%d", initial), func(t *testing.T) {
+			s := &Session{ctrl: &adminController{}, respCh: make(chan *response, 1), done: make(chan struct{})}
+			for _, tc := range []struct {
+				name     string
+				size     int
+				offset   int
+				value    byte
+				d10, d11 uint32
+			}{
+				{"empty", 0, 0, 0, 0, 0}, {"short", 511, 0, 0, 0, 0}, {"long", 513, 0, 0, 0, 0},
+				{"bad-acre", 512, 0, 2, 0, 0}, {"etdas", 512, 1, 1, 0, 0}, {"lbafee", 512, 2, 1, 0, 0}, {"reserved", 512, 511, 1, 0, 0},
+				{"save", 512, 0, 1, 1 << 31, 0}, {"cdw11", 512, 0, 1, 0, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					enable := &Request{payload: make([]byte, 512)}
+					enable.payload[0] = initial
+					enable.capsule.D10 = 0x16
+					s.handleSetFeatures(enable)
+					if (<-s.respCh).resp.Status != 0 {
+						t.Fatal("enable failed")
+					}
+					req := &Request{payload: make([]byte, tc.size)}
+					req.capsule.D10 = 0x16 | tc.d10
+					req.capsule.D11 = tc.d11
+					if tc.size > tc.offset {
+						req.payload[tc.offset] = tc.value
+					}
+					s.handleSetFeatures(req)
+					if got := (<-s.respCh).resp.Status; got != MakeStatusField(SCTGeneric, SCInvalidField, true) {
+						t.Fatalf("invalid payload accepted: %#x", got)
+					}
+					get := &Request{}
+					get.capsule.D10 = 0x16
+					s.handleGetFeatures(get)
+					if got := (<-s.respCh).c2hData; len(got) != 512 || got[0] != initial {
+						t.Fatalf("refusal changed ACRE=%v", got)
+					}
+				})
 			}
 		})
 	}
