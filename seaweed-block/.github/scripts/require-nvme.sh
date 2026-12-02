@@ -11,14 +11,18 @@ for p in "$@"; do
   [ -n "$p" ] || continue
   d=$p
   while [ ! -e "$d" ]; do d=$(dirname "$d"); done
-  src=$(df --output=source "$d" | tail -n 1)
-  if [ "$src" = tmpfs ]; then
-    echo "ok   $p: tmpfs"
+  read -r src fstype < <(df --output=source,fstype "$d" | tail -n 1)
+  if [ "$fstype" = tmpfs ]; then
+    echo "ok   $p: $src (tmpfs)"
     continue
   fi
-  # Every disk under the source (all members of an array) must be NVMe.
-  disks=$({ lsblk -nrso TYPE,TRAN "$src" 2>/dev/null || true; } |
-    awk '$1 == "disk" { print ($2 == "" ? "unknown" : $2) }' | sort -u | tr '\n' ' ')
+  # Every disk under the source (all members of an array) must be NVMe; an
+  # lsblk error voids whatever it printed.
+  disks=
+  if tree=$(lsblk -nrso TYPE,TRAN "$src" 2>/dev/null); then
+    disks=$(printf '%s\n' "$tree" |
+      awk '$1 == "disk" { print ($2 == "" ? "unknown" : $2) }' | sort -u | tr '\n' ' ')
+  fi
   if [ "$disks" = "nvme " ]; then
     echo "ok   $p: $src (nvme)"
   else
