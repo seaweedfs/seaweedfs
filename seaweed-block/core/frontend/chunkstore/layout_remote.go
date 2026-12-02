@@ -41,9 +41,11 @@ type LayoutRemote struct {
 	vol VolumeRef
 	me  layout.HolderID
 
-	// headV11: commits write a v1.1 HEAD (SetHeadFormatV11, at attach);
+	// headV11: commits write a v1.1 HEAD (SetHeadFormat, at attach), at
+	// the format level headLevel (the HEAD write guard's input);
 	// readV11: the HEAD last read is version 1 (HeadV11).
 	headV11, readV11 atomic.Bool
+	headLevel        atomic.Uint32
 
 	mu      sync.Mutex
 	session string
@@ -701,7 +703,7 @@ func cloneChunkHead(h storage.ChunkHead) storage.ChunkHead {
 func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRequest) (layout.Head, error) {
 	step, cancel := headStep(ctx)
 	defer cancel()
-	return layout.RunCommit(step, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+	return layout.RunCommit(l.atFormatLevel(step), l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
 }
 
 // isCheckedLocked reports whether expected and next are exactly the checked
@@ -951,10 +953,25 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 	return size, layoutRemoteErr(err)
 }
 
-// SetHeadFormatV11 is storage.ChunkHeadFormatter: the attaching layer's
-// format decides whether this remote's commits write a v1.1 HEAD (version 1,
-// the manifest sizes). Set once at attach, before any commit.
-func (l *LayoutRemote) SetHeadFormatV11(v11 bool) { l.headV11.Store(v11) }
+// SetHeadFormat is storage.ChunkHeadFormatter: the attaching layer's format
+// decides whether this remote's commits write a v1.1 HEAD (version 1, the
+// manifest sizes), and its format level is what each commit's HEAD write
+// runs at (layout.WithFormatLevel). Set once at attach, before any commit.
+func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) {
+	l.headV11.Store(v11)
+	l.headLevel.Store(uint32(level))
+}
+
+// atFormatLevel is ctx carrying this remote's format level for a HEAD write.
+// This package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
+// write as a level-1 attach would.
+func (l *LayoutRemote) atFormatLevel(ctx context.Context) context.Context {
+	level := uint8(l.headLevel.Load())
+	if f := manifestSizesTestOverride; f != nil && f() {
+		level = 1
+	}
+	return layout.WithFormatLevel(ctx, level)
+}
 
 // HeadV11 is storage.ChunkHeadFormatter: whether the HEAD this remote last
 // read is version 1 (a v1.1 HEAD).
@@ -1141,7 +1158,7 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if l.manifestSizesV11() {
 		req.ManifestBytes = &size
 	}
-	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
+	got, err := layout.RunCommit(l.atFormatLevel(ctx), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil

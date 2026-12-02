@@ -116,6 +116,7 @@ func (v *AdapterProjectionView) projectionWithSupersede() (frontend.Projection, 
 		Epoch:           p.Epoch,
 		EndpointVersion: p.EndpointVersion,
 		Healthy:         healthy,
+		FormatLevel:     v.formatLevel(),
 	}
 	if v.workspaceRequired {
 		guard := v.workspaceGuard.Load()
@@ -170,6 +171,19 @@ func (v *AdapterProjectionView) replicaStoresAwaited() string {
 // ackProfileRefusal: a primary of a replicated line assigned under another
 // ack profile than its own serves nothing (Host.AckProfileRefusal); "" when
 // it may serve.
+// formatLevel is the latest self assignment's format level, from the host
+// (0 without one).
+func (v *AdapterProjectionView) formatLevel() uint32 {
+	if v == nil || v.probe == nil {
+		return 0
+	}
+	probe, ok := v.probe.(interface{ FormatLevel() uint32 })
+	if !ok {
+		return 0
+	}
+	return probe.FormatLevel()
+}
+
 func (v *AdapterProjectionView) ackProfileRefusal() string {
 	if v == nil || v.probe == nil {
 		return ""

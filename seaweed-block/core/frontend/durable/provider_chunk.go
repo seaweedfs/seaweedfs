@@ -544,7 +544,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Epoch:               lin.epoch,
 		Holder:              holder,
 		FreshFromHead:       h.fresh,
-		FormatLevel:         0, // the assignment's level once it carries one; absent = 0
+		FormatLevel:         attachFormatLevel(proj.FormatLevel),
 		CleanStop:           cleanStop,
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,
@@ -623,12 +623,12 @@ type layoutRemoteCapabilities interface {
 // closeBoundRemote ends every remote call when the provider closes, so a
 // shutdown never waits on the remote for an attach or a cut. While an
 // attach runs, its calls also end with the attach caller's context.
-// SetHeadFormatV11 forwards the attaching layer's HEAD format to the
+// SetHeadFormat forwards the attaching layer's HEAD format to the
 // remote it wraps (storage.ChunkHeadFormatter), so the wrapper never hides
 // it: a remote that does not take it writes as it always did.
-func (r *closeBoundRemote) SetHeadFormatV11(v11 bool) {
+func (r *closeBoundRemote) SetHeadFormat(v11 bool, level uint8) {
 	if f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter); ok {
-		f.SetHeadFormatV11(v11)
+		f.SetHeadFormat(v11, level)
 	}
 }
 

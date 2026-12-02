@@ -342,12 +342,9 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	}
 	l.chunkMut = make([]atomic.Uint64, l.numChunks)
 	storeMarked, _ := s.ChunkStateMarker()
-	var checkFormatHead bool
-	l.v11, checkFormatHead = attachFormat(cfg.FormatLevel, storeMarked)
+	l.v11 = attachLevelV11(cfg.FormatLevel)
+	levelZero := !l.v11 // HEAD decides the format (levelZeroFormat)
 	formatter, _ := remote.(ChunkHeadFormatter)
-	if formatter != nil {
-		formatter.SetHeadFormatV11(l.v11)
-	}
 	l.attachProgress = attachProgress{report: cfg.AttachProgress}
 	defer l.attachProgress.flush() // work completed by a failed attempt still counts
 	var nb8 [8]byte
@@ -362,13 +359,26 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, fmt.Errorf("storage: chunk layer attach: read HEAD: %w", err)
 	}
-	if checkFormatHead {
-		if formatter == nil || !formatter.HeadV11() {
+	if levelZero {
+		v11, behind, ferr := levelZeroFormat(formatter != nil && formatter.HeadV11(), storeMarked)
+		if ferr != nil {
 			l.cancel()
-			return nil, ErrFormatLevelBehindStore
+			return nil, ferr
 		}
-		l.formatBehind = true
-		log.Printf("level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, the store and HEAD are on v1.1; served as v1.1")
+		if v11 {
+			// HEAD was read whole (the v1.0 read): it moves to the ref table.
+			l.v11, l.formatBehind = true, behind
+			l.setHeadLocked(head)
+			head = l.head
+			log.Printf("level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, HEAD is on v1.1; served as v1.1")
+		}
+	}
+	if l.v11 && formatter == nil {
+		l.cancel()
+		return nil, ErrHeadFormatUnsupported
+	}
+	if formatter != nil {
+		formatter.SetHeadFormat(l.v11, attachLevel(cfg.FormatLevel)) // once the format is known: a refused attach set nothing
 	}
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is
@@ -2438,6 +2448,7 @@ func (l *chunkLayerImpl) Stats() chunkLayerStats {
 	}
 	out.UpgradePass = l.upgradePassStatusLocked()
 	out.FormatLevelBehindVolume = l.formatBehind
+	out.FormatV11 = l.v11
 	out.Hydration.WorkerLimit = l.cfg.HydrationWorkers
 	out.Hydration.QueueDepth = l.cfg.HydrationQueueDepth
 	for _, f := range l.hydration {

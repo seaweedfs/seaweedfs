@@ -109,6 +109,10 @@ func (h *Host) AckProfileRefusal() string {
 	return reason
 }
 
+// FormatLevel is the format level of the latest self assignment (0 when
+// none, or when its master sends none).
+func (h *Host) FormatLevel() uint32 { return h.formatLevel.Load() }
+
 func canonicalAckProfile(p string) string {
 	return strings.ToLower(strings.ReplaceAll(p, "-", "_"))
 }

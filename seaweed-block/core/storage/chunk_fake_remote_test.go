@@ -68,7 +68,7 @@ func (f *fakeChunkRemote) releaseDeferredCAS() int {
 // guarded by mu.
 type fakeChunkRemote struct {
 	mu sync.Mutex
-	// writeV11: the attach set the v1.1 HEAD format (SetHeadFormatV11); headV11:
+	// writeV11: the attach set the v1.1 HEAD format (SetHeadFormat); headV11:
 	// a CAS made under it installed a version-1 HEAD (one way, as a real HEAD).
 	writeV11, headV11 bool
 	objs              map[string][]byte

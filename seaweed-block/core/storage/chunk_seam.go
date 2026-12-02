@@ -535,6 +535,9 @@ type chunkLayerStats struct {
 	// FormatLevelBehindVolume: attached at format level 0 to a store and HEAD
 	// already on v1.1 (format_level_behind_volume): served as v1.1.
 	FormatLevelBehindVolume bool
+	// FormatV11: the layer runs the v1.1 store format (decided at attach
+	// from its format level and the store): what a gate asserts it measured.
+	FormatV11 bool
 	// BarrierOverBound counts cuts whose barrier copied more than the
 	// bound after the staging rounds.
 	BarrierOverBound uint64

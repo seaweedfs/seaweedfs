@@ -2,6 +2,7 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -153,7 +154,7 @@ func TestACommitByChangeKeepsAnUnchangedTouchedSegmentInTheSize(t *testing.T) {
 	}
 }
 
-// The remote's HEAD format follows the attaching layer (SetHeadFormatV11),
+// The remote's HEAD format follows the attaching layer (SetHeadFormat),
 // not the build: a remote left at v1.0 commits version 0, and once its layer
 // sets v1.1 the next commit writes version 1 and HeadV11 reports it.
 func TestLayoutRemoteHeadFormatFollowsItsLayer(t *testing.T) {
@@ -165,7 +166,7 @@ func TestLayoutRemoteHeadFormatFollowsItsLayer(t *testing.T) {
 	if h.Version != 0 || r.HeadV11() {
 		t.Fatalf("a remote never set to v1.1 committed version %d (HeadV11 %v)", h.Version, r.HeadV11())
 	}
-	r.SetHeadFormatV11(true)
+	r.SetHeadFormat(true, 1)
 	ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
 	changes := map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
 	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
@@ -185,5 +186,25 @@ func TestLayoutRemoteHeadFormatFollowsItsLayer(t *testing.T) {
 	}
 	if _, err := r.GetHeadRoot(ctx); err != nil || !r.HeadV11() {
 		t.Fatalf("HeadV11 after reading a version-1 HEAD: %v %v", r.HeadV11(), err)
+	}
+}
+
+// A remote whose layer set the v1.1 format at format level 0 (a layer that
+// wrongly chose v1.1 below the level) cannot raise HEAD: the layout's one
+// HEAD write guard refuses the commit, typed, and HEAD stays version 0.
+func TestALevelZeroCommitCannotRaiseHeadToVersionOne(t *testing.T) {
+	ctx, _, r, h1 := threeShardVolume(t)
+	r.SetHeadFormat(true, 0)
+	ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	_, err := r.CASHeadDelta(ctx, exp, next, changes)
+	if !errors.Is(err, layout.ErrFormatLevelBelowHeadVersion) {
+		t.Fatalf("a v1.1 commit at level 0 over a version-0 HEAD: %v, want format_level_below_head_version", err)
+	}
+	h, _, err := r.st.ReadHead(ctx)
+	if err != nil || h.Version != 0 {
+		t.Fatalf("HEAD after the refused commit: version %d %v, want 0", h.Version, err)
 	}
 }

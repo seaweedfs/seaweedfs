@@ -681,6 +681,9 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err != nil || !changed {
 		return next, err
 	}
+	if err := checkFormatLevel(ctx, h, next); err != nil {
+		return Head{}, err
+	}
 	if err := next.check(); err != nil {
 		return Head{}, err
 	}
