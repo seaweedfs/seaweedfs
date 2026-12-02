@@ -77,6 +77,14 @@ func (b *MessageQueueBroker) GetUnflushedMessages(req *mq_pb.GetUnflushedMessage
 			})
 		}
 
+		if pb.ServerAddress(brokerHost).Equals(b.option.BrokerAddress()) {
+			// this broker leads the range but cannot serve the generation asked for; asking itself would loop
+			return stream.Send(&mq_pb.GetUnflushedMessagesResponse{
+				Error:       fmt.Sprintf("%v %v is assigned here but not loaded: %v", t, partition, getOrGenErr),
+				EndOfStream: true,
+			})
+		}
+
 		// Redirect to the correct broker
 		glog.V(1).Infof("Redirecting GetUnflushedMessages request for %v %v to broker %s", t, partition, brokerHost)
 		return b.redirectGetUnflushedMessages(brokerHost, req, stream)
