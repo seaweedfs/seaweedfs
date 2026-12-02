@@ -427,6 +427,9 @@ func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 		}
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if lastErr != nil {
 		return fmt.Errorf("doConfigureTopic %s: %v", p.config.Topic, err)
 	}
