@@ -228,7 +228,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 	// Handle SSH requests and channels
 	go ssh.DiscardRequests(reqs)
 	for newChannel := range chans {
-		go s.handleChannel(newChannel, &userFs)
+		go s.handleChannel(ctx, newChannel, &userFs)
 	}
 }
 
@@ -268,7 +268,7 @@ func (s *SFTPService) monitorConnection(ctx context.Context, sshConn *ssh.Server
 }
 
 // handleChannel handles a single SSH channel.
-func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
+func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChannel, fs *SftpServer) {
 	if newChannel.ChannelType() != "session" {
 		_ = newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
 		return
@@ -281,16 +281,32 @@ func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
 	}
 
 	go func(in <-chan *ssh.Request) {
+		// in closes when the client closes the channel, which ends this
+		// channel's exec even while the connection stays open
+		channelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		// a channel runs one command or one SFTP session, as with OpenSSH
+		started := false
 		for req := range in {
 			switch req.Type {
 			case "subsystem":
-				// Check that the subsystem is "sftp".
-				if string(req.Payload[4:]) == "sftp" {
+				var sub subsystemRequest
+				if !started && ssh.Unmarshal(req.Payload, &sub) == nil && sub.Name == "sftp" {
+					started = true
 					_ = req.Reply(true, nil)
 					s.handleSFTP(channel, fs)
 				} else {
 					_ = req.Reply(false, nil)
 				}
+			case "exec":
+				var exec execRequest
+				if started || ssh.Unmarshal(req.Payload, &exec) != nil {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				started = true
+				_ = req.Reply(true, nil)
+				go s.handleExec(channelCtx, channel, fs, exec.Command)
 			default:
 				_ = req.Reply(false, nil)
 			}

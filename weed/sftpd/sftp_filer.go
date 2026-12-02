@@ -218,6 +218,12 @@ func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) error {
 	if entry.IsDirectory {
 		return nil
 	}
+	return fs.writeContent(context.Background(), absPath, entry, dst)
+}
+
+// writeContent writes the file's whole logical content to dst: inline bytes,
+// then chunks, with zeros for the gaps and tail no chunk stores.
+func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, dst io.Writer) error {
 	size := int64(filer.FileSize(entry))
 	remote := entry.GetRemoteEntry()
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
@@ -241,7 +247,7 @@ func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) error {
 		}
 		return nil
 	}
-	streamFn, err := filer.PrepareStreamContent(lookupFileIdFn(filer.LookupFn(fs)), filer.JwtForVolumeServer, entry.GetChunks(), 0, size)
+	streamFn, err := filer.PrepareStreamContentWithThrottler(ctx, lookupFileIdFn(filer.LookupFn(fs)), filer.JwtForVolumeServer, entry.GetChunks(), 0, size, 0)
 	if err != nil {
 		return fmt.Errorf("read existing content of %s: %w", absPath, err)
 	}
@@ -475,7 +481,11 @@ func (fs *SftpServer) setFileStatWithRequest(absPath string, r *sftp.Request) er
 		entry.Attributes.Mtime = int64(r.Attributes().Mtime)
 	}
 	if r.AttrFlags().Size {
-		entry.Attributes.FileSize = uint64(r.Attributes().Size)
+		if size := uint64(r.Attributes().Size); size != entry.Attributes.FileSize {
+			entry.Attributes.FileSize = size
+			// the stored MD5 described the old content
+			entry.Attributes.Md5 = nil
+		}
 	}
 	return fs.updateEntry(dir, entry)
 }
