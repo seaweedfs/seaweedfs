@@ -198,7 +198,7 @@ core/frontend/chunkstore/layout/remove.go	StaleClean.Stat
 core/frontend/chunkstore/layout/remove.go	StaleClean.HeadRead
 core/frontend/chunkstore/layout/remove.go	StaleClean.MarkIt
 core/frontend/chunkstore/layout/remove.go	StaleClean.DeleteIt
-core/frontend/chunkstore/layout_store.go	StaleClean.Retake
+core/frontend/chunkstore/layout_store.go	StaleClean.Adopt
 core/frontend/chunkstore/layout/commit.go	StaleClean.HeadCommit
 core/frontend/chunkstore/layout/commit.go	StaleClean.CommitCheck
 core/frontend/chunkstore/layout/delete_intent.go	QueueCap.Produce
