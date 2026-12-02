@@ -259,6 +259,16 @@ func TestFinalizeFormatBlocksOnAnOldHolderAndIsDurable(t *testing.T) {
 	}
 }
 
+// listedAs says whether resp lists server with a detail containing want.
+func listedAs(resp *control.FinalizeFormatResponse, server, want string) bool {
+	for _, u := range resp.GetUnconfirmed() {
+		if u.GetServerId() == server && strings.Contains(u.GetDetail(), want) {
+			return true
+		}
+	}
+	return false
+}
+
 // A host the finalize cannot confirm is listed, not blocking: a held volume
 // with no report, a registered host with no report, an old process that
 // holds no volume. The list comes with a refusal (typed metadata) and with
@@ -460,8 +470,9 @@ func TestAServerKeepsASilentProcessThatStillHoldsItsVolume(t *testing.T) {
 
 // An old process holds a placed volume, a new sibling
 // keeps reporting, the old one falls silent past the freshness window. The
-// finalize stays refused naming the old process, and at level 1 a placement
-// onto the server stays refused by the format check.
+// finalize lists the stale report and does not block on it; at level 1 a
+// placement onto the server stays refused by the format check, which still
+// reads the kept entry.
 func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	now := time.Now()
@@ -481,11 +492,10 @@ func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "volume va reads level 0") {
-		t.Fatalf("finalize with a silent old holder of va: %v", err)
+	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if err != nil || !listedAs(resp, "node-b", "volume va: stale report (reads level 0)") {
+		t.Fatalf("finalize with a silent old holder of va: %+v %v, want finalized listing node-b's stale report", resp, err)
 	}
-	r.m.format.v.Store(1)
 	if why := r.m.formatTooOld("node-b"); why == "" {
 		t.Fatal("level 1: node-b takes new work while its silent old process still holds va")
 	}
@@ -541,7 +551,7 @@ func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 // A heartbeat that reports several volumes records the level for each: an
 // old process reporting [va, vb] is kept for vb, still placed on its
 // server, after va stops being served and the report ages past the
-// window.
+// window: the grant for vb is refused; the finalize lists the stale report.
 func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	now := time.Now()
@@ -565,9 +575,14 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vc", 1); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "volume vb reads level 0") {
-		t.Fatalf("finalize with the old process still holding vb (its second slot): %v", err)
+	r.m.format.v.Store(1)
+	if why := r.m.grantTooOld("node-b", "vb"); !strings.Contains(why, "binary_too_old") {
+		t.Fatalf("level 1: the grant for vb, held by the silent old process: %q, want binary_too_old", why)
+	}
+	r.m.format.v.Store(0)
+	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if err != nil || !listedAs(resp, "node-b", "volume vb: stale report (reads level 0)") {
+		t.Fatalf("finalize with the old process's stale report for vb: %+v %v, want finalized listing it", resp, err)
 	}
 }
 
@@ -577,8 +592,10 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 // mid-lease, on an old binary, serves nothing until the line is re-issued for
 // its new incarnation, and that re-issue is refused at the publication
 // boundary (binary_too_old) on the new process's own report: the line keeps
-// naming the dead process. The control restarts on a binary that reads the
-// level and gets the line re-issued for it.
+// naming the dead process, though a sibling process on the same server keeps
+// reporting level 1 (the grant reads p2's own report, never p1's or a
+// sibling's). The control restarts on a binary that reads the level and gets
+// the line re-issued for it.
 func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
 	for _, old := range []bool{true, false} {
 		t.Run(map[bool]string{true: "old-binary", false: "control"}[old], func(t *testing.T) {
@@ -623,6 +640,10 @@ func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
 				t.Helper()
 				if _, err := r.obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
 					Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Incarnation: inc, Reachable: true, Eligible: true}}}); err != nil {
+					t.Fatal(err)
+				}
+				// A sibling process on node-b, serving another volume, reads level 1.
+				if err := r.fgProcessHeartbeat("node-b", "sibling", "w", 1); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -83,6 +83,17 @@ func (r *readsLevels) entry(server, volume string, served map[string]bool) (uint
 	return e.level, ok
 }
 
+// report is entry plus whether the report is fresh (within the window). A
+// kept entry of a served volume whose process has been silent past the
+// window is live for the grant and placement checks but stale: the finalize
+// lists it rather than blocking on it.
+func (r *readsLevels) report(server, volume string, served map[string]bool) (level uint32, ok, fresh bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.liveLocked(server, served)[volume]
+	return e.level, ok, ok && !e.seen.Before(r.now().Add(-r.window))
+}
+
 // of is the lowest level of server's live entries, and whether it has any.
 func (r *readsLevels) of(server string, served map[string]bool) (uint32, bool) {
 	r.mu.Lock()
@@ -341,11 +352,12 @@ func (h *Host) formatTooOldReason(server string) string {
 }
 
 // finalizeCheck judges the finalize at level. Only a process that holds work
-// and reports a lower level blocks it (blocking: "volume v reads level 0").
-// Every host it cannot confirm is listed, not blocking (unconfirmed): a held
-// volume with no live report, a host with no live report at all, an old
-// process that holds no volume. Safety stays with the grant gate, which
-// refuses an old binary at grant. Both lists are sorted by server.
+// and freshly reports a lower level blocks it (blocking: "volume v reads
+// level 0"). Every host it cannot confirm is listed, not blocking
+// (unconfirmed): a held volume with no report or only a stale one, a host
+// with no live report at all, an old process that holds no volume. Safety
+// stays with the grant gate, which refuses an old binary at grant and still
+// reads a stale kept entry. Both lists are sorted by server.
 func (h *Host) finalizeCheck(level uint32) (blocking, unconfirmed []hostBelow) {
 	candidates := map[string]bool{}
 	for _, s := range h.reads.servers() {
@@ -384,9 +396,11 @@ func (h *Host) finalizeCheck(level uint32) (blocking, unconfirmed []hostBelow) {
 		}
 		var block, note []string
 		for _, v := range vols {
-			switch reads, ok := h.reads.entry(s, v, served); {
+			switch reads, ok, fresh := h.reads.report(s, v, served); {
 			case !ok:
 				note = append(note, fmt.Sprintf("volume %s: no report", v))
+			case !fresh:
+				note = append(note, fmt.Sprintf("volume %s: stale report (reads level %d)", v, reads))
 			case reads < level:
 				block = append(block, fmt.Sprintf("volume %s reads level %d", v, reads))
 			}

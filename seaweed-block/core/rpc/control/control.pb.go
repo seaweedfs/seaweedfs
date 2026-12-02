@@ -151,8 +151,8 @@ type FinalizeFormatResponse struct {
 	FormatLevel uint32 `protobuf:"varint,1,opt,name=format_level,json=formatLevel,proto3" json:"format_level,omitempty"`
 	Already     bool   `protobuf:"varint,2,opt,name=already,proto3" json:"already,omitempty"` // the cluster was already at this level: nothing written
 	// Hosts the finalize could not confirm and did not block on: a held
-	// volume with no live report, a host with no report, an old process that
-	// holds no volume. The grant gate refuses an old binary at grant.
+	// volume with no report or a stale one, a host with no report, an old
+	// process that holds no volume. The grant gate refuses an old binary at grant.
 	Unconfirmed []*FormatHostNote `protobuf:"bytes,3,rep,name=unconfirmed,proto3" json:"unconfirmed,omitempty"`
 }
 

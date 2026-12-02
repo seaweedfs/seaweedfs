@@ -122,7 +122,7 @@ service LifecycleService {
     // FinalizeFormat raises the cluster's format level to 1 (the v1.1
     // format), durably and one-way: a v1.0.x master refuses the store from
     // then on, and holders may upgrade. Refused (FAILED_PRECONDITION, reason
-    // FORMAT_HOSTS_TOO_OLD) only while a live report of a process that holds
+    // FORMAT_HOSTS_TOO_OLD) only while a fresh report of a process that holds
     // a volume reads below level 1; the refusal names each one. Hosts it
     // cannot confirm are answered in unconfirmed and do not block.
     // At level 1 it succeeds without writing.
@@ -148,8 +148,8 @@ message FinalizeFormatResponse {
     uint32 format_level = 1;
     bool already = 2; // the cluster was already at this level: nothing written
     // Hosts the finalize could not confirm and did not block on: a held
-    // volume with no live report, a host with no report, an old process that
-    // holds no volume. The grant gate refuses an old binary at grant.
+    // volume with no report or a stale one, a host with no report, an old
+    // process that holds no volume. The grant gate refuses an old binary at grant.
     repeated FormatHostNote unconfirmed = 3;
 }
 
