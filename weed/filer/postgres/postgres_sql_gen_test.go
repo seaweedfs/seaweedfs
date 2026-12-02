@@ -1,6 +1,9 @@
 package postgres
 
 import (
+	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -108,4 +111,70 @@ func listQueries(gen *SqlGenPostgres) []string {
 	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
 	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10)
 	return []string{exclusive, inclusive}
+}
+
+func TestStatementArguments(t *testing.T) {
+	key := abstract_sql.EntryRowKey("/dir", "name")
+	other := abstract_sql.EntryRowKey("/other", "file")
+	meta := []byte("meta")
+	column := map[string]interface{}{"dirhash": key.DirHash, "name": key.Name, "directory": key.Directory, "meta": meta}
+	plain, upsert := &SqlGenPostgres{}, &SqlGenPostgres{UpsertQueryTemplate: DefaultUpsertQuery}
+	type statement struct {
+		sql  string
+		args []interface{}
+	}
+	stmt := func(sql string, args []interface{}) statement { return statement{sql, args} }
+	for name, tc := range map[string]struct {
+		got  statement
+		want []interface{}
+	}{
+		"insert":          {stmt(plain.GetSqlInsert("t", key, meta)), []interface{}{key.DirHash, "name", "/dir", meta}},
+		"upsert":          {stmt(upsert.GetSqlInsert("t", key, meta)), []interface{}{key.DirHash, "name", "/dir", meta}},
+		"update":          {stmt(plain.GetSqlUpdate("t", key, meta)), []interface{}{key.DirHash, "name", "/dir", meta}},
+		"find":            {stmt(plain.GetSqlFind("t", key)), []interface{}{key.DirHash, "name", "/dir"}},
+		"find batch":      {stmt(plain.GetSqlFindBatch("t", []abstract_sql.RowKey{key, other})), []interface{}{key.DirHash, "name", "/dir", other.DirHash, "file", "/other"}},
+		"delete":          {stmt(plain.GetSqlDelete("t", key)), []interface{}{key.DirHash, "name", "/dir"}},
+		"delete children": {stmt(plain.GetSqlDeleteFolderChildren("t", "/dir")), []interface{}{key.DirHash, "/dir"}},
+		"list exclusive":  {stmt(plain.GetSqlListExclusive("t", "/dir", "start", "p%", 10)), []interface{}{key.DirHash, "start", "/dir", "p%", int64(10)}},
+		"list inclusive":  {stmt(plain.GetSqlListInclusive("t", "/dir", "start", "p%", 10)), []interface{}{key.DirHash, "start", "/dir", "p%", int64(10)}},
+		"scan page":       {stmt(plain.GetSqlScanPage("t", key, 10)), []interface{}{key.DirHash, "name", 10}},
+	} {
+		if !reflect.DeepEqual(tc.got.args, tc.want) {
+			t.Errorf("%s: args %v, want %v", name, tc.got.args, tc.want)
+		}
+		used := map[int]bool{}
+		for _, m := range regexp.MustCompile(`\$(\d+)`).FindAllStringSubmatch(tc.got.sql, -1) {
+			n, _ := strconv.Atoi(m[1])
+			used[n] = true
+		}
+		for n := 1; n <= len(tc.got.args); n++ {
+			if !used[n] {
+				t.Errorf("%s: $%d unused in %s", name, n, tc.got.sql)
+			}
+		}
+		if len(used) != len(tc.got.args) {
+			t.Errorf("%s: %d placeholders for %d args in %s", name, len(used), len(tc.got.args), tc.got.sql)
+		}
+		if name == "find batch" {
+			continue
+		}
+		for _, m := range regexp.MustCompile(`(\w+)\s*=\s*\$(\d+)`).FindAllStringSubmatch(tc.got.sql, -1) {
+			n, _ := strconv.Atoi(m[2])
+			if want, ok := column[m[1]]; ok && n <= len(tc.got.args) && !reflect.DeepEqual(tc.got.args[n-1], want) {
+				t.Errorf("%s: %s bound to %v, want %v", name, m[1], tc.got.args[n-1], want)
+			}
+		}
+	}
+}
+
+func TestStatementsEscapeTheTableName(t *testing.T) {
+	gen := &SqlGenPostgres{UpsertQueryTemplate: DefaultUpsertQuery, CreateTableSqlTemplate: DefaultCreateTableQuery}
+	key := abstract_sql.EntryRowKey("/", "x")
+	insert, _ := gen.GetSqlInsert(`a"b`, key, nil)
+	find, _ := gen.GetSqlFind(`a"b`, key)
+	for _, statement := range []string{insert, find, gen.GetSqlCreateTable(`a"b`)} {
+		if !strings.Contains(statement, `"a""b"`) {
+			t.Fatalf("table name not escaped: %s", statement)
+		}
+	}
 }
