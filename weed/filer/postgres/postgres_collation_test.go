@@ -47,3 +47,27 @@ func TestConfigureListOrderingForcesBinaryOnLocalePostgres(t *testing.T) {
 		t.Fatalf("unmet expectations: %v", err)
 	}
 }
+
+func TestConfigureListOrderingChecksEveryOrderedColumn(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectQuery("SELECT version\\(\\)").WillReturnRows(
+		sqlmock.NewRows([]string{"version"}).AddRow("PostgreSQL 16.2 on x86_64-pc-linux-gnu"))
+	mock.ExpectQuery("datcollate").WithArgs("filemeta", "name").WillReturnRows(
+		sqlmock.NewRows([]string{"collation_name", "datcollate"}).AddRow("C", "en_US.UTF-8"))
+	mock.ExpectQuery("datcollate").WithArgs("filemeta", "path").WillReturnRows(
+		sqlmock.NewRows([]string{"collation_name", "datcollate"}).AddRow(nil, "en_US.UTF-8"))
+
+	gen := &SqlGenPostgres{}
+	ConfigureListOrdering(db, gen, "name", "path")
+	if !gen.ForceBinaryCollation {
+		t.Fatal("a locale-aware path column must force byte ordering")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}

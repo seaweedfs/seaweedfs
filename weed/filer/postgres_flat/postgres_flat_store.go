@@ -80,7 +80,7 @@ func (store *PostgresFlatStore) initialize(createTable, upsertQuery string, enab
 		return err
 	}
 
-	postgres.ConfigureListOrdering(store.DB, &gen.SqlGenPostgres)
+	postgres.ConfigureListOrdering(store.DB, &gen.SqlGenPostgres, "name", "path")
 
 	return nil
 }

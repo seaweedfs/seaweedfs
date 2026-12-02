@@ -103,3 +103,14 @@ func TestRefusesAMissingTableWithoutDDL(t *testing.T) {
 	}
 	store.Shutdown()
 }
+
+func TestLocalePathColumnListsInByteOrder(t *testing.T) {
+	store := &PostgresFlatStore{}
+	createTable := `CREATE TABLE IF NOT EXISTS "%s" (path TEXT PRIMARY KEY, directory TEXT COLLATE "C" NOT NULL, name TEXT COLLATE "C" NOT NULL, meta bytea, UNIQUE (directory, name))`
+	conn := postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t), MaxIdle: 10, MaxLifetimeSeconds: 60}
+	if err := store.initialize(createTable, "", true, conn); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Shutdown)
+	store_test.TestFilerStoreConformance(t, store)
+}
