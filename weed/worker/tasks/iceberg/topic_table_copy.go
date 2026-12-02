@@ -24,8 +24,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
-// topicTableFileBytes bounds the rows one data file holds.
-const topicTableFileBytes = 128 << 20
+var (
+	// topicTableFileBytes bounds the rows one data file holds.
+	topicTableFileBytes int64 = 128 << 20
+	// topicTableRunBytes bounds what one run writes, so a long history is
+	// committed in steps that each finish well within the job's timeout.
+	topicTableRunBytes int64 = 4 << 30
+)
 
 // errTopicTableDetached stops a copy whose topic no longer names its table.
 var errTopicTableDetached = errors.New("topic no longer names the table")
@@ -121,6 +126,9 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	planned := map[string]topicTableRange{}
 	var rows int64
 	for _, p := range partitions {
+		if w.written >= topicTableRunBytes {
+			break
+		}
 		sealed, err := topictable.ReadSealed(ctx, client, t, p)
 		if err != nil {
 			return nil, err
@@ -129,12 +137,12 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		if sealed.End <= start {
 			continue
 		}
-		n, err := w.copyPartition(ctx, sealed, start)
+		n, end, err := w.copyPartition(ctx, sealed, start)
 		if err != nil {
 			return nil, fmt.Errorf("copy %s from offset %d: %w", sealed.Name, start, err)
 		}
 		rows += n
-		planned[sealed.Name] = topicTableRange{start: start, end: sealed.End}
+		planned[sealed.Name] = topicTableRange{start: start, end: end}
 	}
 	if len(planned) == 0 {
 		done = true
@@ -168,14 +176,17 @@ type topicTableWriter struct {
 	sortOrderID int
 	schemaless  bool
 	files       []topicTableFile
+	written     int64
 }
 
 // copyPartition writes the rows of sealed's offsets from start as data files,
 // each one partition value and one contiguous offset range, in offset order.
-func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable.Sealed, start int64) (int64, error) {
+// It stops early once the run has written topicTableRunBytes, and returns the
+// first offset its files do not cover.
+func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable.Sealed, start int64) (int64, int64, error) {
 	rows, err := topictable.NewRows(w.schema, w.schemaless)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer rows.Release()
 
@@ -198,6 +209,7 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 		}
 		file := topicTableFile{partition: sealed.Name, dir: dir, name: name}
 		w.files = append(w.files, file)
+		w.written += int64(len(data))
 		builder, err := iceberg.NewDataFileBuilder(w.spec, iceberg.EntryContentData,
 			absoluteIcebergPath(w.bucket, w.dataPath, "data", sealed.Name, name), iceberg.ParquetFile,
 			filePartition, nil, nil, count, int64(len(data)))
@@ -215,7 +227,7 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 		return nil
 	}
 
-	next := start
+	next, end := start, sealed.End
 	read := logstore.GenMergedReadFunc(singleFilerClient{w.client}, w.t, sealed.Partition)
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		if entry.Offset >= sealed.End {
@@ -238,6 +250,10 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 			if err := flush(); err != nil {
 				return false, err
 			}
+			if w.written >= topicTableRunBytes {
+				end = entry.Offset
+				return true, nil
+			}
 		}
 		if rows.Len() == 0 {
 			fileKey, filePartition, minOffset = key, partition, entry.Offset
@@ -249,9 +265,9 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 		return false, nil
 	})
 	if err != nil {
-		return total, err
+		return total, 0, err
 	}
-	return total, flush()
+	return total, end, flush()
 }
 
 // topicTablePartition is the partition value of entry's row under spec, and

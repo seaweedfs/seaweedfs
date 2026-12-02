@@ -622,6 +622,39 @@ func TestTopicTableCopiesASealedGenerationCompletely(t *testing.T) {
 	}
 }
 
+func TestTopicTableCopiesALongHistoryInSteps(t *testing.T) {
+	fileBytes, runBytes := topicTableFileBytes, topicTableRunBytes
+	t.Cleanup(func() { topicTableFileBytes, topicTableRunBytes = fileBytes, runBytes })
+	// every row is its own file, and a run stops after its first file
+	topicTableFileBytes, topicTableRunBytes = 1, 1
+
+	f := newTopicTableFixture(t, nil)
+	a, b := partitionOf(gen2, 0, 2048), partitionOf(gen2, 2048, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, a, ts, entries(0, 3, ts)...)
+	f.writeLog(t, a, ts, entries(3, 4, ts)...)
+	f.writeLog(t, b, ts, entries(0, 2, ts)...)
+	f.writeLog(t, b, ts, entries(2, 3, ts)...)
+	nameA, nameB := topictable.PartitionName(f.topic, a), topictable.PartitionName(f.topic, b)
+
+	wantOffsets := []map[string]int64{
+		{nameA: 1}, {nameA: 2}, {nameA: 3}, {nameA: 3, nameB: 1}, {nameA: 3, nameB: 2},
+	}
+	for i, want := range wantOffsets {
+		result := f.copy(t)
+		if !result.committed || result.files != 1 {
+			t.Fatalf("run %d: %+v, want one file committed", i, result)
+		}
+		if got := f.committedOffsets(t); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("run %d: offsets %v, want %v", i, got, want)
+		}
+	}
+	if result := f.copy(t); result.committed {
+		t.Fatalf("run after the history was copied committed %+v", result)
+	}
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{nameA: offsetsFrom(0, 3), nameB: offsetsFrom(0, 2)})
+}
+
 func TestTopicTableRerunAfterACrashBeforeCommit(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)
@@ -637,7 +670,7 @@ func TestTopicTableRerunAfterACrashBeforeCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := crashed.copyPartition(context.Background(), sealed, 0); err != nil {
+	if _, _, err := crashed.copyPartition(context.Background(), sealed, 0); err != nil {
 		t.Fatal(err)
 	}
 	orphan := crashed.files[0]
