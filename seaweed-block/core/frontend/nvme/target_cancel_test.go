@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -53,7 +54,12 @@ func (l *cancelTestListener) Accept() (net.Conn, error) {
 func (l *cancelTestListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
 func (l *cancelTestListener) Addr() net.Addr { return &net.TCPAddr{} }
 
-func pendingReadinessTarget(t *testing.T) (*nvme.Target, context.CancelFunc) {
+type pendingOpenWitness struct {
+	ctx      chan context.Context
+	returned chan error
+}
+
+func pendingReadinessTarget(t *testing.T) (*nvme.Target, context.CancelFunc, pendingOpenWitness) {
 	t.Helper()
 	view := pendingOpenView{observed: make(chan struct{}, 1)}
 	provider, err := durable.NewDurableProvider(durable.ProviderConfig{
@@ -67,12 +73,16 @@ func pendingReadinessTarget(t *testing.T) (*nvme.Target, context.CancelFunc) {
 	// Only failure cleanup may release the wait independently of the target.
 	abort, release := context.WithCancel(context.Background())
 
+	witness := pendingOpenWitness{ctx: make(chan context.Context, 1), returned: make(chan error, 1)}
 	wrapped := cancelProviderFunc(func(ctx context.Context, volume string) (frontend.Backend, error) {
+		witness.ctx <- ctx
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		stop := context.AfterFunc(abort, cancel)
 		defer stop()
-		return provider.Open(ctx, volume)
+		backend, err := provider.Open(ctx, volume)
+		witness.returned <- err
+		return backend, err
 	})
 	listener := &cancelTestListener{conns: make(chan net.Conn), done: make(chan struct{})}
 	target := nvme.NewTarget(nvme.TargetConfig{
@@ -87,12 +97,13 @@ func pendingReadinessTarget(t *testing.T) (*nvme.Target, context.CancelFunc) {
 	listener.conns <- server
 	<-view.observed // The real DurableProvider is inside its readiness wait.
 	t.Cleanup(func() { release(); _ = client.Close(); _ = target.Close(); _ = provider.Close() })
-	return target, release
+	return target, release, witness
 }
 
 func TestTargetCloseCancelsPendingProviderReadiness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		target, release := pendingReadinessTarget(t)
+		target, release, witness := pendingReadinessTarget(t)
+		openCtx := <-witness.ctx
 		closed := make(chan error, 1)
 		go func() { closed <- target.Close() }()
 		synctest.Wait()
@@ -100,6 +111,17 @@ func TestTargetCloseCancelsPendingProviderReadiness(t *testing.T) {
 		case err := <-closed:
 			if err != nil {
 				t.Fatal(err)
+			}
+			if err := openCtx.Err(); !errors.Is(err, context.Canceled) {
+				t.Errorf("target-supplied Open context: %v; want cancellation", err)
+			}
+			select {
+			case err := <-witness.returned:
+				if !errors.Is(err, frontend.ErrNotReady) {
+					t.Errorf("Open settled with %v; want not-ready from the cancelled wait", err)
+				}
+			default:
+				t.Error("target Close returned before Open settled")
 			}
 		default:
 			t.Error("target Close waits for provider readiness instead of cancelling it")
@@ -114,7 +136,7 @@ func TestTargetCloseCancelsPendingProviderReadiness(t *testing.T) {
 // help the target finish. This is a component process, not a blockvolume replay.
 func TestNVMeReadinessCancelProcess(t *testing.T) {
 	if os.Getenv("SWBLOCK_NVME_CANCEL_HELPER") == "1" {
-		target, _ := pendingReadinessTarget(t)
+		target, _, _ := pendingReadinessTarget(t)
 		fmt.Println("provider-readiness-wait")
 		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 			t.Fatal(err)
