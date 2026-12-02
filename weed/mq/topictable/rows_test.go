@@ -177,3 +177,51 @@ func TestRowsOfASchemalessTopic(t *testing.T) {
 		t.Fatalf("_value %q, want the message as published", got)
 	}
 }
+
+// A schematized topic's message its record type cannot hold keeps its row,
+// with null record columns and its bytes in _value; a decoded one leaves
+// _value null.
+func TestRowsKeepAMessageTheRecordTypeCannotHold(t *testing.T) {
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{
+		scalarField("id", schema_pb.ScalarType_INT32, true),
+		scalarField("name", schema_pb.ScalarType_STRING, false),
+	}}
+	rows, err := NewRows(mustSchema(t, recordType), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+	foreign, _ := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"other": {Kind: &schema_pb.Value_Int32Value{Int32Value: 1}}}})
+	mistyped, _ := proto.Marshal(&schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"id": {Kind: &schema_pb.Value_StringValue{StringValue: "seven"}}}})
+	unknown := []byte{0x58, 0x01} // field 11, a varint a RecordValue does not have
+	cases := []struct {
+		entry *filer_pb.LogEntry
+		raw   bool
+	}{
+		{recordEntry(t, 0, 1, "k", map[string]*schema_pb.Value{"id": {Kind: &schema_pb.Value_Int32Value{Int32Value: 7}}}), false},
+		{&filer_pb.LogEntry{Offset: 1, TsNs: 1, Key: []byte("tombstone")}, true},
+		{&filer_pb.LogEntry{Offset: 2, TsNs: 1, Key: []byte("k"), Data: []byte(`{"id": 7}`)}, true},
+		{&filer_pb.LogEntry{Offset: 3, TsNs: 1, Key: []byte("k"), Data: foreign}, true},
+		{&filer_pb.LogEntry{Offset: 4, TsNs: 1, Key: []byte("k"), Data: mistyped}, true},
+		{&filer_pb.LogEntry{Offset: 5, TsNs: 1, Key: []byte("k"), Data: unknown}, true},
+	}
+	for _, c := range cases {
+		if err := rows.Append("p", c.entry); err != nil {
+			t.Fatalf("offset %d: %v", c.entry.Offset, err)
+		}
+	}
+	data, err := rows.WriteParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := readBack(t, data)
+	values, ids := column(t, tbl, ValueColumn).(*array.Binary), column(t, tbl, "id").(*array.Int32)
+	for i, c := range cases {
+		switch {
+		case !c.raw && (!values.IsNull(i) || ids.Value(i) != 7):
+			t.Errorf("offset %d decoded: _value null=%v id %v", c.entry.Offset, values.IsNull(i), ids.Value(i))
+		case c.raw && (values.IsNull(i) || !bytes.Equal(values.Value(i), c.entry.Data) || !ids.IsNull(i)):
+			t.Errorf("offset %d kept raw: _value %q null=%v, id null=%v", c.entry.Offset, values.Value(i), values.IsNull(i), ids.IsNull(i))
+		}
+	}
+}

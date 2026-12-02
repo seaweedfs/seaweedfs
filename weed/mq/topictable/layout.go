@@ -25,7 +25,7 @@ const (
 	TsNsColumn      = "_ts_ns"
 	TsColumn        = "_ts" // _ts_ns as a timestamp, for day partitioning
 	KeyColumn       = "_key"
-	ValueColumn     = "_value" // the whole message of a schemaless topic
+	ValueColumn     = "_value" // the whole message, when the record type cannot hold it
 )
 
 // TsDayField is the partition field day(_ts).
@@ -61,10 +61,11 @@ func SameTable(a, b *mq_pb.TopicTable) bool {
 }
 
 // Schema maps a topic's record type to the table's columns: the system
-// columns, then the record's fields, each optional whatever is_required says,
-// or _value for a schemaless topic (a nil record type). Field ids are numbered
-// fresh from 1; the table renumbers them on create and they are matched by
-// name after that.
+// columns, then the record's fields, each optional whatever is_required says.
+// _value holds the whole message of a schemaless topic (a nil record type),
+// and of a schematized one whose value is empty or not a record of its type.
+// Field ids are numbered fresh from 1; the table renumbers them on create and
+// they are matched by name after that.
 func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 	fields := []iceberg.NestedField{
 		{Name: PartitionColumn, Type: iceberg.PrimitiveTypes.String, Required: true},
@@ -72,10 +73,9 @@ func Schema(recordType *schema_pb.RecordType) (*iceberg.Schema, error) {
 		{Name: TsNsColumn, Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		{Name: TsColumn, Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
 		{Name: KeyColumn, Type: iceberg.PrimitiveTypes.Binary},
+		{Name: ValueColumn, Type: iceberg.PrimitiveTypes.Binary},
 	}
-	if recordType == nil {
-		fields = append(fields, iceberg.NestedField{Name: ValueColumn, Type: iceberg.PrimitiveTypes.Binary})
-	} else {
+	if recordType != nil {
 		for _, field := range recordType.Fields {
 			if isReservedName(field.Name) {
 				return nil, fmt.Errorf("field %s: name is reserved for a system column or partition field", field.Name)

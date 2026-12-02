@@ -47,6 +47,7 @@ func TestSystemColumnsLeadEverySchema(t *testing.T) {
 			{TsNsColumn, iceberg.PrimitiveTypes.Int64, true},
 			{TsColumn, iceberg.PrimitiveTypes.TimestampTz, true},
 			{KeyColumn, iceberg.PrimitiveTypes.Binary, false},
+			{ValueColumn, iceberg.PrimitiveTypes.Binary, false},
 		}
 		fields := s.Fields()
 		for i, w := range want {
@@ -245,11 +246,14 @@ func TestCheckSchema(t *testing.T) {
 	for name, rt := range map[string]*schema_pb.RecordType{
 		"added field":  {Fields: append(base.Fields[:2:2], scalarField("extra", schema_pb.ScalarType_INT32, false))},
 		"changed type": {Fields: []*schema_pb.Field{scalarField("id", schema_pb.ScalarType_INT32, true), base.Fields[1]}},
-		"schemaless":   nil,
 	} {
 		if err := CheckSchema(tableSchema, mustSchema(t, rt)); err == nil {
 			t.Errorf("%s: compatible", name)
 		}
+	}
+	// a schemaless topic keeps every message in _value and leaves the record columns null
+	if err := CheckSchema(tableSchema, mustSchema(t, nil)); err != nil {
+		t.Fatalf("schemaless topic: %v", err)
 	}
 	// a column the topic no longer has is optional, as every record column is
 	if err := CheckSchema(tableSchema, mustSchema(t, &schema_pb.RecordType{Fields: base.Fields[1:]})); err != nil {

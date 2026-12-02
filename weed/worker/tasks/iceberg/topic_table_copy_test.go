@@ -492,6 +492,57 @@ func TestTopicTableCopiesASchematizedTopicsRecords(t *testing.T) {
 	}
 }
 
+// A schematized topic's tombstone, a value that is not its record and a
+// record missing a required field are copied like any message: the run does
+// not stop on them, since the table is the topic's only copy once logs go.
+func TestTopicTableCopiesWhatTheRecordTypeCannotHold(t *testing.T) {
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{
+		{Name: "user", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_STRING}}, IsRequired: true},
+		{Name: "amount", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_INT64}}},
+	}}
+	f := newTopicTableFixture(t, recordType)
+	p := partitionOf(gen2, 0, 4096)
+	name := topictable.PartitionName(f.topic, p)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	record := func(offset int64, fields map[string]*schema_pb.Value) *filer_pb.LogEntry {
+		data, _ := proto.Marshal(&schema_pb.RecordValue{Fields: fields})
+		return &filer_pb.LogEntry{Offset: offset, TsNs: ts.UnixNano(), Key: []byte(fmt.Sprintf("k%d", offset)), Data: data}
+	}
+	f.writeLog(t, p, ts,
+		record(0, map[string]*schema_pb.Value{"user": {Kind: &schema_pb.Value_StringValue{StringValue: "ann"}}}),
+		&filer_pb.LogEntry{Offset: 1, TsNs: ts.UnixNano(), Key: []byte("k1")}, // a tombstone
+		&filer_pb.LogEntry{Offset: 2, TsNs: ts.UnixNano(), Key: []byte("k2"), Data: []byte(`{"user":"bob"}`)},
+		record(3, map[string]*schema_pb.Value{"amount": {Kind: &schema_pb.Value_Int64Value{Int64Value: 30}}}),
+	)
+	f.writeLog(t, p, ts, record(4, map[string]*schema_pb.Value{"user": {Kind: &schema_pb.Value_StringValue{StringValue: "cy"}}}))
+
+	result, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	if err != nil || !result.committed || result.rows != 4 {
+		t.Fatalf("copy: %+v %v, want all 4 messages", result, err)
+	}
+	f.copy(t)
+	rows := f.allRows(t)
+	assertEachOffsetOnce(t, rows, map[string][]int64{name: {0, 1, 2, 3}})
+	byOffset := map[int64]tableRow{}
+	for _, row := range rows {
+		byOffset[row.offset] = row
+	}
+	for _, offset := range []int64{0, 3} {
+		if !byOffset[offset].valueNull {
+			t.Errorf("decoded message at %d has _value %q", offset, byOffset[offset].value)
+		}
+	}
+	if row := byOffset[1]; row.valueNull || len(row.value) != 0 {
+		t.Errorf("tombstone: %+v, want an empty _value", row)
+	}
+	if row := byOffset[2]; string(row.value) != `{"user":"bob"}` {
+		t.Errorf("undecodable value: %+v, want its bytes in _value", row)
+	}
+	if got := f.committedOffsets(t); got[name] != 4 {
+		t.Fatalf("offsets %v", got)
+	}
+}
+
 func TestTopicTableSplitsFilesByPartitionAndDay(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	a, b := partitionOf(gen2, 0, 2048), partitionOf(gen2, 2048, 4096)
