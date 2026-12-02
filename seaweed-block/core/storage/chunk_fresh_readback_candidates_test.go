@@ -229,7 +229,7 @@ func TestACleanFillRecordEndsWithItsHeadRef(t *testing.T) {
 	ref.Key += "-replaced"
 	ref.SHA256[0] ^= 0xFF
 	h.Chunks[idx] = ref
-	l.head = h
+	l.setHeadLocked(h)
 	l.stMu.Unlock()
 	if !l.captureCandidates()[idx] {
 		t.Fatal("a chunk whose HEAD ref changed after its fill is not a candidate")

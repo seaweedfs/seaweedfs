@@ -310,7 +310,7 @@ func (r *staleHydrationRemote) Get(ctx context.Context, key string) ([]byte, err
 func TestChunkHydration_NewGenerationDoesNotJoinStaleGet(t *testing.T) {
 	s, layer, remote, registered := hydrationFixture(t, 2, 64)
 	layer.stMu.Lock()
-	oldRef, newRef := layer.head.Chunks[2], layer.head.Chunks[3]
+	oldRef, newRef := layer.headChunk(2), layer.headChunk(3)
 	layer.stMu.Unlock()
 	r := &staleHydrationRemote{fakeChunkRemote: remote, oldKey: oldRef.Key, entered: make(chan struct{}), release: make(chan struct{})}
 	layer.remote = r
@@ -327,7 +327,7 @@ func TestChunkHydration_NewGenerationDoesNotJoinStaleGet(t *testing.T) {
 		t.Fatal("old Get not entered")
 	}
 	layer.stMu.Lock()
-	layer.head.Chunks[2] = newRef
+	setHeadChunkForTest(layer, 2, newRef)
 	layer.absentGen[2]++
 	layer.stMu.Unlock()
 	newer := startHydrationRead(t, s, ctx, 8)
@@ -350,7 +350,7 @@ func TestChunkHydration_NewGenerationDoesNotJoinStaleGet(t *testing.T) {
 func TestChunkHydration_StaleCompletionKeepsReplacement(t *testing.T) {
 	s, layer, remote, registered := hydrationFixture(t, 2, 64)
 	layer.stMu.Lock()
-	oldRef, newRef := layer.head.Chunks[2], layer.head.Chunks[3]
+	oldRef, newRef := layer.headChunk(2), layer.headChunk(3)
 	layer.stMu.Unlock()
 	r := &staleHydrationRemote{fakeChunkRemote: remote, oldKey: oldRef.Key, entered: make(chan struct{}), release: make(chan struct{}), newEntered: make(chan struct{}, 1), newRelease: make(chan struct{})}
 	layer.remote = r
@@ -368,7 +368,7 @@ func TestChunkHydration_StaleCompletionKeepsReplacement(t *testing.T) {
 		t.Fatal("old Get not entered")
 	}
 	layer.stMu.Lock()
-	layer.head.Chunks[2] = newRef
+	setHeadChunkForTest(layer, 2, newRef)
 	layer.absentGen[2]++
 	layer.stMu.Unlock()
 	newer := startHydrationRead(t, s, ctx, 8)
