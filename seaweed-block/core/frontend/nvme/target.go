@@ -244,6 +244,9 @@ func (t *Target) handleConn(conn net.Conn) {
 	go func() {
 		select {
 		case <-t.closed:
+			// Open can still be waiting for provider readiness before a session
+			// starts. Closing the socket alone cannot wake that wait.
+			cancel()
 			_ = conn.Close()
 		case <-ctx.Done():
 		}
