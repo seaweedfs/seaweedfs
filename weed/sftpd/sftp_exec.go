@@ -115,7 +115,9 @@ func (fs *SftpServer) execCommand(ctx context.Context, out io.Writer, command st
 	case "sha1sum":
 		return fs.hashsum(ctx, out, "sha1", shellUnEscape(args))
 	case "df":
-		args = strings.TrimLeft(strings.TrimPrefix(args, "-k"), " ")
+		if args == "-k" || strings.HasPrefix(args, "-k ") {
+			args = strings.TrimLeft(args[2:], " ")
+		}
 		return fs.df(ctx, out, shellUnEscape(args))
 	default:
 		return fmt.Errorf("%s: command not supported", name)

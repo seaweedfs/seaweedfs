@@ -110,6 +110,7 @@ func TestExecCommandsRefused(t *testing.T) {
 		"cat /a\\ b":              "an unsupported command",
 		"md5sum /a\\ b; rm -rf /": "a path that does not exist (no shell)",
 		"df -k /missing":          "a missing path",
+		"df -kdir":                "an option glued to a path",
 	} {
 		var out bytes.Buffer
 		if err := fs.execCommand(context.Background(), &out, command); err == nil {
