@@ -14,25 +14,33 @@ import (
 // they are the ones a crash takes.
 func TestVolumeFsckReportsChunksNewerThanCutoff(t *testing.T) {
 	now := time.Now()
-	chunk := func(fileKey uint64, age time.Duration) *filer_pb.FileChunk {
-		return &filer_pb.FileChunk{Size: 1, ModifiedTsNs: now.Add(-age).UnixNano(), Fid: &filer_pb.FileId{VolumeId: 7, FileKey: fileKey, Cookie: 1}}
+	chunk := func(volumeId uint32, fileKey uint64, age time.Duration) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{Size: 1, ModifiedTsNs: now.Add(-age).UnixNano(), Fid: &filer_pb.FileId{VolumeId: volumeId, FileKey: fileKey, Cookie: 1}}
 	}
 	directory := &filer_pb.Entry{IsDirectory: true}
 	stub := &stubFilerServer{entries: map[string]*filer_pb.Entry{
 		"/":       directory,
-		"/old":    {Chunks: []*filer_pb.FileChunk{chunk(11, 10*time.Hour)}},
-		"/recent": {Chunks: []*filer_pb.FileChunk{chunk(22, time.Minute), chunk(33, 2*time.Minute)}},
+		"/old":    {Chunks: []*filer_pb.FileChunk{chunk(7, 11, 10*time.Hour)}},
+		"/recent": {Chunks: []*filer_pb.FileChunk{chunk(7, 22, time.Minute), chunk(7, 33, 2*time.Minute)}},
+		// volume 8 is listed by the master but not part of the run, volume 9 is
+		// not listed at all
+		"/elsewhere": {Chunks: []*filer_pb.FileChunk{chunk(8, 44, time.Minute)}},
+		"/unlisted":  {Chunks: []*filer_pb.FileChunk{chunk(9, 55, time.Minute)}},
 	}}
 	env := startStubFiler(t, stub)
 
 	const cutoffTimeAgo = 5 * time.Hour
 	for _, tc := range []struct {
 		name           string
+		volumeIds      map[uint32]bool
 		cutoffFromAtNs int64
 		wantSkipped    int64
 		wantReport     string
 	}{
-		{name: "the default cutoff", cutoffFromAtNs: now.Add(-cutoffTimeAgo).UnixNano(), wantSkipped: 2,
+		// the two of volume 7, and the one whose volume would be reported as not found
+		{name: "the default cutoff", cutoffFromAtNs: now.Add(-cutoffTimeAgo).UnixNano(), wantSkipped: 3,
+			wantReport: "3 chunks written in the last 5h0m0s were not checked"},
+		{name: "the default cutoff with -volumeId", volumeIds: map[uint32]bool{7: true}, cutoffFromAtNs: now.Add(-cutoffTimeAgo).UnixNano(), wantSkipped: 2,
 			wantReport: "2 chunks written in the last 5h0m0s were not checked"},
 		{name: "no cutoff", cutoffFromAtNs: 0, wantSkipped: 0},
 	} {
@@ -48,6 +56,8 @@ func TestVolumeFsckReportsChunksNewerThanCutoff(t *testing.T) {
 				writer:                   &out,
 				bucketsPath:              "/buckets",
 				env:                      env,
+				volumeIds:                tc.volumeIds,
+				knownVolumeIds:           map[uint32]bool{7: true, 8: true},
 			}
 			vinfo := map[string]map[uint32]VInfo{"dn1": {7: {}}}
 			if err := c.collectFilerFileIdAndPaths(vinfo, false, nil, 0, tc.cutoffFromAtNs); err != nil {

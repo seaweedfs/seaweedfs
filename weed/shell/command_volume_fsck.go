@@ -373,6 +373,21 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		}
 	}
 
+	// checked reports whether the missing-chunk check looks at a chunk on this
+	// volume: a volume of this run, or one the master does not list unless
+	// -volumeId leaves it out.
+	checked := func(vid uint32) bool {
+		if _, ok := writers[vid]; ok {
+			return true
+		}
+		if len(c.volumeIds) > 0 {
+			if _, ok := c.volumeIds[vid]; !ok {
+				return false
+			}
+		}
+		return !c.knownVolumeIds[vid]
+	}
+
 	return doTraverseAndSaving(c.env, c.writer, "/", false, false,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
@@ -432,7 +447,9 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			purgePathQueued := false
 			for _, chunk := range dataChunks {
 				if cutoffFromAtNs != 0 && chunk.ModifiedTsNs > cutoffFromAtNs {
-					c.chunksNewerThanCutoff.Add(1)
+					if checked(chunk.Fid.VolumeId) {
+						c.chunksNewerThanCutoff.Add(1)
+					}
 					continue
 				}
 				if collectModifyFromAtNs != 0 && chunk.ModifiedTsNs < collectModifyFromAtNs {
