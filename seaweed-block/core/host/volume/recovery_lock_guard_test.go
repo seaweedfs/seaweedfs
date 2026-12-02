@@ -22,6 +22,16 @@ func TestRecoveryWatchdogLockedMethodsNeverCallStorageOrWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// recoveryProgressStatus holds only w.mu while copying scalar fields and
+	// time.Time values. Its only calls are Lock/Unlock: no storage, helper,
+	// channel, I/O or wait is introduced by the read-only snapshot.
+	reviewed := map[string]bool{
+		"ReportRecoveryProgress": true, "recoveryProgressStatus": true,
+		"authorityWaitEnds": true, "authorityWaitStarts": true,
+		"AwaitingAuthority": true, "primaryAssigned": true, "notPrimary": true,
+		"supportingAdmitted": true, "reason": true, "catchUpSince": true,
+		"epoch": true,
+	}
 	locked := 0
 	for _, decl := range f.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -34,12 +44,16 @@ func TestRecoveryWatchdogLockedMethodsNeverCallStorageOrWait(t *testing.T) {
 			continue
 		}
 		locked++
+		if !reviewed[fn.Name.Name] {
+			t.Errorf("unreviewed watchdog-locked method %s", fn.Name.Name)
+		}
+		delete(reviewed, fn.Name.Name)
 		for _, violation := range watchdogBodyViolations(fset, fn.Body) {
 			t.Errorf("watchdog-locked %s: %s", fn.Name.Name, violation)
 		}
 	}
-	if locked != 10 {
-		t.Fatalf("watchdog lock sites=%d, want 10 reviewed methods", locked)
+	if locked != 11 || len(reviewed) != 0 {
+		t.Fatalf("watchdog lock sites=%d, want 11 reviewed methods; missing=%v", locked, reviewed)
 	}
 }
 
