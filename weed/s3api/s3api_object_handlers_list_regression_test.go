@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -118,6 +119,90 @@ func testListingRegressionMatrix(t *testing.T, s3a *S3ApiServer, keys []string, 
 					sort.Strings(gotPrefixes)
 					assert.Equal(t, wantKeys, gotKeys)
 					assert.Equal(t, wantPrefixes, gotPrefixes)
+				})
+			}
+		}
+	}
+}
+
+// A key's .versions folder streams after the longer keys it prefixes
+// ("a.pom.versions" follows "a.pom.sha1.versions"), so a page boundary between
+// them must still list the shorter key first and never skip it.
+func TestListFilerEntriesVersionedPageBoundary(t *testing.T) {
+	versions := func(name string, deleted bool) *filer_pb.Entry {
+		e := newDir(name + s3_constants.VersionsFolder)
+		e.Extended = map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:    []byte("v1"),
+			s3_constants.ExtLatestVersionSizeKey:  []byte("1"),
+			s3_constants.ExtLatestVersionMtimeKey: []byte("1"),
+			s3_constants.ExtLatestVersionETagKey:  []byte(`"0cc175b9c0f1b6a831c399e269772661"`),
+		}
+		if deleted {
+			e.Extended[s3_constants.ExtLatestVersionIsDeleteMarker] = []byte("true")
+		}
+		return e
+	}
+	filer := &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
+		"/buckets/test": {
+			newDir("d"), versions("f-1", false), versions("f", false), versions("f.x", false),
+		},
+		"/buckets/test/d": {
+			versions("a.pom.sha1", false), versions("a.pom", false),
+			versions("c.pdf.txt", false), versions("c.pdf", true),
+			newDir("e-1"), versions("e", false),
+			{Name: "k.bak", Attributes: &filer_pb.FuseAttributes{}}, versions("k", false),
+		},
+		"/buckets/test/d/e-1": {versions("x", false)},
+	}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: "Enabled"})
+
+	all := []string{"d/a.pom", "d/a.pom.sha1", "d/c.pdf.txt", "d/e", "d/e-1/x", "d/k", "d/k.bak", "f", "f-1", "f.x"}
+	for _, prefix := range []string{"", "d/"} {
+		for _, delimiter := range []string{"", "/"} {
+			var want []string
+			for _, key := range all {
+				if !strings.HasPrefix(key, prefix) {
+					continue
+				}
+				if i := strings.Index(key[len(prefix):], "/"); delimiter != "" && i >= 0 {
+					key = key[:len(prefix)+i+1]
+					if len(want) > 0 && want[len(want)-1] == key {
+						continue
+					}
+				}
+				want = append(want, key)
+			}
+			for _, pageSize := range []uint16{1, 2, 3, 1000} {
+				t.Run(fmt.Sprintf("prefix=%s/delimiter=%s/max=%d", prefix, delimiter, pageSize), func(t *testing.T) {
+					var got []string
+					marker := ""
+					for page := 0; ; page++ {
+						require.Less(t, page, len(all)+1, "listing did not terminate")
+						response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{
+							bucket: "test", prefix: prefix, delimiter: delimiter,
+							marker: marker, requestMarker: marker, maxKeys: pageSize,
+						})
+						require.NoError(t, err)
+						var items []string
+						for _, entry := range response.Contents {
+							items = append(items, entry.Key)
+						}
+						for _, entry := range response.CommonPrefixes {
+							items = append(items, entry.Prefix)
+						}
+						sort.Strings(items)
+						require.LessOrEqual(t, len(items), int(pageSize))
+						got = append(got, items...)
+						if !response.IsTruncated {
+							break
+						}
+						require.NotContains(t, response.NextMarker, s3_constants.VersionsFolder)
+						marker = response.NextMarker
+					}
+					assert.Equal(t, want, got)
 				})
 			}
 		}
