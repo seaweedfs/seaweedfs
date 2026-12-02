@@ -17044,21 +17044,22 @@ mod tests {
         // The .idx sits beside the .dat. It keeps the .ecx rows the .dat holds
         // and tombstones each journaled one once, however often it was journaled.
         let mut expected_idx = ecx[..2 * NEEDLE_MAP_ENTRY_SIZE].to_vec();
-        crate::storage::idx::write_index_entry(
-            &mut expected_idx,
-            NeedleId(1),
-            Offset::default(),
-            TOMBSTONE_FILE_SIZE,
-        )
-        .unwrap();
+        for id in [1, 3] {
+            crate::storage::idx::write_index_entry(
+                &mut expected_idx,
+                NeedleId(id),
+                Offset::default(),
+                TOMBSTONE_FILE_SIZE,
+            )
+            .unwrap();
+        }
         assert_eq!(
             std::fs::read(format!("{data}/1.idx")).unwrap(),
             expected_idx
         );
         assert!(!std::path::Path::new(&format!("{idx}/1.idx")).exists());
 
-        // Needle 1 is still in the .dat, so it counts as garbage; needle 3 is not.
-        assert_decoded_volume(&service, (2, 1), &[2], &[1, 3]);
+        assert_decoded_volume(&service, (2, 2), &[2], &[1, 3]);
     }
 
     /// Collected journals land in the idx dir even when the .ecx is beside the
@@ -17078,13 +17079,21 @@ mod tests {
             size_before_needle_3
         );
         assert_decoded_volume(&service, (2, 0), &[1, 2], &[3]);
+
+        // the cut tail needle is the largest id the decode erased
+        let store = service.state.store.read().unwrap();
+        let vi = store.find_volume(VolumeId(1)).unwrap().1.volume_info();
+        assert_eq!(
+            (vi.vacuumed_max_file_key, vi.vacuumed_compaction_revision),
+            (3, 1)
+        );
     }
 
     /// A tail needle tombstoned in the .ecx itself (Go's RebuildEcxFile) is cut
-    /// from the .dat the same way, so its row must not survive either, even
-    /// when compaction fails.
+    /// from the .dat the same way, so its row loses its offset too, even when
+    /// compaction fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_volume_ec_shards_to_volume_drops_sealed_tail_tombstone() {
+    async fn test_volume_ec_shards_to_volume_cuts_sealed_tail_tombstone() {
         let (service, _tmp, data, idx, size_before_needle_3) =
             make_split_idx_ec_decode_service(&[], false).await;
         let ecx_path = format!("{idx}/1.ecx");
@@ -17104,11 +17113,19 @@ mod tests {
             std::fs::metadata(format!("{data}/1.dat")).unwrap().len(),
             size_before_needle_3
         );
+        let mut expected_idx = ecx[..2 * NEEDLE_MAP_ENTRY_SIZE].to_vec();
+        crate::storage::idx::write_index_entry(
+            &mut expected_idx,
+            NeedleId(3),
+            Offset::default(),
+            TOMBSTONE_FILE_SIZE,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(format!("{data}/1.idx")).unwrap(),
-            ecx[..2 * NEEDLE_MAP_ENTRY_SIZE]
+            expected_idx
         );
-        assert_decoded_volume(&service, (2, 0), &[1, 2], &[3]);
+        assert_decoded_volume(&service, (2, 1), &[1, 2], &[3]);
     }
 
     /// Go compacts the decoded volume (CompactVolumeFiles), so needles deleted

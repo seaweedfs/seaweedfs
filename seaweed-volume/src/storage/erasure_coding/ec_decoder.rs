@@ -430,8 +430,9 @@ pub fn write_idx_file_from_ec_index(
 ///
 /// Copies the `.ecx` rows, then appends one tombstone per row whose needle is
 /// in `deleted`. A deleted needle at or past `dat_file_size` was cut from the
-/// `.dat`, so its row is dropped: a row pointing past the end of the `.dat`
-/// makes the volume load read-only.
+/// `.dat`, so its row becomes a tombstone without the offset: a row pointing
+/// past the end of the `.dat` makes the volume load read-only, and the id must
+/// stay in the index for the vacuum record.
 pub fn write_idx_file_from_ec_index_with_dirs(
     ecx_dir: &str,
     idx_dir: &str,
@@ -454,6 +455,7 @@ pub fn write_idx_file_from_ec_index_with_dirs(
         idx::walk_index_file(&mut ecx_file, 0, |key, offset, size| {
             let is_deleted = size.is_deleted() || deleted.contains(&key);
             if is_deleted && offset.to_actual_offset() >= dat_file_size {
+                tombstoned.push(key);
                 return Ok(());
             }
             idx::write_index_entry(&mut idx_file, key, offset, size)?;
