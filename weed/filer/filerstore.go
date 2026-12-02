@@ -118,6 +118,19 @@ type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
 }
 
+// ErrUnsupportedRecursiveListing is returned by RecursiveLister, before any
+// entry is listed, when the store cannot list below dirPath in path order.
+var ErrUnsupportedRecursiveListing = errors.New("recursive listing not supported by this filer store")
+
+// RecursiveLister is an optional FilerStore capability: list the entries below
+// dirPath, directories included, in byte order of their full paths. Only
+// paths after startPath that start with dirPath + "/" + prefix are listed;
+// prefix may hold "/". lastPath is the last path the store read, and a
+// listing continues after it.
+type RecursiveLister interface {
+	ListRecursivePrefixedEntries(ctx context.Context, dirPath, startPath util.FullPath, prefix string, limit int64, eachEntryFunc ListEachEntryFunc) (lastPath util.FullPath, err error)
+}
+
 type BucketAware interface {
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
