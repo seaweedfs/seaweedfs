@@ -19,6 +19,8 @@ var masterRules = map[string]auth.Rule{
 	control.LifecycleService_GetVolume_FullMethodName:              {Min: auth.RoleViewer},
 	control.LifecycleService_ReserveVolumeDeletion_FullMethodName:  {Min: auth.RoleAdmin, Strict: true},
 	control.LifecycleService_CheckVolumeNoLiveLease_FullMethodName: {Min: auth.RoleViewer},
+	control.LifecycleService_FinalizeFormat_FullMethodName:         {Min: auth.RoleAdmin, Strict: true},
+	control.LifecycleService_RetireHost_FullMethodName:             {Min: auth.RoleAdmin, Strict: true},
 
 	control.ObservationService_ReportHeartbeat_FullMethodName:    {Node: true},
 	control.ObservationService_ReportClusterEvent_FullMethodName: {Min: auth.RoleOperator},

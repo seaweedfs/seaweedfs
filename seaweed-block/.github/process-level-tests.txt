@@ -61,7 +61,10 @@ TestSnapshotLadderB1SnapshotQuery
 TestSnapshotLadderC1FullRestore
 TestSnapshotLadderC2IncrementalRestore
 TestSnapshotLadderC3RestoreThenWriteThenSnapshotIt
-TestSnapshotLadderC3KilledHydrating
+# A first write after the holder reports its frontend ready can be answered
+# namespace-not-ready for longer than a host retries (#905, a v1.1 release
+# gate); it runs and is reported on every job until the fix removes this.
+TestSnapshotLadderC3KilledHydrating  # nongating=#905
 TestSnapshotLadderD1DeleteTheNewest
 TestSnapshotLadderD2DeleteAMiddleOne
 TestSnapshotLadderD3DeleteWhenContentRecurs

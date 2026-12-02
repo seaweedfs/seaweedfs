@@ -220,6 +220,11 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 	if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); !(ok && identical(p)) && s.host.colocatedTargetRefused(binding.ServerID) {
 		return nil, workspaceError(fmt.Errorf("workspace placement: node %q shares the authority store's file system (strict journal isolation)", binding.ServerID))
 	}
+	if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); !(ok && identical(p)) {
+		if why := s.host.formatTooOld(binding.ServerID); why != "" {
+			return nil, workspaceError(fmt.Errorf("workspace placement: %s", why))
+		}
+	}
 	err = s.host.Publisher().RecordWorkspacePlacement(ctx, q.GetVolumeId(), func() error {
 		if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); ok {
 			if identical(p) {
@@ -244,6 +249,14 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 // admitWorkspacePublication owns the last local boundary before an ordinary
 // Publisher mint. Guarded Move already owns workspaceMu in its RPC path.
 func (h *Host) admitWorkspacePublication(ask authority.AssignmentAsk, publish func() error) error {
+	if hook := h.testPublicationAdmission; hook != nil {
+		return hook(ask, func() error { return h.admitWorkspacePublicationNow(ask, publish) })
+	}
+	return h.admitWorkspacePublicationNow(ask, publish)
+}
+
+// admitWorkspacePublicationNow is the publication admission itself.
+func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish func() error) error {
 	// A volume's first bind records its initial replicas before the line
 	// exists, so its primary is never served without the wait.
 	if err := h.openStoreRecord(ask.VolumeID); err != nil {
@@ -272,6 +285,11 @@ func (h *Host) admitWorkspacePublication(ask authority.AssignmentAsk, publish fu
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
+	// The format gate at the last boundary: an ask decided on observations
+	// taken before its server reported a lower read level is not published.
+	if why := h.formatTooOld(server); why != "" {
+		return fmt.Errorf("workspace publication: %s", why)
+	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}
 	if bound {
 		matched := false
