@@ -491,6 +491,8 @@ type fakeBroker struct {
 	// partitions lookups list; a repartition changes them
 	version        int64
 	partitionCount int32
+	// retired holds the partition count of each generation a repartition replaced
+	retired map[int64]int32
 	// segment, when set, ends each fetch at the next multiple of it, as a
 	// flushed segment's boundary does
 	segment     int64
@@ -533,6 +535,17 @@ func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTo
 			LeaderBroker: b.addr,
 		})
 	}
+	if req.IncludeRetired {
+		for version, count := range b.retired {
+			for _, partition := range generationPartitions(version, count) {
+				if log := b.logs[fakeLogKey{version, partition.RangeStart}]; log != nil && int64(len(log.values)) > log.start {
+					resp.RetiredPartitions = append(resp.RetiredPartitions, &mq_pb.RetiredPartition{
+						Partition: partition, LogStartOffset: log.start, HighWaterMark: int64(len(log.values)),
+					})
+				}
+			}
+		}
+	}
 	return resp, nil
 }
 
@@ -543,6 +556,10 @@ func (b *fakeBroker) assignedLocked() []*schema_pb.Partition {
 	if b.partitionCount > 0 {
 		count = b.partitionCount
 	}
+	return generationPartitions(b.version, count)
+}
+
+func generationPartitions(version int64, count int32) []*schema_pb.Partition {
 	width := pub_balancer.MaxPartitionCount / count
 	var partitions []*schema_pb.Partition
 	for i := int32(0); i < count; i++ {
@@ -550,7 +567,7 @@ func (b *fakeBroker) assignedLocked() []*schema_pb.Partition {
 		if i == count-1 {
 			stop = pub_balancer.MaxPartitionCount
 		}
-		partitions = append(partitions, &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop, UnixTimeNs: b.version})
+		partitions = append(partitions, &schema_pb.Partition{RingSize: pub_balancer.MaxPartitionCount, RangeStart: i * width, RangeStop: stop, UnixTimeNs: version})
 	}
 	return partitions
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,10 +70,31 @@ func (b *fakeBroker) purgeBefore(rangeStart int32, start int64) {
 	b.logs[fakeLogKey{b.version, rangeStart}].start = start
 }
 
+// repartition replaces the current generation, which is retired and sealed.
 func (b *fakeBroker) repartition(version int64, count int32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.retired == nil {
+		b.retired = map[int64]int32{}
+	}
+	b.retired[b.version] = int32(TopicPartitionCount)
+	if b.partitionCount > 0 {
+		b.retired[b.version] = b.partitionCount
+	}
 	b.version, b.partitionCount = version, count
+}
+
+// appendTo adds one record per name to the partition at key.
+func (b *fakeBroker) appendTo(key fakeLogKey, names ...string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, name := range names {
+		value, err := proto.Marshal(namedRecord(name))
+		if err != nil {
+			panic(err)
+		}
+		b.appendLocked(key, value)
+	}
 }
 
 func (b *fakeBroker) fetchCount(key fakeLogKey) int {
@@ -95,10 +115,18 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 		b.fetches = map[fakeLogKey]int{}
 	}
 	b.fetches[key]++
-	// like the real broker, serve only an assigned range, matched by range alone
+	// like the real broker, serve a retired range of an earlier generation from
+	// its files, and otherwise only an assigned range, matched by range alone
 	assigned := false
+	if count, retired := b.retired[req.Partition.UnixTimeNs]; retired && req.Partition.UnixTimeNs != b.version {
+		for _, p := range generationPartitions(req.Partition.UnixTimeNs, count) {
+			if p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
+				assigned = true
+			}
+		}
+	}
 	for _, p := range b.assignedLocked() {
-		if p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
+		if !assigned && p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
 			assigned, key = true, fakeLogKey{p.UnixTimeNs, p.RangeStart}
 		}
 	}
@@ -446,49 +474,75 @@ func TestForwarderSkipsRecordsThatCanNeverBeDelivered(t *testing.T) {
 	}
 }
 
-func TestForwarderFollowsARepartitionAndStopsTheRemovedRanges(t *testing.T) {
+// position of name in delivered, failing when it is not there exactly once.
+func position(t *testing.T, delivered []string, name string) int {
+	t.Helper()
+	at := -1
+	for i, got := range delivered {
+		if got == name {
+			if at >= 0 {
+				t.Fatalf("%s delivered twice in %v", name, delivered)
+			}
+			at = i
+		}
+	}
+	if at < 0 {
+		t.Fatalf("%s not delivered in %v", name, delivered)
+	}
+	return at
+}
+
+// A repartition leaves records undelivered in the retired ranges; they go out
+// first, in order, and the new ranges only after them, so a key's records keep
+// their order across the repartition, after a restart too.
+// A forwarder taking over after a repartition finds the retired ranges it never
+// read and delivers them before the new ones.
+func TestForwarderDeliversRetiredRangesItNeverRead(t *testing.T) {
 	s := newForwarderSetup(t)
+	s.broker.appendRecords("a1", "a2")
+	s.broker.repartition(7, 2)
+	s.broker.appendRecords("a3")
+	s.forwarder(t, "gw1").Sync(s.registry(t, "late"))
+	waitForRecords(t, s.hook, []string{"a1", "a2", "a3"})
+}
+
+func TestForwarderDeliversARepartitionedTopicInOrder(t *testing.T) {
+	s := newForwarderSetup(t)
+	// one record per fetch, so a2 is still in the old range when it is retired
+	s.broker.segment = 1
 	s.hook.setStatus(http.StatusServiceUnavailable)
-	s.broker.appendRecords("a", "b")
+	s.broker.appendRecords("a1", "a2")
+	s.broker.appendTo(fakeLogKey{0, 630}, "x1")
 	first := s.forwarder(t, "gw1")
 	first.Sync(s.registry(t, "split"))
 	waitUntil(t, "a send attempt", func() bool { return s.hook.attempts() > 0 })
 
-	// a repartition to two ranges removes the four old ones; the batch already
-	// fetched from the first still goes out, and then its loop ends, since the
-	// broker refuses removed ranges
-	removed := fakeLogKey{0, 0}
 	s.broker.repartition(7, 2)
-	s.broker.appendRecords("c")
-	waitUntil(t, "the new range fetched", func() bool { return s.broker.fetchCount(fakeLogKey{7, 0}) > 0 })
+	s.broker.appendRecords("a3")
+	s.broker.appendTo(fakeLogKey{7, 1260}, "y1")
+	// several re-lists see the repartition while the endpoint still refuses
+	time.Sleep(10 * 20 * time.Millisecond)
 	s.hook.setStatus(http.StatusOK)
-	waitUntil(t, "three records delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 3 })
-	got := s.hook.deliveredNames(t)
-	slices.Sort(got)
-	if strings.Join(got, ",") != "a,b,c" {
-		t.Fatalf("delivered %v", got)
+	waitUntil(t, "five records delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 5 })
+	delivered := s.hook.deliveredNames(t)
+	a1, a2, a3 := position(t, delivered, "a1"), position(t, delivered, "a2"), position(t, delivered, "a3")
+	x1, y1 := position(t, delivered, "x1"), position(t, delivered, "y1")
+	if !(a1 < a2 && a2 < a3 && x1 < a3 && x1 < y1 && a2 < y1) {
+		t.Fatalf("delivered %v, want every retired record before the new ranges' and a's in order", delivered)
 	}
-	waitUntil(t, "the new range's offset stored", func() bool { return s.positions.getAt(fakeLogKey{7, 0}).Value == 1 })
-	waitUntil(t, "the removed range's loop to end", func() bool {
-		before := s.broker.fetchCount(removed)
-		time.Sleep(100 * time.Millisecond)
-		return s.broker.fetchCount(removed) == before
+	waitUntil(t, "the offsets stored", func() bool {
+		return s.positions.get(0).Value == 2 && s.positions.get(630).Value == 1 && s.positions.getAt(fakeLogKey{7, 0}).Value == 1
 	})
 
-	// a restart looks only at the listed ranges, and reports the stranded offsets
+	// a restart forwards nothing twice and carries on in the new ranges
 	first.Close()
-	before := s.broker.fetchCount(removed)
+	s.broker.appendRecords("a4")
 	s.forwarder(t, "gw2").Sync(s.registry(t, "split"))
-	s.broker.appendRecords("d")
-	waitUntil(t, "d delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 4 })
-	if after := s.broker.fetchCount(removed); after != before {
-		t.Fatalf("the removed range was fetched %d times after the restart", after-before)
-	}
-	s.positions.mu.Lock()
-	listed := strings.Join(s.positions.listed, ",")
-	s.positions.mu.Unlock()
-	if !strings.Contains(listed, "v1970-01-01-00-00-00/0000-0630") {
-		t.Fatalf("stored offsets listed %s, want the removed ranges among them", listed)
+	waitUntil(t, "a4 delivered", func() bool { return len(s.hook.deliveredNames(t)) >= 6 })
+	time.Sleep(100 * time.Millisecond)
+	delivered = s.hook.deliveredNames(t)
+	if len(delivered) != 6 || position(t, delivered, "a4") != 5 {
+		t.Fatalf("after the restart delivered %v", delivered)
 	}
 }
 

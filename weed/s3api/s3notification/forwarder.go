@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -279,20 +280,30 @@ func (tf *targetForwarder) run(ctx context.Context) {
 type forwardPartition struct {
 	partition topic.Partition
 	leader    string
-	// removed is set once the topic no longer lists the partition; its loop
-	// ends after the batch in hand, since the broker no longer serves the range
+	// retired is set for a sealed range of an earlier generation, read from its
+	// files by any broker; its loop ends once it reaches highWaterMark
+	retired       atomic.Bool
+	highWaterMark atomic.Int64
+	// removed is set once the topic lists the partition neither as assigned nor
+	// as retired, as while a drained range is not sealed yet; its loop ends after
+	// the batch in hand and starts again once the range is offered as retired
 	removed atomic.Bool
+	ended   atomic.Bool
 }
 
 // lead forwards every partition until ctx ends or one finds itself deposed. A
 // reclaim lead may take over partitions whose stored generation is not older
 // than its own: the lock server's counter restarted or moved to another filer.
+//
+// A key's records in a retired range precede its records in the ranges that
+// replaced it, so retired ranges are forwarded first, one generation at a time,
+// oldest first, and the current ranges only once none is left.
 func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generation int64, reclaim bool) error {
-	var partitions []*forwardPartition
+	var current, retired []*forwardPartition
 	b := tf.backoff()
 	for {
 		var err error
-		if partitions, err = tf.lookUp(ctx); err == nil {
+		if current, retired, err = tf.lookUp(ctx); err == nil {
 			break
 		}
 		if b.failed() {
@@ -304,44 +315,71 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tf.reportUnlisted(ctx, partitions)
+	tf.reportUnlisted(ctx, append(append([]*forwardPartition(nil), current...), retired...))
 	results := make(chan error)
 	loops := map[topic.Partition]*forwardPartition{}
 	running := 0
-	// adopt starts a loop for each listed partition without one, and stops the
-	// loops of partitions a repartition removed: the broker serves only
-	// assigned ranges, so a removed range can no longer be read
-	adopt := func(partitions []*forwardPartition) {
+	start := func(p *forwardPartition) {
+		loops[p.partition] = p
+		running++
+		go func() {
+			err := tf.forward(ctx, lock, p, generation, reclaim)
+			tf.setLag(p.partition, 0)
+			p.ended.Store(true)
+			if err != nil {
+				cancel()
+			}
+			results <- err
+		}()
+	}
+	adopt := func() {
 		listed := map[topic.Partition]bool{}
-		for _, p := range partitions {
-			listed[p.partition] = true
-			if loops[p.partition] != nil {
-				continue
+		for _, r := range retired {
+			listed[r.partition] = true
+			if p := loops[r.partition]; p != nil {
+				// a range this lead forwarded as current, retired by a repartition since
+				p.highWaterMark.Store(r.highWaterMark.Load())
+				p.retired.Store(true)
 			}
-			if len(loops) > 0 {
-				glog.V(0).Infof("notification target %s: forwarding new partition %v", tf.name, p.partition)
+		}
+		// the oldest generation with a retired range not yet delivered
+		oldest := int64(math.MaxInt64)
+		for _, r := range retired {
+			if p := loops[r.partition]; p == nil || !p.ended.Load() {
+				oldest = min(oldest, r.partition.UnixTimeNs)
 			}
-			loops[p.partition] = p
-			running++
-			go func() {
-				err := tf.forward(ctx, lock, p, generation, reclaim)
-				tf.setLag(p.partition, 0)
-				if err != nil {
-					cancel()
-				}
-				results <- err
-			}()
+		}
+		for _, p := range loops {
+			if p.retired.Load() && !p.ended.Load() {
+				oldest = min(oldest, p.partition.UnixTimeNs)
+			}
+		}
+		for _, r := range retired {
+			if loops[r.partition] == nil && r.partition.UnixTimeNs == oldest {
+				glog.V(0).Infof("notification target %s: forwarding retired partition %v up to offset %d", tf.name, r.partition, r.highWaterMark.Load())
+				start(r)
+			}
+		}
+		for _, c := range current {
+			listed[c.partition] = true
+			if loops[c.partition] == nil && oldest == math.MaxInt64 {
+				start(c)
+			}
 		}
 		for key, p := range loops {
-			if !listed[key] {
-				glog.Errorf("notification target %s: topic %s no longer lists partition %v; forwarding of it stops after the batch in hand, and its records past the stored offset will not be delivered",
-					tf.name, tf.topic, key)
-				p.removed.Store(true)
-				delete(loops, key)
+			if listed[key] {
+				continue
 			}
+			if !p.ended.Load() {
+				if tf.lagOf(key) > 0 {
+					glog.Warningf("notification target %s: topic %s lists partition %v neither as assigned nor as retired; pausing it until it is offered again", tf.name, tf.topic, key)
+				}
+				p.removed.Store(true)
+			}
+			delete(loops, key)
 		}
 	}
-	adopt(partitions)
+	adopt()
 	ticker := time.NewTicker(tf.f.partitionRefresh)
 	defer ticker.Stop()
 	var deposed error
@@ -353,12 +391,12 @@ func (tf *targetForwarder) lead(ctx context.Context, lock forwarderLock, generat
 				deposed = err
 			}
 		case <-ticker.C:
-			if ctx.Err() != nil {
-				continue
+			if found, gone, err := tf.lookUp(ctx); err == nil {
+				current, retired = found, gone
 			}
-			if found, err := tf.lookUp(ctx); err == nil {
-				adopt(found)
-			}
+		}
+		if ctx.Err() == nil {
+			adopt()
 		}
 	}
 	return deposed
@@ -375,6 +413,10 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 	b := tf.backoff()
 	var stallWarned time.Time
 	for ctx.Err() == nil && lock.IsLocked() && !p.removed.Load() {
+		if p.retired.Load() && next >= p.highWaterMark.Load() {
+			glog.V(0).Infof("notification target %s: retired partition %v delivered up to offset %d", tf.name, p.partition, next)
+			return nil
+		}
 		resp, err := tf.fetch(ctx, p, next)
 		if err == nil && resp.ErrorCode == broker.BrokerErrorOffsetOutOfRange && resp.LogStartOffset > next {
 			if stored {
@@ -581,31 +623,45 @@ func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, reco
 }
 
 func (tf *targetForwarder) fetch(ctx context.Context, p *forwardPartition, next int64) (resp *mq_pb.FetchMessageResponse, err error) {
-	if p.leader == "" {
-		return nil, errors.New("partition has no leader")
+	addresses := []string{p.leader}
+	if p.retired.Load() {
+		// any broker reads a retired range from its files
+		addresses = append(addresses, tf.f.brokers()...)
 	}
-	ctx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
-	defer cancel()
-	err = pb.WithBrokerGrpcClient(false, p.leader, tf.f.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
-		resp, err = client.FetchMessage(ctx, &mq_pb.FetchMessageRequest{
-			Topic:         tf.topic.ToPbTopic(),
-			Partition:     p.partition.ToPbPartition(),
-			StartOffset:   next,
-			MaxMessages:   forwardBatchMessages,
-			MaxBytes:      forwardBatchBytes,
-			ConsumerGroup: ForwarderGroup,
-			ConsumerId:    tf.f.owner,
+	err = errors.New("partition has no leader")
+	tried := map[string]bool{}
+	for _, address := range addresses {
+		if address == "" || tried[address] {
+			continue
+		}
+		tried[address] = true
+		fetchCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
+		err = pb.WithBrokerGrpcClient(false, address, tf.f.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+			resp, err = client.FetchMessage(fetchCtx, &mq_pb.FetchMessageRequest{
+				Topic:         tf.topic.ToPbTopic(),
+				Partition:     p.partition.ToPbPartition(),
+				StartOffset:   next,
+				MaxMessages:   forwardBatchMessages,
+				MaxBytes:      forwardBatchBytes,
+				ConsumerGroup: ForwarderGroup,
+				ConsumerId:    tf.f.owner,
+			})
+			return err
 		})
-		return err
-	})
-	return resp, err
+		cancel()
+		if err == nil {
+			return resp, nil
+		}
+	}
+	return nil, err
 }
 
-// lookUp asks the brokers for the topic's partitions and their leaders.
-func (tf *targetForwarder) lookUp(ctx context.Context) ([]*forwardPartition, error) {
+// lookUp asks the brokers for the topic's partitions and their leaders, and
+// for the retired ranges that still hold data.
+func (tf *targetForwarder) lookUp(ctx context.Context) (current, retired []*forwardPartition, err error) {
 	brokers := tf.f.brokers()
 	if len(brokers) == 0 {
-		return nil, errors.New("no message queue broker found")
+		return nil, nil, errors.New("no message queue broker found")
 	}
 	var lastErr error
 	for _, address := range brokers {
@@ -613,34 +669,43 @@ func (tf *targetForwarder) lookUp(ctx context.Context) ([]*forwardPartition, err
 		lastErr = pb.WithBrokerGrpcClient(false, address, tf.f.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) (err error) {
 			lookupCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
 			defer cancel()
-			resp, err = client.LookupTopicBrokers(lookupCtx, &mq_pb.LookupTopicBrokersRequest{Topic: tf.topic.ToPbTopic()})
+			resp, err = client.LookupTopicBrokers(lookupCtx, &mq_pb.LookupTopicBrokersRequest{Topic: tf.topic.ToPbTopic(), IncludeRetired: true})
 			return err
 		})
 		if lastErr != nil {
 			lastErr = fmt.Errorf("%s: %w", address, lastErr)
 			continue
 		}
-		var partitions []*forwardPartition
+		current = nil
 		for _, assignment := range resp.BrokerPartitionAssignments {
 			if assignment.Partition != nil {
-				partitions = append(partitions, &forwardPartition{
+				current = append(current, &forwardPartition{
 					partition: topic.FromPbPartition(assignment.Partition),
 					leader:    assignment.LeaderBroker,
 				})
 			}
 		}
-		if len(partitions) == 0 {
+		if len(current) == 0 {
 			lastErr = fmt.Errorf("%s: topic has no partitions", address)
 			continue
 		}
-		return partitions, nil
+		retired = nil
+		for _, r := range resp.RetiredPartitions {
+			if r.Partition != nil {
+				p := &forwardPartition{partition: topic.FromPbPartition(r.Partition)}
+				p.retired.Store(true)
+				p.highWaterMark.Store(r.HighWaterMark)
+				retired = append(retired, p)
+			}
+		}
+		return current, retired, nil
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
-// reportUnlisted logs, loudly, each partition holding a stored offset that the
-// topic no longer lists: a repartition removed it, the broker no longer serves
-// it, and whatever it held past that offset is not delivered.
+// reportUnlisted warns of each partition holding a stored offset that the
+// topic lists neither as assigned nor as retired: a drained range not sealed
+// yet, which is forwarded once it is offered, or one whose files are gone.
 func (tf *targetForwarder) reportUnlisted(ctx context.Context, partitions []*forwardPartition) {
 	listCtx, cancel := context.WithTimeout(ctx, forwardRPCTimeout)
 	defer cancel()
@@ -653,14 +718,18 @@ func (tf *targetForwarder) reportUnlisted(ctx context.Context, partitions []*for
 		delete(stored, topic.PartitionDir(tf.topic, p.partition))
 	}
 	for dir, position := range stored {
-		glog.Errorf("notification target %s: %s holds offset %d but the topic no longer lists it; records it held past that offset will not be delivered",
+		// a range retired empty holds offset 0 and is never offered
+		if position.Value == 0 {
+			continue
+		}
+		glog.Warningf("notification target %s: %s holds offset %d but the topic offers it neither as assigned nor as retired",
 			tf.name, dir, position.Value)
 	}
 }
 
 // refreshLeader looks the partition's leader up again after a failed fetch.
 func (tf *targetForwarder) refreshLeader(ctx context.Context, p *forwardPartition) {
-	partitions, err := tf.lookUp(ctx)
+	partitions, _, err := tf.lookUp(ctx)
 	if err != nil {
 		return
 	}
@@ -683,6 +752,12 @@ func (tf *targetForwarder) setLag(partition topic.Partition, lag int64) {
 		total += l
 	}
 	stats.S3NotificationLagGauge.WithLabelValues(tf.name).Set(float64(total))
+}
+
+func (tf *targetForwarder) lagOf(partition topic.Partition) int64 {
+	tf.lagMu.Lock()
+	defer tf.lagMu.Unlock()
+	return tf.lags[partition]
 }
 
 // clearLag drops the gauge when this gateway stops forwarding the target, so
