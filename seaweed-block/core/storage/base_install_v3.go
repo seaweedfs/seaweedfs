@@ -656,6 +656,9 @@ func (s *WALStore) markMapUnknownV3(lba uint64) {
 	}
 	e.LSN = max(e.LSN, birth)
 	v.mapEntries.set(index, e)
+	if h := s.chunk.Load(); h != nil {
+		h.sink.OnMapEntryChange(uint64(index))
+	}
 }
 
 // InstalledBaseLSN reports a completed local BASE obligation, not a normal

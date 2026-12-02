@@ -27,6 +27,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Runner disk is NVMe
+        # A self-hosted runner whose work, temp or Go cache directory sits on a
+        # SATA system disk times the process-level tests out under disk load;
+        # this names the runner and stops the job before it starts.
+        if: runner.environment == 'self-hosted'
+        run: |
+          bash .github/scripts/require-nvme-test.sh
+          bash .github/scripts/require-nvme.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "${TMPDIR:-/tmp}" "${GOCACHE:-$HOME/.cache/go-build}"
+
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
