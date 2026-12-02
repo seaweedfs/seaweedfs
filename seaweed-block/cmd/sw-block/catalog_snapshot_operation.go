@@ -8,7 +8,6 @@ import (
 	"io"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // chunkRunCatalogSnapshotDelete is the CLI-owned execution/observation seam.
@@ -66,29 +65,7 @@ func chunkAdmitCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatal
 	if err != nil {
 		return nil, err
 	}
-	op, err := st.AdmitSnapshotDeleteOperation(ctx, id, name, func(ctx context.Context) (uint64, error) {
-		h, found, err := st.ReadHead(ctx)
-		if err != nil {
-			return 0, err
-		}
-		if !found {
-			return 0, layout.ErrHeadAbsent
-		}
-		if h.Version != layout.HeadVersion1 {
-			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "make the first v1.1 HEAD write with a v1.1 holder to stamp snapshot generations before operation-based deletion", Retryable: true}
-		}
-		target, found := h.Snapshots[name]
-		if !found {
-			return 0, nil
-		}
-		if target.Gen == 0 {
-			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "snapshot has no publishing generation; make the first v1.1 HEAD write with a v1.1 holder first", Retryable: true}
-		}
-		if pin != 0 && target.Gen != pin {
-			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_mismatch", Message: fmt.Sprintf("the snapshot is %s@%d, not %s@%d (--gen)", name, target.Gen, name, pin)}
-		}
-		return target.Gen, nil
-	})
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, id, name, chunkstore.SnapshotDeleteTarget(st, name, pin))
 	if err != nil {
 		if errors.Is(err, chunkstore.ErrSnapshotOperationIntent) {
 			return nil, &chunkstore.CatalogError{Code: "operation_intent_conflict", Message: err.Error(), Err: err}

@@ -2,14 +2,20 @@ package volume
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"net/http"
 	"testing"
 )
 
-func TestSnapshotDeleteLegacyHostRetryCannotDeleteV11Replacement(t *testing.T) {
+// The holder's v1.0 delete by name succeeded but its reply was lost, and the
+// name was recreated in a v1.1 HEAD. A new request is a new intent: on the
+// version-1 HEAD the holder runs an operation delete of the incarnation the
+// name holds now, which removes the replacement, and kicks its cleaning. The
+// name-only primitive (an old client's call) refuses that HEAD with nothing
+// written.
+func TestSnapshotDeleteHolderAfterALostLegacyReplyIsANewIntent(t *testing.T) {
 	ctx := context.Background()
 	filer := &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}
 	cat, err := chunkstore.NewBCatalog(filer, filer, "/chunks")
@@ -22,11 +28,28 @@ func TestSnapshotDeleteLegacyHostRetryCannotDeleteV11Replacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := cat.Store(volume)
+	root, segments, err := layout.Build(map[uint64]layout.Ref{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, rb, err := layout.NameRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := map[string][]byte{rn.Path(): rb}
+	for name, data := range segments {
+		objects[name.Path()] = data
+	}
+	for name, data := range objects {
+		if err := layout.EnsureObject(ctx, st, name, data, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h, _, err := st.ReadHead(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := layout.Snapshot{Root: layout.RootName{Hash: layout.Sum([]byte("original"))}}
+	original := layout.Snapshot{Root: rn}
 	h.Snapshots = map[string]layout.Snapshot{"daily": original}
 	if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
@@ -41,12 +64,13 @@ func TestSnapshotDeleteLegacyHostRetryCannotDeleteV11Replacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original.Gen = h.Gen + 1
+	replacement := original
+	replacement.Gen = h.Gen + 1
 	h.Version = layout.HeadVersion1
 	if h.Snapshots == nil {
 		h.Snapshots = map[string]layout.Snapshot{}
 	}
-	h.Snapshots["daily"] = original
+	h.Snapshots["daily"] = replacement
 	if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {
 		t.Fatal(err)
 	}
@@ -54,17 +78,21 @@ func TestSnapshotDeleteLegacyHostRetryCannotDeleteV11Replacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = control.DeleteSnapshot(ctx, "v1", "daily")
-	status, code, retry := chunkErrorCode(err)
-	if err == nil || status != http.StatusConflict || code != "snapshot_delete_requires_operation" || retry {
-		t.Errorf("legacy retry must refuse v1.1: err=%v status=%d code=%s retry=%v", err, status, code, retry)
+	if _, err := cat.DeleteSnapshot(ctx, volume, "daily"); !errors.Is(err, layout.ErrSnapshotDeleteNeedsOperation) {
+		t.Fatalf("the name-only primitive on a version-1 HEAD: %v; want snapshot_delete_requires_operation", err)
 	}
-	after, _, readErr := st.ReadHead(ctx)
-	if readErr != nil || after.Gen != before.Gen || after.Snapshots["daily"].Gen != original.Gen {
-		t.Fatalf("lost-reply retry deleted replacement: before=%+v after=%+v err=%v", before, after, readErr)
+	if after, _, err := st.ReadHead(ctx); err != nil || after.Gen != before.Gen {
+		t.Fatalf("the refused primitive wrote the HEAD: before gen %d after %+v %v", before.Gen, after, err)
 	}
-	if len(provider.kicks) != 1 {
-		t.Fatalf("refused v1.1 delete kicked maintenance: %v", provider.kicks)
+	if _, err := control.DeleteSnapshot(ctx, "v1", "daily"); err != nil {
+		t.Fatalf("a new holder delete on the version-1 HEAD: %v; want the replacement deleted", err)
+	}
+	after, _, err := st.ReadHead(ctx)
+	if err != nil || len(after.Snapshots) != 0 || after.Version != layout.HeadVersion1 {
+		t.Fatalf("after the new holder delete: %+v %v; want a version-1 HEAD without daily", after, err)
+	}
+	if len(provider.kicks) != 2 {
+		t.Fatalf("maintenance kicks %v; want one per completed delete", provider.kicks)
 	}
 }
 

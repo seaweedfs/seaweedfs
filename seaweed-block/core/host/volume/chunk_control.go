@@ -9,6 +9,7 @@ package volume
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1011,12 +1012,29 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	return out, next, nil
 }
 
+// DeleteSnapshot deletes volumeID's snapshot name. On a version-0 HEAD it is
+// v1.0's name-only delete. On a version-1 HEAD it is an operation delete of
+// the incarnation the name holds now, under an id made for this request: a
+// new request is a new intent, and the operation keeps its incarnation
+// across its own resumes.
 func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error) {
 	v, err := c.catalogVolume(volumeID)
 	if err != nil {
 		return "", err
 	}
-	_, err = c.cat.DeleteSnapshot(ctx, v, name)
+	st, err := c.cat.Store(v)
+	if err != nil {
+		return "", err
+	}
+	h, found, err := st.ReadHead(ctx)
+	if err != nil {
+		return "", err
+	}
+	if found && h.Version >= layout.HeadVersion1 {
+		err = c.deleteSnapshotOperation(ctx, volumeID, v, st, name)
+	} else {
+		_, err = c.cat.DeleteSnapshot(ctx, v, name)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1025,6 +1043,55 @@ func (c *chunkControl) DeleteSnapshot(ctx context.Context, volumeID, name string
 	c.p.KickMaintenance(volumeID)
 	return "deleted", nil
 }
+
+// deleteSnapshotOperation admits one delete operation for name and runs it.
+// A run that finds the previous delete's intent not yet consumed (busy) or
+// HEAD moved leaves the operation resumable: the holder kicks its cleaning
+// and resumes the same operation, within holderDeleteResume, so its own
+// request never leaves it stalled.
+func (c *chunkControl) deleteSnapshotOperation(ctx context.Context, volumeID string, v chunkstore.VolumeRef, st *chunkstore.LayoutStore, name string) error {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return err
+	}
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, "holder-"+hex.EncodeToString(b[:]), name, chunkstore.SnapshotDeleteTarget(st, name, 0))
+	if err != nil {
+		return err
+	}
+	end := time.Now().Add(holderDeleteResume)
+	for {
+		if op.State == "refused" {
+			return &chunkstore.CatalogError{Code: op.ErrorCode, Message: op.ErrorMessage}
+		}
+		answer, runErr := c.cat.RunSnapshotDeleteOperation(ctx, v, op, nil)
+		switch {
+		case runErr == nil && answer.State == "succeeded":
+			return nil
+		case runErr == nil && answer.State == "refused":
+			return &chunkstore.CatalogError{Code: answer.ErrorCode, Message: answer.ErrorMessage}
+		case runErr != nil && !errors.Is(runErr, layout.ErrBusy) && !errors.Is(runErr, layout.ErrPrecondition):
+			return runErr
+		case time.Now().After(end):
+			if runErr == nil {
+				runErr = &chunkstore.CatalogError{Code: "no_progress", Message: "snapshot delete operation has not settled", Retryable: true}
+			}
+			return runErr
+		}
+		c.p.KickMaintenance(volumeID)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+		if op, err = st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); err != nil {
+			return err
+		}
+	}
+}
+
+// holderDeleteResume bounds how long the holder resumes one delete
+// operation that found the previous intent unconsumed or HEAD moved.
+const holderDeleteResume = 30 * time.Second
 
 func (c *chunkControl) ScheduleSnapshotNow(volumeID string) bool {
 	if _, err := c.catalogVolume(volumeID); err != nil {
