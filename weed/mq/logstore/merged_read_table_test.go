@@ -1,8 +1,10 @@
 package logstore
 
 import (
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -105,6 +107,44 @@ func TestTieredReadByTimeSkipsLeftoversBelowTheMark(t *testing.T) {
 	}
 	if pos.Time.UnixNano() != 109 {
 		t.Errorf("position %v, want time 109", pos.Time.UnixNano())
+	}
+}
+
+// A time read with nothing on disk after its position keeps the position, so
+// a reader looping over an empty memory buffer settles instead of rereading
+// everything from time zero again and again.
+func TestTimeReadWithNothingNewKeepsItsPosition(t *testing.T) {
+	emptyParquet := func(start log_buffer.MessagePosition, _, _ int64, _ log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		return log_buffer.NewMessagePosition(0, -2), false, nil
+	}
+	files := logReader{
+		list: func(log_buffer.MessagePosition, int64) ([]*filer_pb.Entry, error) { return nil, nil },
+		read: func(_ []*filer_pb.Entry, start log_buffer.MessagePosition, stopTsNs int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+			return logFiles(4, 9)(start, stopTsNs, each)
+		},
+	}
+	table := &fakeTable{mark: 6}
+	for name, read := range map[string]log_buffer.LogReadFromDiskFuncType{
+		"files":  mergeReadFuncs(files, emptyParquet),
+		"tiered": tierReadFuncs(func() (TableReader, error) { return table, nil }, mergeReadFuncs(files, emptyParquet)),
+	} {
+		start := log_buffer.NewMessagePosition(500, 7)
+		got, pos := readTiered(t, read, start, 0)
+		if len(got) != 0 || pos != start {
+			t.Errorf("%s: read %v and moved to %+v, want nothing and %+v", name, got, pos, start)
+		}
+
+		lb := log_buffer.NewLogBuffer("test", time.Hour, nil, read, func() {})
+		delivered := 0
+		if _, _, err := lb.LoopProcessLogDataWithOffset("test", log_buffer.NewMessagePosition(1, -2), 0, func() bool { return false }, func(*filer_pb.LogEntry, int64) (bool, error) {
+			if delivered++; delivered > 100 {
+				return true, fmt.Errorf("delivered %d entries from a partition holding 10", delivered)
+			}
+			return false, nil
+		}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		lb.ShutdownLogBuffer()
 	}
 }
 
