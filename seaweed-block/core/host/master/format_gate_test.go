@@ -129,6 +129,12 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 				if got := reasonOf(moveErr); got != wantReason {
 					t.Fatalf("level 1: MoveWorkspace onto node-b: reason %q, want %q", got, wantReason)
 				}
+				// The forced move's preview answers the same typed reason.
+				pv, err := r.ws.PreviewWorkspaceMove(r.ctx, &control.WorkspaceMove{RequestId: "p1", VolumeId: "placed", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
+					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "forced", Force: true})
+				if err != nil || pv.GetAdmitted() || pv.GetReasonCode() != wantReason {
+					t.Fatalf("level 1: preview of a forced move onto node-b: %+v %v, want reason_code %q", pv, err, wantReason)
+				}
 			})
 		}
 	}
@@ -277,6 +283,10 @@ func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
 	_, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-b", Confirm: "node-b"})
 	if status.Code(err) != codes.FailedPrecondition || reasonOf(err) != lifecycleclient.ReasonHostHoldsWork || !strings.Contains(status.Convert(err).Message(), "held") {
 		t.Fatalf("retire of a host holding a placement: %v (reason %q)", err, reasonOf(err))
+	}
+	// The held volumes are typed too: one metadata entry per volume.
+	if _, md := lifecycleclient.ReasonDetail(err); len(md) != 1 || md[lifecycleclient.VolumeMetadataPrefix+"held"] != "node-b" {
+		t.Fatalf("retire refusal metadata %v, want volume.held = node-b", md)
 	}
 	if _, err := r.lc.RetireHost(r.ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-b"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("retire with a confirm that does not match: %v", err)

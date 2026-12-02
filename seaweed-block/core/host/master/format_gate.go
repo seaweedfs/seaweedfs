@@ -377,6 +377,15 @@ func (e errHostHoldsWork) Error() string {
 	return fmt.Sprintf("retire refused: host %q holds a lease or an assignment for volumes %s; move them first", e.server, strings.Join(e.volumes, ", "))
 }
 
+// metadata keys each held volume for the refusal's typed detail.
+func (e errHostHoldsWork) metadata() map[string]string {
+	md := make(map[string]string, len(e.volumes))
+	for _, v := range e.volumes {
+		md[lifecycleclient.VolumeMetadataPrefix+v] = e.server
+	}
+	return md
+}
+
 // FinalizeFormat raises the cluster's format level to 1 (FormatGate:
 // Finalize; FormatGateMaster: the one durable step). It is refused while any
 // registered host has not reported reads_level >= 1 since this master
@@ -480,7 +489,7 @@ func (s *services) RetireHost(ctx context.Context, req *control.RetireHostReques
 	var holds errHostHoldsWork
 	switch {
 	case errors.As(err, &holds):
-		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonHostHoldsWork).Err()
+		return nil, lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonHostHoldsWork, holds.metadata()).Err()
 	case err != nil:
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
