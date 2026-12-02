@@ -75,12 +75,17 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	if marker != "" {
 		startFrom = bucketPrefix + marker
 	}
+	// Upload parts live under the bucket's .uploads folder, which the walk
+	// skips as one entry. Every path under it sorts before ".uploads0", so the
+	// range read resumes there, and the one key named ".uploads0" is looked up.
+	uploadsDir := bucketPrefix + s3_constants.MultipartUploadsFolder
+	pastUploads := s3_constants.MultipartUploadsFolder + "0"
 	for !page.done() {
 		listCtx, cancel := context.WithCancel(ctx)
 		stream, listErr := client.ListEntriesRecursive(listCtx, &filer_pb.ListEntriesRecursiveRequest{
 			Directory: bucketDir, Prefix: prefix, StartFrom: startFrom, Limit: recursiveListWindow,
 		})
-		received := 0
+		received, inUploads := 0, false
 		for listErr == nil && !page.done() {
 			var resp *filer_pb.ListEntriesRecursiveResponse
 			if resp, listErr = stream.Recv(); listErr != nil {
@@ -88,9 +93,26 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 			}
 			received++
 			startFrom = resp.Directory + "/" + resp.Entry.Name
+			if inUploads = resp.Directory == uploadsDir || strings.HasPrefix(resp.Directory, uploadsDir+"/"); inUploads {
+				break
+			}
 			listErr = page.add(resp.Directory, resp.Entry)
 		}
 		cancel()
+		if inUploads {
+			startFrom = bucketPrefix + pastUploads
+			if !strings.HasPrefix(pastUploads, prefix) {
+				continue
+			}
+			resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: bucketDir, Name: pastUploads})
+			if errors.Is(lookupErr, filer_pb.ErrNotFound) {
+				continue
+			}
+			if lookupErr != nil {
+				return response, false, fmt.Errorf("lookup %s/%s: %w", bucketDir, pastUploads, lookupErr)
+			}
+			listErr = page.add(bucketDir, resp.Entry)
+		}
 		switch {
 		case errors.Is(listErr, errRecursiveListFallback):
 			return response, false, nil

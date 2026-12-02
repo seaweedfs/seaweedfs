@@ -142,6 +142,10 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 				before := filer.recursiveCalls.Load()
 				got, pages := listAll(t, true, prefix, maxKeys)
 				require.Equal(t, want, got)
+				if prefix == "" {
+					// the first page steps over the .uploads folder with a second read
+					pages++
+				}
 				require.Equal(t, int32(pages), filer.recursiveCalls.Load()-before, "one range read per page")
 			})
 		}
@@ -174,6 +178,24 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		require.Equal(t, want, got2)
 		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
 		s3a.recursiveListDeclined.Delete("test")
+	})
+
+	t.Run("upload parts are stepped over, not read", func(t *testing.T) {
+		keys := []string{".uploads0", ".uploads1/x", ".uploads-/y", "b"}
+		for i := 0; i < 3000; i++ {
+			keys = append(keys, fmt.Sprintf(".uploads/big/%04d.part", i))
+		}
+		filer.entriesByDir = filerTreeOf("/buckets/test", keys, nil)
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		for _, prefix := range []string{"", ".", ".uploads", ".uploads/", ".uploads0"} {
+			for _, maxKeys := range []uint16{1, 1000} {
+				want, _ := listAll(t, false, prefix, maxKeys)
+				before := filer.recursiveCalls.Load()
+				got, pages := listAll(t, true, prefix, maxKeys)
+				require.Equal(t, want, got, "prefix %q max %d", prefix, maxKeys)
+				require.LessOrEqual(t, filer.recursiveCalls.Load()-before, int32(pages+1), "prefix %q max %d: the parts took windows of their own", prefix, maxKeys)
+			}
+		}
 	})
 
 	t.Run("a versions folder hands the page to the walk", func(t *testing.T) {
