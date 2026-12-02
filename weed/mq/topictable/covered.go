@@ -74,8 +74,10 @@ func CoveredLogFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, t 
 
 // DeleteCoveredLogFiles deletes CoveredLogFiles of partition p of t at mark,
 // as the topic's writer does once its commit is LogDeleteGrace old, and
-// returns their names.
-func DeleteCoveredLogFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, p topic.Partition, mark int64) ([]string, error) {
+// returns their names. Before each file, recheck, when set, gives the mark
+// as it is then; the deletes stop at the first file not below it, or at its
+// error.
+func DeleteCoveredLogFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, p topic.Partition, mark int64, recheck func() (int64, error)) ([]string, error) {
 	covered, err := CoveredLogFiles(ctx, client, t, p, mark)
 	if err != nil {
 		return nil, err
@@ -83,6 +85,14 @@ func DeleteCoveredLogFiles(ctx context.Context, client filer_pb.SeaweedFilerClie
 	dir := topic.PartitionDir(t, p)
 	var deleted []string
 	for _, file := range covered {
+		if recheck != nil {
+			if mark, err = recheck(); err != nil {
+				return deleted, err
+			}
+			if _, last, _ := logstore.LogFileOffsets(file); last >= mark {
+				return deleted, nil
+			}
+		}
 		if err := filer_pb.DoRemove(ctx, client, dir, file.Name, true, false, false, false, nil); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 			return deleted, fmt.Errorf("delete %s/%s: %w", dir, file.Name, err)
 		}

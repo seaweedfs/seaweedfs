@@ -165,35 +165,43 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot
 // at least topictable.LogDeleteGrace older than now holds wholly, of the
 // table as it is then, and only while this run still holds the topic's lock
-// and topic.conf still names the table as tt. A failure is only logged: the
-// next run, or the partition's leader, retries.
+// and topic.conf still names the table as tt; all three are checked again
+// before each file. A failure is only logged: the next run, or the
+// partition's leader, retries.
 func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
-	if held != nil && !held() {
-		return
+	deletable := func() (map[string]int64, error) {
+		if held != nil && !held() {
+			return nil, fmt.Errorf("lost lock %s", topictable.LockKey(t))
+		}
+		if _, err := topicTableOf(ctx, client, t, tt); err != nil {
+			return nil, err
+		}
+		state, err := loadCurrentMetadata(ctx, client, bucket, tablePath)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkTopicTableOwner(state.Metadata, t, tt); err != nil {
+			return nil, err
+		}
+		return topictable.DeletableOffsets(state.Metadata, now)
 	}
-	if _, err := topicTableOf(ctx, client, t, tt); err != nil {
+	marks, err := deletable()
+	if err != nil {
 		glog.V(1).Infof("mq topic table %s: keep its logs: %v", t, err)
 		return
 	}
-	state, err := loadCurrentMetadata(ctx, client, bucket, tablePath)
-	if err == nil {
-		err = checkTopicTableOwner(state.Metadata, t, tt)
-	}
-	var marks map[string]int64
-	if err == nil {
-		marks, err = topictable.DeletableOffsets(state.Metadata, now)
-	}
-	if err != nil {
-		glog.Warningf("mq topic table %s: offsets to delete logs below: %v", t, err)
-		return
-	}
 	for _, p := range partitions {
-		deleted, err := topictable.DeleteCoveredLogFiles(ctx, client, t, p, marks[topictable.PartitionName(t, p)])
-		if err != nil {
-			glog.Warningf("mq topic table %s: delete logs of %s its table holds: %v", t, p, err)
-		}
+		name := topictable.PartitionName(t, p)
+		deleted, err := topictable.DeleteCoveredLogFiles(ctx, client, t, p, marks[name], func() (int64, error) {
+			marks, err := deletable()
+			return marks[name], err
+		})
 		if len(deleted) > 0 {
 			glog.V(1).Infof("mq topic table %s: deleted %d log files of %s its table holds", t, len(deleted), p)
+		}
+		if err != nil {
+			glog.V(1).Infof("mq topic table %s: keep the rest of its logs: %v", t, err)
+			return
 		}
 	}
 }

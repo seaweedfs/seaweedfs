@@ -42,6 +42,8 @@ type fakeFilerServer struct {
 	entries      map[string]map[string]*filer_pb.Entry // dir → name → entry
 	beforeUpdate func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error
 	beforeLookup func(*fakeFilerServer, *filer_pb.LookupDirectoryEntryRequest)
+	// runs before a delete applies, without the lock, so it can change entries
+	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
 	// applies the next update but answers with an error, as a lost reply does
 	loseUpdateReply bool
 
@@ -199,6 +201,12 @@ func (f *fakeFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 }
 
 func (f *fakeFilerServer) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.mu.Lock()
+	beforeDelete := f.beforeDelete
+	f.mu.Unlock()
+	if beforeDelete != nil {
+		beforeDelete(f, req)
+	}
 	f.mu.Lock()
 	f.deleteCalls++
 

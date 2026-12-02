@@ -1020,3 +1020,55 @@ func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
 	}
 	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
 }
+
+// A run whose topic leaves the table, or whose table is dropped or replaced,
+// after its cleanup started deletes no further log file: each delete checks
+// the lock, topic.conf and the table again first.
+func TestTopicTableCleanupStopsWhenTheTableMovesAway(t *testing.T) {
+	for name, move := range map[string]func(*testing.T, *topicTableFixture){
+		"detached": func(t *testing.T, f *topicTableFixture) { f.writeConf(t, nil, nil) },
+		"dropped": func(t *testing.T, f *topicTableFixture) {
+			f.fs.mu.Lock()
+			delete(f.fs.entries[path.Join(s3tables.TablesPath, f.setup.BucketName, f.setup.Namespace)], f.setup.TableName)
+			f.fs.mu.Unlock()
+		},
+		"replaced": func(t *testing.T, f *topicTableFixture) { populateTable(t, f.fs, f.setup) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTopicTableFixture(t, nil)
+			p := partitionOf(gen2, 0, 4096)
+			ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			f.fence(p, false)
+			first := f.writeLog(t, p, ts, entries(0, 5, ts)...)
+			second := f.writeLog(t, p, ts, entries(5, 9, ts)...)
+			newest := f.writeLog(t, p, ts, entries(9, 12, ts)...)
+			if result := f.copy(t); !result.committed {
+				t.Fatalf("copy %+v", result)
+			}
+			conf, err := topicTableOf(context.Background(), f.client, f.topic, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			moved := false
+			f.fs.mu.Lock()
+			f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+				if !moved && req.Name == first {
+					moved = true
+					move(t, f)
+				}
+			}
+			f.fs.mu.Unlock()
+			deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+				[]topic.Partition{p}, nil, time.Now().Add(topictable.LogDeleteGrace))
+			var logs []string
+			for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+				if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+					logs = append(logs, entry.Name)
+				}
+			}
+			if !slices.Equal(logs, []string{second, newest}) {
+				t.Fatalf("logs %v, want %s kept after the table moved away", logs, second)
+			}
+		})
+	}
+}

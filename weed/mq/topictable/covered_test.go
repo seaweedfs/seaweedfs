@@ -57,7 +57,7 @@ func TestDeleteOnlyFilesWhollyBelowTheMark(t *testing.T) {
 	}
 	f.Put(dir, topic.PartitionFenceName, nil)
 
-	deleted, err := topictable.DeleteCoveredLogFiles(t.Context(), f.Client, viewTopic, partitionA, 10)
+	deleted, err := topictable.DeleteCoveredLogFiles(t.Context(), f.Client, viewTopic, partitionA, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,10 +71,10 @@ func TestDeleteOnlyFilesWhollyBelowTheMark(t *testing.T) {
 		}
 	}
 
-	if deleted, err = topictable.DeleteCoveredLogFiles(t.Context(), f.Client, viewTopic, partitionA, 100); err != nil || !slices.Equal(deleted, []string{straddling}) {
+	if deleted, err = topictable.DeleteCoveredLogFiles(t.Context(), f.Client, viewTopic, partitionA, 100, nil); err != nil || !slices.Equal(deleted, []string{straddling}) {
 		t.Errorf("past every offset deleted %v %v, want all but the newest file", deleted, err)
 	}
-	if deleted, err = topictable.DeleteCoveredLogFiles(t.Context(), f.Client, viewTopic, partitionB, 100); err != nil || len(deleted) != 0 {
+	if deleted, err = topictable.DeleteCoveredLogFiles(t.Context(), f.Client, viewTopic, partitionB, 100, nil); err != nil || len(deleted) != 0 {
 		t.Errorf("a partition without files: %v %v", deleted, err)
 	}
 }
