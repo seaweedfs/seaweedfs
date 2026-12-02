@@ -1,13 +1,23 @@
 #!/bin/sh
 
-# Enable FIPS 140-3 mode by default (Go 1.24+)
-# To disable: docker run -e GODEBUG=fips140=off ...
-# For strict mode: docker run -e GODEBUG=fips140=only ...
-# The default goes first: Go applies the last of repeated GODEBUG settings, so
-# the caller's fips140 value wins.
+# FIPS 140-3 mode is on by default, for the Go processes and the Rust
+# binaries alike. To pick another mode: docker run -e WEED_FIPS_MODE=off (or
+# strict) ..., or set fips.mode in security.toml. WEED_FIPS_MODE_DEFAULT is
+# the mode when neither sets one; set it empty to leave every process in its
+# own default (fips140=off for Go, off for Rust).
+# Go processes take their mode from the fips140 GODEBUG, which is put first,
+# so a fips140 value the caller sets wins; a Go process refuses to start when
+# it differs from the mode stated here or in security.toml.
 # Transparent huge pages are a host-wide setting this image cannot change; to
 # turn them off for this process only, append GODEBUG=disablethp=1.
-export GODEBUG="fips140=on${GODEBUG:+,$GODEBUG}"
+export WEED_FIPS_MODE_DEFAULT="${WEED_FIPS_MODE_DEFAULT-on}"
+case "${WEED_FIPS_MODE:-$WEED_FIPS_MODE_DEFAULT}" in
+  off) fips140=off ;;
+  on) fips140=on ;;
+  strict) fips140=only ;;
+  *) fips140= ;;
+esac
+export GODEBUG="${fips140:+fips140=$fips140}${fips140:+${GODEBUG:+,}}${GODEBUG}"
 
 # Fix permissions for mounted volumes
 # If /data is mounted from host, it might have different ownership
