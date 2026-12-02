@@ -38,6 +38,7 @@ func fullestHead(sized bool) Head {
 		s.Dependents = deps(root, targets...)
 		if sized {
 			s.ManifestBytes = u64(math.MaxUint64)
+			s.Gen = math.MaxUint64
 		}
 		h.Snapshots[wide(MaxSnapshotNameBytes, i)] = s
 	}
@@ -49,7 +50,7 @@ func fullestHead(sized bool) Head {
 
 // The v1.1 fields fit HEAD's inline limit with room to spare: the fullest
 // HEAD the bounds allow, with every size at its widest, encodes under
-// MaxHeadBytes; v1.1 adds at most 512 bytes to it; and at least 16 KiB stays
+// MaxHeadBytes; v1.1 adds at most 1024 bytes to it; and at least 16 KiB stays
 // free for ext (the ext contract's budget: a writer's own ext must keep the
 // fullest HEAD under the limit, which Encode enforces).
 func TestTheFullestHeadFitsWithTheV11Sizes(t *testing.T) {
@@ -63,8 +64,8 @@ func TestTheFullestHeadFitsWithTheV11Sizes(t *testing.T) {
 	}
 	added, free := len(v1)-len(v0), MaxHeadBytes-len(v1)
 	t.Logf("fullest HEAD: v1.0 %d bytes, v1.1 %d (+%d), %d free of %d", len(v0), len(v1), added, free, MaxHeadBytes)
-	if added > 512 {
-		t.Fatalf("v1.1 adds %d bytes to the fullest HEAD, want at most 512", added)
+	if added > 1024 {
+		t.Fatalf("v1.1 adds %d bytes to the fullest HEAD, want at most 1024", added)
 	}
 	if free < 16<<10 {
 		t.Fatalf("the fullest v1.1 HEAD leaves %d bytes, want at least 16 KiB for ext", free)

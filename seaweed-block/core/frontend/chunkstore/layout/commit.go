@@ -167,7 +167,14 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 				meta.Operation.Epoch = h.Epoch
 				next.Version = 1
 			}
-			next.Snapshots[snapshot] = Snapshot{Root: root, Position: position, Meta: meta}
+			var publishingGen uint64
+			if next.Version == HeadVersion1 {
+				if h.Gen == ^uint64(0) {
+					return Head{}, false, ErrHeadGenerationExhausted
+				}
+				publishingGen = h.Gen + 1
+			}
+			next.Snapshots[snapshot] = Snapshot{Root: root, Position: position, Gen: publishingGen, Meta: meta}
 		}
 	}
 	rn := root

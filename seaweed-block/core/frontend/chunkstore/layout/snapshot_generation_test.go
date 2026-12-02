@@ -181,31 +181,12 @@ func TestRunDeleteSnapshotAt_InterruptAtEveryStep(t *testing.T) {
 	})
 }
 
-func TestMixedLegacyStampPreservesPublishedSibling(t *testing.T) {
+func TestMixedLegacyVersionOneHeadIsRefused(t *testing.T) {
 	h := idleHead()
 	h.Version = HeadVersion1
 	h.Snapshots = map[string]Snapshot{"old": {Root: RootName{}, Gen: 4}, "legacy": {Root: RootName{}}}
-	next, changed, err := h.StampSnapshotGenerations()
-	if err != nil || !changed {
-		t.Fatalf("mixed stamp: %v %v", changed, err)
-	}
-	if next.Snapshots["old"].Gen != 4 || next.Snapshots["legacy"].Gen != 8 {
-		t.Fatalf("published identity reminted: %+v", next.Snapshots)
-	}
-	if h.Snapshots["old"].Gen != 4 || h.Snapshots["legacy"].Gen != 0 {
-		t.Fatal("pre-CAS input changed")
-	}
-	raw, err := next.Encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	reread, err := DecodeHead(raw, 8, h.VolumeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	retry, changed, err := reread.StampSnapshotGenerations()
-	if err != nil || changed || retry.Snapshots["old"].Gen != 4 || retry.Snapshots["legacy"].Gen != 8 {
-		t.Fatalf("mixed stamp reply-loss retry: %+v %v %v", retry.Snapshots, changed, err)
+	if _, _, err := h.StampSnapshotGenerations(); err == nil {
+		t.Fatal("invalid persisted modern HEAD repaired instead of refused")
 	}
 }
 
@@ -234,5 +215,30 @@ func TestSnapshotDeletePreservesPublishedSibling(t *testing.T) {
 	reread, err := DecodeHead(raw, next.Gen, h.VolumeID)
 	if err != nil || reread.Snapshots["keep"].Gen != 4 {
 		t.Fatalf("persisted survivor: %v", err)
+	}
+}
+
+func TestVersionOneHeadRefusesUnstampedSnapshot(t *testing.T) {
+	h := idleHead()
+	h.Version = HeadVersion1
+	h.Snapshots = map[string]Snapshot{"legacy": {Root: RootName{}}}
+	if _, err := h.Encode(); err == nil {
+		t.Fatal("encoded version-1 HEAD with gen-0 snapshot")
+	}
+}
+
+func TestSnapshotOperationEntryUsesBoundPublishingGeneration(t *testing.T) {
+	_, h, req := commitFixture(t)
+	meta := SnapshotMeta{Operation: &SnapshotOperationBinding{ID: "create", Instance: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Owner: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Sequence: 1, Fingerprint: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}
+	next, changed, err := h.Commit(me, req.Session, RootName{}, req.Position, req.Snapshot, meta, StateLive)
+	if err != nil || !changed {
+		t.Fatalf("commit: changed=%t err=%v", changed, err)
+	}
+	snapshot := next.Snapshots[req.Snapshot]
+	if snapshot.Gen != h.Gen+1 || snapshot.Gen != snapshot.Meta.Operation.Generation {
+		t.Fatalf("entry and receipt generation diverge: %+v", snapshot)
+	}
+	if h.Snapshots[req.Snapshot].Gen != 0 {
+		t.Fatal("source HEAD mutated")
 	}
 }

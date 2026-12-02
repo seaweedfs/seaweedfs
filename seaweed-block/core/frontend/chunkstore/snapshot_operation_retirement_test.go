@@ -451,6 +451,7 @@ func TestSnapshotOperationBoundReceiptCanBeRebuiltAndRetiredBeforeRemoval(t *tes
 	}
 	sn := h.Snapshots["s"]
 	sn.Meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner, Sequence: op.Sequence, Fingerprint: op.Fingerprint, Generation: h.Gen + 1, Epoch: h.Epoch}
+	sn.Gen = sn.Meta.Operation.Generation
 	h.Snapshots["s"] = sn
 	h.Version = 1
 	if err := store.UpdateHead(ctx, h.Gen, h, layout.CauseCommit); err != nil {

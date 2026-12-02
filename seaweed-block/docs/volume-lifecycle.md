@@ -491,7 +491,8 @@ invocation with the same ID and without `--no-wait` executes or resumes it.
 The CLI is the offline executor: no daemon continues a no-wait delete. Success
 means the logical unlink and durable reclamation intent committed; physical
 reclamation continues independently. A legacy snapshot must first be stamped by
-a v1.1 holder; `snapshot_generation_unavailable` is retryable and does not delete.
+the first v1.1 HEAD write by a v1.1 holder (a cut or snapshot commit stamps
+every legacy entry in that write); `snapshot_generation_unavailable` is retryable and does not delete.
 The name-only example above applies to legacy v1.0 HEADs.
 
 `snapshots` answers a JSON array with one entry per published snapshot, in name

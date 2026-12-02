@@ -145,6 +145,12 @@ func kernelCell(t *testing.T, state, entry string) string {
 		cursor := ListCursor{Ref: ref, Kind: p.Kind, Producer: p.Producer, Generation: p.Generation, Target: p.Target}
 		if nv.memHead.h != nil {
 			nv.memHead.h.Version = HeadVersion1
+			for name, snapshot := range nv.memHead.h.Snapshots {
+				if snapshot.Gen == 0 {
+					snapshot.Gen = h.Gen
+					nv.memHead.h.Snapshots[name] = snapshot
+				}
+			}
 			if sn, found := nv.memHead.h.Snapshots["daily"]; found {
 				sn.Gen = 4
 				sn.Dependents = nil
@@ -173,6 +179,12 @@ func kernelCell(t *testing.T, state, entry string) string {
 		} else {
 			if nv.memHead.h != nil {
 				nv.memHead.h.Version = HeadVersion1
+				for name, snapshot := range nv.memHead.h.Snapshots {
+					if snapshot.Gen == 0 {
+						snapshot.Gen = h.Gen
+						nv.memHead.h.Snapshots[name] = snapshot
+					}
+				}
 				nv.memHead.h.List = cursor.clone()
 			}
 			_, err = RunAdvanceList(ctx, cs, me, "c1", func(context.Context, ListPage) error { return nil })

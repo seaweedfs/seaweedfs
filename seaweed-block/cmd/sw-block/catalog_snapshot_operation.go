@@ -64,14 +64,14 @@ func chunkAdmitCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatal
 			return 0, layout.ErrHeadAbsent
 		}
 		if h.Version != layout.HeadVersion1 {
-			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "attach with a v1.1 holder to stamp snapshot generations before operation-based deletion", Retryable: true}
+			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "make the first v1.1 HEAD write with a v1.1 holder to stamp snapshot generations before operation-based deletion", Retryable: true}
 		}
 		target, found := h.Snapshots[name]
 		if !found {
 			return 0, nil
 		}
 		if target.Gen == 0 {
-			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "snapshot has no publishing generation; attach with a v1.1 holder first", Retryable: true}
+			return 0, &chunkstore.CatalogError{Code: "snapshot_generation_unavailable", Message: "snapshot has no publishing generation; make the first v1.1 HEAD write with a v1.1 holder first", Retryable: true}
 		}
 		return target.Gen, nil
 	})

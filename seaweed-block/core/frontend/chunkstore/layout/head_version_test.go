@@ -20,7 +20,7 @@ func TestHeadVersion1RoundTripsWithItsExtVerbatim(t *testing.T) {
 	h.Current, h.Position = &root, 9
 	h.Version, h.CurrentBytes = HeadVersion1, u64(4096)
 	h.Ext = json.RawMessage(`{"later":{"a":1}}`)
-	h.Snapshots = map[string]Snapshot{"s1": {Root: root, Position: 9, ManifestBytes: u64(4096)}}
+	h.Snapshots = map[string]Snapshot{"s1": {Root: root, Gen: 7, Position: 9, ManifestBytes: u64(4096)}}
 	b, err := h.Encode()
 	if err != nil {
 		t.Fatal(err)

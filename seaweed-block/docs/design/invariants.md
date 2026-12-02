@@ -1374,7 +1374,7 @@ Notes:
 
 | ID | Statement | Transition | Enforced in | Guard | Model | Status |
 |---|---|---|---|---|---|---|
-| `INV-SNAPSHOT-INCARNATION-001` | A snapshot identity is its name and immutable publishing HEAD generation within the volume ID. A resumed delete removes only its admitted incarnation; a recreated name is preserved. Zero requires legacy stamping. | M9 snapshot publication and target-qualified removal | `layout/head.go`, `layout/snapshot_generation.go`; producer integration pending | `TestSnapshotPublishingGenerationGolden`, `TestLegacySnapshotStampKeepsOneIdentityAcrossRetry`, `TestSnapshotDeleteTargetSparesAnUnchangedImageRecreation`, `TestSnapshotDeleteCASConflictKeepsCapturedIncarnation` | SnapDelete rows 241-245 | STUB |
+| `INV-SNAPSHOT-INCARNATION-001` | A snapshot identity is its name and immutable publishing HEAD generation within the volume ID. A resumed delete removes only its admitted incarnation; a recreated name is preserved. Every version-1 publication stamps legacy entries at base+1; zero is refused. | M9 snapshot publication and target-qualified removal | `layout/head.go` `runTransition`, `check`; `layout/commit.go` `Commit`; `layout/snapshot_generation.go` | `TestSnapshotPublishingGenerationGolden`, `TestLegacySnapshotStampKeepsOneIdentityAcrossRetry`, `TestSnapshotDeleteTargetSparesAnUnchangedImageRecreation`, `TestSnapshotDeleteCASConflictKeepsCapturedIncarnation`, `TestSnapshotDeletePublicAfterV11CommitStampsEveryIncarnation`, `TestVersionOneHeadRefusesUnstampedSnapshot` | SnapDelete rows 241-245 | ACTIVE |
 
 ### Immutable list continuation integration
 

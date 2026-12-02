@@ -374,6 +374,9 @@ func (h Head) check() error {
 		return fmt.Errorf("%w: %d dependents in HEAD, at most %d", ErrMalformed, n, MaxDependentsPerHead)
 	}
 	for n, s := range h.Snapshots {
+		if h.Version == HeadVersion1 && s.Gen == 0 {
+			return fmt.Errorf("%w: v1.1 snapshot %q lacks a publishing generation", ErrMalformed, n)
+		}
 		if s.Gen != 0 && h.Version == 0 {
 			return fmt.Errorf("%w: v1.0 snapshot %q carries a publishing generation", ErrMalformed, n)
 		}
@@ -713,6 +716,20 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	next, changed, err := t(h)
 	if err != nil || !changed {
 		return next, err
+	}
+	// Every modern publication stamps inherited legacy entries at this CAS,
+	// before validation and the receipt guard observe the proposed HEAD.
+	if next.Version == HeadVersion1 {
+		if h.Gen == ^uint64(0) {
+			return Head{}, ErrHeadGenerationExhausted
+		}
+		next = next.clone()
+		for name, snapshot := range next.Snapshots {
+			if snapshot.Gen == 0 {
+				snapshot.Gen = h.Gen + 1
+				next.Snapshots[name] = snapshot
+			}
+		}
 	}
 	if err := next.check(); err != nil {
 		return Head{}, err

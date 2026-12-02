@@ -112,6 +112,7 @@ func TestSnapshotOperationSplitPublishReadmissionSettlesOneBinding(t *testing.T)
 			next.Version = 1
 			sn := next.Snapshots["s"]
 			sn.Meta.Operation = &layout.SnapshotOperationBinding{ID: op.ID, Instance: op.Instance, Owner: op.Owner, Sequence: op.Sequence, Fingerprint: op.Fingerprint, Generation: h.Gen + 1, Epoch: h.Epoch}
+			sn.Gen = sn.Meta.Operation.Generation
 			next.Snapshots["s"] = sn
 			if err := st.GuardSnapshotOperations(ctx, h, next); err != nil {
 				t.Fatal(err)
@@ -183,6 +184,7 @@ func TestSnapshotOperationBindingCanonicalRoundTrip(t *testing.T) {
 	}
 	sn := h.Snapshots["s"]
 	sn.Meta.Operation = &layout.SnapshotOperationBinding{ID: "original-op", Instance: strings.Repeat("a", 32), Owner: strings.Repeat("b", 32), Sequence: 1, Fingerprint: strings.Repeat("c", 64), Generation: h.Gen, Epoch: h.Epoch}
+	sn.Gen = sn.Meta.Operation.Generation
 	h.Snapshots["s"] = sn
 	h.Version = 1
 	raw, err := h.Encode()

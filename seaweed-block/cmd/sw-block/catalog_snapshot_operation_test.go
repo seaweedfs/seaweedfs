@@ -297,3 +297,68 @@ func TestSnapshotDeletePublicInitiallyAbsentIsRetainedRefusal(t *testing.T) {
 		t.Fatalf("absence not retained: %+v %v", op, err)
 	}
 }
+
+func TestSnapshotDeletePublicAfterV11CommitStampsEveryIncarnation(t *testing.T) {
+	for _, snapshot := range []string{"modern", ""} {
+		t.Run("snapshot="+snapshot, func(t *testing.T) {
+			ctx := context.Background()
+			mem := newMemChunkStore()
+			useMemChunkStore(t, mem)
+			v := cliVolume(t, mem, "v1", "legacy-one")
+			addSnapshot(t, mem, v, "legacy-two", layout.SnapshotMeta{}, "legacy-second", 2)
+			cat, _ := chunkstore.NewBCatalog(mem, mem, defaultChunkPathCLI)
+			st, _ := cat.Store(v)
+			h, _, err := st.ReadHead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, _ := layout.NewReader(defaultChunkPathCLI, v.Dir(), st.Fetch)
+			image, err := reader.Open(ctx, *h.Current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, _, err := image.Resolve(ctx, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries := map[uint64]layout.Ref{1: ref}
+			me := layout.HolderID{Epoch: 1, Holder: "s/r", ClaimID: "k"}
+			begun, err := layout.RunBegin(ctx, st, me, "modern-cut")
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, segments, _ := layout.Build(entries)
+			rn, rb, _ := layout.NameRoot(root)
+			objects := map[string][]byte{rn.Path(): rb}
+			for name, data := range segments {
+				objects[name.Path()] = data
+			}
+			for name, data := range objects {
+				if err := layout.EnsureObject(ctx, st, name, data, "modern-cut"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			committed, err := layout.RunCommit(ctx, st, st, v.Name, me, layout.CommitRequest{Session: "modern-cut", Prev: entries, Next: entries, Position: 3, Snapshot: snapshot, V11: true}, layout.CauseCommit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, entry := range committed.Snapshots {
+				if entry.Gen != begun.Gen+1 {
+					t.Fatalf("snapshot %s generation=%d want=%d", name, entry.Gen, begun.Gen+1)
+				}
+				args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", name, "--request-id", "delete-" + name})
+				code, out, logs := runChunk(args...)
+				if code != 0 {
+					t.Fatalf("delete %s: code=%d %s %s", name, code, out, logs)
+				}
+				if _, err := layout.RunConsumeSnapshotDeleteIntent(ctx, st, reader); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, _, err := st.ReadHead(ctx)
+			if err != nil || len(after.Snapshots) != 0 {
+				t.Fatalf("snapshots remain: %+v err=%v", after, err)
+			}
+		})
+	}
+}

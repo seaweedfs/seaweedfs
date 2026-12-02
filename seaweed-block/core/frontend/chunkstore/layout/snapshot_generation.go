@@ -8,7 +8,7 @@ import (
 
 // ErrSnapshotGenerationMissing refuses admission against an unstamped legacy
 // snapshot. Zero is not an incarnation and cannot be a delete target.
-var ErrSnapshotGenerationMissing = errors.New("layout: snapshot needs its v1.1 publishing generation: start a v1.1 holder to upgrade HEAD")
+var ErrSnapshotGenerationMissing = errors.New("layout: snapshot needs its v1.1 publishing generation: the first v1.1 HEAD write stamps legacy snapshots")
 
 // ErrHeadGenerationExhausted refuses publication instead of wrapping an
 // incarnation to zero.
