@@ -1,8 +1,10 @@
 package shell
 
 import (
+	"bytes"
 	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -88,12 +90,18 @@ func TestVacuumRequestsForPattern(t *testing.T) {
 		// unreachable address keeps the low-disk probe a fast miss
 		&master_pb.VolumeInformationMessage{Id: 3, Collection: "", Size: 100, ReadOnly: true},
 		&master_pb.VolumeInformationMessage{Id: 4, Collection: "b", Size: 100},
+		// held by a readonlyCanDelete mark: skipped too, but reported as left
+		// to the automatic sweep when its garbage is over the threshold
+		&master_pb.VolumeInformationMessage{Id: 5, Collection: "", Size: 100, DeletedByteCount: 50, ReadOnly: true, ReadOnlyCanDelete: true},
+		&master_pb.VolumeInformationMessage{Id: 6, Collection: "", Size: 100, DeletedByteCount: 10, ReadOnly: true, ReadOnlyCanDelete: true},
+		// tiered to remote storage: no vacuum compacts it, so not reported
+		&master_pb.VolumeInformationMessage{Id: 7, Collection: "", Size: 100, DeletedByteCount: 50, ReadOnly: true, ReadOnlyCanDelete: true, RemoteStorageName: "s3"},
 	)
 	node.Id = "localhost:1"
 	topo := vacuumTestTopology(node)
 
 	// A named collection sweeps as a single collection-scoped request.
-	reqs, err := vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, "a"))
+	reqs, err := vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, "a"), 0.3)
 	if err != nil {
 		t.Fatalf("pattern a: %v", err)
 	}
@@ -102,7 +110,7 @@ func TestVacuumRequestsForPattern(t *testing.T) {
 	}
 
 	// Patterns cover several named collections.
-	reqs, err = vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, "a,b"))
+	reqs, err = vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, "a,b"), 0.3)
 	if err != nil {
 		t.Fatalf("pattern a,b: %v", err)
 	}
@@ -117,16 +125,20 @@ func TestVacuumRequestsForPattern(t *testing.T) {
 	// The unnamed collection resolves to per-volume requests — no Collection
 	// value selects it alone, and the read-only volume is skipped because the
 	// probe cannot confirm low disk space.
-	reqs, err = vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, CollectionDefault))
+	var out bytes.Buffer
+	reqs, err = vacuumRequestsForPattern(nil, &out, topo, mustMatcher(t, CollectionDefault), 0.3)
 	if err != nil {
 		t.Fatalf("%s: %v", CollectionDefault, err)
 	}
 	if len(reqs) != 1 || reqs[0].VolumeId != 2 || reqs[0].Collection != "" {
 		t.Fatalf("%s: got %v, want one per-volume request for volume 2", CollectionDefault, reqs)
 	}
+	if want := "1 volume(s) of the unnamed collection hold garbage above 0.3 under a readonlyCanDelete mark and are left to the automatic sweep: [5]"; !strings.Contains(out.String(), want) {
+		t.Fatalf("%s: output %q does not report the marked volume left to the sweep", CollectionDefault, out.String())
+	}
 
 	// A filter hitting nothing is an error, not a silent no-op.
-	if _, err = vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, "missing")); err == nil {
+	if _, err = vacuumRequestsForPattern(nil, io.Discard, topo, mustMatcher(t, "missing"), 0.3); err == nil {
 		t.Fatal("expected an error for a filter matching no collection")
 	}
 }

@@ -164,7 +164,7 @@ func (c *commandVacuum) Do(args []string, commandEnv *CommandEnv, writer io.Writ
 		if *volumeIds != "" {
 			requests, err = vacuumRequestsForVolumeIds(topo, collectionMatcher, volumeIdInts)
 		} else {
-			requests, err = vacuumRequestsForPattern(commandEnv.option.GrpcDialOption, writer, topo, collectionMatcher)
+			requests, err = vacuumRequestsForPattern(commandEnv.option.GrpcDialOption, writer, topo, collectionMatcher, *garbageThreshold)
 		}
 		if err != nil {
 			return err
@@ -205,13 +205,17 @@ func describeVacuumRequest(req *master_pb.VacuumVolumeRequest) string {
 type vidReplica struct {
 	server   pb.ServerAddress
 	readOnly bool
+	// canDelete: read-only but still taking deletes and not tiered, which a
+	// readonlyCanDelete mark (or low disk space) leaves the copy in.
+	canDelete bool
+	garbage   float64
 }
 
 // vacuumRequestsForPattern resolves a collection filter to the sweep requests
 // that cover it: one per matched named collection, which keeps the server's
 // read-only skip, plus per-volume requests for the unnamed collection — no
 // Collection value scopes the RPC to it alone.
-func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, topo *master_pb.TopologyInfo, collectionMatcher *wildcard.CollectionMatcher) ([]*master_pb.VacuumVolumeRequest, error) {
+func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, topo *master_pb.TopologyInfo, collectionMatcher *wildcard.CollectionMatcher, garbageThreshold float64) ([]*master_pb.VacuumVolumeRequest, error) {
 	collections := make(map[string]bool)
 	defaultReplicas := make(map[uint32][]vidReplica)
 	eachDataNode(topo, func(_ DataCenterId, _ RackId, dn *master_pb.DataNodeInfo) {
@@ -222,10 +226,15 @@ func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, 
 				}
 				collections[v.Collection] = true
 				if v.Collection == "" {
-					defaultReplicas[v.Id] = append(defaultReplicas[v.Id], vidReplica{
-						server:   pb.NewServerAddressFromDataNode(dn),
-						readOnly: v.ReadOnly,
-					})
+					replica := vidReplica{
+						server:    pb.NewServerAddressFromDataNode(dn),
+						readOnly:  v.ReadOnly,
+						canDelete: v.ReadOnly && v.ReadOnlyCanDelete && v.RemoteStorageName == "",
+					}
+					if v.Size > 0 {
+						replica.garbage = float64(v.DeletedByteCount) / float64(v.Size)
+					}
+					defaultReplicas[v.Id] = append(defaultReplicas[v.Id], replica)
 				}
 			}
 		}
@@ -247,7 +256,7 @@ func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, 
 	// readonlyCanDelete mark is left to the sweep: a per-volume request
 	// compacts every replica, including one the master holds under that same
 	// mark in its duplicate-id quarantine.
-	var defaultVids []uint32
+	var defaultVids, leftToSweep []uint32
 	for vid, replicas := range defaultReplicas {
 		writable := false
 		for _, r := range replicas {
@@ -257,15 +266,40 @@ func vacuumRequestsForPattern(grpcDialOption grpc.DialOption, writer io.Writer, 
 			}
 		}
 		if !writable && !anyReplicaDiskSpaceLow(grpcDialOption, replicas, vid, writer) {
+			if markedCanDeleteAboveThreshold(replicas, garbageThreshold) {
+				leftToSweep = append(leftToSweep, vid)
+			}
 			continue
 		}
 		defaultVids = append(defaultVids, vid)
 	}
 	sort.Slice(defaultVids, func(i, j int) bool { return defaultVids[i] < defaultVids[j] })
+	// The "skipped by the sweep" hint leaves these out because the sweep does
+	// compact them, so say here that this command did not.
+	if len(leftToSweep) > 0 {
+		sort.Slice(leftToSweep, func(i, j int) bool { return leftToSweep[i] < leftToSweep[j] })
+		fmt.Fprintf(writer, "%d volume(s) of the unnamed collection hold garbage above %g under a readonlyCanDelete mark and are left to the automatic sweep: %v\n", len(leftToSweep), garbageThreshold, leftToSweep)
+	}
 	for _, vid := range defaultVids {
 		requests = append(requests, &master_pb.VacuumVolumeRequest{VolumeId: vid})
 	}
 	return requests, nil
+}
+
+// markedCanDeleteAboveThreshold reports a volume whose every replica still
+// takes deletes, so no read-only mark refuses them, and whose garbage is over
+// the threshold on at least one replica.
+func markedCanDeleteAboveThreshold(replicas []vidReplica, garbageThreshold float64) bool {
+	above := false
+	for _, r := range replicas {
+		if !r.canDelete {
+			return false
+		}
+		if r.garbage >= garbageThreshold {
+			above = true
+		}
+	}
+	return above
 }
 
 // anyReplicaDiskSpaceLow probes read-only replicas for the low-disk condition
