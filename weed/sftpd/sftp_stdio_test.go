@@ -1,6 +1,7 @@
 package sftpd
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 func TestStdioUser(t *testing.T) {
@@ -81,6 +83,12 @@ func TestServeStdio(t *testing.T) {
 	if wd, err := client.Getwd(); err != nil || wd != "/" {
 		t.Errorf("Getwd = %q, %v; want /", wd, err)
 	}
+	// Only extensions weed implements are advertised.
+	for name, want := range map[string]bool{"posix-rename@openssh.com": true, "hardlink@openssh.com": false, "statvfs@openssh.com": false} {
+		if _, ok := client.HasExtension(name); ok != want {
+			t.Errorf("%s advertised = %v, want %v", name, ok, want)
+		}
+	}
 	client.Close()
 
 	select {
@@ -90,5 +98,24 @@ func TestServeStdio(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("ServeStdio did not return after the client closed")
+	}
+}
+
+// weed has no symlinks or hardlinks. OP_UNSUPPORTED lets clients fall back,
+// also for a relative link target that leaves the home directory.
+func TestLinksAnswerOpUnsupported(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{})
+	fs.user.HomeDir = "/home/alice"
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	for _, c := range []struct{ method, path, target string }{
+		{"Symlink", "/a", "/b"},
+		{"Symlink", "../shared", "link"},
+		{"Link", "/a", "/b"},
+	} {
+		req := sftp.NewRequest(c.method, c.path)
+		req.Target = c.target
+		if err := fs.dispatchCmd(req); !errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+			t.Errorf("%s %s -> %s: got %v, want OP_UNSUPPORTED", c.method, c.path, c.target, err)
+		}
 	}
 }

@@ -108,6 +108,12 @@ func (fs *SftpServer) withTimeoutContext(fn func(ctx context.Context) error) err
 // ==================== Command Dispatcher ====================
 
 func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
+	if r.Method == "Symlink" || r.Method == "Link" {
+		// Answer before resolving paths: for Symlink, Filepath is the raw link
+		// target. OP_UNSUPPORTED lets clients fall back.
+		glog.V(1).Infof("Dispatch: unsupported %s %s -> %s", r.Method, r.Filepath, r.Target)
+		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
+	}
 	absPath, err := fs.toAbsolutePath(r.Filepath)
 	if err != nil {
 		return err
@@ -134,7 +140,7 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 		}
 		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
 	default:
-		return fmt.Errorf("unsupported: %s", r.Method)
+		return fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
 	}
 }
 
