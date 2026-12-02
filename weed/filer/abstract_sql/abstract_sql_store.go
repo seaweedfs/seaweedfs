@@ -58,9 +58,13 @@ type AbstractSqlStore struct {
 	KvDB *sql.DB
 	// ScanDB, when set, is the pool snapshot scans run on (SQLite's main pool
 	// is a single connection that a long scan must not hold).
-	ScanDB                 *sql.DB
-	SupportBucketTable     bool
-	SkipDDL                bool
+	ScanDB             *sql.DB
+	SupportBucketTable bool
+	SkipDDL            bool
+	// KvSqlGenerator, when set, keeps the key-value records in KvTable, out
+	// of the entry tables.
+	KvSqlGenerator         SqlGenerator
+	KvTable                string
 	dbs                    map[string]bool
 	dbsLock                sync.Mutex
 	RetryableErrorCallback func(err error) bool

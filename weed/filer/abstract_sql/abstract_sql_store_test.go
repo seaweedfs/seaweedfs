@@ -372,3 +372,33 @@ func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T)
 		t.Errorf("listed %v, want %v", listed, want)
 	}
 }
+
+type kvTableGen struct{ SqlGenerator }
+
+func (kvTableGen) GetSqlInsert(table string, key RowKey, meta []byte) (string, []interface{}) {
+	return "INSERT kv " + table, key.Args(meta)
+}
+func (kvTableGen) GetSqlFind(table string, key RowKey) (string, []interface{}) {
+	return "SELECT kv " + table, key.Args()
+}
+
+func TestKvRecordsGoToTheirOwnTable(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectExec("INSERT kv filemeta_kv").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT kv filemeta_kv").WillReturnRows(sqlmock.NewRows([]string{"meta"}).AddRow([]byte("v")))
+
+	store := &AbstractSqlStore{SqlGenerator: writeGen{}, KvSqlGenerator: kvTableGen{}, KvTable: "filemeta_kv", DB: db}
+	if err := store.KvPut(context.Background(), []byte("key"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := store.KvGet(context.Background(), []byte("key")); err != nil || string(v) != "v" {
+		t.Fatalf("KvGet = %q, %v", v, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
