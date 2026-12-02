@@ -105,7 +105,7 @@ func NewPublisher(brokers func() []string, grpcDialOption grpc.DialOption) *Publ
 	}
 	p.configureTopic = p.configureTopicOnBroker
 	p.newTopicPublisher = func(t topic.Topic) (topicPublisher, error) {
-		return pub_client.NewTopicPublisher(&pub_client.PublisherConfiguration{
+		return pub_client.NewTopicPublisher(context.Background(), &pub_client.PublisherConfiguration{
 			Topic:          t,
 			PartitionCount: TopicPartitionCount,
 			Brokers:        p.brokers(),

@@ -379,7 +379,7 @@ func createTopicData(masterAddr, filerAddr, namespace, topicName string,
 	}
 
 	// Create publisher
-	publisher, err := pub_client.NewTopicPublisher(config)
+	publisher, err := pub_client.NewTopicPublisher(context.Background(), config)
 	if err != nil {
 		return fmt.Errorf("failed to create publisher: %v", err)
 	}

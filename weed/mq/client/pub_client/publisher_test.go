@@ -2,6 +2,7 @@ package pub_client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -37,6 +38,8 @@ type fakeBroker struct {
 	receivedData chan *mq_pb.DataMessage
 	// stallLookup, when set, holds lookup n (0-based) until the caller gives up.
 	stallLookup func(n int) bool
+	// failLookups, when set, refuses every lookup at once.
+	failLookups bool
 
 	mu        sync.Mutex
 	lookups   int
@@ -73,6 +76,9 @@ func (fb *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupT
 	if fb.stallLookup != nil && fb.stallLookup(n) {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if fb.failLookups {
+		return nil, status.Error(codes.Unavailable, "no balancer")
 	}
 	return &mq_pb.LookupTopicBrokersResponse{
 		Topic: req.Topic,
@@ -190,7 +196,7 @@ func (fb *fakeBroker) storedKeys() map[string]int {
 
 func newTestPublisher(t *testing.T, fb *fakeBroker) *TopicPublisher {
 	t.Helper()
-	publisher, err := NewTopicPublisher(&PublisherConfiguration{
+	publisher, err := NewTopicPublisher(t.Context(), &PublisherConfiguration{
 		Topic:          topic.NewTopic("test", t.Name()),
 		PartitionCount: 1,
 		Brokers:        []string{fb.addr},
@@ -488,7 +494,7 @@ func TestBootstrapUsesPublisherCredentials(t *testing.T) {
 				}
 				var err error
 				if rpc == "configure" {
-					err = p.doConfigureTopic()
+					err = p.doConfigureTopic(t.Context())
 				} else {
 					_, err = p.doLookupTopicPartitions(t.Context())
 				}
@@ -500,11 +506,41 @@ func TestBootstrapUsesPublisherCredentials(t *testing.T) {
 	}
 }
 
+func TestNewTopicPublisherStopsWhenItsContextEnds(t *testing.T) {
+	fb := startFakeBroker(t, &fakeBroker{failLookups: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := NewTopicPublisher(ctx, &PublisherConfiguration{
+			Topic:          topic.NewTopic("test", t.Name()),
+			PartitionCount: 1,
+			Brokers:        []string{fb.addr},
+			PublisherName:  "test",
+		})
+		result <- err
+	}()
+	waitFor(t, "lookups to be retried", func() bool { lookups, _ := fb.counts(); return lookups >= 2 })
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("NewTopicPublisher = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewTopicPublisher kept waiting for its partitions after its context ended")
+	}
+	lookups, _ := fb.counts()
+	time.Sleep(lookupMaxBackoff + time.Second)
+	if after, _ := fb.counts(); after != lookups {
+		t.Fatalf("lookups went on after the start was cancelled: %d then %d", lookups, after)
+	}
+}
+
 func TestPublishRecordReportsItsAck(t *testing.T) {
 	gate := make(chan struct{})
 	fb := startFakeBroker(t, &fakeBroker{ackGate: gate})
 	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{{Name: "name", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_STRING}}}}}
-	publisher, err := NewTopicPublisher(&PublisherConfiguration{
+	publisher, err := NewTopicPublisher(t.Context(), &PublisherConfiguration{
 		Topic:          topic.NewTopic("test", t.Name()),
 		PartitionCount: 1,
 		Brokers:        []string{fb.addr},

@@ -42,7 +42,7 @@ type EachPartitionPublishJob struct {
 	wg      sync.WaitGroup
 }
 
-func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
+func (p *TopicPublisher) startSchedulerThread(ready chan struct{}) {
 	defer close(p.schedulerDone)
 
 	glog.V(0).Infof("start scheduler thread for topic %s", p.config.Topic)
@@ -57,7 +57,7 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 		}
 	}()
 
-	ready := false
+	isReady := false
 	var backoff time.Duration
 	for {
 		if backoff > 0 {
@@ -76,9 +76,9 @@ func (p *TopicPublisher) startSchedulerThread(wg *sync.WaitGroup) {
 			continue
 		}
 		p.onEachAssignments(assignments)
-		if !ready {
-			ready = true
-			wg.Done()
+		if !isReady {
+			isReady = true
+			close(ready)
 		}
 
 		// wait until a partition needs a new leader
@@ -395,7 +395,7 @@ func (job *EachPartitionPublishJob) unackedCount() int {
 	return int(job.accepted.Load())
 }
 
-func (p *TopicPublisher) doConfigureTopic() (err error) {
+func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 	if len(p.config.Brokers) == 0 {
 		return fmt.Errorf("topic configuring found no bootstrap brokers")
 	}
@@ -407,7 +407,7 @@ func (p *TopicPublisher) doConfigureTopic() (err error) {
 			brokerAddress,
 			p.grpcDialOption,
 			func(client mq_pb.SeaweedMessagingClient) error {
-				_, err := client.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{
+				_, err := client.ConfigureTopic(ctx, &mq_pb.ConfigureTopicRequest{
 					Topic:             p.config.Topic.ToPbTopic(),
 					PartitionCount:    p.config.PartitionCount,
 					MessageRecordType: p.config.RecordType, // Flat schema

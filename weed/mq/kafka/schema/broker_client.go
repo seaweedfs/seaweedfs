@@ -108,7 +108,7 @@ func (bc *BrokerClient) getOrCreatePublisher(topicName string, recordType *schem
 	}
 
 	// Create the publisher
-	publisher, err := pub_client.NewTopicPublisher(config)
+	publisher, err := pub_client.NewTopicPublisher(context.Background(), config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create topic publisher: %w", err)
 	}
