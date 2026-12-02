@@ -15353,6 +15353,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "title": "Notification lag",
+          "description": "Undelivered bucket event records the forwarder can see: current ranges, ranges held back behind an older generation, and sealed retired ranges. An old range still being sealed after a repartition cannot be read yet and is not counted.",
           "type": "timeseries",
           "id": 277,
           "gridPos": {
