@@ -101,3 +101,57 @@ func TestAuthorityWaitEndsAtTheGrantBeforeTheAttach(t *testing.T) {
 		t.Fatalf("authority wait reports after the attach: %v, want exactly one start and one end", seen)
 	}
 }
+
+// Authority granted, its attach failed, then authority lost before the
+// retry: the retry returns to the wait, which pauses the stall window
+// again; the next grant ends that pause and the volume attaches.
+func TestAuthorityLostAfterAGrantPausesAgain(t *testing.T) {
+	var mu sync.Mutex
+	var seen []bool
+	snapshot := func() []bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]bool(nil), seen...)
+	}
+	g := newGated(storage.NewMemChunkRemote())
+	g.failGetHead = 1 // the first granted attach fails; its retry waits a second
+	view := newStubView(frontend.Projection{VolumeID: "v1", ReplicaID: "r1"})
+	p := chunkProvider(t, t.TempDir(), g, view, 0, func(cfg *durable.ProviderConfig) {
+		cfg.AuthorityWait = func(waiting bool) {
+			mu.Lock()
+			seen = append(seen, waiting)
+			mu.Unlock()
+		}
+	})
+	if _, err := p.EnsureStorage("v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RecoverVolume(context.Background(), "v1"); err != nil {
+		t.Fatal(err)
+	}
+	granted := healthyProj(frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 4, EndpointVersion: 2})
+	view.set(granted)
+	waitFor(t, 20*time.Second, "the grant ends the pause", func() bool {
+		got := snapshot()
+		return len(got) == 2 && got[0] && !got[1]
+	})
+	view.set(frontend.Projection{VolumeID: "v1", ReplicaID: "r1"}) // lost before the retry
+	waitFor(t, 20*time.Second, "the resumed wait pauses again", func() bool {
+		got := snapshot()
+		return len(got) >= 3 && got[2]
+	})
+	view.set(granted)
+	waitFor(t, 20*time.Second, "the attach after the second grant", func() bool {
+		st := p.DurableStatuses()
+		return len(st) == 1 && st[0].Chunk != nil && st[0].Chunk.Attached
+	})
+	got := snapshot()
+	if len(got)%2 != 0 {
+		t.Fatalf("pause reports %v: every pause must end", got)
+	}
+	for i, w := range got {
+		if w != (i%2 == 0) {
+			t.Fatalf("pause reports %v: starts and ends must alternate", got)
+		}
+	}
+}
