@@ -24,13 +24,21 @@ func (store *AbstractSqlStore) kvDB(ctx context.Context) TxOrDB {
 	return store.DB
 }
 
+func (store *AbstractSqlStore) kvSql() (SqlGenerator, string) {
+	if store.KvSqlGenerator != nil {
+		return store.KvSqlGenerator, store.KvTable
+	}
+	return store.SqlGenerator, DEFAULT_TABLE
+}
+
 func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 
 	db := store.kvDB(ctx)
 
 	rowKey := kvRowKey(key)
 
-	sqlText, args := store.GetSqlInsert(DEFAULT_TABLE, rowKey, value)
+	gen, table := store.kvSql()
+	sqlText, args := gen.GetSqlInsert(table, rowKey, value)
 	_, err = db.ExecContext(ctx, sqlText, args...)
 	if err == nil {
 		return
@@ -44,7 +52,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	// now the insert failed possibly due to duplication constraints
 	glog.V(1).InfofCtx(ctx, "kv insert falls back to update: %s", err)
 
-	sqlText, args = store.GetSqlUpdate(DEFAULT_TABLE, rowKey, value)
+	sqlText, args = gen.GetSqlUpdate(table, rowKey, value)
 	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return fmt.Errorf("kv upsert: %s", err)
@@ -62,7 +70,8 @@ func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []b
 
 	db := store.kvDB(ctx)
 
-	sqlText, args := store.GetSqlFind(DEFAULT_TABLE, kvRowKey(key))
+	gen, table := store.kvSql()
+	sqlText, args := gen.GetSqlFind(table, kvRowKey(key))
 	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	err = row.Scan(&value)
@@ -84,6 +93,7 @@ const kvBatchGetSize = 256
 
 func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
 	db := store.kvDB(ctx)
+	gen, table := store.kvSql()
 	values := make(map[string][]byte, len(keys))
 	for start := 0; start < len(keys); start += kvBatchGetSize {
 		batch := keys[start:min(start+kvBatchGetSize, len(keys))]
@@ -97,7 +107,7 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 			rowKeys = append(rowKeys, rowKey)
 		}
 		if err := func() error {
-			sqlText, args := store.GetSqlFindBatch(DEFAULT_TABLE, rowKeys)
+			sqlText, args := gen.GetSqlFindBatch(table, rowKeys)
 			rows, err := db.QueryContext(ctx, sqlText, args...)
 			if err != nil {
 				return err
@@ -125,7 +135,8 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 
 	db := store.kvDB(ctx)
 
-	sqlText, args := store.GetSqlDelete(DEFAULT_TABLE, kvRowKey(key))
+	gen, table := store.kvSql()
+	sqlText, args := gen.GetSqlDelete(table, kvRowKey(key))
 	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return fmt.Errorf("kv delete: %s", err)

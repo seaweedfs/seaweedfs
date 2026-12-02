@@ -184,12 +184,12 @@ func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config ma
 	}
 
 	// Test the provider with a health check
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	health := loader.manager.GetKMSHealth(ctx)
-	if providerHealth, exists := health[providerName]; exists && providerHealth != nil {
-		glog.Warningf("KMS provider %s health check failed: %v", providerName, providerHealth)
+	if provider, err := loader.manager.GetKMSProviderByName(providerName); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := checkHealth(ctx, provider); err != nil {
+			glog.Warningf("KMS provider %s health check failed: %v", providerName, err)
+		}
 	}
 
 	return nil

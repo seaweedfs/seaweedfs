@@ -282,17 +282,16 @@ func (km *KMSManager) AddKMSProvider(name string, config *KMSConfig) error {
 
 // SetDefaultKMSProvider sets the default KMS provider
 func (km *KMSManager) SetDefaultKMSProvider(name string) error {
-	km.mu.RLock()
+	km.mu.Lock()
 	_, exists := km.providers[name]
-	km.mu.RUnlock()
+	if exists {
+		km.defaultKMS = name
+	}
+	km.mu.Unlock()
 
 	if !exists {
 		return fmt.Errorf("KMS provider %s does not exist", name)
 	}
-
-	km.mu.Lock()
-	km.defaultKMS = name
-	km.mu.Unlock()
 
 	glog.V(1).Infof("Set default KMS provider to %s", name)
 	return nil
@@ -304,17 +303,16 @@ func (km *KMSManager) SetBucketKMSProvider(bucket, providerName string) error {
 		return fmt.Errorf("bucket name cannot be empty")
 	}
 
-	km.mu.RLock()
+	km.mu.Lock()
 	_, exists := km.providers[providerName]
-	km.mu.RUnlock()
+	if exists {
+		km.bucketKMS[bucket] = providerName
+	}
+	km.mu.Unlock()
 
 	if !exists {
 		return fmt.Errorf("KMS provider %s does not exist", providerName)
 	}
-
-	km.mu.Lock()
-	km.bucketKMS[bucket] = providerName
-	km.mu.Unlock()
 
 	glog.V(2).Infof("Set KMS provider for bucket %s to %s", bucket, providerName)
 	return nil
@@ -503,26 +501,36 @@ func (km *KMSManager) ValidateKeyForBucket(ctx context.Context, bucket, keyID st
 
 // GetKMSHealth returns health status of all KMS providers
 func (km *KMSManager) GetKMSHealth(ctx context.Context) map[string]error {
+	// The checks run without the lock: one can wait on a remote KMS for its whole timeout,
+	// and a writer queued behind it would block every request looking up a provider.
 	km.mu.RLock()
-	defer km.mu.RUnlock()
-
-	health := make(map[string]error)
-
+	providers := make(map[string]KMSProvider, len(km.providers))
 	for name, provider := range km.providers {
-		// Try to perform a basic operation to check health
-		// We'll use DescribeKey with a dummy key - the error will tell us if KMS is reachable
-		req := &DescribeKeyRequest{KeyID: "health-check-dummy-key"}
-		_, err := provider.DescribeKey(ctx, req)
-
-		// If it's a "not found" error, KMS is healthy but key doesn't exist (expected)
-		if kmsErr, ok := err.(*KMSError); ok && kmsErr.Code == ErrCodeNotFoundException {
-			health[name] = nil // Healthy
-		} else if err != nil {
-			health[name] = err // Unhealthy
-		} else {
-			health[name] = nil // Healthy (shouldn't happen with dummy key, but just in case)
-		}
+		providers[name] = provider
 	}
+	km.mu.RUnlock()
 
+	health := make(map[string]error, len(providers))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for name, provider := range providers {
+		wg.Go(func() {
+			err := checkHealth(ctx, provider)
+			mu.Lock()
+			health[name] = err
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
 	return health
+}
+
+// checkHealth asks for a key that doesn't exist, so NotFound means the KMS is reachable.
+func checkHealth(ctx context.Context, provider KMSProvider) error {
+	_, err := provider.DescribeKey(ctx, &DescribeKeyRequest{KeyID: "health-check-dummy-key"})
+	var kmsErr *KMSError
+	if errors.As(err, &kmsErr) && kmsErr.Code == ErrCodeNotFoundException {
+		return nil
+	}
+	return err
 }
