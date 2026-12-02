@@ -177,13 +177,46 @@ func (o *compactionOrder) sortEntries(entries []iceberg.ManifestEntry) {
 	copy(entries, sorted)
 }
 
+// cutsAround marks the places in entries, in this order, where a file of
+// outside falls between two of them: a run merged across one would cover
+// that file's range too. An outside file without a key is not placed.
+func (o *compactionOrder) cutsAround(entries, outside []iceberg.ManifestEntry) map[int]bool {
+	if o == nil || len(entries) < 2 {
+		return nil
+	}
+	cuts := map[int]bool{}
+	for _, file := range outside {
+		fileKey, ok := o.key(file)
+		if !ok {
+			continue
+		}
+		for i, entry := range entries {
+			key, ok := o.key(entry)
+			if !ok {
+				break
+			}
+			c, ok := compareLiterals(key, fileKey)
+			if o.descending {
+				c = -c
+			}
+			if ok && c > 0 {
+				if i > 0 {
+					cuts[i] = true
+				}
+				break
+			}
+		}
+	}
+	return cuts
+}
+
 // splitOrderedBin splits a bin whose files are in bound order into runs of
-// consecutive files that stay under targetSize, so every output covers one
-// contiguous range of the ordering column. The returned entries are the runs
-// too short to reach minFiles: the caller can still merge them by size when
-// contiguous ranges are only a preference, or leave them for a later pass
-// when order must hold.
-func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int) (valid []compactionBin, leftover []iceberg.ManifestEntry) {
+// consecutive files that stay under targetSize and never cross a cut, so
+// every output covers one contiguous range of the ordering column. The
+// returned entries are the runs too short to reach minFiles: the caller can
+// still merge them by size when contiguous ranges are only a preference, or
+// leave them for a later pass when order must hold.
+func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int, cuts map[int]bool) (valid []compactionBin, leftover []iceberg.ManifestEntry) {
 	newBin := func() compactionBin {
 		return compactionBin{PartitionKey: bin.PartitionKey, Partition: bin.Partition, SpecID: bin.SpecID}
 	}
@@ -196,9 +229,9 @@ func splitOrderedBin(bin compactionBin, targetSize int64, minFiles int) (valid [
 		}
 		current = newBin()
 	}
-	for _, entry := range bin.Entries {
+	for i, entry := range bin.Entries {
 		size := entry.DataFile().FileSizeBytes()
-		if current.TotalSize > 0 && current.TotalSize+size > targetSize {
+		if current.TotalSize > 0 && (current.TotalSize+size > targetSize || cuts[i]) {
 			flush()
 		}
 		current.Entries = append(current.Entries, entry)
