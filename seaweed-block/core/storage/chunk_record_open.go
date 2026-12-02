@@ -52,7 +52,7 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 	// the pages are valid through it).
 	_, err := s.Sync()
 	if err == nil {
-		seed := &upgradeSeed{proof: l.cfg.CleanStop, head: l.head, zero: l.zeroChunkSum()}
+		seed := &upgradeSeed{proof: l.cfg.CleanStop, head: l.head, ref: l.headRef, zero: l.zeroChunkSum()}
 		err = upgradeChunkRecordSeeded(l.ctx, s, epoch, seed, l.attachProgress.add)
 	}
 	if h := testAfterChunkRecordUpgrade; h != nil {

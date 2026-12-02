@@ -271,9 +271,13 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   Automatic sizing requires the cgroup v2 memory controller. On cgroup v1,
   or a hybrid hierarchy without v2 `memory.max`, set `--memory-limit-mib`
   explicitly for a large volume; otherwise it receives the 256 MiB fallback.
-  An unreadable or malformed cgroup limit refuses startup with a diagnostic;
-  an explicit memory flag or `GOMEMLIMIT` bypasses this detection.
-  Inspect `Memory.SoftLimitBytes` on the holder's status for the value in force.
+  A cgroup limit that cannot be derived (unreadable or malformed, or a
+  membership outside the cgroup2 mount visible in the holder's mount namespace)
+  does not stop the holder: it starts on the 256 MiB default and logs one
+  `level=WARN` line naming why. An explicit memory flag or `GOMEMLIMIT` bypasses
+  this detection; only an explicit but invalid one refuses startup.
+  Inspect `Memory.SoftLimitBytes` on the holder's status for the value in force,
+  and `Memory.SoftLimitFallback` for why the default is in force.
 - **Measured throughput on one host** (three runs; 16 cores, 23.2 GiB RAM, one consumer NVMe drive, fsync on every
   volume):
 

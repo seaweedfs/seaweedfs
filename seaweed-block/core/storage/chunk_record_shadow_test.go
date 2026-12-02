@@ -158,7 +158,7 @@ func TestShadowFillRacedByAWriteEndsUnknown(t *testing.T) {
 		t.Fatalf("an unraced fill: %s, want HP", k)
 	}
 	l.stMu.Lock()
-	want := l.head.Chunks[3].SHA256
+	want := l.headChunk(3).SHA256
 	l.stMu.Unlock()
 	l.shadow.rec.mu.Lock()
 	got := l.shadow.rec.hashes[3]
@@ -426,7 +426,7 @@ func TestShadowRecoverChangesOnlyTheRecoveredChunks(t *testing.T) {
 	// Forget the write in the record only, as if its event were lost: only
 	// Recover's event can bring the chunk back.
 	l.shadow.rec.mu.Lock()
-	l.shadow.rec.kinds[1] = chunkkernel.HashPublished
+	l.shadow.rec.kinds[1] = 5 // HP
 	l.shadow.rec.mu.Unlock()
 	if _, err := s.Recover(); err != nil {
 		t.Fatal(err)

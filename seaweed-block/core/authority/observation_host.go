@@ -16,9 +16,11 @@ import (
 // Institution logic lives here, not in cmd/sparrow. The cmd
 // layer is only allowed to construct, start, and stop the host.
 //
-// Default operation is build-on-change (sketch §11): every
-// successful Ingest fires a non-blocking signal that wakes the
-// rebuild goroutine. The goroutine drains the signal, takes one
+// Default operation is build-on-change (sketch §11): an Ingest
+// that changes what a build reads (observation_changes.go), a
+// deadline passing (an expiry, the pending grace's end) or Wake (a
+// published line) wakes the rebuild goroutine; a heartbeat that
+// refreshes only timestamps does not. The goroutine drains the signal, takes one
 // store snapshot, runs BuildSnapshot, and hands the
 // ClusterSnapshot to the controller's SubmitClusterSnapshot.
 // Pending / Unsupported volumes are surfaced via the last
@@ -55,9 +57,14 @@ type ObservationHost struct {
 	sink     ControllerSink
 	reader   AuthorityBasisReader
 
-	mu         sync.Mutex
-	lastBuild  *BuildResult
-	sinkErrors []error
+	mu        sync.Mutex
+	lastBuild *BuildResult
+	// buildsStarted counts rebuilds the loop took (in the step that takes
+	// their wake), buildsDone the rebuilds finished, timerAt when the armed deadline
+	// timer fires (zero: none); all under mu (BuildsForTest).
+	buildsStarted, buildsDone uint64
+	timerAt                   time.Time
+	sinkErrors                []error
 
 	wake     chan struct{}
 	stop     chan struct{}
@@ -115,6 +122,29 @@ func NewObservationHost(cfg ObservationHostConfig) *ObservationHost {
 	store.SetOnMutation(h.signalRebuild)
 	return h
 }
+
+// BuildsForTest reports, under one lock, the rebuilds the loop took and
+// finished, whether a wake is buffered, and when the armed deadline timer
+// fires (zero: none), so a test can order a change after every earlier
+// build. Production code MUST NOT call this.
+func (h *ObservationHost) BuildsForTest() (started, done uint64, wakeBuffered bool, timerAt time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.buildsStarted, h.buildsDone, len(h.wake) > 0, h.timerAt
+}
+
+// takeBuild counts a rebuild the loop takes, in the step that takes it.
+func (h *ObservationHost) takeBuild() {
+	h.mu.Lock()
+	h.buildsStarted++
+	h.timerAt = time.Time{}
+	h.mu.Unlock()
+}
+
+// Wake asks for a rebuild: a change a build reads that no heartbeat
+// carries (a published authority line, a topology change). Non-blocking;
+// wakes coalesce.
+func (h *ObservationHost) Wake() { h.signalRebuild() }
 
 // Store returns the underlying store. Exposed for tests and for
 // downstream diagnosis; the host does not expect external code
@@ -218,17 +248,53 @@ func (h *ObservationHost) run(ctx context.Context) {
 
 	// First build on start — so consumers see an initial empty
 	// snapshot rather than waiting for the first ingest.
+	h.takeBuild()
 	h.rebuildOnce()
 
 	for {
+		// A heartbeat that refreshes only timestamps wakes nothing; what
+		// changes with time (an expiry, the pending grace's end) wakes the
+		// loop at its deadline.
+		var deadlineC <-chan time.Time
+		var timer *time.Timer
+		if at := h.store.NextDeadline(); !at.IsZero() {
+			d := at.Sub(h.store.now())
+			if d < 10*time.Millisecond {
+				d = 10 * time.Millisecond
+			}
+			timer = time.NewTimer(d)
+			deadlineC = timer.C
+			h.mu.Lock()
+			h.timerAt = time.Now().Add(d)
+			h.mu.Unlock()
+		}
+		stopTimer := func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}
 		select {
 		case <-ctx.Done():
+			stopTimer()
 			return
 		case <-h.stop:
+			stopTimer()
 			return
 		case <-h.wake:
+			stopTimer()
+			h.takeBuild()
 			h.rebuildOnce()
+		case <-deadlineC:
+			if h.store.ExpireDue() {
+				h.takeBuild()
+				h.rebuildOnce()
+			} else {
+				h.mu.Lock()
+				h.timerAt = time.Time{}
+				h.mu.Unlock()
+			}
 		case <-gcC:
+			stopTimer()
 			h.store.GC(h.gcRetain)
 			// GC may have set the mutation flag; that is OK — the
 			// next iteration will pick up the wake.
@@ -248,6 +314,11 @@ func (h *ObservationHost) run(ctx context.Context) {
 // AND no report entries is a genuine no-op (e.g. start-up
 // before any ingest) and is skipped.
 func (h *ObservationHost) rebuildOnce() {
+	defer func() {
+		h.mu.Lock()
+		h.buildsDone++
+		h.mu.Unlock()
+	}()
 	snap := h.store.Snapshot()
 	result := BuildSnapshot(snap, h.topology, h.reader)
 
