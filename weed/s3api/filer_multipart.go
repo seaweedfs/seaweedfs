@@ -1119,7 +1119,8 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		glog.Warningf("completeMultipartUpload %s/%s upload %s: committed despite %s", *input.Bucket, *input.Key, *input.UploadId, s3err.GetAPIError(finalizeCode).Code)
 		// Another attempt of this upload may own the commit, and its parts can
 		// include ones this attempt counts as unused.
-		if !sameFileChunks(committedEntry.GetChunks(), completionState.finalParts) {
+		ownCommit := sameFileChunks(committedEntry.GetChunks(), completionState.finalParts)
+		if !ownCommit {
 			completionState.metadataOnlyCleanup = true
 		}
 		parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
@@ -1129,6 +1130,10 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			glog.Errorf("completeMultipartUpload %s/%s upload %s: committed object's directory %s is missing: %v", *input.Bucket, *input.Key, *input.UploadId, dirName, parentErr)
 		} else {
 			output = committed
+			// a retry is answered as a replay, so this is the commit's only chance at its event
+			if ownCommit {
+				noteObjectCommit(r.Context(), 0, completionState.offset)
+			}
 		}
 	}
 
