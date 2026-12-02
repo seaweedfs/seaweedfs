@@ -978,8 +978,13 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 		t.Fatalf("finalize with node-b's level unkept: %v", err)
 	}
 	nodes.SetPersistHookForTest(nil)
+	// Writes work again: the next heartbeats keep both hosts' levels (node-a's
+	// failed during the window too).
 	if err := r.fgHeartbeat("node-b", 1); err != nil {
 		t.Fatalf("heartbeat after the write recovers: %v", err)
+	}
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatalf("node-a's heartbeat after the write recovers: %v", err)
 	}
 	if l, ok := level(); !ok || l != 1 {
 		t.Fatalf("node record level %d (%v) after the recovered write, want 1", l, ok)
