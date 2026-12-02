@@ -114,17 +114,21 @@ func (loader *ConfigLoader) loadKMSProviders(providers map[string]interface{}) e
 	return nil
 }
 
-// loadSingleKMSProvider loads a single KMS provider configuration
-func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config map[string]interface{}) error {
+func kmsProviderConfig(providerName string, raw interface{}) (*KMSConfig, error) {
+	config, ok := raw.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s", providerName)
+	}
+
 	// Get provider type
 	providerType, exists := config["type"]
 	if !exists {
-		return fmt.Errorf("provider type not specified for %s", providerName)
+		return nil, fmt.Errorf("provider type not specified for %s", providerName)
 	}
 
 	providerTypeStr, ok := providerType.(string)
 	if !ok {
-		return fmt.Errorf("invalid provider type for %s", providerName)
+		return nil, fmt.Errorf("invalid provider type for %s", providerName)
 	}
 
 	// Get provider-specific configuration
@@ -136,35 +140,42 @@ func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config ma
 	}
 
 	// Set default cache settings if not specified
-	if _, exists := providerConfig["cache_enabled"]; !exists {
-		providerConfig["cache_enabled"] = true
+	settings := &configAdapter{config: providerConfig}
+	settings.SetDefault("cache_enabled", true)
+	settings.SetDefault("cache_ttl", "1h")
+	settings.SetDefault("max_cache_size", DefaultDataKeyCacheSize)
+
+	cacheEnabled, err := typed[bool](settings, "cache_enabled")
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: %w", providerName, err)
+	}
+	ttl, err := typed[string](settings, "cache_ttl")
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: %w", providerName, err)
+	}
+	cacheTTL, err := time.ParseDuration(ttl)
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: cache_ttl: %w", providerName, err)
+	}
+	maxCacheSize, err := typed[int](settings, "max_cache_size")
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: %w", providerName, err)
 	}
 
-	if _, exists := providerConfig["cache_ttl"]; !exists {
-		providerConfig["cache_ttl"] = "1h"
-	}
-
-	if _, exists := providerConfig["max_cache_size"]; !exists {
-		providerConfig["max_cache_size"] = 1000
-	}
-
-	// Parse cache TTL
-	cacheTTL := time.Hour // default
-	if ttlStr, exists := providerConfig["cache_ttl"]; exists {
-		if ttlStrValue, ok := ttlStr.(string); ok {
-			if parsed, err := time.ParseDuration(ttlStrValue); err == nil {
-				cacheTTL = parsed
-			}
-		}
-	}
-
-	// Create KMS configuration
-	kmsConfig := &KMSConfig{
+	return &KMSConfig{
 		Provider:     providerTypeStr,
 		Config:       providerConfig,
-		CacheEnabled: getBoolFromConfig(providerConfig, "cache_enabled", true),
+		CacheEnabled: cacheEnabled,
 		CacheTTL:     cacheTTL,
-		MaxCacheSize: getIntFromConfig(providerConfig, "max_cache_size", 1000),
+		MaxCacheSize: maxCacheSize,
+	}, nil
+}
+
+// loadSingleKMSProvider loads a single KMS provider configuration
+func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config map[string]interface{}) error {
+	kmsConfig, err := kmsProviderConfig(providerName, config)
+	if err != nil {
+		return err
 	}
 
 	// Add the provider to the KMS manager
@@ -382,27 +393,4 @@ func (d *directConfigAdapter) SetDefault(key string, value interface{}) {
 func (d *directConfigAdapter) IsSet(key string) bool {
 	_, exists := d.config[key]
 	return exists
-}
-
-// Helper functions
-
-func getBoolFromConfig(config map[string]interface{}, key string, defaultValue bool) bool {
-	if value, exists := config[key]; exists {
-		if boolValue, ok := value.(bool); ok {
-			return boolValue
-		}
-	}
-	return defaultValue
-}
-
-func getIntFromConfig(config map[string]interface{}, key string, defaultValue int) int {
-	if value, exists := config[key]; exists {
-		if intValue, ok := value.(int); ok {
-			return intValue
-		}
-		if floatValue, ok := value.(float64); ok {
-			return int(floatValue)
-		}
-	}
-	return defaultValue
 }
