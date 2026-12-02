@@ -192,6 +192,71 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 		})
 	}
 
+	if lister, ok := store.(filer.RecursiveLister); ok {
+		t.Run("recursive listing", func(t *testing.T) {
+			listAll := func(t *testing.T, d, start, prefix string, limit int64) ([]string, error) {
+				t.Helper()
+				var paths []string
+				for {
+					n := 0
+					last, err := lister.ListRecursivePrefixedEntries(ctx, util.FullPath(d), util.FullPath(start), prefix, limit, func(e *filer.Entry) (bool, error) {
+						paths = append(paths, string(e.FullPath))
+						n++
+						return true, nil
+					})
+					if err != nil || int64(n) < limit {
+						return paths, err
+					}
+					start = string(last)
+				}
+			}
+			root := "/buckets/bkt1/rec"
+			if _, err := listAll(t, root, "", "", 10); errors.Is(err, filer.ErrUnsupportedRecursiveListing) {
+				t.Skip(err)
+			}
+			insert(t, dir(root), dir(root+"/a"), dir(root+"/a/y"), dir(root+"/a-b"), dir(root+"/日本"),
+				file(root+"/a+b", 1), file(root+"/a/x", 1), file(root+"/a/y/z", 1), file(root+"/a-b/x", 1),
+				file(root+"/a0", 1), file(root+"/日本/x", 1), file(root+"/%_!", 1), file("/buckets/bkt1/rec0", 1))
+			rel := func(names ...string) []string {
+				for i, n := range names {
+					names[i] = root + "/" + n
+				}
+				return names
+			}
+			all := rel("%_!", "a", "a+b", "a-b", "a-b/x", "a/x", "a/y", "a/y/z", "a0", "日本", "日本/x")
+			for _, limit := range []int64{1000, 3, 1} {
+				got, err := listAll(t, root, "", "", limit)
+				require.NoError(t, err)
+				require.Equal(t, all, got, "limit %d", limit)
+			}
+			got, err := listAll(t, root, "", "a/", 1000)
+			require.NoError(t, err)
+			require.Equal(t, rel("a/x", "a/y", "a/y/z"), got)
+			got, err = listAll(t, root, "", "a", 2)
+			require.NoError(t, err)
+			require.Equal(t, rel("a", "a+b", "a-b", "a-b/x", "a/x", "a/y", "a/y/z", "a0"), got)
+			got, err = listAll(t, root, "", "%_", 1000)
+			require.NoError(t, err)
+			require.Equal(t, rel("%_!"), got, "% and _ are literal")
+			got, err = listAll(t, root, root+"/a-b/x", "", 1000)
+			require.NoError(t, err)
+			require.Equal(t, rel("a/x", "a/y", "a/y/z", "a0", "日本", "日本/x"), got)
+			got, err = listAll(t, root+"/a", "", "", 1000)
+			require.NoError(t, err)
+			require.Equal(t, rel("a/x", "a/y", "a/y/z"), got)
+			got, err = listAll(t, "/topics", "", "", 1000)
+			require.NoError(t, err)
+			require.Equal(t, []string{"/topics/t.log"}, got)
+
+			if bucketAware, ok := store.(filer.BucketAware); ok && bucketAware.CanDropWholeBucket() {
+				for _, d := range []string{"/", "/buckets"} {
+					_, err := listAll(t, d, "", "", 10)
+					require.ErrorIs(t, err, filer.ErrUnsupportedRecursiveListing, "%s spans the bucket tables", d)
+				}
+			}
+		})
+	}
+
 	t.Run("delete folder children", func(t *testing.T) {
 		require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/bkt1/order"))
 		require.Empty(t, list(t, "/buckets/bkt1/order", "", false, 100, ""))
