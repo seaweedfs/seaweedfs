@@ -1,12 +1,65 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+// A fill whose fetch outlives a same-open recovery installs HEAD's bytes but
+// no clean mark (the recovery moved the chunk's version), so the chunk is a
+// candidate again, as the full scan says; the absent-to-present install
+// touches it. (The package's candidate oracle checks the cut's barrier too.)
+func TestAFillThatOutlivesARecoveryMakesItsChunkACandidate(t *testing.T) {
+	s, l, remote, _ := hydrationFixture(t, 2, 64)
+	// The engine's predicate is what is checked here. The chunk record names
+	// such a chunk HashPublished (the fill verified HEAD's hash), so the
+	// engine's conservative candidate is an extra to the record's shadow, as
+	// it was with the full scan: the shadow is off for this schedule.
+	l.shadow = nil
+	entered, release := holdGets(t, remote)
+	defer release()
+	read := make(chan error, 1)
+	go func() {
+		_, err := s.Read(0)
+		read <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(ctLocalBound):
+		t.Fatal("the read miss never reached the remote")
+	}
+	if l.captureCandidates()[0] {
+		t.Fatal("setup: the absent chunk is already a candidate")
+	}
+	l.noteAllMutated() // a same-open recovery, while the fetch is held
+	release()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(ctLocalBound):
+		t.Fatal("the read did not complete")
+	}
+	l.stMu.Lock()
+	absent, marked := l.absent[0], l.filledClean[0] != (filledMark{})
+	l.stMu.Unlock()
+	if absent || marked {
+		t.Fatalf("setup: after the fill, absent=%v clean-marked=%v; want present without a mark", absent, marked)
+	}
+	if !l.captureCandidates()[0] {
+		t.Fatal("a chunk filled across a recovery, present without a clean mark, is not a candidate")
+	}
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // freshShape attaches a lazy fresh-from-HEAD layer over n one-block chunks
 // (512-byte blocks), every chunk named by HEAD and absent locally, as the
@@ -126,17 +179,20 @@ func TestUnknownCommitOutcomeLosesNoChunk(t *testing.T) {
 	for lba := uint32(0); lba < ctNumBlocks; lba++ {
 		w.write(t, s, lba, byte(lba+1))
 	}
-	base, err := l.Cut(ctTimeout(t))
-	if err != nil {
+	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
+	base := f.imageOf(t, f.stats().head) // the remote's full image, any format
 	w.write(t, s, 0*ctChunkBlocks, 0xa0) // chunk 0
 	w.write(t, s, 2*ctChunkBlocks, 0xa2) // chunk 2
 	f.mu.Lock()
 	f.casModes = []fakeCASMode{casUnknownNotApplied}
 	f.mu.Unlock()
-	_, _ = l.Cut(ctTimeout(t))           // the outcome is unknown; it did not land
+	if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, errChunkCASOutcomeUnknown) {
+		t.Fatalf("the injected cut answered %v, want its outcome unknown", err)
+	}
 	w.write(t, s, 5*ctChunkBlocks, 0xa5) // chunk 5, after the cut
+	var err error
 	var last chunkCutResult
 	for i := 0; i < 3; i++ { // the next cuts settle the unknown outcome and publish
 		if last, err = l.Cut(ctTimeout(t)); err == nil && !last.Noop {
@@ -146,9 +202,11 @@ func TestUnknownCommitOutcomeLosesNoChunk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, _ := f.GetHead(ctTimeout(t))
-	for idx := uint64(0); idx < ctNumBlocks/ctChunkBlocks; idx++ {
-		changed := head.Chunks[idx].SHA256 != base.Head.Chunks[idx].SHA256
+	img := f.imageOf(t, f.stats().head)
+	chunkBytes := ctChunkBlocks * ctBlockSize
+	for idx := 0; idx < ctNumBlocks/ctChunkBlocks; idx++ {
+		at := idx * chunkBytes
+		changed := !bytes.Equal(img[at:at+chunkBytes], base[at:at+chunkBytes])
 		want := idx == 0 || idx == 2 || idx == 5
 		if changed != want {
 			t.Fatalf("chunk %d changed=%v after the unknown outcome and the next cut, want %v", idx, changed, want)

@@ -62,6 +62,8 @@ type ChunkCutResponse struct {
 // step); every duration is in nanoseconds.
 type ChunkCutStatsBody struct {
 	SyncPhases       storage.SyncPhaseStats `json:"syncPhases"`
+	CandidateVisits  int64                  `json:"candidateVisits"` // chunk indices the barrier's candidate step touched
+	PreSyncNs        int64                  `json:"preSyncNs"`       // the sync right before the barrier, outside the pause
 	CandidateNs      int64                  `json:"candidateNs"`
 	WindowSetupNs    int64                  `json:"windowSetupNs"`
 	PublishPrepareNs int64                  `json:"publishPrepareNs"`
@@ -112,6 +114,8 @@ type ChunkCutStatsBody struct {
 func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 	return ChunkCutStatsBody{
 		SyncPhases:       s.SyncPhases,
+		CandidateVisits:  s.CandidateVisits,
+		PreSyncNs:        s.PreSyncNs,
 		CandidateNs:      s.CandidateNs,
 		WindowSetupNs:    s.WindowSetupNs,
 		PublishPrepareNs: s.PublishPrepareNs,

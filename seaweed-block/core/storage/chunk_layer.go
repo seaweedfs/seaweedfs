@@ -521,6 +521,58 @@ func (l *chunkLayerImpl) resolveTouchFilled() {
 	l.touch(filled...)
 }
 
+// candidateOracle, when set (by this package's tests), receives every chunk
+// the full predicate scan finds that a barrier's touched-set candidate step
+// missed. Production leaves it nil: the scan is O(chunks).
+var candidateOracle func(string)
+
+// checkCandidatesAgainstScan is the oracle: the full scan of the old
+// candidate step at this barrier, against what this barrier's candidates
+// will be (the touched set's, unioned with l.dirty and allDirty as the
+// barrier does next, as the scan's were). A chunk in the live set (touched
+// after the take) or covered by a pending recovery request is the next
+// cut's, not a miss.
+func (l *chunkLayerImpl) checkCandidatesAgainstScan(candidates map[uint64]bool) {
+	report := candidateOracle
+	if report == nil {
+		return
+	}
+	l.stMu.Lock()
+	base := l.remoteLSN
+	all := l.allDirty
+	dirty := make(map[uint64]bool, len(l.dirty))
+	for i := range l.dirty {
+		dirty[i] = true
+	}
+	l.stMu.Unlock()
+	if all {
+		return // every chunk is a candidate of this barrier
+	}
+	l.s.mu.RLock()
+	defer l.s.mu.RUnlock()
+	l.stMu.Lock()
+	defer l.stMu.Unlock()
+	pendingFilled := l.touchFilled.Load()
+	l.unkMu.Lock()
+	live := l.touched
+	defer l.unkMu.Unlock()
+	for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
+		i := uint64(idx)
+		if candidates[i] || dirty[i] || (l.absent[i] && !l.chunkHasLocalLocked(i)) {
+			continue
+		}
+		e := l.s.v3.mapEntries.at(idx)
+		if !((e.Unknown && !l.knownEqualToHeadLocked(i)) || e.LSN > base) {
+			continue
+		}
+		if (live != nil && live.has(i)) || (pendingFilled && l.filledClean[i] != (filledMark{})) {
+			continue
+		}
+		report(fmt.Sprintf("candidate oracle: chunk %d is a candidate by the full scan (unknown=%v lsn=%d remoteLSN=%d) but not by the touched set", i, e.Unknown, e.LSN, base))
+		return
+	}
+}
+
 // touch adds chunks to the touched set (leaf lock).
 func (l *chunkLayerImpl) touch(chunks ...uint64) {
 	if len(chunks) == 0 {
@@ -861,6 +913,38 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 	return out
 }
 
+// The candidate predicate, per chunk i (INV-WAL-V3-CAPTURE-CANDIDATES-001):
+//
+//	(entry.Unknown && !knownEqualToHead(i)) || entry.LSN > remoteLSN,
+//	unless absent(i) && !chunkHasLocal(i)
+//
+// The touched set must hold every chunk whose answer can turn true between
+// two barriers. Each input that moves, and what touches the chunk:
+//
+//	input              mover                                    touch
+//	entry.LSN up       recordMapWriteV3 (write, replay)         OnMapEntryChange
+//	entry.Unknown on   markMapUnknownV3, recordMapWriteV3       OnMapEntryChange
+//	                   (reused LSN); map creation, open         seedTouched
+//	entry.Unknown off  capture's clear, known-zero clear        none: true to false only
+//	                   (persistCapturedMapV3)
+//	remoteLSN up       finishCut                                none: true to false only
+//	version (proof)    noteMutation                             touch(i)
+//	                   noteAllMutated (Recover, BASE resume     touchFilled, resolved at
+//	                   under WALStore.mu; BASE transition       the next take or peek
+//	                   under capMu)
+//	HEAD ref (proof)   setHeadLocked, applyCommitLocked         touchRefChangedLocked,
+//	                                                            touch(changed)
+//	clean mark added   a fill                                   none: true to false only
+//	clean marks gone   BASE install (allDirty: every chunk)     none: allDirty
+//	own (proof)        OwnBatch                                 addOwnCandidatesLocked
+//	absent off         a fill's install                         touch(i)
+//	                   a local write; BASE install              noteMutation; allDirty
+//	absent on          an evict                                 none: true to false only
+//
+// A recovery that lands after a barrier's take is the next cut's, as a write
+// after the barrier is. Under tests, every barrier also runs the full scan as
+// an oracle (candidateOracle) and reports any chunk the set missed.
+//
 // candidatesFrom is the candidate step over a touched set (peeked by a
 // reader, taken by the barrier). Its work is O(changed): the WAL's dirty
 // entries, the own batch, and the set's members, each judged on its own; no
@@ -1036,6 +1120,10 @@ func (l *chunkLayerImpl) installFill(idx, gen, version uint64, ref chunkRef, dat
 		sh.fill(idx, ref.SHA256)
 	}
 	delete(l.absent, idx)
+	// Absent to present: the predicate's exclusion ends. Without a fresh
+	// clean mark (a version moved during the fetch, e.g. by a recovery) the
+	// chunk may now be a candidate, so the next candidate step judges it.
+	l.touch(idx)
 	for i := uint64(0); i < l.chunkBlocks; i++ {
 		delete(l.localBlocks, first+i)
 	}
@@ -1500,6 +1588,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	candidates, visits := l.candidatesFrom(taken.each)
 	visits += int64(len(taken.summary)) // the summary words the walk read
 	l.returnTouched(taken)
+	l.checkCandidatesAgainstScan(candidates) // tests only (nil in production)
 	l.stMu.Lock()
 	all := l.allDirty
 	for idx := range l.dirty {
