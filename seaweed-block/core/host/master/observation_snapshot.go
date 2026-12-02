@@ -230,6 +230,7 @@ func (h *Host) observationVolume(volumeID string, rec lifecycle.VolumeRecord, pl
 			Message:  "master has no published primary for this volume",
 		})
 	}
+	volume.Conditions = append(volume.Conditions, h.formatTooOldConditions(volumeID, placement, line, hasLine)...)
 	if unsupported, ok := h.Controller().LastUnsupported(volumeID); ok {
 		volume.Status = ops.ObservationStatusBlocked
 		volume.Reason = unsupported.Reason
@@ -242,6 +243,51 @@ func (h *Host) observationVolume(volumeID string, rec lifecycle.VolumeRecord, pl
 		})
 	}
 	return volume
+}
+
+// formatTooOldConditions names, at format level 1 and above, each server
+// holding volumeID (placement, authority line, topology) whose process for
+// it reads below the level: the grant gate refuses it (binary_too_old), and
+// its holder only sees no assignment.
+func (h *Host) formatTooOldConditions(volumeID string, placement lifecycle.PlacementIntent, line authority.AuthorityBasis, hasLine bool) []ops.ObservationCondition {
+	level := h.formatLevel()
+	if level == 0 {
+		return nil
+	}
+	servers := map[string]bool{}
+	for _, slot := range placement.Slots {
+		servers[slot.ServerID] = true
+	}
+	if hasLine && line.Assigned {
+		servers[h.workspaceSourceHost(volumeID, line.ReplicaID, line.Epoch)] = true
+	}
+	for _, v := range h.topo.Volumes {
+		if v.VolumeID == volumeID {
+			for _, slot := range v.Slots {
+				servers[slot.ServerID] = true
+			}
+		}
+	}
+	ids := make([]string, 0, len(servers))
+	for s := range servers {
+		if s != "" {
+			ids = append(ids, s)
+		}
+	}
+	sort.Strings(ids)
+	var out []ops.ObservationCondition
+	for _, s := range ids {
+		if reads, ok := h.reads.entry(s, volumeID, h.servedBy(s)); ok && reads < level {
+			out = append(out, ops.ObservationCondition{
+				Type:     "HolderReadsFormat",
+				Status:   "false",
+				Reason:   ops.ReasonBinaryTooOld,
+				Severity: "error",
+				Message:  fmt.Sprintf("node %s's process for this volume reads format level %d; the cluster's format level is %d: no grant (binary_too_old)", s, reads, level),
+			})
+		}
+	}
+	return out
 }
 
 func (h *Host) observationReplicas(volumeID string, placement lifecycle.PlacementIntent, line authority.AuthorityBasis, hasLine bool) []ops.ReplicaEvidence {

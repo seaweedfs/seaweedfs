@@ -690,6 +690,23 @@ func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
 			if !ok || line.Incarnation != "p1" {
 				t.Fatalf("the line after p2's refusal: %+v %v, want it still naming p1 (p2 adopts nothing)", line, ok)
 			}
+			// The refusal is not silent: the master's status names the
+			// refused server with its report level (binary_too_old).
+			st, err := control.NewClusterEvidenceServiceClient(conn).GetClusterStatus(ctx, &control.GetClusterStatusRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, vol := range st.GetVolumes() {
+				for _, c := range vol.GetConditions() {
+					if vol.GetVolumeId() == "v" && c.GetReason() == "binary_too_old" && strings.Contains(c.GetMessage(), "node node-b's process for this volume reads format level 0") {
+						found = true
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("the master's status does not show v's refused holder: %v", st.GetVolumes())
+			}
 		})
 	}
 }

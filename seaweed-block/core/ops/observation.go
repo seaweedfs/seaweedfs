@@ -54,7 +54,10 @@ const (
 	ReasonObservedReplicasBelowDesired = "observed_replicas_below_desired"
 	// A new volume serves nothing until the primary attested every initial
 	// replica's store (creating: waiting for replica attestations).
-	ReasonAwaitingReplicaAttestations   = "awaiting_replica_attestations"
+	ReasonAwaitingReplicaAttestations = "awaiting_replica_attestations"
+	// A process holding the volume reads below the cluster's format level:
+	// the master grants it nothing (its holder sees only no assignment).
+	ReasonBinaryTooOld                  = "binary_too_old"
 	ReasonLoopbackFrontendRejected      = "loopback_frontend_rejected"
 	ReasonStalePrimaryFenced            = "stale_primary_fenced"
 	ReasonWALIntegrityFault             = "wal_integrity_fault"
