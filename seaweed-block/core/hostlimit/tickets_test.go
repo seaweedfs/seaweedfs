@@ -3,6 +3,7 @@ package hostlimit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -468,6 +469,7 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 	defer stalled.Close()
 	const skip, cut, poll = 500 * time.Millisecond, 50 * time.Millisecond, 20 * time.Millisecond
 	type admission struct {
+		worker   int
 		due      int64
 		at, done time.Time
 	}
@@ -518,7 +520,7 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 				time.Sleep(cut)
 				l.Release(id)
 				mu.Lock()
-				log = append(log, admission{tk.Due(), at, time.Now()})
+				log = append(log, admission{i, tk.Due(), at, time.Now()})
 				mu.Unlock()
 				if tk, err = l.TakeTicket(HostNow()); err != nil { // the next cycle's cut
 					t.Error(err)
@@ -541,21 +543,33 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 	if len(log) < 6 {
 		t.Fatalf("only %d admissions in 10 s", len(log))
 	}
-	// A hand-off that paid the stalled ticket's skip idles at least the skip
-	// window after the release; scheduling and the workers' poll idle far less,
-	// even on a loaded host. So the bound is the skip window itself, not a
-	// fixed fraction of it.
-	gaps := make([]time.Duration, 0, len(log))
+	// Each worker is its own limiter (its own process): it judges the stalled
+	// ticket on its own clock, which runs only while the slot is free, so a
+	// worker's FIRST admission may pay up to one skip window (a loaded host
+	// can start its clock late). The property is that no worker pays the skip
+	// again: a hand-off to a worker's later admission idles less than the skip
+	// window. The gaps are printed with the worker that took each slot.
+	gaps := make([]string, 0, len(log))
 	for i := 1; i < len(log); i++ {
-		gaps = append(gaps, log[i].at.Sub(log[i-1].done).Round(time.Millisecond))
+		gaps = append(gaps, fmt.Sprintf("w%d:%s", log[i].worker, log[i].at.Sub(log[i-1].done).Round(time.Millisecond)))
 	}
+	admitted := map[int]bool{log[0].worker: true}
+	later := 0 // hand-offs to a worker's later admission: the ones the bound checks
 	for i := 1; i < len(log); i++ {
 		if log[i].due <= log[i-1].due {
 			t.Fatalf("admissions out of due order at %d", i)
 		}
-		if gap := log[i].at.Sub(log[i-1].done); gap >= skip {
-			t.Fatalf("hand-off %d idled %s after the release, at least the skip window (%s): one stalled ticket must not cost every hand-off a skip (hand-off gaps %v)", i, gap.Round(time.Millisecond), skip, gaps)
+		first := !admitted[log[i].worker]
+		admitted[log[i].worker] = true
+		if !first {
+			later++
 		}
+		if gap := log[i].at.Sub(log[i-1].done); gap >= skip && !first {
+			t.Fatalf("hand-off %d to worker %d's later admission idled %s after the release, at least the skip window (%s): one stalled ticket must cost each worker one skip at most (hand-off gaps %v)", i, log[i].worker, gap.Round(time.Millisecond), skip, gaps)
+		}
+	}
+	if later == 0 {
+		t.Fatalf("no hand-off went to a worker's later admission, so the bound checked nothing (hand-off gaps %v)", gaps)
 	}
 }
 
