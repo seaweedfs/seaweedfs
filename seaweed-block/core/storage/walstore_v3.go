@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -197,10 +198,10 @@ func probeWALStoreV3At(r io.ReaderAt) error {
 // tests.
 var testSkipFenceOnRecoverV3 bool
 
-// fenceSliceBytes is one fence slice: its zero writes and their fsync, so a
-// recovery over a slow disk reports progress every slice and the journal
-// never takes the whole WAL as one burst.
-const fenceSliceBytes = 4 << 20
+// fenceSliceBytes is one fence slice: its zero writes and their data sync,
+// so a recovery over a slow disk reports progress every slice and the
+// journal never takes the whole WAL as one burst.
+const fenceSliceBytes = 1 << 20
 
 // fenceRecordV3 is the last completed fence: its range key, and the writer
 // and that writer's WAL write count when it completed. A fence with the same
@@ -801,12 +802,15 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	return s.syncedLSN, nil
 }
 
-// fenceV3 zeroes exactly the fence ranges and fsyncs them through the leaf
+// fenceV3 zeroes exactly the fence ranges and syncs them through the leaf
 // before any admission (DESIGN 6.6), in slices of fenceSliceBytes: each is
-// zero writes, then its own fsync, and only then counts and reaches
-// fenceSliceHook. The WAL stays allocated (zero-filled, not punched), so the
-// next lap's appends are overwrites. A write or fsync error latches inside
-// the leaf.
+// zero writes, then its own data sync (fdatasync: data and device cache),
+// and only then counts and reaches fenceSliceHook. The aligned part of each
+// slice is written O_DIRECT where the filesystem allows it, so the slice
+// never waits behind other writers' page writeback; the rest, and every
+// slice where O_DIRECT is refused, goes through the page cache. The WAL
+// stays allocated (zero-filled, not punched), so the next lap's appends are
+// overwrites. A write or sync error latches inside the leaf.
 func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset uint64) error {
 	ranges, err := fenceRangesV3(E, floor, walSize, sameNonce)
 	if err != nil {
@@ -832,36 +836,24 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 			rec.writesAtFence = rec.writer.writeCountV3()
 		}
 	}
-	zero := make([]byte, 64*1024)
+	zero := alignedZeros(64 * 1024)
+	direct := s.openFenceDirectV3() // nil: every fence write goes through the page cache
+	if direct != nil {
+		defer func() { _ = direct.Close() }()
+	}
 	for _, r := range ranges {
 		for done := uint64(0); done < r.Len; {
 			n := min(r.Len-done, fenceSliceBytes)
 			off := int64(walOffset + r.Off + done)
 			err := s.syncFile(func() error {
-				for w := uint64(0); w < n; {
-					k := min(n-w, uint64(len(zero)))
-					var err error
-					if h := s.testBeforeFenceWrite; h != nil && w == 0 {
-						err = h() // an injected write error takes the real one's path
-					}
-					if err == nil {
-						_, err = s.fd.WriteAt(zero[:k], off+int64(w))
-					}
-					if err != nil {
-						err = fmt.Errorf("storage: v3 drop fence: %w", err)
-						s.latchV3(err)
-						return err
-					}
-					w += k
-				}
-				return nil
+				return s.writeFenceSliceV3(direct, zero, off, int64(n))
 			}, func() error {
 				if h := s.testBeforeFenceFsync; h != nil {
 					if err := h(); err != nil {
 						return err
 					}
 				}
-				if err := s.fd.Sync(); err != nil {
+				if err := fenceDataSync(s.fd); err != nil {
 					return err
 				}
 				if h := s.testAfterFenceFsync; h != nil {
@@ -872,7 +864,7 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 			if err != nil {
 				return err
 			}
-			// A slice counts only after its fsync.
+			// A slice counts only after its data sync.
 			s.fenceZeroBytes.Add(n)
 			if v != nil && v.fenceSliceHook != nil {
 				v.fenceSliceHook(n)
@@ -884,6 +876,76 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 		v.lastFence = rec
 	}
 	return nil
+}
+
+// openFenceDirectV3 opens the store's file again for O_DIRECT fence writes,
+// or returns nil (the page-cache path). The descriptor is used only when it
+// is the very file the store holds open (same device and inode as s.fd): a
+// path that was replaced or that resolves elsewhere is never written.
+func (s *WALStore) openFenceDirectV3() *os.File {
+	if s.path == "" || s.fd == nil {
+		return nil
+	}
+	f, err := openFenceDirect(s.path)
+	if err != nil {
+		return nil
+	}
+	owned, err1 := s.fd.Stat()
+	opened, err2 := f.Stat()
+	if err1 != nil || err2 != nil || !os.SameFile(owned, opened) {
+		_ = f.Close()
+		return nil
+	}
+	return f
+}
+
+// writeFenceSliceV3 writes zeros over [off, off+n): the fenceDirectAlign-
+// aligned middle through direct (O_DIRECT) when it is open, the unaligned
+// edges, or all of it without direct, through the page cache. A direct
+// write the filesystem refuses (EINVAL) is redone through the page cache.
+// Any other write error latches the store.
+func (s *WALStore) writeFenceSliceV3(direct *os.File, zero []byte, off, n int64) error {
+	end := off + n
+	lo, hi := end, end // [lo, hi) goes direct; empty without direct
+	if direct != nil {
+		a := int64(fenceDirectAlign)
+		if l, h := (off+a-1)/a*a, end/a*a; l < h {
+			lo, hi = l, h
+		}
+	}
+	first := true
+	write := func(f *os.File, from, to int64) error {
+		for p := from; p < to; {
+			k := min(to-p, int64(len(zero)))
+			var err error
+			if h := s.testBeforeFenceWrite; h != nil && first {
+				err = h() // an injected write error takes the real one's path
+			}
+			first = false
+			if err == nil {
+				_, err = f.WriteAt(zero[:k], p)
+			}
+			if err != nil && f != s.fd && errors.Is(err, syscall.EINVAL) {
+				_, err = s.fd.WriteAt(zero[:k], p) // O_DIRECT refused here
+			} else if err == nil && f != s.fd {
+				s.fenceDirectBytes.Add(uint64(k))
+			}
+			if err != nil {
+				err = fmt.Errorf("storage: v3 drop fence: %w", err)
+				s.latchV3(err)
+				return err
+			}
+			p += k
+		}
+		return nil
+	}
+	if err := write(s.fd, off, lo); err != nil {
+		return err
+	}
+	if err := write(direct, lo, hi); err != nil {
+		return err
+	}
+	return write(s.fd, hi, end)
 }
 
 // appendWriteV3 is the v3 body of Write's append, under s.mu. DurableLSN is
