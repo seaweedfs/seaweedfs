@@ -17147,7 +17147,35 @@ mod tests {
             [2, 3]
         );
         assert!(idx_rows.iter().all(|(_, size)| !size.is_deleted()));
-        assert_eq!(vifs(), vifs_before, "the EC .vif is left alone");
+        // the compaction is a vacuum: it records what it could erase
+        let vif_fields = |vifs: [Option<Vec<u8>>; 2]| {
+            vifs.map(|vif| {
+                vif.map(|vif| {
+                    let mut v: serde_json::Value = serde_json::from_slice(&vif).unwrap();
+                    let obj = v.as_object_mut().unwrap();
+                    let record = (
+                        obj.remove("vacuumedMaxFileKey"),
+                        obj.remove("vacuumedCompactionRevision"),
+                    );
+                    obj.remove("bytesOffset");
+                    (v, record)
+                })
+            })
+        };
+        let (after, before) = (vif_fields(vifs()), vif_fields(vifs_before));
+        for (after, before) in after.iter().zip(before.iter()) {
+            assert_eq!(
+                after.as_ref().map(|(v, _)| v),
+                before.as_ref().map(|(v, _)| v),
+                "the EC .vif is left alone"
+            );
+            if let Some((_, record)) = after {
+                assert_eq!(
+                    record,
+                    &(Some(serde_json::json!("3")), Some(serde_json::json!(1)))
+                );
+            }
+        }
 
         assert_decoded_volume(&service, (2, 0), &[2, 3], &[1]);
     }

@@ -633,6 +633,8 @@ message VolumeInfo {
     bool read_only = 7;
     EcShardConfig ec_shard_config = 8; // EC shard configuration (optional, null = use default 10+4)
     bool read_only_can_delete = 9; // with read_only: writes are rejected but deletes still land
+    uint64 vacuumed_max_file_key = 12; // largest needle id the volume's vacuums could have erased; 0 = not known
+    uint32 vacuumed_compaction_revision = 13; // compaction revision the vacuum that wrote vacuumed_max_file_key produced; the record holds only while it equals the volume's
 }
 
 // EcShardConfig specifies erasure coding shard configuration
