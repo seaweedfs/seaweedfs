@@ -89,7 +89,7 @@ func (env *handoffEnv) startTarget(t *testing.T, target, name string) *daemon {
 	t.Helper()
 	b := env.hosts["n-"+target]
 	d := env.h.start(t, name, env.h.volume, env.volArgsFor(b)...)
-	d.waitLog(t, 60*time.Second, fmt.Sprintf("blockvolume: volume %s adopted as PRIMARY at r1@", target))
+	waitC3RecoveryPrimary(t, d, b.status, target)
 	poll(t, 60*time.Second, fmt.Sprintf("%s never reported its frontend ready", target), func() bool {
 		return volumeFrontendReady(b.status, target)
 	})

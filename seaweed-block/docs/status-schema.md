@@ -49,6 +49,24 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 | `MasterWait.SinceMs` | int64 | — |
 | `MasterWait.UntilMs` | int64 | — (omitted when empty) |
 
+### `GET /status/recovery-progress`
+
+Completed recovery work in this holder process; reading never renews progress. Go type `volume.RecoveryProgressStatus`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ProcessID` | string | holder process incarnation; counters must not cross it |
+| `VolumeID` | string | served volume |
+| `Phase` | RecoveryPhase (uint8) | highest completed phase in fixed recovery order |
+| `Completed` | uint64 | cumulative completed work in Phase |
+| `FenceBytes` | uint64 | bytes whose fence sync completed |
+| `ReplayRecords` | uint64 | WAL records replayed, not bytes |
+| `CounterProgressAt` | time (RFC 3339) | last completed replay record or synced fence slice; phase-only reports do not change it |
+| `LastProgress` | time (RFC 3339) | last new completed frontier or authority-wait end |
+| `AuthorityWaitSince` | time (RFC 3339) | start of the current master-owned pause |
+| `AwaitingAuthority` | bool | the master-owned authority wait pauses the window |
+| `Stalled` | bool | recovery_stalled latch; late work cannot clear it |
+
 ### `GET /status/peers`
 
 Replication peers of the served volume. Go type `volume.peersStatusBody`.

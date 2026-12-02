@@ -400,6 +400,7 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	mux := http.NewServeMux()
 	registerLabHeapProfile(mux)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/status/recovery-progress", s.handleRecoveryProgress)
 	mux.HandleFunc("/metrics", s.handleWALHoldMetrics)
 	mux.HandleFunc("/status/wal-hold", s.handleWALHoldStatus)
 	mux.HandleFunc("/status/peers", s.handleStatusPeers)
@@ -437,6 +438,25 @@ func (s *StatusServer) externalAccessAllowed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.allowExternal
+}
+
+func (s *StatusServer) handleRecoveryProgress(w http.ResponseWriter, r *http.Request) {
+	if !s.externalAccessAllowed() && !isLoopbackRemote(r.RemoteAddr) {
+		http.Error(w, "status endpoint restricted to loopback", http.StatusForbidden)
+		return
+	}
+	vol := r.URL.Query().Get("volume")
+	if vol == "" {
+		http.Error(w, "missing volume query param", http.StatusBadRequest)
+		return
+	}
+	h, ok := s.view.probe.(*Host)
+	if !ok || h == nil || h.wd == nil || vol != h.cfg.VolumeID {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(h.recoveryProgressStatus())
 }
 
 // Close gracefully shuts the server down. Idempotent.
