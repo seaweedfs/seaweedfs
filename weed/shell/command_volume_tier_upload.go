@@ -225,16 +225,18 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 
 // restoreTierUploadReplicasWritable reopens the replicas a failed upload
 // froze, skipping those already read-only before it: VolumeMarkWritable would
-// clear their persisted mark. Failures are logged so the upload error reaches
-// the caller.
+// clear their persisted mark. Each attempt is bounded and failures are logged
+// so the upload error reaches the caller.
 func restoreTierUploadReplicasWritable(commandEnv *CommandEnv, volumeId needle.VolumeId, locations []wdclient.Location, readOnly map[string]bool) {
 	for _, location := range locations {
 		if readOnly[location.Url] {
 			continue
 		}
-		if markErr := markVolumeState(context.Background(), commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if markErr := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, location.ServerAddress(), true, false, false); markErr != nil {
 			glog.Errorf("mark volume %d as writable on %s: %v", volumeId, location.Url, markErr)
 		}
+		cancel()
 	}
 }
 
