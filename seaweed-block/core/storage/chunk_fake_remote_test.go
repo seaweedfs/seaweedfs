@@ -1130,6 +1130,33 @@ func waitReconciledForTest(t *testing.T, layer chunkLayer) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	// An attach after an unclean v1.0 upgrade runs the compare pass, and
+	// cuts are refused until it ends; contract tests start after it, unless
+	// the test acts while it runs (withoutPassWait).
+	if skipPassWaitForTest {
+		return
+	}
+	// The pass reads every unknown chunk: a large test volume (262,144
+	// chunks) takes seconds, so its bound is its own.
+	passDeadline := time.Now().Add(2 * time.Minute)
+	for layer.Stats().UpgradePass.State == "running" {
+		if time.Now().After(passDeadline) {
+			t.Fatalf("upgrade compare pass still running after 2m: %+v", layer.Stats().UpgradePass)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// skipPassWaitForTest: the test attaches and acts while the upgrade compare
+// pass runs (withoutPassWait).
+var skipPassWaitForTest bool
+
+// withoutPassWait makes the attach helpers return without waiting for the
+// upgrade compare pass, for a test that acts while it runs.
+func withoutPassWait(t *testing.T) {
+	t.Helper()
+	skipPassWaitForTest = true
+	t.Cleanup(func() { skipPassWaitForTest = false })
 }
 
 // crashOwnedMap closes the owned-map file of a crashed store without

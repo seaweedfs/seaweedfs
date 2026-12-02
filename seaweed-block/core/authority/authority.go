@@ -185,6 +185,16 @@ type Publisher struct {
 	leaseMu    sync.Mutex
 	leaseViews map[string]*leaseView
 
+	// formatLevel is the cluster's format level (workspace_lease_v100.go):
+	// 0 keeps v1.0's master semantics (a current lease horizon, version-1
+	// records), 1 is v1.1's. Written under mu and leaseMu, read under
+	// either.
+	formatLevel uint32
+	// Level 0's horizon extender (workspace_lease_v100.go).
+	leaseClosing   bool           // guarded by mu and leaseMu
+	extWG          sync.WaitGroup // admitted extenders
+	extendFailures map[string]int // guarded by mu
+
 	// testAfterIssuePublish, when set by a test, runs under mu right after
 	// an issued move's lease view is published.
 	testAfterIssuePublish func(volume string)
@@ -259,6 +269,8 @@ func NewPublisher(dir Directive, opts ...PublisherOption) *Publisher {
 		workspaceNow:       time.Now,
 		workspaceTTL:       30 * time.Second,
 		leaseViews:         map[string]*leaseView{},
+		formatLevel:        1,
+		extendFailures:     map[string]int{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -713,6 +725,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		if issuedWorkspace != nil {
 			record.Workspace = cloneWorkspace(issuedWorkspace)
 		}
+		record.EnvelopeVersion = p.envelopeVersionLocked()
 		if err := p.store.Put(record); err != nil {
 			// State mutation hasn't happened yet; nothing to
 			// unwind. Just report the failure.

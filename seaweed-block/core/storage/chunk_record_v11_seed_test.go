@@ -12,6 +12,7 @@ import (
 // in HEAD), synced at HEAD's position, upgrades with every chunk hash-known and published with its
 // content's hash; without the proof every chunk is unknown, for the pass.
 func TestV11AttachSeedsFromTheCleanStopInItsConfig(t *testing.T) {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	for _, tc := range []struct {
 		name  string
 		proof bool

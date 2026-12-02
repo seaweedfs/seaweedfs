@@ -119,6 +119,38 @@ service LifecycleService {
     // HEAD read and its update: OK only with the committed reservation and
     // no live lease on any line of the volume (granted lines included).
     rpc CheckVolumeNoLiveLease(MarkVolumeDeletingRequest) returns (MarkVolumeDeletingResponse);
+    // FinalizeFormat raises the cluster's format level to 1 (the v1.1
+    // format), durably and one-way: a v1.0.x master refuses the store from
+    // then on, and holders may upgrade. Refused (FAILED_PRECONDITION, reason
+    // FORMAT_HOSTS_TOO_OLD) while any registered host has not reported
+    // reads_level >= 1 since the master started; the refusal names each one.
+    // At level 1 it succeeds without writing.
+    rpc FinalizeFormat(FinalizeFormatRequest) returns (FinalizeFormatResponse);
+    // RetireHost removes a registered host from the node inventory, so it no
+    // longer counts for the format finalize or for placement. Refused
+    // (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
+    // lease or an assignment for any volume; the refusal names them. confirm
+    // must repeat server_id. A retired host that returns registers again and
+    // is judged at its reported read level.
+    rpc RetireHost(RetireHostRequest) returns (RetireHostResponse);
+}
+
+message FinalizeFormatRequest {
+    uint32 level = 1; // the level to finalize: 1
+}
+
+message FinalizeFormatResponse {
+    uint32 format_level = 1;
+    bool already = 2; // the cluster was already at this level: nothing written
+}
+
+message RetireHostRequest {
+    string server_id = 1;
+    string confirm = 2; // must equal server_id
+}
+
+message RetireHostResponse {
+    string server_id = 1;
 }
 
 // FailbackService — disabled-by-default authority failback endpoint.
@@ -156,6 +188,12 @@ message HeartbeatReport {
     // the server that holds the volume's current primary line at that
     // epoch. A replica's own report of its store never sets it.
     StoreAttestation store_attestation = 9;
+    // reads_level is the highest cluster format level the reporting
+    // binary reads: 1 for a binary that reads the v1.1 format. A v1.0.x
+    // binary sends none (0). The master finalizes the cluster's format only
+    // when every registered host reports at least the new level, and places,
+    // moves and fails volumes over only to hosts that read the current one.
+    uint32 reads_level = 10;
 }
 
 // StoreAttestation is a primary's attestation of its write-ACK set at one
@@ -329,6 +367,11 @@ message AssignmentFact {
     // is another one does not serve: a later failover reads its
     // acknowledged writes by this profile's rules.
     string ack_profile = 18;
+    // The cluster's format level (0 until the operator finalizes the v1.1
+    // format, then 1). A holder upgrades a store and writes the v1.1 format
+    // only at level 1; absent (an older master, or no assignment yet) means
+    // level 0.
+    uint32 format_level = 19;
 }
 
 // PrimaryKind is how a line made its primary the primary.

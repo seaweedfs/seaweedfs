@@ -18,6 +18,12 @@ func TestMain(m *testing.M) {
 		found = append(found, msg)
 		mu.Unlock()
 	}
+	// Every barrier also checks its touched-set candidates against the full
+	// scan; a chunk the set missed is a finding too.
+	candidateOracle = func(msg string) {
+		fmt.Fprintln(os.Stderr, msg) // in place, next to the test that ran it
+		shadowFindings(msg)
+	}
 	// CHUNK_RECORD_V11=1 runs the whole package on the draft v1.1 store
 	// format (the lab build's mode); it selects a format, it turns no check
 	// off.
@@ -28,7 +34,7 @@ func TestMain(m *testing.M) {
 	mu.Lock()
 	defer mu.Unlock()
 	if len(found) > 0 {
-		fmt.Fprintf(os.Stderr, "FAIL: %d chunk record shadow findings; first: %s\n", len(found), found[0])
+		fmt.Fprintf(os.Stderr, "FAIL: %d chunk record shadow or candidate oracle findings; first: %s\n", len(found), found[0])
 		if code == 0 {
 			code = 1
 		}
@@ -42,8 +48,13 @@ func TestMain(m *testing.M) {
 func forgetMarksAsARestart(t *testing.T, l *chunkLayerImpl) {
 	t.Helper()
 	l.stMu.Lock()
+	forgotten := make([]uint64, 0, len(l.filledClean))
+	for idx := range l.filledClean {
+		forgotten = append(forgotten, idx)
+	}
 	l.filledClean = map[uint64]filledMark{}
 	l.stMu.Unlock()
+	l.touch(forgotten...) // a restarted layer's seed judges them again
 	sh, err := newChunkRecordShadow(l)
 	if err != nil {
 		t.Fatal(err)

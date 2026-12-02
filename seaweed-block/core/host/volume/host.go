@@ -810,6 +810,11 @@ func (h *Host) runHeartbeat(ctx context.Context) {
 	}
 }
 
+// ReadsFormatLevel is the highest cluster format level this binary reads
+// (the v1.1 format is level 1), reported on every heartbeat as reads_level:
+// the master finalizes the format only when every registered host reads it.
+const ReadsFormatLevel = 1
+
 // buildReport collects local slot facts into a wire HeartbeatReport.
 // T0 single-volume-per-process simplicity: one replica slot.
 func (h *Host) buildReport() *control.HeartbeatReport {
@@ -825,6 +830,7 @@ func (h *Host) buildReport() *control.HeartbeatReport {
 		DurableRootDev:   h.cfg.StorageIdentity.Dev,
 		DurableRootFsid:  h.cfg.StorageIdentity.FSID,
 		StoreAttestation: h.storeAttestation(),
+		ReadsLevel:       ReadsFormatLevel,
 		Slots: []*control.HeartbeatSlot{
 			{
 				VolumeId:        h.cfg.VolumeID,
