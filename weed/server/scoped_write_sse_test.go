@@ -554,7 +554,7 @@ func TestScopedChunkCipherAndCompressionMetadataRemainAllowed(t *testing.T) {
 
 	stored := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{proto.Clone(chunk).(*filer_pb.FileChunk)}}
 	requested := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{proto.Clone(chunk).(*filer_pb.FileChunk)}}
-	if err := scopeRetainsData(stored, requested, nil, nil); err != nil {
+	if err := scopeRetainsData(stored, requested, false, nil, nil); err != nil {
 		t.Fatalf("retained cipher/compression metadata rejected: %v", err)
 	}
 

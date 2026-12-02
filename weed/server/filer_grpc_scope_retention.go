@@ -24,11 +24,15 @@ import (
 //
 // Only the filer folds chunks into manifests for a keep-only scope. A request
 // may keep a manifest stored at the target, sent as stored, but no other one.
-// The chunks the stored manifests hold count as stored at the target, and as
-// identities an alias could hide behind; reading them takes volume I/O, so
-// readHeld is nil at admission. Then the checks that depend on them are left
-// to the handler, which always runs them again under its path lock.
-func scopeRetainsData(stored, requested *filer_pb.Entry, proven func(string) bool, readHeld func(manifests []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error)) error {
+// A kept manifest keeps its chunks referenced, so they are not read. The
+// chunks a stored manifest the request drops holds count as stored at the
+// target, and as identities an alias could hide behind: a truncate through a
+// manifest, or a commit listing a manifest's chunks flat, retains them. An
+// append keeps every stored chunk and drops no manifest. Reading the dropped
+// manifests takes volume I/O, so readHeld is nil at admission. Then the checks
+// that depend on their chunks are left to the handler, which always runs them
+// again under its path lock.
+func scopeRetainsData(stored, requested *filer_pb.Entry, appending bool, proven func(string) bool, readHeld func(manifests []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error)) error {
 	if err := scopeCheckEntryShape(requested); err != nil {
 		return err
 	}
@@ -36,21 +40,29 @@ func scopeRetainsData(stored, requested *filer_pb.Entry, proven func(string) boo
 		return fmt.Errorf("stored entry: %w", err)
 	}
 	manifests := make(map[string]*filer_pb.FileChunk)
-	var storedManifests []*filer_pb.FileChunk
 	for _, chunk := range stored.GetChunks() {
 		if chunk.GetIsChunkManifest() {
 			manifests[chunk.GetFileIdString()] = chunk
-			storedManifests = append(storedManifests, chunk)
+		}
+	}
+	var dropped []*filer_pb.FileChunk
+	if !appending {
+		for _, chunk := range stored.GetChunks() {
+			if chunk.GetIsChunkManifest() && !slices.ContainsFunc(requested.GetChunks(), func(c *filer_pb.FileChunk) bool {
+				return c.GetIsChunkManifest() && scopeSameChunk(chunk, c)
+			}) {
+				dropped = append(dropped, chunk)
+			}
 		}
 	}
 	var held []*filer_pb.FileChunk
 	deferred := false
-	if len(requested.GetChunks()) > 0 && len(storedManifests) > 0 {
+	if len(requested.GetChunks()) > 0 && len(dropped) > 0 {
 		if readHeld == nil {
 			deferred = true
 		} else {
 			var err error
-			if held, err = readHeld(storedManifests); err != nil {
+			if held, err = readHeld(dropped); err != nil {
 				return &scopeManifestReadError{err: err}
 			}
 		}
@@ -97,7 +109,7 @@ func scopeRetainsData(stored, requested *filer_pb.Entry, proven func(string) boo
 		}
 		if !known[fid] && (proven == nil || !proven(fid)) {
 			if deferred {
-				// It may be held by a stored manifest.
+				// It may be held by a dropped manifest.
 				continue
 			}
 			return fmt.Errorf("%s %s", filer_pb.ChunkProofRefused, fid)
@@ -131,9 +143,8 @@ func (e *scopeManifestReadError) Unwrap() error {
 	return e.err
 }
 
-// scopeManifestReader reads the chunks that the manifests of the entry stored
-// at a handler's target hold, for the retained-data check under its path
-// lock. It keeps what it read: a handler that checks again inside its store
+// scopeManifestReader reads the chunks held by the stored manifests that a
+// handler's request drops, for the retained-data check under its path lock. It keeps what it read: a handler that checks again inside its store
 // transaction, against an entry it made sure is unchanged, does no volume I/O
 // there.
 type scopeManifestReader struct {
@@ -231,7 +242,7 @@ func scopeKeepsHardLink(stored, requested *filer_pb.Entry) error {
 }
 
 // checkScopeRetainedData runs the retained-data check under a handler's path
-// lock. manifests reads what the stored entry's manifests hold.
+// lock. manifests reads what the stored manifests the request drops hold.
 func checkScopeRetainedData(ctx context.Context, p string, stored *filer.Entry, requested *filer_pb.Entry, chunkAuth map[string]string, appending bool, manifests *scopeManifestReader) error {
 	if !scopeKeepOnly(ctx) {
 		return nil
@@ -250,7 +261,7 @@ func checkScopeRetainedData(ctx context.Context, p string, stored *filer.Entry, 
 		}
 		proven = authority.s.proofVerifier(ctx, authority.sc, chunkAuth, p)
 	}
-	if err := scopeRetainsData(current, requested, proven, manifests.read(ctx)); err != nil {
+	if err := scopeRetainsData(current, requested, appending, proven, manifests.read(ctx)); err != nil {
 		var readErr *scopeManifestReadError
 		if errors.As(err, &readErr) {
 			return status.Errorf(codes.Unavailable, "filer: retained data of %s not checked: %v", p, err)

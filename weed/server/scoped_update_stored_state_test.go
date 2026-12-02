@@ -302,7 +302,7 @@ func TestScopedUpdateRejectsMalformedStoredChunkRanges(t *testing.T) {
 			} {
 				if tc.chunk == nil {
 					stored := initial.ToProtoEntry()
-					if err := scopeRetainsData(stored, requested, func(string) bool { return true }, nil); err == nil {
+					if err := scopeRetainsData(stored, requested, false, func(string) bool { return true }, nil); err == nil {
 						t.Fatalf("malformed nil stored update requestedChunks=%d was admitted", len(requested.GetChunks()))
 					}
 					if !proto.Equal(initial.ToProtoEntry(), want.ToProtoEntry()) {

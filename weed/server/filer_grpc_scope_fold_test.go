@@ -58,9 +58,14 @@ func TestScopeRetainsDataKeepsOnlyStoredManifests(t *testing.T) {
 		requested *filer_pb.Entry
 		admission string // empty when admitted
 		locked    string // empty when admitted
+		keeps     bool   // the request keeps the stored manifest, which is not read
 	}{
-		{name: "stored manifest kept with a new chunk", requested: with(kept, stored.Chunks[1], newChunk)},
-		{name: "stored manifest kept by structured file id", requested: with(structured)},
+		{name: "stored manifest kept with a new chunk", requested: with(kept, stored.Chunks[1], newChunk), keeps: true},
+		{name: "stored manifest kept by structured file id", requested: with(structured), keeps: true},
+		// A kept manifest's chunks are not read, so listing one of them next
+		// to it needs a proof like any chunk not stored at the target.
+		{name: "held chunk next to the kept manifest", requested: with(kept, held[0]), keeps: true,
+			admission: filer_pb.ChunkProofRefused, locked: filer_pb.ChunkProofRefused},
 		{name: "held chunks retained flat", requested: with(held[0], held[1], stored.Chunks[1], newChunk)},
 		// weed mount truncates through a manifest by sending the chunks it
 		// holds, cut at the new size, instead of a shortened manifest.
@@ -81,6 +86,7 @@ func TestScopeRetainsDataKeepsOnlyStoredManifests(t *testing.T) {
 			locked: filer_pb.ChunkProofRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			reads = 0
 			for _, check := range []struct {
 				stage string
 				read  func([]*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error)
@@ -89,7 +95,7 @@ func TestScopeRetainsDataKeepsOnlyStoredManifests(t *testing.T) {
 				{stage: "admission", want: tc.admission},
 				{stage: "locked", read: readHeld, want: tc.locked},
 			} {
-				err := scopeRetainsData(stored, tc.requested, proven, check.read)
+				err := scopeRetainsData(stored, tc.requested, false, proven, check.read)
 				if check.want == "" && err != nil {
 					t.Fatalf("%s refused: %v", check.stage, err)
 				}
@@ -97,18 +103,29 @@ func TestScopeRetainsDataKeepsOnlyStoredManifests(t *testing.T) {
 					t.Fatalf("%s err=%v, want %q", check.stage, err, check.want)
 				}
 			}
+			if wantReads := map[bool]int{true: 0, false: 1}[tc.keeps]; reads != wantReads {
+				t.Fatalf("read the stored manifest %d times, want %d", reads, wantReads)
+			}
 		})
 	}
 
 	reads = 0
-	if err := scopeRetainsData(stored, &filer_pb.Entry{}, proven, readHeld); err != nil || reads != 0 {
+	if err := scopeRetainsData(stored, &filer_pb.Entry{}, false, proven, readHeld); err != nil || reads != 0 {
 		t.Fatalf("chunkless request err=%v reads=%d, want admitted without reading manifests", err, reads)
 	}
+	// An append drops no stored chunk, so it reads no manifest either.
+	if err := scopeRetainsData(stored, with(newChunk), true, proven, readHeld); err != nil || reads != 0 {
+		t.Fatalf("append err=%v reads=%d, want admitted without reading manifests", err, reads)
+	}
 	failed := errors.New("volume unreachable")
-	err := scopeRetainsData(stored, with(kept), proven, func([]*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) { return nil, failed })
+	unreadable := func([]*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) { return nil, failed }
+	if err := scopeRetainsData(stored, with(kept, newChunk), false, proven, unreadable); err != nil {
+		t.Fatalf("kept manifest err=%v, want admitted without reading it", err)
+	}
+	err := scopeRetainsData(stored, with(held[0]), false, proven, unreadable)
 	var readErr *scopeManifestReadError
 	if !errors.As(err, &readErr) || !errors.Is(err, failed) {
-		t.Fatalf("unreadable manifests err=%v, want a manifest read error", err)
+		t.Fatalf("unreadable dropped manifest err=%v, want a manifest read error", err)
 	}
 }
 
@@ -378,8 +395,9 @@ func TestScopedCommitRefusesAliasesOfManifestChunks(t *testing.T) {
 	require.Empty(t, s.deleted())
 }
 
-// A scoped commit to an entry whose manifests cannot be read is refused, not
-// checked against the stored chunks alone.
+// A scoped commit that drops a stored manifest it cannot read is refused, not
+// checked against the stored chunks alone. One that keeps the manifests does
+// not read them.
 func TestScopedCommitFailsClosedOnUnreadableStoredManifest(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 10
 	s := newScopeFoldServer(t)
@@ -389,19 +407,27 @@ func TestScopedCommitFailsClosedOnUnreadableStoredManifest(t *testing.T) {
 	s.volume.mu.Unlock()
 
 	added := scopeFoldChunks(n + 1)[n]
-	entry := scopeFoldEntry(n + 1)
-	entry.Chunks = append(proto.Clone(first).(*filer_pb.Entry).Chunks, added)
-	called, err := s.call(t, &filer_pb.UpdateEntryRequest{Directory: aliceWS, Entry: entry, ChunkAuth: scopeFoldProofs(t, added)})
+	flat := scopeFoldEntry(n + 1)
+	called, err := s.call(t, &filer_pb.UpdateEntryRequest{Directory: aliceWS, Entry: flat, ChunkAuth: scopeFoldProofs(t, added)})
 	require.Equal(t, codes.Unavailable, status.Code(err), "err=%v", err)
 	require.Contains(t, err.Error(), "manifests stored at the target could not be read")
 	require.True(t, called)
 	require.True(t, proto.Equal(first, s.stored(t)), "the stored entry changed")
 	require.Empty(t, s.deleted())
+
+	want := append(walChunkIds(first.Chunks), filer.ChunkIdentity(added.GetFileIdString()))
+	kept := scopeFoldEntry(n + 1)
+	kept.Chunks = append(proto.Clone(first).(*filer_pb.Entry).Chunks, added)
+	called, err = s.call(t, &filer_pb.UpdateEntryRequest{Directory: aliceWS, Entry: kept, ChunkAuth: scopeFoldProofs(t, added)})
+	require.NoError(t, err)
+	require.True(t, called)
+	require.Equal(t, want, walChunkIds(s.stored(t).Chunks))
+	require.Empty(t, s.deleted())
 }
 
 // An append keeps every stored chunk, so it may add proven chunks to a file
-// the filer folded. A chunk a stored manifest holds is still refused under
-// another spelling.
+// the filer folded without reading its manifests. Another spelling of a chunk
+// a stored manifest holds is a new chunk there, and needs its own proof.
 func TestScopedAppendToFoldedEntry(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 10
 	s := newScopeFoldServer(t)
@@ -422,8 +448,8 @@ func TestScopedAppendToFoldedEntry(t *testing.T) {
 		Directory: aliceWS, EntryName: scopeFoldName, Chunks: []*filer_pb.FileChunk{alias}, ChunkAuth: scopeFoldProofs(t, alias),
 	})
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "err=%v", err)
-	require.Contains(t, err.Error(), "chunk identity aliases")
-	require.True(t, called)
+	require.Contains(t, err.Error(), filer_pb.ChunkProofRefused)
+	require.False(t, called, "refused at admission")
 	require.True(t, proto.Equal(stored, s.stored(t)), "the stored entry changed")
 	require.Empty(t, s.deleted())
 

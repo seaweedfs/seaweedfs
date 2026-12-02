@@ -81,7 +81,7 @@ func TestScopeRetainsDataRefusesMalformedStoredRangesWithoutRequestedChunks(t *t
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := &filer_pb.Entry{Chunks: tc.chunks}
-			if err := scopeRetainsData(stored, &filer_pb.Entry{}, nil, nil); err == nil {
+			if err := scopeRetainsData(stored, &filer_pb.Entry{}, true, nil, nil); err == nil {
 				t.Fatalf("retention check accepted malformed stored range: %v", tc.chunks)
 			}
 		})
@@ -446,21 +446,19 @@ func TestScopedAppendRechecksSharedHardLinkCountUnderPathLock(t *testing.T) {
 	}
 }
 
-// An append to an entry that holds manifests is checked against the chunks
-// they hold, read under the path lock; one that cannot be read refuses it.
-func TestScopedAppendFailsClosedWhenStoredManifestsCannotBeRead(t *testing.T) {
+// An append keeps every stored chunk and drops no manifest, so it does not
+// read the stored manifests: one that cannot be read does not refuse it.
+func TestScopedAppendDoesNotReadStoredManifests(t *testing.T) {
 	entry := newFileEntry(appendLockTestPath, 1)
-	entry.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000072", Offset: 0, Size: 10, IsChunkManifest: true}}
+	manifest := &filer_pb.FileChunk{FileId: "5,0c00000072", Offset: 0, Size: 10, IsChunkManifest: true}
+	entry.Chunks = []*filer_pb.FileChunk{manifest}
 	entry.FileSize = 10
-	expected := proto.Clone(entry.ToProtoEntry()).(*filer_pb.Entry)
-	err, got, req := runScopedAppendState(t, entry, []*filer_pb.FileChunk{scopedAppendStateChunk("5,0c00000070", 0, 10)}, nil)
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("scoped append error = %v, want Unavailable", err)
+	err, got, _ := runScopedAppendState(t, entry, []*filer_pb.FileChunk{scopedAppendStateChunk("5,0c00000070", 0, 10)}, nil)
+	if err != nil {
+		t.Fatalf("scoped append error = %v, want admitted without reading the manifest", err)
 	}
-	if !proto.Equal(normalizedScopedAppendEntry(got.ToProtoEntry()), normalizedScopedAppendEntry(expected)) {
-		t.Fatalf("stored entry changed after refusal: got=%v want=%v", got.ToProtoEntry(), expected)
-	}
-	if req.GetChunks()[0].GetOffset() != 0 {
-		t.Fatalf("request chunk offset changed after refusal: %v", req.GetChunks())
+	chunks := got.GetChunks()
+	if len(chunks) != 2 || !scopeSameChunk(chunks[0], manifest) || chunks[1].GetFileIdString() != "5,0c00000070" || chunks[1].GetOffset() != 10 {
+		t.Fatalf("stored chunks = %v, want the manifest then the appended chunk at offset 10", chunks)
 	}
 }
