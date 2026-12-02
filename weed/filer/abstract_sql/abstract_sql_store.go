@@ -37,9 +37,8 @@ type SqlGenerator interface {
 	GetSqlInsert(tableName string, key RowKey, meta []byte) (string, []interface{})
 	GetSqlUpdate(tableName string, key RowKey, meta []byte) (string, []interface{})
 	GetSqlFind(tableName string, key RowKey) (string, []interface{})
-	// GetSqlFindBatch selects dirhash, name, directory and meta of the rows
-	// matching count (dirhash, name, directory) triples, as GetSqlFind does one.
-	GetSqlFindBatch(tableName string, count int) string
+	// GetSqlFindBatch selects name, directory and meta of the rows of keys.
+	GetSqlFindBatch(tableName string, keys []RowKey) (string, []interface{})
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
 	// GetSqlListExclusive selects name and meta of the entries in dir after

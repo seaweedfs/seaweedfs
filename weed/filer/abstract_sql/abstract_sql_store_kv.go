@@ -87,20 +87,18 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 	values := make(map[string][]byte, len(keys))
 	for start := 0; start < len(keys); start += kvBatchGetSize {
 		batch := keys[start:min(start+kvBatchGetSize, len(keys))]
-		type row struct {
-			dirHash         int64
-			name, directory string
-		}
+		type row struct{ name, directory string }
 		asked := make(map[row][]string, len(batch))
-		args := make([]interface{}, 0, 3*len(batch))
+		rowKeys := make([]RowKey, 0, len(batch))
 		for _, key := range batch {
-			dirStr, dirHash, name := GenDirAndName(key)
-			r := row{dirHash, name, dirStr}
+			rowKey := kvRowKey(key)
+			r := row{rowKey.Name, rowKey.Directory}
 			asked[r] = append(asked[r], string(key))
-			args = append(args, dirHash, name, dirStr)
+			rowKeys = append(rowKeys, rowKey)
 		}
 		if err := func() error {
-			rows, err := db.QueryContext(ctx, store.GetSqlFindBatch(DEFAULT_TABLE, len(batch)), args...)
+			sqlText, args := store.GetSqlFindBatch(DEFAULT_TABLE, rowKeys)
+			rows, err := db.QueryContext(ctx, sqlText, args...)
 			if err != nil {
 				return err
 			}
@@ -108,7 +106,7 @@ func (store *AbstractSqlStore) KvBatchGet(ctx context.Context, keys [][]byte) (m
 			for rows.Next() {
 				var r row
 				var value []byte
-				if err := rows.Scan(&r.dirHash, &r.name, &r.directory, &value); err != nil {
+				if err := rows.Scan(&r.name, &r.directory, &value); err != nil {
 					return err
 				}
 				for _, key := range asked[r] {

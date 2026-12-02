@@ -49,9 +49,13 @@ func (gen *SqlGenMysql) GetSqlFind(tableName string, key abstract_sql.RowKey) (s
 
 // GetSqlFindBatch matches each row by equality, which MySQL turns into one
 // primary-key lookup per key.
-func (gen *SqlGenMysql) GetSqlFindBatch(tableName string, count int) string {
-	match := strings.TrimSuffix(strings.Repeat("(`dirhash` = ? AND `name` = ? AND `directory` = ?) OR ", count), " OR ")
-	return fmt.Sprintf("SELECT `dirhash`, `name`, `directory`, `meta` FROM `%s` WHERE %s", tableName, match)
+func (gen *SqlGenMysql) GetSqlFindBatch(tableName string, keys []abstract_sql.RowKey) (string, []interface{}) {
+	match := strings.TrimSuffix(strings.Repeat("(`dirhash` = ? AND `name` = ? AND `directory` = ?) OR ", len(keys)), " OR ")
+	args := make([]interface{}, 0, 3*len(keys))
+	for _, key := range keys {
+		args = append(args, key.Args()...)
+	}
+	return fmt.Sprintf("SELECT `name`, `directory`, `meta` FROM `%s` WHERE %s", tableName, match), args
 }
 
 func (gen *SqlGenMysql) GetSqlDelete(tableName string, key abstract_sql.RowKey) (string, []interface{}) {

@@ -60,12 +60,14 @@ func (gen *SqlGenPostgres) GetSqlFind(tableName string, key abstract_sql.RowKey)
 	return fmt.Sprintf(`SELECT meta FROM "%s" WHERE dirhash=$1 AND name=$2 AND directory=$3`, tableName), key.Args()
 }
 
-func (gen *SqlGenPostgres) GetSqlFindBatch(tableName string, count int) string {
-	rows := make([]string, count)
-	for i := range rows {
+func (gen *SqlGenPostgres) GetSqlFindBatch(tableName string, keys []abstract_sql.RowKey) (string, []interface{}) {
+	rows := make([]string, len(keys))
+	args := make([]interface{}, 0, 3*len(keys))
+	for i, key := range keys {
 		rows[i] = fmt.Sprintf("($%d,$%d,$%d)", 3*i+1, 3*i+2, 3*i+3)
+		args = append(args, key.Args()...)
 	}
-	return fmt.Sprintf(`SELECT dirhash, name, directory, meta FROM "%s" WHERE (dirhash, name, directory) IN (%s)`, tableName, strings.Join(rows, ","))
+	return fmt.Sprintf(`SELECT name, directory, meta FROM "%s" WHERE (dirhash, name, directory) IN (%s)`, tableName, strings.Join(rows, ",")), args
 }
 
 func (gen *SqlGenPostgres) GetSqlDelete(tableName string, key abstract_sql.RowKey) (string, []interface{}) {
