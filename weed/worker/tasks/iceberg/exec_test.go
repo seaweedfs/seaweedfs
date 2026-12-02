@@ -42,6 +42,8 @@ type fakeFilerServer struct {
 	entries      map[string]map[string]*filer_pb.Entry // dir → name → entry
 	beforeUpdate func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error
 	beforeLookup func(*fakeFilerServer, *filer_pb.LookupDirectoryEntryRequest)
+	// applies the next update but answers with an error, as a lost reply does
+	loseUpdateReply bool
 
 	// Set by enableAssign to serve AssignVolume against a fake volume server.
 	assignVolumeServer string
@@ -189,6 +191,10 @@ func (f *fakeFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 	}
 
 	dirEntries[req.Entry.Name] = req.Entry
+	if f.loseUpdateReply {
+		f.loseUpdateReply = false
+		return nil, status.Error(codes.Unavailable, "connection reset after the update applied")
+	}
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 

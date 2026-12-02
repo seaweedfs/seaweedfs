@@ -323,9 +323,10 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 
 	result := &topicTableResult{}
 	var kept, dropped []topicTableFile
+	var attemptSnapshotID int64
 	err := w.h.commitWithRetry(ctx, w.client, w.bucket, tablePath, metadataFileName, Config{}, func(current table.Metadata, builder *table.MetadataBuilder) error {
 		removeAttempt()
-		result.committed, kept, dropped = false, nil, nil
+		result.committed, kept, dropped, attemptSnapshotID = false, nil, nil, 0
 		if err := check(current); err != nil {
 			return err
 		}
@@ -367,6 +368,7 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 			}
 		}
 		snapshotID := newTopicTableSnapshotID(current)
+		attemptSnapshotID = snapshotID
 		version := current.Version()
 		suffix := compactRandomSuffix()
 		var summary snapshotSummary
@@ -423,6 +425,16 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 		result.committed = true
 		return nil
 	})
+	if errors.Is(err, errCommitOutcomeUnknown) && result.committed {
+		// the update may have landed with its reply lost, and then the table references these files
+		landed, checkErr := w.snapshotInLineage(tablePath, attemptSnapshotID)
+		if checkErr != nil || !landed {
+			// unknown or not yet visible: a late update could still land, so orphan removal decides
+			glog.Warningf("mq topic table: commit of snapshot %d to %s/%s has an unknown outcome (%v, recheck %v); its files are left for orphan removal", attemptSnapshotID, w.bucket, tablePath, err, checkErr)
+			return nil, err
+		}
+		err = nil
+	}
 	if err != nil {
 		removeAttempt()
 		w.remove(w.files)
@@ -434,6 +446,27 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 		result.message = "another writer already copied these offsets"
 	}
 	return result, nil
+}
+
+// snapshotInLineage reads the table again and reports whether snapshotID is
+// the current snapshot or one of its ancestors.
+func (w *topicTableWriter) snapshotInLineage(tablePath string, snapshotID int64) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	state, err := loadCurrentMetadata(ctx, w.client, w.bucket, tablePath)
+	if err != nil {
+		return false, err
+	}
+	for snapshot := state.Metadata.CurrentSnapshot(); snapshot != nil; {
+		if snapshot.SnapshotID == snapshotID {
+			return true, nil
+		}
+		if snapshot.ParentSnapshotID == nil {
+			break
+		}
+		snapshot = state.Metadata.SnapshotByID(*snapshot.ParentSnapshotID)
+	}
+	return false, nil
 }
 
 func (w *topicTableWriter) remove(files []topicTableFile) {

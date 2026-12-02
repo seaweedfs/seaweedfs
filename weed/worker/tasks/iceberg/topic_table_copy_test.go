@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -32,7 +33,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -741,6 +744,67 @@ func TestTopicTableCommitConflicts(t *testing.T) {
 			t.Fatalf("%d table updates, want a refused one and its retry", f.fs.updateCalls)
 		}
 		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 4)})
+	})
+}
+
+// An update of the table entry that fails without an answer may have landed;
+// the run then keeps every file its snapshot may reference.
+func TestTopicTableCommitWithALostReply(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	setup := func(t *testing.T) (*topicTableFixture, string, string) {
+		f := newTopicTableFixture(t, nil)
+		p := partitionOf(gen2, 0, 4096)
+		f.writeLog(t, p, ts, entries(0, 4, ts)...)
+		f.writeLog(t, p, ts, entries(4, 6, ts)...)
+		name := topictable.PartitionName(f.topic, p)
+		return f, name, path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", name)
+	}
+
+	t.Run("the update landed", func(t *testing.T) {
+		f, name, dataDir := setup(t)
+		f.fs.loseUpdateReply = true
+		result, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+		if err != nil || !result.committed {
+			t.Fatalf("copy with a lost reply: %+v %v, want the commit found in the table", result, err)
+		}
+		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: offsetsFrom(0, 4)})
+		if got := len(f.fs.listDir(dataDir)); got != 1 {
+			t.Fatalf("%d data files, want the committed one kept", got)
+		}
+		var envelope struct {
+			MetadataLocation string `json:"metadataLocation"`
+		}
+		entry := f.fs.getEntry(path.Join(s3tables.TablesPath, "lake", f.setup.Namespace), f.setup.TableName)
+		if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &envelope); err != nil {
+			t.Fatal(err)
+		}
+		metaDir := path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "metadata")
+		if f.fs.getEntry(metaDir, path.Base(envelope.MetadataLocation)) == nil {
+			t.Fatalf("metadata file %s the table points at is gone", envelope.MetadataLocation)
+		}
+		if result := f.copy(t); result.committed {
+			t.Fatalf("a rerun committed again: %+v", result)
+		}
+		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: offsetsFrom(0, 4)})
+	})
+
+	t.Run("the update did not land", func(t *testing.T) {
+		f, name, dataDir := setup(t)
+		f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+			return status.Error(codes.Unavailable, "connection reset")
+		}
+		if _, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); err == nil {
+			t.Fatal("a copy whose commit went unanswered succeeded")
+		}
+		if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+			t.Fatalf("snapshot %d committed", snapshot.SnapshotID)
+		}
+		// not knowing, the run leaves its files to orphan removal
+		if got := len(f.fs.listDir(dataDir)); got != 1 {
+			t.Fatalf("%d data files after an unanswered commit, want the run's file left", got)
+		}
+		f.copy(t)
+		assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{name: offsetsFrom(0, 4)})
 	})
 }
 

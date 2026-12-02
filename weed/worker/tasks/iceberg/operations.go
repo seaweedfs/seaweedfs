@@ -27,6 +27,10 @@ var errStalePlan = errors.New("stale plan: table head changed since planning")
 // concurrent metadata version change (compare-and-swap failure).
 var errMetadataVersionConflict = errors.New("metadata version conflict")
 
+// errCommitOutcomeUnknown is an update of the table entry that failed without
+// an answer, which the filer may still have applied.
+var errCommitOutcomeUnknown = errors.New("commit outcome unknown")
+
 // ---------------------------------------------------------------------------
 // Operation: Expire Snapshots
 // ---------------------------------------------------------------------------
@@ -742,7 +746,10 @@ func (h *Handler) commitWithRetry(
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if !errors.Is(err, errMetadataVersionConflict) {
 				// Non-conflict error (permissions, transport, etc.): fail immediately.
-				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				// An update that may have landed points at the file, so it stays.
+				if !errors.Is(err, errCommitOutcomeUnknown) {
+					_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				}
 				cleanupCancel()
 				return fmt.Errorf("update table xattr (attempt %d): %w", attempt, err)
 			}
