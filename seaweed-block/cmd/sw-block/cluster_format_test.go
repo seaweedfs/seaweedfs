@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -16,6 +17,11 @@ type fakeClusterMaster struct {
 	control.LifecycleServiceClient
 	finalize func(*control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error)
 	retire   func(*control.RetireHostRequest) (*control.RetireHostResponse, error)
+	level    func() (*control.FormatLevelResponse, error)
+}
+
+func (f *fakeClusterMaster) FormatLevel(context.Context, *control.FormatLevelRequest, ...grpc.CallOption) (*control.FormatLevelResponse, error) {
+	return f.level()
 }
 
 func (f *fakeClusterMaster) FinalizeFormat(_ context.Context, r *control.FinalizeFormatRequest, _ ...grpc.CallOption) (*control.FinalizeFormatResponse, error) {
@@ -35,8 +41,8 @@ func withClusterMaster(t *testing.T, f *fakeClusterMaster) {
 	}
 }
 
-// finalize-format asks level 1; a refusal names the old hosts and exits 1,
-// a finalize and an already-finalized cluster exit 0, a malformed command 2.
+// finalize-format asks level 1; a refusal names the old hosts and exits 2,
+// a finalize and an already-finalized cluster exit 0, a malformed command 1.
 func TestClusterFinalizeFormat(t *testing.T) {
 	refuse := true
 	f := &fakeClusterMaster{finalize: func(r *control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
@@ -50,7 +56,7 @@ func TestClusterFinalizeFormat(t *testing.T) {
 	}}
 	withClusterMaster(t, f)
 	var out, errOut bytes.Buffer
-	if code := run([]string{"cluster", "finalize-format", "--master", "m:1"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "node-b (no report)") {
+	if code := run([]string{"cluster", "finalize-format", "--master", "m:1"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "node-b (no report)") {
 		t.Fatalf("refused finalize: exit %d, stderr %q", code, errOut.String())
 	}
 	refuse = false
@@ -65,8 +71,8 @@ func TestClusterFinalizeFormat(t *testing.T) {
 	if code := run([]string{"cluster", "finalize-format", "--master", "m:1"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "already finalized") {
 		t.Fatalf("already finalized: exit %d, stdout %q", code, out.String())
 	}
-	if code := run([]string{"cluster", "finalize-format"}, &out, &errOut); code != 2 {
-		t.Fatalf("finalize without --master: exit %d, want 2", code)
+	if code := run([]string{"cluster", "finalize-format"}, &out, &errOut); code != 1 {
+		t.Fatalf("finalize without --master: exit %d, want 1", code)
 	}
 }
 
@@ -90,5 +96,33 @@ func TestClusterRetireHost(t *testing.T) {
 	}
 	if code := run([]string{"cluster", "retire-host", "--master", "m:1", "--server", "node-c"}, &out, &errOut); code != 2 {
 		t.Fatalf("retire without --confirm: exit %d, want 2", code)
+	}
+}
+
+// format-level prints the master's level (0 or 1) and exits 0; a master that
+// cannot answer exits nonzero (a client decides from the level only when it
+// has one; the snapshot CLI then runs at 0).
+func TestClusterFormatLevel(t *testing.T) {
+	for _, want := range []uint32{0, 1} {
+		withClusterMaster(t, &fakeClusterMaster{level: func() (*control.FormatLevelResponse, error) {
+			return &control.FormatLevelResponse{FormatLevel: want}, nil
+		}})
+		var out, errOut bytes.Buffer
+		if code := run([]string{"cluster", "format-level", "--master", "m:1"}, &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != fmt.Sprintf("format level %d", want) {
+			t.Fatalf("level %d: exit %d, stdout %q, stderr %q", want, code, out.String(), errOut.String())
+		}
+		if got, err := clusterFormatLevel(context.Background(), "m:1"); err != nil || got != want {
+			t.Fatalf("clusterFormatLevel: %d %v, want %d", got, err, want)
+		}
+	}
+	withClusterMaster(t, &fakeClusterMaster{level: func() (*control.FormatLevelResponse, error) {
+		return nil, status.Error(codes.Unavailable, "master down")
+	}})
+	var out, errOut bytes.Buffer
+	if code := run([]string{"cluster", "format-level", "--master", "m:1"}, &out, &errOut); code == 0 {
+		t.Fatalf("an unreachable master: exit 0, stdout %q", out.String())
+	}
+	if code := run([]string{"cluster", "format-level"}, &out, &errOut); code == 0 {
+		t.Fatal("format-level without --master: exit 0")
 	}
 }

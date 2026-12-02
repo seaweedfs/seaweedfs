@@ -219,6 +219,10 @@ type StatusProjection struct {
 	// UnhealthyReason is the slot's explicit unhealthy report (#128 rule
 	// 6), the value its heartbeat carries; empty when healthy.
 	UnhealthyReason string `json:",omitempty"`
+	// RecoveryWait names a wait that pauses the recovery_stalled window:
+	// awaiting_authority while the recovered volume waits for master
+	// authority (the master bounds it); empty otherwise.
+	RecoveryWait string `json:",omitempty"`
 	// CatchUp shows a supporting replica's catch-up progress while it is
 	// not yet replica_ready; it is visible without being an alert.
 	CatchUp *CatchUpStatus `json:",omitempty"`
@@ -692,6 +696,7 @@ func (s *StatusServer) authorityProjection() StatusProjection {
 		ReplicationRole:      replicationRole,
 		RoleAdmissionFailure: s.view.roleAdmissionReason(),
 		UnhealthyReason:      s.view.unhealthyReason(),
+		RecoveryWait:         s.view.recoveryWait(),
 	}
 	if warning := s.view.assignmentEndpointWarning(); warning != "" {
 		out.Warnings = append(out.Warnings, warning)

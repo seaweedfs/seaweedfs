@@ -28,7 +28,7 @@ func TestRecordedDynamicIntentRetriesAfterRestartWithTheLoopOff(t *testing.T) {
 			name = "authority-issued"
 		}
 		t.Run(name, func(t *testing.T) {
-			cfg := Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
+			cfg := Config{Listen: "127.0.0.1:0", AuthorityStoreDir: upgradedStoreDir(t) /* level 0: placement before any heartbeat */, LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
 				WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) { return authority.WorkspaceHead{}, nil }}
 			start := func() (*Host, *grpc.ClientConn) {
 				t.Helper()
@@ -65,7 +65,7 @@ func TestRecordedDynamicIntentRetriesAfterRestartWithTheLoopOff(t *testing.T) {
 				t.Fatal(err)
 			}
 			if issued {
-				if _, err := control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+				if _, err := control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 					Slots: []*control.HeartbeatSlot{{VolumeId: "dynamic", ReplicaId: "r1", DataAddr: binding.DataAddr, CtrlAddr: binding.CtrlAddr, Incarnation: "process-a"}}}); err != nil {
 					t.Fatal(err)
 				}
@@ -219,7 +219,7 @@ func assignmentProducerCases() []struct {
 
 func assignmentProducerMaster(t *testing.T, loop bool, static string, create func(context.Context, lifecycle.VolumeSpec) error) (*Host, *grpc.ClientConn) {
 	t.Helper()
-	cfg := Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: loop, LayoutCreateVolume: create,
+	cfg := Config{Listen: "127.0.0.1:0", AuthorityStoreDir: upgradedStoreDir(t) /* level 0: placement before any heartbeat */, LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: loop, LayoutCreateVolume: create,
 		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) { return authority.WorkspaceHead{}, nil }}
 	if static != "" {
 		cfg.Topology = authority.AcceptedTopology{Volumes: []authority.VolumeExpected{{VolumeID: static, Slots: []authority.ExpectedSlot{{ReplicaID: "r1", ServerID: "node-a"}}}}}

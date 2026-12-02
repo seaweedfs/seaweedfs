@@ -206,7 +206,7 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	fs.StringVar(&f.dataAddr, "data-addr", "", "data-path address (required)")
 	fs.StringVar(&f.ctrlAddr, "ctrl-addr", "", "control-path address (required)")
 	fs.DurationVar(&f.hbInterval, "heartbeat-interval", 2*time.Second, "heartbeat send interval")
-	fs.DurationVar(&f.recoverTimeout, "recover-timeout", volume.DefaultRecoverTimeout, "maximum inactivity without new completed recovery or attach work for a primary-assigned replica before it reports unhealthy (recovery_timeout); not a total startup deadline")
+	fs.DurationVar(&f.recoverTimeout, "recover-timeout", volume.DefaultRecoverTimeout, "maximum inactivity without new completed recovery or attach work for a primary-assigned replica before it reports unhealthy (recovery_stalled); a wait for master authority pauses it; not a total startup deadline")
 	fs.BoolVar(&f.workspaceLease, "workspace-lease", false, "required for walstore-chunk: require host-owned master lease; fail closed when unavailable")
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON line on stdout on first assignment")
 	fs.BoolVar(&f.enableT1Readiness, "t1-readiness", false, "enable readiness bridge (HealthyPathExecutor) so adapter projection reaches Healthy")
@@ -735,6 +735,7 @@ func runVolume(f flags, exits *processExit) int {
 		var dp *durable.DurableProvider
 		cfg := durable.ProviderConfig{
 			RecoveryProgress:              h.ReportRecoveryProgress,
+			AuthorityWait:                 h.ReportAuthorityWait,
 			Impl:                          durable.ImplName(f.durableImpl),
 			StorageRoot:                   f.durableRoot,
 			BlockSize:                     blockSize,

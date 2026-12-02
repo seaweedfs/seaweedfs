@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -18,8 +19,16 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var q control.WorkspaceMove
 	var master string
-	var clean bool
+	var clean, jsonOutput bool
 	var timeout time.Duration
+	answer := workspaceCleanMoveAnswer{Code: "InvalidArgument"}
+	defer func() {
+		if jsonOutput {
+			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
+				fmt.Fprintf(stderr, "workspace move: JSON output: %v\n", err)
+			}
+		}
+	}()
 	fs.StringVar(&master, "master", "", "blockmaster gRPC address host:port")
 	fs.StringVar(&q.VolumeId, "volume", "", "volume id")
 	fs.StringVar(&q.ExpectedReplicaId, "replica", "", "current logical replica id")
@@ -30,6 +39,10 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&q.TargetCtrlAddr, "target-ctrl", "", "target control address host:port")
 	fs.BoolVar(&clean, "clean", false, "required: move using the detached HEAD and matching recorded host ACK")
 	fs.DurationVar(&timeout, "timeout", wsDefaultTimeout, "bound for the RPC")
+	// Declared for parsing and help only; the mode is read from the arguments
+	// as a whole, so a bad option in any position cannot half-parse it.
+	fs.Bool("json", false, "print the typed answer: issued, refusal code and reason, issued move")
+	jsonOutput = jsonRequested(args)
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally
 	}
@@ -47,6 +60,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	g, err := c.CleanMove(ctx, &q)
+	answer.Code, answer.Reason = wsclient.CodeOf(err), wsclient.ReasonOf(err)
 	if err != nil {
 		fmt.Fprintf(stderr, "workspace move: %v\n", err)
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
@@ -54,7 +68,27 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 		}
 		return workspaceExit(wsclient.OutcomeOf(err))
 	}
+	answer.Issued, answer.MoveID, answer.NewHost, answer.NewReplica = true, g.GetRequestId(), g.GetNewHost(), g.GetNewReplicaId()
+	epoch := g.GetNewEpoch()
+	answer.NewEpoch = &epoch
+	if jsonOutput {
+		return wsExitOK
+	}
 	fmt.Fprintf(stdout, "clean move issued: volume %s request %s: %s@%d -> %s@%d on %s (sealed HEAD gen %d, remote LSN %d)\n", g.GetVolumeId(), g.GetRequestId(), g.GetOldReplicaId(), g.GetOldEpoch(), g.GetNewReplicaId(), g.GetNewEpoch(), g.GetNewHost(), g.GetHeadGen(), g.GetRemoteLsn())
 	fmt.Fprintf(stdout, "next: start volume %s on %s (this command moved authority only)\n", g.GetVolumeId(), g.GetNewHost())
 	return wsExitOK
+}
+
+// workspaceCleanMoveAnswer is the move's --json answer, output only: Code is
+// the RPC's code ("" when issued), Reason the master's typed refusal reason
+// (for example BINARY_TOO_OLD when the target's binary does not read the
+// cluster's format level).
+type workspaceCleanMoveAnswer struct {
+	Issued     bool    `json:"issued"`
+	Code       string  `json:"code"`
+	Reason     string  `json:"reason,omitempty"`
+	MoveID     string  `json:"move_id,omitempty"`
+	NewEpoch   *uint64 `json:"new_epoch,omitempty"`
+	NewHost    string  `json:"new_host,omitempty"`
+	NewReplica string  `json:"new_replica,omitempty"`
 }

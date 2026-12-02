@@ -316,7 +316,7 @@ While invalid the volume reports no last data epoch: it reconciles as diverged, 
 When local recovery fails, blockvolume reports a typed reason at once instead of waiting for a timeout (`cmd/blockvolume/durable_startup.go` `openAndRecoverDurable`; `core/host/volume/recovery_watchdog.go` `LocalRecoveryHealthReason`):
 - `wal_corrupt`: a WAL integrity failure (bad bounds, a damaged committed record);
 - `io_error`: an I/O error from the substrate;
-- `recovery_timeout`: anything unclassified, from the watchdog.
+- `recovery_stalled`: anything unclassified, from the watchdog: no completed recovery work for the window.
 
 The reason is an unhealthy, not-eligible fact; blockmaster does not promote or serve from it. Recovery warnings such as `wal_hole_suspected` appear in status without changing health.
 

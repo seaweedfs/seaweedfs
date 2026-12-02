@@ -54,7 +54,7 @@ func TestDisplayedPrimaryIsTheIssuedHolderNotThePlacementSlot(t *testing.T) {
 		Candidates: []lifecycle.PlacementCandidate{{VolumeID: "a2", ServerID: "node-b", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	if _, err := obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "a2", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -93,13 +93,13 @@ func TestDisplayedPrimaryIsTheIssuedHolderNotThePlacementSlot(t *testing.T) {
 	}
 	lookup := csi.NewControlStatusLookup(control.NewEvidenceServiceClient(conn))
 	// only the old host reports the replica: no primary evidence from the issued holder, so no portal at all
-	if err := m.ObservationHost().Ingest(fact("node-b", "192.0.2.9", now.Add(time.Second))); err != nil {
+	if err := ingestV11(m, fact("node-b", "192.0.2.9", now.Add(time.Second))); err != nil {
 		t.Fatal(err)
 	}
 	if target, err := lookup.LookupPublishTarget(ctx, "a2", ""); !errors.Is(err, csi.ErrPublishTargetNotFound) {
 		t.Fatalf("CSI lookup with only the old host's claim: target %+v err %v, want ErrPublishTargetNotFound", target, err)
 	}
-	if err := m.ObservationHost().Ingest(fact("node-a", "127.0.0.1", now)); err != nil {
+	if err := ingestV11(m, fact("node-a", "127.0.0.1", now)); err != nil {
 		t.Fatal(err)
 	}
 	if target, err := lookup.LookupPublishTarget(ctx, "a2", ""); err != nil || !strings.Contains(fmt.Sprintf("%+v", target), "127.0.0.1:3260") || strings.Contains(fmt.Sprintf("%+v", target), "192.0.2.9") {
@@ -128,7 +128,7 @@ func TestDisplayedPrimaryIsTheIssuedHolderNotThePlacementSlot(t *testing.T) {
 
 // heartbeatFrom sends a heartbeat for server whose slot addresses are on host.
 func (r *isolationRig) heartbeatFrom(server, host string) error {
-	_, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	_, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: server, SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "hb-" + server, ReplicaId: "r-" + server, DataAddr: host + ":19611", CtrlAddr: host + ":19612"}}})
 	return err
 }
@@ -144,7 +144,7 @@ func TestServerIDRefusedFromAHostOtherThanItsRegisteredOne(t *testing.T) {
 	}
 	// The peer is the registered host; only the advertised slot address is wrong.
 	obs := control.NewObservationServiceClient(r.dialFrom(t, "127.0.0.1"))
-	_, err := obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	_, err := obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "hb-node-a", ReplicaId: "r-node-a", DataAddr: "127.0.0.2:19611", CtrlAddr: "127.0.0.2:19612"}}})
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "registered on host 127.0.0.1") {
 		t.Fatalf("same --server-id from a second host: %v, want FailedPrecondition naming the registered host", err)
@@ -186,7 +186,7 @@ func TestPortalAndPrimaryComeFromTheLineServerNotTheFreshestHeartbeat(t *testing
 		}
 	}
 	// the stale host reports the primary's replica id with a newer observation than the holder's
-	if err := h.ObservationHost().Ingest(authority.Observation{ServerID: stale, ObservedAt: time.Now().UTC().Add(time.Second),
+	if err := ingestV11(h, authority.Observation{ServerID: stale, ObservedAt: time.Now().UTC().Add(time.Second),
 		Server: authority.ServerFact{Reachable: true, Eligible: true},
 		Slots: []authority.SlotFact{{VolumeID: "pvc-a", ReplicaID: line.ReplicaID, DataAddr: "192.0.2.9:19101", CtrlAddr: "192.0.2.9:19102",
 			Reachable: true, ReadyForPrimary: true, Eligible: true, EvidenceScore: 99,
@@ -236,7 +236,7 @@ func TestWorkspaceHolderRefusedFromAnotherHostAtRenewAckAndStream(t *testing.T) 
 		Candidates: []lifecycle.PlacementCandidate{{VolumeID: "w1", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "w1", ReplicaId: "r1", DataAddr: "127.0.0.1:19121", CtrlAddr: "127.0.0.1:19122"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func TestCSIPublishesNoTargetWhenThePrimaryFrontendIsMissingOrRejected(t *testin
 	holder := h.workspaceSourceHost("pvc-a", line.ReplicaID, line.Epoch)
 	reprimary := func(fronts []authority.FrontendTargetFact, at time.Time) {
 		t.Helper()
-		if err := h.ObservationHost().Ingest(authority.Observation{ServerID: holder, ObservedAt: at, Server: authority.ServerFact{Reachable: true, Eligible: true},
+		if err := ingestV11(h, authority.Observation{ServerID: holder, ObservedAt: at, Server: authority.ServerFact{Reachable: true, Eligible: true},
 			Slots: []authority.SlotFact{{VolumeID: "pvc-a", ReplicaID: line.ReplicaID, DataAddr: "192.0.2.1:19101", CtrlAddr: "192.0.2.1:19102",
 				Reachable: true, ReadyForPrimary: true, Eligible: true, EvidenceScore: 30, Frontends: fronts}}}); err != nil {
 			t.Fatal(err)
@@ -419,7 +419,7 @@ func TestLiveRenewalDoesNotWaitForAHeldRegistrationWrite(t *testing.T) {
 		Candidates: []lifecycle.PlacementCandidate{{VolumeID: "w3", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	if _, err := r.obs.ReportHeartbeat(r.ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "w3", ReplicaId: "r1", DataAddr: "127.0.0.1:19131", CtrlAddr: "127.0.0.1:19132"}}}); err != nil {
 		t.Fatal(err)
 	}

@@ -396,7 +396,7 @@ func installPlannedMoveGate(h *Host) {
 // published at the master's record of the target, never the caller's.
 func recordFailbackTargetR1(t *testing.T, h *Host) {
 	t.Helper()
-	if err := h.ObservationHost().Ingest(authority.Observation{
+	if err := ingestV11(h, authority.Observation{
 		ServerID:   "node-b",
 		ObservedAt: time.Now().UTC(),
 		Server:     authority.ServerFact{Reachable: true, Eligible: true},

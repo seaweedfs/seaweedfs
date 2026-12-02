@@ -127,6 +127,7 @@ type workspaceForceMoveAnswer struct {
 	Admitted   bool                    `json:"admitted"`
 	Until      string                  `json:"until"`
 	Code       string                  `json:"code"`
+	Reason     string                  `json:"reason,omitempty"` // the master's typed reason, e.g. BINARY_TOO_OLD
 	MoveID     string                  `json:"move_id,omitempty"`
 	NewEpoch   *uint64                 `json:"new_epoch,omitempty"`
 	NewHost    string                  `json:"new_host,omitempty"`
@@ -210,7 +211,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 		return workspacePreview(ctx, c, m, stdout, stderr, nil)
 	}
 	g, err := c.ForceMove(ctx, m)
-	answer.Code = wsclient.CodeOf(err)
+	answer.Code, answer.Reason = wsclient.CodeOf(err), wsclient.ReasonOf(err)
 	switch o := wsclient.OutcomeOf(err); o {
 	case wsclient.OutcomeOK:
 		answer.issued(g, true)
@@ -280,7 +281,7 @@ func workspacePreview(ctx context.Context, c *wsclient.Client, m wsclient.Forced
 	p, err := c.PreviewForcedMove(ctx, m)
 	if err != nil {
 		if answer != nil {
-			answer.Code = wsclient.CodeOf(err)
+			answer.Code, answer.Reason = wsclient.CodeOf(err), wsclient.ReasonOf(err)
 		}
 		fmt.Fprintf(stderr, "%s --dry-run: %v\n", workspaceForceMoveName, err)
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {

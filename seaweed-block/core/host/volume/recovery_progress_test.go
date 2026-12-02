@@ -18,7 +18,7 @@ func TestRecoveryProgress_CountingEntriesOutliveTheTotalWindow(t *testing.T) {
 		}
 	}
 	clk.advance(30 * time.Second)
-	if got := h.UnhealthyReason(); got != UnhealthyRecoveryTimeout {
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
 		t.Fatalf("no entries for the window: %q", got)
 	}
 }
@@ -34,12 +34,12 @@ func TestRecoveryProgress_RepeatedAttachPreparationDoesNotRenew(t *testing.T) {
 		h.ReportRecoveryProgress(storage.RecoveryAttach, 0)
 		h.ReportRecoveryProgress(storage.RecoveryAttach, 262144)
 	}
-	if got := h.UnhealthyReason(); got != UnhealthyRecoveryTimeout {
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
 		t.Fatalf("retried preparation kept failed attach alive: %q", got)
 	}
 	// Late progress must not undo a timeout's already reported outcome.
 	h.ReportRecoveryProgress(storage.RecoveryAttach, 262145)
-	if got := h.UnhealthyReason(); got != UnhealthyRecoveryTimeout {
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
 		t.Fatalf("late progress cleared timeout: %q", got)
 	}
 }
@@ -49,7 +49,7 @@ func TestRecoveryProgress_LateEntryCannotHideAnUnobservedStall(t *testing.T) {
 	h.applyFixtureFact(selfPrimaryFact(1))
 	clk.advance(31 * time.Second)
 	h.ReportRecoveryProgress(storage.RecoveryScan, 1)
-	if got := h.UnhealthyReason(); got != UnhealthyRecoveryTimeout {
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
 		t.Fatalf("late entry hid stall: %q", got)
 	}
 }

@@ -27,6 +27,12 @@ import (
 // migration tool or restore into a newly created volume. BASE mutations use
 // install handles; raw extent writes and frontier jumps remain refused.
 type walStoreV3State struct {
+	lastFence *fenceRecordV3 // the last completed fence in this open (recovery only)
+	// fenceSliceHook, when set, is told the bytes of each fence slice once
+	// that slice's fsync has returned (recovery progress); nil: none. It runs
+	// on the recovering goroutine, which holds the store lock: it must not
+	// take a store lock (or call anything that does, such as CheckpointLSN).
+	fenceSliceHook func(bytes uint64)
 	// layoutFresh mirrors the descriptor's layout identity: set while the
 	// local root is fresh, when no guest write may be acknowledged.
 	layoutFresh       atomic.Bool
@@ -191,6 +197,22 @@ func probeWALStoreV3At(r io.ReaderAt) error {
 // tests.
 var testSkipFenceOnRecoverV3 bool
 
+// fenceSliceBytes is one fence slice: its zero writes and their fsync, so a
+// recovery over a slow disk reports progress every slice and the journal
+// never takes the whole WAL as one burst.
+const fenceSliceBytes = 4 << 20
+
+// fenceRecordV3 is the last completed fence: its range key, and the writer
+// and that writer's WAL write count when it completed. A fence with the same
+// key, the same writer and no WAL write since would change no byte.
+type fenceRecordV3 struct {
+	nonce             [16]byte
+	E, floor, walSize uint64
+	walOffset         uint64
+	writer            *walWriterV3
+	writesAtFence     uint64
+}
+
 // FormatV3 reports whether the store uses the v3 format.
 func (s *WALStore) FormatV3() bool { return s.v3 != nil }
 
@@ -274,7 +296,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	}
 	err = fd.Truncate(totalSize)
 	if err == nil {
-		err = prezeroNewStore(fd, totalSize)
+		err = prezeroNewStore(fd, totalSize, newRecoveryReporter(WithRecoveryProgress(context.Background(), opts.RecoveryProgress), RecoveryCreate))
 	}
 	if err == nil && chunkBlocks != 0 {
 		var m *chunkLSNMapV3
@@ -316,7 +338,9 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.Recover(); err != nil {
+	// The create's own recovery (its WAL fence) is startup work too: it
+	// reports through the same observer as the open's.
+	if _, err := s.RecoverContext(WithRecoveryProgress(context.Background(), opts.RecoveryProgress)); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -459,13 +483,20 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 						return err
 					}
 				}
+				end := s.ckpt.enter(ckptSlotWrite)
 				n, err := f.WriteAt(buf, off)
+				end(n)
 				if err == nil && n != len(buf) {
 					err = fmt.Errorf("storage: v3 slot short write %d of %d", n, len(buf))
 				}
 				return err
 			},
-			fsync:    f.Sync,
+			fsync: func() error {
+				end := s.ckpt.enter(ckptSlotFsync)
+				err := f.Sync()
+				end(0)
+				return err
+			},
 			syncFile: s.syncFile,
 			sticky:   s.stickyIOFault,
 			latch:    s.latchV3,
@@ -491,6 +522,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			}
 			openProgress.finish()
 			v.ownedMap = ownedMap
+			ownedMap.steps = &s.ckpt
 			v.mapEntries, err = v.mapEntries.recover(progressCtx, RecoveryOpenCopy, mapCurrent.entries)
 			if err != nil {
 				return err
@@ -713,7 +745,21 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	}
 	// The drop fence, then the recovered head, then the writer and admission.
 	floor, sameNonce := v.pub.reuseFloor()
-	if err := s.fenceV3(o.E, floor, d.WALSize, sameNonce, d.WALOffset); err != nil {
+	// Each synced fence slice is recovery progress. The hook runs under the
+	// store lock and only records a frontier (the watchdog's leaf lock); a
+	// hook already set keeps being called and is restored afterwards.
+	fence := newRecoveryReporter(ctx, RecoveryFence)
+	prevHook := v.fenceSliceHook
+	v.fenceSliceHook = func(n uint64) {
+		if prevHook != nil {
+			prevHook(n)
+		}
+		fence.advance(n)
+	}
+	err = s.fenceV3(o.E, floor, d.WALSize, sameNonce, d.WALOffset)
+	v.fenceSliceHook = prevHook
+	fence.finish()
+	if err != nil {
 		s.dm.clear()
 		return 0, err
 	}
@@ -756,7 +802,11 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 }
 
 // fenceV3 zeroes exactly the fence ranges and fsyncs them through the leaf
-// before any admission (DESIGN 6.6). A write error latches inside the leaf.
+// before any admission (DESIGN 6.6), in slices of fenceSliceBytes: each is
+// zero writes, then its own fsync, and only then counts and reaches
+// fenceSliceHook. The WAL stays allocated (zero-filled, not punched), so the
+// next lap's appends are overwrites. A write or fsync error latches inside
+// the leaf.
 func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset uint64) error {
 	ranges, err := fenceRangesV3(E, floor, walSize, sameNonce)
 	if err != nil {
@@ -765,22 +815,75 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 	if len(ranges) == 0 || testSkipFenceOnRecoverV3 {
 		return nil
 	}
-	return s.syncFile(func() error {
-		const chunk = 64 * 1024
-		zero := make([]byte, chunk)
-		for _, r := range ranges {
-			for done := uint64(0); done < r.Len; {
-				n := min(r.Len-done, chunk)
-				if _, err := s.fd.WriteAt(zero[:n], int64(walOffset+r.Off+done)); err != nil {
-					err = fmt.Errorf("storage: v3 drop fence: %w", err)
-					s.latchV3(err)
+	v := s.v3
+	var rec *fenceRecordV3 // nil: no open store state to key a repeat on
+	if v != nil && v.pub != nil {
+		rec = &fenceRecordV3{nonce: v.pub.current().Nonce, E: E, floor: floor, walSize: walSize, walOffset: walOffset, writer: v.w}
+		if last := v.lastFence; last != nil && rec.writer != nil && last.writer == rec.writer &&
+			last.nonce == rec.nonce && last.E == E && last.floor == floor && last.walSize == walSize && last.walOffset == walOffset &&
+			rec.writer.writeCountV3() == last.writesAtFence {
+			// The same range was fenced and fsynced in this open, and nothing
+			// has written the WAL region since: the fence would change no byte
+			// (a new volume's second recovery).
+			s.fenceSkips.Add(1)
+			return nil
+		}
+		if rec.writer != nil {
+			rec.writesAtFence = rec.writer.writeCountV3()
+		}
+	}
+	zero := make([]byte, 64*1024)
+	for _, r := range ranges {
+		for done := uint64(0); done < r.Len; {
+			n := min(r.Len-done, fenceSliceBytes)
+			off := int64(walOffset + r.Off + done)
+			err := s.syncFile(func() error {
+				for w := uint64(0); w < n; {
+					k := min(n-w, uint64(len(zero)))
+					var err error
+					if h := s.testBeforeFenceWrite; h != nil && w == 0 {
+						err = h() // an injected write error takes the real one's path
+					}
+					if err == nil {
+						_, err = s.fd.WriteAt(zero[:k], off+int64(w))
+					}
+					if err != nil {
+						err = fmt.Errorf("storage: v3 drop fence: %w", err)
+						s.latchV3(err)
+						return err
+					}
+					w += k
+				}
+				return nil
+			}, func() error {
+				if h := s.testBeforeFenceFsync; h != nil {
+					if err := h(); err != nil {
+						return err
+					}
+				}
+				if err := s.fd.Sync(); err != nil {
 					return err
 				}
-				done += n
+				if h := s.testAfterFenceFsync; h != nil {
+					h()
+				}
+				return nil
+			})
+			if err != nil {
+				return err
 			}
+			// A slice counts only after its fsync.
+			s.fenceZeroBytes.Add(n)
+			if v != nil && v.fenceSliceHook != nil {
+				v.fenceSliceHook(n)
+			}
+			done += n
 		}
-		return nil
-	}, s.fd.Sync)
+	}
+	if rec != nil {
+		v.lastFence = rec
+	}
+	return nil
 }
 
 // appendWriteV3 is the v3 body of Write's append, under s.mu. DurableLSN is
@@ -1417,7 +1520,9 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 	if err != nil {
 		return err
 	}
+	endWait := s.ckpt.enter(ckptLeaderWait)
 	v.syncMu.Lock()
+	endWait(0)
 	defer v.syncMu.Unlock()
 	if !v.flushLifetimeValidV3(recoveryGen) {
 		return mapCoverageRefusal("recovery_lifetime_changed")
@@ -1435,9 +1540,25 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 		return err
 	}
 	s.mu.Lock()
-	s.checkpointLSN = d.CheckpointLSN
+	s.checkpointedV3Locked(d.CheckpointLSN)
 	s.mu.Unlock()
 	return nil
+}
+
+// checkpointedV3Locked is the one step after every checkpoint the flusher
+// publishes or keeps (the owned map's, the map candidate's, and the cycle's
+// own retirement): the store's checkpoint becomes cp and every dirty entry
+// at or below it retires, not only the cycle's batch. A pass may have
+// written an entry to the extent in an earlier cycle while the checkpoint
+// was held below it; left dirty under a checkpoint that has since jumped
+// past it, it would still point at a WAL record the released tail lets the
+// writer reuse. The caller holds s.mu and has checked that cp belongs to the
+// current recovery lifetime (under the leader role or s.mu).
+func (s *WALStore) checkpointedV3Locked(cp uint64) {
+	s.checkpointLSN = max(s.checkpointLSN, cp)
+	end := s.ckpt.enter(ckptRetire)
+	s.retireCheckpointDirtyV3Locked(cp)
+	end(0)
 }
 
 // v3BudgetAfterRollover is the last budget check of a v3 write: after the

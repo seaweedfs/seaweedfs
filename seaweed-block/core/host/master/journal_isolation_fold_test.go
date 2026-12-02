@@ -29,7 +29,7 @@ func (r *isolationRig) issueMove(t *testing.T, vol, requestID string) (*control.
 	t.Helper()
 	r.createVolume(t, vol)
 	r.place(t, vol, "node-a")
-	if err := r.m.ObservationHost().Ingest(authority.Observation{ServerID: "node-a", ObservedAt: time.Now().UTC(),
+	if err := ingestV11(r.m, authority.Observation{ServerID: "node-a", ObservedAt: time.Now().UTC(),
 		Slots: []authority.SlotFact{{VolumeID: vol, ReplicaID: "r1", DataAddr: "127.0.0.1:19131", CtrlAddr: "127.0.0.1:19132"}}}); err != nil {
 		t.Fatal(err)
 	}

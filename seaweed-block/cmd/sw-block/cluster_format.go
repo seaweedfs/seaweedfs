@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,20 +29,84 @@ var clusterLifecycleDial = func(addr string) (control.LifecycleServiceClient, fu
 	return control.NewLifecycleServiceClient(conn), conn.Close, nil
 }
 
-// runCluster is "sw-block cluster finalize-format|retire-host".
+// runCluster is "sw-block cluster finalize-format|format-level|retire-host".
 func runCluster(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "sw-block: expected subcommand cluster finalize-format|retire-host")
+		fmt.Fprintln(stderr, "sw-block: expected subcommand cluster finalize-format|format-level|retire-host")
 		return ops.VolumeStatusExitInvalid
 	}
 	switch args[0] {
 	case "finalize-format":
 		return runClusterFinalizeFormat(args[1:], stdout, stderr)
+	case "format-level":
+		return runClusterFormatLevel(args[1:], stdout, stderr)
 	case "retire-host":
 		return runClusterRetireHost(args[1:], stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "sw-block: unknown subcommand cluster %q\n", args[0])
 	return ops.VolumeStatusExitInvalid
+}
+
+// clusterFormatLevel reads the cluster's format level from the master.
+func clusterFormatLevel(ctx context.Context, master string) (uint32, error) {
+	c, closeFn, err := clusterLifecycleDial(master)
+	if err != nil {
+		return 0, err
+	}
+	defer closeFn()
+	resp, err := c.FormatLevel(ctx, &control.FormatLevelRequest{})
+	if err != nil {
+		return 0, err
+	}
+	return resp.GetFormatLevel(), nil
+}
+
+// runClusterFormatLevel prints the cluster's format level: 0 (v1.0
+// semantics; an upgraded cluster before its finalize) or 1.
+func runClusterFormatLevel(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sw-block cluster format-level", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	master := fs.String("master", "", "blockmaster gRPC address (required)")
+	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the master's answer")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *master == "" {
+		fmt.Fprintln(stderr, "usage: sw-block cluster format-level --master host:port [--timeout 30s]")
+		return ops.VolumeStatusExitInvalid
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	level, err := clusterFormatLevel(ctx, *master)
+	if err != nil {
+		fmt.Fprintln(stderr, "sw-block: cluster format-level:", err)
+		return ops.VolumeStatusExitUnhealthy
+	}
+	fmt.Fprintf(stdout, "format level %d\n", level)
+	return 0
+}
+
+// finalize-format's exit codes, part of its contract: a script decides by
+// them and by the --json answer, never by message text.
+const (
+	finalizeExitOK       = 0  // finalized, or already finalized
+	finalizeExitFailed   = 1  // any other failure, a failed durable write included
+	finalizeExitRefused  = 2  // the master refused: hosts below the level
+	finalizeExitTempFail = 75 // transient: the master unreachable (EX_TEMPFAIL)
+)
+
+// finalizeAnswer is finalize-format's --json answer, one shape for every
+// outcome. Result is finalized, already, refused, unavailable or failed;
+// Reason the master's typed reason (or the gRPC code, "" on success); Hosts
+// the refused hosts, each with what it reported (empty otherwise).
+type finalizeAnswer struct {
+	Result      string         `json:"result"`
+	Reason      string         `json:"reason"`
+	Hosts       []finalizeHost `json:"hosts"`
+	FormatLevel uint32         `json:"format_level"`
+	Message     string         `json:"message"`
+}
+
+type finalizeHost struct {
+	Server   string `json:"server"`
+	Reported string `json:"reported"`
 }
 
 // runClusterFinalizeFormat raises the cluster's format level to 1. Going
@@ -50,29 +118,109 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the master's answer")
+	// The flag is declared for parsing and help only: the mode comes from the
+	// arguments as a whole, read before parsing, so a bad option in any
+	// position cannot leave it half-parsed.
+	fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, format_level, message")
+	jsonMode := jsonRequested(args)
+	jsonOut := &jsonMode
+	answer := finalizeAnswer{Hosts: []finalizeHost{}}
+	defer func() {
+		if *jsonOut {
+			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
+				fmt.Fprintln(stderr, "sw-block: cluster finalize-format: JSON output:", err)
+			}
+		}
+	}()
+	fail := func(result, reason, msg string, code int) int {
+		answer.Result, answer.Reason, answer.Message = result, reason, msg
+		fmt.Fprintln(stderr, "sw-block: cluster finalize-format:", msg)
+		return code
+	}
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *master == "" {
-		fmt.Fprintln(stderr, "usage: sw-block cluster finalize-format --master host:port [--timeout 30s]")
-		return ops.VolumeStatusExitInvalid
+		fmt.Fprintln(stderr, "usage: sw-block cluster finalize-format --master host:port [--timeout 30s] [--json]")
+		answer.Result, answer.Reason, answer.Message = "failed", "usage", "--master is required"
+		return finalizeExitFailed
 	}
 	c, closeFn, err := clusterLifecycleDial(*master)
 	if err != nil {
-		fmt.Fprintln(stderr, "sw-block: cluster finalize-format:", err)
-		return ops.VolumeStatusExitUnhealthy
+		return fail("unavailable", codes.Unavailable.String(), err.Error(), finalizeExitTempFail)
 	}
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	resp, err := c.FinalizeFormat(ctx, &control.FinalizeFormatRequest{Level: 1}, grpc.WaitForReady(false))
 	if err != nil {
-		fmt.Fprintln(stderr, "sw-block: cluster finalize-format:", status.Convert(err).Message())
-		return clusterExit(err)
+		msg := status.Convert(err).Message()
+		reason, md := lifecycleclient.ReasonDetail(err)
+		if reason == "" {
+			reason = status.Code(err).String()
+		}
+		switch status.Code(err) {
+		case codes.FailedPrecondition:
+			answer.Hosts = finalizeHosts(md)
+			return fail("refused", reason, msg, finalizeExitRefused)
+		case codes.Unavailable, codes.DeadlineExceeded:
+			return fail("unavailable", reason, msg, finalizeExitTempFail)
+		}
+		return fail("failed", reason, msg, finalizeExitFailed)
 	}
+	answer.FormatLevel = resp.GetFormatLevel()
 	if resp.GetAlready() {
-		fmt.Fprintf(stdout, "format level %d (already finalized; nothing written)\n", resp.GetFormatLevel())
-		return ops.VolumeStatusExitOK
+		answer.Result, answer.Message = "already", "already finalized; nothing written"
+		if !*jsonOut {
+			fmt.Fprintf(stdout, "format level %d (already finalized; nothing written)\n", resp.GetFormatLevel())
+		}
+		return finalizeExitOK
 	}
-	fmt.Fprintf(stdout, "format level %d finalized: v1.0.x binaries now refuse this cluster's stores\n", resp.GetFormatLevel())
-	return ops.VolumeStatusExitOK
+	answer.Result, answer.Message = "finalized", "v1.0.x binaries now refuse this cluster's stores"
+	if !*jsonOut {
+		fmt.Fprintf(stdout, "format level %d finalized: v1.0.x binaries now refuse this cluster's stores\n", resp.GetFormatLevel())
+	}
+	return finalizeExitOK
+}
+
+// jsonRequested says whether args ask for JSON output (-json, --json, or
+// either with =true), read before flag parsing; the last one counts, and
+// nothing after a "--" terminator does.
+func jsonRequested(args []string) bool {
+	want := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		name := strings.TrimLeft(a, "-")
+		if name == a {
+			continue // not an option
+		}
+		val := ""
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name, val = name[:i], name[i+1:]
+		}
+		if name != "json" {
+			continue
+		}
+		switch val {
+		case "", "1", "t", "T", "true", "TRUE", "True":
+			want = true
+		default:
+			want = false
+		}
+	}
+	return want
+}
+
+// finalizeHosts reads the refused hosts from the refusal's typed metadata,
+// sorted by server id.
+func finalizeHosts(md map[string]string) []finalizeHost {
+	hosts := []finalizeHost{}
+	for k, v := range md {
+		if server, ok := strings.CutPrefix(k, lifecycleclient.HostMetadataPrefix); ok {
+			hosts = append(hosts, finalizeHost{Server: server, Reported: v})
+		}
+	}
+	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Server < hosts[j].Server })
+	return hosts
 }
 
 // runClusterRetireHost removes a registered host from the node inventory.

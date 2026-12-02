@@ -221,8 +221,8 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 		return nil, workspaceError(fmt.Errorf("workspace placement: node %q shares the authority store's file system (strict journal isolation)", binding.ServerID))
 	}
 	if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); !(ok && identical(p)) {
-		if why := s.host.formatTooOld(binding.ServerID); why != "" {
-			return nil, workspaceError(fmt.Errorf("workspace placement: %s", why))
+		if err := s.host.formatRefusal("workspace placement: ", binding.ServerID); err != nil {
+			return nil, err
 		}
 	}
 	err = s.host.Publisher().RecordWorkspacePlacement(ctx, q.GetVolumeId(), func() error {
@@ -285,9 +285,18 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
-	// The format gate at the last boundary: an ask decided on observations
-	// taken before its server reported a lower read level is not published.
-	if why := h.formatTooOld(server); why != "" {
+	// The format gate at the grant (r2.875): an authority line is published
+	// only to a server whose own report reads the cluster's level; no report
+	// means no grant (the ask waits for it), and an ask decided on
+	// observations taken before its server reported a lower level is not
+	// published.
+	// A line with no recorded owner (a static topology's) goes to the process
+	// the facts show at the ask's endpoints; its server is the one judged.
+	grantServer := server
+	if grantServer == "" && h.obs != nil {
+		grantServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
+	}
+	if why := h.grantTooOld(grantServer, ask.VolumeID); why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}

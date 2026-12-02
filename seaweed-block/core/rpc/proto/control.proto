@@ -126,6 +126,10 @@ service LifecycleService {
     // reads_level >= 1 since the master started; the refusal names each one.
     // At level 1 it succeeds without writing.
     rpc FinalizeFormat(FinalizeFormatRequest) returns (FinalizeFormatResponse);
+    // FormatLevel reads the cluster's format level (0 or 1), read-only: what a
+    // client (the snapshot CLI) decides its write route from. A client that
+    // cannot reach the master runs at level 0.
+    rpc FormatLevel(FormatLevelRequest) returns (FormatLevelResponse);
     // RetireHost removes a registered host from the node inventory, so it no
     // longer counts for the format finalize or for placement. Refused
     // (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
@@ -234,8 +238,8 @@ message HeartbeatSlot {
     // only to bound a restarted primary's boot grace.
     string incarnation = 12;
     // unhealthy_reason is an explicit unhealthy report for this slot
-    // (#128 rule 6): recovery_timeout when a primary-assigned replica did
-    // not become promotion-ready within its recover timeout, or
+    // (#128 rule 6): recovery_stalled when a primary-assigned replica
+    // completed no recovery work within its recover window, or
     // role_admission_failed for the G1 latch. Set together with
     // eligible=false; empty when healthy.
     string unhealthy_reason = 13;
@@ -689,3 +693,10 @@ message ProbeAnswer {
 }
 
 message ProbeAck {}
+
+// FormatLevel (LifecycleService) reads the cluster's format level.
+message FormatLevelRequest {}
+
+message FormatLevelResponse {
+    uint32 format_level = 1;
+}
