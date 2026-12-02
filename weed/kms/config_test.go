@@ -356,3 +356,31 @@ func TestHealthChecksDoNotWaitForEachOther(t *testing.T) {
 		t.Fatalf("health = %v, want both providers healthy", health)
 	}
 }
+
+func TestGlobalProviderWithoutADefaultIsTheFirstByName(t *testing.T) {
+	RegisterProvider("first-by-name-test", func(util.Configuration) (KMSProvider, error) {
+		return newCountingKMSProvider(), nil
+	})
+	defer SetGlobalKMSProvider(nil)
+	for i := 0; i < 20; i++ {
+		loader := &ConfigLoader{manager: &KMSManager{
+			providers: make(map[string]KMSProvider),
+			configs:   make(map[string]*KMSConfig),
+			bucketKMS: make(map[string]string),
+		}}
+		settings := &kmsSettings{providers: make(map[string]interface{}), names: []string{"a", "b", "c"}}
+		for _, name := range settings.names {
+			settings.providers[name] = map[string]interface{}{"type": "first-by-name-test", "cache_enabled": false}
+		}
+		if err := loader.load(settings); err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		want, err := loader.manager.GetKMSProviderByName("a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if GetGlobalKMS() != want {
+			t.Fatalf("load %d: the global provider isn't a", i)
+		}
+	}
+}
