@@ -1214,20 +1214,11 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 			glog.V(1).InfofCtx(ctx, "listing %q canceled: %v", p, ctx.Err())
 			return false, fmt.Errorf("context canceled: %w", ctx.Err())
 		default:
-			if entry.TtlSec > 0 && !entry.IsDirectory() {
-				if entry.IsExpireS3Enabled() {
-					if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
-						// Collect for deletion after iteration completes to avoid DB deadlock
-						expiredEntries = append(expiredEntries, entry)
-						expiredCount++
-						return true, nil
-					}
-				} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-					// Collect for deletion after iteration completes to avoid DB deadlock
-					expiredEntries = append(expiredEntries, entry)
-					expiredCount++
-					return true, nil
-				}
+			if listingExpired(entry) {
+				// Collect for deletion after iteration completes to avoid DB deadlock
+				expiredEntries = append(expiredEntries, entry)
+				expiredCount++
+				return true, nil
 			}
 			// Track that we found at least one valid (non-expired) entry
 			hasValidEntries = true
@@ -1255,6 +1246,17 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 	}
 
 	return
+}
+
+// listingExpired reports whether a listing leaves the entry out and deletes it.
+func listingExpired(entry *Entry) bool {
+	if entry.TtlSec <= 0 || entry.IsDirectory() {
+		return false
+	}
+	if entry.IsExpireS3Enabled() {
+		return entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning()
+	}
+	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now())
 }
 
 // DeleteEmptyParentDirectories recursively checks and deletes parent directories if they become empty.
