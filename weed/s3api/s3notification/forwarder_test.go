@@ -139,7 +139,7 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 	}
 	b.fetches[key]++
 	// like the real broker, serve a retired range of an earlier generation from
-	// its files, and otherwise only an assigned range, matched by range alone
+	// its files, and otherwise only an assigned range of the generation named
 	assigned := false
 	for version, count := range b.retired {
 		if b.unsealed[version] || atSecond(version) != atSecond(req.Partition.UnixTimeNs) || atSecond(req.Partition.UnixTimeNs) == atSecond(b.version) {
@@ -152,7 +152,8 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 		}
 	}
 	for _, p := range b.assignedLocked() {
-		if !assigned && p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
+		sameGeneration := req.Partition.UnixTimeNs == 0 || atSecond(p.UnixTimeNs) == atSecond(req.Partition.UnixTimeNs)
+		if !assigned && sameGeneration && p.RangeStart == req.Partition.RangeStart && p.RangeStop == req.Partition.RangeStop {
 			assigned, key = true, fakeLogKey{p.UnixTimeNs, p.RangeStart}
 		}
 	}
