@@ -26,9 +26,11 @@ type MaintenancePassStatus struct {
 	PlannedChunks   int64                           `json:"plannedChunks"`        // chunk objects considered for removal
 	PlannedRoots    int64                           `json:"plannedRoots"`         // root objects considered for removal
 	PlannedSegments int64                           `json:"plannedSegments"`      // segment objects considered for removal
+	PlannedLists    int64                           `json:"plannedLists"`         // immutable list pages considered for removal
 	RemovedChunks   int64                           `json:"removedChunks"`        // chunk objects removed
 	RemovedRoots    int64                           `json:"removedRoots"`         // root objects removed
 	RemovedSegments int64                           `json:"removedSegments"`      // segment objects removed
+	RemovedLists    int64                           `json:"removedLists"`         // immutable list pages removed
 	Error           string                          `json:"error"`                // one-line callback error; empty when the callback completed
 	HeadGenError    string                          `json:"headGenError"`         // diagnostic HEAD read error; empty when read
 	HeadGen         uint64                          `json:"headGen"`              // observed cleaning HEAD generation; diagnostic only

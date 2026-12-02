@@ -9,9 +9,11 @@
     "plannedChunks": 0,
     "plannedRoots": 0,
     "plannedSegments": 0,
+    "plannedLists": 0,
     "removedChunks": 0,
     "removedRoots": 0,
     "removedSegments": 0,
+    "removedLists": 0,
     "error": "",
     "headGenError": "",
     "headGen": 0

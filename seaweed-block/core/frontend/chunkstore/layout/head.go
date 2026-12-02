@@ -3,6 +3,7 @@ package layout
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,7 +89,20 @@ var ErrHeadTooLarge = errors.New("layout: HEAD above its inline limit")
 // SnapshotMeta is what retention decides from: written once by the commit
 // that creates the name. The times are wall clock and decide policy only;
 // reachability, dependents and removal never read them.
+// SnapshotOperationBinding ties a retained operation instance to the exact
+// publication. Owner is checked at publication; Instance survives readmission.
+type SnapshotOperationBinding struct {
+	ID          string `json:"id"`
+	Instance    string `json:"instance"`
+	Owner       string `json:"owner"`
+	Sequence    uint64 `json:"sequence"`
+	Fingerprint string `json:"fingerprint"`
+	Generation  uint64 `json:"generation"`
+	Epoch       uint64 `json:"epoch"`
+}
+
 type SnapshotMeta struct {
+	Operation *SnapshotOperationBinding
 	CreatedNs int64
 	Class     string // "", ClassSemantic, ClassPinned or ClassScheduled
 	ExpiresNs int64  // pinned until then, when set
@@ -123,6 +137,21 @@ func (m SnapshotMeta) check(name string) error {
 	case "", ClassSemantic, ClassPinned, ClassScheduled:
 	default:
 		return fmt.Errorf("%w: snapshot %q class %q", ErrMalformed, name, m.Class)
+	}
+	if m.Operation != nil {
+		b := m.Operation
+		owner, err := ParseVolumeID(b.Owner)
+		if err != nil || owner.IsZero() {
+			return fmt.Errorf("%w: invalid operation owner", ErrMalformed)
+		}
+		instance, err := ParseVolumeID(b.Instance)
+		if err != nil || instance.IsZero() || b.ID == "" || len(b.ID) > 128 {
+			return fmt.Errorf("%w: invalid operation binding", ErrMalformed)
+		}
+		fingerprint, err := hex.DecodeString(b.Fingerprint)
+		if err != nil || len(fingerprint) != 32 || b.Sequence == 0 {
+			return fmt.Errorf("%w: invalid operation sequence or fingerprint", ErrMalformed)
+		}
 	}
 	if m.CreatedNs < 0 || m.ExpiresNs < 0 {
 		return fmt.Errorf("%w: snapshot %q has a negative time", ErrMalformed, name)
@@ -215,15 +244,16 @@ type headDoc struct {
 }
 
 type snapDoc struct {
-	Root          string            `json:"root"`
-	Position      uint64            `json:"position,omitempty"`
-	Gen           *uint64           `json:"gen,omitempty"`
-	CreatedNs     int64             `json:"created_ns,omitempty"`
-	Class         string            `json:"class,omitempty"`
-	ExpiresNs     int64             `json:"expires_ns,omitempty"`
-	Labels        map[string]string `json:"labels,omitempty"`
-	Dependents    []depDoc          `json:"dependents,omitempty"`
-	ManifestBytes *uint64           `json:"manifest_bytes,omitempty"`
+	Operation     *SnapshotOperationBinding `json:"operation,omitempty"`
+	Root          string                    `json:"root"`
+	Position      uint64                    `json:"position,omitempty"`
+	Gen           *uint64                   `json:"gen,omitempty"`
+	CreatedNs     int64                     `json:"created_ns,omitempty"`
+	Class         string                    `json:"class,omitempty"`
+	ExpiresNs     int64                     `json:"expires_ns,omitempty"`
+	Labels        map[string]string         `json:"labels,omitempty"`
+	Dependents    []depDoc                  `json:"dependents,omitempty"`
+	ManifestBytes *uint64                   `json:"manifest_bytes,omitempty"`
 }
 
 type depDoc struct {
@@ -383,6 +413,15 @@ func (h Head) check() error {
 		if err := s.Meta.check(n); err != nil {
 			return err
 		}
+		if b := s.Meta.Operation; b != nil && (h.Version != 1 || b.Generation == 0 || b.Epoch == 0) {
+			return fmt.Errorf("%w: invalid persisted operation publication", ErrMalformed)
+		}
+		// A bound snapshot's publishing generation is its operation's: the
+		// write that published it stamped both (an unstamped entry is still
+		// read tolerantly, #925; its next write stamps it).
+		if b := s.Meta.Operation; b != nil && s.Gen != 0 && s.Gen != b.Generation {
+			return fmt.Errorf("%w: snapshot %q publishing generation %d is not its operation's %d", ErrMalformed, n, s.Gen, b.Generation)
+		}
 		if s.Position > h.Position {
 			// a snapshot is a past moment of this volume; HEAD's position
 			// only rises (Commit)
@@ -421,7 +460,7 @@ func (h Head) Encode() ([]byte, error) {
 	if len(h.Snapshots) > 0 {
 		d.Snapshots = map[string]snapDoc{}
 		for n, s := range h.Snapshots {
-			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs, ManifestBytes: s.ManifestBytes}
+			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs, ManifestBytes: s.ManifestBytes, Operation: s.Meta.Operation}
 			if s.Gen != 0 {
 				gen := s.Gen
 				sd.Gen = &gen
@@ -473,7 +512,7 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
-	if d.Version == 0 && (d.Lists != nil || d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+	if d.Version == 0 && (d.Lists != nil || d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots) || snapshotsOperated(d.Snapshots)) {
 		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
 	}
 	vid, err := ParseVolumeID(d.VolumeID)
@@ -498,7 +537,7 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 			if err != nil {
 				return Head{}, err
 			}
-			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels}, ManifestBytes: s.ManifestBytes}
+			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels, Operation: s.Operation}, ManifestBytes: s.ManifestBytes}
 			if s.Gen != nil {
 				snap.Gen = *s.Gen
 			}
@@ -723,6 +762,20 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err := next.checkWrite(); err != nil {
 		return Head{}, err
 	}
+	// Bound snapshots cannot be published or removed by a store that omits
+	// their receipt guard. The guard observes this exact HEAD before reading
+	// the receipt; UpdateHead remains conditional on this generation.
+	if headHasSnapshotOperations(h) || headHasSnapshotOperations(next) {
+		guard, ok := st.(interface {
+			GuardSnapshotOperations(context.Context, Head, Head) error
+		})
+		if !ok {
+			return Head{}, errors.New("layout: snapshot operation guard unavailable")
+		}
+		if err := guard.GuardSnapshotOperations(ctx, h, next); err != nil {
+			return Head{}, err
+		}
+	}
 	// Preserve the observed session for logging when the transition closes it.
 	// This metadata is never used to authorize or persist a transition.
 	ctx = context.WithValue(ctx, headWriteObservationKey{}, headWriteObservation{h.Gen, h.Activity.Session})
@@ -740,4 +793,22 @@ func (h Head) dependents() int {
 		n += len(s.Dependents)
 	}
 	return n
+}
+
+func snapshotsOperated(snaps map[string]snapDoc) bool {
+	for _, s := range snaps {
+		if s.Operation != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func headHasSnapshotOperations(h Head) bool {
+	for _, sn := range h.Snapshots {
+		if sn.Meta.Operation != nil {
+			return true
+		}
+	}
+	return false
 }

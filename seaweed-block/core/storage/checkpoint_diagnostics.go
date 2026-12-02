@@ -34,7 +34,7 @@ type CheckpointPersistenceStatus struct {
 	CycleExtentBytes uint64               // extent bytes the cycle in progress (or the latest) has written
 	LastExtentWrite  time.Time            // when the flusher last wrote extent bytes; zero if never in this open
 	CheckpointSteps  CheckpointStepStatus // the checkpoint's step in progress and its per-step time, count and bytes
-	FenceZeroed      uint64               // WAL fence bytes written as zeros in this open, counted per 4 MiB slice after its fsync
+	FenceZeroed      uint64               // WAL fence bytes written as zeros in this open, counted per 1 MiB slice after its data sync
 	FenceSkips       uint64               // recovery fences skipped: the same range was fenced in this open with no WAL write since
 }
 

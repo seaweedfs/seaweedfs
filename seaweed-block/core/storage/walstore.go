@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,7 +92,8 @@ type WALStore struct {
 	lastStop                atomic.Pointer[StoreStopPhases]
 	closedCheckpoint        atomic.Pointer[MapCheckpointPhases]
 	ckpt                    checkpointSteps // the flusher checkpoint's per-step timing
-	fenceZeroBytes          atomic.Uint64   // WAL fence bytes written as zeros, counted after the fsync
+	fenceZeroBytes          atomic.Uint64   // WAL fence bytes written as zeros, counted after the data sync
+	fenceDirectBytes        atomic.Uint64   // of those, bytes written O_DIRECT (page cache bypassed)
 	fenceSkips              atomic.Uint64   // fences skipped: the same range was fenced in this open with no WAL write since
 	testDestructiveSnapshot func()          // nil scheduling control, before any capture lock
 	testCloseSnapshot       func()          // nil in production; called without captureMu
@@ -168,9 +170,22 @@ type WALStore struct {
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
 	testBeforeFileSync   func()
+	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
+	testSyncCacheFault   func() error // after it: a non-nil error fails that Sync (nothing latched); tests only
 	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
 	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
 	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
+
+	// A cut's hold on new flusher extent writes (holdExtentWrites): extentGate
+	// serializes the hold with extent-write admission, extentHeld says it is
+	// on, extentHoldWake is closed when it is released.
+	extentGate      sync.RWMutex
+	extentHeld      atomic.Bool
+	extentHoldWake  atomic.Pointer[chan struct{}]
+	extentHeldWaits atomic.Uint64 // extent writes that waited for a hold
+	// testHoldIgnoresHardMark keeps held extent writes held at the hard mark
+	// (only the barrier gives the hold up); false in production.
+	testHoldIgnoresHardMark bool
 	// Generations cover completed append attempts and recovery publication.
 	walMutation     atomic.Uint64
 	durableMutation atomic.Uint64
@@ -874,8 +889,18 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 			return 0, ErrGroupCommitShutdown
 		default:
 		}
-	} else if err := s.syncCache(); err != nil {
-		return 0, fmt.Errorf("storage: group commit fsync: %w", err)
+	} else {
+		if h := s.testBeforeSyncCache; h != nil {
+			h() // tests only: a stand-in for write-back that grows with what is dirty
+		}
+		if f := s.testSyncCacheFault; f != nil {
+			if err := f(); err != nil {
+				return 0, fmt.Errorf("storage: group commit fsync: %w", err)
+			}
+		}
+		if err := s.syncCache(); err != nil {
+			return 0, fmt.Errorf("storage: group commit fsync: %w", err)
+		}
 	}
 	if phases != nil {
 		phases.GroupCommitNs += time.Since(at).Nanoseconds()
@@ -1242,6 +1267,84 @@ var _ LogicalStorage = (*WALStore)(nil)
 // WALSyncCount returns physical WAL sync attempts (including errors), not logical
 // Sync calls or the separate checkpoint/extent metadata sync operations.
 func (s *WALStore) WALSyncCount() uint64 { return s.walSyncCalls.Load() }
+
+// holdExtentWrites holds the flusher's new extent writes until the returned
+// release (idempotent). It returns only after every extent write already
+// admitted has finished and been counted, so a baseline taken after it does
+// not miss one. A writer blocked at the WAL hard mark lets the flusher write
+// through the hold (writerAtHardMark): a held flusher never stalls the guest.
+func (s *WALStore) holdExtentWrites() (release func()) {
+	ch := make(chan struct{})
+	s.extentGate.Lock()
+	s.extentHoldWake.Store(&ch)
+	s.extentHeld.Store(true)
+	s.extentGate.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.extentHeld.Store(false)
+			close(ch)
+		})
+	}
+}
+
+// admitExtentWrite admits one flusher extent write: while a cut holds them it
+// waits (holding no store lock), unless a writer is blocked at the WAL hard
+// mark or the flusher is stopping. The returned done is called once the write
+// has finished and been counted.
+func (s *WALStore) admitExtentWrite(stop <-chan struct{}) (done func()) {
+	for {
+		s.extentGate.RLock()
+		if !s.extentHeld.Load() || (s.writerAtHardMark() && !s.testHoldIgnoresHardMark) {
+			return s.extentGate.RUnlock
+		}
+		wake := s.extentHoldWake.Load()
+		s.extentGate.RUnlock()
+		s.extentHeldWaits.Add(1)
+		select {
+		case <-*wake:
+		case <-stop:
+			return func() {}
+		case <-time.After(time.Millisecond): // re-check the hard mark
+		}
+	}
+}
+
+// tryCaptureLockWhileHeld tries for captureMu's write side for at most
+// bound, without ever waiting on a reader: it returns "" holding the lock, or,
+// not holding it, why it gave up: "writer_at_hard_mark" once a guest write
+// waits at the WAL hard mark, "barrier_busy" when the bound passes.
+func (s *WALStore) tryCaptureLockWhileHeld(bound time.Duration) string {
+	deadline := time.Now().Add(bound)
+	for {
+		if s.writerAtHardMark() {
+			return "writer_at_hard_mark"
+		}
+		if s.captureMu.TryLock() { // no reader left, so none parked in admission
+			return ""
+		}
+		if !time.Now().Before(deadline) {
+			return "barrier_busy"
+		}
+		runtime.Gosched()
+	}
+}
+
+// writerAtHardMark reports a guest write waiting for WAL space at the hard
+// mark (admission's latest sample).
+func (s *WALStore) writerAtHardMark() bool {
+	return s.admission != nil && s.admission.hardBlocked.Load()
+}
+
+// storeFileDirtiedBytes counts the bytes written into the store file in this
+// open: WAL appends and the flusher's extent writes (cumulative atomics).
+func (s *WALStore) storeFileDirtiedBytes() uint64 {
+	n := s.instr.walAppendBytes.Load()
+	if s.flusher != nil {
+		n += s.flusher.instr.extentWriteBytes.Load()
+	}
+	return n
+}
 
 // walSyncCovered is used only after the caller has captured its publication
 // frontier. A later concurrent write may force extra I/O, never a false ACK.

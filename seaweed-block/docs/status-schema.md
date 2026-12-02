@@ -262,7 +262,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CheckpointSteps.Nanos{}` | uint64 | cumulative nanoseconds per step name (omitted when empty) |
 | `Volumes[].CheckpointPersistence.CheckpointSteps.Count{}` | uint64 | how many times each step ran (omitted when empty) |
 | `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes{}` | uint64 | bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots) (omitted when empty) |
-| `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 4 MiB slice after its fsync |
+| `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 1 MiB slice after its data sync |
 | `Volumes[].CheckpointPersistence.FenceSkips` | uint64 | recovery fences skipped: the same range was fenced in this open with no WAL write since |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
@@ -282,9 +282,11 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.lastPass.plannedChunks` | int64 | chunk objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.plannedRoots` | int64 | root objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.plannedSegments` | int64 | segment objects considered for removal |
+| `Volumes[].Chunk.Maintenance.lastPass.plannedLists` | int64 | immutable list pages considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.removedChunks` | int64 | chunk objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedRoots` | int64 | root objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedSegments` | int64 | segment objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.removedLists` | int64 | immutable list pages removed |
 | `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line callback error; empty when the callback completed |
 | `Volumes[].Chunk.Maintenance.lastPass.headGenError` | string | diagnostic HEAD read error; empty when read |
 | `Volumes[].Chunk.Maintenance.lastPass.headGen` | uint64 | observed cleaning HEAD generation; diagnostic only |
@@ -329,6 +331,10 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.LastCut.CandidateVisits` | int64 | CandidateVisits counts the chunk indices the barrier's candidate step visited (scanned entries and set members), the work a pause pays for. |
 | `Volumes[].Chunk.Stats.LastCut.PauseCandidateOps` | int64 | PauseCandidateOps counts per-candidate operations done while the guest is paused (from the barrier lock to its release): zero when the pause does O(1) work. |
 | `Volumes[].Chunk.Stats.LastCut.PreSyncNs` | int64 | PreSyncNs is the sync right before the barrier, outside the guest pause (never part of BarrierPauseNs): the pause's own sync then has only what came after it. |
+| `Volumes[].Chunk.Stats.LastCut.PreSyncRounds` | int | pre-barrier sync passes (repeated until the tail is at most the bound) |
+| `Volumes[].Chunk.Stats.LastCut.TailBytes` | uint64 | TailBytes is the store-file bytes (WAL appends and extent writes) dirtied from the start of the last pre-barrier sync pass (the one run with the flusher's extent writes held) to the barrier lock: what the pause's own sync has to flush. TailOverBound is set when it is above the bound, or when the hold was given up before the barrier (a finding; the cut proceeds). TailCause says which: "tail", "writer_at_hard_mark" (a guest write waited for WAL space, so the flusher was let through) or "barrier_busy" (the barrier lock was not free within its short try). |
+| `Volumes[].Chunk.Stats.LastCut.TailOverBound` | bool | (group of `TailBytes`) TailBytes is the store-file bytes (WAL appends and extent writes) dirtied from the start of the last pre-barrier sync pass (the one run with the flusher's extent writes held) to the barrier lock: what the pause's own sync has to flush. TailOverBound is set when it is above the bound, or when the hold was given up before the barrier (a finding; the cut proceeds). TailCause says which: "tail", "writer_at_hard_mark" (a guest write waited for WAL space, so the flusher was let through) or "barrier_busy" (the barrier lock was not free within its short try). |
+| `Volumes[].Chunk.Stats.LastCut.TailCause` | string | (group of `TailBytes`) TailBytes is the store-file bytes (WAL appends and extent writes) dirtied from the start of the last pre-barrier sync pass (the one run with the flusher's extent writes held) to the barrier lock: what the pause's own sync has to flush. TailOverBound is set when it is above the bound, or when the hold was given up before the barrier (a finding; the cut proceeds). TailCause says which: "tail", "writer_at_hard_mark" (a guest write waited for WAL space, so the flusher was let through) or "barrier_busy" (the barrier lock was not free within its short try). |
 | `Volumes[].Chunk.Stats.LastCut.CandidateNs` | int64 | Disjoint non-payload intervals within barrier-to-settlement fixed cost. |
 | `Volumes[].Chunk.Stats.LastCut.WindowSetupNs` | int64 | (group of `CandidateNs`) Disjoint non-payload intervals within barrier-to-settlement fixed cost. |
 | `Volumes[].Chunk.Stats.LastCut.PublishPrepareNs` | int64 | (group of `CandidateNs`) Disjoint non-payload intervals within barrier-to-settlement fixed cost. |

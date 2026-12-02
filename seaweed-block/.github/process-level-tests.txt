@@ -85,3 +85,7 @@ TestDeleteNoRevokeKeepsTheTypedStdoutSeparate
 
 # Procedure ordering compares the UTC log instant including its fraction.
 TestProcedureLogTimesUseTheUTCInstant
+
+# Snapshot operation intent and publication receipts survive real holder kills.
+TestSnapshotOperationIntentAndPublicationCrashBoundaries
+TestSnapshotOperationKillReceiptRejectsOrdinaryExit

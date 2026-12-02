@@ -194,13 +194,13 @@ func reasonOf(err error) string {
 	return ""
 }
 
-// The finalize is refused, naming each one, while a registered host has not
-// reported or reads level 0, and leaves the attestation file in v1.0.x's
-// form (level 0). Once every registered host reads level 1 it writes the
-// envelope (format_level 1), switches the publisher, and a second finalize
-// writes nothing. A restarted master is still at level 1 (FormatGate:
-// Finalize, FinalizeKeepsHosts, OneWay).
-func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
+// The finalize is refused, naming it, while a process holding a volume
+// reports level 0, and leaves the attestation file in v1.0.x's form (level
+// 0). Once that process reads level 1 it writes the envelope (format_level
+// 1), switches the publisher, and a second finalize writes nothing. A
+// restarted master is still at level 1 (FormatGate: Finalize,
+// FinalizeKeepsHosts, OneWay).
+func TestFinalizeFormatBlocksOnAnOldHolderAndIsDurable(t *testing.T) {
 	authDir, lcDir := upgradedStoreDir(t), t.TempDir()
 	r := newIsolationRig(t, false, authDir, lcDir)
 	file := filepath.Join(authDir, storeAttestationFile)
@@ -210,15 +210,15 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
 		t.Fatal(err)
 	}
+	r.createVolume(t, "held")
+	r.place(t, "held", "node-b")
 	for _, step := range []struct {
-		reads *uint32
+		reads uint32
 		want  string
 		md    string
-	}{{nil, "node-b (no report)", "no report"}, {ptr(uint32(0)), "node-b (process 127.0.0.1:19311 of hb-node-b (reads level 0))", "process 127.0.0.1:19311 of hb-node-b (reads level 0)"}} {
-		if step.reads != nil {
-			if err := r.fgHeartbeat("node-b", *step.reads); err != nil {
-				t.Fatal(err)
-			}
+	}{{0, "node-b (volume held reads level 0)", "volume held reads level 0"}} {
+		if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", step.reads); err != nil {
+			t.Fatal(err)
 		}
 		_, err := finalize()
 		if status.Code(err) != codes.FailedPrecondition || reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), step.want) {
@@ -235,12 +235,12 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 			t.Fatalf("a refused finalize wrote the envelope: %s", b)
 		}
 	}
-	if err := r.fgHeartbeat("node-b", 1); err != nil {
+	if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", 1); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := finalize()
 	if err != nil || resp.GetFormatLevel() != 1 || resp.GetAlready() {
-		t.Fatalf("finalize with every host at level 1: %+v %v", resp, err)
+		t.Fatalf("finalize with the holder at level 1: %+v %v", resp, err)
 	}
 	if r.m.formatLevel() != 1 || r.m.Publisher().FormatLevel() != 1 {
 		t.Fatal("the finalize did not switch the master and the publisher to level 1")
@@ -259,7 +259,69 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
+// listedAs says whether resp lists server with a detail containing want.
+func listedAs(resp *control.FinalizeFormatResponse, server, want string) bool {
+	for _, u := range resp.GetUnconfirmed() {
+		if u.GetServerId() == server && strings.Contains(u.GetDetail(), want) {
+			return true
+		}
+	}
+	return false
+}
+
+// A host the finalize cannot confirm is listed, not blocking: a held volume
+// with no report, a registered host with no report, an old process that
+// holds no volume. The list comes with a refusal (typed metadata) and with
+// the finalize alike; only the old holder blocks.
+func TestFinalizeFormatListsTheHostsItCannotConfirm(t *testing.T) {
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	r.createVolume(t, "va")
+	r.place(t, "va", "node-a")
+	r.createVolume(t, "held")
+	r.place(t, "held", "node-b")
+	if err := r.fgProcessHeartbeat("node-a", "old-stray", "vx", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fgProcessHeartbeat("node-a", "proc-va", "va", 0); err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]string{
+		"node-a": "process old-stray of vx (reads level 0), holds no volume",
+		"node-b": "volume held: no report",
+	}
+	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-a (volume va reads level 0)") {
+		t.Fatalf("finalize with node-a's holder of va at level 0: %v", err)
+	}
+	_, md := lifecycleclient.ReasonDetail(err)
+	if len(md) != 3 || md[lifecycleclient.HostMetadataPrefix+"node-a"] != "volume va reads level 0" {
+		t.Fatalf("refusal metadata %v, want host.node-a and the listed hosts", md)
+	}
+	for server, why := range listed {
+		if md[lifecycleclient.UnconfirmedMetadataPrefix+server] != why {
+			t.Fatalf("refusal metadata %v, want unconfirmed.%s = %q", md, server, why)
+		}
+	}
+	if err := r.fgProcessHeartbeat("node-a", "proc-va", "va", 1); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if err != nil || resp.GetFormatLevel() != 1 {
+		t.Fatalf("finalize with only unconfirmed hosts left: %+v %v, want finalized", resp, err)
+	}
+	got := map[string]string{}
+	for _, u := range resp.GetUnconfirmed() {
+		got[u.GetServerId()] = u.GetDetail()
+	}
+	if len(got) != len(listed) {
+		t.Fatalf("finalize listed %v, want %v", got, listed)
+	}
+	for server, why := range listed {
+		if got[server] != why {
+			t.Fatalf("finalize listed %v, want %s = %q", got, server, why)
+		}
+	}
+}
 
 // An envelope that says a level below 1 is refused at start: the level
 // never drops.
@@ -354,6 +416,8 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
 		t.Fatal(err)
 	}
+	r.createVolume(t, "va")
+	r.place(t, "va", "node-b")
 	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +425,7 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of va (reads level 0)") {
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "volume va reads level 0") {
 		t.Fatalf("finalize with an old process beside a new one on node-b: %v", err)
 	}
 	r.m.format.v.Store(1)
@@ -406,8 +470,9 @@ func TestAServerKeepsASilentProcessThatStillHoldsItsVolume(t *testing.T) {
 
 // An old process holds a placed volume, a new sibling
 // keeps reporting, the old one falls silent past the freshness window. The
-// finalize stays refused naming the old process, and at level 1 a placement
-// onto the server stays refused by the format check.
+// finalize lists the stale report and does not block on it; at level 1 a
+// placement onto the server stays refused by the format check, which still
+// reads the kept entry.
 func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	now := time.Now()
@@ -427,11 +492,10 @@ func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of va (reads level 0)") {
-		t.Fatalf("finalize with a silent old holder of va: %v", err)
+	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if err != nil || !listedAs(resp, "node-b", "volume va: stale report (reads level 0)") {
+		t.Fatalf("finalize with a silent old holder of va: %+v %v, want finalized listing node-b's stale report", resp, err)
 	}
-	r.m.format.v.Store(1)
 	if why := r.m.formatTooOld("node-b"); why == "" {
 		t.Fatal("level 1: node-b takes new work while its silent old process still holds va")
 	}
@@ -487,7 +551,7 @@ func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 // A heartbeat that reports several volumes records the level for each: an
 // old process reporting [va, vb] is kept for vb, still placed on its
 // server, after va stops being served and the report ages past the
-// window.
+// window: the grant for vb is refused; the finalize lists the stale report.
 func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	now := time.Now()
@@ -511,9 +575,148 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vc", 1); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of vb (reads level 0)") {
-		t.Fatalf("finalize with the old process still holding vb (its second slot): %v", err)
+	r.m.format.v.Store(1)
+	if why := r.m.grantTooOld("node-b", "vb"); !strings.Contains(why, "binary_too_old") {
+		t.Fatalf("level 1: the grant for vb, held by the silent old process: %q, want binary_too_old", why)
+	}
+	r.m.format.v.Store(0)
+	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+	if err != nil || !listedAs(resp, "node-b", "volume vb: stale report (reads level 0)") {
+		t.Fatalf("finalize with the old process's stale report for vb: %+v %v, want finalized listing it", resp, err)
+	}
+}
+
+// A line names the process it was issued for, and a holder of any binary
+// (v1.0.0 on) adopts only a line naming its own incarnation
+// (line_incarnation_test.go in core/host/volume). So a holder that restarts
+// mid-lease, on an old binary, serves nothing until the line is re-issued for
+// its new incarnation, and that re-issue is refused at the publication
+// boundary (binary_too_old) on the new process's own report: the line keeps
+// naming the dead process, though a sibling process on the same server keeps
+// reporting level 1 (the grant reads p2's own report, never p1's or a
+// sibling's). The control restarts on a binary that reads the level and gets
+// the line re-issued for it.
+func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
+	for _, old := range []bool{true, false} {
+		t.Run(map[bool]string{true: "old-binary", false: "control"}[old], func(t *testing.T) {
+			authDir, lcDir := upgradedStoreDir(t), t.TempDir()
+			logs := &syncBuffer{}
+			m, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: lcDir, WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
+				Logger: log.New(logs, "", 0),
+				WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
+					return authority.WorkspaceHead{}, nil
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var refused []string // admissions refused for the restarted process
+			m.testPublicationAdmission = func(ask authority.AssignmentAsk, next func() error) error {
+				err := next()
+				if ask.VolumeID == "v" && ask.Incarnation == "p2" && err != nil {
+					mu.Lock()
+					refused = append(refused, err.Error())
+					mu.Unlock()
+				}
+				return err
+			}
+			m.format.v.Store(1)
+			m.Start()
+			t.Cleanup(func() { closeTestMaster(t, m) })
+			conn, err := grpc.NewClient(m.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			t.Cleanup(cancel)
+			r := &isolationRig{m: m, logs: logs, ws: control.NewWorkspaceServiceClient(conn), lc: control.NewLifecycleServiceClient(conn), obs: control.NewObservationServiceClient(conn), ctx: ctx}
+			if _, err := m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302"}); err != nil {
+				t.Fatal(err)
+			}
+			r.createVolume(t, "v")
+			r.place(t, "v", "node-b")
+			r.createVolume(t, "w") // the control volume: its holder reads level 1
+			r.place(t, "w", "node-b")
+			beat := func(inc string, reads uint32) {
+				t.Helper()
+				if _, err := r.obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
+					Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Incarnation: inc, Reachable: true, Eligible: true}}}); err != nil {
+					t.Fatal(err)
+				}
+				// A sibling process on node-b, serving another volume, reads level 1.
+				if err := r.fgProcessHeartbeat("node-b", "sibling", "w", 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// waitFor ticks the product loop and heartbeats inc until cond holds.
+			waitFor := func(what, inc string, reads uint32, cond func() bool) {
+				t.Helper()
+				deadline := time.Now().Add(30 * time.Second)
+				for !cond() {
+					if time.Now().After(deadline) {
+						line, _ := m.Publisher().VolumeAuthorityLine("v")
+						t.Fatalf("%s: never happened (line %+v)", what, line)
+					}
+					beat(inc, reads)
+					if _, err := m.RunLifecycleProductTick(); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			lineFor := func(inc string) func() bool {
+				return func() bool {
+					line, ok := m.Publisher().VolumeAuthorityLine("v")
+					return ok && line.Incarnation == inc
+				}
+			}
+			waitFor("the line issued for p1", "p1", 1, lineFor("p1"))
+			// p1 dies; the same replica restarts as p2 at the same endpoints.
+			if !old {
+				waitFor("the line re-issued for p2 (reads level 1)", "p2", 1, lineFor("p2"))
+				return
+			}
+			waitFor("the re-issue for p2 refused", "p2", 0, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(refused) > 0
+			})
+			mu.Lock()
+			why := refused[0]
+			mu.Unlock()
+			if !strings.Contains(why, "binary_too_old") {
+				t.Fatalf("the re-issue for p2 was refused with %q, want binary_too_old", why)
+			}
+			line, ok := m.Publisher().VolumeAuthorityLine("v")
+			if !ok || line.Incarnation != "p1" {
+				t.Fatalf("the line after p2's refusal: %+v %v, want it still naming p1 (p2 adopts nothing)", line, ok)
+			}
+			// The refusal is not silent: the master's status names the
+			// refused server with its report level (binary_too_old).
+			st, err := control.NewClusterEvidenceServiceClient(conn).GetClusterStatus(ctx, &control.GetClusterStatusRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, seenW := false, false
+			for _, vol := range st.GetVolumes() {
+				seenW = seenW || vol.GetVolumeId() == "w"
+				for _, c := range vol.GetConditions() {
+					if c.GetReason() != "binary_too_old" {
+						continue
+					}
+					if vol.GetVolumeId() != "v" {
+						t.Fatalf("volume %s, held by a process reading level 1, shows binary_too_old: %v", vol.GetVolumeId(), c)
+					}
+					if strings.Contains(c.GetMessage(), "node node-b's process for this volume reads format level 0") {
+						found = true
+					}
+				}
+			}
+			if !found || !seenW {
+				t.Fatalf("the master's status: v's refused holder shown %v, control volume w listed %v: %v", found, seenW, st.GetVolumes())
+			}
+		})
 	}
 }
 

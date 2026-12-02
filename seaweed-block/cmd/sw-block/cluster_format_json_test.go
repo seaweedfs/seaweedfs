@@ -18,13 +18,17 @@ import (
 // a refusal, 75 for a transient failure (the master unreachable), 1 for any
 // other failure (a failed durable write included); --json prints the same
 // keys for every outcome, and a refusal lists each refused host from the
-// master's typed metadata, never from its message text.
+// master's typed metadata, never from its message text. The hosts the master
+// could not confirm are listed, not blocking, on a refusal (metadata) and on
+// a finalize (the response) alike.
 func TestClusterFinalizeFormatTypedAnswer(t *testing.T) {
 	refused := lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, "message text a script must not parse"),
 		lifecycleclient.ReasonFormatHostsTooOld, map[string]string{
-			lifecycleclient.HostMetadataPrefix + "node-c": "no report",
-			lifecycleclient.HostMetadataPrefix + "node-b": "process 10.0.0.2:1 of v1 (reads level 0)",
+			lifecycleclient.HostMetadataPrefix + "node-c":        "volume v2 reads level 0",
+			lifecycleclient.HostMetadataPrefix + "node-b":        "volume v1 reads level 0",
+			lifecycleclient.UnconfirmedMetadataPrefix + "node-d": "no report",
 		}).Err()
+	unconfirmed := []*control.FormatHostNote{{ServerId: "node-d", Detail: "no report"}, {ServerId: "node-e", Detail: "volume v3: no report"}}
 	for _, tc := range []struct {
 		name     string
 		resp     *control.FinalizeFormatResponse
@@ -34,12 +38,16 @@ func TestClusterFinalizeFormatTypedAnswer(t *testing.T) {
 		result   string
 		reason   string
 		hosts    []finalizeHost
+		listed   []finalizeHost
 		levelOut uint32
 	}{
 		{name: "finalized", resp: &control.FinalizeFormatResponse{FormatLevel: 1}, exit: 0, result: "finalized", levelOut: 1},
+		{name: "finalized-listing", resp: &control.FinalizeFormatResponse{FormatLevel: 1, Unconfirmed: unconfirmed}, exit: 0, result: "finalized", levelOut: 1,
+			listed: []finalizeHost{{"node-d", "no report"}, {"node-e", "volume v3: no report"}}},
 		{name: "already", resp: &control.FinalizeFormatResponse{FormatLevel: 1, Already: true}, exit: 0, result: "already", levelOut: 1},
 		{name: "refused", err: refused, exit: 2, result: "refused", reason: lifecycleclient.ReasonFormatHostsTooOld,
-			hosts: []finalizeHost{{"node-b", "process 10.0.0.2:1 of v1 (reads level 0)"}, {"node-c", "no report"}}},
+			hosts:  []finalizeHost{{"node-b", "volume v1 reads level 0"}, {"node-c", "volume v2 reads level 0"}},
+			listed: []finalizeHost{{"node-d", "no report"}}},
 		{name: "unreachable", err: status.Error(codes.Unavailable, "connection refused"), exit: 75, result: "unavailable", reason: "Unavailable"},
 		{name: "deadline", err: status.Error(codes.DeadlineExceeded, "context deadline exceeded"), exit: 75, result: "unavailable", reason: "DeadlineExceeded"},
 		{name: "dial", dialErr: errors.New("bad address"), exit: 75, result: "unavailable", reason: "Unavailable"},
@@ -67,7 +75,7 @@ func TestClusterFinalizeFormatTypedAnswer(t *testing.T) {
 				names = append(names, k)
 			}
 			sort.Strings(names)
-			if want := []string{"format_level", "hosts", "message", "reason", "result"}; !reflect.DeepEqual(names, want) {
+			if want := []string{"format_level", "hosts", "listed", "message", "reason", "result"}; !reflect.DeepEqual(names, want) {
 				t.Fatalf("--json keys %v, want %v for every outcome", names, want)
 			}
 			var a finalizeAnswer
@@ -79,6 +87,9 @@ func TestClusterFinalizeFormatTypedAnswer(t *testing.T) {
 			}
 			if want := tc.hosts; want == nil && len(a.Hosts) != 0 || want != nil && !reflect.DeepEqual(a.Hosts, want) {
 				t.Fatalf("hosts %+v, want %+v", a.Hosts, want)
+			}
+			if want := tc.listed; a.Listed == nil || want == nil && len(a.Listed) != 0 || want != nil && !reflect.DeepEqual(a.Listed, want) {
+				t.Fatalf("listed %+v, want %+v (an empty list, never null)", a.Listed, want)
 			}
 		})
 	}

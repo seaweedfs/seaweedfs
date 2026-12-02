@@ -58,7 +58,8 @@ var testIDs sync.Map
 func useMemChunkStore(t *testing.T, store *memChunkStore) {
 	t.Helper()
 	assumeSingleFilerFixture(t)
-	prev, prevResolve, prevRestore := dialChunkFiler, resolveVolumeID, restoreCreateRPC
+	prev, prevResolve, prevRestore, prevLevel := dialChunkFiler, resolveVolumeID, restoreCreateRPC, readClusterFormatLevel
+	readClusterFormatLevel = func(context.Context, string) (uint32, error) { return 0, nil } // a test sets its own level
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
 	resolveVolumeID = testResolve
 	restoreCreateRPC = func(ctx context.Context, _ string, req *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
@@ -80,7 +81,9 @@ func useMemChunkStore(t *testing.T, store *memChunkStore) {
 		}
 		return &control.CreateVolumeResponse{VolumeId: req.GetVolumeId(), LayoutId: tid.String(), StoreReady: true}, nil
 	}
-	t.Cleanup(func() { dialChunkFiler, resolveVolumeID, restoreCreateRPC = prev, prevResolve, prevRestore })
+	t.Cleanup(func() {
+		dialChunkFiler, resolveVolumeID, restoreCreateRPC, readClusterFormatLevel = prev, prevResolve, prevRestore, prevLevel
+	})
 }
 
 func testResolve(_ context.Context, _ string, name string) (layout.VolumeID, error) {
@@ -307,6 +310,9 @@ func TestOpsChunk_AbsentVolume(t *testing.T) {
 	v := chunkstore.VolumeRef{Name: "never", ID: id}
 	if code, out, _ := runChunk(cliArgs("snapshots", volArgs("volume", v))...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
 		t.Fatalf("snapshots of an absent volume: %d %q", code, out)
+	}
+	if code, out, _ := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
+		t.Fatalf("snapshot-delete by name of an absent volume: %d %q", code, out)
 	}
 	if code, out, _ := runChunk(cliArgs("show", volArgs("volume", v))...); code != 0 || !strings.Contains(out, `"head":null`) {
 		t.Fatalf("show of an absent volume: %d %q", code, out)

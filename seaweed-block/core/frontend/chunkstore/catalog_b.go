@@ -226,7 +226,10 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 		sources = append(sources, ss)
 	}
 	list := func(ctx context.Context) ([]string, error) { return c.listObjects(ctx, v) }
-	return skipped, layout.DeleteVolume(ctx, s, auth, v.ID, sources, s, list, progress...)
+	if err := layout.DeleteVolume(ctx, s, auth, v.ID, sources, s, list, progress...); err != nil {
+		return skipped, err
+	}
+	return skipped, s.deleteSnapshotOperations(ctx)
 }
 
 // foreignOwners returns the volumes, other than h's own, whose chunks a

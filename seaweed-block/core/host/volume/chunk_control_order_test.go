@@ -16,7 +16,7 @@ import (
 type healthyView struct{}
 
 func (healthyView) Projection() frontend.Projection {
-	return frontend.Projection{VolumeID: "v1", ReplicaID: "r1", Epoch: 3, EndpointVersion: 1, Healthy: true}
+	return frontend.Projection{VolumeID: "v1", ReplicaID: "r1", Epoch: 3, EndpointVersion: 1, Healthy: true, FormatLevel: 1}
 }
 
 // Through the real provider: a minLSN never written is refused with no

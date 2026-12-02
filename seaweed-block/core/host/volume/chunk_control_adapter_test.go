@@ -25,11 +25,19 @@ type fakeChunkProvider struct {
 	lastMin      uint64
 	snapshotMeta layout.SnapshotMeta
 	snapshotName string
+	layoutID     layout.VolumeID
 	kicks        []string
+	onKick       func() // runs on each kick (a test's cleaning)
+	level        uint8  // the assigned format level it reports
 }
+
+func (f *fakeChunkProvider) FormatLevel() uint8 { return f.level }
 
 func (f *fakeChunkProvider) KickMaintenance(volumeID string) bool {
 	f.kicks = append(f.kicks, volumeID)
+	if f.onKick != nil {
+		f.onKick()
+	}
 	return true
 }
 
@@ -84,6 +92,7 @@ func adapterFixture(t *testing.T) (*fakeChunkProvider, ChunkControl) {
 		t.Fatal(err)
 	}
 	id, _ := layout.ParseVolumeID("00112233445566778899aabbccddeeff")
+	fp.layoutID = id
 	v := chunkstore.VolumeRef{Name: "v1", ID: id}
 	if _, err := cat.CreateVolume(context.Background(), v, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
 		t.Fatal(err)
@@ -98,7 +107,12 @@ func (f *fakeChunkProvider) SnapshotVolume(ctx context.Context, volumeID string,
 	if err != nil {
 		return layout.Head{}, err
 	}
-	return layout.Head{Gen: r.Head.Gen, Epoch: r.Head.Epoch, Position: r.H, Snapshots: map[string]layout.Snapshot{name: {Meta: meta}}}, nil
+	if meta.Operation != nil {
+		binding := *meta.Operation
+		binding.Generation, binding.Epoch = r.Head.Gen, r.Head.Epoch
+		meta.Operation = &binding
+	}
+	return layout.Head{VolumeID: f.layoutID, Gen: r.Head.Gen, Epoch: r.Head.Epoch, Position: r.H, Snapshots: map[string]layout.Snapshot{name: {Meta: meta}}}, nil
 }
 
 // The cut body carries the statistics the chunk layer measured for that

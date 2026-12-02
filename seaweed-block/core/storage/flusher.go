@@ -369,11 +369,13 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		if f.beforeExtentWriteForTest != nil {
 			f.beforeExtentWriteForTest()
 		}
+		admitted := store.admitExtentWrite(f.stopCh) // a cut's last pass and pause
 		writeStart := time.Now()
 		written, err := store.writeExtentIfCurrent(e.LBA, e.LSN, data)
 		if written || err != nil {
 			f.instr.recordExtentWrite(len(data), time.Since(writeStart), err)
 		}
+		admitted()
 		if err != nil {
 			return r, fmt.Errorf("flusher: write extent LBA %d: %w", e.LBA, err)
 		}

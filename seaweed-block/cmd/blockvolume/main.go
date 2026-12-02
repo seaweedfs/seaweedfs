@@ -928,7 +928,7 @@ func runVolume(f flags, exits *processExit) int {
 		}
 		if xErr != nil {
 			fmt.Fprintln(os.Stderr, "blockvolume: replica floor init:", xErr)
-			_ = dp.Close()
+			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -945,7 +945,7 @@ func runVolume(f flags, exits *processExit) int {
 		switch outcome {
 		case durableStartupFatal:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable storage open:", sErr)
-			_ = dp.Close()
+			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -994,7 +994,7 @@ func runVolume(f flags, exits *processExit) int {
 		store := durableProv.LogicalStorage(f.volumeID)
 		if store == nil {
 			fmt.Fprintln(os.Stderr, "blockvolume: replication wire: LogicalStorage(", f.volumeID, ") returned nil")
-			_ = durableProv.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -1012,7 +1012,7 @@ func runVolume(f flags, exits *processExit) int {
 		repMode, writeAck, err := parseReplicationAckProfile(f.replicationAck)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "blockvolume:", err)
-			_ = durableProv.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -1087,7 +1087,7 @@ func runVolume(f flags, exits *processExit) int {
 			if err := replVolume.ConfigurePeerLifecycleHook(peerRegistry.OnPeerAdded, peerRegistry.OnPeerRemoved); err != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: peer lifecycle hook:", err)
 				_ = replVolume.Close()
-				_ = durableProv.Close()
+				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
@@ -1107,7 +1107,7 @@ func runVolume(f flags, exits *processExit) int {
 			if err := replVolume.ConfigureProbeLoop(loopCfg, probeFn, time.Now); err != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: probe loop configure:", err)
 				_ = replVolume.Close()
-				_ = durableProv.Close()
+				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
@@ -1119,7 +1119,7 @@ func runVolume(f flags, exits *processExit) int {
 			if err := replVolume.StartProbeLoop(); err != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: probe loop start:", err)
 				_ = replVolume.Close()
-				_ = durableProv.Close()
+				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
@@ -1155,7 +1155,7 @@ func runVolume(f flags, exits *processExit) int {
 			fmt.Fprintln(os.Stderr, "blockvolume: replica listener role:", err)
 			replListen.Stop()
 			_ = replVolume.Close()
-			_ = durableProv.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -1307,7 +1307,7 @@ func runVolume(f flags, exits *processExit) int {
 						_ = replVolume.Close()
 					}
 					if durableProv != nil {
-						_ = durableProv.Close()
+						_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 					}
 					if status != nil {
 						shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1373,7 +1373,7 @@ func runVolume(f flags, exits *processExit) int {
 					_ = replVolume.Close()
 				}
 				if durableProv != nil {
-					_ = durableProv.Close()
+					_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				}
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1447,7 +1447,7 @@ func runVolume(f flags, exits *processExit) int {
 					_ = replVolume.Close()
 				}
 				if durableProv != nil {
-					_ = durableProv.Close()
+					_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				}
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1478,8 +1478,9 @@ func runVolume(f flags, exits *processExit) int {
 	// exact drain; it cannot ACK a merely requested or failed close.
 	h.FenceWorkspaceLease()
 	var drainErr error
+	drainErr = errors.Join(drainErr, stopSnapshotOperationsForShutdown(status))
 	if leaseStop != nil && durableProv != nil {
-		drainErr = durableProv.Backend(f.volumeID).StopIO(leaseStop.ctx, "workspace lease fenced")
+		drainErr = errors.Join(drainErr, durableProv.Backend(f.volumeID).StopIO(leaseStop.ctx, "workspace lease fenced"))
 	}
 	h.SetFrontendTargets(nil)
 	// The ublk device drains with the other frontends: its Close (STOP_DEV,
@@ -1522,7 +1523,7 @@ func runVolume(f flags, exits *processExit) int {
 	// closes backends first (flags them closed) then storage files
 	// (releases fd + final fsync).
 	if durableProv != nil {
-		drainErr = errors.Join(drainErr, durableProv.Close())
+		drainErr = errors.Join(drainErr, closeProviderAfterSnapshotOperations(status, durableProv.Close))
 	}
 	if status != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1693,7 +1694,7 @@ func waitFaultedDurableRecovery(stop <-chan struct{}, h *volume.Host, status *vo
 	<-stop
 
 	if durableProv != nil {
-		_ = durableProv.Close()
+		_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 	}
 	if status != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
