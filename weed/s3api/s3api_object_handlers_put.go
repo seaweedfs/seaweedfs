@@ -3291,7 +3291,9 @@ func (s3a *S3ApiServer) deleteOrphanedChunks(ctx context.Context, chunks []*file
 	lookupFunc := func(vids []string) (map[string]*operation.LookupResult, error) {
 		results := make(map[string]*operation.LookupResult)
 
-		err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		// withFilerClient, not WithFilerClient: ctx running out is the
+		// caller's deadline, not a failure of the filer that was answering.
+		err := s3a.withFilerClient(ctx, false, func(client filer_pb.SeaweedFilerClient) error {
 			// Query filer for all volume IDs at once
 			resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
 				VolumeIds: vids,

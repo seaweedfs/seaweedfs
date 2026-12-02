@@ -2,10 +2,14 @@ package s3api
 
 import (
 	"context"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -26,6 +30,23 @@ type volumeCompleteFiler struct {
 	rejectWrites bool
 	// afterCreate runs, under the filer's lock, after CreateEntry stored entry.
 	afterCreate func(dir string, entry *filer_pb.Entry)
+	// holdLookup makes a lookup of dir/name wait for the caller to give up,
+	// at most 3 s, as a filer that stopped answering.
+	holdLookup func(dir, name string) bool
+	// holdVolumeLookup does the same for every volume lookup.
+	holdVolumeLookup bool
+}
+
+func (f *volumeCompleteFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.holdLookup != nil && f.holdLookup(req.Directory, req.Name) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return nil, status.Error(codes.Unavailable, "filer stopped answering")
+		}
+	}
+	return f.memCompleteFiler.LookupDirectoryEntry(ctx, req)
 }
 
 func (f *volumeCompleteFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -45,7 +66,15 @@ func (f *volumeCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_
 	return f.memCompleteFiler.ObjectTransaction(ctx, req)
 }
 
-func (f *volumeCompleteFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+func (f *volumeCompleteFiler) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	if f.holdVolumeLookup {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return nil, status.Error(codes.Unavailable, "filer stopped answering")
+		}
+	}
 	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
 	for _, vid := range req.VolumeIds {
 		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{
@@ -242,6 +271,56 @@ func TestCompleteMultipartUploadKeepsUnrequestedPartsWhenAnotherCommitFollows(t 
 	}
 }
 
+// A key ending in "/" is written inside the directory it names: "dir/" lands at
+// dir/dir. The cleanup checks the entry the completion wrote, not what the key
+// resolves to, and frees the part it did not name.
+func TestCompleteMultipartUploadFreesUnrequestedPartsOfASlashKey(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a, volume := newUnrequestedPartTestServer(t, f, "")
+	f.entries[s3a.genUploadsFolder("b")]["u1"].Extended[s3_constants.ExtMultipartObjectKey] = []byte("dir/")
+
+	input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("dir/"), UploadId: aws.String("u1")}
+	parts := &CompleteMultipartUpload{Parts: []CompletedPart{{PartNumber: 1, ETag: `"5eb63bbbe01eeed093cb22bb8f5acdc3"`}}}
+	if _, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/dir/?uploadId=u1", nil), input, parts); code != s3err.ErrNone {
+		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
+	}
+	if f.entries[s3a.bucketDir("b")+"/dir"]["dir"] == nil {
+		t.Fatal("the completion did not write dir/ at dir/dir")
+	}
+	if got := volume.deleted(); !slices.Equal(got, []string{unrequestedPartFid}) {
+		t.Errorf("deleted chunks = %v, want exactly the unrequested part's [%s]", got, unrequestedPartFid)
+	}
+}
+
+// Reading the object back for that check also keeps to the cleanup deadline: a
+// filer that stops answering after the commit holds the completion only until
+// then, and the parts stay.
+func TestCompleteMultipartUploadUnrequestedPartsCheckKeepsToTheDeadline(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	vf := &volumeCompleteFiler{memCompleteFiler: f}
+	s3a, volume := newUnrequestedPartTestServerWith(t, vf, "")
+	defer func(timeout time.Duration) { unrequestedPartsCleanupTimeout = timeout }(unrequestedPartsCleanupTimeout)
+	unrequestedPartsCleanupTimeout = 200 * time.Millisecond
+	var committed atomic.Bool
+	vf.afterCreate = func(dir string, entry *filer_pb.Entry) {
+		if entry.Name == "a.bin" {
+			committed.Store(true)
+		}
+	}
+	vf.holdLookup = func(dir, name string) bool { return name == "a.bin" && committed.Load() }
+
+	start := time.Now()
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("completion answered after %v, want the check cut off at the cleanup deadline", elapsed)
+	}
+	if got := volume.deleted(); len(got) != 0 {
+		t.Errorf("deleted chunks = %v, want none when the object could not be read back", got)
+	}
+}
+
 // An unrequested part that holds manifest chunks frees the data chunks the
 // manifest lists and the manifest itself.
 func TestCompleteMultipartUploadFreesAnUnrequestedPartsManifest(t *testing.T) {
@@ -310,5 +389,82 @@ func TestCompleteMultipartUploadUnrequestedPartsCleanupKeepsToItsDeadline(t *tes
 	}
 	if got := volume.deleted(); !slices.Equal(got, []string{unrequestedPartFid}) {
 		t.Errorf("deleted chunks = %v, want only the part without manifests [%s]", got, unrequestedPartFid)
+	}
+}
+
+// Each part whose manifests resolve is freed before the next manifest is read,
+// so a later read that runs out the deadline does not strand it.
+func TestCompleteMultipartUploadFreesEachResolvedUnrequestedPart(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a, volume := newUnrequestedPartTestServer(t, f, "")
+	defer func(timeout time.Duration) { unrequestedPartsCleanupTimeout = timeout }(unrequestedPartsCleanupTimeout)
+	unrequestedPartsCleanupTimeout = time.Second
+
+	held := []*filer_pb.FileChunk{
+		{Fid: &filer_pb.FileId{VolumeId: 5, FileKey: 1, Cookie: 1}, Offset: 0, Size: 6},
+		{Fid: &filer_pb.FileId{VolumeId: 5, FileKey: 2, Cookie: 1}, Offset: 6, Size: 5},
+	}
+	serialized := []*filer_pb.FileChunk{proto.Clone(held[0]).(*filer_pb.FileChunk), proto.Clone(held[1]).(*filer_pb.FileChunk)}
+	filer_pb.BeforeEntrySerialization(serialized)
+	manifestData, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: serialized})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvable := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 6, FileKey: 1, Cookie: 1}, Size: 11, IsChunkManifest: true}
+	stuck := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1, Cookie: 1}, Size: 11, IsChunkManifest: true}
+	volume.mu.Lock()
+	volume.stored[resolvable.GetFileIdString()] = manifestData
+	volume.mu.Unlock()
+	release := make(chan struct{})
+	// registered after the volume server's own cleanup, so it runs first
+	t.Cleanup(func() { close(release) })
+	volume.beforeRead = func(fid string) {
+		if fid == stuck.GetFileIdString() {
+			<-release
+		}
+	}
+	uploadDir := s3a.genUploadsFolder("b") + "/u1"
+	for name, chunk := range map[string]*filer_pb.FileChunk{"0003.part": resolvable, "0004.part": stuck} {
+		f.put(uploadDir, &filer_pb.Entry{
+			Name:       name,
+			Attributes: &filer_pb.FuseAttributes{FileSize: 11},
+			Chunks:     []*filer_pb.FileChunk{chunk},
+			Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("6f5902ac237024bdd0c176cb93063dc4")},
+		})
+	}
+
+	if _, code := completeU1(s3a); code != s3err.ErrNone {
+		t.Fatalf("complete = %v", s3err.GetAPIError(code).Code)
+	}
+	got := volume.deleted()
+	slices.Sort(got)
+	want := []string{unrequestedPartFid, held[0].GetFileIdString(), held[1].GetFileIdString(), resolvable.GetFileIdString()}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("deleted chunks = %v, want the plain part, the resolved part's chunks and its manifest %v", got, want)
+	}
+}
+
+// The cleanup reads the filer on its own deadline through withFilerClient, so
+// the deadline running out is not booked as a failure of the filer: more
+// expiries than open the circuit leave the filer healthy for other requests.
+func TestUnrequestedPartsCleanupDeadlineLeavesTheFilerHealthy(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	vf := &volumeCompleteFiler{memCompleteFiler: f, holdLookup: func(dir, name string) bool { return true }, holdVolumeLookup: true}
+	s3a, _ := newUnrequestedPartTestServerWith(t, vf, "")
+	filerAddr := s3a.option.Filers[0]
+
+	for attempt := 0; attempt < 5; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		if s3a.holdsCompletedObject(ctx, "", s3a.bucketDir("b"), "a.bin", "u1", nil) {
+			t.Fatal("an unanswered read counted as this completion's object")
+		}
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+		s3a.deleteOrphanedChunks(ctx, []*filer_pb.FileChunk{{FileId: unrequestedPartFid}})
+		cancel()
+	}
+	if s3a.filerClient.ShouldSkipUnhealthyFiler(filerAddr) {
+		t.Error("the filer was flagged unhealthy for the cleanup's own deadline")
 	}
 }

@@ -34,6 +34,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -247,6 +248,7 @@ type multipartCompletionState struct {
 	metadataOnlyCleanup     bool                  // deleteEntries share chunks with the live object; keep their data
 	uploadDirRemoved        bool                  // the finalize transaction already removed .uploads/<uploadId>
 	unrequestedParts        []*filer_pb.Entry     // part entries the request does not name; freed once the object commits
+	objectDir, objectName   string                // where this completion writes its object (the version file when versioned)
 }
 
 func completeMultipartResult(r *http.Request, input *s3.CompleteMultipartUploadInput, etag string, entry *filer_pb.Entry) *CompleteMultipartUploadResult {
@@ -755,6 +757,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		if prepCode != s3err.ErrNone || output != nil {
 			return prepCode
 		}
+		completionState.objectDir, completionState.objectName = dirName, entryName
 
 		etagQuote := "\"" + completionState.multipartETag + "\""
 		// Check if versioning is configured for this bucket BEFORE creating any files.
@@ -771,6 +774,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			versionId := generateVersionId(useInvertedFormat)
 			versionFileName := s3a.getVersionFileName(versionId)
 			versionDir := dirName + "/" + entryName + s3_constants.VersionsFolder
+			completionState.objectDir, completionState.objectName = versionDir, versionFileName
 
 			// Capture timestamp and owner once for consistency between version entry and cache entry
 			versionMtime := time.Now().Unix()
@@ -1150,18 +1154,10 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 		}
 		// Removing the upload directory metadata-only leaves the data of the
-		// parts the request did not name; free it by file id, but only while
-		// the key holds this completion's object. Another completion of the
-		// upload may have named them: under its commit (metadataOnlyCleanup),
-		// or after this one, since a completion without a ring owner commits
-		// without the upload-directory precondition and the two can interleave.
-		// With the directory gone, no completion can list them again.
-		if uploadDirGone && !completionState.metadataOnlyCleanup && len(completionState.unrequestedParts) > 0 {
-			if _, committed := s3a.committedCompletion(r, input); committed != nil && sameFileChunks(committed.GetChunks(), completionState.finalParts) {
-				s3a.deleteUnrequestedParts(*input.Bucket, *input.UploadId, completionState.unrequestedParts)
-			} else {
-				glog.Warningf("completeMultipartUpload %s/%s upload %s: the key no longer holds this completion's object, %d unrequested parts keep their chunks", *input.Bucket, *input.Key, *input.UploadId, len(completionState.unrequestedParts))
-			}
+		// parts the request did not name; free it by file id. Under another
+		// attempt's commit (metadataOnlyCleanup) they can be that object's parts.
+		if uploadDirGone && !completionState.metadataOnlyCleanup {
+			s3a.deleteUnrequestedParts(owner, *input.Bucket, *input.UploadId, completionState)
 		}
 		if len(completionState.supersededPartManifests) > 0 {
 			s3a.deleteOrphanedChunks(context.Background(), completionState.supersededPartManifests)
@@ -1196,17 +1192,26 @@ var unrequestedPartsCleanupTimeout = 10 * time.Second
 
 // deleteUnrequestedParts frees the chunks of the part entries a completion did
 // not name. It runs once the object is committed and the upload directory is
-// gone: the object holds only the named parts, and the upload cannot be
-// completed again, so nothing references them. The chunks of the parts without
-// manifests are deleted first, then the manifests are resolved part by part
-// while the deadline lasts. The chunks it does not reach, and those of a part
-// whose manifests cannot be resolved, stay.
-func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries []*filer_pb.Entry) {
+// gone, so no completion can list them again, and only while this completion's
+// object is still where it wrote it: a completion without a ring owner commits
+// without the upload-directory precondition, so another completion of the
+// upload can commit after it with a list that names them. The client is
+// waiting, so the check and the deletes share one deadline: the chunks of the
+// parts without manifests go first, then the manifests are resolved part by
+// part while it lasts. The chunks it does not reach, and those of a part whose
+// manifests cannot be resolved, stay.
+func (s3a *S3ApiServer) deleteUnrequestedParts(owner pb.ServerAddress, bucket, uploadId string, state *multipartCompletionState) {
+	entries := state.unrequestedParts
 	if len(entries) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), unrequestedPartsCleanupTimeout)
 	defer cancel()
+	if !s3a.holdsCompletedObject(ctx, owner, state.objectDir, state.objectName, uploadId, state.finalParts) {
+		glog.Warningf("completeMultipartUpload %s upload %s: %s/%s is not this completion's object, %d unrequested parts keep their chunks", bucket, uploadId, state.objectDir, state.objectName, len(entries))
+		return
+	}
+
 	var plainChunks []*filer_pb.FileChunk
 	var withManifests []*filer_pb.Entry
 	for _, entry := range entries {
@@ -1218,7 +1223,8 @@ func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries 
 	}
 	s3a.deleteOrphanedChunks(ctx, plainChunks)
 
-	var resolvedChunks []*filer_pb.FileChunk
+	// each resolved part is deleted before the next manifest is read, so a
+	// read that runs out the deadline does not strand the parts before it
 	for i, entry := range withManifests {
 		if ctx.Err() != nil {
 			glog.Warningf("completeMultipartUpload %s upload %s: cleanup deadline passed, %d unrequested parts with manifests keep their chunks", bucket, uploadId, len(withManifests)-i)
@@ -1229,10 +1235,32 @@ func (s3a *S3ApiServer) deleteUnrequestedParts(bucket, uploadId string, entries 
 			glog.Warningf("completeMultipartUpload %s upload %s: resolve the manifests of unrequested part %s: %v", bucket, uploadId, entry.Name, err)
 			continue
 		}
-		resolvedChunks = append(resolvedChunks, dataChunks...)
-		resolvedChunks = append(resolvedChunks, manifestChunks...)
+		s3a.deleteOrphanedChunks(ctx, append(dataChunks, manifestChunks...))
 	}
-	s3a.deleteOrphanedChunks(ctx, resolvedChunks)
+}
+
+// holdsCompletedObject reports whether dir/name is still this upload's object
+// with exactly chunks, read from the owner the commit went to when there is one.
+func (s3a *S3ApiServer) holdsCompletedObject(ctx context.Context, owner pb.ServerAddress, dir, name, uploadId string, chunks []*filer_pb.FileChunk) bool {
+	var entry *filer_pb.Entry
+	var err error
+	if owner != "" {
+		entry, err = s3a.lookupEntryOnFiler(ctx, owner, dir, name)
+	} else {
+		// withFilerClient so the deadline running out is not booked against the filer
+		err = s3a.withFilerClient(ctx, false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+			if lookupErr != nil {
+				return lookupErr
+			}
+			entry = resp.Entry
+			return nil
+		})
+	}
+	if err != nil || entry == nil {
+		return false
+	}
+	return string(entry.Extended[s3_constants.SeaweedFSUploadId]) == uploadId && sameFileChunks(entry.GetChunks(), chunks)
 }
 
 // committedCompletion returns this upload's completion result, and the object
