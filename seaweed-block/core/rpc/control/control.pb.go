@@ -333,7 +333,9 @@ type HeartbeatReport struct {
 	// reads_level is the highest cluster format level the reporting
 	// binary reads: 1 for a binary that reads the v1.1 format. A v1.0.x
 	// binary sends none (0). The master finalizes the cluster's format only
-	// when every registered host reports at least the new level, and places,
+	// when every host with work or a report reads at least the new level; it
+	// grants work only to a holder whose own report reads the current one, and
+	// places,
 	// moves and fails volumes over only to hosts that read the current one.
 	ReadsLevel uint32 `protobuf:"varint,10,opt,name=reads_level,json=readsLevel,proto3" json:"reads_level,omitempty"`
 }

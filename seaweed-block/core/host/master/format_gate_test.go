@@ -188,13 +188,13 @@ func reasonOf(err error) string {
 	return ""
 }
 
-// The finalize is refused, naming each one, while a registered host has not
-// reported or reads level 0, and leaves the attestation file in v1.0.x's
-// form (level 0). Once every registered host reads level 1 it writes the
-// envelope (format_level 1), switches the publisher, and a second finalize
-// writes nothing. A restarted master is still at level 1 (FormatGate:
-// Finalize, FinalizeKeepsHosts, OneWay).
-func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
+// The finalize is refused, naming each one, while a host that holds work
+// (here a placement) has not reported or reads level 0, and leaves the
+// attestation file in v1.0.x's form (level 0). Once every such host reads
+// level 1 it writes the envelope (format_level 1), switches the publisher,
+// and a second finalize writes nothing. A restarted master is still at
+// level 1 (FormatGate: Finalize, FinalizeKeepsHosts, OneWay).
+func TestFinalizeFormatNeedsEveryHostWithWorkOrAReportAndIsDurable(t *testing.T) {
 	authDir, lcDir := upgradedStoreDir(t), t.TempDir()
 	r := newIsolationRig(t, false, authDir, lcDir)
 	file := filepath.Join(authDir, storeAttestationFile)
@@ -204,6 +204,9 @@ func TestFinalizeFormatNeedsEveryRegisteredHostAndIsDurable(t *testing.T) {
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
 		t.Fatal(err)
 	}
+	// node-b holds a placement, so its read level counts.
+	r.createVolume(t, "held")
+	r.place(t, "held", "node-b")
 	for _, step := range []struct {
 		reads *uint32
 		want  string
@@ -650,5 +653,51 @@ func TestAnOwnerlessGrantIsJudgedOnTheServerAtTheAsksEndpoints(t *testing.T) {
 	}
 	if published, err := grant("127.0.0.1:19501", "127.0.0.1:19502"); err != nil || !published {
 		t.Fatalf("the ask at node-b's endpoints (its process reads 1): err %v, published %v; want granted", err, published)
+	}
+}
+
+// A registered host with no placement, lease or assignment and no report (an
+// idle spare: with one process per volume it never reports) does not block
+// the finalize; a host that has reported a lower level does, placement or
+// not, and so does a placed host that has not reported (mutant
+// finalize_ignores_reports).
+func TestFinalizeFormatIgnoresAnIdleUnreportedHost(t *testing.T) {
+	finalize := func(r *isolationRig) error {
+		_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+		return err
+	}
+	// node-a reported level 1; node-b is registered and idle.
+	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	if err := r.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalize(r); err != nil {
+		t.Fatalf("finalize with node-b registered, idle and unreported: %v", err)
+	}
+	if r.m.formatLevel() != 1 {
+		t.Fatalf("level %d after the finalize, want 1", r.m.formatLevel())
+	}
+
+	// node-b reported level 0 and holds nothing: it still blocks.
+	old := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	if err := old.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.fgHeartbeat("node-b", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalize(old); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b") {
+		t.Fatalf("finalize with node-b reporting level 0: %v", err)
+	}
+
+	// node-b holds a placement and has not reported: it blocks.
+	placed := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
+	if err := placed.fgHeartbeat("node-a", 1); err != nil {
+		t.Fatal(err)
+	}
+	placed.createVolume(t, "held")
+	placed.place(t, "held", "node-b")
+	if err := finalize(placed); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (no report)") {
+		t.Fatalf("finalize with node-b placed and unreported: %v", err)
 	}
 }

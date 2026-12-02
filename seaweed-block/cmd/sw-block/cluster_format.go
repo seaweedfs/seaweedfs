@@ -112,7 +112,8 @@ type finalizeHost struct {
 // runClusterFinalizeFormat raises the cluster's format level to 1. Going
 // back to v1.0.x works only before it: afterwards a v1.0.x master or holder
 // refuses the store (an expected refusal, not damage). The master refuses
-// it while any registered host does not read level 1, naming each one.
+// it while a host that holds a volume or has reported does not read level 1,
+// naming each one; an idle host with no report does not block it.
 func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("sw-block cluster finalize-format", flag.ContinueOnError)
 	fs.SetOutput(stderr)

@@ -122,8 +122,9 @@ service LifecycleService {
     // FinalizeFormat raises the cluster's format level to 1 (the v1.1
     // format), durably and one-way: a v1.0.x master refuses the store from
     // then on, and holders may upgrade. Refused (FAILED_PRECONDITION, reason
-    // FORMAT_HOSTS_TOO_OLD) while any registered host has not reported
-    // reads_level >= 1 since the master started; the refusal names each one.
+    // FORMAT_HOSTS_TOO_OLD) while a host that holds a placement, a lease or an
+    // assignment, or that has reported, does not read level 1 (an idle host
+    // with no report does not block); the refusal names each one.
     // At level 1 it succeeds without writing.
     rpc FinalizeFormat(FinalizeFormatRequest) returns (FinalizeFormatResponse);
     // FormatLevel reads the cluster's format level (0 or 1), read-only: what a
@@ -195,7 +196,9 @@ message HeartbeatReport {
     // reads_level is the highest cluster format level the reporting
     // binary reads: 1 for a binary that reads the v1.1 format. A v1.0.x
     // binary sends none (0). The master finalizes the cluster's format only
-    // when every registered host reports at least the new level, and places,
+    // when every host with work or a report reads at least the new level; it
+    // grants work only to a holder whose own report reads the current one, and
+    // places,
     // moves and fails volumes over only to hosts that read the current one.
     uint32 reads_level = 10;
 }

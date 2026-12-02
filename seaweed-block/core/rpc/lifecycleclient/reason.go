@@ -20,8 +20,8 @@ const (
 	// format level (its heartbeat's reads_level is below it), so the master
 	// refuses it and gives it no work.
 	ReasonBinaryTooOld = "BINARY_TOO_OLD"
-	// ReasonFormatHostsTooOld: the format finalize was refused because a
-	// registered host has not reported that it reads the new level.
+	// ReasonFormatHostsTooOld: the format finalize was refused because a host
+	// that holds a volume or has reported does not read the new level.
 	ReasonFormatHostsTooOld = "FORMAT_HOSTS_TOO_OLD"
 	// ReasonHostHoldsWork: a host retire was refused because the host still
 	// holds a lease or an assignment for a volume.

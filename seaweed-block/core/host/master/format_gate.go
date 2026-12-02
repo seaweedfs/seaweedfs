@@ -54,6 +54,18 @@ func (r *readsLevels) note(server, volume, process string, level uint32) {
 	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now()}
 }
 
+// servers lists every server with a recorded report, sorted.
+func (r *readsLevels) servers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.procs))
+	for s := range r.procs {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // forget drops every entry of server (a retired host).
 func (r *readsLevels) forget(server string) {
 	r.mu.Lock()
@@ -346,7 +358,7 @@ func (h *Host) belowLevel(servers []string, level uint32) []hostBelow {
 	return out
 }
 
-// errFormatHostsTooOld is a finalize refused for registered hosts that do
+// errFormatHostsTooOld is a finalize refused for hosts (with work or a report) that do
 // not read the new level; errHostHoldsWork a retire refused for a host that
 // holds work. Both name what refused them.
 type errFormatHostsTooOld struct{ hosts []hostBelow }
@@ -356,7 +368,7 @@ func (e errFormatHostsTooOld) Error() string {
 	for i, b := range e.hosts {
 		named[i] = fmt.Sprintf("%s (%s)", b.server, b.detail)
 	}
-	return fmt.Sprintf("format finalize refused: registered hosts do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(named, ", "))
+	return fmt.Sprintf("format finalize refused: hosts with a volume or a report do not read format level 1: %s; upgrade each one, or retire it (sw-block cluster retire-host)", strings.Join(named, ", "))
 }
 
 // metadata keys each refused host for the refusal's typed detail.
@@ -378,9 +390,9 @@ func (e errHostHoldsWork) Error() string {
 }
 
 // FinalizeFormat raises the cluster's format level to 1 (FormatGate:
-// Finalize; FormatGateMaster: the one durable step). It is refused while any
-// registered host has not reported reads_level >= 1 since this master
-// started. Otherwise, in order: the attestation envelope is written durably
+// Finalize; FormatGateMaster: the one durable step). It is refused while a
+// host of finalizeHosts (one that holds work or has reported) does not read
+// level 1; an idle host with no report does not block it. Otherwise, in order: the attestation envelope is written durably
 // (the level, and the fence against v1.0.x masters, in one write); the
 // publisher switches to level 1 under its locks; then the answer. At level
 // 1 it writes nothing (already).
@@ -393,13 +405,8 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
 	if h.formatLevel() >= 1 {
 		return true, nil
 	}
-	var registered []string
-	if h.lifecycle != nil {
-		for _, n := range h.lifecycle.Nodes.ListNodes() {
-			registered = append(registered, n.ServerID)
-		}
-	}
-	if below := h.belowLevel(registered, 1); len(below) > 0 {
+	counted := h.finalizeHosts()
+	if below := h.belowLevel(counted, 1); len(below) > 0 {
 		return false, errFormatHostsTooOld{hosts: below}
 	}
 	if _, err := h.attest.finalize(); err != nil {
@@ -407,8 +414,48 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
 	}
 	h.Publisher().FinalizeFormatLevel()
 	h.format.v.Store(1)
-	h.log.Printf("blockmaster: cluster format level finalized at 1 (%d registered hosts read it)", len(registered))
+	h.log.Printf("blockmaster: cluster format level finalized at 1 (%d hosts with work or a report read it)", len(counted))
 	return false, nil
+}
+
+// finalizeHosts are the hosts the finalize must find at the new level: every
+// host that holds a placement, a lease or an assignment, and every host that
+// has reported a read level. A registered host with neither (an idle spare:
+// with one process per volume it never reports) does not block the finalize;
+// if it later runs an old binary the grant gate refuses it.
+func (h *Host) finalizeHosts() []string {
+	candidates := map[string]bool{}
+	for _, s := range h.reads.servers() {
+		candidates[s] = true
+	}
+	if h.lifecycle != nil {
+		for _, n := range h.lifecycle.Nodes.ListNodes() {
+			candidates[n.ServerID] = true
+		}
+		for _, p := range h.lifecycle.Placements.ListPlacements() {
+			for _, slot := range p.Slots {
+				candidates[slot.ServerID] = true
+			}
+		}
+	}
+	for _, line := range h.Publisher().PublishedAuthorityLines() {
+		if line.IssuedHost != "" {
+			candidates[line.IssuedHost] = true
+		}
+	}
+	for _, v := range h.topo.Volumes {
+		for _, slot := range v.Slots {
+			candidates[slot.ServerID] = true
+		}
+	}
+	var out []string
+	for s := range candidates {
+		if _, reported := h.reads.of(s, h.servedBy(s)); reported || len(h.volumesServedBy(s)) > 0 {
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // RetireHost removes server from the node inventory, so it no longer counts
