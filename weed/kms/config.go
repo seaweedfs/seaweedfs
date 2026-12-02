@@ -2,7 +2,9 @@ package kms
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +42,7 @@ type BucketKMSConfig struct {
 // configAdapter adapts KMSConfig.Config to util.Configuration interface
 type configAdapter struct {
 	config map[string]interface{}
+	errs   []error
 }
 
 // GetConfigMap returns the underlying configuration map for direct access
@@ -47,59 +50,94 @@ func (c *configAdapter) GetConfigMap() map[string]interface{} {
 	return c.config
 }
 
-func (c *configAdapter) GetString(key string) string {
+// value matches the key ignoring case if it isn't found as given, as Viper lowercases the
+// keys of a TOML configuration. Of keys that differ only in case the first in sorted order
+// wins, so every load of the same configuration reads the same one.
+func (c *configAdapter) value(key string) (interface{}, bool) {
 	if val, ok := c.config[key]; ok {
-		if str, ok := val.(string); ok {
-			return str
+		return val, true
+	}
+	match, found := "", false
+	for k := range c.config {
+		if strings.EqualFold(k, key) && (!found || k < match) {
+			match, found = k, true
 		}
 	}
-	return ""
-}
-
-func (c *configAdapter) GetBool(key string) bool {
-	if val, ok := c.config[key]; ok {
-		if b, ok := val.(bool); ok {
-			return b
-		}
+	if !found {
+		return nil, false
 	}
-	return false
+	return c.config[match], true
 }
 
-func (c *configAdapter) GetInt(key string) int {
-	if val, ok := c.config[key]; ok {
-		if i, ok := val.(int); ok {
-			return i
-		}
-		if f, ok := val.(float64); ok {
-			return int(f)
-		}
+// typed reads key as a T. TOML decodes integers as int64 and JSON as float64, so a whole
+// number of either reads as an int.
+func typed[T any](c *configAdapter, key string) (T, error) {
+	var zero T
+	val, ok := c.value(key)
+	if !ok || val == nil {
+		return zero, nil
 	}
-	return 0
-}
-
-func (c *configAdapter) GetStringSlice(key string) []string {
-	if val, ok := c.config[key]; ok {
-		if slice, ok := val.([]string); ok {
-			return slice
+	if v, ok := val.(T); ok {
+		return v, nil
+	}
+	switch v := val.(type) {
+	case int64:
+		if i, ok := any(int(v)).(T); ok && int64(int(v)) == v {
+			return i, nil
 		}
-		if interfaceSlice, ok := val.([]interface{}); ok {
-			result := make([]string, len(interfaceSlice))
-			for i, v := range interfaceSlice {
-				if str, ok := v.(string); ok {
-					result[i] = str
-				}
+	case float64:
+		if i, ok := any(int(v)).(T); ok && float64(int(v)) == v {
+			return i, nil
+		}
+	case []interface{}:
+		list := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				list = append(list, s)
 			}
-			return result
+		}
+		if l, ok := any(list).(T); ok && len(list) == len(v) {
+			return l, nil
 		}
 	}
-	return nil
+	return zero, fmt.Errorf("%s: expected %T, got %T", key, zero, val)
 }
+
+// get is typed for the util.Configuration getters, which return no error. It keeps the error
+// for checked, so a provider that read a setting of the wrong type fails to load rather than
+// running without it.
+func get[T any](c *configAdapter, key string) T {
+	v, err := typed[T](c, key)
+	if err != nil {
+		c.errs = append(c.errs, err)
+	}
+	return v
+}
+
+// checked fails a provider built from c if it read a setting of the wrong type. c may be nil.
+func (c *configAdapter) checked(provider KMSProvider, err error) (KMSProvider, error) {
+	if c == nil || len(c.errs) == 0 {
+		return provider, err
+	}
+	if err == nil && provider != nil {
+		provider.Close()
+	}
+	return nil, errors.Join(append(c.errs, err)...)
+}
+
+func (c *configAdapter) GetString(key string) string { return get[string](c, key) }
+
+func (c *configAdapter) GetBool(key string) bool { return get[bool](c, key) }
+
+func (c *configAdapter) GetInt(key string) int { return get[int](c, key) }
+
+func (c *configAdapter) GetStringSlice(key string) []string { return get[[]string](c, key) }
 
 func (c *configAdapter) SetDefault(key string, value interface{}) {
 	if c.config == nil {
 		c.config = make(map[string]interface{})
 	}
-	if _, exists := c.config[key]; !exists {
+	if _, exists := c.value(key); !exists {
 		c.config[key] = value
 	}
 }
@@ -119,12 +157,14 @@ func InitializeGlobalKMS(config *KMSConfig) error {
 	}
 
 	// Adapt the config to util.Configuration interface
+	var settings *configAdapter
 	var providerConfig util.Configuration
 	if config.Config != nil {
-		providerConfig = &configAdapter{config: config.Config}
+		settings = &configAdapter{config: config.Config}
+		providerConfig = settings
 	}
 
-	provider, err := NewProvider(config.Provider, providerConfig)
+	provider, err := settings.checked(NewProvider(config.Provider, providerConfig))
 	if err != nil {
 		return err
 	}
@@ -212,8 +252,8 @@ func (km *KMSManager) AddKMSProvider(name string, config *KMSConfig) error {
 	// one closed below and then handed back still in use. It is created before the lock is
 	// taken and the current provider closed, so a slow configuration does not hold up other
 	// lookups and one that fails leaves the current provider working.
-	configAdapter := &configAdapter{config: config.Config}
-	provider, err := NewProvider(config.Provider, configAdapter)
+	settings := &configAdapter{config: config.Config}
+	provider, err := settings.checked(NewProvider(config.Provider, settings))
 	if err != nil {
 		return fmt.Errorf("failed to create KMS provider %s: %w", name, err)
 	}

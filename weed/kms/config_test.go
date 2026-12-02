@@ -2,6 +2,7 @@ package kms
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +109,96 @@ func TestAddKMSProviderDoesNotBlockLookups(t *testing.T) {
 	close(release)
 	if err := <-added; err != nil {
 		t.Fatalf("AddKMSProvider (slow): %v", err)
+	}
+}
+
+func TestConfigKeysDifferingInCaseReadTheSameValue(t *testing.T) {
+	config := map[string]interface{}{"KEYID": "upper", "KeyId": "mixed", "keyId": "lower"}
+	for i := 0; i < 50; i++ {
+		if got := (&configAdapter{config: config}).GetString("keyid"); got != "upper" {
+			t.Fatalf("read %q, want upper from KEYID, the first in sorted order", got)
+		}
+	}
+}
+
+func TestTypedSettings(t *testing.T) {
+	c := &configAdapter{config: map[string]interface{}{
+		"toml_int": int64(5), "json_int": float64(5), "fraction": 1.5, "word": "five",
+		"list": []interface{}{"a", "b"}, "mixed": []interface{}{"a", 1}, "unset": nil,
+	}}
+	for _, key := range []string{"toml_int", "json_int"} {
+		if got, err := typed[int](c, key); err != nil || got != 5 {
+			t.Errorf("%s = %d, %v, want 5", key, got, err)
+		}
+	}
+	if got, err := typed[[]string](c, "list"); err != nil || strings.Join(got, ",") != "a,b" {
+		t.Errorf("list = %v, %v", got, err)
+	}
+	for _, key := range []string{"missing", "unset"} {
+		if got, err := typed[string](c, key); err != nil || got != "" {
+			t.Errorf("%s = %q, %v, want no value and no error", key, got, err)
+		}
+	}
+	if _, err := typed[int](c, "fraction"); err == nil {
+		t.Error("a fraction read as an int")
+	}
+	if _, err := typed[int](c, "word"); err == nil {
+		t.Error("a string read as an int")
+	}
+	if _, err := typed[[]string](c, "mixed"); err == nil {
+		t.Error("a list holding a number read as strings")
+	}
+	if _, err := typed[bool](c, "word"); err == nil {
+		t.Error("a string read as a bool")
+	}
+}
+
+func TestSettingOfTheWrongTypeFailsTheProvider(t *testing.T) {
+	var built []*closeTracker
+	RegisterProvider("typed-test", func(c util.Configuration) (KMSProvider, error) {
+		c.GetInt("size")
+		p := &closeTracker{KMSProvider: newCountingKMSProvider()}
+		built = append(built, p)
+		return p, nil
+	})
+	mgr := &KMSManager{
+		providers: make(map[string]KMSProvider),
+		configs:   make(map[string]*KMSConfig),
+		bucketKMS: make(map[string]string),
+	}
+	add := func(size interface{}) error {
+		return mgr.AddKMSProvider("typed", &KMSConfig{Provider: "typed-test", Config: map[string]interface{}{"size": size}})
+	}
+
+	if err := add(int64(3)); err != nil {
+		t.Fatalf("an int64 setting, as TOML gives, failed the provider: %v", err)
+	}
+	err := add("three")
+	if err == nil || !strings.Contains(err.Error(), "size") {
+		t.Fatalf("a string setting read as an int = %v, want an error naming size", err)
+	}
+	if !built[len(built)-1].closed {
+		t.Fatal("the provider that read a setting of the wrong type wasn't closed")
+	}
+}
+
+func TestCacheSettings(t *testing.T) {
+	config, err := kmsProviderConfig("p", map[string]interface{}{"type": "t", "max_cache_size": int64(7), "cache_ttl": "5m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !config.CacheEnabled || config.MaxCacheSize != 7 || config.CacheTTL != 5*time.Minute {
+		t.Fatalf("cache settings = %v, %d, %s", config.CacheEnabled, config.MaxCacheSize, config.CacheTTL)
+	}
+	for name, setting := range map[string]map[string]interface{}{
+		"cache_ttl not a duration": {"cache_ttl": "an hour"},
+		"cache_ttl not a string":   {"cache_ttl": 60},
+		"cache_enabled not a bool": {"cache_enabled": "yes"},
+		"max_cache_size a string":  {"max_cache_size": "7"},
+	} {
+		setting["type"] = "t"
+		if _, err := kmsProviderConfig("p", setting); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
