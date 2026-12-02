@@ -3,7 +3,6 @@ package weed_server
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -197,7 +196,10 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
 	if createErr := fs.filer.CreateEntry(ctx, newEntry, nil, !overwrite, false, nil, false, fs.filer.MaxFilenameLength); createErr != nil {
-		fs.deleteCopiedChunks(ctx, fs.copiedChunksNotHeld(ctx, finalDstPath, newEntry.GetChunks()))
+		// The copied chunks are kept. CreateEntry can fail after it stored the
+		// entry (the entry stays when only its parent folders could not be
+		// created), and a lookup of the destination now cannot tell an entry
+		// that was never stored from one that was stored and renamed since.
 		err = fmt.Errorf("failed to create copied entry from '%s' to '%s': %w", src, dst, createErr)
 		writeJsonError(w, r, http.StatusInternalServerError, err)
 		return
@@ -619,39 +621,6 @@ func (fs *FilerServer) deleteCopiedChunks(ctx context.Context, chunks []*filer_p
 	// A client that gave up is the usual reason a copy fails, and resolving a
 	// manifest chunk must not fail along with its request.
 	fs.filer.DeleteUncommittedChunks(context.WithoutCancel(ctx), written)
-}
-
-// copiedChunksNotHeld returns the chunks of a copy whose entry failed to be
-// written that the destination does not hold. The failed write can still have
-// stored the entry (it stays when only its parent folders could not be
-// created), so the destination is read again; chunks that cannot be told
-// apart are kept.
-func (fs *FilerServer) copiedChunksNotHeld(ctx context.Context, dstPath util.FullPath, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
-	if len(chunks) == 0 {
-		return nil
-	}
-	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-
-	entry, err := fs.filer.FindEntry(verifyCtx, dstPath)
-	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		glog.V(0).InfofCtx(ctx, "cannot read %s after its copy failed to be written: %v; keeping the %d copied chunks", dstPath, err, len(chunks))
-		return nil
-	}
-
-	held := make(map[string]struct{})
-	if entry != nil {
-		for _, chunk := range entry.GetChunks() {
-			held[chunk.GetFileIdString()] = struct{}{}
-		}
-	}
-	var notHeld []*filer_pb.FileChunk
-	for _, chunk := range chunks {
-		if _, found := held[chunk.GetFileIdString()]; !found {
-			notHeld = append(notHeld, chunk)
-		}
-	}
-	return notHeld
 }
 
 // copyChunksWithManifest handles copying chunks that include manifest chunks

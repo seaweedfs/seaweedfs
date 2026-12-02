@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func copiedChunk(i int) *filer_pb.FileChunk {
@@ -120,69 +119,4 @@ func TestCopyChunksInParallelDeletesWrittenChunksWhenTheRequestEnds(t *testing.T
 	}
 	sort.Strings(written)
 	checkDeletions(t, fs.filer, written...)
-}
-
-// A failed entry write can still have stored the entry, and then it holds the
-// copied chunks: they are deleted only when the destination is known not to.
-func TestCopiedChunksNotHeld(t *testing.T) {
-	const dst = "/dst.bin"
-	copied := []*filer_pb.FileChunk{copiedChunk(0), copiedChunk(1)}
-	fileIds := func(chunks []*filer_pb.FileChunk) []string {
-		ids := []string{}
-		for _, chunk := range chunks {
-			ids = append(ids, chunk.GetFileId())
-		}
-		return ids
-	}
-
-	for _, tc := range []struct {
-		name    string
-		arrange func(store *renameTestStore)
-		want    []string
-	}{
-		{
-			name:    "no destination",
-			arrange: func(store *renameTestStore) {},
-			want:    fileIds(copied),
-		},
-		{
-			name: "the destination holds the copy",
-			arrange: func(store *renameTestStore) {
-				entry := newFileEntry(dst, 11)
-				entry.Chunks = copied
-				store.entries[dst] = entry
-			},
-			want: []string{},
-		},
-		{
-			name: "the destination holds another write",
-			arrange: func(store *renameTestStore) {
-				entry := newFileEntry(dst, 11)
-				entry.Chunks = []*filer_pb.FileChunk{copiedChunk(8)}
-				store.entries[dst] = entry
-			},
-			want: fileIds(copied),
-		},
-		{
-			name: "the destination cannot be read",
-			arrange: func(store *renameTestStore) {
-				store.findErr = errors.New("store unavailable")
-			},
-			want: []string{},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newRenameTestStore()
-			tc.arrange(store)
-			fs := &FilerServer{filer: newRenameTestFiler(t, store)}
-
-			// The request is over by the time its entry write has failed.
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			got := fileIds(fs.copiedChunksNotHeld(ctx, util.FullPath(dst), copied))
-			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
-				t.Fatalf("chunks to delete = %v, want %v", got, tc.want)
-			}
-		})
-	}
 }
