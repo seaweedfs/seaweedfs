@@ -478,6 +478,7 @@ type hardLinkListing struct {
 	each   ListEachEntryFunc
 	held   []*Entry // waiting for their records; the first has a hard link
 	last   string   // the name of the last entry handed on
+	byPath bool     // last holds the full path instead
 	ended  bool     // each ended the listing or failed
 	passed bool     // each ended it at an entry with others waiting behind
 }
@@ -545,6 +546,9 @@ func (l *hardLinkListing) handOn(entry *Entry) (bool, error) {
 		return more, err
 	}
 	l.last = entry.Name()
+	if l.byPath {
+		l.last = string(entry.FullPath)
+	}
 	l.ended = !more
 	return more, nil
 }

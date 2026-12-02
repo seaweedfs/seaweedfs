@@ -874,12 +874,15 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// create the directory
 		now := time.Now()
 
+		// The directory takes the entry's permission bits, not its type: with
+		// a symlink's type bit as well, a mount shows the directory as a
+		// regular file.
 		dirEntry = &Entry{
 			FullPath: util.FullPath(dirPath),
 			Attr: Attr{
 				Mtime:      now,
 				Crtime:     now,
-				Mode:       os.ModeDir | entry.Mode | 0111,
+				Mode:       os.ModeDir | entry.Mode&restorableModeBits | 0111,
 				Uid:        entry.Uid,
 				Gid:        entry.Gid,
 				UserName:   entry.UserName,
@@ -924,7 +927,10 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// existing file to a directory, preserving its content/chunks so
 		// the original object data remains accessible.
 		glog.V(2).InfofCtx(ctx, "promoting %s from file to directory for %s", dirPath, entry.FullPath)
-		dirEntry.Attr.Mode |= os.ModeDir | 0111
+		// A promoted symlink keeps no type bit but the directory's: with both,
+		// a mount shows the directory as a regular file.
+		dirEntry.Attr.Mode = os.ModeDir | dirEntry.Attr.Mode&restorableModeBits | 0111
+		dirEntry.Attr.SymlinkTarget = ""
 		// Expiring the entry now deletes the directory row and strands the keys under
 		// it, so the prefix object gives up its lazy TTL. The lifecycle worker still
 		// expires it, through the delete that leaves the directory behind.
@@ -1214,20 +1220,11 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 			glog.V(1).InfofCtx(ctx, "listing %q canceled: %v", p, ctx.Err())
 			return false, fmt.Errorf("context canceled: %w", ctx.Err())
 		default:
-			if entry.TtlSec > 0 && !entry.IsDirectory() {
-				if entry.IsExpireS3Enabled() {
-					if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
-						// Collect for deletion after iteration completes to avoid DB deadlock
-						expiredEntries = append(expiredEntries, entry)
-						expiredCount++
-						return true, nil
-					}
-				} else if entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-					// Collect for deletion after iteration completes to avoid DB deadlock
-					expiredEntries = append(expiredEntries, entry)
-					expiredCount++
-					return true, nil
-				}
+			if listingExpired(entry) {
+				// Collect for deletion after iteration completes to avoid DB deadlock
+				expiredEntries = append(expiredEntries, entry)
+				expiredCount++
+				return true, nil
 			}
 			// Track that we found at least one valid (non-expired) entry
 			hasValidEntries = true
@@ -1255,6 +1252,17 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 	}
 
 	return
+}
+
+// listingExpired reports whether a listing leaves the entry out and deletes it.
+func listingExpired(entry *Entry) bool {
+	if entry.TtlSec <= 0 || entry.IsDirectory() {
+		return false
+	}
+	if entry.IsExpireS3Enabled() {
+		return entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning()
+	}
+	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now())
 }
 
 // DeleteEmptyParentDirectories recursively checks and deletes parent directories if they become empty.

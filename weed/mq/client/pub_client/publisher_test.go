@@ -42,6 +42,9 @@ type fakeBroker struct {
 	failLookups bool
 	// stallConfigure, when set, holds ConfigureTopic until the caller gives up.
 	stallConfigure bool
+	// configureSawDeadline, when set, is closed by ConfigureTopic, which then
+	// answers with a DeadlineExceeded of its own.
+	configureSawDeadline chan struct{}
 
 	mu        sync.Mutex
 	lookups   int
@@ -70,6 +73,10 @@ func (fb *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTo
 	if fb.stallConfigure {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if fb.configureSawDeadline != nil {
+		close(fb.configureSawDeadline)
+		return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
 	}
 	return &mq_pb.ConfigureTopicResponse{}, nil
 }
@@ -547,6 +554,38 @@ func TestNewTopicPublisherStopsWhenItsContextEndsDuringConfigure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err := NewTopicPublisher(ctx, &PublisherConfiguration{
+		Topic:          topic.NewTopic("test", t.Name()),
+		PartitionCount: 1,
+		Brokers:        []string{fb.addr},
+		PublisherName:  "test",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("NewTopicPublisher = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+// lateTimerCtx reports its deadline as behind us once passed is closed, while
+// its own timer has not run yet and Err is still nil.
+type lateTimerCtx struct {
+	context.Context
+	passed chan struct{}
+}
+
+func (c lateTimerCtx) Deadline() (time.Time, bool) {
+	select {
+	case <-c.passed:
+		return time.Now(), true
+	default:
+		return c.Context.Deadline()
+	}
+}
+
+func TestNewTopicPublisherReportsItsDeadlineBeforeItsTimerRuns(t *testing.T) {
+	passed := make(chan struct{})
+	fb := startFakeBroker(t, &fakeBroker{configureSawDeadline: passed})
+	timer, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := NewTopicPublisher(lateTimerCtx{Context: timer, passed: passed}, &PublisherConfiguration{
 		Topic:          topic.NewTopic("test", t.Name()),
 		PartitionCount: 1,
 		Brokers:        []string{fb.addr},

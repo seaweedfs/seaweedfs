@@ -285,21 +285,14 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 		// of one chunk, or its pin would count against another stream's chunk,
 		// and the last task takes it to the last chunk. The tasks reading the
 		// chunk it leaves hold that download first, as leaving drops a chunk no
-		// read holds, and they start first and take no slot, as evicting it waits
-		// for them.
+		// read holds, and one goroutine started before the others reads them, so
+		// it never waits for a slot, as evicting the chunk waits for them.
 		last := tasks[len(tasks)-1]
 		current := c.stream.current()
 		held := make(map[*chunkReadTask]*SingleChunkCacher)
-		ordered := make([]*chunkReadTask, 0, len(tasks))
 		for _, task := range tasks[:len(tasks)-1] {
 			if current != nil && task.chunk.FileId == current.chunkFileId && c.readerCache.hold(current) {
 				held[task] = current
-				ordered = append(ordered, task)
-			}
-		}
-		for _, task := range tasks {
-			if held[task] == nil {
-				ordered = append(ordered, task)
 			}
 		}
 		if current != nil && current.chunkFileId != last.chunk.FileId {
@@ -319,22 +312,24 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 		if concurrency > len(tasks) {
 			concurrency = len(tasks)
 		}
-		slots := make(chan struct{}, concurrency)
+		g.SetLimit(concurrency)
 
-		for _, task := range ordered {
+		if len(held) > 0 {
+			g.Go(func() error {
+				return c.readHeld(gCtx, p, tasks, held)
+			})
+		}
+		for _, task := range tasks {
+			if held[task] != nil {
+				continue
+			}
 			var stream *chunkStream
 			if task == last {
 				stream = &c.stream
 			}
-			if held[task] == nil {
-				slots <- struct{}{}
-			}
 			g.Go(func() error {
-				if held[task] == nil {
-					defer func() { <-slots }()
-				}
 				// Read directly into the correct position in the output buffer
-				copied, readErr := c.readChunkSliceAtForParallel(gCtx, p[task.bufferStart:task.bufferEnd], task.chunk, task.chunkOffset, stream, held[task])
+				copied, readErr := c.readChunkSliceAtForParallel(gCtx, p[task.bufferStart:task.bufferEnd], task.chunk, task.chunkOffset, stream)
 				task.bytesRead = copied
 				task.modifiedTsNs = task.chunk.ModifiedTsNs
 				return readErr
@@ -439,14 +434,8 @@ func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunk
 
 // readChunkSliceAtForParallel is a simplified version for parallel chunk fetching
 // It doesn't update lastChunkFid or trigger prefetch (handled by the caller)
-// A non-nil stream moves to the chunk as in readChunkSliceAt, and a download
-// the caller holds for this read serves it first.
-func (c *ChunkReadAt) readChunkSliceAtForParallel(ctx context.Context, buffer []byte, chunkView *ChunkView, offset uint64, stream *chunkStream, held *SingleChunkCacher) (n int, err error) {
-	if held != nil {
-		if n, err = held.readChunkAt(ctx, buffer, int64(offset)); n > 0 || err != nil {
-			return n, err
-		}
-	}
+// A non-nil stream moves to the chunk as in readChunkSliceAt.
+func (c *ChunkReadAt) readChunkSliceAtForParallel(ctx context.Context, buffer []byte, chunkView *ChunkView, offset uint64, stream *chunkStream) (n int, err error) {
 	if c.readsRange(chunkView) {
 		c.readerCache.releaseStream(stream)
 		n, err = c.readerCache.chunkCache.ReadChunkAt(buffer, chunkView.FileId, offset)
@@ -457,6 +446,39 @@ func (c *ChunkReadAt) readChunkSliceAtForParallel(ctx context.Context, buffer []
 	}
 	shouldCache := (uint64(chunkView.ViewOffset) + chunkView.ChunkSize) <= c.readerCache.chunkCache.GetMaxFilePartSizeInCache()
 	return c.readerCache.readChunkAt(ctx, stream, buffer, chunkView.FileId, chunkView.CipherKey, chunkView.IsGzipped, int64(offset), int(chunkView.ChunkSize), shouldCache)
+}
+
+// readHeld reads the views of the chunk the stream left from the download held
+// for each, one after another, as they all wait for that download. Every hold
+// is released before a view the download can't serve falls back to a read of
+// its own, as that read can make room and evicting the chunk waits for the holds.
+func (c *ChunkReadAt) readHeld(ctx context.Context, p []byte, tasks []*chunkReadTask, held map[*chunkReadTask]*SingleChunkCacher) (err error) {
+	var unserved []*chunkReadTask
+	for _, task := range tasks {
+		cacher := held[task]
+		if cacher == nil {
+			continue
+		}
+		n, readErr := cacher.readChunkAt(ctx, p[task.bufferStart:task.bufferEnd], int64(task.chunkOffset))
+		task.bytesRead = n
+		task.modifiedTsNs = task.chunk.ModifiedTsNs
+		if readErr != nil {
+			if err == nil {
+				err = readErr
+			}
+		} else if n == 0 {
+			unserved = append(unserved, task)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	for _, task := range unserved {
+		if task.bytesRead, err = c.readChunkSliceAtForParallel(ctx, p[task.bufferStart:task.bufferEnd], task.chunk, task.chunkOffset, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func zero(buffer []byte, start, length int64) int {

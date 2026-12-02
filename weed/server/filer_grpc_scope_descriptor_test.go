@@ -49,7 +49,8 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 		"SubscribeLocalMetadata": true,
 	}
 	explicitlyRefusedStreams := map[string]bool{
-		"TraverseBfsMetadata": true,
+		"TraverseBfsMetadata":  true,
+		"ListEntriesRecursive": true,
 	}
 
 	for _, method := range filer_pb.SeaweedFiler_ServiceDesc.Methods {

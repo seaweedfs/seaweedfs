@@ -221,6 +221,7 @@ func (s3a *S3ApiServer) onBucketMetadataChange(dir string, oldEntry *filer_pb.En
 
 			// Remove from bucket configuration cache
 			s3a.invalidateBucketConfigCache(oldEntry.Name)
+			s3a.recursiveListDeclined.Delete(oldEntry.Name)
 		}
 		// A bucket policy change can deny requests already being served.
 		removeName, updateName, _ := bucketPolicyMirrorOps(oldEntry, newEntry)

@@ -22,6 +22,7 @@ var (
 	_ = VirtualFilerStore(&FilerStoreWrapper{})
 	_ = Debuggable(&FilerStoreWrapper{})
 	_ = EntryScanner(&FilerStoreWrapper{})
+	_ = RecursiveLister(&FilerStoreWrapper{})
 )
 
 type VirtualFilerStore interface {
@@ -453,6 +454,32 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 	})
 }
 
+// ListRecursivePrefixedEntries delegates to the default store, and is declined
+// when path-specific stores could hold part of the subtree.
+func (fsw *FilerStoreWrapper) ListRecursivePrefixedEntries(ctx context.Context, dirPath, startPath util.FullPath, prefix string, limit int64, eachEntryFunc ListEachEntryFunc) (lastPath util.FullPath, err error) {
+	if fsw.hasPathSpecificStore {
+		return "", ErrUnsupportedRecursiveListing
+	}
+	lister, ok := fsw.defaultStore.(RecursiveLister)
+	if !ok {
+		return "", ErrUnsupportedRecursiveListing
+	}
+	ctx = context.WithoutCancel(ctx)
+	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Inc()
+	start := time.Now()
+	defer func() {
+		stats.FilerStoreHistogram.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Observe(time.Since(start).Seconds())
+	}()
+	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
+	listing.byPath = true
+	defer func() {
+		var last string
+		last, err = listing.finish(string(lastPath), err)
+		lastPath = util.FullPath(last)
+	}()
+	return lister.ListRecursivePrefixedEntries(ctx, dirPath, startPath, prefix, limit, listing.add)
+}
+
 func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	actualStore := fsw.getActualStore(dirPath + "/")
 
@@ -558,27 +585,45 @@ func (fsw *FilerStoreWrapper) Shutdown() {
 	fsw.getDefaultStore().Shutdown()
 }
 
+// kvRequest counts a KV request to the default store; done records its duration.
+func (fsw *FilerStoreWrapper) kvRequest(requestType string) (store FilerStore, done func()) {
+	store = fsw.getDefaultStore()
+	stats.FilerStoreCounter.WithLabelValues(store.GetName(), requestType).Inc()
+	start := time.Now()
+	return store, func() {
+		stats.FilerStoreHistogram.WithLabelValues(store.GetName(), requestType).Observe(time.Since(start).Seconds())
+	}
+}
+
 func (fsw *FilerStoreWrapper) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvPut(ctx, key, value)
+	store, done := fsw.kvRequest("kvPut")
+	defer done()
+	return store.KvPut(ctx, key, value)
 }
 func (fsw *FilerStoreWrapper) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvGet(ctx, key)
+	store, done := fsw.kvRequest("kvGet")
+	defer done()
+	return store.KvGet(ctx, key)
 }
 func (fsw *FilerStoreWrapper) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvBatchGet(ctx, keys)
+	store, done := fsw.kvRequest("kvBatchGet")
+	defer done()
+	return store.KvBatchGet(ctx, keys)
 }
 func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().KvDelete(ctx, key)
+	store, done := fsw.kvRequest("kvDelete")
+	defer done()
+	return store.KvDelete(ctx, key)
 }
 
 func (fsw *FilerStoreWrapper) Debug(writer io.Writer) {

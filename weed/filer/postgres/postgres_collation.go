@@ -9,24 +9,31 @@ import (
 )
 
 // ConfigureListOrdering switches the list queries to COLLATE "C" when the live
-// filemeta.name collation is locale-aware, so S3 ListObjectsV2 stays
-// lexicographic. The fallback costs a sort, so warn the operator to fix it.
-func ConfigureListOrdering(db *sql.DB, gen *SqlGenPostgres) {
+// collation of a filemeta column they order by (name, unless columns says
+// otherwise) is locale-aware, so S3 ListObjectsV2 stays lexicographic. The
+// fallback costs a sort, so warn the operator to fix it.
+func ConfigureListOrdering(db *sql.DB, gen *SqlGenPostgres, columns ...string) {
 	if isCockroachDB(db) {
 		// CockroachDB string comparison is already byte-ordered, so the
 		// fallback is redundant; older versions also reject COLLATE "C".
 		return
 	}
-	collation, isBinary, err := nameColumnCollation(db)
-	if err != nil {
-		glog.V(1).Infof("postgres: skip filemeta.name collation check: %v", err)
+	if len(columns) == 0 {
+		columns = []string{"name"}
+	}
+	for _, column := range columns {
+		collation, isBinary, err := columnCollation(db, column)
+		if err != nil {
+			glog.V(1).Infof("postgres: skip filemeta.%s collation check: %v", column, err)
+			continue
+		}
+		if isBinary {
+			continue
+		}
+		gen.ForceBinaryCollation = true
+		glog.Warningf(`postgres: filemeta.%s collation %q is not byte-ordered, so S3 list order is not byte-lexicographic and clients that merge sorted listings may report spurious diffs. Falling back to a slower COLLATE "C" sort; declare the %s column COLLATE "C" (or use a C/C.UTF-8 database collation) for correct, indexed ordering.`, column, collation, column)
 		return
 	}
-	if isBinary {
-		return
-	}
-	gen.ForceBinaryCollation = true
-	glog.Warningf(`postgres: filemeta.name collation %q is not byte-ordered, so S3 list order is not byte-lexicographic and clients that merge sorted listings may report spurious diffs. Falling back to a slower COLLATE "C" sort; declare the name column COLLATE "C" (or use a C/C.UTF-8 database collation) for correct, indexed ordering.`, collation)
 }
 
 // isCockroachDB reports whether db is a CockroachDB backend, whose version()
@@ -40,20 +47,31 @@ func isCockroachDB(db *sql.DB) bool {
 	return strings.Contains(version, "CockroachDB")
 }
 
-func nameColumnCollation(db *sql.DB) (collation string, isBinary bool, err error) {
-	// information_schema reports NULL for a column on the database default, so
-	// fall back to datcollate for the effective ordering.
+func columnCollation(db *sql.DB, column string) (collation string, isBinary bool, err error) {
+	// to_regclass resolves the table along the search path, as the store's
+	// queries do. A column on the database default has the "default"
+	// collation, so fall back to the database locale. An ICU or builtin
+	// default (Postgres 15+) orders by its own locale, not datcollate; to_jsonb
+	// reads those columns without failing on older servers that lack them.
 	row := db.QueryRow(`SELECT
-		(SELECT collation_name FROM information_schema.columns
-			WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'name'),
-		(SELECT datcollate FROM pg_database WHERE datname = current_database())`, abstract_sql.DEFAULT_TABLE)
-	var columnCollation, dbCollate sql.NullString
-	if err = row.Scan(&columnCollation, &dbCollate); err != nil {
+		(SELECT NULLIF(c.collname, 'default') FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation
+			WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped),
+		d.datcollate, to_jsonb(d)->>'datlocprovider', COALESCE(to_jsonb(d)->>'datlocale', to_jsonb(d)->>'daticulocale')
+		FROM pg_database d WHERE d.datname = current_database()`, abstract_sql.DEFAULT_TABLE, column)
+	var declared, dbCollate, dbProvider, dbLocale sql.NullString
+	if err = row.Scan(&declared, &dbCollate, &dbProvider, &dbLocale); err != nil {
 		return "", false, err
 	}
-	effective := columnCollation.String
-	if !columnCollation.Valid || effective == "" {
-		effective = dbCollate.String
+	effective := declared.String
+	if effective == "" {
+		switch dbProvider.String {
+		case "i":
+			return "ICU " + dbLocale.String, false, nil
+		case "b":
+			effective = dbLocale.String
+		default:
+			effective = dbCollate.String
+		}
 	}
 	return effective, isByteOrderedCollation(effective), nil
 }

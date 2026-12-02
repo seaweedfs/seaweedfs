@@ -401,8 +401,8 @@ func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 	}
 	var lastErr error
 	for _, brokerAddress := range p.config.Brokers {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := callerContextErr(ctx); err != nil {
+			return err
 		}
 		// The configured dial option belongs to this publisher. A process-wide
 		// address cache can reuse a connection opened with different credentials.
@@ -427,13 +427,23 @@ func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 		}
 	}
 
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := callerContextErr(ctx); err != nil {
+		return err
 	}
 	if lastErr != nil {
 		return fmt.Errorf("doConfigureTopic %s: %w", p.config.Topic, lastErr)
 	}
 	return nil
+}
+
+// callerContextErr is ctx.Err(), except that once ctx's deadline is behind us it
+// waits for ctx's own timer: a broker can report the deadline a tick before
+// ctx.Err() becomes visible.
+func callerContextErr(ctx context.Context) error {
+	if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now()) {
+		<-ctx.Done()
+	}
+	return ctx.Err()
 }
 
 func (p *TopicPublisher) doLookupTopicPartitions(ctx context.Context) (assignments []*mq_pb.BrokerPartitionAssignment, err error) {
