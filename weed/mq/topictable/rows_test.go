@@ -1,0 +1,178 @@
+package topictable
+
+import (
+	"bytes"
+	"context"
+	"math/big"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+	"google.golang.org/protobuf/proto"
+)
+
+func readBack(t *testing.T, data []byte) arrow.Table {
+	t.Helper()
+	reader, err := file.NewParquetReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := fileReader.ReadTable(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tbl.Release)
+	return tbl
+}
+
+func column(t *testing.T, tbl arrow.Table, name string) arrow.Array {
+	t.Helper()
+	indices := tbl.Schema().FieldIndices(name)
+	if len(indices) != 1 {
+		t.Fatalf("no column %s in %s", name, tbl.Schema())
+	}
+	return tbl.Column(indices[0]).Data().Chunk(0)
+}
+
+func recordEntry(t *testing.T, offset, tsNs int64, key string, fields map[string]*schema_pb.Value) *filer_pb.LogEntry {
+	t.Helper()
+	data, err := proto.Marshal(&schema_pb.RecordValue{Fields: fields})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &filer_pb.LogEntry{Offset: offset, TsNs: tsNs, Key: []byte(key), Data: data}
+}
+
+func TestRowsOfASchematizedTopic(t *testing.T) {
+	address := &schema_pb.RecordType{Fields: []*schema_pb.Field{scalarField("city", schema_pb.ScalarType_STRING, true)}}
+	recordType := &schema_pb.RecordType{Fields: []*schema_pb.Field{
+		scalarField("id", schema_pb.ScalarType_INT32, true),
+		scalarField("name", schema_pb.ScalarType_STRING, false),
+		scalarField("at", schema_pb.ScalarType_TIMESTAMP, false),
+		scalarField("price", schema_pb.ScalarType_DECIMAL, false),
+		{Name: "address", Type: &schema_pb.Type{Kind: &schema_pb.Type_RecordType{RecordType: address}}},
+		{Name: "tags", Type: &schema_pb.Type{Kind: &schema_pb.Type_ScalarType{ScalarType: schema_pb.ScalarType_STRING}}, IsRepeated: true},
+	}}
+	schema := mustSchema(t, recordType)
+	rows, err := NewRows(schema, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+
+	ts := time.Date(2026, 12, 1, 10, 0, 0, 123456789, time.UTC).UnixNano()
+	err = rows.Append("v2026-12-01-10-00-00/0000-4096", recordEntry(t, 7, ts, "k1", map[string]*schema_pb.Value{
+		"id":      {Kind: &schema_pb.Value_Int32Value{Int32Value: 42}},
+		"name":    {Kind: &schema_pb.Value_StringValue{StringValue: "alice"}},
+		"at":      {Kind: &schema_pb.Value_TimestampValue{TimestampValue: &schema_pb.TimestampValue{TimestampMicros: 1_000_000, IsUtc: true}}},
+		"price":   {Kind: &schema_pb.Value_DecimalValue{DecimalValue: &schema_pb.DecimalValue{Value: big.NewInt(1234).Bytes(), Precision: 10, Scale: 2}}},
+		"address": {Kind: &schema_pb.Value_RecordValue{RecordValue: &schema_pb.RecordValue{Fields: map[string]*schema_pb.Value{"city": {Kind: &schema_pb.Value_StringValue{StringValue: "Oslo"}}}}}},
+		"tags":    {Kind: &schema_pb.Value_ListValue{ListValue: &schema_pb.ListValue{Values: []*schema_pb.Value{{Kind: &schema_pb.Value_StringValue{StringValue: "a"}}, {Kind: &schema_pb.Value_StringValue{StringValue: "b"}}}}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// optional fields left out are nulls
+	if err = rows.Append("v2026-12-01-10-00-00/0000-4096", recordEntry(t, 8, ts+1, "", map[string]*schema_pb.Value{
+		"id": {Kind: &schema_pb.Value_Int32Value{Int32Value: 43}},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err = rows.Append("p", recordEntry(t, 9, ts, "", map[string]*schema_pb.Value{"name": {Kind: &schema_pb.Value_StringValue{StringValue: "x"}}})); err == nil {
+		t.Fatal("a row without its required field must be refused")
+	}
+	if rows.Len() != 2 {
+		t.Fatalf("held %d rows, want 2", rows.Len())
+	}
+
+	data, err := rows.WriteParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Len() != 0 {
+		t.Fatalf("rows held after writing: %d", rows.Len())
+	}
+	tbl := readBack(t, data)
+	if tbl.NumRows() != 2 {
+		t.Fatalf("file holds %d rows", tbl.NumRows())
+	}
+	for _, f := range schema.Fields() {
+		indices := tbl.Schema().FieldIndices(f.Name)
+		if len(indices) != 1 {
+			t.Fatalf("file has no column %s", f.Name)
+		}
+		got, ok := tbl.Schema().Field(indices[0]).Metadata.GetValue("PARQUET:field_id")
+		if !ok || got != strconv.Itoa(f.ID) {
+			t.Fatalf("column %s field id %q, want %d", f.Name, got, f.ID)
+		}
+	}
+	if got := column(t, tbl, PartitionColumn).(*array.String).Value(0); got != "v2026-12-01-10-00-00/0000-4096" {
+		t.Fatalf("_partition %q", got)
+	}
+	offsets := column(t, tbl, OffsetColumn).(*array.Int64)
+	if offsets.Value(0) != 7 || offsets.Value(1) != 8 {
+		t.Fatalf("_offset %v", offsets)
+	}
+	if got := column(t, tbl, TsNsColumn).(*array.Int64).Value(0); got != ts {
+		t.Fatalf("_ts_ns %d", got)
+	}
+	tsCol := column(t, tbl, TsColumn).(*array.Timestamp)
+	if tsCol.Value(0) != arrow.Timestamp(ts/1000) || tsCol.DataType().(*arrow.TimestampType).TimeZone != "UTC" {
+		t.Fatalf("_ts %v %s", tsCol.Value(0), tsCol.DataType())
+	}
+	keys := column(t, tbl, KeyColumn).(*array.Binary)
+	if string(keys.Value(0)) != "k1" || !keys.IsNull(1) {
+		t.Fatalf("_key %v", keys)
+	}
+	if got := column(t, tbl, "id").(*array.Int32).Value(1); got != 43 {
+		t.Fatalf("id %d", got)
+	}
+	names := column(t, tbl, "name").(*array.String)
+	if names.Value(0) != "alice" || !names.IsNull(1) {
+		t.Fatalf("name %v", names)
+	}
+	price := column(t, tbl, "price").(*array.Decimal128)
+	if got := price.Value(0).BigInt(); got.Cmp(new(big.Int).Mul(big.NewInt(1234), new(big.Int).Exp(big.NewInt(10), big.NewInt(DecimalScale-2), nil))) != 0 {
+		t.Fatalf("price %v, want 12.34 at scale %d", got, DecimalScale)
+	}
+	city := column(t, tbl, "address").(*array.Struct).Field(0).(*array.String)
+	if city.Value(0) != "Oslo" {
+		t.Fatalf("address.city %q", city.Value(0))
+	}
+	tags := column(t, tbl, "tags").(*array.List)
+	start, end := tags.ValueOffsets(0)
+	if end-start != 2 || !tags.IsNull(1) {
+		t.Fatalf("tags %v", tags)
+	}
+}
+
+func TestRowsOfASchemalessTopic(t *testing.T) {
+	rows, err := NewRows(mustSchema(t, nil), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+	raw := []byte("not a record \x00\x01")
+	if err := rows.Append("v2026-12-01-10-00-00/0000-4096", &filer_pb.LogEntry{Offset: 3, TsNs: 1, Key: []byte("k"), Data: raw}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := rows.WriteParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := readBack(t, data)
+	if got := column(t, tbl, ValueColumn).(*array.Binary).Value(0); !bytes.Equal(got, raw) {
+		t.Fatalf("_value %q, want the message as published", got)
+	}
+}
