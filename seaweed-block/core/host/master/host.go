@@ -157,6 +157,12 @@ type Host struct {
 	grantWait           map[string]time.Time // "server\x00volume" -> first seen waiting for its grant without its process's report (format_gate.go grantWaits)
 	format              formatLevelState     // the cluster's format level (format_gate.go)
 	finalizeMu          sync.Mutex           // serializes the format finalize and host retires (format_gate.go)
+	// readsKeepMu orders keeping a host's last read level: the level is
+	// settled and written under it, so a later report's level is always the
+	// one left on disk. readsUnkept marks hosts whose last level failed to be
+	// kept; the finalize refuses them until a later write succeeds.
+	readsKeepMu sync.Mutex
+	readsUnkept map[string]bool
 	// testGrantWaitsRead, when a test sets it, runs after a status snapshot
 	// has read its placements, still holding grantWaitMu.
 	testGrantWaitsRead func()

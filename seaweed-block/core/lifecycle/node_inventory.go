@@ -71,7 +71,17 @@ type NodeInventoryStore struct {
 	mu        sync.Mutex
 	dir       string
 	records   map[string]NodeRegistration
-	published sync.Map // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
+	published sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
+	failWrite func() error // tests: a non-nil error fails the next record write
+}
+
+// SetPersistHookForTest installs (nil clears) a callback that each later
+// record write of this store runs under the store mutex before the write. A
+// non-nil error fails that write with nothing replaced. Tests only.
+func (s *NodeInventoryStore) SetPersistHookForTest(hook func() error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failWrite = hook
 }
 
 // OpenNodeInventoryStore opens or creates a node inventory store.
@@ -247,6 +257,11 @@ func (s *NodeInventoryStore) load() error {
 }
 
 func (s *NodeInventoryStore) putLocked(rec NodeRegistration) error {
+	if s.failWrite != nil {
+		if err := s.failWrite(); err != nil {
+			return fmt.Errorf("lifecycle: write node %s: %w", rec.ServerID, err)
+		}
+	}
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return fmt.Errorf("lifecycle: marshal node %s: %w", rec.ServerID, err)
@@ -329,6 +344,10 @@ func copyNodeRegistration(reg NodeRegistration) NodeRegistration {
 		out.Pools[i].Labels = copyStringMap(out.Pools[i].Labels)
 	}
 	out.Replicas = append([]ReplicaInventory(nil), reg.Replicas...)
+	if reg.ReadsLevel != nil {
+		l := *reg.ReadsLevel
+		out.ReadsLevel = &l
+	}
 	return out
 }
 

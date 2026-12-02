@@ -399,6 +399,9 @@ func (h *Host) finalizeBelow(servers []string, level uint32) []hostBelow {
 				failed = append(failed, fmt.Sprintf("last reported level %d", last))
 			}
 		}
+		if h.readsLevelUnkept(s) {
+			failed = append(failed, "read level not kept durably")
+		}
 		if len(failed) > 0 {
 			out = append(out, hostBelow{s, strings.Join(failed, "; ")})
 		}
@@ -469,16 +472,34 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
 
 // recordReadsLevel keeps server's last reported level after a heartbeat: in
 // memory, and on its node record when it changed, so an idle host is judged
-// by it across restarts. A failed write is logged; the finalize then reads
-// the level kept in memory.
-func (h *Host) recordReadsLevel(server string) {
+// by it across restarts. Settling and writing happen under readsKeepMu, so
+// two heartbeats cannot leave the older level on disk. A failed write fails
+// closed: the host is marked unkept (the finalize refuses it) until a later
+// write succeeds, and the error is returned so the heartbeat is refused and
+// sent again.
+func (h *Host) recordReadsLevel(server string) error {
+	h.readsKeepMu.Lock()
+	defer h.readsKeepMu.Unlock()
 	level, ok := h.reads.settle(server, h.servedBy(server))
 	if !ok || h.lifecycle == nil {
-		return
+		return nil
 	}
 	if _, err := h.lifecycle.Nodes.RecordReadsLevel(server, level); err != nil {
-		h.log.Printf("blockmaster: node %s: keeping its read level %d: %v", server, level, err)
+		if h.readsUnkept == nil {
+			h.readsUnkept = map[string]bool{}
+		}
+		h.readsUnkept[server] = true
+		return fmt.Errorf("node %s: keeping its read level %d: %w", server, level, err)
 	}
+	delete(h.readsUnkept, server)
+	return nil
+}
+
+// readsLevelUnkept says server's last read level failed to be kept durably.
+func (h *Host) readsLevelUnkept(server string) bool {
+	h.readsKeepMu.Lock()
+	defer h.readsKeepMu.Unlock()
+	return h.readsUnkept[server]
 }
 
 // lastReadsLevel is server's last reported level: from this master's
@@ -527,7 +548,7 @@ func (h *Host) finalizeHosts() []string {
 	}
 	var out []string
 	for s := range candidates {
-		if _, known := h.lastReadsLevel(s); known || len(h.volumesServedBy(s)) > 0 {
+		if _, known := h.lastReadsLevel(s); known || h.readsLevelUnkept(s) || len(h.volumesServedBy(s)) > 0 {
 			out = append(out, s)
 		}
 	}
