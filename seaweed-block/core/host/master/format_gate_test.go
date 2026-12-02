@@ -571,6 +571,108 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 	}
 }
 
+// A line names the process it was issued for, and a holder of any binary
+// (v1.0.0 on) adopts only a line naming its own incarnation
+// (line_incarnation_test.go in core/host/volume). So a holder that restarts
+// mid-lease, on an old binary, serves nothing until the line is re-issued for
+// its new incarnation, and that re-issue is refused at the publication
+// boundary (binary_too_old) on the new process's own report: the line keeps
+// naming the dead process. The control restarts on a binary that reads the
+// level and gets the line re-issued for it.
+func TestAHolderRestartedOnAnOldBinaryIsNotReissuedItsLine(t *testing.T) {
+	for _, old := range []bool{true, false} {
+		t.Run(map[bool]string{true: "old-binary", false: "control"}[old], func(t *testing.T) {
+			authDir, lcDir := upgradedStoreDir(t), t.TempDir()
+			logs := &syncBuffer{}
+			m, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: lcDir, WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
+				Logger: log.New(logs, "", 0),
+				WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
+					return authority.WorkspaceHead{}, nil
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var refused []string // admissions refused for the restarted process
+			m.testPublicationAdmission = func(ask authority.AssignmentAsk, next func() error) error {
+				err := next()
+				if ask.VolumeID == "v" && ask.Incarnation == "p2" && err != nil {
+					mu.Lock()
+					refused = append(refused, err.Error())
+					mu.Unlock()
+				}
+				return err
+			}
+			m.format.v.Store(1)
+			m.Start()
+			t.Cleanup(func() { closeTestMaster(t, m) })
+			conn, err := grpc.NewClient(m.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			t.Cleanup(cancel)
+			r := &isolationRig{m: m, logs: logs, ws: control.NewWorkspaceServiceClient(conn), lc: control.NewLifecycleServiceClient(conn), obs: control.NewObservationServiceClient(conn), ctx: ctx}
+			if _, err := m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302"}); err != nil {
+				t.Fatal(err)
+			}
+			r.createVolume(t, "v")
+			r.place(t, "v", "node-b")
+			beat := func(inc string, reads uint32) {
+				t.Helper()
+				if _, err := r.obs.ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-b", SentAt: timestamppb.Now(), Reachable: true, Eligible: true, ReadsLevel: reads,
+					Slots: []*control.HeartbeatSlot{{VolumeId: "v", ReplicaId: "r1", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302", Incarnation: inc, Reachable: true, Eligible: true}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// waitFor ticks the product loop and heartbeats inc until cond holds.
+			waitFor := func(what, inc string, reads uint32, cond func() bool) {
+				t.Helper()
+				deadline := time.Now().Add(30 * time.Second)
+				for !cond() {
+					if time.Now().After(deadline) {
+						line, _ := m.Publisher().VolumeAuthorityLine("v")
+						t.Fatalf("%s: never happened (line %+v)", what, line)
+					}
+					beat(inc, reads)
+					if _, err := m.RunLifecycleProductTick(); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			lineFor := func(inc string) func() bool {
+				return func() bool {
+					line, ok := m.Publisher().VolumeAuthorityLine("v")
+					return ok && line.Incarnation == inc
+				}
+			}
+			waitFor("the line issued for p1", "p1", 1, lineFor("p1"))
+			// p1 dies; the same replica restarts as p2 at the same endpoints.
+			if !old {
+				waitFor("the line re-issued for p2 (reads level 1)", "p2", 1, lineFor("p2"))
+				return
+			}
+			waitFor("the re-issue for p2 refused", "p2", 0, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(refused) > 0
+			})
+			mu.Lock()
+			why := refused[0]
+			mu.Unlock()
+			if !strings.Contains(why, "binary_too_old") {
+				t.Fatalf("the re-issue for p2 was refused with %q, want binary_too_old", why)
+			}
+			line, ok := m.Publisher().VolumeAuthorityLine("v")
+			if !ok || line.Incarnation != "p1" {
+				t.Fatalf("the line after p2's refusal: %+v %v, want it still naming p1 (p2 adopts nothing)", line, ok)
+			}
+		})
+	}
+}
+
 // The queued-ask schedule: a bind is
 // decided and reaches its publication admission while node-b's process for v
 // reads level 1; it is held there; v's process is then replaced by one that
