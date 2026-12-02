@@ -106,6 +106,10 @@ type cutCOWEntry struct {
 	// were captured: their image at H is HEAD's, filled by the copier from the
 	// cut's base HEAD after it released the entry (never under a guest write).
 	missing []uint64
+	// version is the chunk's mutation version when a guest write's save
+	// claimed the entry: the version of the bytes it saves (the write's own
+	// version move comes after its mutation).
+	version uint64
 }
 type cutCOWWindow struct {
 	layer       *chunkLayerImpl
@@ -137,6 +141,19 @@ type cutCOWWindow struct {
 	saveNs      atomic.Int64
 	waitNs      atomic.Int64
 	// Scheduling/fault controls are nil in production and set before installation.
+
+	// entries (above) are made on a chunk's first touch (a guest write's
+	// save, or the copier), never at the barrier: the window covers cand, the
+	// cut's candidate set (immutable once installed), and staged marks the
+	// ones a pre-copy already holds. nextSlot hands out side-file slots in
+	// touch order. The barrier's work is O(1), not one entry per candidate.
+	cand     map[uint64]bool
+	staged   map[uint64]bool
+	nextSlot int64
+	// covers is the window's reach from the barrier until narrow sets cand:
+	// the sets the barrier took (O(1) a lookup), a superset of the
+	// candidates, judged after the pause.
+	covers func(uint64) bool
 }
 
 func (s *WALStore) beforeChunkMutation(first, count uint64) {
@@ -200,12 +217,12 @@ func (l *chunkLayerImpl) holdCOWDestructive() func() {
 }
 
 // The caller owns captureMu exclusive, so no writer can miss this publication.
-func (l *chunkLayerImpl) installCOWWindow(candidates, staged map[uint64]bool, head map[uint64]chunkRef, spill cowSpillCap) (*cutCOWWindow, error) {
+func (l *chunkLayerImpl) installCOWWindow(covers func(uint64) bool, spill cowSpillCap) (*cutCOWWindow, error) {
 	size := uint64(l.blockSize) * l.chunkBlocks
-	if size == 0 || size > math.MaxInt64 || uint64(len(candidates)) > math.MaxInt64/size {
+	if size == 0 || size > math.MaxInt64 || l.numChunks > math.MaxInt64/size {
 		return nil, fmt.Errorf("%w: side-store geometry", errCutCOWAborted)
 	}
-	w := &cutCOWWindow{layer: l, ended: make(chan struct{}), entries: make(map[uint64]*cutCOWEntry), head: head, spillLimit: spill.bytes, spillCause: spill.cause, chunkBytes: int64(size)}
+	w := &cutCOWWindow{layer: l, ended: make(chan struct{}), entries: make(map[uint64]*cutCOWEntry), covers: covers, spillLimit: spill.bytes, spillCause: spill.cause, chunkBytes: int64(size)}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	_, reserved, limit := l.cutPayloadWorkers()
 	savers := min(max(1, int((16<<20)/int64(size))), int((limit-reserved)/(2*int64(size))))
@@ -214,15 +231,6 @@ func (l *chunkLayerImpl) installCOWWindow(candidates, staged map[uint64]bool, he
 	reserved += int64(2*savers) * int64(size)
 	w.memory, w.memoryLimit = reserved, limit
 	w.saverSlots = make(chan struct{}, savers)
-	var slot int64
-	for _, idx := range sortedKeys(candidates) {
-		state := cowPending
-		if staged[idx] {
-			state = cowDone
-		}
-		w.entries[idx] = &cutCOWEntry{state: state, ready: make(chan struct{}), slot: slot}
-		slot++
-	}
 	l.cowMu.Lock()
 	defer l.cowMu.Unlock()
 	if l.cowClosed || l.cowTransitions != 0 {
@@ -266,7 +274,7 @@ func (w *cutCOWWindow) claim(idx uint64, saving bool) (*cutCOWEntry, uint8, <-ch
 	if w.terminal {
 		return nil, cowDone, nil
 	}
-	e := w.entries[idx]
+	e := w.entryLocked(idx)
 	if e == nil {
 		return nil, cowDone, nil
 	}
@@ -277,6 +285,7 @@ func (w *cutCOWWindow) claim(idx uint64, saving bool) (*cutCOWEntry, uint8, <-ch
 	case cowPending:
 		if saving {
 			e.state = cowSaving
+			e.version = w.layer.chunkVersion(idx) // before the write's own move
 		} else {
 			e.state = cowCopying
 		}
@@ -302,6 +311,57 @@ func (w *cutCOWWindow) claim(idx uint64, saving bool) (*cutCOWEntry, uint8, <-ch
 		return nil, cowDone, nil
 	}
 }
+
+// entryLocked is idx's entry, made on its first touch: nil when the window
+// does not cover idx, done when a pre-copy holds it. Caller holds w.mu.
+func (w *cutCOWWindow) entryLocked(idx uint64) *cutCOWEntry {
+	if e := w.entries[idx]; e != nil {
+		return e
+	}
+	if w.cand != nil {
+		if !w.cand[idx] {
+			return nil
+		}
+	} else if w.covers == nil || !w.covers(idx) {
+		return nil
+	}
+	state := cowPending
+	if w.staged[idx] {
+		state = cowDone
+	}
+	e := &cutCOWEntry{state: state, ready: make(chan struct{}), slot: w.nextSlot}
+	w.nextSlot++
+	w.entries[idx] = e
+	return e
+}
+
+// versionAt is chunk idx's version at the barrier, read atomically with the
+// write path: the version a guest write's save recorded with the bytes it
+// saved, else the live version, read under w.mu so no writer can claim the
+// entry (and move the version) in between.
+func (w *cutCOWWindow) versionAt(idx uint64) uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if e := w.entries[idx]; e != nil {
+		e.mu.Lock()
+		state, v := e.state, e.version
+		e.mu.Unlock()
+		if state == cowSaving || state == cowSaved {
+			return v
+		}
+	}
+	return w.layer.chunkVersion(idx)
+}
+
+// narrow sets the window's final reach after the candidates are judged (and
+// versioned): the candidates, the staged ones a pre-copy holds, and the cut's
+// base HEAD for missing blocks. Entries already made stay as they are.
+func (w *cutCOWWindow) narrow(cand, staged map[uint64]bool, head map[uint64]chunkRef) {
+	w.mu.Lock()
+	w.cand, w.staged, w.head, w.covers = cand, staged, head, nil
+	w.mu.Unlock()
+}
+
 func (w *cutCOWWindow) finish(e *cutCOWEntry, state uint8) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -613,6 +673,18 @@ func (l *chunkLayerImpl) copyCOWEntry(w *cutCOWWindow, idx uint64) (capturedChun
 // Each worker owns one immutable image from local read through remote Put.
 // Once copied, its entry is done: guest writes need not wait for remote I/O.
 // The window remains installed for candidates not yet read by a worker.
+// endCOWWindow ends a window: abort, join its savers, and unpublish it.
+func (l *chunkLayerImpl) endCOWWindow(w *cutCOWWindow) {
+	w.abort(errCutCOWAborted)
+	w.join()
+	l.cowMu.Lock()
+	if l.cow == w {
+		l.cow = nil
+		l.cowActive.Store(nil)
+	}
+	l.cowMu.Unlock()
+}
+
 func (l *chunkLayerImpl) copyCOWWindow(ctx context.Context, w *cutCOWWindow, recent, versions map[uint64]uint64, head chunkHead) ([]capturedChunk, error) {
 	parent := ctx
 	abortStop := context.AfterFunc(parent, func() { w.abort(parent.Err()) })
@@ -621,25 +693,26 @@ func (l *chunkLayerImpl) copyCOWWindow(ctx context.Context, w *cutCOWWindow, rec
 	stop := context.AfterFunc(w.ctx, cancel)
 	defer stop()
 	defer cancel()
-	defer func() {
-		w.abort(errCutCOWAborted)
-		w.join()
-		l.cowMu.Lock()
-		if l.cow == w {
-			l.cow = nil
-			l.cowActive.Store(nil)
+	defer l.endCOWWindow(w)
+	// The copier's work: every covered chunk a pre-copy does not hold and no
+	// touch has finished. Outside the pause (writers are back), O(candidates).
+	indices := make(map[uint64]bool, len(w.cand))
+	w.mu.Lock()
+	for idx := range w.cand {
+		if w.staged[idx] {
+			continue
 		}
-		l.cowMu.Unlock()
-	}()
-	indices := make(map[uint64]bool, len(w.entries))
-	for idx, e := range w.entries {
-		e.mu.Lock()
-		done := e.state == cowDone
-		e.mu.Unlock()
-		if !done {
-			indices[idx] = true
+		if e := w.entries[idx]; e != nil {
+			e.mu.Lock()
+			done := e.state == cowDone
+			e.mu.Unlock()
+			if done {
+				continue
+			}
 		}
+		indices[idx] = true
 	}
+	w.mu.Unlock()
 	order := hotChunkKeys(indices, recent)
 	out, err := l.streamCutPayloads(ctx, order, head, false, func(ctx context.Context, idx uint64) (capturedChunk, error) {
 		c, ok, err := l.copyCOWEntry(w, idx)

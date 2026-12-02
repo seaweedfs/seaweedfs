@@ -257,13 +257,19 @@ func (s *chunkRecordShadow) hashed(c capturedChunk, current func() uint64, head 
 }
 
 // commit is E5 and E6: a HEAD names the chunk's captured hash. Skipped when
-// the chunk was written since its capture.
+// the chunk was written since its capture, and when the record does not hold
+// a hash for it (HU or HP): a cut that captured the chunk while its absence
+// stood sent no Hash, and on v1.0 its local bits can complete since (landed,
+// P to U, with no version change); the chunk stays a candidate.
 func (s *chunkRecordShadow) commit(c capturedChunk, current func() uint64) bool {
 	if c.idx >= s.rec.chunks {
 		return false
 	}
 	same := capturedAt(c.version, current)
-	_, ok, err := s.rec.ApplyIf(c.idx, chunkkernel.Commit, dash, &c.sum, same)
+	hashedAt := func(k chunkkernel.Kind) bool {
+		return (k == chunkkernel.HashUnpublished || k == chunkkernel.HashPublished) && same(k)
+	}
+	_, ok, err := s.rec.ApplyIf(c.idx, chunkkernel.Commit, dash, &c.sum, hashedAt)
 	if err != nil {
 		s.defect(c.idx, chunkkernel.Commit, err)
 	}
@@ -370,6 +376,13 @@ var errShadowMiss = errors.New("storage: chunk record shadow: an engine candidat
 // the misses and, when withExtra (tests: a full scan of the record, too
 // slow for a barrier), the record's extra candidates. Caller holds stMu.
 func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool, withExtra, proceeds bool) (miss, extra []uint64) {
+	return s.checkAfter(engine, skip, nil, withExtra, proceeds)
+}
+
+// checkAfter is check for candidates judged after the guest pause: after,
+// when set, names the chunks written since the barrier (the record already
+// counts those writes), which are no record extra of this cut.
+func (s *chunkRecordShadow) checkAfter(engine map[uint64]bool, skip, after func(uint64) bool, withExtra, proceeds bool) (miss, extra []uint64) {
 	s.rec.mu.Lock()
 	for idx := range engine {
 		if !isRecordCandidate(kindByCode[s.rec.kinds[idx]]) && !skip(idx) {
@@ -381,7 +394,7 @@ func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool
 		s.fullScans++
 		for idx, code := range s.rec.kinds {
 			k := kindByCode[code]
-			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) {
+			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) && (after == nil || !after(uint64(idx))) {
 				extra = append(extra, uint64(idx))
 			}
 		}

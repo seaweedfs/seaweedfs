@@ -55,6 +55,15 @@ jobs:
           # step can see which packages the PR touches.
           fetch-depth: 2
 
+      - name: Runner disk is NVMe
+        # A self-hosted runner whose work, temp or Go cache directory sits on a
+        # SATA system disk times the process-level tests out under disk load;
+        # this names the runner and stops the job before it starts.
+        if: runner.environment == 'self-hosted'
+        run: |
+          bash .github/scripts/require-nvme-test.sh
+          bash .github/scripts/require-nvme.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "${TMPDIR:-/tmp}" "${GOCACHE:-$HOME/.cache/go-build}"
+
       - name: Docs-only pull request
         id: scope
         if: matrix.suite == 'process' && github.event_name == 'pull_request'

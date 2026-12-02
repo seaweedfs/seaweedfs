@@ -61,13 +61,16 @@ type ChunkCutResponse struct {
 // mirrors storage.ChunkCutStats field for field (a test keeps the two in
 // step); every duration is in nanoseconds.
 type ChunkCutStatsBody struct {
-	SyncPhases       storage.SyncPhaseStats `json:"syncPhases"`
-	CandidateNs      int64                  `json:"candidateNs"`
-	WindowSetupNs    int64                  `json:"windowSetupNs"`
-	PublishPrepareNs int64                  `json:"publishPrepareNs"`
-	ManifestNs       int64                  `json:"manifestNs"`
-	CommitStateNs    int64                  `json:"commitStateNs"`
-	NonPayloadCopyNs int64                  `json:"nonPayloadCopyNs"`
+	SyncPhases        storage.SyncPhaseStats `json:"syncPhases"`
+	CandidateVisits   int64                  `json:"candidateVisits"`   // chunk indices the barrier's candidate step touched
+	PreSyncNs         int64                  `json:"preSyncNs"`         // the sync right before the barrier, outside the pause
+	PauseCandidateOps int64                  `json:"pauseCandidateOps"` // per-candidate operations done while the guest was paused
+	CandidateNs       int64                  `json:"candidateNs"`
+	WindowSetupNs     int64                  `json:"windowSetupNs"`
+	PublishPrepareNs  int64                  `json:"publishPrepareNs"`
+	ManifestNs        int64                  `json:"manifestNs"`
+	CommitStateNs     int64                  `json:"commitStateNs"`
+	NonPayloadCopyNs  int64                  `json:"nonPayloadCopyNs"`
 
 	PayloadNs          int64  `json:"payloadNs"`
 	COWWALReadAttempts uint64 `json:"cowWALReadAttempts"`
@@ -111,13 +114,16 @@ type ChunkCutStatsBody struct {
 
 func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 	return ChunkCutStatsBody{
-		SyncPhases:       s.SyncPhases,
-		CandidateNs:      s.CandidateNs,
-		WindowSetupNs:    s.WindowSetupNs,
-		PublishPrepareNs: s.PublishPrepareNs,
-		ManifestNs:       s.ManifestNs,
-		CommitStateNs:    s.CommitStateNs,
-		NonPayloadCopyNs: s.NonPayloadCopyNs,
+		SyncPhases:        s.SyncPhases,
+		CandidateVisits:   s.CandidateVisits,
+		PreSyncNs:         s.PreSyncNs,
+		PauseCandidateOps: s.PauseCandidateOps,
+		CandidateNs:       s.CandidateNs,
+		WindowSetupNs:     s.WindowSetupNs,
+		PublishPrepareNs:  s.PublishPrepareNs,
+		ManifestNs:        s.ManifestNs,
+		CommitStateNs:     s.CommitStateNs,
+		NonPayloadCopyNs:  s.NonPayloadCopyNs,
 
 		PayloadNs:             s.PayloadNs,
 		COWWALReadAttempts:    s.COWWALReadAttempts,
