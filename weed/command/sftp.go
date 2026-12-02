@@ -84,6 +84,9 @@ func init() {
 	sftpOptionsStandalone.stdio = cmdSftp.Flag.Bool("stdio", false, "serve one SFTP session on stdin/stdout for the current OS user, as an OpenSSH Subsystem: sshd authenticates, the SSH options are ignored. With -userStoreFile the user must be in it and its home and permissions apply, and must be able to read it (keep passwords and keys out of that store); without, the session can reach the whole filer")
 }
 
+// stdioFilerWait bounds how long a -stdio session waits for the filer.
+const stdioFilerWait = 30 * time.Second
+
 // runSftp is the command entry point.
 func runSftp(cmd *Command, args []string) bool {
 	sftpOptionsStandalone.resolvePaths()
@@ -142,6 +145,10 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	var digest string
 
 	// Connect to the filer service and try to retrieve basic configuration.
+	// The listener waits for the filer; a -stdio session is one login, so it
+	// gives up instead of holding the process for the whole outage.
+	stdio := sftpOpt.stdio != nil && *sftpOpt.stdio
+	giveUpAt := time.Now().Add(stdioFilerWait)
 	for {
 		err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
@@ -156,6 +163,11 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			return nil
 		})
 		if err != nil {
+			if stdio && time.Now().After(giveUpAt) {
+				glog.Errorf("sftp -stdio: filer %s unreachable: %v", filerAddress.ToGrpcAddress(), err)
+				SetCommandExitStatus(1)
+				return true
+			}
 			glog.V(0).Infof("Waiting to connect to filer %s grpc address %s...", *sftpOpt.filer, filerAddress.ToGrpcAddress())
 			time.Sleep(time.Second)
 		} else {
@@ -165,7 +177,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	}
 	adoptFilerDigest(*sftpOpt.filer, digest)
 
-	if sftpOpt.stdio != nil && *sftpOpt.stdio {
+	if stdio {
 		if err := sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
 			GrpcDialOption:           grpcDialOption,
 			DataCenter:               *sftpOpt.dataCenter,
