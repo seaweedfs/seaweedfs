@@ -301,7 +301,7 @@ func (c *nvmeInitiator) tryRead(lba uint64, n int) ([]byte, error) {
 				return nil, fmt.Errorf("nvme Read response: %w", err)
 			}
 			if resp.Status != 0 {
-				return nil, fmt.Errorf("nvme Read status 0x%04x", resp.Status)
+				return nil, &nvmeStatusError{op: "Read", status: resp.Status}
 			}
 			break
 		}
