@@ -507,9 +507,10 @@ var handoffPorts struct {
 }
 
 // handoffAddress returns a free loopback address in 10000-19999: below the
-// kernel's ephemeral range (32768 and up on Linux), where an outgoing
-// connection can take a port while a restarted daemon waits to bind it
-// again, and below the 20000-49999 range startWorkspaceWeed draws from.
+// kernel's ephemeral range (32768 and up on Linux; the range is cut at the
+// host's own ephemeral low end when that is lower: handoffRange), where an
+// outgoing connection can take a port while a restarted daemon waits to bind
+// it again, and below the 20000-49999 range startWorkspaceWeed draws from.
 func handoffAddress(t *testing.T) string {
 	t.Helper()
 	handoffPorts.Lock()
@@ -517,8 +518,13 @@ func handoffAddress(t *testing.T) string {
 	if handoffPorts.used == nil {
 		handoffPorts.used = map[int]bool{}
 	}
+	eph, _ := ephemeralPorts()
+	rlo, rhi, ok := handoffRange(eph)
+	if !ok {
+		t.Fatalf("no handoff port range below this host's ephemeral range (from %d)", eph)
+	}
 	for i := 0; i < 500; i++ {
-		lo, hi := testPortSpan(10000, 20000)
+		lo, hi := testPortSpan(rlo, rhi)
 		p := lo + rand.Intn(hi-lo)
 		if handoffPorts.used[p] || !claimHostPort(p) {
 			continue

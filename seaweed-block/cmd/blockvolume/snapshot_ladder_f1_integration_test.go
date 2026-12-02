@@ -260,13 +260,68 @@ func f1StartEnv(t *testing.T, cfg f1Config) (*handoffEnv, *daemon) {
 
 // f1Up starts the blockvolume of key and waits for its volume to be primary
 // and its frontend ready.
+//
+// A harness-chosen port can be taken between handoffAddress's free check and
+// the holder's bind. When the holder exits before adopting with "address
+// already in use", its four ports are drawn again and it starts once more
+// (startWithBindRetry). v1's ports are the harness's own and named in the
+// cluster spec, so v1 is not retried.
 func f1Up(t *testing.T, env *handoffEnv, key string) *daemon {
 	t.Helper()
+	var d *daemon
+	start := func() error {
+		b := env.hosts[key]
+		d = env.h.start(t, "blockvolume-"+key, env.h.volume, env.volArgsFor(b)...)
+		return f1WaitAdopted(d, 60*time.Second, fmt.Sprintf("blockvolume: volume %s adopted as PRIMARY at %s@", b.volume, b.replica))
+	}
+	fresh := func() {
+		b := env.hosts[key]
+		b.data, b.ctrl, b.status, b.nvme = handoffAddress(t), handoffAddress(t), handoffAddress(t), handoffAddress(t)
+		env.hosts[key] = b
+	}
+	var retried bool
+	var err error
+	if key == "v1" {
+		err = start()
+	} else {
+		retried, err = startWithBindRetry(start, fresh)
+	}
+	if retried {
+		t.Logf("%s: a harness-chosen port was taken before the holder bound it; started again on new ports", key)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := env.hosts[key]
-	d := env.h.start(t, "blockvolume-"+key, env.h.volume, env.volArgsFor(b)...)
-	d.waitLog(t, 60*time.Second, fmt.Sprintf("blockvolume: volume %s adopted as PRIMARY at %s@", b.volume, b.replica))
 	poll(t, 60*time.Second, key+" never reported its frontend ready", func() bool { return volumeFrontendReady(b.status, b.volume) })
 	return d
+}
+
+// f1WaitAdopted waits until d logs s. A holder that exits first because a
+// listener's port was taken answers errBindTaken (wrapped, with its log's
+// end); any other exit or the bound answers an error naming it.
+func f1WaitAdopted(d *daemon, timeout time.Duration, s string) error {
+	end := time.Now().Add(timeout)
+	for {
+		if d.line(s) != "" {
+			return nil
+		}
+		select {
+		case <-d.done:
+			if d.line(s) != "" {
+				return nil
+			}
+			if d.line("address already in use") != "" {
+				return fmt.Errorf("%s exited (%v) before logging %q: %w; its log ends:\n%s", d.name, d.err, s, errBindTaken, d.tail(40))
+			}
+			return fmt.Errorf("%s exited (%v) before logging %q; its log ends:\n%s", d.name, d.err, s, d.tail(40))
+		default:
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("%s did not log %q within %s; its log ends:\n%s", d.name, s, timeout, d.tail(40))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // f1StartSources starts the N source volumes.
