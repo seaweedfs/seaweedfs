@@ -158,8 +158,8 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 			return stream.Send(response)
 		}
 
-		if dataMessage.Ctrl != nil {
-			// a close marker is acked, not logged: every message before it on this stream is acked already
+		if dataMessage.Ctrl != nil && len(dataMessage.Key) == 0 && len(dataMessage.Value) == 0 {
+			// a bare close marker is acked, not logged: every message before it on this stream is acked already
 			if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: dataMessage.TsNs}); err != nil {
 				return fmt.Errorf("failed to send ack: %v", err)
 			}

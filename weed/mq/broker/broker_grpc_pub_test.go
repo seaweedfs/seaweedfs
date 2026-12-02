@@ -35,7 +35,8 @@ func (s *publishStream) Send(resp *mq_pb.PublishMessageResponse) error {
 }
 
 // A publisher's close marker is acked but takes no offset and is not logged,
-// so a log holds only messages.
+// so a log holds only messages. A message that carries a Ctrl along with a
+// key or value is a message, and is stored at its offset as before.
 func TestCloseMarkerIsAckedNotLogged(t *testing.T) {
 	_, b := newBalancer(t, "127.0.0.1:17777")
 	b.localTopicManager = topic.NewLocalTopicManager()
@@ -50,6 +51,7 @@ func TestCloseMarkerIsAckedNotLogged(t *testing.T) {
 		{Message: &mq_pb.PublishMessageRequest_Data{Data: &mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: ts}}},
 		{Message: &mq_pb.PublishMessageRequest_Data{Data: &mq_pb.DataMessage{TsNs: ts + 1, Ctrl: &mq_pb.ControlMessage{IsClose: true, PublisherName: "p"}}}},
 		{Message: &mq_pb.PublishMessageRequest_Data{Data: &mq_pb.DataMessage{Key: []byte("k"), Value: []byte("after"), TsNs: ts + 2}}},
+		{Message: &mq_pb.PublishMessageRequest_Data{Data: &mq_pb.DataMessage{Value: []byte("payload"), TsNs: ts + 3, Ctrl: &mq_pb.ControlMessage{PublisherName: "p"}}}},
 	}}
 	lp, err := b.GetOrGenerateLocalPartition(fenceTestTopic, topic.FromPbPartition(partition))
 	if err != nil || lp == nil {
@@ -68,13 +70,13 @@ func TestCloseMarkerIsAckedNotLogged(t *testing.T) {
 			acks[r.AckTsNs] = r.AssignedOffset
 		}
 	}
-	if len(acks) != 3 {
+	if len(acks) != 4 {
 		t.Fatalf("acks %v, want one per message and one for the marker", acks)
 	}
-	if acks[ts] != 0 || acks[ts+2] != 1 {
-		t.Fatalf("offsets %v: the marker took an offset", acks)
+	if acks[ts] != 0 || acks[ts+2] != 1 || acks[ts+3] != 2 {
+		t.Fatalf("offsets %v: want 0, 1 and 2 for the messages and none for the marker", acks)
 	}
-	if hwm := lp.LogBuffer.GetHighWaterMark(); hwm != 2 {
-		t.Fatalf("log holds offsets up to %d, want the two messages", hwm)
+	if hwm := lp.LogBuffer.GetHighWaterMark(); hwm != 3 {
+		t.Fatalf("log holds offsets up to %d, want the three messages", hwm)
 	}
 }
