@@ -11,11 +11,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strconv"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/pgxutil"
 )
 
 func init() {
@@ -78,54 +78,26 @@ func (store *PostgresStore) initialize(createTable, upsertQuery string, enableUp
 	}
 	store.SqlGenerator = gen
 
-	// pgx-optimized connection string with better timeouts and connection handling
-	sqlUrl := "connect_timeout=30"
-
-	if hostname != "" {
-		sqlUrl += " host=" + hostname
-	}
-	if port != 0 {
-		sqlUrl += " port=" + strconv.Itoa(port)
-	}
-
-	// SSL configuration - pgx provides better SSL support than lib/pq
-	if sslmode != "" {
-		sqlUrl += " sslmode=" + sslmode
-	}
-	if sslcert != "" {
-		sqlUrl += " sslcert=" + sslcert
-	}
-	if sslkey != "" {
-		sqlUrl += " sslkey=" + sslkey
-	}
-	if sslrootcert != "" {
-		sqlUrl += " sslrootcert=" + sslrootcert
-	}
-	if sslcrl != "" {
-		sqlUrl += " sslcrl=" + sslcrl
-	}
-	if user != "" {
-		sqlUrl += " user=" + user
-	}
-	adaptedSqlUrl := sqlUrl
-	if password != "" {
-		sqlUrl += " password=" + password
-		adaptedSqlUrl += " password=ADAPTED"
-	}
-	if database != "" {
-		sqlUrl += " dbname=" + database
-		adaptedSqlUrl += " dbname=" + database
-	}
-	if schema != "" && !pgbouncerCompatible {
-		sqlUrl += " search_path=" + schema
-		adaptedSqlUrl += " search_path=" + schema
-	}
-	db, openErr := OpenPGXDB(sqlUrl, adaptedSqlUrl, pgbouncerCompatible, maxIdle, maxOpen, maxLifetimeSeconds)
+	sqlUrl, adaptedSqlUrl := pgxutil.BuildDSN(pgxutil.DSNOptions{
+		Hostname:            hostname,
+		Port:                port,
+		User:                user,
+		Password:            password,
+		Database:            database,
+		Schema:              schema,
+		SSLMode:             sslmode,
+		SSLCert:             sslcert,
+		SSLKey:              sslkey,
+		SSLRootCert:         sslrootcert,
+		SSLCRL:              sslcrl,
+		PgBouncerCompatible: pgbouncerCompatible,
+	})
+	db, openErr := pgxutil.OpenDB(sqlUrl, adaptedSqlUrl, pgbouncerCompatible, maxIdle, maxOpen, maxLifetimeSeconds)
 	if openErr != nil {
 		return openErr
 	}
 	if err = store.UseConnectionPools(db, func() (*sql.DB, error) {
-		return OpenPGXDB(sqlUrl, adaptedSqlUrl, pgbouncerCompatible, maxIdle, maxOpen, maxLifetimeSeconds)
+		return pgxutil.OpenDB(sqlUrl, adaptedSqlUrl, pgbouncerCompatible, maxIdle, maxOpen, maxLifetimeSeconds)
 	}, maxIdle, maxOpen, maxLifetimeSeconds); err != nil {
 		return err
 	}
