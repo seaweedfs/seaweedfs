@@ -1671,18 +1671,16 @@ func (s3a *S3ApiServer) copySingleChunk(chunk *filer_pb.FileChunk, dstPath strin
 		return nil, err
 	}
 
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
-		return nil, err
-	}
-
 	// Stream the chunk through io.Pipe when no in-transit transformation is
 	// required; this holds only ~32 KiB per copy in flight, vs. the
 	// chunk-sized buffers the buffered path needs. isFullChunk=true asks
 	// the source volume for compressed bytes, so a gzipped chunk is
 	// forwarded to the destination without anyone having to decompress.
 	if canStreamCopyChunk(chunk) {
-		if err := s3a.streamCopyChunkRange(context.Background(), srcUrls, fileId, 0, int64(chunk.Size), true /*isFullChunk*/, assignResult, nil, dstPath); err != nil {
+		// The stream cannot be replayed: another volume gets the source read again.
+		if err := s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, chunk.Size, func(target *filer_pb.AssignVolumeResponse) error {
+			return s3a.streamCopyChunkRange(context.Background(), srcUrls, fileId, 0, int64(chunk.Size), true /*isFullChunk*/, target, nil, dstPath)
+		}); err != nil {
 			return nil, fmt.Errorf("stream chunk: %w", err)
 		}
 		return dstChunk, nil
@@ -1695,7 +1693,9 @@ func (s3a *S3ApiServer) copySingleChunk(chunk *filer_pb.FileChunk, dstPath strin
 		return nil, fmt.Errorf("download chunk data: %w", err)
 	}
 
-	if err := s3a.uploadChunkData(chunkData, assignResult, chunk.IsCompressed, copiedChunkContentLocation(chunk, dstPath)); err != nil {
+	if err := s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, chunk.Size, func(target *filer_pb.AssignVolumeResponse) error {
+		return s3a.uploadChunkData(chunkData, target, chunk.IsCompressed, copiedChunkContentLocation(chunk, dstPath))
+	}); err != nil {
 		return nil, fmt.Errorf("upload chunk data: %w", err)
 	}
 
@@ -1711,11 +1711,6 @@ func (s3a *S3ApiServer) copySingleChunkForRange(originalChunk, rangeChunk *filer
 	fileId := originalChunk.GetFileIdString()
 	assignResult, srcUrls, err := s3a.prepareChunkCopy(fileId, dstPath, rangeChunk.Size)
 	if err != nil {
-		return nil, err
-	}
-
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
 		return nil, err
 	}
 
@@ -1740,10 +1735,13 @@ func (s3a *S3ApiServer) copySingleChunkForRange(originalChunk, rangeChunk *filer
 		// A partial range stores different bytes than the source chunk, so
 		// its ETag has to be recomputed; a whole-chunk copy reuses it.
 		var digest hash.Hash
-		if !isFullChunk {
-			digest = util.NewMd5()
-		}
-		if err := s3a.streamCopyChunkRange(context.Background(), srcUrls, fileId, offsetInChunk, int64(rangeChunk.Size), isFullChunk, assignResult, digest, dstPath); err != nil {
+		if err := s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, rangeChunk.Size, func(target *filer_pb.AssignVolumeResponse) error {
+			// another volume gets the range read again, into a fresh digest
+			if !isFullChunk {
+				digest = util.NewMd5()
+			}
+			return s3a.streamCopyChunkRange(context.Background(), srcUrls, fileId, offsetInChunk, int64(rangeChunk.Size), isFullChunk, target, digest, dstPath)
+		}); err != nil {
 			return nil, fmt.Errorf("stream chunk range: %w", err)
 		}
 		if digest != nil {
@@ -1762,7 +1760,9 @@ func (s3a *S3ApiServer) copySingleChunkForRange(originalChunk, rangeChunk *filer
 		return nil, fmt.Errorf("download chunk range data: %w", err)
 	}
 
-	if err := s3a.uploadChunkData(chunkData, assignResult, originalChunk.IsCompressed, copiedChunkContentLocation(originalChunk, dstPath)); err != nil {
+	if err := s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, rangeChunk.Size, func(target *filer_pb.AssignVolumeResponse) error {
+		return s3a.uploadChunkData(chunkData, target, originalChunk.IsCompressed, copiedChunkContentLocation(originalChunk, dstPath))
+	}); err != nil {
 		return nil, fmt.Errorf("upload chunk range data: %w", err)
 	}
 
@@ -2178,7 +2178,7 @@ func (s3a *S3ApiServer) uploadChunkData(chunkData []byte, assignResult *filer_pb
 	}
 	_, err = uploader.UploadData(context.Background(), chunkData, uploadOption)
 	if err != nil {
-		return fmt.Errorf("upload chunk: %w", err)
+		return &copyUploadError{fromUploader: true, err: fmt.Errorf("upload chunk: %w", err)}
 	}
 
 	return nil
@@ -2204,7 +2204,7 @@ func (s3a *S3ApiServer) uploadTransformedChunkData(chunkData []byte, assignResul
 	}
 	uploadResult, err := uploader.UploadData(context.Background(), chunkData, uploadOption)
 	if err != nil {
-		return nil, fmt.Errorf("upload transformed chunk: %w", err)
+		return nil, &copyUploadError{fromUploader: true, err: fmt.Errorf("upload transformed chunk: %w", err)}
 	}
 	return uploadResult, nil
 }
@@ -2486,11 +2486,6 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 		return nil, err
 	}
 
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
-		return nil, err
-	}
-
 	// Download encrypted chunk data
 	encryptedData, err := s3a.downloadChunkData(srcUrls, fileId, 0, int64(chunk.Size), chunk.CipherKey)
 	if err != nil {
@@ -2562,7 +2557,11 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 	}
 
 	// Upload the final data
-	uploadResult, err := s3a.uploadTransformedChunkData(finalData, assignResult, dstPath)
+	var uploadResult *operation.UploadResult
+	err = s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, uint64(len(finalData)), func(target *filer_pb.AssignVolumeResponse) (uploadErr error) {
+		uploadResult, uploadErr = s3a.uploadTransformedChunkData(finalData, target, dstPath)
+		return uploadErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("upload chunk data: %w", err)
 	}
@@ -2589,11 +2588,6 @@ func (s3a *S3ApiServer) copyMultipartSSECChunk(chunk *filer_pb.FileChunk, copySo
 	fileId := chunk.GetFileIdString()
 	assignResult, srcUrls, err := s3a.prepareChunkCopy(fileId, dstPath, chunk.Size)
 	if err != nil {
-		return nil, nil, err
-	}
-
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
 		return nil, nil, err
 	}
 
@@ -2701,7 +2695,11 @@ func (s3a *S3ApiServer) copyMultipartSSECChunk(chunk *filer_pb.FileChunk, copySo
 	}
 
 	// Upload the final data
-	uploadResult, err := s3a.uploadTransformedChunkData(finalData, assignResult, dstPath)
+	var uploadResult *operation.UploadResult
+	err = s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, uint64(len(finalData)), func(target *filer_pb.AssignVolumeResponse) (uploadErr error) {
+		uploadResult, uploadErr = s3a.uploadTransformedChunkData(finalData, target, dstPath)
+		return uploadErr
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("upload chunk data: %w", err)
 	}
@@ -2899,11 +2897,6 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 	fileId := chunk.GetFileIdString()
 	assignResult, srcUrls, err := s3a.prepareChunkCopy(fileId, dstPath, chunk.Size)
 	if err != nil {
-		return nil, err
-	}
-
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
 		return nil, err
 	}
 
@@ -3106,7 +3099,11 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 	// For unencrypted destination, finalData remains as decrypted plaintext
 
 	// Upload the final data
-	uploadResult, err := s3a.uploadTransformedChunkData(finalData, assignResult, dstPath)
+	var uploadResult *operation.UploadResult
+	err = s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, uint64(len(finalData)), func(target *filer_pb.AssignVolumeResponse) (uploadErr error) {
+		uploadResult, uploadErr = s3a.uploadTransformedChunkData(finalData, target, dstPath)
+		return uploadErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("upload chunk data: %w", err)
 	}
@@ -3238,11 +3235,6 @@ func (s3a *S3ApiServer) copyChunkWithReencryption(chunk *filer_pb.FileChunk, cop
 		return nil, err
 	}
 
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
-		return nil, err
-	}
-
 	// Download encrypted chunk data
 	encryptedData, err := s3a.downloadChunkData(srcUrls, fileId, 0, int64(chunk.Size), chunk.CipherKey)
 	if err != nil {
@@ -3310,7 +3302,11 @@ func (s3a *S3ApiServer) copyChunkWithReencryption(chunk *filer_pb.FileChunk, cop
 	}
 
 	// Upload the processed data
-	uploadResult, err := s3a.uploadTransformedChunkData(finalData, assignResult, dstPath)
+	var uploadResult *operation.UploadResult
+	err = s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, uint64(len(finalData)), func(target *filer_pb.AssignVolumeResponse) (uploadErr error) {
+		uploadResult, uploadErr = s3a.uploadTransformedChunkData(finalData, target, dstPath)
+		return uploadErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("upload processed chunk data: %w", err)
 	}
@@ -3584,11 +3580,6 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 		return nil, err
 	}
 
-	// Set file ID on destination chunk
-	if err := s3a.setChunkFileId(dstChunk, assignResult); err != nil {
-		return nil, err
-	}
-
 	// Download chunk data
 	chunkData, err := s3a.downloadChunkData(srcUrls, fileId, 0, int64(chunk.Size), chunk.CipherKey)
 	if err != nil {
@@ -3681,7 +3672,11 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 	}
 
 	// Upload the processed data
-	uploadResult, err := s3a.uploadTransformedChunkData(finalData, assignResult, dstPath)
+	var uploadResult *operation.UploadResult
+	err = s3a.uploadCopiedChunk(dstChunk, assignResult, dstPath, uint64(len(finalData)), func(target *filer_pb.AssignVolumeResponse) (uploadErr error) {
+		uploadResult, uploadErr = s3a.uploadTransformedChunkData(finalData, target, dstPath)
+		return uploadErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("upload processed chunk data: %w", err)
 	}
