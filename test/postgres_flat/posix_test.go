@@ -33,7 +33,7 @@ func (c *cluster) mount(name string) string {
 	cacheDir := filepath.Join(c.baseDir, name+"-cache")
 	require.NoError(c.t, os.MkdirAll(dir, 0o755))
 	require.NoError(c.t, os.MkdirAll(cacheDir, 0o755))
-	cmd := c.start(name, "mount", "-filer="+c.filerAddr, "-dir="+dir, "-filer.path=/", "-cacheDir="+cacheDir, "-allowOthers=false")
+	done := c.start(name, "mount", "-filer="+c.filerAddr, "-dir="+dir, "-filer.path=/", "-cacheDir="+cacheDir, "-allowOthers=false")
 	c.t.Cleanup(func() {
 		_ = exec.Command("fusermount3", "-u", dir).Run()
 		_ = exec.Command("fusermount", "-u", dir).Run()
@@ -51,7 +51,7 @@ func (c *cluster) mount(name string) string {
 				return dir
 			}
 		}
-		if cmd.ProcessState != nil || time.Now().After(deadline) {
+		if exited(done) || time.Now().After(deadline) {
 			c.t.Fatalf("mount %s not ready:\n%s", name, c.logTail(name))
 		}
 		time.Sleep(200 * time.Millisecond)

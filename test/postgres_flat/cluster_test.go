@@ -40,7 +40,6 @@ type cluster struct {
 	filerAddr  string
 	s3Endpoint string
 	db         *sql.DB
-	mini       *exec.Cmd
 }
 
 func startCluster(t *testing.T) *cluster {
@@ -87,7 +86,7 @@ func startCluster(t *testing.T) *cluster {
 		"-webdav=false",
 		"-admin.ui=false",
 	}, testutil.MiniAdminArgs(ports[4])...)
-	c.mini = c.start("mini", args...)
+	mini := c.start("mini", args...)
 
 	client := c.s3Client()
 	deadline := time.Now().Add(testutil.SeaweedMiniStartupTimeout)
@@ -98,7 +97,7 @@ func startCluster(t *testing.T) *cluster {
 		if err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
+		if exited(mini) || time.Now().After(deadline) {
 			t.Fatalf("s3 not ready: %v\n%s", err, c.logTail("mini"))
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -120,7 +119,8 @@ sslmode = "disable"
 }
 
 // start runs a weed command until the test ends, logging to <baseDir>/<name>.log.
-func (c *cluster) start(name string, args ...string) *exec.Cmd {
+// The returned channel is closed once the command exits.
+func (c *cluster) start(name string, args ...string) <-chan struct{} {
 	log, err := os.Create(filepath.Join(c.baseDir, name+".log"))
 	require.NoError(c.t, err)
 	cmd := exec.Command(c.weedBinary, args...)
@@ -128,31 +128,40 @@ func (c *cluster) start(name string, args ...string) *exec.Cmd {
 	cmd.Stdout = log
 	cmd.Stderr = log
 	require.NoError(c.t, cmd.Start())
-	c.t.Cleanup(func() {
-		stop(cmd)
-		log.Close()
-		if c.t.Failed() {
-			c.t.Logf("%s log tail:\n%s", name, c.logTail(name))
-		}
-	})
-	return cmd
-}
-
-func stop(cmd *exec.Cmd) {
-	if cmd.ProcessState != nil {
-		return
-	}
-	_ = cmd.Process.Signal(os.Interrupt)
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(done)
 	}()
+	c.t.Cleanup(func() {
+		stop(cmd, done)
+		log.Close()
+		if c.t.Failed() {
+			c.t.Logf("%s log tail:\n%s", name, c.logTail(name))
+		}
+	})
+	return done
+}
+
+func stop(cmd *exec.Cmd, done <-chan struct{}) {
+	if exited(done) {
+		return
+	}
+	_ = cmd.Process.Signal(os.Interrupt)
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		_ = cmd.Process.Kill()
 		<-done
+	}
+}
+
+func exited(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
 	}
 }
 
