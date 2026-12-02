@@ -419,14 +419,14 @@ func primitiveAppender(t iceberg.Type, b array.Builder) (valueAppender, error) {
 			return mismatch(v)
 		}, nil
 	case iceberg.DecimalType:
-		scale := t.(iceberg.DecimalType).Scale()
+		decimalType := t.(iceberg.DecimalType)
 		db := b.(*array.Decimal128Builder)
 		return func(v *schema_pb.Value) (func(), error) {
 			k, ok := v.Kind.(*schema_pb.Value_DecimalValue)
 			if !ok {
 				return mismatch(v)
 			}
-			n, err := rescaleDecimal(k.DecimalValue, scale)
+			n, err := rescaleDecimal(k.DecimalValue, decimalType.Precision(), decimalType.Scale())
 			if err != nil {
 				return nil, err
 			}
@@ -437,8 +437,9 @@ func primitiveAppender(t iceberg.Type, b array.Builder) (valueAppender, error) {
 }
 
 // rescaleDecimal reads a DecimalValue the way the rest of MQ does, its bytes
-// a big-endian magnitude at its own scale, and moves it to the column's scale.
-func rescaleDecimal(d *schema_pb.DecimalValue, scale int) (decimal128.Num, error) {
+// a big-endian magnitude at its own scale, and moves it to the column's
+// precision and scale.
+func rescaleDecimal(d *schema_pb.DecimalValue, precision, scale int) (decimal128.Num, error) {
 	n := new(big.Int).SetBytes(d.GetValue())
 	switch shift := scale - int(d.GetScale()); {
 	case shift > 0:
@@ -450,8 +451,8 @@ func rescaleDecimal(d *schema_pb.DecimalValue, scale int) (decimal128.Num, error
 		}
 		n.Quo(n, divisor)
 	}
-	if n.BitLen() > 127 {
-		return decimal128.Num{}, fmt.Errorf("decimal does not fit 128 bits")
+	if n.CmpAbs(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(precision)), nil)) >= 0 {
+		return decimal128.Num{}, fmt.Errorf("decimal has more than %d digits at scale %d", precision, scale)
 	}
 	return decimal128.FromBigInt(n), nil
 }

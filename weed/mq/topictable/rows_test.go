@@ -253,3 +253,32 @@ func TestRowsOfARecordReadBackFromCompactedParquet(t *testing.T) {
 		t.Fatal("a decoded record kept its raw bytes in _value")
 	}
 }
+
+func TestRowsKeepADecimalPastTheColumnsPrecisionRaw(t *testing.T) {
+	rows, err := NewRows(mustSchema(t, &schema_pb.RecordType{Fields: []*schema_pb.Field{scalarField("d", schema_pb.ScalarType_DECIMAL, false)}}), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+	// at the column's scale 18, 10^20-1 fills all 38 digits, and 10^20 fits 128 bits but not decimal(38,18)
+	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(DecimalPrecision-DecimalScale), nil)
+	for i, v := range []*big.Int{new(big.Int).Sub(limit, big.NewInt(1)), limit} {
+		if err := rows.Append("p", recordEntry(t, int64(i), 1, "k", map[string]*schema_pb.Value{
+			"d": {Kind: &schema_pb.Value_DecimalValue{DecimalValue: &schema_pb.DecimalValue{Value: v.Bytes(), Scale: 0}}},
+		})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := rows.WriteParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := readBack(t, data)
+	d, values := column(t, tbl, "d"), column(t, tbl, ValueColumn)
+	if d.IsNull(0) || !values.IsNull(0) {
+		t.Fatalf("38 digits: d null=%v _value null=%v, want decoded", d.IsNull(0), values.IsNull(0))
+	}
+	if !d.IsNull(1) || values.IsNull(1) {
+		t.Fatalf("39 digits: d null=%v _value null=%v, want raw", d.IsNull(1), values.IsNull(1))
+	}
+}
