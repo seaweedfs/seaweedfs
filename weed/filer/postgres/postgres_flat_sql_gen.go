@@ -7,13 +7,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
 )
 
-// SqlGenPostgresFlat keys each row by its full path. The (directory, name)
-// unique constraint is the index directory listings read.
+// SqlGenPostgresFlat keys each row by its full path, the only index. A
+// directory listing reads the directory's path range.
 type SqlGenPostgresFlat struct {
 	SqlGenPostgres
 }
 
-const DefaultFlatCreateTableQuery = `CREATE TABLE IF NOT EXISTS "%s" (path TEXT COLLATE "C" PRIMARY KEY, directory TEXT COLLATE "C" NOT NULL, name TEXT COLLATE "C" NOT NULL, meta bytea, UNIQUE (directory, name))`
+const DefaultFlatCreateTableQuery = `CREATE TABLE IF NOT EXISTS "%s" (path TEXT COLLATE "C" PRIMARY KEY, directory TEXT COLLATE "C" NOT NULL, name TEXT COLLATE "C" NOT NULL, meta bytea)`
 
 // DefaultFlatUpsertQuery takes $1 path, $2 directory, $3 name and $4 meta.
 const DefaultFlatUpsertQuery = `INSERT INTO "%s" (path,directory,name,meta) VALUES($1,$2,$3,$4) ON CONFLICT (path) DO UPDATE SET meta=EXCLUDED.meta`

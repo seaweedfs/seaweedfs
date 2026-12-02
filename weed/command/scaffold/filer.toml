@@ -210,8 +210,7 @@ createTable = """
     path      TEXT COLLATE "C" PRIMARY KEY,
     directory TEXT COLLATE "C" NOT NULL,
     name      TEXT COLLATE "C" NOT NULL,
-    meta      bytea,
-    UNIQUE (directory, name)
+    meta      bytea
   );
 """
 hostname = "localhost"

@@ -133,7 +133,7 @@ func TestRefusesAMissingTableWithoutDDL(t *testing.T) {
 
 func TestLocalePathColumnListsInByteOrder(t *testing.T) {
 	store := &PostgresFlatStore{}
-	createTable := `CREATE TABLE IF NOT EXISTS "%s" (path TEXT PRIMARY KEY, directory TEXT COLLATE "C" NOT NULL, name TEXT COLLATE "C" NOT NULL, meta bytea, UNIQUE (directory, name))`
+	createTable := `CREATE TABLE IF NOT EXISTS "%s" (path TEXT PRIMARY KEY, directory TEXT COLLATE "C" NOT NULL, name TEXT COLLATE "C" NOT NULL, meta bytea)`
 	conn := postgres.Connection{DSNOptions: store_test.NewPostgresTestDatabase(t), MaxIdle: 10, MaxLifetimeSeconds: 60}
 	if err := store.initialize(createTable, "", true, conn); err != nil {
 		t.Fatal(err)
@@ -252,6 +252,20 @@ func TestDeleteFolderChildrenKeepsTheRestOfTheRange(t *testing.T) {
 		_, err := store.FindEntry(ctx, util.FullPath(p))
 		if kept := p == "/a/y/z"; kept != (err == nil) {
 			t.Errorf("%s: kept %v, find error %v", p, kept, err)
+		}
+	}
+}
+
+func TestTableHasOnlyThePathIndex(t *testing.T) {
+	store := newTestStore(t, store_test.NewPostgresTestDatabase(t))
+	store.OnBucketCreation("bkt")
+	if err := store.InsertEntry(context.Background(), &filer.Entry{FullPath: "/buckets/bkt/k"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{abstract_sql.DEFAULT_TABLE, "bkt"} {
+		var indexes int
+		if err := store.DB.QueryRow(`SELECT count(*) FROM pg_index WHERE indrelid = to_regclass($1)`, table).Scan(&indexes); err != nil || indexes != 1 {
+			t.Fatalf("%s has %d indexes, %v", table, indexes, err)
 		}
 	}
 }
