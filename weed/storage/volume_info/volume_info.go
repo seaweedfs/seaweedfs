@@ -52,12 +52,21 @@ func MaybeLoadVolumeInfo(fileName string) (volumeInfo *volume_server_pb.VolumeIn
 	glog.V(1).Infof("maybeLoadVolumeInfo Unmarshal volume info %v", fileName)
 	if err = jsonpb.Unmarshal(fileData, volumeInfo); err != nil {
 		if oldVersionErr := tryOldVersionVolumeInfo(fileData, volumeInfo); oldVersionErr != nil {
-			glog.Warningf("unmarshal error: %v oldFormat: %v", err, oldVersionErr)
-			err = fmt.Errorf("unmarshal error: %w oldFormat: %v", err, oldVersionErr)
-			return
-		} else {
-			err = nil
+			// A later version writes fields this one does not know. The fields
+			// it does know still say how to serve the volume (a read-only mark,
+			// where a tiered volume's data is), so they are not dropped with
+			// the rest. The old format is tried first: read this way it would
+			// lose its DestroyTime.
+			known := &volume_server_pb.VolumeInfo{}
+			if knownErr := (jsonpb.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(fileData, known); knownErr != nil {
+				glog.Warningf("unmarshal error: %v oldFormat: %v", err, oldVersionErr)
+				err = fmt.Errorf("unmarshal error: %w oldFormat: %v", err, oldVersionErr)
+				return
+			}
+			glog.Warningf("%s has fields this version does not know, reading the others: %v", fileName, err)
+			volumeInfo = known
 		}
+		err = nil
 	}
 
 	if len(volumeInfo.GetFiles()) == 0 {
