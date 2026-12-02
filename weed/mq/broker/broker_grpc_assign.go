@@ -39,6 +39,10 @@ func (b *MessageQueueBroker) AssignTopicPartitions(c context.Context, request *m
 			localPartition = b.localTopicManager.GetLocalPartition(t, partition)
 		}
 		if request.IsDraining {
+			// a drain names a generation; one loaded on the same boundaries may be another
+			if localPartition != nil && partition.UnixTimeNs != 0 && !sameGeneration(t, localPartition.Partition, partition) {
+				localPartition = nil
+			}
 			// TODO drain existing topic partition subscriptions
 			removed := b.localTopicManager.RemoveLocalPartition(t, localPartition)
 			b.accessLock.Unlock()

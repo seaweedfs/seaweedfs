@@ -407,6 +407,39 @@ func TestOrphanPassAndRepartitionDoNotInterleave(t *testing.T) {
 	}
 }
 
+// A topic repartitioned 1 -> 2 -> 1 has its first and its current range on the
+// same boundaries; finishing the first one's drain leaves the current one loaded
+// and unsealed.
+func TestDrainOfAnOldGenerationLeavesTheCurrentOneOnTheSameRange(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.localTopicManager = topic.NewLocalTopicManager()
+	b.PubBalancer = pub_balancer.NewPubBalancer()
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 300 * time.Millisecond
+	first, current := generation(1, time.Second.Nanoseconds())[0], generation(1, 3*time.Second.Nanoseconds())
+	conf := &mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(current, "127.0.0.1:17777")}
+	f.put(topicConfPath, topicConfEntry(conf))
+	b.topicCache[fenceTestTopic.String()] = &topicCacheEntry{conf: conf, expiresAt: time.Now().Add(time.Hour)}
+	if _, err := b.AssignTopicPartitions(context.Background(), &mq_pb.AssignTopicPartitionsRequest{
+		Topic: fenceTestTopic.ToPbTopic(), BrokerPartitionAssignments: assignments(current, ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	firstFence := topic.PartitionFencePath(fenceTestTopic, first)
+	f.put(firstFence, fenceAt("127.0.0.1:17777", "1", time.Now().Add(-time.Hour).Unix(), false))
+
+	b.sealOrphanedPartitions(context.Background())
+	if !fenceSealed(f.entry(firstFence)) {
+		t.Fatal("the first generation's range is still unsealed")
+	}
+	if fenceSealed(f.entry(topic.PartitionFencePath(fenceTestTopic, current[0]))) {
+		t.Fatal("the current generation's range on the same boundaries was sealed")
+	}
+	if loaded := b.localTopicManager.GetLocalPartition(fenceTestTopic, current[0]); loaded == nil || !sameGeneration(fenceTestTopic, loaded.Partition, current[0]) {
+		t.Fatal("the current generation's range was unloaded")
+	}
+}
+
 // An orphaned range whose holder is gone is sealed by the balancer itself, but
 // only once nobody has renewed its fence for fenceSealWait.
 func TestBalancerSealsAnOrphanedRangeOnlyOnceItsHolderStopped(t *testing.T) {
