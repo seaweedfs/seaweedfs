@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -67,17 +69,21 @@ func withoutUpgradePass(t *testing.T) {
 }
 
 // blockPassAt makes the pass stop at chunk at (inside its compare) until the
-// returned release is called; reached is closed when it gets there. The
-// test acts while the pass is held there, with no timing.
+// returned release is called or the pass is stopped (Close); reached is
+// closed when it gets there. The test acts while the pass is held there, with
+// no timing, and no cleanup order can join a held pass.
 func blockPassAt(t *testing.T, at uint64) (reached <-chan struct{}, release func()) {
 	t.Helper()
 	withoutPassWait(t)
 	r, rel := make(chan struct{}), make(chan struct{})
 	var once, relOnce sync.Once
-	upgradeCompareTestHook = func(idx uint64) {
+	upgradeCompareTestHook = func(ctx context.Context, idx uint64) {
 		if idx == at {
 			once.Do(func() { close(r) })
-			<-rel
+			select {
+			case <-rel:
+			case <-ctx.Done():
+			}
 		}
 	}
 	release = func() { relOnce.Do(func() { close(rel) }) }
@@ -134,7 +140,7 @@ func TestV11UpgradePassStopResumesAtTheCursor(t *testing.T) {
 	r.HoldExtentDrainUntilChunkLayer()
 	var mu sync.Mutex
 	var again []uint64
-	upgradeCompareTestHook = func(idx uint64) {
+	upgradeCompareTestHook = func(_ context.Context, idx uint64) {
 		mu.Lock()
 		again = append(again, idx)
 		mu.Unlock()
@@ -235,8 +241,14 @@ func TestV11UpgradePassRewindsBelowItsCursorAfterARebuiltPage(t *testing.T) {
 			crashStore(t, s)
 			r := reopenRecovered(t, path)
 			r.HoldExtentDrainUntilChunkLayer()
-			skipPassWaitForTest = false
+			reached, release := blockPassAt(t, 1)
 			l2 := uncleanAttach(t, r, f)
+			waitReached(t, reached) // chunk 0 compared, chunk 1 held: nothing persisted by the pass yet
+			if cur, err := readUpgradePassCursor(chunkRecordDir(path), epoch); err != nil || cur.Next != 0 {
+				t.Fatalf("the cursor on disk while the rewound pass runs: %+v %v; want rewound to chunk 0 before any compare", cur, err)
+			}
+			release()
+			waitPass(t, l2, "the rewound pass never ended", func(st UpgradePassStatus) bool { return st.State == "done" })
 			for c := uint64(0); c < l2.numChunks; c++ {
 				if k := shadowKind(l2, c); k == chunkkernel.Unknown {
 					t.Fatalf("chunk %d stayed unknown after the rebuilt page: the pass did not rewind (cursor was %d)", c, before.Next)
@@ -302,6 +314,10 @@ func TestV11AChunkWrittenDuringItsCompareGoesToTheNextCut(t *testing.T) {
 			if f.stats().cas == before {
 				t.Fatal("the next cut published nothing: the written chunk was not a candidate")
 			}
+			img := f.imageOf(t, f.stats().head)
+			if got := img[hot*ctChunkBytes : hot*ctChunkBytes+ctBlockSize]; !bytes.Equal(got, makeBlock(ctBlockSize, 0xEE)) {
+				t.Fatalf("the published chunk %d starts %x, want the bytes written during its compare", hot, got[:8])
+			}
 		})
 	}
 }
@@ -348,5 +364,84 @@ func TestUpgradePassCursorIsReadOnlyByStorage(t *testing.T) {
 	}
 	if len(found) > 0 {
 		t.Fatalf("production code outside storage names the pass cursor file: %v", found)
+	}
+}
+
+// An unseeded upgrade writes the pass's first cursor before the store's
+// marker: a crash right after the upgrade, before the pass persisted anything
+// (here, the first attach ran no pass at all), restarts with that cursor, so
+// the pass runs, cuts are refused until it ends, and no chunk stays unknown.
+func TestV11ACrashBeforeThePassFirstPersistsStillRunsThePass(t *testing.T) {
+	withV11Format(t)
+	s, path, f := uncleanUpgradeStore(t)
+	upgradePassTestDisabled = true // the attach after the upgrade starts no pass: as if killed at once
+	l := uncleanAttach(t, s, f)
+	upgradePassTestDisabled = false
+	if k := shadowKind(l, 1); k != chunkkernel.Unknown {
+		t.Fatalf("setup: chunk 1 after the unseeded upgrade is %s, want U", k)
+	}
+	crashStore(t, s)
+	r := reopenRecovered(t, path)
+	r.HoldExtentDrainUntilChunkLayer()
+	reached, release := blockPassAt(t, 3)
+	l2 := uncleanAttach(t, r, f)
+	if st := l2.Stats().UpgradePass; st.State != "running" {
+		t.Fatalf("the attach after the restart: pass %+v, want running (the cursor written before the marker)", st)
+	}
+	waitReached(t, reached)
+	var refusal *ErrUpgradePassInProgress
+	if _, err := l2.Cut(ctTimeout(t)); !errors.As(err, &refusal) {
+		t.Fatalf("a cut after the restart, during the pass: %v, want in_progress", err)
+	}
+	release()
+	waitPass(t, l2, "the pass after the restart never ended", func(st UpgradePassStatus) bool { return st.State == "done" })
+	for c := uint64(0); c < l2.numChunks; c++ {
+		if k := shadowKind(l2, c); k == chunkkernel.Unknown {
+			t.Fatalf("chunk %d still unknown after the restart's pass", c)
+		}
+	}
+}
+
+// A page rebuilt at open is republished (the record's due loop) only after
+// the pass's rewind is durable: otherwise a crash between the two leaves the
+// page valid on disk under the old cursor, the next open sees no damage, and
+// the chunks the page had stay unknown with no pass to compare them.
+func TestV11ARebuiltPageIsNotRepublishedBeforeTheRewindIsDurable(t *testing.T) {
+	withV11Format(t)
+	s, path, f := uncleanUpgradeStore(t)
+	l := uncleanAttach(t, s, f) // waits for the pass: it ends
+	if err := l.shadow.rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	page := filepath.Join(chunkRecordDir(path), chunkRecordPageName(0))
+	if err := os.WriteFile(page, []byte("damaged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crashStore(t, s)
+	r := reopenRecovered(t, path)
+	r.HoldExtentDrainUntilChunkLayer()
+	var dueStarted, rewound bool
+	dueLoopStartTestHook = func() { dueStarted = true }
+	upgradeRewindTestHook = func() {
+		rewound = true
+		if dueStarted {
+			t.Error("the record's due loop started before the rewind was durable")
+		}
+		if r.chunk.Load() != nil {
+			t.Error("the layer's hooks were attached (writes publish pages) before the rewind was durable")
+		}
+		if b, err := os.ReadFile(page); err != nil || string(b) != "damaged" {
+			t.Errorf("the rebuilt page was rewritten before the rewind was durable: %v", err)
+		}
+	}
+	t.Cleanup(func() { dueLoopStartTestHook, upgradeRewindTestHook = nil, nil })
+	l2 := uncleanAttach(t, r, f)
+	if !rewound || !dueStarted {
+		t.Fatalf("setup: rewound %v, due loop started %v; want both", rewound, dueStarted)
+	}
+	for c := uint64(0); c < l2.numChunks; c++ {
+		if k := shadowKind(l2, c); k == chunkkernel.Unknown {
+			t.Fatalf("chunk %d stayed unknown after the rebuilt page", c)
+		}
 	}
 }

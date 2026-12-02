@@ -41,7 +41,12 @@ type UpgradePassStatus struct {
 // it starts only if the record holds an unknown chunk. upgradedNow says the
 // store was upgraded by this attach (for the seeded state). Owner: the
 // layer's attach; the pass runs on the layer's context and wait group.
-func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
+// prepareUpgradePass decides whether a compare pass runs and, for a page
+// rebuilt at open, rewinds its cursor durably. The attach calls it before
+// anything can write the record's pages (the hooks, the due loop): a rebuilt
+// page republished as valid before the rewind is durable would hide the
+// damage from the next open after a crash, and the rewind with it.
+func (l *chunkLayerImpl) prepareUpgradePass(upgradedNow bool) error {
 	sh := l.shadow
 	if sh == nil || !sh.v11 || upgradePassTestDisabled {
 		return nil
@@ -75,21 +80,33 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 	// the cursor goes back, durably, to the first chunk of the earliest
 	// rebuilt page (the kernel's cursor_back) before any request is admitted.
 	if sh.rebuilt {
+		if h := upgradeRewindTestHook; h != nil {
+			h()
+		}
 		if err := p.Rewind(sh.cursorBack); err != nil {
 			return err
 		}
-	}
-	l.stMu.Lock()
-	l.pass = p
-	l.stMu.Unlock()
-	if p.Admit() == nil {
-		return nil // ended before this attach
 	}
 	if d := upgradePassTestInterval; d > 0 {
 		p.interval = d
 	}
 	if n := upgradePassTestPersistEvery; n > 0 {
 		p.persistEvery = n
+	}
+	l.stMu.Lock()
+	l.pass = p
+	l.stMu.Unlock()
+	return nil
+}
+
+// runUpgradePass starts the pass prepareUpgradePass set up, once the attach
+// has started the record's publisher.
+func (l *chunkLayerImpl) runUpgradePass() {
+	l.stMu.Lock()
+	p := l.pass
+	l.stMu.Unlock()
+	if p == nil || p.Admit() == nil {
+		return // no pass, or it ended before this attach
 	}
 	l.wg.Add(1)
 	go func() {
@@ -112,7 +129,6 @@ func (l *chunkLayerImpl) startUpgradePass(upgradedNow bool) error {
 			log.Printf("level=WARN storage: upgrade compare pass stopped: %v", err)
 		}
 	}()
-	return nil
 }
 
 // upgradePassTestInterval, set by tests only, slows the pass (a pause between
@@ -123,7 +139,9 @@ var (
 	upgradePassTestDisabled     bool // tests of the upgrade itself: the state it leaves, no pass after it
 	upgradePassTestInterval     time.Duration
 	upgradePassTestPersistEvery uint64
-	upgradeCompareTestHook      func(idx uint64)
+	upgradeCompareTestHook      func(ctx context.Context, idx uint64)
+	upgradeRewindTestHook       func()
+	dueLoopStartTestHook        func() // the attach is about to start the record's due loop
 	upgradeAfterReadTestHook    func(idx uint64)
 )
 
@@ -131,7 +149,7 @@ var (
 // chunk is read and hashed, and its record takes the hash (and HEAD's
 // publication when HEAD names that hash), the same transitions a cut's
 // compare makes. It reports whether the chunk was unknown.
-func (l *chunkLayerImpl) upgradeCompare(_ context.Context, idx uint64) (bool, error) {
+func (l *chunkLayerImpl) upgradeCompare(ctx context.Context, idx uint64) (bool, error) {
 	sh := l.shadow
 	if sh == nil || sh.rec.Kind(idx) != chunkkernel.Unknown {
 		return false, nil
@@ -145,7 +163,7 @@ func (l *chunkLayerImpl) upgradeCompare(_ context.Context, idx uint64) (bool, er
 		return false, nil // not local: nothing to compare
 	}
 	if h := upgradeCompareTestHook; h != nil {
-		h(idx)
+		h(ctx, idx)
 	}
 	data, err := l.readChunk(idx)
 	if err != nil {

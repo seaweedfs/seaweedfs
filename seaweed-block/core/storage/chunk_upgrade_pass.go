@@ -78,6 +78,18 @@ func decodeUpgradePassCursor(b []byte) (upgradePassCursor, error) {
 // readUpgradePassCursor reads the persisted cursor for epoch. A missing or
 // damaged cursor, or one of another epoch, starts the pass at chunk 0: that
 // repeats work, never skips it.
+// writeInitialUpgradePassCursor writes the pass's first cursor (nothing
+// compared yet) for epoch, unless a cursor is already there (a re-run of the
+// upgrade keeps the progress it finds).
+func writeInitialUpgradePassCursor(dir string, epoch uint64) error {
+	if _, err := os.Stat(filepath.Join(dir, upgradePassCursorName)); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return writeChunkRecordFile(dir, upgradePassCursorName, encodeUpgradePassCursor(upgradePassCursor{Epoch: epoch}))
+}
+
 func readUpgradePassCursor(dir string, epoch uint64) (upgradePassCursor, error) {
 	b, err := os.ReadFile(filepath.Join(dir, upgradePassCursorName))
 	if errors.Is(err, os.ErrNotExist) {

@@ -400,6 +400,10 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		l.cancel()
 		return nil, err
 	}
+	if err := l.prepareUpgradePass(upgradedNow); err != nil {
+		l.cancel()
+		return nil, fmt.Errorf("storage: chunk layer attach: upgrade compare pass: %w", err)
+	}
 	hooks := &chunkHooks{sink: l, closer: l.Close, mutated: l.noteMutation, recovered: l.noteAllMutated}
 
 	hooks.baseTransitionV3 = l.holdBaseTransitionV3
@@ -416,15 +420,13 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		return nil, err
 	}
 	if sh := l.shadow; sh != nil && sh.v11 {
+		if h := dueLoopStartTestHook; h != nil {
+			h()
+		}
 		l.wg.Add(1)
 		go l.writeDueLoop(l.ctx, sh)
 	}
-	if err := l.startUpgradePass(upgradedNow); err != nil {
-		s.chunk.CompareAndSwap(hooks, nil)
-		l.cancel()
-		l.wg.Wait() // the record's writer, already started, is joined
-		return nil, fmt.Errorf("storage: chunk layer attach: upgrade compare pass: %w", err)
-	}
+	l.runUpgradePass()
 	// Every later drain reaches OnExtentWrite: release a held drain.
 	s.drainHeld.Store(false)
 	if s.flusher != nil {
