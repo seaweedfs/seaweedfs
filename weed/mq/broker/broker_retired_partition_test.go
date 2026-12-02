@@ -239,6 +239,46 @@ func TestRetiredReadersAreSmallAndExpireOnAccess(t *testing.T) {
 	}
 }
 
+// A filer that stops answering the offset scan holds a retired read only as
+// long as its caller waits, and the retention pass only up to its deadline.
+func TestStalledFilerHoldsRetiredReadsOnlyUntilTheirDeadline(t *testing.T) {
+	f, reader, old := repartitioned(t, 2)
+	f.mu.Lock()
+	f.stallLists = true
+	f.mu.Unlock()
+	t.Cleanup(func() {
+		f.mu.Lock()
+		f.stallLists = false
+		f.mu.Unlock()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		reader.FetchMessage(ctx, &mq_pb.FetchMessageRequest{Topic: fenceTestTopic.ToPbTopic(), Partition: old[0].ToPbPartition(), MaxMessages: 10})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a fetch of a retired range outlived its caller on a stalled filer")
+	}
+
+	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
+	generationPassTimeout = 300 * time.Millisecond
+	purged := make(chan struct{})
+	go func() {
+		defer close(purged)
+		reader.purgeRetiredPartitions(context.Background(), fenceTestTopic, reader.topicCache[fenceTestTopic.String()].conf, time.Now())
+	}()
+	select {
+	case <-purged:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the retention pass waited on a stalled filer")
+	}
+}
+
 func TestLookupListsTheRetiredRangesHoldingData(t *testing.T) {
 	f, reader, old := repartitioned(t, 4)
 	lock := cluster.NewLockClient(reader.grpcDialOption, reader.currentFiler).NewBlockingLongLivedLock(pub_balancer.LockBrokerBalancer, string(reader.option.BrokerAddress()), time.Hour)

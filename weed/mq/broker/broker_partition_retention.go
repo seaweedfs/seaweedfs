@@ -89,6 +89,9 @@ func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
 // so the range keeps its high-water mark and a read below its log start is out
 // of range.
 func (b *MessageQueueBroker) purgeRetiredPartitions(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, cutoff time.Time) {
+	// a filer that stops answering must not hold up the other topics or the next pass
+	ctx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+	defer cancel()
 	retired, err := b.listRetiredPartitions(ctx, t, conf)
 	if err != nil {
 		glog.Warningf("list retired partitions of %s to purge: %v", t, err)
