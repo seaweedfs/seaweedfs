@@ -21,6 +21,7 @@ import (
 // its completion, that signal can replace it.
 func TestV11UncleanUpgradeLeavesNoUnknownAfterThePass(t *testing.T) {
 	withV11Format(t)
+	withoutPassWait(t) // the test watches the pass from the attach on
 	s, _ := v11Store(t)
 	if err := s.SetLayoutIdentity("claim-a", false); err != nil {
 		t.Fatal(err)

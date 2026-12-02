@@ -59,6 +59,7 @@ func waitPass(t *testing.T, l *chunkLayerImpl, what string, ok func(UpgradePassS
 
 func slowPass(t *testing.T) {
 	t.Helper()
+	withoutPassWait(t)
 	upgradePassTestInterval, upgradePassTestPersistEvery = 40*time.Millisecond, 2
 	t.Cleanup(func() { upgradePassTestInterval, upgradePassTestPersistEvery, upgradeCompareTestHook = 0, 0, nil })
 }
