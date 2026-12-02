@@ -19,7 +19,9 @@ import (
 // only a host that holds no volume: a retired id is then unregistered, so a
 // holder RPC under it is refused (refuseWorkspaceHolderHost) and the checks
 // only get stricter. This guard fails when any other non-test caller of
-// RegisterNode or RemoveNode appears anywhere.
+// RegisterNode or RemoveNode appears anywhere. RecordReadsLevel writes one
+// field of an existing record (a host's last read level), never adds or
+// rebinds one, and is pinned to its single caller here too.
 func TestNodeRegistryIsWrittenOnlyAtStartup(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -56,7 +58,7 @@ func TestNodeRegistryIsWrittenOnlyAtStartup(t *testing.T) {
 				if !ok {
 					return true
 				}
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "RegisterNode" || sel.Sel.Name == "RemoveNode") {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "RegisterNode" || sel.Sel.Name == "RemoveNode" || sel.Sel.Name == "RecordReadsLevel") {
 					sites = append(sites, filepath.ToSlash(rel)+":"+fn.Name.Name+"."+sel.Sel.Name)
 				}
 				return true
@@ -68,7 +70,7 @@ func TestNodeRegistryIsWrittenOnlyAtStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(sites)
-	want := []string{"cmd/blockmaster/main.go:importLifecycleNodeInventory.RegisterNode", "core/host/master/format_gate.go:RetireHost.RemoveNode"}
+	want := []string{"cmd/blockmaster/main.go:importLifecycleNodeInventory.RegisterNode", "core/host/master/format_gate.go:RetireHost.RemoveNode", "core/host/master/format_gate.go:recordReadsLevel.RecordReadsLevel"}
 	if strings.Join(sites, ",") != strings.Join(want, ",") {
 		t.Fatalf("node registry writers = %v, want only %v: an adder after start, or another remover, breaks the identity checks' assumption", sites, want)
 	}

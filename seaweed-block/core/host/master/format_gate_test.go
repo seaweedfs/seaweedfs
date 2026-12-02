@@ -417,7 +417,7 @@ func TestASilentOldHolderKeepsTheFinalizeAndNewWorkRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of va (reads level 0)") {
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "volume va reads level 0") {
 		t.Fatalf("finalize with a silent old holder of va: %v", err)
 	}
 	r.m.format.v.Store(1)
@@ -501,7 +501,7 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "old-proc of vb (reads level 0)") {
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "volume vb reads level 0") {
 		t.Fatalf("finalize with the old process still holding vb (its second slot): %v", err)
 	}
 }
@@ -703,27 +703,6 @@ func TestFinalizeFormatIgnoresAnIdleUnreportedHost(t *testing.T) {
 	if err := finalize(placed); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (volume held: no report)") {
 		t.Fatalf("finalize with node-b placed and unreported: %v", err)
 	}
-
-	// node-b reported level 0, holds nothing, and its report then left the
-	// freshness window: it reported once, so it still counts, and with no
-	// live report it is unknown, which refuses.
-	expired := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	if err := expired.fgHeartbeat("node-a", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := expired.fgHeartbeat("node-b", 0); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	expired.m.reads.mu.Lock()
-	expired.m.reads.now = func() time.Time { return now.Add(time.Hour) }
-	expired.m.reads.mu.Unlock()
-	if err := expired.fgHeartbeat("node-a", 1); err != nil { // node-a stays fresh
-		t.Fatal(err)
-	}
-	if err := finalize(expired); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b (no report)") {
-		t.Fatalf("finalize with node-b's old report expired: %v", err)
-	}
 }
 
 // The finalize judges per process: every volume a counted server serves
@@ -788,5 +767,71 @@ func TestFinalizeFormatJudgesEveryServedVolume(t *testing.T) {
 	}
 	if err := finalize(lease); reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-a (volume leased: no report)") {
 		t.Fatalf("finalize with node-a holding only the leased line, unreported for it: %v", err)
+	}
+}
+
+// An idle host (no placement, no lease) is judged by its last reported
+// level, kept with its node record across a master restart: a host that
+// reported 1, emptied and went quiet does not block the finalize; a host
+// whose last report was 0 and then idles blocks it, naming the host.
+func TestFinalizeFormatJudgesAnIdleHostByItsLastLevel(t *testing.T) {
+	finalize := func(r *isolationRig) error {
+		_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
+		return err
+	}
+	quiet := func(r *isolationRig) { // every earlier report leaves the freshness window
+		now := time.Now()
+		r.m.reads.mu.Lock()
+		r.m.reads.now = func() time.Time { return now.Add(time.Hour) }
+		r.m.reads.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name  string
+		level uint32
+		want  string // "" passes
+	}{
+		{"last-1-passes", 1, ""},
+		{"last-0-blocks", 0, "node-b (last reported level 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authDir, lcDir := upgradedStoreDir(t), t.TempDir()
+			r := newIsolationRig(t, false, authDir, lcDir)
+			r.createVolume(t, "held")
+			r.place(t, "held", "node-b")
+			if err := r.fgProcessHeartbeat("node-b", "proc-held", "held", tc.level); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.m.Lifecycle().Placements.DeletePlacement("held"); err != nil { // emptied
+				t.Fatal(err)
+			}
+			quiet(r)
+			if err := r.fgHeartbeat("node-a", 1); err != nil {
+				t.Fatal(err)
+			}
+			check := func(r *isolationRig, when string) {
+				t.Helper()
+				err := finalize(r)
+				if tc.want == "" {
+					if err != nil {
+						t.Fatalf("%s: finalize with node-b idle, last reported 1: %v", when, err)
+					}
+					return
+				}
+				if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), tc.want) {
+					t.Fatalf("%s: finalize with node-b idle, last reported 0: %v, want %q", when, err, tc.want)
+				}
+			}
+			if tc.want != "" {
+				check(r, "before a restart") // refused: the level stays 0
+			}
+			// Across a restart the master has no report of node-b: its node
+			// record keeps the last level.
+			r.close(t)
+			r2 := newIsolationRig(t, false, authDir, lcDir)
+			if err := r2.fgHeartbeat("node-a", 1); err != nil {
+				t.Fatal(err)
+			}
+			check(r2, "after a restart")
+		})
 	}
 }

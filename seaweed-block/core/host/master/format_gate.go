@@ -32,9 +32,10 @@ type readsLevels struct {
 	window time.Duration
 	now    func() time.Time
 	procs  map[string]map[string]procLevel // server -> volume -> report
-	// ever: servers that reported since this master started, kept when their
-	// entries leave the freshness window (a retire forgets them).
-	ever map[string]bool
+	// last: each server's level when it last reported (the lowest of its live
+	// processes then), kept when its entries leave the freshness window; a
+	// retire forgets it. The node record keeps it across restarts.
+	last map[string]uint32
 }
 
 type procLevel struct {
@@ -44,7 +45,7 @@ type procLevel struct {
 }
 
 func newReadsLevels(window time.Duration) *readsLevels {
-	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}, ever: map[string]bool{}}
+	return &readsLevels{window: window, now: time.Now, procs: map[string]map[string]procLevel{}, last: map[string]uint32{}}
 }
 
 // note records the level the process holding volume (on server) reported.
@@ -55,27 +56,43 @@ func (r *readsLevels) note(server, volume, process string, level uint32) {
 		r.procs[server] = map[string]procLevel{}
 	}
 	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now()}
-	r.ever[server] = true
 }
 
-// servers lists every server that reported since this master started,
-// whether or not its reports are still fresh, sorted.
+// servers lists every server with a last reported level, sorted.
 func (r *readsLevels) servers() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, 0, len(r.ever))
-	for s := range r.ever {
+	out := make([]string, 0, len(r.last))
+	for s := range r.last {
 		out = append(out, s)
 	}
 	sort.Strings(out)
 	return out
 }
 
-// everReported says server reported since this master started (fresh or not).
-func (r *readsLevels) everReported(server string) bool {
+// settle records server's last level: the lowest of its live processes now.
+func (r *readsLevels) settle(server string, served map[string]bool) (uint32, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.ever[server]
+	var low uint32
+	found := false
+	for _, e := range r.liveLocked(server, served) {
+		if !found || e.level < low {
+			low, found = e.level, true
+		}
+	}
+	if found {
+		r.last[server] = low
+	}
+	return low, found
+}
+
+// lastOf is server's last reported level since this master started.
+func (r *readsLevels) lastOf(server string) (uint32, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l, ok := r.last[server]
+	return l, ok
 }
 
 // belowExcept is below for the volumes not in except.
@@ -97,7 +114,7 @@ func (r *readsLevels) forget(server string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.procs, server)
-	delete(r.ever, server)
+	delete(r.last, server)
 }
 
 // liveLocked returns server's entries that still count: every entry of a
@@ -355,9 +372,9 @@ func (h *Host) formatTooOldReason(server string) string {
 // finalizeBelow judges the finalize per process: for each counted server,
 // every volume it serves needs that volume's own live report at level or
 // above ("volume v: no report", "volume v reads level 0"); a process it
-// reports for any other volume must read the level too; and a server whose
-// reports all left the freshness window, holding nothing, is unknown ("no
-// report"). It returns each server that fails, with what failed, sorted.
+// reports for any other volume must read the level too; and an idle server
+// with no live report is judged by its last reported level ("last reported
+// level 0"). It returns each server that fails, with what failed, sorted.
 func (h *Host) finalizeBelow(servers []string, level uint32) []hostBelow {
 	var out []hostBelow
 	for _, s := range servers {
@@ -376,8 +393,11 @@ func (h *Host) finalizeBelow(servers []string, level uint32) []hostBelow {
 			}
 		}
 		failed = append(failed, h.reads.belowExcept(s, level, served, served)...)
+		// An idle host with no live report is judged by its last level.
 		if _, live := h.reads.of(s, served); len(vols) == 0 && !live {
-			failed = append(failed, "no report")
+			if last, known := h.lastReadsLevel(s); known && last < level {
+				failed = append(failed, fmt.Sprintf("last reported level %d", last))
+			}
 		}
 		if len(failed) > 0 {
 			out = append(out, hostBelow{s, strings.Join(failed, "; ")})
@@ -447,11 +467,39 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
 	return false, nil
 }
 
+// recordReadsLevel keeps server's last reported level after a heartbeat: in
+// memory, and on its node record when it changed, so an idle host is judged
+// by it across restarts. A failed write is logged; the finalize then reads
+// the level kept in memory.
+func (h *Host) recordReadsLevel(server string) {
+	level, ok := h.reads.settle(server, h.servedBy(server))
+	if !ok || h.lifecycle == nil {
+		return
+	}
+	if _, err := h.lifecycle.Nodes.RecordReadsLevel(server, level); err != nil {
+		h.log.Printf("blockmaster: node %s: keeping its read level %d: %v", server, level, err)
+	}
+}
+
+// lastReadsLevel is server's last reported level: from this master's
+// reports, else from its node record (a report before a restart).
+func (h *Host) lastReadsLevel(server string) (uint32, bool) {
+	if l, ok := h.reads.lastOf(server); ok {
+		return l, true
+	}
+	if h.lifecycle != nil {
+		if rec, ok := h.lifecycle.Nodes.GetNode(server); ok && rec.ReadsLevel != nil {
+			return *rec.ReadsLevel, true
+		}
+	}
+	return 0, false
+}
+
 // finalizeHosts are the hosts the finalize must find at the new level: every
-// host that holds a placement, a lease or an assignment, and every host that
-// has reported a read level. A registered host with neither (an idle spare:
-// with one process per volume it never reports) does not block the finalize;
-// if it later runs an old binary the grant gate refuses it.
+// host that holds a placement, a lease or an assignment, and every host with
+// a last reported level. A registered host with neither (an idle spare that
+// never reported: with one process per volume it may never) does not block
+// the finalize; if it later runs an old binary the grant gate refuses it.
 func (h *Host) finalizeHosts() []string {
 	candidates := map[string]bool{}
 	for _, s := range h.reads.servers() {
@@ -479,7 +527,7 @@ func (h *Host) finalizeHosts() []string {
 	}
 	var out []string
 	for s := range candidates {
-		if h.reads.everReported(s) || len(h.volumesServedBy(s)) > 0 {
+		if _, known := h.lastReadsLevel(s); known || len(h.volumesServedBy(s)) > 0 {
 			out = append(out, s)
 		}
 	}

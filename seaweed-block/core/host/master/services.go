@@ -543,6 +543,7 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 	// lower level, and the grant (publication) refuses a holder process
 	// whose own report is below the cluster's level, typed binary_too_old.
 	s.host.reads.noteHeartbeat(r.GetServerId(), r.GetSlots(), r.GetReadsLevel())
+	s.host.recordReadsLevel(r.GetServerId())
 	msg := heartbeatFromWire(r)
 	if err := s.host.ingestHeartbeatRecordingHealth(msg); err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)

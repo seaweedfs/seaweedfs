@@ -61,6 +61,9 @@ type NodeRegistration struct {
 	Pools    []StoragePool      `json:"pools,omitempty"`
 	Replicas []ReplicaInventory `json:"replicas,omitempty"`
 	SeenAt   time.Time          `json:"seen_at"`
+	// ReadsLevel is the host's last reported format read level (the lowest
+	// of its live processes when it reported); nil: never reported.
+	ReadsLevel *uint32 `json:"reads_level,omitempty"`
 }
 
 // NodeInventoryStore persists one JSON registration record per server.
@@ -138,6 +141,12 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	if reg.SeenAt.IsZero() {
 		reg.SeenAt = time.Now().UTC()
 	}
+	// A re-registration (the spec import at every start) keeps the host's
+	// last reported read level unless it carries one.
+	if old, ok := s.records[reg.ServerID]; ok && reg.ReadsLevel == nil && old.ReadsLevel != nil {
+		l := *old.ReadsLevel
+		reg.ReadsLevel = &l
+	}
 	reg = normalizeNodeRegistration(reg)
 	if err := s.putLocked(reg); err != nil {
 		return NodeRegistration{}, err
@@ -145,6 +154,27 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	s.records[reg.ServerID] = reg
 	s.published.Store(reg.ServerID, copyNodeRegistration(reg)) // committed: the file is in place
 	return reg, nil
+}
+
+// RecordReadsLevel keeps level as serverID's last reported read level, on a
+// change only. It never adds or rebinds a record: an unregistered server is
+// a no-op (changed false).
+func (s *NodeInventoryStore) RecordReadsLevel(serverID string, level uint32) (changed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[serverID]
+	if !ok || (rec.ReadsLevel != nil && *rec.ReadsLevel == level) {
+		return false, nil
+	}
+	rec = copyNodeRegistration(rec)
+	l := level
+	rec.ReadsLevel = &l
+	if err := s.putLocked(rec); err != nil {
+		return false, err
+	}
+	s.records[serverID] = rec
+	s.published.Store(serverID, copyNodeRegistration(rec)) // committed: the file is in place
+	return true, nil
 }
 
 // RemoveNode deletes one registration record. Missing nodes are a
