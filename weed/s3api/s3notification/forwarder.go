@@ -536,7 +536,13 @@ func (tf *targetForwarder) forward(ctx context.Context, lock forwarderLock, p *f
 			continue
 		}
 		b.reset()
-		stored = true
+		if !stored {
+			// read from now, so a later lead counts what retention removes past it
+			if _, _, err := tf.save(ctx, p.partition, next, fence, true); err != nil {
+				return err
+			}
+			stored = true
+		}
 		records, offsets, advance := tf.fetchedBatch(resp, next)
 		tf.setLag(p.partition, resp.HighWaterMark-next)
 		if len(records) == 0 {

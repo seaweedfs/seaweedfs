@@ -1048,6 +1048,27 @@ func TestAClaimNeverStartedCountsNoGap(t *testing.T) {
 	}
 }
 
+// A lead that read an empty partition has established its offset, though it
+// did not move, so records retention removes while no gateway forwards count
+// as a gap for the next lead.
+func TestAnOffsetReadButNotMovedCountsTheGapAfterIt(t *testing.T) {
+	s := newForwarderSetup(t)
+	reg := s.registry(t, "idle")
+	first := s.forwarder(t, "gw1")
+	first.Sync(reg)
+	waitUntil(t, "a few empty fetches", func() bool { return s.broker.fetchCount(fakeLogKey{}) > 2 })
+	first.Close()
+
+	s.broker.appendRecords(sequence(0, 5)...)
+	s.broker.purgeBefore(0, 3)
+	gapBefore := testutil.ToFloat64(stats.S3NotificationRetentionGapCounter.WithLabelValues("idle"))
+	s.forwarder(t, "gw2").Sync(reg)
+	waitForRecords(t, s.hook, sequence(3, 5))
+	if gap := testutil.ToFloat64(stats.S3NotificationRetentionGapCounter.WithLabelValues("idle")) - gapBefore; gap != 3 {
+		t.Fatalf("gap %v, want the 3 records retention removed while no gateway forwarded", gap)
+	}
+}
+
 func TestForwarderStartsAtTheEarliestOffsetWithoutCountingAGap(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.appendRecords(sequence(0, 4)...)
