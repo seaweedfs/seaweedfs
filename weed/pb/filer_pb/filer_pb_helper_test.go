@@ -84,3 +84,17 @@ func TestMarkPrefixObject(t *testing.T) {
 		t.Error("a demoted directory names no key")
 	}
 }
+
+// A symlink copied onto a key other keys are nested under becomes that
+// directory's prefix object. The directory keeps no other type bit: with the
+// symlink's as well, a mount shows it as a regular file.
+func TestMarkPrefixObjectDropsOtherTypeBits(t *testing.T) {
+	entry := &Entry{Name: "foo", Attributes: &FuseAttributes{FileMode: uint32(os.ModeSymlink | 0660), SymlinkTarget: "bar"}}
+	entry.MarkPrefixObject()
+	if mode := os.FileMode(entry.Attributes.FileMode); mode != os.ModeDir|0771 {
+		t.Errorf("FileMode = %v, want %v", mode, os.ModeDir|0771)
+	}
+	if target := entry.Attributes.SymlinkTarget; target != "" {
+		t.Errorf("SymlinkTarget = %q, want none on a directory", target)
+	}
+}

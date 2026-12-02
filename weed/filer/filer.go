@@ -874,12 +874,15 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// create the directory
 		now := time.Now()
 
+		// The directory takes the entry's permission bits, not its type: with
+		// a symlink's type bit as well, a mount shows the directory as a
+		// regular file.
 		dirEntry = &Entry{
 			FullPath: util.FullPath(dirPath),
 			Attr: Attr{
 				Mtime:      now,
 				Crtime:     now,
-				Mode:       os.ModeDir | entry.Mode | 0111,
+				Mode:       os.ModeDir | entry.Mode&restorableModeBits | 0111,
 				Uid:        entry.Uid,
 				Gid:        entry.Gid,
 				UserName:   entry.UserName,
@@ -924,7 +927,10 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		// existing file to a directory, preserving its content/chunks so
 		// the original object data remains accessible.
 		glog.V(2).InfofCtx(ctx, "promoting %s from file to directory for %s", dirPath, entry.FullPath)
-		dirEntry.Attr.Mode |= os.ModeDir | 0111
+		// A promoted symlink keeps no type bit but the directory's: with both,
+		// a mount shows the directory as a regular file.
+		dirEntry.Attr.Mode = os.ModeDir | dirEntry.Attr.Mode&restorableModeBits | 0111
+		dirEntry.Attr.SymlinkTarget = ""
 		// Expiring the entry now deletes the directory row and strands the keys under
 		// it, so the prefix object gives up its lazy TTL. The lifecycle worker still
 		// expires it, through the delete that leaves the directory behind.
