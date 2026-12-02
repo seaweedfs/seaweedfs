@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,6 +182,70 @@ func TestReadByTimeFromATopicTableAndOnIntoItsLogs(t *testing.T) {
 	}
 	if want := []int64{7, 8, 9, 10, 11, 12, 13, 14}; !slices.Equal(got, want) {
 		t.Errorf("read %v, want %v", got, want)
+	}
+}
+
+// A rollback landing between retention choosing what expired and deleting
+// it keeps the groups the table no longer holds, on a live partition and on a
+// retired range alike.
+func TestRetentionStopsWhenTheTableRollsBack(t *testing.T) {
+	retired := generation(2, time.Second.Nanoseconds())[0]
+	for name, live := range map[string]bool{"live": true, "retired": false} {
+		t.Run(name, func(t *testing.T) {
+			f, b := newFencingFiler(t)
+			partition := fenceTestPartition
+			var p *topic.LocalPartition
+			if live {
+				p, _ = newFencedPartition(t, b)
+			} else {
+				b.localTopicManager = topic.NewLocalTopicManager()
+				partition = retired
+				f.put(topic.PartitionFencePath(fenceTestTopic, retired), fenceAt("127.0.0.1:17777", "1", time.Now().Unix(), true))
+			}
+			tf := topictabletest.StartFiler(t)
+			tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+			b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+			tableName := topictable.PartitionName(fenceTestTopic, partition)
+			now := time.Now()
+			tb.AppendAt(t, now, map[string]int64{tableName: 6}, topictabletest.File{Partition: tableName, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
+			tb.AppendAt(t, now.Add(time.Minute), map[string]int64{tableName: 10}, topictabletest.File{Partition: tableName, Entries: tieredMessages(t, 6, 7, 8, 9)})
+			useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref, BrokerPartitionAssignments: assignments(generation(4, 2*time.Second.Nanoseconds()), "127.0.0.1:17777")})
+			deletableNow = func() time.Time { return now.Add(time.Minute + topictable.LogDeleteGrace) }
+			t.Cleanup(func() { deletableNow = time.Now })
+
+			old := now.Add(-3 * time.Hour)
+			f.putWindow(t, partition, 0, 5, old)
+			f.putWindow(t, partition, 6, 9, old.Add(time.Minute))
+			f.putWindow(t, partition, 10, 19, old.Add(2*time.Minute))
+			rolledBack := false
+			f.beforeApply = func() {
+				if !rolledBack {
+					rolledBack = true
+					tb.RollBack(t, 1)
+				}
+			}
+			var err error
+			if live {
+				err = b.purgeExpiredLogFiles(context.Background(), fenceTestTopic, p, now.Add(-time.Hour))
+			} else {
+				err = b.purgeRetiredPartition(context.Background(), fenceTestTopic, retired, now.Add(-time.Hour))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var left []string
+			f.mu.Lock()
+			for path := range f.entries {
+				if name, found := strings.CutPrefix(path, topic.PartitionDir(fenceTestTopic, partition)+"/"); found && name != topic.PartitionFenceName {
+					left = append(left, name)
+				}
+			}
+			f.mu.Unlock()
+			slices.Sort(left)
+			if !slices.Equal(left, []string{topic.LogFileName(old.Add(time.Minute), 6), topic.LogFileName(old.Add(2*time.Minute), 10)}) {
+				t.Fatalf("files left %v, want 6-9 kept once the table no longer held it", left)
+			}
+		})
 	}
 }
 
