@@ -46,18 +46,22 @@ func binaryTooOld(err error) bool {
 	return false
 }
 
-// At level 0 every binary's heartbeat is taken; at level 1 one that reads
-// only level 0 (or reports nothing: a v1.0.x binary) is refused, typed
-// binary_too_old, and one that reads level 1 is taken (FormatGate: Join,
-// Eligible).
-func TestFormatGateRefusesAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
+// Every binary's heartbeat is taken and its read level recorded, at level 0
+// and at level 1 alike (r2.881: the refusal is at the grant, never at the
+// heartbeat); at level 1 a host whose process reads only level 0 is then
+// known old, so placement skips it (its grant is refused at the publication
+// boundary: TestThePublicationBoundaryRefusesAnAskForAnOldServer).
+func TestFormatGateRecordsAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	if err := r.fgHeartbeat("node-a", 0); err != nil {
 		t.Fatalf("level 0: an old binary's heartbeat was refused: %v", err)
 	}
 	r.m.format.v.Store(1)
-	if err := r.fgHeartbeat("node-a", 0); !binaryTooOld(err) || !strings.Contains(status.Convert(err).Message(), "reads format level 0") {
-		t.Fatalf("level 1: an old binary's heartbeat: %v, want FailedPrecondition with reason %s", err, lifecycleclient.ReasonBinaryTooOld)
+	if err := r.fgHeartbeat("node-a", 0); err != nil {
+		t.Fatalf("level 1: an old binary's heartbeat was refused: %v, want accepted and recorded", err)
+	}
+	if why := r.m.placementTooOld("node-a"); !strings.Contains(why, "binary_too_old") {
+		t.Fatalf("level 1: node-a after its level-0 report: placement %q, want known old", why)
 	}
 	if err := r.fgHeartbeat("node-b", 1); err != nil {
 		t.Fatalf("level 1: a binary that reads level 1 was refused: %v", err)
@@ -340,8 +344,11 @@ func TestAServerReadsTheLowestLevelOfItsProcesses(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "new-proc", "vb", 1); err != nil {
 		t.Fatalf("level 1: the new process's own heartbeat was refused: %v", err)
 	}
-	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); !binaryTooOld(err) {
-		t.Fatalf("level 1: the old process's heartbeat: %v", err)
+	if err := r.fgProcessHeartbeat("node-b", "old-proc", "va", 0); err != nil {
+		t.Fatalf("level 1: the old process's heartbeat was refused: %v, want accepted and recorded", err)
+	}
+	if r.m.placementTooOld("node-b") == "" {
+		t.Fatal("level 1: node-b is placeable while its old process is live")
 	}
 }
 

@@ -285,3 +285,23 @@ func TestAV11AttachRefusesARemoteThatDeclinesTheHeadFormat(t *testing.T) {
 		t.Fatalf("level 1 over a capable remote: %v; want upgraded", err)
 	}
 }
+
+// A fresh store (every chunk absent, nothing local to compare) upgraded at
+// level 1 with no clean-stop proof runs no compare pass and holds no cut:
+// its chunks are absent, not unknown, so the first cut (a snapshot right
+// after a new volume starts) is not refused in_progress.
+func TestAFreshStoreAtLevelOneRunsNoUpgradePass(t *testing.T) {
+	withV11Format(t)
+	withoutPassWait(t)
+	s, l, _ := lazyFreshVolume(t)
+	if st := l.Stats().UpgradePass; st.State == "running" {
+		t.Fatalf("a fresh store's upgrade pass: %+v, want none (nothing unknown to compare)", st)
+	}
+	if _, err := s.Write(1, makeBlock(ctBlockSize, 0xF1)); err != nil {
+		t.Fatal(err)
+	}
+	var refusal *ErrUpgradePassInProgress
+	if _, err := l.Cut(ctTimeout(t)); errors.As(err, &refusal) || err != nil {
+		t.Fatalf("the first cut of a fresh store at level 1: %v, want it to run", err)
+	}
+}

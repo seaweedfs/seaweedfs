@@ -35,7 +35,7 @@ func attestStores(t *testing.T, addr string, epoch uint64) {
 	store := func(b byte) []byte { id := make([]byte, 16); id[15] = b; return id }
 	att := &control.StoreAttestation{VolumeId: "v1", ReplicaId: "r1", Epoch: epoch, Stores: []*control.AttestedStore{
 		{ReplicaId: "r1", StoreId: store(1)}, {ReplicaId: "r2", StoreId: store(2)}}}
-	if _, err := control.NewObservationServiceClient(c).ReportHeartbeat(context.Background(), &control.HeartbeatReport{
+	if _, err := control.NewObservationServiceClient(c).ReportHeartbeat(context.Background(), &control.HeartbeatReport{ReadsLevel: 1,
 		ServerId: "s1", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots:            []*control.HeartbeatSlot{{VolumeId: "v1", ReplicaId: "r1", DataAddr: "127.0.0.1:19101", CtrlAddr: "127.0.0.1:19102"}},
 		StoreAttestation: att}); err != nil {
