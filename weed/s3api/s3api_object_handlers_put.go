@@ -1285,7 +1285,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		if routedAmbiguous {
 			createFn = func() s3err.ErrorCode {
-				return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, s3a.uploadedChunksExist, createUnderLock)
+				return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
 			}
 		}
 		createCode = s3a.withObjectWriteLock(bucket, object, preconditionFn, createFn)
@@ -1305,9 +1305,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			if upload, ok := multipartPartUpload(r); ok {
 				routeObject = upload.object
 			}
-			landed, absent := s3a.confirmCreateLanded(filePath, bucket, object, routeObject, entry, chunkResult.FileChunks, finalize)
+			landed, absent, landedTsNs := s3a.confirmCreateLanded(filePath, bucket, object, routeObject, entry, chunkResult.FileChunks, finalize)
 			if landed {
-				createCode = s3err.ErrNone
+				createCode, commitLogTsNs = s3err.ErrNone, landedTsNs
 			}
 			// The filer forwards a conditional create to its ring owner, which
 			// the lookups may not reach; only a refusal proves it never committed.
@@ -1370,7 +1370,7 @@ const createLookupTimeout = 10 * time.Second
 // verifiably-live chunks or a directory conflict with them falls through to
 // the normal create — an empty upload has nothing to verify, so neither the
 // absent nor the lookalike-entry outcome is provable for it.
-func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object string, owner pb.ServerAddress, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize, entryCreated *bool, chunksExist func(ctx context.Context, chunks []*filer_pb.FileChunk) bool, createUnderLock func(cond *filer_pb.WriteCondition) s3err.ErrorCode) s3err.ErrorCode {
+func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object string, owner pb.ServerAddress, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize, entryCreated *bool, commitLogTsNs *int64, chunksExist func(ctx context.Context, chunks []*filer_pb.FileChunk) bool, createUnderLock func(cond *filer_pb.WriteCondition) s3err.ErrorCode) s3err.ErrorCode {
 	dir, name := path.Dir(filePath), path.Base(filePath)
 	lookupCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 	defer cancel()
@@ -1426,6 +1426,7 @@ func (s3a *S3ApiServer) createAfterAmbiguousRoute(filePath, bucket, object strin
 				return s3err.ErrInternalError
 			}
 			*entryCreated = true
+			*commitLogTsNs = existing.GetCommitTsNs()
 			if finalize != nil && finalize.afterCreate != nil {
 				if code := finalize.afterCreate(entry); code != s3err.ErrNone {
 					// Same undo the create path applies when post-create
@@ -1529,7 +1530,7 @@ func chunkNeedleExists(ctx context.Context, fileUrl, jwt string) bool {
 // have committed on to lack the entry, the only outcome where the uploaded
 // chunks are orphaned. routeObject picks the owner filers to check: the object
 // itself, or for a staged part the object its upload completes into.
-func (s3a *S3ApiServer) confirmCreateLanded(filePath, bucket, object, routeObject string, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize) (landed, absent bool) {
+func (s3a *S3ApiServer) confirmCreateLanded(filePath, bucket, object, routeObject string, entry *filer_pb.Entry, uploaded []*filer_pb.FileChunk, finalize *putFinalize) (landed, absent bool, commitLogTsNs int64) {
 	dir, name := path.Dir(filePath), path.Base(filePath)
 	owner := s3a.routableWriteOwner(bucket, routeObject)
 	lookupCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
@@ -1565,6 +1566,7 @@ func (s3a *S3ApiServer) confirmCreateLanded(filePath, bucket, object, routeObjec
 			return s3err.ErrNone
 		}
 		glog.Warningf("putToFiler: create entry for %s failed but the entry exists, treating the write as successful", filePath)
+		commitLogTsNs = existing.GetCommitTsNs()
 		if finalize == nil || finalize.afterCreate == nil {
 			landed = true
 			return s3err.ErrNone
@@ -1579,7 +1581,7 @@ func (s3a *S3ApiServer) confirmCreateLanded(filePath, bucket, object, routeObjec
 		landed = true
 		return s3err.ErrNone
 	})
-	return landed, absent
+	return landed, absent, commitLogTsNs
 }
 
 // createTargetFilers lists the filers a failed create could have committed on:
