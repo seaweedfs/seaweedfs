@@ -27,9 +27,10 @@ func (wfs *WFS) shouldCacheUploadedChunk(offset int64) bool {
 
 // maybeManifestize folds a file's chunks into manifests as
 // filer.MaybeManifestize does, except on a mount with a scoped filer token: a
-// filer serving a scoped token stores no new chunk in an entry that holds
-// manifests, so every later write to a folded file would be refused. Such a
-// mount keeps chunk lists flat.
+// filer serving a scoped token stores only the manifests it wrote itself and
+// refuses any other, since a manifest could name chunks the token may not
+// reach. Such a mount keeps chunk lists flat and leaves folding to the filer;
+// its later commits send the filer's manifests back as they were stored.
 func (wfs *WFS) maybeManifestize(fullPath util.FullPath, chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
 	if wfs.chunkProofs != nil && wfs.filerTokenScoped() {
 		return chunks, nil
