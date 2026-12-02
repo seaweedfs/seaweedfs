@@ -187,3 +187,41 @@ func TestCancelledScanOfAStalledTableReturns(t *testing.T) {
 		t.Fatal("a cancelled scan stayed blocked on its table lookup")
 	}
 }
+
+// manyRowsTopic is a topic whose logs hold more rows than a flushed data
+// source buffers, so its producer blocks sending.
+func manyRowsTopic(t *testing.T) (*topictabletest.Filer, *HybridMessageScanner) {
+	t.Helper()
+	f := topictabletest.StartFiler(t)
+	logs := topic.NewTopic("test", "many")
+	f.PutTopicConf(t, logs, &mq_pb.ConfigureTopicResponse{MessageRecordType: tableRecordType})
+	putPartitionDirs(f, logs)
+	f.PutLogFile(t, logs, tablePartitionA, tableMessages(t, 6, 400)...)
+	hms, err := NewHybridMessageScanner(f.FilerClient(), tableTestBroker{}, logs.Namespace, logs.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, hms
+}
+
+// Closing a source whose producer is blocked sending stops the producer;
+// nothing sends on a channel closed under it.
+func TestClosingAFlushedSourceStopsItsBlockedProducer(t *testing.T) {
+	_, hms := manyRowsTopic(t)
+	source := NewStreamingFlushedDataSource(context.Background(), hms, tablePartitionA, HybridScanOptions{Predicate: func(*schema_pb.RecordValue) bool { return true }})
+	if result, err := source.Next(); err != nil || result == nil {
+		t.Fatalf("first row %v %v", result, err)
+	}
+	// let the producer fill the buffer and block on the next send
+	deadline := time.Now().Add(5 * time.Second)
+	for len(source.resultChan) < cap(source.resultChan) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	source.Close()
+	for !source.finished.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the producer kept running after its source was closed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

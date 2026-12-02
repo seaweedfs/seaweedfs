@@ -1546,15 +1546,16 @@ type StreamingFlushedDataSource struct {
 	partition    topic.Partition
 	options      HybridScanOptions
 	mergedReadFn func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error)
-	resultChan   chan *HybridScanResult
-	errorChan    chan error
-	doneChan     chan struct{}
-	started      bool
-	finished     atomic.Bool
+	// the producer sends on and closes resultChan, and sends at most one error
+	resultChan chan *HybridScanResult
+	errorChan  chan error
+	// closed by Close: the producer stops sending and exits
+	stop     chan struct{}
+	stopOnce sync.Once
+	started  bool
+	finished atomic.Bool
 	// the read delivers the offsets below it from the topic's table only
 	tableMark atomic.Int64
-	closed    int32 // atomic flag to prevent double close
-	mu        sync.RWMutex
 }
 
 func NewStreamingFlushedDataSource(ctx context.Context, hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
@@ -1565,7 +1566,7 @@ func NewStreamingFlushedDataSource(ctx context.Context, hms *HybridMessageScanne
 		options:    options,
 		resultChan: make(chan *HybridScanResult, 100), // Buffer for better performance
 		errorChan:  make(chan error, 1),
-		doneChan:   make(chan struct{}),
+		stop:       make(chan struct{}),
 		started:    false,
 	}
 	table := hms.partitionTable(ctx, partition)
@@ -1586,14 +1587,8 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 	s.started = true
 
 	go func() {
-		defer func() {
-			// Use atomic flag to ensure channels are only closed once
-			if atomic.CompareAndSwapInt32(&s.closed, 0, 1) {
-				close(s.resultChan)
-				close(s.errorChan)
-				close(s.doneChan)
-			}
-		}()
+		defer s.finished.Store(true)
+		defer close(s.resultChan)
 
 		// Set up time range for scanning
 		startTime := time.Unix(0, s.options.StartTimeNs)
@@ -1670,31 +1665,13 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 				Source:    source,
 			}
 
-			// Check if already closed before trying to send
-			if atomic.LoadInt32(&s.closed) != 0 {
-				return true, nil // Stop processing if closed
-			}
-
-			// Send result to channel with proper handling of closed channels
 			select {
 			case s.resultChan <- result:
 				return false, nil
-			case <-s.doneChan:
-				return true, nil // Stop processing if closed
-			default:
-				// Check again if closed (in case it was closed between the atomic check and select)
-				if atomic.LoadInt32(&s.closed) != 0 {
-					return true, nil
-				}
-				// If not closed, try sending again with blocking select
-				select {
-				case s.resultChan <- result:
-					return false, nil
-				case <-s.doneChan:
-					return true, nil
-				case <-s.ctx.Done():
-					return true, s.ctx.Err()
-				}
+			case <-s.stop:
+				return true, nil
+			case <-s.ctx.Done():
+				return true, s.ctx.Err()
 			}
 		}
 
@@ -1703,18 +1680,9 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 		_, _, err := s.mergedReadFn(startPosition, stopTsNs, eachLogEntryFn)
 
 		if err != nil {
-			// Only try to send error if not already closed
-			if atomic.LoadInt32(&s.closed) == 0 {
-				select {
-				case s.errorChan <- fmt.Errorf("flushed data scan failed: %v", err):
-				case <-s.doneChan:
-				default:
-					// Channel might be full or closed, ignore
-				}
-			}
+			// the only send, so the buffer takes it; it precedes closing resultChan
+			s.errorChan <- fmt.Errorf("flushed data scan failed: %w", err)
 		}
-
-		s.finished.Store(true)
 	}()
 }
 
@@ -1726,13 +1694,17 @@ func (s *StreamingFlushedDataSource) Next() (*HybridScanResult, error) {
 	select {
 	case result, ok := <-s.resultChan:
 		if !ok {
-			return nil, nil // No more results
+			// the producer's error, if any, was sent before it closed resultChan
+			select {
+			case err := <-s.errorChan:
+				return nil, err
+			default:
+				return nil, nil
+			}
 		}
 		return result, nil
 	case err := <-s.errorChan:
 		return nil, err
-	case <-s.doneChan:
-		return nil, nil
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
 	}
@@ -1745,13 +1717,9 @@ func (s *StreamingFlushedDataSource) HasMore() bool {
 	return !s.finished.Load() || len(s.resultChan) > 0
 }
 
+// Close stops the producer, which closes its channels itself as it exits.
 func (s *StreamingFlushedDataSource) Close() error {
-	// Use atomic flag to ensure channels are only closed once
-	if atomic.CompareAndSwapInt32(&s.closed, 0, 1) {
-		close(s.doneChan)
-		close(s.resultChan)
-		close(s.errorChan)
-	}
+	s.stopOnce.Do(func() { close(s.stop) })
 	return nil
 }
 
