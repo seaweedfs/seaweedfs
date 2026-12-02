@@ -365,6 +365,13 @@ var errShadowMiss = errors.New("storage: chunk record shadow: an engine candidat
 // the misses and, when withExtra (tests: a full scan of the record, too
 // slow for a barrier), the record's extra candidates. Caller holds stMu.
 func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool, withExtra, proceeds bool) (miss, extra []uint64) {
+	return s.checkAfter(engine, skip, nil, withExtra, proceeds)
+}
+
+// checkAfter is check for candidates judged after the guest pause: after,
+// when set, names the chunks written since the barrier (the record already
+// counts those writes), which are no record extra of this cut.
+func (s *chunkRecordShadow) checkAfter(engine map[uint64]bool, skip, after func(uint64) bool, withExtra, proceeds bool) (miss, extra []uint64) {
 	s.rec.mu.Lock()
 	for idx := range engine {
 		if !isRecordCandidate(kindByCode[s.rec.kinds[idx]]) && !skip(idx) {
@@ -376,7 +383,7 @@ func (s *chunkRecordShadow) check(engine map[uint64]bool, skip func(uint64) bool
 		s.fullScans++
 		for idx, code := range s.rec.kinds {
 			k := kindByCode[code]
-			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) {
+			if isRecordCandidate(k) && !engine[uint64(idx)] && !s.scratchHoldsLocked(uint64(idx), k) && !s.openedChangedLocked(uint64(idx), k) && (after == nil || !after(uint64(idx))) {
 				extra = append(extra, uint64(idx))
 			}
 		}

@@ -532,51 +532,79 @@ func (l *chunkLayerImpl) resolveTouchFilled() {
 // missed. Production leaves it nil: the scan is O(chunks).
 var candidateOracle func(string)
 
-// checkCandidatesAgainstScan is the oracle: the full scan of the old
-// candidate step at this barrier, against what this barrier's candidates
-// will be (the touched set's, unioned with l.dirty and allDirty as the
-// barrier does next, as the scan's were). A chunk in the live set (touched
-// after the take) or covered by a pending recovery request is the next
-// cut's, not a miss.
-func (l *chunkLayerImpl) checkCandidatesAgainstScan(candidates map[uint64]bool) {
-	report := candidateOracle
-	if report == nil {
-		return
+// candidateOracleScan is the oracle's half at the barrier (tests only, nil
+// in production, never counted as pause work): the full scan of the old
+// candidate step, the chunks it would make candidates now.
+func (l *chunkLayerImpl) candidateOracleScan() map[uint64]bool {
+	if candidateOracle == nil {
+		return nil
 	}
 	l.stMu.Lock()
 	base := l.remoteLSN
-	all := l.allDirty
-	dirty := make(map[uint64]bool, len(l.dirty))
-	for i := range l.dirty {
-		dirty[i] = true
-	}
 	l.stMu.Unlock()
-	if all {
-		return // every chunk is a candidate of this barrier
-	}
+	want := map[uint64]bool{}
 	l.s.mu.RLock()
 	defer l.s.mu.RUnlock()
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	pendingFilled := l.touchFilled.Load()
-	l.unkMu.Lock()
-	live := l.touched
-	defer l.unkMu.Unlock()
 	for idx := 0; idx < l.s.v3.mapEntries.len(); idx++ {
 		i := uint64(idx)
-		if candidates[i] || dirty[i] || (l.absent[i] && !l.chunkHasLocalLocked(i)) {
+		if l.absent[i] && !l.chunkHasLocalLocked(i) {
 			continue
 		}
 		e := l.s.v3.mapEntries.at(idx)
-		if !((e.Unknown && !l.knownEqualToHeadLocked(i)) || e.LSN > base) {
-			continue
+		if (e.Unknown && !l.knownEqualToHeadLocked(i)) || e.LSN > base {
+			if pendingFilled && l.filledClean[i] != (filledMark{}) {
+				continue // a recovery's touches are pending: the next cut's
+			}
+			want[i] = true
 		}
-		if (live != nil && live.has(i)) || (pendingFilled && l.filledClean[i] != (filledMark{})) {
-			continue
-		}
-		report(fmt.Sprintf("candidate oracle: chunk %d is a candidate by the full scan (unknown=%v lsn=%d remoteLSN=%d) but not by the touched set", i, e.Unknown, e.LSN, base))
+	}
+	return want
+}
+
+// candidateOracleCompare is the oracle's half after the judgement: a chunk
+// the barrier's full scan makes a candidate that the judged candidates miss
+// is a finding.
+func candidateOracleCompare(want, got map[uint64]bool) {
+	report := candidateOracle
+	if report == nil {
 		return
 	}
+	for i := range want {
+		if !got[i] {
+			report(fmt.Sprintf("candidate oracle: chunk %d is a candidate by the full scan at the barrier but not by the judged touched set", i))
+			return
+		}
+	}
+}
+
+// requeueTaken returns a cut's taken sets when it ends before judging them
+// (a refusal in or right after the pause): the touched members are touched
+// again, the dirty set rejoins l.dirty, and a BASE write's allDirty stays.
+func (l *chunkLayerImpl) requeueTaken(taken *candidateSet, dirty map[uint64]bool, all bool) {
+	var back []uint64
+	taken.each(func(c uint64) { back = append(back, c) })
+	l.touch(back...)
+	l.returnTouched(taken)
+	l.stMu.Lock()
+	for idx := range dirty {
+		l.dirty[idx] = true
+	}
+	if all {
+		l.allDirty = true
+	}
+	l.dirtyVer++
+	l.stMu.Unlock()
+}
+
+// writtenSinceTake reports whether chunk idx was touched since the barrier
+// took the set: a write after the barrier (the live set holds it).
+func (l *chunkLayerImpl) writtenSinceTake(idx uint64) bool {
+	l.unkMu.Lock()
+	defer l.unkMu.Unlock()
+	return l.touched != nil && idx < l.numChunks && l.touched.has(idx)
 }
 
 // pauseOp counts n per-candidate operations if the guest is paused.
@@ -922,7 +950,7 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 		for _, c := range members {
 			f(c)
 		}
-	})
+	}, math.MaxUint64)
 	return out
 }
 
@@ -962,7 +990,7 @@ func (l *chunkLayerImpl) captureCandidates() map[uint64]bool {
 // reader, taken by the barrier). Its work is O(changed): the WAL's dirty
 // entries, the own batch, and the set's members, each judged on its own; no
 // map of every chunk is walked. visits counts every chunk index it touched.
-func (l *chunkLayerImpl) candidatesFrom(members func(func(uint64))) (map[uint64]bool, int64) {
+func (l *chunkLayerImpl) candidatesFrom(members func(func(uint64)), upTo uint64) (map[uint64]bool, int64) {
 	out := map[uint64]bool{}
 	var base uint64
 
@@ -975,7 +1003,7 @@ func (l *chunkLayerImpl) candidatesFrom(members func(func(uint64))) (map[uint64]
 		visits++
 		// Retention in the local WAL is not dirt since HEAD. Lower-LSN
 		// BASE/direct changes remain conservative through UNKNOWN below.
-		if e.LSN > base {
+		if e.LSN > base && e.LSN <= upTo {
 			out[l.chunkOf(e.LBA)] = true
 		}
 	}
@@ -1600,23 +1628,67 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	l.cutPhase("candidates")
 	candidateStart := time.Now()
+	// The pause does O(1) work: the touched set and the dirty set are taken
+	// by pointer swaps and the copy window opens over what they name (a
+	// superset of the candidates). Every per-candidate step runs after the
+	// pause, under the window: the judgement, the versions (atomic with the
+	// write path), staged reuse, the base refs and the copy-order hint.
 	taken := l.takeTouched()
-	candidates, visits := l.candidatesFrom(taken.each)
-	visits += int64(len(taken.summary)) // the summary words the walk read
-	l.pauseOp(int(visits))
-	l.returnTouched(taken)
-	l.checkCandidatesAgainstScan(candidates) // tests only (nil in production)
+	oracleWant := l.candidateOracleScan() // tests only (nil in production)
 	l.stMu.Lock()
-	all := l.allDirty
-	for idx := range l.dirty {
+	dirtyTaken, all := l.dirty, l.allDirty
+	l.dirty, l.allDirty = map[uint64]bool{}, false
+	l.cutLSN = h
+	l.stMu.Unlock()
+	own := l.own // stable for the cut (set and cleared under capMu)
+	covers := func(idx uint64) bool { return all || taken.has(idx) || dirtyTaken[idx] || own[idx] }
+	windowStart := time.Now()
+	w, installErr := l.installCOWWindow(covers, spill)
+	if installErr == nil {
+		w.budget = budget
+	}
+	// The barrier ends here. A pre-copy attempt's drained frontend stays
+	// drained until its freeze decision below, made on the judged tail: its
+	// guest pause runs to that release, as before. An ordinary cut's guest
+	// is back now, and its pause did O(1) work.
+	drained := releasePrecopy != nil
+	l.s.captureMu.Unlock()
+	st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
+	if !drained {
+		l.paused = false
+		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
+	}
+	releaseDrain := func() {
+		if drained {
+			if releasePrecopy != nil && !detach {
+				releasePrecopy()
+				releasePrecopy = nil
+			}
+			l.paused = false
+			st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
+			drained = false
+		}
+	}
+	if installErr != nil {
+		releaseDrain()
+		l.requeueTaken(taken, dirtyTaken, all)
+		return chunkCutResult{}, fmt.Errorf("storage: capture copy: %w", installErr)
+	}
+
+	// After the pause. The judgement: the touched set's members with the
+	// map scan's predicate, the WAL entries up to H, the own batch, the
+	// taken dirty set, and every chunk after a BASE write.
+	candidates, visits := l.candidatesFrom(taken.each, h)
+	visits += int64(len(taken.summary)) // the summary words the walk read
+	l.pauseOp(int(visits))              // each step counts itself if it ever runs in the pause
+	for idx := range dirtyTaken {
 		visits++
-		l.pauseOp(1)
 		candidates[idx] = true
 	}
+	l.stMu.Lock()
 	if all {
 		for i := uint64(0); i < l.numChunks; i++ {
 			visits++
-			l.pauseOp(1)
 			// An absent chunk with no local write is HEAD's content by
 			// definition: comparing it would only fetch it back.
 			if l.absent[i] && !l.chunkHasLocalLocked(i) {
@@ -1625,77 +1697,79 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			candidates[i] = true
 		}
 	}
+	l.stMu.Unlock()
+	candidateOracleCompare(oracleWant, candidates) // tests only
 	// A chunk known to hold HEAD's bytes at its current version (a clean
 	// fill, or a compare by a cut that did not publish) is not compared
 	// again, whatever returned it to the dirty set: any write since raises
 	// its version, and a newer HEAD changes its ref. A chunk an own batch
 	// re-uploads under this layer's key stays: equal bytes are its point.
-	l.pauseOp(len(candidates)) // the known-equal filter
+	l.stMu.Lock()
+	l.pauseOp(len(candidates))
 	for idx := range candidates {
 		if l.knownEqualToHeadLocked(idx) {
 			delete(candidates, idx)
 		}
 	}
-	if sh := l.shadow; sh != nil {
-		// Extras are judged only for a cut that can proceed: a store behind
-		// HEAD (H below its RemoteLSN) is refused before any upload, and its
-		// writes are not dirt above HEAD to the engine.
-		proceeds := h >= l.head.RemoteLSN
-		miss, extra := sh.check(candidates, l.shadowExemptLocked, l.testShadowCheck != nil && proceeds, proceeds)
-		if hook := l.testShadowCheck; hook != nil {
-			hook(miss, extra)
-		}
-	}
-	// A staged chunk stands for the barrier copy while no write reached
-	// it since staging (its version is unchanged) and HEAD is the one it
-	// was compared against.
+	l.stMu.Unlock()
+	// Each candidate's version at the barrier: the version a guest write's
+	// save recorded with its bytes, else the live one, read atomically with
+	// the write path; the window closes on a chunk only after this and its
+	// upload. A staged chunk stands for the barrier copy while its version
+	// is the barrier's and HEAD is the one it was compared against.
 	var captured []capturedChunk
-	var capturedVersions map[uint64]uint64
-
-	capturedVersions = make(map[uint64]uint64, len(candidates))
-
-	useStaged := map[uint64]bool{}
-	l.pauseOp(len(candidates)) // versions and staged reuse
+	capturedVersions := make(map[uint64]uint64, len(candidates))
+	l.pauseOp(2 * len(candidates)) // versions, staged reuse
 	for idx := range candidates {
-		if capturedVersions != nil {
-			capturedVersions[idx] = l.chunkVersion(idx)
-		}
-		if sc, ok := staged[idx]; ok && sc.ver == l.chunkVersion(idx) && sc.headGen == l.head.Gen {
+		capturedVersions[idx] = w.versionAt(idx)
+	}
+	useStaged := map[uint64]bool{}
+	l.stMu.Lock()
+	for idx := range candidates {
+		if sc, ok := staged[idx]; ok && sc.ver == capturedVersions[idx] && sc.headGen == l.head.Gen {
 			useStaged[idx] = true
 			captured = append(captured, sc.capturedChunk)
 		}
 	}
+	if sh := l.shadow; sh != nil {
+		// Extras are judged only for a cut that can proceed: a store behind
+		// HEAD (H below its RemoteLSN) is refused before any upload, and its
+		// writes are not dirt above HEAD to the engine. A chunk written since
+		// the barrier is in the live touched set: the record counts its write.
+		proceeds := h >= l.head.RemoteLSN
+		after := l.writtenSinceTake
+		skip := func(idx uint64) bool { return l.shadowExemptLocked(idx) || after(idx) }
+		miss, extra := sh.checkAfter(candidates, skip, after, l.testShadowCheck != nil && proceeds, proceeds)
+		if hook := l.testShadowCheck; hook != nil {
+			hook(miss, extra)
+		}
+	}
 	st.CandidateVisits = visits
 	l.inflight = candidates
-	l.dirty = map[uint64]bool{}
-	l.allDirty = false
-	l.cutLSN = h
-	l.pauseOp(len(candidates)) // the cut's base refs
+	l.pauseOp(2 * len(candidates)) // the shadow check, the base refs
 	baseHead := l.cutBaseLocked(candidates)
 	l.stMu.Unlock()
+	w.narrow(candidates, useStaged, baseHead.Chunks)
+	l.returnTouched(taken)
 	l.cutPhase("compare")
-	// Candidates, mutation versions and the copy-order hint belong to the same barrier.
-	// Do not sample the owned map after COW writers are admitted again.
-	l.pauseOp(len(candidates)) // the copy-order hint
+	l.pauseOp(len(candidates))
 	recent := l.chunkRecency(candidates, h)
 	st.CandidateNs += time.Since(candidateStart).Nanoseconds()
-	// The authoritative candidate set is fixed with mutation admission closed.
 	// The owner callback is nonblocking and may stop only an already drained
 	// frontend; rejected attempts remain ordinary COW cuts.
 	if freeze := l.precopyFreeze; freeze != nil && context.Cause(ctx) == nil {
 		tail := uint64(len(candidates)) * uint64(l.blockSize) * l.chunkBlocks
 		detach = freeze(tail, pauseStart, st)
 	}
+	releaseDrain()
 	if guestFrozen && !detach {
-		unlockCapture()
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
+		l.endCOWWindow(w)
 		l.requeueCut(all)
 		return chunkCutResult{}, errors.Join(ErrFrozenTailTooLarge, context.Cause(ctx), l.admit())
 	}
 
 	if h < baseHead.RemoteLSN && !l.supersededBy(baseHead) {
-		unlockCapture()
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
+		l.endCOWWindow(w)
 		// HEAD holds the image of a later LSN than this host's log has
 		// reached: publishing would move remote_lsn backwards. Refused
 		// before any upload. (A HEAD of a newer holder fences below.)
@@ -1704,35 +1778,19 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 
 	st.CandidateChunks = max(st.CandidateChunks, len(candidates))
-	var copyErr error
 	copyStart := time.Now()
 	bytesBeforeCopy := st.UploadedBytes
-	{
-		var w *cutCOWWindow
-		windowStart := time.Now()
-		w, copyErr = l.installCOWWindow(candidates, useStaged, baseHead.Chunks, spill)
-		if copyErr == nil {
-			w.budget = budget
-		}
-		unlockCapture()
-		st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
-		copyStart = time.Now()
-		if copyErr == nil {
-			var copied []capturedChunk
-			copied, copyErr = l.copyCOWWindow(ctx, w, recent, capturedVersions, baseHead)
-			for _, c := range copied {
-				if c.key != "" {
-					st.UploadedChunks++
-					st.UploadedBytes += int64(c.size)
-				}
-			}
-			captured = append(captured, copied...)
-			st.COWWALReadAttempts, st.COWLocalReadNs = w.walReads.Load(), w.localReadNs.Load()
-			st.COWSavedChunks = int(w.saved.Load())
-			st.COWSaveNs, st.COWWaitNs = w.saveNs.Load(), w.waitNs.Load()
+	copied, copyErr := l.copyCOWWindow(ctx, w, recent, capturedVersions, baseHead)
+	for _, c := range copied {
+		if c.key != "" {
+			st.UploadedChunks++
+			st.UploadedBytes += int64(c.size)
 		}
 	}
+	captured = append(captured, copied...)
+	st.COWWALReadAttempts, st.COWLocalReadNs = w.walReads.Load(), w.localReadNs.Load()
+	st.COWSavedChunks = int(w.saved.Load())
+	st.COWSaveNs, st.COWWaitNs = w.saveNs.Load(), w.waitNs.Load()
 
 	st.CopyNs = time.Since(copyStart).Nanoseconds()
 	if st.UploadedBytes > bytesBeforeCopy {

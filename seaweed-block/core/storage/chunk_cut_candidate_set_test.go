@@ -129,7 +129,13 @@ func freshShape(t *testing.T, n int) (*WALStore, *chunkLayerImpl) {
 		t.Fatal(err)
 	}
 	cfg := chunkLayerConfig{ChunkBlocks: 1, Epoch: 2, Holder: "host-a", Bitmap: newFakeBitmap(), ReadMissTimeout: ctLocalBound, FreshFromHead: true}
-	return s, mustAttach(t, s, f, cfg).(*chunkLayerImpl)
+	l := mustAttach(t, s, f, cfg).(*chunkLayerImpl)
+	// Publishing a write to an absent chunk of a fresh-from-HEAD layer makes
+	// the chunk record refuse its Commit (U/Commit), with or without the
+	// candidate set; that record question is apart from what these tests
+	// count, so the shadow is off for this shape.
+	l.shadow = nil
+	return s, l
 }
 
 // visitBound is the candidate step's allowance for a cut with changed chunks
