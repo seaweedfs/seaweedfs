@@ -173,6 +173,11 @@ func (l *chunkLayerImpl) loadChunkRecordV11(dir string, epoch uint64) (*chunkRec
 		valid[seg] = 0
 	}
 	sh := &chunkRecordShadow{zeroSum: l.zeroChunkSum(), version: l.chunkVersion, v11: true}
+	for seg := range rebuilt {
+		if first := seg * chunkRecordSegment; !sh.rebuilt || first < sh.cursorBack {
+			sh.cursorBack, sh.rebuilt = first, true
+		}
+	}
 	sh.applied.Store(storePos)
 	rec, err := newChunkRecordRuntime(dir, l.numChunks, epoch, sh.applied.Load, kinds, hashes, valid, ld.Header.G, changedAtOpen)
 	if err != nil {

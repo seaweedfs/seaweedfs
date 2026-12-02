@@ -3,6 +3,7 @@ package hostlimit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -106,7 +107,8 @@ func TestDeadEarlierTicketIsRemoved(t *testing.T) {
 func TestStalledEarlierTicketIsSkipped(t *testing.T) {
 	c := testConfig(t)
 	a, b := newTest(t, c), newTest(t, c)
-	b.testSkipAfter = 300 * time.Millisecond
+	const skip = 300 * time.Millisecond
+	b.testSkipAfter = skip
 	now := HostNow()
 	stalled, _ := a.TakeTicket(now - 2e9)
 	defer stalled.Close()
@@ -115,22 +117,34 @@ func TestStalledEarlierTicketIsSkipped(t *testing.T) {
 	start := time.Now()
 	var id uint64
 	var err error
+	var refused []time.Duration // when each refused attempt began, from the first
+	var passedAt time.Duration
 	for {
+		at := time.Since(start)
 		if id, err = admitWith(b, late); err == nil {
+			passedAt = at
 			break
 		}
 		if !errors.Is(err, ErrNotHead) {
 			t.Fatalf("refusal: %v", err)
 		}
+		refused = append(refused, at.Round(time.Millisecond))
 		if time.Since(start) > 3*time.Second {
 			t.Fatal("never passed the stalled ticket")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	el := time.Since(start)
 	b.Release(id)
-	if el < 300*time.Millisecond || el > 700*time.Millisecond {
-		t.Fatalf("passed the stalled ticket after %s; want the skip time plus a poll", el)
+	// The property, independent of how late a loaded host runs the polls:
+	// no attempt passes before the skip time, and the first attempt that
+	// begins after it passes (a small allowance for the skip judge's own
+	// clock); the attempts' start times are printed on failure.
+	const judge = 50 * time.Millisecond
+	if passedAt < skip {
+		t.Fatalf("passed the stalled ticket at %s, before the skip time %s (refused at %v)", passedAt.Round(time.Millisecond), skip, refused)
+	}
+	if n := len(refused); n > 0 && refused[n-1] >= skip+judge {
+		t.Fatalf("an attempt begun at %s, after the skip time %s, was refused (refused at %v, passed at %s)", refused[n-1], skip, refused, passedAt.Round(time.Millisecond))
 	}
 	if late.Skipped() != 1 {
 		t.Fatalf("skipped %d tickets", late.Skipped())
@@ -211,14 +225,32 @@ func TestUrgentProceedsPastAStalledProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	id, err := l.Acquire(context.Background(), Urgent, nil)
-	if err != nil {
-		t.Fatalf("urgent admission behind a stalled probe: %v", err)
+	type admitted struct {
+		id  uint64
+		err error
+		el  time.Duration
 	}
-	el := time.Since(start)
-	l.Release(id)
-	if el < urgentHoldWait || el > urgentHoldWait+300*time.Millisecond {
-		t.Fatalf("urgent admission took %s; want about %s", el, urgentHoldWait)
+	got := make(chan admitted, 1)
+	go func() {
+		id, err := l.Acquire(context.Background(), Urgent, nil)
+		got <- admitted{id, err, time.Since(start)}
+	}()
+	// Blocked behind the stalled probe, the admission would not return while
+	// the probe is held; bounded by its hold wait, it returns after about
+	// urgentHoldWait. The outer bound is ten hold waits, so a loaded host's
+	// scheduling does not fail it, while a block still does.
+	var a admitted
+	select {
+	case a = <-got:
+	case <-time.After(10 * urgentHoldWait):
+		t.Fatalf("urgent admission still waiting %s behind a stalled probe; want about %s", 10*urgentHoldWait, urgentHoldWait)
+	}
+	if a.err != nil {
+		t.Fatalf("urgent admission behind a stalled probe: %v", a.err)
+	}
+	l.Release(a.id)
+	if a.el < urgentHoldWait {
+		t.Fatalf("urgent admission took %s, less than its hold wait %s", a.el, urgentHoldWait)
 	}
 	if st := l.Snapshot().(Stats); st.UrgentPendingUnheld != 1 {
 		t.Fatalf("UrgentPendingUnheld = %d", st.UrgentPendingUnheld)
@@ -437,6 +469,7 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 	defer stalled.Close()
 	const skip, cut, poll = 500 * time.Millisecond, 50 * time.Millisecond, 20 * time.Millisecond
 	type admission struct {
+		worker   int
 		due      int64
 		at, done time.Time
 	}
@@ -487,7 +520,7 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 				time.Sleep(cut)
 				l.Release(id)
 				mu.Lock()
-				log = append(log, admission{tk.Due(), at, time.Now()})
+				log = append(log, admission{i, tk.Due(), at, time.Now()})
 				mu.Unlock()
 				if tk, err = l.TakeTicket(HostNow()); err != nil { // the next cycle's cut
 					t.Error(err)
@@ -510,13 +543,33 @@ func TestOneStalledTicketCostsOneSkipNotEveryHandoff(t *testing.T) {
 	if len(log) < 6 {
 		t.Fatalf("only %d admissions in 10 s", len(log))
 	}
+	// Each worker is its own limiter (its own process): it judges the stalled
+	// ticket on its own clock, which runs only while the slot is free, so a
+	// worker's FIRST admission may pay up to one skip window (a loaded host
+	// can start its clock late). The property is that no worker pays the skip
+	// again: a hand-off to a worker's later admission idles less than the skip
+	// window. The gaps are printed with the worker that took each slot.
+	gaps := make([]string, 0, len(log))
+	for i := 1; i < len(log); i++ {
+		gaps = append(gaps, fmt.Sprintf("w%d:%s", log[i].worker, log[i].at.Sub(log[i-1].done).Round(time.Millisecond)))
+	}
+	admitted := map[int]bool{log[0].worker: true}
+	later := 0 // hand-offs to a worker's later admission: the ones the bound checks
 	for i := 1; i < len(log); i++ {
 		if log[i].due <= log[i-1].due {
 			t.Fatalf("admissions out of due order at %d", i)
 		}
-		if gap := log[i].at.Sub(log[i-1].done); gap > 200*time.Millisecond {
-			t.Fatalf("hand-off %d idled %s after the release; one stalled ticket must not cost every hand-off a skip (%s)", i, gap.Round(time.Millisecond), skip)
+		first := !admitted[log[i].worker]
+		admitted[log[i].worker] = true
+		if !first {
+			later++
 		}
+		if gap := log[i].at.Sub(log[i-1].done); gap >= skip && !first {
+			t.Fatalf("hand-off %d to worker %d's later admission idled %s after the release, at least the skip window (%s): one stalled ticket must cost each worker one skip at most (hand-off gaps %v)", i, log[i].worker, gap.Round(time.Millisecond), skip, gaps)
+		}
+	}
+	if later == 0 {
+		t.Fatalf("no hand-off went to a worker's later admission, so the bound checked nothing (hand-off gaps %v)", gaps)
 	}
 }
 

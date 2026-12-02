@@ -8,7 +8,7 @@ import (
 
 // ErrSnapshotGenerationMissing refuses admission against an unstamped legacy
 // snapshot. Zero is not an incarnation and cannot be a delete target.
-var ErrSnapshotGenerationMissing = errors.New("layout: snapshot needs its v1.1 publishing generation: the first v1.1 HEAD write stamps legacy snapshots")
+var ErrSnapshotGenerationMissing = errors.New("layout: snapshot needs its v1.1 publishing generation: the first HEAD write by a v1.1 holder (its first cut) stamps it")
 
 // ErrHeadGenerationExhausted refuses publication instead of wrapping an
 // incarnation to zero.
@@ -35,13 +35,55 @@ func (h Head) StampSnapshotGenerations() (Head, bool, error) {
 	}
 	next := h.clone()
 	next.Version = HeadVersion1
+	next, err := next.stampedForWrite(h.Gen)
+	if err != nil {
+		return Head{}, false, err
+	}
+	return next, true, nil
+}
+
+// stampedForWrite gives every unstamped snapshot of a version-1 HEAD the
+// generation the write over base publishes (base + 1). A version-0 HEAD and
+// a fully stamped one come back as they are. runTransition applies it to
+// every write, so no writer leaves a version-1 HEAD with an unstamped entry.
+func (h Head) stampedForWrite(base uint64) (Head, error) {
+	if h.Version != HeadVersion1 || !h.hasUnstampedSnapshot() {
+		return h, nil
+	}
+	if base == ^uint64(0) {
+		return Head{}, ErrHeadGenerationExhausted
+	}
+	next := h.clone()
 	for name, s := range next.Snapshots {
 		if s.Gen == 0 {
-			s.Gen = h.Gen + 1
+			s.Gen = base + 1
 			next.Snapshots[name] = s
 		}
 	}
-	return next, true, nil
+	return next, nil
+}
+
+func (h Head) hasUnstampedSnapshot() bool {
+	for _, s := range h.Snapshots {
+		if s.Gen == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// checkWrite is check for a HEAD about to be written: a version-1 HEAD
+// carries no unstamped snapshot. Reads stay tolerant (DecodeHead re-encodes
+// through check), so a version-1 HEAD written before stamping still opens,
+// and its next write stamps it.
+func (h Head) checkWrite() error {
+	if err := h.check(); err != nil {
+		return err
+	}
+	if h.Version == HeadVersion1 && h.hasUnstampedSnapshot() {
+		return fmt.Errorf("%w: a version-1 HEAD write leaves a snapshot without its publishing generation", ErrMalformed)
+	}
+	return nil
 }
 
 // DeleteSnapshotAt removes only an already admitted incarnation. Admission

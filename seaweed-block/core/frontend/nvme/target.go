@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 )
@@ -81,6 +82,8 @@ type Target struct {
 	sessions sync.WaitGroup
 	logger   Logger
 	closed   chan struct{}
+	// Shared by all connections of this volume; guarded by mu.
+	nextWriteFailureLog time.Time
 
 	// Admin controller registry — populated on admin-queue
 	// Connect (§3.1 A10.5 + R3), looked up on IO-queue Connect
@@ -90,6 +93,18 @@ type Target struct {
 	nextCntlID uint16 // monotonic allocator; never reuses a CNTLID within a Target lifetime
 
 	stats targetStats
+}
+
+// Retryable failures can arrive on many connections at once. Keep the first
+// cause immediately, then emit at most one diagnostic per second per target.
+func (t *Target) allowWriteFailureLog(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now.Before(t.nextWriteFailureLog) {
+		return false
+	}
+	t.nextWriteFailureLog = now.Add(time.Second)
+	return true
 }
 
 // NewTarget builds a Target. Provider must be non-nil.
@@ -244,6 +259,9 @@ func (t *Target) handleConn(conn net.Conn) {
 	go func() {
 		select {
 		case <-t.closed:
+			// Open can still be waiting for provider readiness before a session
+			// starts. Closing the socket alone cannot wake that wait.
+			cancel()
 			_ = conn.Close()
 		case <-ctx.Done():
 		}

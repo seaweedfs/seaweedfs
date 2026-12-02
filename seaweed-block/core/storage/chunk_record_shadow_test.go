@@ -204,6 +204,7 @@ func TestShadowCutOfAPartialChunkKeepsItPartial(t *testing.T) {
 // E8: with no HEAD, a write checkpointed out of the WAL before attach stays
 // a candidate (the map's dirt), so the record starts it U, never HP.
 func TestShadowAttachKeepsACheckpointedWriteACandidate(t *testing.T) {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	s, _ := newMappedCheckpointStoreV3(t)
 	writeSynced(t, s, 5, 5)
 	if err := s.flusher.flushOnce(); err != nil {
@@ -615,6 +616,80 @@ func TestShadowScratchExemptionIsBoundToItsCapturedVersion(t *testing.T) {
 			}
 			if named == c.exempt {
 				t.Fatalf("chunk %d reported as an extra: %v, want %v", idx, named, !c.exempt)
+			}
+		})
+	}
+}
+
+// E6 on a v1.0 shadow: a cut captured a written absent chunk while its
+// absence stood (P: Hash skipped), and the flusher then completed the
+// chunk's local bits (landed, P to U, with no write and so no version
+// change) before the cut published. The publish's Commit at the captured
+// version meets U: it is skipped, not sent (the kernel refuses U/Commit),
+// and the chunk stays U, a candidate for the next cut.
+func TestShadowCommitAfterAChunkLandedSinceItsScratchCaptureIsSkipped(t *testing.T) {
+	s, l, _ := lazyFreshVolume(t)
+	const idx = 3
+	if _, err := s.Write(idx*ctChunkBlocks+1, makeBlock(ctBlockSize, 0xD3)); err != nil {
+		t.Fatal(err)
+	}
+	if k := shadowKind(l, idx); k != chunkkernel.Partial {
+		t.Fatalf("setup: the written absent chunk is %s, want P", k)
+	}
+	current := func() uint64 { return l.chunkVersion(idx) }
+	c := capturedChunk{idx: idx, version: current(), sum: [32]byte{1}}
+	l.shadow.hashed(c, current, chunkHead{}) // the cut's compare: skipped on P (a scratch capture)
+	l.stMu.Lock()
+	l.shadow.landed(idx) // the flusher completes the chunk's local bits
+	l.stMu.Unlock()
+	if k := shadowKind(l, idx); k != chunkkernel.Unknown || current() != c.version {
+		t.Fatalf("setup: after landing %s at version %d, want U at the captured version %d", k, current(), c.version)
+	}
+	l.shadowCommit([]capturedChunk{c}, map[uint64]uint64{idx: c.version}) // the publish
+	if n := shadowDefects(l); n != 0 {
+		t.Fatalf("%d shell events refused: Commit was sent for a chunk the record holds U", n)
+	}
+	if k := shadowKind(l, idx); k != chunkkernel.Unknown {
+		t.Fatalf("after the publish: %s, want U (a candidate for the next cut)", k)
+	}
+}
+
+// The model's premise "every record state change moves the chunk version"
+// holds on v1.1 only: there an extent write never lands an absent chunk
+// (the write's own event carries the store's bits), so completing a written
+// chunk's local bits through the flusher leaves its kind and version as they
+// were. On v1.0 the same extent writes land it (P to U) with no version
+// change: the case the Commit guard covers.
+func TestShadowExtentWritesLandAnAbsentChunkOnlyOnV10(t *testing.T) {
+	for _, v11 := range []bool{true, false} {
+		t.Run(map[bool]string{true: "v1.1", false: "v1.0"}[v11], func(t *testing.T) {
+			if v11 {
+				withV11Format(t)
+			} else {
+				v10Only(t) // the control is v1.0's, whatever format the run selected
+			}
+			s, l, _ := lazyFreshVolume(t)
+			const idx = 3
+			lsn, err := s.Write(idx*ctChunkBlocks+1, makeBlock(ctBlockSize, 0xD4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			kind, version := shadowKind(l, idx), l.chunkVersion(idx)
+			if kind != chunkkernel.Partial {
+				t.Fatalf("setup: the written absent chunk is %s, want P", kind)
+			}
+			for b := uint64(0); b < ctChunkBlocks; b++ {
+				l.OnExtentWrite(idx*ctChunkBlocks+b, lsn) // the flusher's extent writes complete the local bits
+			}
+			after, v := shadowKind(l, idx), l.chunkVersion(idx)
+			switch {
+			case v11 && (after != kind || v != version):
+				t.Fatalf("v1.1: extent writes moved the record %s->%s (version %d->%d): an extent write must not land a chunk", kind, after, version, v)
+			case !v11 && (after != chunkkernel.Unknown || v != version):
+				t.Fatalf("v1.0 control: %s at version %d, want U at the same version %d (landed)", after, v, version)
+			}
+			if n := shadowDefects(l); n != 0 {
+				t.Fatalf("%d shell events refused", n)
 			}
 		})
 	}

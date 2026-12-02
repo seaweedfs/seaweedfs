@@ -8,6 +8,7 @@ import "time"
 //   - Set Features  (opcode 0x09)
 //       FID 0x07  Number of Queues       — grants NSQR/NCQR
 //       FID 0x0F  Keep Alive Timer       — store only (no timer)
+//       FID 0x16  Host Behavior Support -- negotiated ACRE only
 //   - Get Features  (opcode 0x0A)
 //       FID 0x07 / 0x0F                  — round-trip what was set
 //   - Keep Alive    (opcode 0x18)        — unconditional Success
@@ -29,6 +30,7 @@ import "time"
 const (
 	featNumberOfQueues uint8 = 0x07
 	featKeepAliveTimer uint8 = 0x0F
+	featHostBehavior   uint8 = 0x16
 )
 
 // handleSetFeatures services admin opcode 0x09.
@@ -45,6 +47,24 @@ func (s *Session) handleSetFeatures(req *Request) error {
 	}
 	fid := uint8(cmd.D10 & 0xFF)
 	switch fid {
+	case featHostBehavior:
+		valid := len(req.payload) == 512 && cmd.D10&(1<<31) == 0 && cmd.D11 == 0
+		if valid {
+			valid = req.payload[0] <= 1
+			for _, b := range req.payload[1:] {
+				if b != 0 {
+					valid = false
+					break
+				}
+			}
+		}
+		if !valid {
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+		} else {
+			s.ctrl.setACRE(req.payload[0] == 1)
+		}
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
 	case featNumberOfQueues:
 		// CDW11 low 16 = NSQR, high 16 = NCQR, both zero-based.
 		// Cap each at 7 (T2 defensive cap).
@@ -90,6 +110,13 @@ func (s *Session) handleGetFeatures(req *Request) error {
 		return nil
 	}
 	switch fid {
+	case featHostBehavior:
+		data := make([]byte, 512)
+		if sel == 0 && s.ctrl.getACRE() {
+			data[0] = 1
+		}
+		s.enqueueResponse(&response{resp: req.resp, c2hData: data})
+		return nil
 	case featNumberOfQueues:
 		req.resp.DW0 = s.ctrl.getNumQueues()
 		s.enqueueResponse(&response{resp: req.resp})

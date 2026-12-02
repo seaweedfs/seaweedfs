@@ -184,6 +184,9 @@ type Host struct {
 	// replicated line under another ack profile than this volume's own
 	// (AckProfileRefusal); while set the frontend is not Healthy.
 	ackProfileRefusal atomic.Value
+	// formatLevel is the format level of the latest self assignment
+	// (AssignmentFact.format_level; absent = 0).
+	formatLevel atomic.Uint32
 	// roleRetry: the last replica role call failed with an error a retry
 	// may outlast (a floor that could not be persisted); runRoleRetry
 	// re-applies the current role until it succeeds or is refused for good.
@@ -810,6 +813,11 @@ func (h *Host) runHeartbeat(ctx context.Context) {
 	}
 }
 
+// ReadsFormatLevel is the highest cluster format level this binary reads
+// (the v1.1 format is level 1), reported on every heartbeat as reads_level:
+// the master finalizes the format only when every registered host reads it.
+const ReadsFormatLevel = 1
+
 // buildReport collects local slot facts into a wire HeartbeatReport.
 // T0 single-volume-per-process simplicity: one replica slot.
 func (h *Host) buildReport() *control.HeartbeatReport {
@@ -825,6 +833,7 @@ func (h *Host) buildReport() *control.HeartbeatReport {
 		DurableRootDev:   h.cfg.StorageIdentity.Dev,
 		DurableRootFsid:  h.cfg.StorageIdentity.FSID,
 		StoreAttestation: h.storeAttestation(),
+		ReadsLevel:       ReadsFormatLevel,
 		Slots: []*control.HeartbeatSlot{
 			{
 				VolumeId:        h.cfg.VolumeID,
@@ -1047,6 +1056,12 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 	h.selfFenceMu.Lock()
 	if fact.GetEpoch() > h.factEpochSeen {
 		h.factEpochSeen = fact.GetEpoch()
+	}
+	// The cluster's format level, from every fact no older than the newest
+	// seen, before anything below can attach a store (a late replay of an
+	// older fact never changes it).
+	if fact.GetEpoch() >= h.factEpochSeen {
+		h.formatLevel.Store(fact.GetFormatLevel())
 	}
 	h.selfFenceMu.Unlock()
 	// INV-AUTH-HOLDER-IDENTITY-001: matching r1 and loopback endpoints do not identify a host.

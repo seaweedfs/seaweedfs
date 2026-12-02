@@ -544,6 +544,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Epoch:               lin.epoch,
 		Holder:              holder,
 		FreshFromHead:       h.fresh,
+		FormatLevel:         attachFormatLevel(proj.FormatLevel),
 		CleanStop:           cleanStop,
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,
@@ -622,6 +623,33 @@ type layoutRemoteCapabilities interface {
 // closeBoundRemote ends every remote call when the provider closes, so a
 // shutdown never waits on the remote for an attach or a cut. While an
 // attach runs, its calls also end with the attach caller's context.
+// attachFormatLevel is the chunk layer's format level from the assignment's:
+// 0 (also when absent) keeps a v1.0 store on v1.0; 1 lets the attach
+// upgrade it. A higher level than this binary knows is read as 1, the
+// highest format it writes.
+func attachFormatLevel(assigned uint32) uint8 {
+	if assigned >= 1 {
+		return 1
+	}
+	return 0
+}
+
+// SetHeadFormat forwards the attaching layer's HEAD format to the remote it
+// wraps (storage.ChunkHeadFormatter) and reports whether that remote took
+// it: over a remote without the HEAD format it answers false, so a v1.1
+// attach refuses instead of upgrading behind a remote that writes v1.0.
+func (r *closeBoundRemote) SetHeadFormat(v11 bool, level uint8) bool {
+	f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter)
+	return ok && f.SetHeadFormat(v11, level)
+}
+
+// HeadV11 forwards the wrapped remote's answer; a remote that cannot tell
+// reports a v1.0 HEAD (the attach then refuses rather than guess).
+func (r *closeBoundRemote) HeadV11() bool {
+	f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter)
+	return ok && f.HeadV11()
+}
+
 type closeBoundRemote struct {
 	storage.ChunkRemote
 	done       context.Context

@@ -64,13 +64,16 @@ type ChunkCutResponse struct {
 // mirrors storage.ChunkCutStats field for field (a test keeps the two in
 // step); every duration is in nanoseconds.
 type ChunkCutStatsBody struct {
-	SyncPhases       storage.SyncPhaseStats `json:"syncPhases"`
-	CandidateNs      int64                  `json:"candidateNs"`
-	WindowSetupNs    int64                  `json:"windowSetupNs"`
-	PublishPrepareNs int64                  `json:"publishPrepareNs"`
-	ManifestNs       int64                  `json:"manifestNs"`
-	CommitStateNs    int64                  `json:"commitStateNs"`
-	NonPayloadCopyNs int64                  `json:"nonPayloadCopyNs"`
+	SyncPhases        storage.SyncPhaseStats `json:"syncPhases"`
+	CandidateVisits   int64                  `json:"candidateVisits"`   // chunk indices the barrier's candidate step touched
+	PreSyncNs         int64                  `json:"preSyncNs"`         // the sync right before the barrier, outside the pause
+	PauseCandidateOps int64                  `json:"pauseCandidateOps"` // per-candidate operations done while the guest was paused
+	CandidateNs       int64                  `json:"candidateNs"`
+	WindowSetupNs     int64                  `json:"windowSetupNs"`
+	PublishPrepareNs  int64                  `json:"publishPrepareNs"`
+	ManifestNs        int64                  `json:"manifestNs"`
+	CommitStateNs     int64                  `json:"commitStateNs"`
+	NonPayloadCopyNs  int64                  `json:"nonPayloadCopyNs"`
 
 	PayloadNs          int64  `json:"payloadNs"`
 	COWWALReadAttempts uint64 `json:"cowWALReadAttempts"`
@@ -114,13 +117,16 @@ type ChunkCutStatsBody struct {
 
 func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 	return ChunkCutStatsBody{
-		SyncPhases:       s.SyncPhases,
-		CandidateNs:      s.CandidateNs,
-		WindowSetupNs:    s.WindowSetupNs,
-		PublishPrepareNs: s.PublishPrepareNs,
-		ManifestNs:       s.ManifestNs,
-		CommitStateNs:    s.CommitStateNs,
-		NonPayloadCopyNs: s.NonPayloadCopyNs,
+		SyncPhases:        s.SyncPhases,
+		CandidateVisits:   s.CandidateVisits,
+		PreSyncNs:         s.PreSyncNs,
+		PauseCandidateOps: s.PauseCandidateOps,
+		CandidateNs:       s.CandidateNs,
+		WindowSetupNs:     s.WindowSetupNs,
+		PublishPrepareNs:  s.PublishPrepareNs,
+		ManifestNs:        s.ManifestNs,
+		CommitStateNs:     s.CommitStateNs,
+		NonPayloadCopyNs:  s.NonPayloadCopyNs,
 
 		PayloadNs:             s.PayloadNs,
 		COWWALReadAttempts:    s.COWWALReadAttempts,
@@ -283,6 +289,11 @@ func (s *StatusServer) chunkMux() http.Handler {
 // cut slot is held (retryable).
 const codeHostSlotBusy = "host_slot_busy"
 
+// codeInProgress: the upgrade compare pass after a v1.0 store's upgrade has
+// not ended; the request is repeated later (the message carries the pass's
+// progress; status reports it as Chunk.Stats.UpgradePass).
+const codeInProgress = "in_progress"
+
 func writeChunkJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -333,7 +344,10 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return remembered.status, remembered.code, false
 	}
 	var ce *chunkstore.CatalogError
+	var pass *storage.ErrUpgradePassInProgress
 	switch {
+	case errors.As(err, &pass):
+		return http.StatusConflict, codeInProgress, true
 	case errors.Is(err, durable.ErrPlainDetachBusy):
 		return http.StatusConflict, "plain_detach_busy", true
 	case errors.Is(err, storage.ErrPrecopyUnknown):

@@ -181,12 +181,19 @@ func TestRunDeleteSnapshotAt_InterruptAtEveryStep(t *testing.T) {
 	})
 }
 
-func TestMixedLegacyVersionOneHeadIsRefused(t *testing.T) {
+// A version-1 HEAD with one stamped and one legacy entry (written before
+// write-time stamping) is read tolerantly, and its next write stamps the
+// legacy entry with that write's generation; the stamped one keeps its own.
+func TestMixedLegacyVersionOneHeadIsStampedOnWrite(t *testing.T) {
 	h := idleHead()
 	h.Version = HeadVersion1
 	h.Snapshots = map[string]Snapshot{"old": {Root: RootName{}, Gen: 4}, "legacy": {Root: RootName{}}}
-	if _, _, err := h.StampSnapshotGenerations(); err == nil {
-		t.Fatal("invalid persisted modern HEAD repaired instead of refused")
+	next, changed, err := h.StampSnapshotGenerations()
+	if err != nil || !changed {
+		t.Fatalf("stamp a mixed version-1 HEAD: changed %v, %v", changed, err)
+	}
+	if next.Snapshots["old"].Gen != 4 || next.Snapshots["legacy"].Gen != h.Gen+1 {
+		t.Fatalf("stamped %+v; want old 4, legacy %d", next.Snapshots, h.Gen+1)
 	}
 }
 
@@ -218,12 +225,18 @@ func TestSnapshotDeletePreservesPublishedSibling(t *testing.T) {
 	}
 }
 
-func TestVersionOneHeadRefusesUnstampedSnapshot(t *testing.T) {
+// A version-1 HEAD with an unstamped entry still encodes (reads stay
+// tolerant, so such a HEAD written before stamping opens), and the write
+// check refuses it.
+func TestVersionOneHeadRefusesUnstampedSnapshotOnWriteOnly(t *testing.T) {
 	h := idleHead()
 	h.Version = HeadVersion1
 	h.Snapshots = map[string]Snapshot{"legacy": {Root: RootName{}}}
-	if _, err := h.Encode(); err == nil {
-		t.Fatal("encoded version-1 HEAD with gen-0 snapshot")
+	if _, err := h.Encode(); err != nil {
+		t.Fatalf("a version-1 HEAD with a gen-0 snapshot does not encode: %v (reads must stay tolerant)", err)
+	}
+	if err := h.checkWrite(); err == nil {
+		t.Fatal("the write check accepted a version-1 HEAD with a gen-0 snapshot")
 	}
 }
 

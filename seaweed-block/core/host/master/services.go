@@ -537,6 +537,15 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 	if err := s.host.refuseServerIDFromOtherHost(r); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
+	// The format gate: the reporting process's read level, recorded before
+	// it is judged (its server then reads at most that level for new work);
+	// a process whose binary cannot read the cluster's format level is
+	// refused, so it is never observed as a candidate.
+	s.host.reads.noteHeartbeat(r.GetServerId(), r.GetSlots(), r.GetReadsLevel())
+	if level := s.host.formatLevel(); r.GetReadsLevel() < level {
+		why := fmt.Sprintf("node %q process reads format level %d; the cluster's format level is %d (binary_too_old)", r.GetServerId(), r.GetReadsLevel(), level)
+		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "heartbeat refused: "+why), lifecycleclient.ReasonBinaryTooOld).Err()
+	}
 	msg := heartbeatFromWire(r)
 	if err := s.host.ingestHeartbeatRecordingHealth(msg); err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)
@@ -1266,6 +1275,7 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 		EvidenceFirstLsn:   info.Primary.DataFirstLSN,
 		LineIncarnation:    info.Incarnation,
 		AckProfile:         s.host.lineAckProfile(),
+		FormatLevel:        s.host.formatLevel(),
 	}
 	if info.Primary.StoreID != ([16]byte{}) {
 		id := info.Primary.StoreID

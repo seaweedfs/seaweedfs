@@ -2,6 +2,7 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -11,9 +12,9 @@ import (
 // withManifestSizes turns the v1.1 manifest sizes on for one test.
 func withManifestSizes(t *testing.T, on bool) {
 	t.Helper()
-	prev := manifestSizesV11
-	manifestSizesV11 = func() bool { return on }
-	t.Cleanup(func() { manifestSizesV11 = prev })
+	prev := manifestSizesTestOverride
+	manifestSizesTestOverride = func() bool { return on }
+	t.Cleanup(func() { manifestSizesTestOverride = prev })
 }
 
 // currentSize recomputes the size HEAD's current manifest has, from all of
@@ -150,5 +151,60 @@ func TestACommitByChangeKeepsAnUnchangedTouchedSegmentInTheSize(t *testing.T) {
 	h, want := currentSize(t, ctx, r)
 	if h.CurrentBytes == nil || *h.CurrentBytes != want {
 		t.Fatalf("size %v, want %d (the sum of the manifest's objects)", h.CurrentBytes, want)
+	}
+}
+
+// The remote's HEAD format follows the attaching layer (SetHeadFormat),
+// not the build: a remote left at v1.0 commits version 0, and once its layer
+// sets v1.1 the next commit writes version 1 and HeadV11 reports it.
+func TestLayoutRemoteHeadFormatFollowsItsLayer(t *testing.T) {
+	ctx, _, r, h1 := threeShardVolume(t) // no override: the remote's own format, v1.0 by default
+	h, _, err := r.st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Version != 0 || r.HeadV11() {
+		t.Fatalf("a remote never set to v1.1 committed version %d (HeadV11 %v)", h.Version, r.HeadV11())
+	}
+	r.SetHeadFormat(true, 1)
+	ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	if err := r.CheckCommitDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CASHeadDelta(ctx, exp, next, changes); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err = r.st.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Version != layout.HeadVersion1 {
+		t.Fatalf("after the layer set v1.1: HEAD version %d, want 1", h.Version)
+	}
+	if _, err := r.GetHeadRoot(ctx); err != nil || !r.HeadV11() {
+		t.Fatalf("HeadV11 after reading a version-1 HEAD: %v %v", r.HeadV11(), err)
+	}
+}
+
+// A remote whose layer set the v1.1 format at format level 0 (a layer that
+// wrongly chose v1.1 below the level) cannot raise HEAD: the layout's one
+// HEAD write guard refuses the commit, typed, and HEAD stays version 0.
+func TestALevelZeroCommitCannotRaiseHeadToVersionOne(t *testing.T) {
+	ctx, _, r, h1 := threeShardVolume(t)
+	r.SetHeadFormat(true, 0)
+	ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	_, err := r.CASHeadDelta(ctx, exp, next, changes)
+	if !errors.Is(err, layout.ErrFormatLevelBelowHeadVersion) {
+		t.Fatalf("a v1.1 commit at level 0 over a version-0 HEAD: %v, want format_level_below_head_version", err)
+	}
+	h, _, err := r.st.ReadHead(ctx)
+	if err != nil || h.Version != 0 {
+		t.Fatalf("HEAD after the refused commit: version %d %v, want 0", h.Version, err)
 	}
 }

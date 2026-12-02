@@ -60,7 +60,7 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 		// than the store's, which the absent marking and the presence save
 		// then count per volume chunk.
 		want := uint64(4 * n)
-		if chunkV11Format {
+		if chunkFormatLevelTestFloor >= 1 {
 			vol := uint64(s.NumBlocks())
 			want = n + 3*min(n, vol) + 2*vol
 		}
@@ -107,7 +107,7 @@ func TestAttachReportsItsVolumeSizedLocalWork(t *testing.T) {
 		// is not saved again); on the v1.1 format, the HEAD copy and the
 		// record's pages judged at the open.
 		want := uint64(2 * n)
-		if chunkV11Format {
+		if chunkFormatLevelTestFloor >= 1 {
 			want = n + uint64(s.NumBlocks())
 		}
 		if c.total != want {

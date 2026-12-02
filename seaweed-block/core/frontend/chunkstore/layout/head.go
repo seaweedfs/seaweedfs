@@ -374,9 +374,6 @@ func (h Head) check() error {
 		return fmt.Errorf("%w: %d dependents in HEAD, at most %d", ErrMalformed, n, MaxDependentsPerHead)
 	}
 	for n, s := range h.Snapshots {
-		if h.Version == HeadVersion1 && s.Gen == 0 {
-			return fmt.Errorf("%w: v1.1 snapshot %q lacks a publishing generation", ErrMalformed, n)
-		}
 		if s.Gen != 0 && h.Version == 0 {
 			return fmt.Errorf("%w: v1.0 snapshot %q carries a publishing generation", ErrMalformed, n)
 		}
@@ -397,6 +394,12 @@ func (h Head) check() error {
 		}
 		if b := s.Meta.Operation; b != nil && (h.Version != 1 || b.Generation == 0 || b.Epoch == 0) {
 			return fmt.Errorf("%w: invalid persisted operation publication", ErrMalformed)
+		}
+		// A bound snapshot's publishing generation is its operation's: the
+		// write that published it stamped both (an unstamped entry is still
+		// read tolerantly, #925; its next write stamps it).
+		if b := s.Meta.Operation; b != nil && s.Gen != 0 && s.Gen != b.Generation {
+			return fmt.Errorf("%w: snapshot %q publishing generation %d is not its operation's %d", ErrMalformed, n, s.Gen, b.Generation)
 		}
 		if s.Position > h.Position {
 			// a snapshot is a past moment of this volume; HEAD's position
@@ -717,21 +720,19 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err != nil || !changed {
 		return next, err
 	}
-	// Every modern publication stamps inherited legacy entries at this CAS,
-	// before validation and the receipt guard observe the proposed HEAD.
-	if next.Version == HeadVersion1 {
-		if h.Gen == ^uint64(0) {
-			return Head{}, ErrHeadGenerationExhausted
-		}
-		next = next.clone()
-		for name, snapshot := range next.Snapshots {
-			if snapshot.Gen == 0 {
-				snapshot.Gen = h.Gen + 1
-				next.Snapshots[name] = snapshot
-			}
-		}
+	// The format level guard judges the write first (it refuses only a raise
+	// of HEAD from version 0 to 1 below level 1; stamping never changes the
+	// version), so a refused write is never stamped. Then every write that
+	// leaves a version-1 HEAD stamps its unstamped snapshots here, once for
+	// every writer: a legacy snapshot of an upgraded volume and one this
+	// write creates both get this write's generation.
+	if err := checkFormatLevel(ctx, h, next); err != nil {
+		return Head{}, err
 	}
-	if err := next.check(); err != nil {
+	if next, err = next.stampedForWrite(h.Gen); err != nil {
+		return Head{}, err
+	}
+	if err := next.checkWrite(); err != nil {
 		return Head{}, err
 	}
 	// Bound snapshots cannot be published or removed by a store that omits

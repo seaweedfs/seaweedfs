@@ -507,9 +507,10 @@ var handoffPorts struct {
 }
 
 // handoffAddress returns a free loopback address in 10000-19999: below the
-// kernel's ephemeral range (32768 and up on Linux), where an outgoing
-// connection can take a port while a restarted daemon waits to bind it
-// again, and below the 20000-49999 range startWorkspaceWeed draws from.
+// kernel's ephemeral range (32768 and up on Linux; the range is cut at the
+// host's own ephemeral low end when that is lower: handoffRange), where an
+// outgoing connection can take a port while a restarted daemon waits to bind
+// it again, and below the 20000-49999 range startWorkspaceWeed draws from.
 func handoffAddress(t *testing.T) string {
 	t.Helper()
 	handoffPorts.Lock()
@@ -517,8 +518,13 @@ func handoffAddress(t *testing.T) string {
 	if handoffPorts.used == nil {
 		handoffPorts.used = map[int]bool{}
 	}
+	eph, _ := ephemeralPorts()
+	rlo, rhi, ok := handoffRange(eph)
+	if !ok {
+		t.Fatalf("no handoff port range below this host's ephemeral range (from %d)", eph)
+	}
 	for i := 0; i < 500; i++ {
-		lo, hi := testPortSpan(10000, 20000)
+		lo, hi := testPortSpan(rlo, rhi)
 		p := lo + rand.Intn(hi-lo)
 		if handoffPorts.used[p] || !claimHostPort(p) {
 			continue
@@ -867,75 +873,35 @@ func (c *nvmeInitiator) ioCmd(op uint8, lba uint64, blocks int) nvme.CapsuleComm
 	return cmd
 }
 
+// hostCommand keeps the raw try methods single-attempt for fault probes.
+func hostCommand(t *testing.T, op func() error) {
+	t.Helper()
+	started := time.Now()
+	refused, err := retryLikeHostReporting(nvmeHostMaxRetries, op, func(attempt int, status uint16) {
+		t.Logf("NVMe retryable completion attempt=%d status=0x%04x retry=%t elapsed=%s", attempt, status, attempt <= nvmeHostMaxRetries, time.Since(started))
+	})
+	if refused > 0 {
+		t.Logf("NVMe retryable completions=%d elapsed=%s exhausted=%t", refused, time.Since(started), refused > nvmeHostMaxRetries)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (c *nvmeInitiator) write(t *testing.T, lba uint64, data []byte) {
 	t.Helper()
-	cmd := c.ioCmd(0x01, lba, len(data)/4096)
-	if err := c.w.SendHeaderOnly(0x4, &cmd, 64); err != nil {
-		t.Fatalf("nvme Write: %v", err)
-	}
-	ch, err := c.r.Dequeue()
-	if err != nil || ch.Type != 0x9 {
-		t.Fatalf("nvme Write: want R2T, got type %v err %v", ch, err)
-	}
-	var r2t nvme.R2THeader
-	if err := c.r.Receive(&r2t); err != nil {
-		t.Fatalf("nvme R2T: %v", err)
-	}
-	h2c := nvme.H2CDataHeader{CCCID: cmd.CID, TAG: r2t.TAG, DATAL: uint32(len(data))}
-	if err := c.w.SendWithData(0x6, 0, &h2c, 16, data); err != nil {
-		t.Fatalf("nvme H2CData: %v", err)
-	}
-	if resp := nvmeResponse(t, c.r); resp.Status != 0 {
-		t.Fatalf("nvme Write status 0x%04x", resp.Status)
-	}
+	hostCommand(t, func() error { return c.tryWrite(lba, data) })
 }
 
 func (c *nvmeInitiator) flush(t *testing.T) {
 	t.Helper()
-	cmd := c.ioCmd(0x00, 0, 0)
-	if err := c.w.SendHeaderOnly(0x4, &cmd, 64); err != nil {
-		t.Fatalf("nvme Flush: %v", err)
-	}
-	if resp := nvmeResponse(t, c.r); resp.Status != 0 {
-		t.Fatalf("nvme Flush status 0x%04x", resp.Status)
-	}
+	hostCommand(t, c.tryFlush)
 }
 
 func (c *nvmeInitiator) read(t *testing.T, lba uint64, n int) []byte {
 	t.Helper()
-	cmd := c.ioCmd(0x02, lba, n/4096)
-	if err := c.w.SendHeaderOnly(0x4, &cmd, 64); err != nil {
-		t.Fatalf("nvme Read: %v", err)
-	}
 	var data []byte
-	for {
-		ch, err := c.r.Dequeue()
-		if err != nil {
-			t.Fatalf("nvme Read: %v", err)
-		}
-		if ch.Type == 0x5 {
-			var resp nvme.CapsuleResponse
-			if err := c.r.Receive(&resp); err != nil || resp.Status != 0 {
-				t.Fatalf("nvme Read status 0x%04x err %v", resp.Status, err)
-			}
-			break
-		}
-		if ch.Type != 0x7 {
-			t.Fatalf("nvme Read: unexpected PDU type 0x%x", ch.Type)
-		}
-		var dh nvme.C2HDataHeader
-		if err := c.r.Receive(&dh); err != nil {
-			t.Fatalf("nvme C2HData: %v", err)
-		}
-		part := make([]byte, c.r.Length())
-		if err := c.r.ReceiveData(part); err != nil {
-			t.Fatalf("nvme C2HData payload: %v", err)
-		}
-		data = append(data, part...)
-	}
-	if len(data) != n {
-		t.Fatalf("nvme Read returned %d bytes; want %d", len(data), n)
-	}
+	hostCommand(t, func() (err error) { data, err = c.tryRead(lba, n); return err })
 	return data
 }
 

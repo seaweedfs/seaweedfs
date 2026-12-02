@@ -9,22 +9,22 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/chunkkernel"
 )
 
-// withV11Format turns the draft v1.1 store format on for one test (release
-// builds keep it off; this package's tests run serially).
+// withV11Format makes every attach of one test run at format level 1 (the
+// v1.1 store format; this package's tests run serially).
 func withV11Format(t *testing.T) {
 	t.Helper()
-	prev := chunkV11Format
-	chunkV11Format = true
-	t.Cleanup(func() { chunkV11Format = prev })
+	prev := chunkFormatLevelTestFloor
+	chunkFormatLevelTestFloor = 1
+	t.Cleanup(func() { chunkFormatLevelTestFloor = prev })
 }
 
 // v10Only runs a test on the v1.0 store format (.chunkpresence), whatever
 // format the run selected: what it asserts is v1.0's.
 func v10Only(t *testing.T) {
 	t.Helper()
-	prev := chunkV11Format
-	chunkV11Format = false
-	t.Cleanup(func() { chunkV11Format = prev })
+	prev := chunkFormatLevelTestFloor
+	chunkFormatLevelTestFloor = 0
+	t.Cleanup(func() { chunkFormatLevelTestFloor = prev })
 }
 
 // v11Store is a mapped store, recovered, with extent draining held: what a
@@ -51,6 +51,7 @@ func v11Attach(t *testing.T, s *WALStore, f *fakeChunkRemote) *chunkLayerImpl {
 // .chunkpresence is gone, and the record's pages are written (page I/O on).
 // A store without the format build keeps the v1.0 path: no marker, no record.
 func TestV11AttachUpgradesTheStoreOnce(t *testing.T) {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	t.Run("v1.0 build", func(t *testing.T) {
 		v10Only(t)
 		s, path := v11Store(t)
@@ -199,6 +200,7 @@ func v11Reopen(t *testing.T, s *WALStore, path string, f *fakeChunkRemote) *chun
 //   - a .chunkpresence left after the record completed is removed, and its
 //     content is not read (the record holds presence).
 func TestV11UpgradeRecoversFromACrashAtEachStep(t *testing.T) {
+	withoutUpgradePass(t) // the upgrade's own state, or a measurement the pass only slows
 	t.Run("stale pages before the marker", func(t *testing.T) {
 		withV11Format(t)
 		s, path := v11Store(t)
@@ -261,6 +263,7 @@ func TestV11UpgradeRecoversFromACrashAtEachStep(t *testing.T) {
 // blocks are all local reopens U, never the damaged page's word for it.
 func TestV11DamagedPageIsRebuiltFromTheStoreBits(t *testing.T) {
 	withV11Format(t)
+	withoutUpgradePass(t) // the rebuild's own state (the pass after it: TestV11UpgradePassRewindsBelowItsCursorAfterARebuiltPage)
 	s, path := v11Store(t)
 	f := newFakeChunkRemote()
 	l := v11Attach(t, s, f)

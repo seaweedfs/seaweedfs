@@ -1,6 +1,7 @@
 package master
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,17 +20,19 @@ import (
 // write (temp file, fsync, rename, directory fsync).
 const storeAttestationFile = "store-attestations.json"
 
-// storeAttestationFormat is the envelope this master writes:
-// {"format": 2, "volumes": {...}}. A v1.0.x master decodes the file as a
-// bare map of volume records, so the number under "format" fails its whole
-// start (before any listener or authority publication): the downgrade guard
-// for what this version stops keeping current (the lease horizon). The
-// bare map (v1.0.x's form) is still read.
+// storeAttestationFormat is the envelope the format finalize writes:
+// {"format": 2, "format_level": 1, "volumes": {...}}. The file's form IS the
+// cluster's format level: v1.0.x's bare map is level 0, the envelope level
+// 1. A v1.0.x master decodes the file as a bare map of volume records, so
+// the number under "format" fails its whole start (before any listener or
+// authority publication): the finalize's one durable write raises the level
+// and fences v1.0.x masters together.
 const storeAttestationFormat = 2
 
 type storeAttestationEnvelope struct {
-	Format  int                       `json:"format"`
-	Volumes map[string]attestedStores `json:"volumes"`
+	Format      int                       `json:"format"`
+	FormatLevel int                       `json:"format_level"`
+	Volumes     map[string]attestedStores `json:"volumes"`
 }
 
 // attestedStores is one volume's last attestation: the primary line that
@@ -68,8 +71,8 @@ type storeAttestations struct {
 	mu   sync.Mutex
 	path string // "" = memory only
 	vols map[string]attestedStores
-	// enveloped: the file on disk is this version's envelope (persist always
-	// writes it; ensureEnvelope writes it at start).
+	// enveloped: the file on disk is the envelope, so the cluster's format
+	// level is 1 (persist then keeps that form; finalize writes it first).
 	enveloped bool
 	// changed[vol] is closed (and dropped) when vol's record changes.
 	changed map[string]chan struct{}
@@ -119,6 +122,12 @@ func decodeStoreAttestations(b []byte) (map[string]attestedStores, bool, error) 
 			if env.Volumes == nil {
 				return nil, false, fmt.Errorf("format %d without a volumes object", format)
 			}
+			// format_level is 1 (an envelope written before the level was
+			// recorded in it says nothing, and is level 1 too); anything else
+			// is refused: the level never drops.
+			if lv, ok := probe["format_level"]; ok && string(bytes.TrimSpace(lv)) != "1" {
+				return nil, false, fmt.Errorf("format %d with format_level %s, this master reads level 1", format, bytes.TrimSpace(lv))
+			}
 			return env.Volumes, true, nil
 		}
 	}
@@ -134,23 +143,44 @@ func decodeStoreAttestations(b []byte) (map[string]attestedStores, bool, error) 
 	return vols, false, nil
 }
 
-// ensureEnvelope makes the file in this version's envelope durable before
-// the master serves anything, so a v1.0.x master started on this store
-// afterwards refuses its whole start: it writes the envelope when the file is
-// absent or in v1.0.x's form, and fsyncs an envelope already there (file and
-// directory) on every start, since an earlier start may have renamed it in
-// and then failed its directory fsync.
+// level is the cluster's format level the file holds: 1 with the envelope,
+// 0 with v1.0.x's form (or no file).
+func (s *storeAttestations) level() uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.enveloped {
+		return 1
+	}
+	return 0
+}
+
+// finalize writes the envelope durably (file and directory fsync): the one
+// write that raises the cluster's format level to 1 and makes a v1.0.x
+// master refuse this store. At level 1 it writes nothing (already true).
+// On a failed write the level stays 0 in memory; the file may hold either
+// form, and the next start reads whichever it holds.
+func (s *storeAttestations) finalize() (already bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.enveloped {
+		return true, nil
+	}
+	s.enveloped = true
+	if err := s.persist(s.vols); err != nil {
+		s.enveloped = false
+		return false, err
+	}
+	return false, nil
+}
+
+// ensureEnvelope, at level 1, fsyncs the envelope (file and directory) at
+// every start before the master serves anything, since an earlier start (or
+// the finalize) may have renamed it in and then failed its directory fsync.
+// At level 0 it does nothing: the file stays v1.0.x's form.
 func (s *storeAttestations) ensureEnvelope() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path == "" {
-		return nil
-	}
-	if !s.enveloped {
-		if err := s.persist(s.vols); err != nil {
-			return err
-		}
-		s.enveloped = true
+	if s.path == "" || !s.enveloped {
 		return nil
 	}
 	f, err := os.OpenFile(s.path, os.O_RDWR, 0)
@@ -437,7 +467,16 @@ func (s *storeAttestations) persist(vols map[string]attestedStores) error {
 	if s.path == "" {
 		return nil
 	}
-	payload, err := json.Marshal(storeAttestationEnvelope{Format: storeAttestationFormat, Volumes: vols})
+	if vols == nil {
+		vols = map[string]attestedStores{}
+	}
+	var payload []byte
+	var err error
+	if s.enveloped {
+		payload, err = json.Marshal(storeAttestationEnvelope{Format: storeAttestationFormat, FormatLevel: 1, Volumes: vols})
+	} else {
+		payload, err = json.Marshal(vols) // level 0: v1.0.x's form
+	}
 	if err != nil {
 		return err
 	}

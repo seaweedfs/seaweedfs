@@ -187,7 +187,7 @@ func TestLayoutStoreListPublishConsumeAndRetire(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := layout.ListCursor{Ref: r, Kind: p.Kind, Producer: p.Producer, Generation: p.Generation}
-	if _, err := layout.RunPublishList(ctx, s, me, "s1", 1, c); err != nil {
+	if _, err := layout.RunPublishList(layout.WithFormatLevel(ctx, 1), s, me, "s1", 1, c); err != nil { // a v1.1 writer runs at level 1
 		t.Fatal(err)
 	}
 	if _, err := layout.RunAbort(ctx, s, me, "s1", layout.CauseSessionRollback); err != nil {
