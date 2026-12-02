@@ -256,3 +256,20 @@ func TestSubsystemRequestNeedsSftpName(t *testing.T) {
 		}
 	}
 }
+
+// A channel runs one exec or subsystem, so an sftp subsystem asked for while
+// an exec runs is refused.
+func TestChannelRefusesSecondStartup(t *testing.T) {
+	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
+		"/home/holes.bin": chunkedEntry(1 << 40),
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	channel := openTestSession(t, fs)
+	if ok, err := channel.SendRequest("exec", true, ssh.Marshal(execRequest{Command: "sha1sum /home/holes.bin"})); !ok || err != nil {
+		t.Fatalf("exec: ok = %v, err = %v", ok, err)
+	}
+	if ok, err := channel.SendRequest("subsystem", true, ssh.Marshal(subsystemRequest{Name: "sftp"})); ok || err != nil {
+		t.Fatalf("sftp subsystem during an exec: ok = %v, err = %v; want refused", ok, err)
+	}
+	_ = channel.Close()
+}

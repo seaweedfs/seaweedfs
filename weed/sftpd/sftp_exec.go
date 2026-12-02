@@ -88,8 +88,8 @@ type exitStatus struct {
 }
 
 // handleExec runs one exec request on channel and closes it, reporting the
-// exit status the way a shell would. ctx ends with the SSH connection, so a
-// hash of a large file stops reading once the client is gone.
+// exit status the way a shell would. ctx ends with the channel, so a hash of a
+// large file stops reading once the client closes the session.
 func (s *SFTPService) handleExec(ctx context.Context, channel ssh.Channel, fs *SftpServer, command string) {
 	defer channel.Close()
 	status := uint32(0)
