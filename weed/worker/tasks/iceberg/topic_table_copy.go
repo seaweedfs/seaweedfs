@@ -112,7 +112,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return nil, fmt.Errorf("list partitions of %s: %w", t, err)
 	}
 	// what an earlier run committed goes whether or not this one commits
-	defer deleteCoveredLogs(ctx, client, t, meta, partitions, time.Now())
+	defer func() { deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, time.Now()) }()
 
 	w := &topicTableWriter{
 		h: h, client: client, t: t, bucket: bucket, dataPath: state.DataPath,
@@ -163,10 +163,26 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 }
 
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot
-// of meta at least topictable.LogDeleteGrace older than now holds wholly. A
-// failure is only logged: the next run, or the partition's leader, retries.
-func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, meta table.Metadata, partitions []topic.Partition, now time.Time) {
-	marks, err := topictable.DeletableOffsets(meta, now)
+// at least topictable.LogDeleteGrace older than now holds wholly, of the
+// table as it is then, and only while this run still holds the topic's lock
+// and topic.conf still names the table as tt. A failure is only logged: the
+// next run, or the partition's leader, retries.
+func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
+	if held != nil && !held() {
+		return
+	}
+	if _, err := topicTableOf(ctx, client, t, tt); err != nil {
+		glog.V(1).Infof("mq topic table %s: keep its logs: %v", t, err)
+		return
+	}
+	state, err := loadCurrentMetadata(ctx, client, bucket, tablePath)
+	if err == nil {
+		err = checkTopicTableOwner(state.Metadata, t, tt)
+	}
+	var marks map[string]int64
+	if err == nil {
+		marks, err = topictable.DeletableOffsets(state.Metadata, now)
+	}
 	if err != nil {
 		glog.Warningf("mq topic table %s: offsets to delete logs below: %v", t, err)
 		return

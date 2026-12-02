@@ -928,8 +928,8 @@ func TestTopicTableChecksAgainBeforeTheTableUpdate(t *testing.T) {
 		checks := 0
 		held := func() bool { checks++; return checks < 2 }
 		_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, held)
-		if checks != 2 {
-			t.Fatalf("the lock was checked %d times, want before and after the manifests", checks)
+		if checks != 3 {
+			t.Fatalf("the lock was checked %d times, want before and after the manifests, and before the log cleanup", checks)
 		}
 		stopped(t, f, dataDir, err)
 	})
@@ -997,7 +997,24 @@ func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
 	if got := logs(); len(got) != 3 {
 		t.Fatalf("logs %v after a commit younger than the grace, want all 3", got)
 	}
-	deleteCoveredLogs(context.Background(), f.client, f.topic, f.metadata(t), []topic.Partition{p}, time.Now().Add(topictable.LogDeleteGrace))
+	conf, err := topicTableOf(context.Background(), f.client, f.topic, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func(held func() bool) {
+		deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+			[]topic.Partition{p}, held, time.Now().Add(topictable.LogDeleteGrace))
+	}
+
+	// a run that lost its lock, or whose topic left the table, deletes nothing
+	cleanup(func() bool { return false })
+	f.writeConf(t, nil, nil)
+	cleanup(nil)
+	if got := logs(); len(got) != 3 {
+		t.Fatalf("logs %v after a cleanup without the lock or the table, want all 3", got)
+	}
+	f.writeConf(t, nil, conf.Table)
+	cleanup(func() bool { return true })
 	if got := logs(); !slices.Equal(got, []string{newest}) {
 		t.Fatalf("logs %v a grace after the commit, want only %s", got, newest)
 	}
