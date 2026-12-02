@@ -190,7 +190,12 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     let security = weed_lance_worker::security::Security::load(args.security_toml.as_deref())?;
-    weed_lance_worker::tls::install_for_fips_mode(&security)?;
+    let mode = weed_lance_worker::tls::install_for_fips_mode(&security)?;
+    weed_lance_worker::security::check_signing_key_flag(
+        mode,
+        "--filer-signing-key (WEED_FILER_SIGNING_KEY)",
+        args.filer_signing_key.as_deref(),
+    )?;
     let signing_key = SigningKey::new(
         args.filer_signing_key
             .or_else(|| security.get("jwt.filer_signing.key")),
