@@ -3,6 +3,7 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -335,9 +336,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 		dir, fileName string
 	}
 	var writtenArtifacts []artifact
-	committed := false
+	keepArtifacts := false
 	defer func() {
-		if committed || len(writtenArtifacts) == 0 {
+		if keepArtifacts || len(writtenArtifacts) == 0 {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -595,10 +596,12 @@ func (h *Handler) rewritePositionDeleteFiles(
 		return builder.SetSnapshotRef(table.MainBranch, newSnapID, table.BranchRef)
 	})
 	if err != nil {
+		// a commit that may have landed references what was written, so orphan removal decides
+		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
 		return "", nil, fmt.Errorf("commit delete rewrite: %w", err)
 	}
 
-	committed = true
+	keepArtifacts = true
 	metrics := map[string]int64{
 		MetricDeleteFilesRewritten: deleteFilesRewritten,
 		MetricDeleteFilesWritten:   deleteFilesWritten,

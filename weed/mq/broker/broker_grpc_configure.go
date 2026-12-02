@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -38,17 +39,27 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 		}
 	}
 
+	t := topic.FromPbTopic(request.Topic)
+	// taken before topicConfLock, as the table writer never takes that one
+	var tableHeld func() bool
+	unlockTable := func() {}
+	if b.topicTableChangeNeedsLock(ctx, t, request) {
+		if tableHeld, unlockTable, err = b.lockTopicTable(ctx, t); err != nil {
+			return nil, err
+		}
+	}
 	ctx, unlock, err := b.lockTopicConf(ctx)
 	if err != nil {
+		unlockTable()
 		return nil, err
 	}
-	t := topic.FromPbTopic(request.Topic)
 	var replaced []*mq_pb.BrokerPartitionAssignment
 	err = retryTopicConfChange(t, func() (err error) {
-		resp, replaced, err = b.configureTopic(ctx, t, request)
+		resp, replaced, err = b.configureTopic(ctx, t, request, tableHeld)
 		return err
 	})
 	unlock()
+	unlockTable()
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +90,9 @@ func (b *MessageQueueBroker) drainReplacedPartitions(t *schema_pb.Topic, replace
 }
 
 // configureTopic makes one read-modify-write of t's topic.conf for request.
-func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, replaced []*mq_pb.BrokerPartitionAssignment, err error) {
+// It moves t off a table only when tableHeld, set while the caller holds
+// lockTopicTable, still reports it held when topic.conf is saved.
+func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest, tableHeld func() bool) (resp *mq_pb.ConfigureTopicResponse, replaced []*mq_pb.BrokerPartitionAssignment, err error) {
 	var readErr error
 	// entry stays nil unless read, so a save then requires topic.conf still absent
 	var entry *filer_pb.Entry
@@ -110,13 +123,16 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		retentionChanged := request.Retention != nil && !proto.Equal(request.Retention, resp.Retention)
 
 		table := requestedTopicTable(request.Table, resp.Table)
-		tableChanged := !sameTopicTable(table, resp.Table)
+		tableChanged := !topictable.SameTable(table, resp.Table)
 
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
 			return resp, replaced, nil
 		}
 		if tableChanged && resp.Table != nil {
+			if tableHeld == nil {
+				return nil, nil, errTopicTableChangedUnlocked(t)
+			}
 			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
 				return nil, nil, err
 			}
@@ -143,6 +159,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		}
 		resp.Table = table
 
+		if err := topicTableStillHeld(t, tableHeld); err != nil {
+			return nil, nil, err
+		}
 		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, nil, fmt.Errorf("update topic conf: %w", err)
 		}
@@ -165,7 +184,10 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		prevTable = resp.Table
 	}
 	table := requestedTopicTable(request.Table, prevTable)
-	if prevTable != nil && !sameTopicTable(table, prevTable) {
+	if prevTable != nil && !topictable.SameTable(table, prevTable) {
+		if tableHeld == nil {
+			return nil, nil, errTopicTableChangedUnlocked(t)
+		}
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
 			return nil, nil, err
 		}
@@ -198,6 +220,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	resp.Table = table
 
 	// save the topic configuration on filer
+	if err := topicTableStillHeld(t, tableHeld); err != nil {
+		return nil, nil, err
+	}
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 		return nil, nil, fmt.Errorf("configure topic: %w", err)
 	}

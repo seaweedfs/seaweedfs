@@ -5,9 +5,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
@@ -85,19 +87,10 @@ func requestedTopicTable(requested, stored *mq_pb.TopicTable) *mq_pb.TopicTable 
 	if requested.TableBucketArn == "" {
 		return nil
 	}
-	if sameTopicTable(requested, stored) {
+	if topictable.SameTable(requested, stored) {
 		return stored
 	}
 	return &mq_pb.TopicTable{TableBucketArn: requested.TableBucketArn, Namespace: requested.Namespace, Name: requested.Name}
-}
-
-// sameTopicTable reports whether a and b name the same table, whatever UUID
-// either has recorded.
-func sameTopicTable(a, b *mq_pb.TopicTable) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.TableBucketArn == b.TableBucketArn && a.Namespace == b.Namespace && a.Name == b.Name
 }
 
 // withTableUUID is tt recording tableUUID as the table it names.
@@ -169,6 +162,94 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
 	}
 	return metadata.TableUUID().String(), nil
+}
+
+// topicTableLockWait bounds how long a configure waits for the table writer,
+// which holds the lock through a copy and its commit.
+var topicTableLockWait = 15 * time.Second
+
+var topicTableLockTTL = 30 * time.Second
+
+// lockTopicTable takes the lock the table writer of t holds through its
+// commit, so a change of t's table saved under it cannot land between the
+// writer's check of topic.conf and its commit, and the release check sees
+// that commit. A writer holding it past topicTableLockWait is Unavailable,
+// and a caller that gives up stops waiting at once.
+func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) (held func() bool, unlock func(), err error) {
+	b.balancerRing.Lock()
+	client := b.balancerRing.client
+	b.balancerRing.Unlock()
+	if client == nil {
+		client = cluster.NewLockClient(b.grpcDialOption, b.GetFiler())
+		client.TokenSource = security.FilerAdminToken
+	}
+	key := topictable.LockKey(t)
+	release := func(lock *cluster.LiveLock) {
+		if err := lock.Stop(); err != nil {
+			glog.Warningf("release lock %s: %v", key, err)
+		}
+	}
+	type grant struct {
+		lock *cluster.LiveLock
+		err  error
+	}
+	granted := make(chan grant, 1)
+	go func() {
+		lock, err := client.NewBlockingLongLivedLockWithin(key, string(b.option.BrokerAddress()), topicTableLockTTL, topicTableLockWait)
+		granted <- grant{lock, err}
+	}()
+	select {
+	case g := <-granted:
+		if g.err != nil {
+			return nil, nil, status.Errorf(codes.Unavailable, "topic %s table is being written, try again: lock %s: %v", t, key, g.err)
+		}
+		return g.lock.IsLocked, func() { release(g.lock) }, nil
+	case <-ctx.Done():
+		// the lock client cannot be interrupted, so a grant that still comes is let go
+		go func() {
+			if g := <-granted; g.err == nil {
+				release(g.lock)
+			}
+		}()
+		return nil, nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+// errTopicTableChangedUnlocked is a configure that found t's table changed
+// between its first read of topic.conf and the read it saves from, so it does
+// not hold the writer's lock the change needs; a retry takes it.
+func errTopicTableChangedUnlocked(t topic.Topic) error {
+	return status.Errorf(codes.Unavailable, "topic %s table changed while configuring, try again", t)
+}
+
+// topicTableStillHeld is checked right before topic.conf is saved: a lock
+// whose lease lapsed, renewals having failed, may already be the writer's.
+func topicTableStillHeld(t topic.Topic, held func() bool) error {
+	if held != nil && !held() {
+		return status.Errorf(codes.Unavailable, "topic %s lost the table writer's lock %s before saving, try again", t, topictable.LockKey(t))
+	}
+	return nil
+}
+
+// topicTableChangeNeedsLock reports whether request may move t off the table
+// topic.conf names, which only a configure under lockTopicTable may do. It
+// reads topic.conf before topicConfLock is taken, so a configure waiting on
+// a writer holds up no other topic; configureTopic rechecks under the lock.
+// The read gets the bound lockTopicConf gives the calls under the lock.
+func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) bool {
+	if request.Table == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, topicConfTimeout)
+	defer cancel()
+	stored, err := b.fca.ReadTopicConfFromFiler(ctx, t)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return stored.Table != nil && !topictable.SameTable(requestedTopicTable(request.Table, stored.Table), stored.Table)
 }
 
 // releaseTopicTable lets topic t leave its table tt, for no table or another

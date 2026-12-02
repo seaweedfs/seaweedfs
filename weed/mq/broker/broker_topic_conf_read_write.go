@@ -21,7 +21,7 @@ import (
 )
 
 // topicConfTimeout bounds the filer and broker calls made while holding topicConfLock.
-const topicConfTimeout = 30 * time.Second
+var topicConfTimeout = 30 * time.Second
 
 // topicConfMutex is a mutex whose wait ends with the waiter's context, so a
 // holder stuck on the filer does not stall every caller queued behind it.
