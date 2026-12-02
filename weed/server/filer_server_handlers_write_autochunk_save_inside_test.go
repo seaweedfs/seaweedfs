@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -220,38 +221,43 @@ func TestFilerSaveInsideBodyIsBounded(t *testing.T) {
 	}
 }
 
-// Only entries inside /etc/ are kept inline: a sibling such as /etcd-backup/
-// holds ordinary data and keeps the chunk path.
+// Only entries in /etc are kept inline: a sibling such as /etcd-backup/ holds
+// ordinary data and keeps the chunk path, while a multipart POST to the /etc
+// directory itself lands a file inside it.
 func TestFilerPutUnderEtcSiblingStillChunks(t *testing.T) {
 	ctx := context.Background()
 	content := []byte("snapshot")
 	f := newRenameTestFiler(t, newRenameTestStore())
 	fs, uploaded := newInlineAppendUploadServer(t, f, 0, 1)
 	for _, tc := range []struct {
-		path   string
-		inline bool
+		target, saved string
+		inline        bool
 	}{
-		{"/etc/targets.json", true},
-		{"/etcd-backup/snap.db", false},
-		{"/etcetera", false},
+		{"/etc/targets.json", "/etc/targets.json", true},
+		{"/etc", "/etc/posted.json", true},
+		{"/etcd-backup/snap.db", "/etcd-backup/snap.db", false},
+		{"/etcetera", "/etcetera", false},
 	} {
 		before := uploaded.count()
-		r := httptest.NewRequest(http.MethodPut, tc.path, bytes.NewReader(content))
+		r := httptest.NewRequest(http.MethodPut, tc.target, bytes.NewReader(content))
+		if tc.target != tc.saved {
+			r = saveInsideMultipartRequest(t, tc.target, path.Base(tc.saved), content)
+		}
 		recorder := httptest.NewRecorder()
 		fs.PostHandler(recorder, r, r.ContentLength)
 		if recorder.Code != http.StatusCreated {
-			t.Fatalf("PUT %s status = %d, body %s", tc.path, recorder.Code, recorder.Body.String())
+			t.Fatalf("%s %s status = %d, body %s", r.Method, tc.target, recorder.Code, recorder.Body.String())
 		}
-		saved, err := f.FindEntry(ctx, util.FullPath(tc.path))
+		saved, err := f.FindEntry(ctx, util.FullPath(tc.saved))
 		if err != nil {
-			t.Fatalf("find %s: %v", tc.path, err)
+			t.Fatalf("find %s: %v", tc.saved, err)
 		}
 		chunks := uploaded.count() - before
 		if tc.inline && (!bytes.Equal(saved.Content, content) || len(saved.GetChunks()) != 0 || chunks != 0) {
-			t.Fatalf("PUT %s: content=%q chunks=%d uploaded=%d, want inline", tc.path, saved.Content, len(saved.GetChunks()), chunks)
+			t.Fatalf("%s %s: content=%q chunks=%d uploaded=%d, want inline", r.Method, tc.target, saved.Content, len(saved.GetChunks()), chunks)
 		}
 		if !tc.inline && (len(saved.Content) != 0 || len(saved.GetChunks()) != 1 || chunks != 1) {
-			t.Fatalf("PUT %s: content=%q chunks=%d uploaded=%d, want one chunk", tc.path, saved.Content, len(saved.GetChunks()), chunks)
+			t.Fatalf("%s %s: content=%q chunks=%d uploaded=%d, want one chunk", r.Method, tc.target, saved.Content, len(saved.GetChunks()), chunks)
 		}
 	}
 }
