@@ -184,6 +184,12 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 	}
 	log.Printf("durable: chunk layer for volume=%s waits for master authority (%s): projection lacks %s",
 		volumeID, bound, chunkAuthorityGap(p.view.Projection(), volumeID))
+	// The wait's bound is the master's: the startup stall window pauses
+	// for it and restarts when it ends.
+	if aw := p.cfg.AuthorityWait; aw != nil {
+		aw(true)
+		defer aw(false)
+	}
 	ended := "superseded by a later recovery"
 	defer func() {
 		log.Printf("durable: chunk authority wait for volume=%s ended after %s: %s", volumeID, time.Since(start), ended)

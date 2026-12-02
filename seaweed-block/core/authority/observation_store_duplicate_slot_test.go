@@ -25,12 +25,12 @@ func TestObservationStore_DuplicateSlotKeysRefused(t *testing.T) {
 		name  string
 		slots []SlotFact
 	}{
-		{"conflicting", []SlotFact{slotWith(""), slotWith("recovery_timeout")}},
-		{"identical", []SlotFact{slotWith("recovery_timeout"), slotWith("recovery_timeout")}},
+		{"conflicting", []SlotFact{slotWith(""), slotWith("recovery_stalled")}},
+		{"identical", []SlotFact{slotWith("recovery_stalled"), slotWith("recovery_stalled")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, base := dupStore(t)
-			if _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base, Slots: []SlotFact{slotWith("recovery_timeout")}}); err != nil {
+			if _, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base, Slots: []SlotFact{slotWith("recovery_stalled")}}); err != nil {
 				t.Fatal(err)
 			}
 			rev := s.Snapshot().revision
@@ -44,8 +44,8 @@ func TestObservationStore_DuplicateSlotKeysRefused(t *testing.T) {
 			if got := s.Snapshot().revision; got != rev {
 				t.Fatalf("refused observation mutated the store: revision %d -> %d", rev, got)
 			}
-			if f, ok := s.SlotFact("v1", "r1"); !ok || f.UnhealthyReason != "recovery_timeout" {
-				t.Fatalf("stored slot after refusal: %+v %t; want the earlier recovery_timeout fact", f, ok)
+			if f, ok := s.SlotFact("v1", "r1"); !ok || f.UnhealthyReason != "recovery_stalled" {
+				t.Fatalf("stored slot after refusal: %+v %t; want the earlier recovery_stalled fact", f, ok)
 			}
 		})
 	}
@@ -61,13 +61,13 @@ func TestObservationStore_UniqueMultiSlotTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	a2, b2 := a, b
-	a2.Eligible, a2.UnhealthyReason = false, "recovery_timeout"
+	a2.Eligible, a2.UnhealthyReason = false, "recovery_stalled"
 	b2.Eligible, b2.UnhealthyReason = false, "role_admission_failed"
 	tr, err := s.IngestWithHealthTransitions(Observation{ServerID: "s1", ObservedAt: base.Add(time.Second), Slots: []SlotFact{a2, b2}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tr) != 2 || tr[0].VolumeID != "v1" || tr[0].New != "recovery_timeout" || tr[1].VolumeID != "v2" || tr[1].New != "role_admission_failed" {
-		t.Fatalf("transitions %+v; want v1 -> recovery_timeout and v2 -> role_admission_failed", tr)
+	if len(tr) != 2 || tr[0].VolumeID != "v1" || tr[0].New != "recovery_stalled" || tr[1].VolumeID != "v2" || tr[1].New != "role_admission_failed" {
+		t.Fatalf("transitions %+v; want v1 -> recovery_stalled and v2 -> role_admission_failed", tr)
 	}
 }

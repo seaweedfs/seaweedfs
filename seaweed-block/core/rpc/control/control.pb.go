@@ -596,8 +596,8 @@ type HeartbeatSlot struct {
 	// only to bound a restarted primary's boot grace.
 	Incarnation string `protobuf:"bytes,12,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	// unhealthy_reason is an explicit unhealthy report for this slot
-	// (#128 rule 6): recovery_timeout when a primary-assigned replica did
-	// not become promotion-ready within its recover timeout, or
+	// (#128 rule 6): recovery_stalled when a primary-assigned replica
+	// completed no recovery work within its recover window, or
 	// role_admission_failed for the G1 latch. Set together with
 	// eligible=false; empty when healthy.
 	UnhealthyReason string `protobuf:"bytes,13,opt,name=unhealthy_reason,json=unhealthyReason,proto3" json:"unhealthy_reason,omitempty"`

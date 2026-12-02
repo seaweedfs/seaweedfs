@@ -38,8 +38,8 @@ func TestRecoveryWatchdogLockedMethodsNeverCallStorageOrWait(t *testing.T) {
 			t.Errorf("watchdog-locked %s: %s", fn.Name.Name, violation)
 		}
 	}
-	if locked != 7 {
-		t.Fatalf("watchdog lock sites=%d, want 7 reviewed methods", locked)
+	if locked != 9 {
+		t.Fatalf("watchdog lock sites=%d, want 9 reviewed methods", locked)
 	}
 }
 

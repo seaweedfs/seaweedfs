@@ -43,7 +43,7 @@ func reportSlot(t *testing.T, h *Host) *control.HeartbeatSlot {
 }
 
 // The heartbeat of a primary-assigned, not-ready replica turns explicit
-// unhealthy (Eligible=false, recovery_timeout) once the timeout elapses.
+// unhealthy (Eligible=false, recovery_stalled) once the timeout elapses.
 func TestRecoveryWatchdog_PrimaryNotReadyPastTimeoutReportsUnhealthy(t *testing.T) {
 	h, clk := watchdogHost(t, 30*time.Second)
 	h.applyFixtureFact(selfPrimaryFact(1))
@@ -53,10 +53,10 @@ func TestRecoveryWatchdog_PrimaryNotReadyPastTimeoutReportsUnhealthy(t *testing.
 		t.Fatalf("inside the recover timeout: %+v; want eligible, no reason, not ready", s)
 	}
 	clk.advance(2 * time.Second)
-	if s := reportSlot(t, h); s.Eligible || s.UnhealthyReason != UnhealthyRecoveryTimeout {
-		t.Fatalf("past the recover timeout: eligible=%t reason=%q; want ineligible, %s", s.Eligible, s.UnhealthyReason, UnhealthyRecoveryTimeout)
+	if s := reportSlot(t, h); s.Eligible || s.UnhealthyReason != UnhealthyRecoveryStalled {
+		t.Fatalf("past the recover timeout: eligible=%t reason=%q; want ineligible, %s", s.Eligible, s.UnhealthyReason, UnhealthyRecoveryStalled)
 	}
-	if got := h.UnhealthyReason(); got != UnhealthyRecoveryTimeout {
+	if got := h.UnhealthyReason(); got != UnhealthyRecoveryStalled {
 		t.Fatalf("UnhealthyReason()=%q", got)
 	}
 }
@@ -76,7 +76,7 @@ func TestRecoveryWatchdog_SupportingReplicaNotFlagged(t *testing.T) {
 	}
 }
 
-// recovery_timeout latches until a fresh ready fact clears it; once
+// recovery_stalled latches until a fresh ready fact clears it; once
 // ready in this assignment the watchdog is disarmed; a new primary epoch
 // re-arms it with a fresh clock.
 func TestRecoveryWatchdog_ReadyClearsAndDisarmsNewEpochRearms(t *testing.T) {
@@ -86,10 +86,10 @@ func TestRecoveryWatchdog_ReadyClearsAndDisarmsNewEpochRearms(t *testing.T) {
 
 	w.primaryAssigned(1)
 	clk.advance(11 * time.Second)
-	if r, fired := w.reason(false, 0, false, ""); r != UnhealthyRecoveryTimeout || !fired {
+	if r, fired := w.reason(false, 0, false, ""); r != UnhealthyRecoveryStalled || !fired {
 		t.Fatalf("past timeout: %q fired=%t", r, fired)
 	}
-	if r, fired := w.reason(false, 0, false, ""); r != UnhealthyRecoveryTimeout || fired {
+	if r, fired := w.reason(false, 0, false, ""); r != UnhealthyRecoveryStalled || fired {
 		t.Fatalf("latched: %q fired=%t; want the reason, fired only once", r, fired)
 	}
 	if r, _ := w.reason(true, 1, false, ""); r != "" {
@@ -105,7 +105,7 @@ func TestRecoveryWatchdog_ReadyClearsAndDisarmsNewEpochRearms(t *testing.T) {
 		t.Fatalf("new epoch inside timeout: %q", r)
 	}
 	clk.advance(2 * time.Second)
-	if r, _ := w.reason(false, 0, false, ""); r != UnhealthyRecoveryTimeout {
+	if r, _ := w.reason(false, 0, false, ""); r != UnhealthyRecoveryStalled {
 		t.Fatalf("new epoch past timeout: %q", r)
 	}
 }
@@ -130,8 +130,8 @@ func TestRecoveryWatchdog_StatusShowsReasonAndCatchUp(t *testing.T) {
 	h.applyFixtureFact(selfPrimaryFact(1))
 	clk.advance(2 * time.Second)
 	s := NewStatusServer(h.view)
-	if got := s.statusProjection().UnhealthyReason; got != UnhealthyRecoveryTimeout {
-		t.Fatalf("/status UnhealthyReason=%q; want %s", got, UnhealthyRecoveryTimeout)
+	if got := s.statusProjection().UnhealthyReason; got != UnhealthyRecoveryStalled {
+		t.Fatalf("/status UnhealthyReason=%q; want %s", got, UnhealthyRecoveryStalled)
 	}
 
 	h2 := newTestVolumeHost(t)
@@ -145,7 +145,7 @@ func TestRecoveryWatchdog_StatusShowsReasonAndCatchUp(t *testing.T) {
 
 // Once ready in this assignment, a later not-ready on the same
 // incarnation is a running primary degrading, not a boot-recovery stall:
-// no recovery_timeout, however long it lasts.
+// no recovery_stalled, however long it lasts.
 func TestRecoveryWatchdog_ReadyThenLaterNotReadyReportsNoTimeout(t *testing.T) {
 	h, clk := watchdogHost(t, 10*time.Second)
 	h.applyFixtureFact(selfPrimaryFact(1))
@@ -155,7 +155,7 @@ func TestRecoveryWatchdog_ReadyThenLaterNotReadyReportsNoTimeout(t *testing.T) {
 	}
 	clk.advance(time.Hour)
 	if r := h.unhealthyReason(readyAt(1), false); r != "" {
-		t.Fatalf("not ready an hour after being ready, same incarnation: %q; want no recovery_timeout", r)
+		t.Fatalf("not ready an hour after being ready, same incarnation: %q; want no recovery_stalled", r)
 	}
 	h.applyFixtureFact(selfPrimaryFact(1)) // the same assignment replayed: still disarmed
 	clk.advance(time.Hour)
@@ -166,7 +166,7 @@ func TestRecoveryWatchdog_ReadyThenLaterNotReadyReportsNoTimeout(t *testing.T) {
 
 // A new process incarnation re-arms the watchdog: its state is per
 // process, so a restarted primary that stays not-ready past the timeout
-// reports recovery_timeout even for the same primary epoch.
+// reports recovery_stalled even for the same primary epoch.
 func TestRecoveryWatchdog_NewIncarnationRearms(t *testing.T) {
 	old, clk := watchdogHost(t, 10*time.Second)
 	old.applyFixtureFact(selfPrimaryFact(1))
@@ -180,8 +180,8 @@ func TestRecoveryWatchdog_NewIncarnationRearms(t *testing.T) {
 	}
 	restarted.applyFixtureFact(selfPrimaryFact(1)) // same primary epoch
 	clk2.advance(11 * time.Second)
-	if s := reportSlot(t, restarted); s.Eligible || s.UnhealthyReason != UnhealthyRecoveryTimeout {
-		t.Fatalf("restarted process past timeout: eligible=%t reason=%q; want ineligible, %s", s.Eligible, s.UnhealthyReason, UnhealthyRecoveryTimeout)
+	if s := reportSlot(t, restarted); s.Eligible || s.UnhealthyReason != UnhealthyRecoveryStalled {
+		t.Fatalf("restarted process past timeout: eligible=%t reason=%q; want ineligible, %s", s.Eligible, s.UnhealthyReason, UnhealthyRecoveryStalled)
 	}
 	clk.advance(time.Hour)
 	if r := old.unhealthyReason(readyAt(1), false); r != "" {
@@ -224,8 +224,8 @@ func TestRecoveryWatchdog_OldEpochReadyDoesNotDisarmNewAssignment(t *testing.T) 
 		t.Fatal("fixture: the epoch-3 assignment was adopted")
 	}
 	clk.advance(11 * time.Second)
-	if s := reportSlot(t, h); s.Eligible || s.UnhealthyReason != UnhealthyRecoveryTimeout {
-		t.Fatalf("epoch 3 never admitted, engine ready only at epoch 2: eligible=%t reason=%q; want %s", s.Eligible, s.UnhealthyReason, UnhealthyRecoveryTimeout)
+	if s := reportSlot(t, h); s.Eligible || s.UnhealthyReason != UnhealthyRecoveryStalled {
+		t.Fatalf("epoch 3 never admitted, engine ready only at epoch 2: eligible=%t reason=%q; want %s", s.Eligible, s.UnhealthyReason, UnhealthyRecoveryStalled)
 	}
 
 	*ready = engine.PromotionReadyFact{Ready: true, Epoch: 3, EndpointVersion: 1, ReplicaID: "rB"}

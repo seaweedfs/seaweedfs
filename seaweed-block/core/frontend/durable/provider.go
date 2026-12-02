@@ -121,8 +121,13 @@ var ErrDetachOutcomeUnknown = errors.New("durable: detach outcome unknown; I/O s
 
 // ProviderConfig configures a DurableProvider.
 type ProviderConfig struct {
-	// RecoveryProgress observes completed local-open work before RecoverVolume.
+	// RecoveryProgress observes completed local-create and local-open work
+	// before RecoverVolume.
 	RecoveryProgress func(storage.RecoveryPhase, uint64)
+	// AuthorityWait observes the chunk layer's wait for master authority:
+	// true when a recovered volume starts waiting, false when the wait ends.
+	// The wait is bounded by the master, not by local recovery progress.
+	AuthorityWait func(waiting bool)
 	// Impl selects which LogicalStorage implementation to open or
 	// create. Zero value (ImplAuto): an existing volume opens with its
 	// on-disk implementation, and a new volume is created as walstore.
@@ -430,6 +435,7 @@ type ChunkStatus struct {
 	Maintenance       *MaintenanceStatus        `json:",omitempty"` // the holder maintenance loop; absent when disabled
 	Attached          bool                      // the chunk layer is attached to the remote
 	AwaitingAuthority bool                      // recovered; the layer waits for master authority to attach
+	AuthorityGap      string                    `json:",omitempty"` // while awaiting: the projection fields that withhold authority
 	Fenced            bool                      // a newer holder fenced this layer: it publishes nothing
 	RemoteLSN         uint64                    // the LSN of the remote HEAD (what the remote holds durably)
 	Stats             storage.ChunkLayerStats   // the layer's cut counters; zero until attached
@@ -840,6 +846,9 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 		st := h.backend.durableStatus(volumeID, h.path, string(h.impl))
 		if cv, ok := chunks[volumeID]; ok {
 			cs := &ChunkStatus{AwaitingAuthority: cv.awaiting}
+			if cv.awaiting {
+				cs.AuthorityGap = chunkAuthorityGap(p.view.Projection(), volumeID)
+			}
 			if counts, ok := cv.head.(interface {
 				HeadWriteOutcomes() (map[layout.HeadWriteCause]uint64, map[layout.HeadWriteCause]uint64)
 			}); ok {
@@ -1079,7 +1088,7 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, true)
 		} else {
-			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks})
+			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks, RecoveryProgress: p.cfg.RecoveryProgress})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: CreateWALStore %s: %w", path, err)
