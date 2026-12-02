@@ -105,6 +105,9 @@ type S3ApiServerOption struct {
 	// VolumeLookupTimeout bounds each filer's answer to a volume location
 	// lookup before the next filer is asked. 0 uses the FilerClient default.
 	VolumeLookupTimeout time.Duration
+	// MqBroker is the message queue broker running beside this gateway, the
+	// first one bucket events are published through; empty when none runs.
+	MqBroker pb.ServerAddress
 }
 
 // s3ChunkCacheChunkSizeMB is the assumed chunk size (in MiB) used to convert
@@ -166,7 +169,8 @@ type S3ApiServer struct {
 	versionsHealQueue      *versionsHealQueue
 	versionsReconcilerStop func()
 
-	notificationTargets atomic.Pointer[s3notification.Registry]
+	notificationTargets   atomic.Pointer[s3notification.Registry]
+	notificationPublisher notificationPublisher
 }
 
 type objectWriteLock interface {
@@ -583,6 +587,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	if dir := s3ApiServer.roleStoreDir(); !slices.Contains(watched, dir) {
 		watched = append(watched, dir)
 	}
+	s3ApiServer.notificationPublisher = s3ApiServer.newNotificationPublisher()
 	s3ApiServer.loadNotificationTargets()
 	go s3ApiServer.subscribeMetaEvents("s3", startTsNs, filer.DirectoryEtcRoot, watched)
 
@@ -625,6 +630,9 @@ func (s3a *S3ApiServer) Shutdown() {
 	}
 	if s3a.iam != nil {
 		s3a.iam.Shutdown()
+	}
+	if s3a.notificationPublisher != nil {
+		s3a.notificationPublisher.Close()
 	}
 }
 

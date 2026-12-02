@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
@@ -88,6 +89,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	// http://docs.aws.amazon.com/AmazonS3/latest/dev/UploadingObjects.html
 
 	bucket, object := s3_constants.GetBucketAndObject(r)
+	r, commit := withObjectCommit(r)
 
 	// A copy-source header that did not satisfy the CopyObject route is
 	// malformed (it needs a '/' separating source bucket from key), and a
@@ -189,6 +191,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	objectContentType := r.Header.Get("Content-Type")
+	var eventETag, eventVersionID string
 	isDirectoryMarker := strings.HasSuffix(object, "/")
 	if isDirectoryMarker && directoryMarkerBodySize(r) > maxDirectoryMarkerContentSize {
 		// Past what a marker holds, only a versioned write keeps the key whole.
@@ -282,6 +285,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		dirEtag := fmt.Sprintf("%x", dirMd5)
+		markerSize := int64(len(dirContent))
 
 		// SSE applies to marker content too — it is stored in entry.Content
 		sseResult, sseErrCode := s3a.handleAllSSEEncryption(r, bytes.NewReader(dirContent), 0)
@@ -360,6 +364,8 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, markerCode)
 			return
 		}
+		noteObjectCommit(r.Context(), 0, markerSize)
+		eventETag = dirEtag
 		sseRespMetadata := SSEResponseMetadata{SSEType: sseResult.SSEType}
 		if sseResult.SSEKMSKey != nil {
 			sseRespMetadata.KMSKeyID = sseResult.SSEKMSKey.KeyID
@@ -459,6 +465,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 
 			// Set ETag in response
 			setEtag(w, etag)
+			eventETag, eventVersionID = etag, versionId
 
 			// Set SSE response headers for versioned objects
 			s3a.setSSEResponseHeaders(w, r, sseMetadata)
@@ -477,6 +484,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 
 			// Set ETag in response
 			setEtag(w, etag)
+			eventETag = etag
 
 			// Set SSE response headers for suspended versioning
 			s3a.setSSEResponseHeaders(w, r, sseMetadata)
@@ -497,6 +505,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 
 			// No version ID header for never-configured versioning
 			setEtag(w, etag)
+			eventETag = etag
 
 			// Set SSE response headers based on encryption type used
 			s3a.setSSEResponseHeaders(w, r, sseMetadata)
@@ -505,6 +514,11 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	stats_collect.RecordBucketActiveTime(bucket)
 	stats_collect.S3UploadedObjectsCounter.WithLabelValues(bucket).Inc()
 
+	logTsNs, size := commit.noted()
+	s3a.publishObjectEvent(r, s3notification.Event{
+		Name: s3notification.EventObjectCreatedPut, Bucket: bucket, Key: object,
+		Size: size, ETag: eventETag, VersionID: eventVersionID, LogTsNs: logTsNs,
+	})
 	writeSuccessResponseEmpty(w, r)
 }
 
@@ -1119,6 +1133,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	var createCond *filer_pb.WriteCondition
 	var rollbackErr error
 	entryCreated := false
+	var commitLogTsNs int64
 	var owner pb.ServerAddress
 	preconditionFn := func() s3err.ErrorCode {
 		if object == "" {
@@ -1135,7 +1150,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				Condition: cond,
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
-			err := filer_pb.CreateEntry(context.Background(), client, req)
+			resp, err := filer_pb.CreateEntryWithResponse(context.Background(), client, req)
 			// A verification key in a table bucket never becomes a prefix
 			// object: the directory it meets is a namespace, created after the
 			// handler looked.
@@ -1144,12 +1159,13 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				// Other keys are nested under this one. S3 keys are flat, so the key is
 				// stored on the directory they live under rather than refused.
 				entry.MarkPrefixObject()
-				err = filer_pb.CreateEntry(context.Background(), client, req)
+				resp, err = filer_pb.CreateEntryWithResponse(context.Background(), client, req)
 			}
 			if err != nil {
 				glog.Errorf("putToFiler: CreateEntry returned error: %v", err)
 				return err
 			}
+			commitLogTsNs = resp.LogTsNs
 			return nil
 		}
 		// A conditional create must not be replayed once possibly sent: a lost
@@ -1246,6 +1262,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				glog.Warningf("putToFiler: routed PUT to %s returned %q for %s, falling back to lock", owner, resp.Error, filePath)
 			default:
 				entryCreated, routed, createCode = true, true, s3err.ErrNone
+				commitLogTsNs = resp.LogTsNs
 				// Bundled mutations already finalized in the transaction above;
 				// a finalize with none (suspended versioning) runs off the lock.
 				if len(finalizeMutations) == 0 && finalize != nil && finalize.afterCreate != nil {
@@ -1313,6 +1330,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 	}
 	glog.V(3).Infof("putToFiler: CreateEntry SUCCESS for %s", filePath)
+	noteObjectCommit(r.Context(), commitLogTsNs, int64(filer.FileSize(entry)))
 
 	glog.V(2).Infof("putToFiler: Metadata saved SUCCESS - path=%s, etag(hex)=%s, size=%d, partNumber=%d",
 		filePath, etag, entry.Attributes.FileSize, partNumber)
