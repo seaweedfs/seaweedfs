@@ -86,8 +86,9 @@ var jobTypeLaneMap = map[string]SchedulerLane{
 	"erasure_coding": LaneDefault,
 	"admin_script":   LaneDefault,
 
-	// Iceberg table maintenance
+	// Iceberg table maintenance and MQ topic table appends
 	"iceberg_maintenance": LaneIceberg,
+	"mq_topic_table":      LaneIceberg,
 
 	// S3 lifecycle management
 	"s3_lifecycle":   LaneLifecycle,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -20,7 +22,7 @@ import (
 )
 
 // topicConfTimeout bounds the filer and broker calls made while holding topicConfLock.
-const topicConfTimeout = 30 * time.Second
+var topicConfTimeout = 30 * time.Second
 
 // topicConfMutex is a mutex whose wait ends with the waiter's context, so a
 // holder stuck on the filer does not stall every caller queued behind it.
@@ -75,6 +77,12 @@ func retryTopicConfChange(t topic.Topic, change func() error) error {
 	return status.Errorf(codes.Unavailable, "topic %s conf kept changing under this broker's update", t)
 }
 
+// errGenerationNotAssigned refuses a client naming a generation of a range other
+// than the one the topic assigns, which the range's live partition does not hold.
+var errGenerationNotAssigned = errors.New("partition generation is not the assigned one")
+
+// GetOrGenerateLocalPartition matches a range alone, as clients that name no
+// generation expect; one that names a generation gets only that generation.
 func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partition topic.Partition) (localTopicPartition *topic.LocalPartition, getOrGenError error) {
 	// get or generate a local partition using cached topic config
 	conf, err := b.getTopicConfFromCache(context.Background(), t)
@@ -82,13 +90,37 @@ func (b *MessageQueueBroker) GetOrGenerateLocalPartition(t topic.Topic, partitio
 		glog.Errorf("topic %v not found: %v", t, err)
 		return nil, fmt.Errorf("topic %v not found: %w", t, err)
 	}
+	if partition.UnixTimeNs != 0 {
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			if assigned := topic.FromPbPartition(assignment.Partition); assigned.LogicalEquals(partition) && !sameGeneration(t, assigned, partition) {
+				return nil, fmt.Errorf("topic %v partition %v assigned as %v: %w", t, partition, assigned, errGenerationNotAssigned)
+			}
+		}
+	}
 
 	localTopicPartition, _, getOrGenError = b.doGetOrGenLocalPartition(t, partition, conf)
 	if getOrGenError != nil {
 		glog.Errorf("topic %v partition %v not setup: %v", t, partition, getOrGenError)
 		return nil, fmt.Errorf("topic %v partition %v not setup: %w", t, partition, getOrGenError)
 	}
+	if localTopicPartition != nil && partition.UnixTimeNs != 0 && !sameGeneration(t, localTopicPartition.Partition, partition) {
+		return nil, fmt.Errorf("topic %v partition %v loaded as %v: %w", t, partition, localTopicPartition.Partition, errGenerationNotAssigned)
+	}
+	if localTopicPartition != nil && partition.UnixTimeNs != 0 && !assignsGeneration(t, conf, partition) {
+		// loaded but no longer assigned: its drain is pending and nothing has sealed it,
+		// so it may still change; the cache may also predate the assignment that loaded it
+		b.invalidateTopicCache(t)
+		if conf, err = b.getTopicConfFromCache(context.Background(), t); err != nil || !assignsGeneration(t, conf, partition) {
+			return nil, fmt.Errorf("topic %v partition %v is not assigned: %w", t, partition, errGenerationNotAssigned)
+		}
+	}
 	return localTopicPartition, nil
+}
+
+func assignsGeneration(t topic.Topic, conf *mq_pb.ConfigureTopicResponse, partition topic.Partition) bool {
+	return slices.ContainsFunc(conf.GetBrokerPartitionAssignments(), func(a *mq_pb.BrokerPartitionAssignment) bool {
+		return sameGeneration(t, topic.FromPbPartition(a.Partition), partition)
+	})
 }
 
 // invalidateTopicCache removes a topic from the unified cache
@@ -345,14 +377,17 @@ func (b *MessageQueueBroker) assignNewGenerations(t topic.Topic, conf *mq_pb.Con
 // windows no earlier than the newest stored log file, and stamps new messages after
 // the newest time the stored files record, which a leader with a slower clock would
 // otherwise stamp earlier. A partition whose stored offsets cannot be read is not served.
-func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
+func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(ctx context.Context, localPartition *topic.LocalPartition, t topic.Topic, partition topic.Partition) error {
 	var earliestOffset int64
 	err := localPartition.LogBuffer.InitializeOffsetFromExistingData(func() (int64, error) {
-		r, err := b.getOffsetRangeFromChunkMetadata(t, partition)
+		r, err := b.getOffsetRangeFromChunkMetadata(ctx, t, partition)
 		localPartition.Fence.NoteLogFileTime(r.NewestLogFileTime())
 		localPartition.LogBuffer.LastTsNs.Store(r.NewestTsNs())
 		var highWaterMark int64
 		earliestOffset, highWaterMark = r.Bounds()
+		if err == nil {
+			earliestOffset, highWaterMark, err = b.tieredOffsetBounds(ctx, t, partition, earliestOffset, highWaterMark)
+		}
 		return highWaterMark - 1, err
 	})
 	if err != nil {
@@ -362,14 +397,26 @@ func (b *MessageQueueBroker) initializePartitionOffsetFromExistingData(localPart
 	return nil
 }
 
+// tieredOffsetBounds widens the bounds of a partition's own files by what its
+// topic's table holds: its first offset is the table's lowest, and its next
+// offset is never below the table's high-water mark.
+func (b *MessageQueueBroker) tieredOffsetBounds(ctx context.Context, t topic.Topic, partition topic.Partition, logStart, highWaterMark int64) (int64, int64, error) {
+	view, err := b.topicTableView(ctx, t, topictable.ViewRefresh)
+	if err != nil || view == nil {
+		return logStart, highWaterMark, err
+	}
+	name := topictable.PartitionName(t, partition)
+	return view.LogStart(name, logStart), max(highWaterMark, view.Mark(name)), nil
+}
+
 // getOffsetRangeFromChunkMetadata reads the offset range recorded on the partition's files.
-func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(t topic.Topic, partition topic.Partition) (r mq.OffsetRange, err error) {
+func (b *MessageQueueBroker) getOffsetRangeFromChunkMetadata(ctx context.Context, t topic.Topic, partition topic.Partition) (r mq.OffsetRange, err error) {
 	if b.fca == nil {
 		return r, fmt.Errorf("filer client accessor not available")
 	}
 	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var scanErr error
-		r, scanErr = mq.ReadOffsetRange(context.Background(), client, topic.PartitionDir(t, partition))
+		r, scanErr = mq.ReadOffsetRange(ctx, client, topic.PartitionDir(t, partition))
 		return scanErr
 	})
 	return

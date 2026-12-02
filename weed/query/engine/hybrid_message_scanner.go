@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -45,6 +46,11 @@ type HybridMessageScanner struct {
 	schemaFormat  string // Serialization format: "AVRO", "PROTOBUF", "JSON_SCHEMA", or empty for schemaless
 	parquetLevels *schema.ParquetLevels
 	engine        *SQLEngine // Reference for system column formatting
+
+	tableOnce  sync.Once
+	table      *mq_pb.TopicTable
+	tableErr   error
+	tableViews *topictable.Tables
 }
 
 // NewHybridMessageScanner creates a scanner that reads from all data sources
@@ -262,7 +268,7 @@ func (hms *HybridMessageScanner) ScanWithStats(ctx context.Context, options Hybr
 	for _, partition := range partitions {
 		partitionResults, partitionStats, err := hms.scanPartitionHybridWithStats(ctx, partition, options)
 		if err != nil {
-			return nil, stats, fmt.Errorf("failed to scan partition %v: %v", partition, err)
+			return nil, stats, fmt.Errorf("failed to scan partition %v: %w", partition, err)
 		}
 
 		results = append(results, partitionResults...)
@@ -357,9 +363,8 @@ func (hms *HybridMessageScanner) scanUnflushedDataWithStats(ctx context.Context,
 			}
 		}
 
-		// Skip control entries without actual data
-		if hms.isControlEntryWithDecoded(logEntry, dataMessage) {
-			continue // Skip this entry
+		if !hms.isRow(logEntry) {
+			continue
 		}
 
 		// Skip messages outside time range
@@ -537,7 +542,7 @@ func (hms *HybridMessageScanner) scanPartitionHybridWithStats(ctx context.Contex
 	}
 
 	// Add streaming flushed data source (live logs + Parquet files)
-	flushedDataSource := NewStreamingFlushedDataSource(hms, partition, options)
+	flushedDataSource := NewStreamingFlushedDataSource(ctx, hms, partition, options)
 	dataSources = append(dataSources, flushedDataSource)
 
 	// STEP 3: Use streaming merge for memory-efficient chronological ordering
@@ -552,7 +557,7 @@ func (hms *HybridMessageScanner) scanPartitionHybridWithStats(ctx context.Contex
 
 		mergedResults, err := hms.streamingMerge(dataSources, scanLimit)
 		if err != nil {
-			return nil, stats, fmt.Errorf("streaming merge failed: %v", err)
+			return nil, stats, fmt.Errorf("streaming merge failed: %w", err)
 		}
 		results = mergedResults
 	}
@@ -611,22 +616,20 @@ func (hms *HybridMessageScanner) countLiveLogFiles(partition topic.Partition) (i
 	return fileCount, nil
 }
 
-// isControlEntryWithDecoded checks if a log entry is a control entry using pre-decoded DataMessage
-// This avoids duplicate protobuf unmarshaling when the DataMessage is already decoded
-func (hms *HybridMessageScanner) isControlEntryWithDecoded(logEntry *filer_pb.LogEntry, dataMessage *mq_pb.DataMessage) bool {
-	// Skip entries with empty keys (same logic as subscriber)
-	if len(logEntry.Key) == 0 {
-		return true
-	}
+// isRow reports whether compaction keeps a log entry as a parquet row: a close
+// marker is not one, and neither is a schematized message without a value.
+func (hms *HybridMessageScanner) isRow(logEntry *filer_pb.LogEntry) bool {
+	return !logstore.IsControlEntry(logEntry) && (len(logEntry.Data) > 0 || hms.isSchemaless())
+}
 
-	// Check if this is a DataMessage with control field populated
-	if dataMessage != nil && dataMessage.Ctrl != nil {
-		return true
+// countRows is how many of entries a query reads as rows.
+func (hms *HybridMessageScanner) countRows(entries []*filer_pb.LogEntry) (rows int64) {
+	for _, entry := range entries {
+		if hms.isRow(entry) {
+			rows++
+		}
 	}
-
-	// Messages with valid keys (even if data is empty) are legitimate messages
-	// Examples: NOOP messages from Schema Registry
-	return false
+	return rows
 }
 
 // isSchemaless checks if the scanner is configured for a schema-less topic
@@ -1455,7 +1458,7 @@ func (hms *HybridMessageScanner) streamingMerge(dataSources []StreamingDataSourc
 				for _, s := range dataSources {
 					s.Close()
 				}
-				return nil, fmt.Errorf("failed to read from data source %d: %v", i, err)
+				return nil, fmt.Errorf("failed to read from data source %d: %w", i, err)
 			}
 			if result != nil {
 				heap.Push(mergeHeap, &StreamingMergeItem{
@@ -1482,8 +1485,11 @@ func (hms *HybridMessageScanner) streamingMerge(dataSources []StreamingDataSourc
 		if item.DataSource.HasMore() {
 			nextResult, err := item.DataSource.Next()
 			if err != nil {
-				// Log error but continue with other sources
-				fmt.Printf("Warning: Error reading next item from source %d: %v\n", item.SourceID, err)
+				// the rows so far are not the answer, which a COUNT or SUM would take them for
+				for _, s := range dataSources {
+					s.Close()
+				}
+				return nil, fmt.Errorf("failed to read from data source %d: %w", item.SourceID, err)
 			} else if nextResult != nil {
 				heap.Push(mergeHeap, &StreamingMergeItem{
 					Result:     nextResult,
@@ -1535,33 +1541,43 @@ func (s *SliceDataSource) Close() error {
 
 // StreamingFlushedDataSource provides streaming access to flushed data
 type StreamingFlushedDataSource struct {
+	ctx          context.Context
 	hms          *HybridMessageScanner
 	partition    topic.Partition
 	options      HybridScanOptions
 	mergedReadFn func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (lastReadPosition log_buffer.MessagePosition, isDone bool, err error)
-	resultChan   chan *HybridScanResult
-	errorChan    chan error
-	doneChan     chan struct{}
-	started      bool
-	finished     bool
-	closed       int32 // atomic flag to prevent double close
-	mu           sync.RWMutex
+	// the producer sends on and closes resultChan, and sends at most one error
+	resultChan chan *HybridScanResult
+	errorChan  chan error
+	// closed by Close: the producer stops sending and exits
+	stop     chan struct{}
+	stopOnce sync.Once
+	started  bool
+	finished atomic.Bool
+	// the read delivers the offsets below it from the topic's table only
+	tableMark atomic.Int64
 }
 
-func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
-	mergedReadFn := logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition)
-
-	return &StreamingFlushedDataSource{
-		hms:          hms,
-		partition:    partition,
-		options:      options,
-		mergedReadFn: mergedReadFn,
-		resultChan:   make(chan *HybridScanResult, 100), // Buffer for better performance
-		errorChan:    make(chan error, 1),
-		doneChan:     make(chan struct{}),
-		started:      false,
-		finished:     false,
+func NewStreamingFlushedDataSource(ctx context.Context, hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
+	s := &StreamingFlushedDataSource{
+		ctx:        ctx,
+		hms:        hms,
+		partition:  partition,
+		options:    options,
+		resultChan: make(chan *HybridScanResult, 100), // Buffer for better performance
+		errorChan:  make(chan error, 1),
+		stop:       make(chan struct{}),
+		started:    false,
 	}
+	table := hms.partitionTable(ctx, partition)
+	s.mergedReadFn = logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, func() (logstore.TableReader, error) {
+		reader, err := table()
+		if reader != nil {
+			s.tableMark.Store(reader.Mark())
+		}
+		return reader, err
+	})
+	return s
 }
 
 func (s *StreamingFlushedDataSource) startStreaming() {
@@ -1571,14 +1587,8 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 	s.started = true
 
 	go func() {
-		defer func() {
-			// Use atomic flag to ensure channels are only closed once
-			if atomic.CompareAndSwapInt32(&s.closed, 0, 1) {
-				close(s.resultChan)
-				close(s.errorChan)
-				close(s.doneChan)
-			}
-		}()
+		defer s.finished.Store(true)
+		defer close(s.resultChan)
 
 		// Set up time range for scanning
 		startTime := time.Unix(0, s.options.StartTimeNs)
@@ -1607,15 +1617,17 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 				}
 			}
 
-			// Skip control entries without actual data
-			if s.hms.isControlEntryWithDecoded(logEntry, dataMessage) {
-				return false, nil // Skip this entry
+			if !s.hms.isRow(logEntry) {
+				return false, nil
 			}
 
 			// Convert log entry to schema_pb.RecordValue for consistent processing
 			recordValue, source, convertErr := s.hms.convertLogEntryToRecordValueWithDecoded(logEntry, dataMessage)
 			if convertErr != nil {
 				return false, fmt.Errorf("failed to convert log entry: %v", convertErr)
+			}
+			if logEntry.Offset < s.tableMark.Load() {
+				source = "parquet_archive"
 			}
 
 			// Apply predicate filtering (WHERE clause)
@@ -1652,29 +1664,13 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 				Source:    source,
 			}
 
-			// Check if already closed before trying to send
-			if atomic.LoadInt32(&s.closed) != 0 {
-				return true, nil // Stop processing if closed
-			}
-
-			// Send result to channel with proper handling of closed channels
 			select {
 			case s.resultChan <- result:
 				return false, nil
-			case <-s.doneChan:
-				return true, nil // Stop processing if closed
-			default:
-				// Check again if closed (in case it was closed between the atomic check and select)
-				if atomic.LoadInt32(&s.closed) != 0 {
-					return true, nil
-				}
-				// If not closed, try sending again with blocking select
-				select {
-				case s.resultChan <- result:
-					return false, nil
-				case <-s.doneChan:
-					return true, nil
-				}
+			case <-s.stop:
+				return true, nil
+			case <-s.ctx.Done():
+				return true, s.ctx.Err()
 			}
 		}
 
@@ -1683,18 +1679,9 @@ func (s *StreamingFlushedDataSource) startStreaming() {
 		_, _, err := s.mergedReadFn(startPosition, stopTsNs, eachLogEntryFn)
 
 		if err != nil {
-			// Only try to send error if not already closed
-			if atomic.LoadInt32(&s.closed) == 0 {
-				select {
-				case s.errorChan <- fmt.Errorf("flushed data scan failed: %v", err):
-				case <-s.doneChan:
-				default:
-					// Channel might be full or closed, ignore
-				}
-			}
+			// the only send, so the buffer takes it; it precedes closing resultChan
+			s.errorChan <- fmt.Errorf("flushed data scan failed: %w", err)
 		}
-
-		s.finished = true
 	}()
 }
 
@@ -1706,13 +1693,19 @@ func (s *StreamingFlushedDataSource) Next() (*HybridScanResult, error) {
 	select {
 	case result, ok := <-s.resultChan:
 		if !ok {
-			return nil, nil // No more results
+			// the producer's error, if any, was sent before it closed resultChan
+			select {
+			case err := <-s.errorChan:
+				return nil, err
+			default:
+				return nil, nil
+			}
 		}
 		return result, nil
 	case err := <-s.errorChan:
 		return nil, err
-	case <-s.doneChan:
-		return nil, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
 	}
 }
 
@@ -1720,16 +1713,13 @@ func (s *StreamingFlushedDataSource) HasMore() bool {
 	if !s.started {
 		return true // Haven't started yet, so potentially has data
 	}
-	return !s.finished || len(s.resultChan) > 0
+	// an error the producer left is more to read: Next returns it
+	return !s.finished.Load() || len(s.resultChan) > 0 || len(s.errorChan) > 0
 }
 
+// Close stops the producer, which closes its channels itself as it exits.
 func (s *StreamingFlushedDataSource) Close() error {
-	// Use atomic flag to ensure channels are only closed once
-	if atomic.CompareAndSwapInt32(&s.closed, 0, 1) {
-		close(s.doneChan)
-		close(s.resultChan)
-		close(s.errorChan)
-	}
+	s.stopOnce.Do(func() { close(s.stop) })
 	return nil
 }
 

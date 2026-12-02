@@ -86,7 +86,7 @@ func (b *MessageQueueBroker) takeOverPartition(t topic.Topic, p topic.Partition,
 	// with the fence moved, nothing else adds to what is stored
 	var stored mq.OffsetRange
 	if err := retryLogWrite(ctx, topic.PartitionDir(t, p), func() (err error) {
-		stored, err = b.getOffsetRangeFromChunkMetadata(t, p)
+		stored, err = b.getOffsetRangeFromChunkMetadata(ctx, t, p)
 		return err
 	}); err != nil {
 		glog.Errorf("take over %v %v epoch %d: %v", t, p, init.Epoch, err)

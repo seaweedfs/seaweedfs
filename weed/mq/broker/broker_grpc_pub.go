@@ -70,8 +70,8 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 	// get or generate a local partition
 	t, p := topic.FromPbTopic(initMessage.Topic), topic.FromPbPartition(initMessage.Partition)
 	localTopicPartition, getOrGenErr := b.GetOrGenerateLocalPartition(t, p)
-	if localTopicPartition == nil && (getOrGenErr == nil || errors.Is(getOrGenErr, errFenceLost)) {
-		// the balancer named this broker from a newer topic.conf than the cached one
+	if localTopicPartition == nil && (getOrGenErr == nil || errors.Is(getOrGenErr, errFenceLost) || errors.Is(getOrGenErr, errGenerationNotAssigned)) {
+		// the balancer named this broker, or this generation, from a newer topic.conf than the cached one
 		b.invalidateTopicCache(t)
 		localTopicPartition, getOrGenErr = b.GetOrGenerateLocalPartition(t, p)
 	}
@@ -153,12 +153,17 @@ func (b *MessageQueueBroker) PublishMessage(stream mq_pb.SeaweedMessaging_Publis
 			// are raw bytes and should not be expected to be in RecordValue format
 		}
 
-		// The control message should still be sent to the follower
-		// to avoid timing issue when ack messages.
-
 		if localTopicPartition.IsFenced() {
 			response.ErrorCode, response.Error = CreateBrokerError(BrokerErrorNotLeaderOrFollower, fmt.Sprintf("topic %v partition %v is fenced by another broker", t, p))
 			return stream.Send(response)
+		}
+
+		if dataMessage.Ctrl != nil && len(dataMessage.Key) == 0 && len(dataMessage.Value) == 0 {
+			// a bare close marker is acked, not logged: every message before it on this stream is acked already
+			if err := stream.Send(&mq_pb.PublishMessageResponse{AckTsNs: dataMessage.TsNs}); err != nil {
+				return fmt.Errorf("failed to send ack: %v", err)
+			}
+			continue
 		}
 
 		assignedOffset, err := localTopicPartition.PublishWithOffset(dataMessage)

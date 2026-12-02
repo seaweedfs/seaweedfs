@@ -22,6 +22,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 		"filer_ttl",
 		"iceberg_maintenance",
 		"meta_log_purge",
+		"mq_topic_table",
 		"s3_lifecycle",
 		"vacuum",
 		"volume_balance",

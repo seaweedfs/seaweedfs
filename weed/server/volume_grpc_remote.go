@@ -35,19 +35,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/netguard"
 )
-
-// lookupIPAddrFunc resolves a host to one or more IP addresses. It is a
-// package-level variable so tests can substitute a deterministic resolver.
-var lookupIPAddrFunc = net.DefaultResolver.LookupIPAddr
-
-// blockedIMDSHosts lists hostnames that target cloud instance metadata
-// services (IMDS). These are blocked regardless of how they happen to
-// resolve, because some environments alias the IMDS address under a name.
-var blockedIMDSHosts = map[string]struct{}{
-	"metadata.google.internal": {},
-	"metadata":                 {},
-}
 
 // validateRemoteEndpoint returns an error if the supplied S3 endpoint is not
 // safe to dial from a server that has network access to cluster-internal
@@ -72,7 +61,7 @@ func validateRemoteEndpoint(ctx context.Context, endpoint string) error {
 		return fmt.Errorf("remote endpoint %q has no host", endpoint)
 	}
 	lowerHost := strings.ToLower(host)
-	if _, ok := blockedIMDSHosts[lowerHost]; ok {
+	if netguard.IsMetadataHost(lowerHost) {
 		return fmt.Errorf("remote endpoint %q targets instance metadata service", endpoint)
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -83,7 +72,7 @@ func validateRemoteEndpoint(ctx context.Context, endpoint string) error {
 	}
 	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	addrs, lookupErr := lookupIPAddrFunc(resolveCtx, host)
+	addrs, lookupErr := netguard.LookupIPAddr(resolveCtx, host)
 	if lookupErr != nil {
 		return fmt.Errorf("resolve remote endpoint host %q: %w", host, lookupErr)
 	}
@@ -95,57 +84,8 @@ func validateRemoteEndpoint(ctx context.Context, endpoint string) error {
 	return nil
 }
 
-// imdsIPv4 is the AWS/Azure/GCP IPv4 IMDS address. It is link-local and is
-// already covered by IsLinkLocalUnicast, but is named explicitly so the
-// error message is unambiguous in logs.
-var imdsIPv4 = net.ParseIP("169.254.169.254")
-
-// cgnatNet is the RFC 6598 carrier-grade NAT range (100.64.0.0/10). The
-// stdlib's IsPrivate covers RFC 1918 but not CGNAT, so check it explicitly.
-var cgnatNet = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
-
 func checkBlockedIP(endpoint string, ip net.IP) error {
-	return checkBlockedIPPolicy(endpoint, ip, false)
-}
-
-// checkBlockedIPPolicy rejects addresses that must never be dialed from a
-// server with cluster-internal reach. allowPrivate keeps RFC 1918 / CGNAT
-// reachable for callers whose target legitimately sits on an internal network
-// (peer volume servers), while still blocking loopback, link-local (IMDS) and
-// unspecified.
-func checkBlockedIPPolicy(endpoint string, ip net.IP, allowPrivate bool) error {
-	if ip == nil {
-		return nil
-	}
-	if ip.Equal(imdsIPv4) {
-		return fmt.Errorf("remote endpoint %q targets instance metadata service %s", endpoint, ip)
-	}
-	switch {
-	case ip.IsLoopback():
-		return fmt.Errorf("remote endpoint %q resolves to loopback address %s", endpoint, ip)
-	case ip.IsUnspecified():
-		return fmt.Errorf("remote endpoint %q resolves to unspecified address %s", endpoint, ip)
-	case ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast():
-		return fmt.Errorf("remote endpoint %q resolves to link-local address %s", endpoint, ip)
-	case ip.IsInterfaceLocalMulticast():
-		return fmt.Errorf("remote endpoint %q resolves to interface-local address %s", endpoint, ip)
-	}
-	if !allowPrivate {
-		switch {
-		case ip.IsPrivate():
-			return fmt.Errorf("remote endpoint %q resolves to private address %s", endpoint, ip)
-		case cgnatNet.Contains(ip):
-			return fmt.Errorf("remote endpoint %q resolves to CGNAT address %s", endpoint, ip)
-		}
-	}
-	// IPv6 transition addresses embed an IPv4 destination that routes to the
-	// same host wherever the matching relay exists (common in IPv6-only cloud).
-	// net.IP only normalizes ::ffff: mapped addresses, so pull the embedded
-	// IPv4 out of the other forms and re-check it against the deny list.
-	if embedded := embeddedTransitionIPv4(ip); embedded != nil {
-		return checkBlockedIPPolicy(endpoint, embedded, allowPrivate)
-	}
-	return nil
+	return netguard.CheckIP(endpoint, ip, netguard.Public)
 }
 
 // validateReplicaTarget rejects a peer volume server address that could
@@ -169,110 +109,31 @@ func validateReplicaTarget(ctx context.Context, target string) error {
 	if host == "" {
 		return fmt.Errorf("replica target %q has no host", target)
 	}
-	if _, ok := blockedIMDSHosts[strings.ToLower(host)]; ok {
+	if netguard.IsMetadataHost(host) {
 		return fmt.Errorf("replica target %q targets instance metadata service", target)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return checkBlockedIPPolicy(target, ip, true)
+		return netguard.CheckIP(target, ip, netguard.Private)
 	}
 	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	addrs, lookupErr := lookupIPAddrFunc(resolveCtx, host)
+	addrs, lookupErr := netguard.LookupIPAddr(resolveCtx, host)
 	if lookupErr != nil {
 		return fmt.Errorf("resolve replica target host %q: %w", host, lookupErr)
 	}
 	for _, addr := range addrs {
-		if err := checkBlockedIPPolicy(target, addr.IP, true); err != nil {
+		if err := netguard.CheckIP(target, addr.IP, netguard.Private); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// embeddedTransitionIPv4 returns the IPv4 address carried by an IPv6 transition
-// address -- NAT64 64:ff9b::/96 (RFC 6052), 6to4 2002::/16 (RFC 3056), Teredo
-// 2001:0000::/32 (RFC 4380), and the deprecated IPv4-compatible ::/96 (RFC
-// 4291) -- or nil when ip is not one of those. IPv4-mapped ::ffff:0:0/96 is
-// excluded because net.IP already normalizes it via To4.
-func embeddedTransitionIPv4(ip net.IP) net.IP {
-	v6 := ip.To16()
-	if v6 == nil || ip.To4() != nil {
-		return nil
-	}
-	switch {
-	case v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b && allZero(v6[4:12]):
-		return net.IPv4(v6[12], v6[13], v6[14], v6[15])
-	case v6[0] == 0x20 && v6[1] == 0x02:
-		return net.IPv4(v6[2], v6[3], v6[4], v6[5])
-	case v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00 && v6[3] == 0x00:
-		// Teredo obfuscates the client IPv4 as its ones' complement.
-		return net.IPv4(v6[12]^0xff, v6[13]^0xff, v6[14]^0xff, v6[15]^0xff)
-	case allZero(v6[:12]):
-		// IPv4-compatible ::a.b.c.d; :: and ::1 are already handled above.
-		return net.IPv4(v6[12], v6[13], v6[14], v6[15])
-	}
-	return nil
-}
-
-func allZero(b []byte) bool {
-	for _, c := range b {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-// guardedDialer returns a DialContext that resolves the host itself and
-// re-applies checkBlockedIP to every resolved address immediately before
-// dialing. This closes the DNS-rebinding window between
-// validateRemoteEndpoint and the actual TCP connect performed by the AWS S3
-// client: even if the attacker's DNS flips to 127.0.0.1 (or any other
-// blocked range) after the up-front check, the dial is refused.
+// guardedDialer returns a DialContext that refuses, at connect time, every
+// address checkBlockedIP rejects, closing the DNS-rebinding window between
+// validateRemoteEndpoint and the TCP connect performed by the AWS S3 client.
 func guardedDialer(endpoint string) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return guardedDialerPolicy(endpoint, false)
-}
-
-// guardedDialerPolicy is guardedDialer with the same allowPrivate knob as
-// checkBlockedIPPolicy, so the replica upload path can keep dialing private
-// peers while still refusing loopback / link-local / unspecified at connect
-// time (closing the rebinding window for replica hostnames too).
-func guardedDialerPolicy(endpoint string, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, splitErr := net.SplitHostPort(addr)
-		if splitErr != nil {
-			return nil, splitErr
-		}
-		// If the host is already a literal IP just validate and dial it.
-		if ip := net.ParseIP(host); ip != nil {
-			if err := checkBlockedIPPolicy(endpoint, ip, allowPrivate); err != nil {
-				return nil, err
-			}
-			return util.OutboundDialContext(ctx, network, addr)
-		}
-		// Otherwise resolve, validate every answer, and dial the first IP
-		// that passes the deny list. Using a literal-IP target prevents the
-		// kernel resolver in net.Dialer from looking the name up a second
-		// time inside Dial and getting a different answer.
-		addrs, lookupErr := lookupIPAddrFunc(ctx, host)
-		if lookupErr != nil {
-			return nil, fmt.Errorf("resolve remote endpoint host %q: %w", host, lookupErr)
-		}
-		var firstBlockErr error
-		for _, a := range addrs {
-			if err := checkBlockedIPPolicy(endpoint, a.IP, allowPrivate); err != nil {
-				if firstBlockErr == nil {
-					firstBlockErr = err
-				}
-				continue
-			}
-			return util.OutboundDialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
-		}
-		if firstBlockErr != nil {
-			return nil, firstBlockErr
-		}
-		return nil, fmt.Errorf("resolve remote endpoint host %q: no addresses", host)
-	}
+	return netguard.DialContext(endpoint, netguard.Public)
 }
 
 // guardedGrpcDialOption returns a grpc.DialOption that re-applies the replica
@@ -283,7 +144,7 @@ func (vs *VolumeServer) guardedGrpcDialOption(endpoint string) grpc.DialOption {
 	if vs.AllowUntrustedRemoteEndpoints {
 		return nil
 	}
-	dial := guardedDialerPolicy(endpoint, true)
+	dial := netguard.DialContext(endpoint, netguard.Private)
 	return grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 		return dial(ctx, "tcp", addr)
 	})
@@ -294,7 +155,7 @@ func (vs *VolumeServer) guardedGrpcDialOption(endpoint string) grpc.DialOption {
 // one remote configuration (BuildGuardedRemoteStorageClient caches it per
 // configuration); never share it across remote configs.
 func newGuardedHTTPClient(endpoint string) *http.Client {
-	client := newGuardedHTTPClientPolicy(endpoint, false)
+	client := newGuardedHTTPClientPolicy(endpoint, netguard.Public)
 	if t, ok := client.Transport.(*http.Transport); ok {
 		tuneSharedTransport(t)
 	}
@@ -427,10 +288,9 @@ func awsSharedFile(env, name string) string {
 	return ""
 }
 
-// newGuardedHTTPClientPolicy is newGuardedHTTPClient with the allowPrivate knob
-// for the replica upload path, whose targets are cluster peers on private
-// networks.
-func newGuardedHTTPClientPolicy(endpoint string, allowPrivate bool) *http.Client {
+// newGuardedHTTPClientPolicy is newGuardedHTTPClient with an address policy,
+// so the replica upload path can reach cluster peers on private networks.
+func newGuardedHTTPClientPolicy(endpoint string, policy netguard.Policy) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
 			// No proxy: guardedDialer must see the real target address. Through
@@ -439,7 +299,7 @@ func newGuardedHTTPClientPolicy(endpoint string, allowPrivate bool) *http.Client
 			// dialer exists to close. Operators that need a proxy can opt out
 			// with -volume.allowUntrustedRemoteEndpoints.
 			Proxy:                 nil,
-			DialContext:           guardedDialerPolicy(endpoint, allowPrivate),
+			DialContext:           netguard.DialContext(endpoint, policy),
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          16,
 			IdleConnTimeout:       60 * time.Second,
@@ -456,7 +316,7 @@ func newGuardedHTTPClientPolicy(endpoint string, allowPrivate bool) *http.Client
 // data and auth headers to plaintext.
 func newGuardedPeerHTTPClient(endpoint string) *http.Client {
 	globalClient := util_http.GetGlobalHttpClient()
-	client := newGuardedHTTPClientPolicy(endpoint, true)
+	client := newGuardedHTTPClientPolicy(endpoint, netguard.Private)
 	client.Transport.(*http.Transport).TLSClientConfig =
 		globalClient.GetClientTransport().TLSClientConfig
 	client.CheckRedirect = globalClient.Client.CheckRedirect
@@ -655,7 +515,7 @@ func validateRemoteEndpointForLoad(endpoint string) error {
 	if host == "" {
 		return fmt.Errorf("remote endpoint %q has no host", endpoint)
 	}
-	if _, ok := blockedIMDSHosts[strings.ToLower(host)]; ok {
+	if netguard.IsMetadataHost(host) {
 		return fmt.Errorf("remote endpoint %q targets instance metadata service", endpoint)
 	}
 	if ip := net.ParseIP(host); ip != nil {

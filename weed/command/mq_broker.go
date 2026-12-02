@@ -139,6 +139,15 @@ func (mqBrokerOpt *MessageQueueBrokerOptions) listenQueueServer() (grpcL, localL
 	return grpcL, localL, nil
 }
 
+// boundAddress is the address the broker registers with the master, or empty
+// when it is not running.
+func (mqBrokerOpt *MessageQueueBrokerOptions) boundAddress() pb.ServerAddress {
+	if mqBrokerOpt == nil || !mqBrokerOpt.bound.Load() {
+		return ""
+	}
+	return pb.ServerAddress(util.JoinHostPort(*mqBrokerOpt.ip, *mqBrokerOpt.port))
+}
+
 func (mqBrokerOpt *MessageQueueBrokerOptions) serveQueueServer(grpcL, localL net.Listener) error {
 	qs, err := broker.NewMessageBroker(&broker.MessageQueueBrokerOption{
 		Masters:            mqBrokerOpt.masters,

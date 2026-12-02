@@ -1896,7 +1896,7 @@ worker:
   # Worker job types - categories or comma-separated list of names/aliases
   # Categories: all, default, heavy
   #   default: vacuum, volume_balance, ec_balance, admin_script
-  #   heavy: erasure_coding, iceberg_maintenance
+  #   heavy: erasure_coding, iceberg_maintenance, mq_topic_table
   #   all: every registered job type
   # Examples: "all", "default", "heavy", "default,iceberg" (default+iceberg), "vacuum,volume_balance"
   # Refer: https://github.com/seaweedfs/seaweedfs/wiki/Worker

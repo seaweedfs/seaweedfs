@@ -290,12 +290,17 @@ func (p *LocalPartition) closeReplica() {
 	if p.Replica == nil {
 		return
 	}
-	// a dropped window drops every later one, so the watermark stops below the end
-	if p.LogBuffer.GetLastFlushedOffset() >= p.LogBuffer.GetOffset()-1 {
+	if p.StoredAll() {
 		p.Replica.Close()
 	} else {
 		p.Replica.Abandon()
 	}
+}
+
+// StoredAll reports whether every offset the partition accepted was flushed.
+func (p *LocalPartition) StoredAll() bool {
+	// a dropped window drops every later one, so the watermark stops below the end
+	return p.LogBuffer.GetLastFlushedOffset() >= p.LogBuffer.GetOffset()-1
 }
 
 // NotifyLogFlushed tells the follower every entry up to offset is stored.
