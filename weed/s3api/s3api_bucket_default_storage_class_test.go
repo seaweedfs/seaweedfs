@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -109,4 +110,22 @@ func TestBucketDefaultStorageClassPersists(t *testing.T) {
 
 	require.NoError(t, applyBucketConfigToExtended(&BucketConfig{}, ext))
 	assert.NotContains(t, ext, s3_constants.ExtDefaultStorageClassKey)
+}
+
+func TestExtractZipMembersTakeBucketDefaultStorageClass(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", DefaultStorageClass: "INTELLIGENT_TIERING"})
+
+	body := makeZipArchive(t, map[string]string{"sub/": "", "sub/a.txt": "hello"})
+	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+	r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+	rec := httptest.NewRecorder()
+	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	for _, p := range []string{"/buckets/b/dir/sub", "/buckets/b/dir/sub/a.txt"} {
+		entry, ok := filerImpl.entries[p]
+		require.True(t, ok, "missing %s; entries: %v", p, filerImpl.entries)
+		assert.Equal(t, "INTELLIGENT_TIERING", string(entry.Extended[s3_constants.AmzStorageClass]), p)
+	}
 }
