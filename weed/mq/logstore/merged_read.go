@@ -60,7 +60,7 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 func earliestLogOffset(logFiles []*filer_pb.Entry) int64 {
 	earliest := int64(math.MaxInt64)
 	for _, file := range logFiles {
-		if minOffset, _, ok := logFileOffsets(file); ok {
+		if minOffset, _, ok := LogFileOffsets(file); ok {
 			earliest = min(earliest, minOffset)
 		}
 	}

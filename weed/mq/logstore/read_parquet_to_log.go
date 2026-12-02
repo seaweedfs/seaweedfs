@@ -24,12 +24,12 @@ var (
 	chunkCache = chunk_cache.NewChunkCacheInMemory(256) // 256 entries, 8MB max per entry
 )
 
-// isControlEntry checks if a log entry is a control entry without actual data
+// IsControlEntry checks if a log entry is a control entry without actual data
 // Based on MQ system analysis, control entries are:
 // 1. DataMessages with populated Ctrl field (publisher close signals)
 // 2. Entries with empty keys (as filtered by subscriber)
 // 3. Entries with no data
-func isControlEntry(logEntry *filer_pb.LogEntry) bool {
+func IsControlEntry(logEntry *filer_pb.LogEntry) bool {
 	// Skip entries with no data
 	if len(logEntry.Data) == 0 {
 		return true
@@ -180,7 +180,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 				}
 
 				// Skip control entries without actual data
-				if isControlEntry(logEntry) {
+				if IsControlEntry(logEntry) {
 					continue
 				}
 
@@ -239,7 +239,7 @@ func newParquetReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.P
 				if maxTsNs < startTsNs {
 					return nil
 				}
-				if minOffset, maxOffset, ok := logFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset || minOffset >= endOffset) {
+				if minOffset, maxOffset, ok := LogFileOffsets(entry); isOffsetBased && (!ok || maxOffset < startOffset || minOffset >= endOffset) {
 					return nil
 				}
 
