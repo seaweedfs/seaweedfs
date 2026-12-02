@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
@@ -80,6 +81,9 @@ type MessageQueueBroker struct {
 	// orders read-modify-writes of topic.conf, all of which run on the balancer
 	topicConfLock topicConfMutex
 	fca           *filer_client.FilerClientAccessor
+	// the Iceberg catalog of the table buckets topic tables live in, and the filers it reads
+	topicTables *icebergcatalog.Server
+	tableFilers icebergcatalog.FilerClient
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)
 	// Eliminates 60% CPU overhead from repeated filer reads and JSON unmarshaling
@@ -131,6 +135,8 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		},
 	}
 	mqBroker.fca = fca
+	mqBroker.tableFilers = mqBroker.newTopicTableFilers()
+	mqBroker.topicTables = icebergcatalog.NewServer(mqBroker.tableFilers, nil)
 	subCoordinator.FilerClientAccessor = fca
 
 	mqBroker.MasterClient.SetOnPeerUpdateFn(mqBroker.OnBrokerUpdate)

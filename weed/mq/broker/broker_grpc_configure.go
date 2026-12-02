@@ -83,9 +83,28 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		// the stored value.
 		retentionChanged := request.Retention != nil && !proto.Equal(request.Retention, resp.Retention)
 
-		if !repaired && !schemaChanged && !retentionChanged {
+		table := requestedTopicTable(request.Table, resp.Table)
+		tableChanged := !sameTopicTable(table, resp.Table)
+
+		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
 			return resp, nil
+		}
+		if tableChanged && resp.Table != nil {
+			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
+				return nil, err
+			}
+		}
+		if table != nil && (tableChanged || schemaChanged) {
+			recordType := resp.MessageRecordType
+			if schemaChanged {
+				recordType = request.MessageRecordType
+			}
+			tableUUID, err := b.ensureTopicTable(ctx, t, table, recordType)
+			if err != nil {
+				return nil, err
+			}
+			table = withTableUUID(table, tableUUID)
 		}
 
 		if schemaChanged {
@@ -96,6 +115,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if retentionChanged {
 			resp.Retention = request.Retention
 		}
+		resp.Table = table
 
 		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, fmt.Errorf("update topic conf: %w", err)
@@ -104,7 +124,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		// Invalidate topic cache since we just updated the topic
 		b.invalidateTopicCache(t)
 
-		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v)", request.Topic, repaired, schemaChanged, retentionChanged)
+		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v table=%v)", request.Topic, repaired, schemaChanged, retentionChanged, tableChanged)
 		return resp, nil
 	}
 
@@ -113,8 +133,23 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	// readErr) don't accidentally clear an existing retention configuration
 	// when the request omits Retention.
 	var prevRetention *mq_pb.TopicRetention
+	var prevTable *mq_pb.TopicTable
 	if resp != nil {
 		prevRetention = resp.Retention
+		prevTable = resp.Table
+	}
+	table := requestedTopicTable(request.Table, prevTable)
+	if prevTable != nil && !sameTopicTable(table, prevTable) {
+		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
+			return nil, err
+		}
+	}
+	if table != nil {
+		tableUUID, err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType)
+		if err != nil {
+			return nil, err
+		}
+		table = withTableUUID(table, tableUUID)
 	}
 
 	if resp != nil && len(resp.BrokerPartitionAssignments) > 0 {
@@ -136,6 +171,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	} else {
 		resp.Retention = prevRetention
 	}
+	resp.Table = table
 
 	// save the topic configuration on filer
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {

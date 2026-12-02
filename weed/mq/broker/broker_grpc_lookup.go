@@ -299,6 +299,7 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 		CreatedAtNs:                createdAtNs,
 		LastUpdatedNs:              modifiedAtNs,
 		Retention:                  conf.Retention,
+		Table:                      conf.Table,
 	}
 
 	return ret, nil
