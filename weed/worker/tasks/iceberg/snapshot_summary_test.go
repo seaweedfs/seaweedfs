@@ -23,3 +23,12 @@ func TestSummaryCarriesATopicTablesOffsets(t *testing.T) {
 		t.Fatalf("an append's own map was replaced by its parent's: %v", got.Properties)
 	}
 }
+
+func TestFirstSnapshotStartsTotalsAtZero(t *testing.T) {
+	var s snapshotSummary
+	s.addedDataFiles, s.addedRecords, s.addedFilesSize = 2, 10, 300
+	got := s.build(table.OpAppend, nil, nil).Properties
+	if got[summaryTotalDataFiles] != "2" || got[summaryTotalRecords] != "10" || got[summaryTotalFilesSize] != "300" || got[summaryTotalDeleteFiles] != "0" {
+		t.Fatalf("first snapshot totals %v", got)
+	}
+}

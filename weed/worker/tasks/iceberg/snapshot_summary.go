@@ -132,6 +132,13 @@ func (s snapshotSummary) build(operation table.Operation, parent *table.Snapshot
 	if parent != nil && parent.Summary != nil {
 		previous = parent.Summary.Properties
 	}
+	if parent == nil {
+		// a table's first snapshot adds to nothing
+		previous = iceberg.Properties{}
+		for _, key := range []string{summaryTotalDataFiles, summaryTotalDeleteFiles, summaryTotalRecords, summaryTotalFilesSize, summaryTotalPosDeletes, summaryTotalEqDeletes} {
+			previous[key] = "0"
+		}
+	}
 	if offsets, ok := previous[topictable.OffsetsProperty]; ok {
 		if _, set := props[topictable.OffsetsProperty]; !set {
 			props[topictable.OffsetsProperty] = offsets
