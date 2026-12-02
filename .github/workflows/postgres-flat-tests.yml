@@ -4,32 +4,24 @@ on:
   push:
     branches: [ master ]
     paths:
-      - 'weed/filer/**'
-      - 'weed/server/**'
-      - 'weed/s3api/**'
-      - 'weed/mount/**'
-      - 'weed/command/**'
-      - 'weed/util/**'
+      - 'weed/**'
       - 'test/postgres_flat/**'
       - 'test/testutil/**'
       - 'test/volume_server/framework/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/postgres-flat-tests.yml'
+      - '.github/actions/fix-fusermount-setuid/**'
   pull_request:
     paths:
-      - 'weed/filer/**'
-      - 'weed/server/**'
-      - 'weed/s3api/**'
-      - 'weed/mount/**'
-      - 'weed/command/**'
-      - 'weed/util/**'
+      - 'weed/**'
       - 'test/postgres_flat/**'
       - 'test/testutil/**'
       - 'test/volume_server/framework/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/postgres-flat-tests.yml'
+      - '.github/actions/fix-fusermount-setuid/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
