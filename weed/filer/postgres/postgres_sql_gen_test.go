@@ -166,3 +166,15 @@ func TestStatementArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestStatementsEscapeTheTableName(t *testing.T) {
+	gen := &SqlGenPostgres{UpsertQueryTemplate: DefaultUpsertQuery, CreateTableSqlTemplate: DefaultCreateTableQuery}
+	key := abstract_sql.EntryRowKey("/", "x")
+	insert, _ := gen.GetSqlInsert(`a"b`, key, nil)
+	find, _ := gen.GetSqlFind(`a"b`, key)
+	for _, statement := range []string{insert, find, gen.GetSqlCreateTable(`a"b`)} {
+		if !strings.Contains(statement, `"a""b"`) {
+			t.Fatalf("table name not escaped: %s", statement)
+		}
+	}
+}
