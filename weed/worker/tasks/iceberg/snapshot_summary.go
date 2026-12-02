@@ -5,6 +5,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 )
 
 // Snapshot summary property names from the Iceberg spec. iceberg-go keeps its
@@ -96,6 +97,9 @@ func (s *snapshotSummary) removeFile(df iceberg.DataFile) {
 // one into "total-data-files: -1" — dropped as negative — or worse, a table
 // with millions of rows into "total-records: 0". Leaving the field out lets a
 // reader fall back to the manifests instead of believing a made-up number.
+//
+// A topic table's offset map rides along unless the operation sets its own: a
+// rewrite keeps the rows, so the offsets the table holds stay the same.
 func (s snapshotSummary) build(operation table.Operation, parent *table.Snapshot, labels map[string]string) *table.Summary {
 	props := iceberg.Properties{}
 	for k, v := range labels {
@@ -127,6 +131,11 @@ func (s snapshotSummary) build(operation table.Operation, parent *table.Snapshot
 	var previous iceberg.Properties
 	if parent != nil && parent.Summary != nil {
 		previous = parent.Summary.Properties
+	}
+	if offsets, ok := previous[topictable.OffsetsProperty]; ok {
+		if _, set := props[topictable.OffsetsProperty]; !set {
+			props[topictable.OffsetsProperty] = offsets
+		}
 	}
 	carryTotal := func(key string, added, removed int64) {
 		raw, ok := previous[key]
