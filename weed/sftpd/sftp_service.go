@@ -281,6 +281,11 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 	}
 
 	go func(in <-chan *ssh.Request) {
+		// in closes when the client closes the channel, which ends this
+		// channel's exec even while the connection stays open
+		channelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		execStarted := false
 		for req := range in {
 			switch req.Type {
 			case "subsystem":
@@ -293,12 +298,13 @@ func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChann
 				}
 			case "exec":
 				var exec execRequest
-				if err := ssh.Unmarshal(req.Payload, &exec); err != nil {
+				if execStarted || ssh.Unmarshal(req.Payload, &exec) != nil {
 					_ = req.Reply(false, nil)
 					continue
 				}
+				execStarted = true
 				_ = req.Reply(true, nil)
-				s.handleExec(ctx, channel, fs, exec.Command)
+				go s.handleExec(channelCtx, channel, fs, exec.Command)
 			default:
 				_ = req.Reply(false, nil)
 			}
