@@ -210,7 +210,7 @@ func systemFieldIDs(schema *iceberg.Schema, a, b string) (int, int, error) {
 
 // CheckSchema reports whether a table with columns tableSchema can hold the
 // rows of a topic laid out as want: every column want has is in the table by
-// name with the same type, nullable wherever want's is, and every other table
+// name with the same type, nullable wherever its want column is, and every other table
 // column is nullable. Field ids are not compared.
 func CheckSchema(tableSchema, want *iceberg.Schema) error {
 	return checkFields("", tableSchema.Fields(), want.Fields())
