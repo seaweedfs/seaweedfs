@@ -27,9 +27,11 @@ var kernelStates = []string{"absent", "unclaimed", "idle", "snap", "clean", "det
 // kernelEntries are the kernel's entry points (DeleteVolume is their
 // composition: Reserve, MarkDeleting, release, objects, MarkDeleted).
 var kernelEntries = []string{
+	"DeleteSnapshotWithIntent", "ConsumeSnapshotDeleteIntent",
+	"PublishList", "AdvanceList",
 	"CreateVolume", "CreateTarget", "StartHigher", "StartHigherCannotStart", "StartOwn", "StartOwnOtherFresh", "StartOwnOtherFreshCannotStart", "StartOwnOtherOld",
 	"Claim", "Begin", "Commit", "CommitNew", "CommitLower", "Abort", "BeginClean", "EndClean",
-	"RemoveUnreachable", "DeleteSnapshot", "RetireSnapshot", "AddDependent", "ReleaseDependent",
+	"RemoveUnreachable", "DeleteSnapshot", "DeleteSnapshotAt", "RetireSnapshot", "AddDependent", "ReleaseDependent",
 	"MarkDeleting", "MarkDeleted", "DeletedHeadCreate",
 }
 
@@ -102,6 +104,13 @@ func kernelCell(t *testing.T, state, entry string) string {
 		d.Dependents = []Dependent{{Target: "t", TargetID: idFor("t"), Root: d.Root}}
 		h.Snapshots["daily"] = d
 	}
+	if entry == "DeleteSnapshotAt" {
+		h.Version = HeadVersion1
+		if s, ok := h.Snapshots["daily"]; ok {
+			s.Gen = 7
+			h.Snapshots["daily"] = s
+		}
+	}
 	nv := newMemNewVolume()
 	vol := Volume{ID: idFor("v1"), Name: "v1", Geometry: tableGeometry, Format: VolumeFormat}
 	if state != "absent" {
@@ -124,6 +133,49 @@ func kernelCell(t *testing.T, state, entry string) string {
 	src.memHead.h, src.vol = sh, &vol
 
 	switch entry {
+	case "DeleteSnapshotWithIntent", "ConsumeSnapshotDeleteIntent":
+		o.volume = h.VolumeID
+		cs := &chainStore{memHead: nv.memHead, memObjects: o}
+		p := ListPage{VolumeID: h.VolumeID, Kind: ListSnapshotDeleteIntent, Producer: "delete-1", Generation: h.Gen + 1, Pages: 1, Target: &SnapshotTarget{Name: "daily", Gen: 4}, Entries: []string{h.Snapshots["daily"].Root.Path()}}
+		ref, _ := p.Ref()
+		raw, _ := p.Encode()
+		rel, _ := ref.Path()
+		o.put(rel, raw, "delete-1")
+		cursor := ListCursor{Ref: ref, Kind: p.Kind, Producer: p.Producer, Generation: p.Generation, Target: p.Target}
+		if nv.memHead.h != nil {
+			nv.memHead.h.Version = HeadVersion1
+			if sn, found := nv.memHead.h.Snapshots["daily"]; found {
+				sn.Gen = 4
+				sn.Dependents = nil
+				nv.memHead.h.Snapshots["daily"] = sn
+			}
+		}
+		if entry == "DeleteSnapshotWithIntent" {
+			_, err = RunDeleteSnapshotWithIntent(ctx, cs, h.Gen, cursor)
+		} else {
+			if nv.memHead.h != nil {
+				nv.memHead.h.List = cursor.clone()
+				delete(nv.memHead.h.Snapshots, "daily")
+			}
+			_, err = RunConsumeSnapshotDeleteIntent(ctx, cs, r)
+		}
+	case "PublishList", "AdvanceList":
+		cs := &chainStore{memHead: nv.memHead, memObjects: o}
+		p := ListPage{VolumeID: h.VolumeID, Kind: ListDrop, Producer: "s1", Generation: h.Gen + 1, Pages: 1, Entries: []string{RootName{Hash: Sum([]byte("page item"))}.Path()}}
+		ref, _ := p.Ref()
+		raw, _ := p.Encode()
+		rel, _ := ref.Path()
+		o.put(rel, raw, "s1")
+		cursor := ListCursor{Ref: ref, Kind: p.Kind, Producer: p.Producer, Generation: p.Generation}
+		if entry == "PublishList" {
+			_, err = RunPublishList(ctx, cs, me, "s1", h.Gen, cursor)
+		} else {
+			if nv.memHead.h != nil {
+				nv.memHead.h.Version = HeadVersion1
+				nv.memHead.h.List = cursor.clone()
+			}
+			_, err = RunAdvanceList(ctx, cs, me, "c1", func(context.Context, ListPage) error { return nil })
+		}
 	case "CreateVolume":
 		_, err = CreateVolume(ctx, nv, vol)
 	case "CreateTarget":
@@ -217,6 +269,8 @@ func kernelCell(t *testing.T, state, entry string) string {
 		_, err = RemoveUnreachable(ctx, nv, r, o, me, "c1", 0, orphans)
 	case "DeleteSnapshot":
 		_, err = RunDeleteSnapshot(ctx, nv, "daily")
+	case "DeleteSnapshotAt":
+		_, err = RunDeleteSnapshotAt(ctx, nv, "daily", 7)
 	case "RetireSnapshot":
 		_, err = RunRetireSnapshot(ctx, nv, "daily", 1)
 	case "AddDependent":
@@ -247,6 +301,11 @@ func kernelCell(t *testing.T, state, entry string) string {
 // source) and a claim; an unclaimed HEAD takes only the first claim and
 // the creates' replays.
 var kernelExpected = map[string]map[string]string{
+	"DeleteSnapshotWithIntent":    {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "Busy", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+	"ConsumeSnapshotDeleteIntent": {"absent": "HeadAbsent", "unclaimed": "write", "idle": "write", "snap": "Busy", "clean": "Busy", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+
+	"PublishList":                   {"absent": "HeadAbsent", "unclaimed": "NotHolder", "idle": "NoSession", "snap": "write", "clean": "NoSession", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+	"AdvanceList":                   {"absent": "HeadAbsent", "unclaimed": "NotHolder", "idle": "NoSession", "snap": "NoSession", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"CreateVolume":                  {"absent": "write", "unclaimed": "noop", "idle": "noop", "snap": "noop", "clean": "noop", "detached": "noop", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"CreateTarget":                  {"absent": "write", "unclaimed": "Exists", "idle": "Exists", "snap": "Exists", "clean": "Exists", "detached": "Exists", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"StartHigher":                   {"absent": "HeadAbsent", "unclaimed": "write", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
@@ -265,6 +324,7 @@ var kernelExpected = map[string]map[string]string{
 	"EndClean":                      {"absent": "HeadAbsent", "unclaimed": "NotHolder", "idle": "noop", "snap": "NoSession", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"RemoveUnreachable":             {"absent": "HeadAbsent", "unclaimed": "NotHolder", "idle": "NoSession", "snap": "NoSession", "clean": "write", "detached": "Detached", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"DeleteSnapshot":                {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+	"DeleteSnapshotAt":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"RetireSnapshot":                {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"AddDependent":                  {"absent": "HeadAbsent", "unclaimed": "NoSnapshot", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"ReleaseDependent":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "unreachable", "deleted": "unreachable"},
@@ -301,10 +361,12 @@ func TestKernelTable(t *testing.T) {
 // kernelEntryFuncs maps each table row to the exported function it calls;
 // kernelComposed are exported entry points that only compose the rows.
 var kernelEntryFuncs = map[string]string{
+	"DeleteSnapshotWithIntent": "RunDeleteSnapshotWithIntent", "ConsumeSnapshotDeleteIntent": "RunConsumeSnapshotDeleteIntent",
+	"PublishList": "RunPublishList", "AdvanceList": "RunAdvanceList",
 	"CreateVolume": "CreateVolume", "CreateTarget": "CreateTarget", "StartHigher": "Start", "StartOwn": "Start",
 	"StartOwnOtherFresh": "Start", "StartOwnOtherOld": "Start", "StartHigherCannotStart": "Start", "StartOwnOtherFreshCannotStart": "Start", "Claim": "RunClaim",
 	"Begin": "RunBegin", "Commit": "RunCommit", "CommitNew": "RunCommit", "CommitLower": "RunCommit", "Abort": "RunAbort", "BeginClean": "RunBeginClean", "EndClean": "RunEndClean",
-	"RemoveUnreachable": "RemoveUnreachable", "DeleteSnapshot": "RunDeleteSnapshot", "RetireSnapshot": "RunRetireSnapshot",
+	"RemoveUnreachable": "RemoveUnreachable", "DeleteSnapshot": "RunDeleteSnapshot", "DeleteSnapshotAt": "RunDeleteSnapshotAt", "RetireSnapshot": "RunRetireSnapshot",
 	"AddDependent": "RunAddDependent", "ReleaseDependent": "RunReleaseDependent", "MarkDeleting": "RunMarkDeleting",
 	"MarkDeleted": "RunMarkDeleted", "DeletedHeadCreate": "OperatorReleaseDependent",
 }

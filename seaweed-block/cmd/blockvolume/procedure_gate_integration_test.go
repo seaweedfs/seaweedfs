@@ -403,13 +403,19 @@ func (env *handoffEnv) start(t *testing.T, name, id string) *daemon {
 	return env.h.start(t, name, env.h.volume, env.volArgs(id)...)
 }
 
-// adopt waits for the process to adopt v1 as primary and its host to report
-// it healthy, and returns the epoch.
+// adopt waits for the process to adopt v1 as primary, its host to report it
+// a healthy primary, and its frontend to admit guest I/O
+// (FrontendPrimaryReady), and returns the epoch. Healthy alone is not
+// enough: until the frontend admits I/O, a write is answered "namespace not
+// ready" (retryable), which the test's initiator does not retry.
 func (env *handoffEnv) adopt(t *testing.T, d *daemon, id string) uint64 {
 	t.Helper()
 	_, mustU := fatalOn(t)
 	e := mustU(adoptedEpoch(d.waitLog(t, 60*time.Second, "blockvolume: volume v1 adopted as PRIMARY at r1@")))
 	env.h.waitPrimaryAt(t, env.hosts[id].status, e)
+	poll(t, 60*time.Second, fmt.Sprintf("%s: the holder adopted epoch %d but never reported its frontend ready", id, e), func() bool {
+		return env.frontendReadyAt(id)
+	})
 	return e
 }
 

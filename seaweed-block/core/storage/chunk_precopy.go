@@ -448,7 +448,20 @@ func precopyFixedPartsFromSample(s precopySample) PrecopyFixedParts {
 	return p
 }
 
-func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs int64) {
+// precopyPayloadClockFloor is the least payload time a rate sample divides
+// by: the coarsest clock resolution a host may have (Windows ticks about
+// every 0.5 ms). It lowers the rate of an upload measured faster than that.
+const precopyPayloadClockFloor = time.Millisecond
+
+// flooredPayload is one payload interval (d nanoseconds as measured) counted
+// at least one clock tick: an interval that ended below the clock's
+// resolution reads zero, so a rate taken from the raw sum would be too high.
+func flooredPayload(d int64) int64 { return max(d, int64(precopyPayloadClockFloor)) }
+
+// samplePrecopy records one cut's pre-copy sample. payloadFloorNs is the
+// cut's payload intervals each floored (flooredPayload), which the rate
+// divides by; st.PayloadNs stays the measured sum the cut reports.
+func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs, payloadFloorNs int64) {
 	// A no-op root read is not a measurement of final CAS + confirmation.
 	if st.CASNs <= 0 {
 		if st.CASNs != 0 || (st.CASResult != "ok" && st.CASResult != "resolved-by-reread") {
@@ -460,8 +473,13 @@ func (l *chunkLayerImpl) samplePrecopy(st chunkCutStats, fixedNs int64) {
 	}
 	s := precopySample{at: time.Now(), fixed: time.Duration(max(int64(1), fixedNs))}
 	s.parts = precopyFixedParts(st, s.fixed)
-	if st.UploadedBytes > 0 && st.PayloadNs > 0 {
-		s.rate = float64(st.UploadedBytes) / time.Duration(st.PayloadNs).Seconds()
+	if st.UploadedBytes > 0 {
+		// Each payload interval can end below the clock's resolution (and
+		// read zero): the rate divides by the intervals each counted at least
+		// one tick, a lower bound, so a fast round is never a missing or an
+		// overstated sample.
+		div := max(time.Duration(payloadFloorNs), time.Duration(st.PayloadNs), precopyPayloadClockFloor)
+		s.rate = float64(st.UploadedBytes) / div.Seconds()
 	}
 	l.precopySamples = append(l.precopySamples, s)
 	if len(l.precopySamples) > 32 {
