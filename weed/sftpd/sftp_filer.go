@@ -483,7 +483,11 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 
 func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) {
 	if flags.Permissions {
-		entry.Attributes.FileMode = uint32(attrs.FileMode())
+		// chmod sends only permission bits: keep the stored type bits, or a
+		// folder would turn into a file and the filer refuses the update.
+		const changeable = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+		stored := os.FileMode(entry.Attributes.FileMode)
+		entry.Attributes.FileMode = uint32(stored&^changeable | attrs.FileMode()&changeable)
 	}
 	if flags.UidGid {
 		entry.Attributes.Uid = uint32(attrs.UID)
