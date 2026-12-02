@@ -474,9 +474,9 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, err error) {
 // memory, and on its node record when it changed, so an idle host is judged
 // by it across restarts. Settling and writing happen under readsKeepMu, so
 // two heartbeats cannot leave the older level on disk. A failed write fails
-// closed: the host is marked unkept (the finalize refuses it) until a later
-// write succeeds, and the error is returned so the heartbeat is refused and
-// sent again.
+// closed without refusing anything: the host is marked unkept (the finalize
+// refuses it, its status shows read_level_not_kept) until a later write
+// succeeds; the error is returned for the log.
 func (h *Host) recordReadsLevel(server string) error {
 	h.readsKeepMu.Lock()
 	defer h.readsKeepMu.Unlock()

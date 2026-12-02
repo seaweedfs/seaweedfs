@@ -837,9 +837,9 @@ func TestFinalizeFormatJudgesAnIdleHostByItsLastLevel(t *testing.T) {
 
 // Keeping a host's last read level is ordered and fails closed: of two
 // heartbeats, the later one's level is the one left on the node record even
-// when the earlier one's write is still in progress; a failed write refuses
-// the heartbeat (the host sends it again) and the finalize refuses the host
-// until a later write succeeds.
+// when the earlier one's write is still in progress; a failed write never
+// refuses the heartbeat, shows read_level_not_kept, and the finalize refuses
+// the host until a later write succeeds.
 func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 	nodes := r.m.Lifecycle().Nodes
@@ -886,21 +886,50 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 		t.Fatalf("node record level %d (%v) after reports 1 then 0, want 0", l, ok)
 	}
 
-	// Fail closed: a failed write refuses the heartbeat and marks the host.
+	// Fail closed without refusing: with node-record writes failing, node-b's
+	// heartbeat is still accepted and ingested, its status says the level is
+	// not kept, and the finalize refuses node-b by name.
+	// node-a holds a lease on "renew" (granted and renewed once).
+	r.createVolume(t, "renew")
+	r.place(t, "renew", "node-a")
+	if err := ingestV11(r.m, authority.Observation{ServerID: "node-a", ObservedAt: time.Now().UTC(),
+		Slots: []authority.SlotFact{{VolumeID: "renew", ReplicaID: "r1", DataAddr: "127.0.0.1:19131", CtrlAddr: "127.0.0.1:19132"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.RunLifecycleProductTick(); err != nil {
+		t.Fatal(err)
+	}
+	waitAuthorityLine(t, r.m.Publisher(), "renew")
+	leaseID := &control.WorkspaceIdentity{ServerId: "node-a", VolumeId: "renew", ReplicaId: "r1", Epoch: 1}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, leaseID); err != nil {
+		t.Fatal(err)
+	}
 	failed := errors.New("injected node record write failure")
 	nodes.SetPersistHookForTest(func() error { return failed })
-	if err := r.fgHeartbeat("node-b", 1); status.Code(err) != codes.Unavailable {
-		t.Fatalf("heartbeat whose level could not be kept: %v, want Unavailable", err)
+	if err := r.fgHeartbeat("node-b", 1); err != nil {
+		t.Fatalf("heartbeat while its level cannot be kept: %v, want accepted", err)
+	}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, leaseID); err != nil {
+		t.Fatalf("lease renewal while node-record writes fail: %v, want renewed", err)
 	}
 	if err := r.fgHeartbeat("node-a", 1); err != nil {
-		nodes.SetPersistHookForTest(nil)
-		if err := r.fgHeartbeat("node-a", 1); err != nil {
-			t.Fatal(err)
+		t.Fatalf("node-a's heartbeat while record writes fail: %v, want accepted", err)
+	}
+	notKept := func() bool {
+		for _, n := range r.m.ObservationSnapshot(time.Now()).Nodes {
+			for _, c := range n.Conditions {
+				if n.NodeName == "node-b" && c.Reason == "read_level_not_kept" {
+					return true
+				}
+			}
 		}
-		nodes.SetPersistHookForTest(func() error { return failed })
+		return false
+	}
+	if !notKept() {
+		t.Fatal("node-b's status does not say its read level is not kept")
 	}
 	_, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
-	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "read level not kept durably") {
+	if reasonOf(err) != lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(status.Convert(err).Message(), "node-b") || !strings.Contains(status.Convert(err).Message(), "read level not kept durably") {
 		t.Fatalf("finalize with node-b's level unkept: %v", err)
 	}
 	nodes.SetPersistHookForTest(nil)
@@ -909,6 +938,9 @@ func TestTheLastReadLevelIsKeptInOrderAndFailsClosed(t *testing.T) {
 	}
 	if l, ok := level(); !ok || l != 1 {
 		t.Fatalf("node record level %d (%v) after the recovered write, want 1", l, ok)
+	}
+	if notKept() {
+		t.Fatal("node-b's status still says not kept after the write succeeded")
 	}
 	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); err != nil {
 		t.Fatalf("finalize once node-b's level is kept: %v", err)

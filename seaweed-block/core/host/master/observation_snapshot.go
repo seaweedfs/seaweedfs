@@ -31,6 +31,12 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 	waits := h.grantWaits(now)
 	for i := range cluster.Nodes {
 		node := cluster.Nodes[i].NodeName
+		if h.readsLevelUnkept(node) {
+			cluster.Nodes[i].Conditions = append(cluster.Nodes[i].Conditions, ops.ObservationCondition{
+				Type: "FormatLevel", Status: "NotKept", Reason: "read_level_not_kept", Severity: "warning",
+				Message: "this node's last read level could not be written to its node record; the format finalize refuses it until a later heartbeat's write succeeds",
+			})
+		}
 		nodeWaits := waits[node]
 		if !h.awaitingFirstReport(node) && len(nodeWaits) == 0 {
 			continue

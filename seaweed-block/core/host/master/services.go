@@ -543,14 +543,15 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 	// lower level, and the grant (publication) refuses a holder process
 	// whose own report is below the cluster's level, typed binary_too_old.
 	s.host.reads.noteHeartbeat(r.GetServerId(), r.GetSlots(), r.GetReadsLevel())
-	// The host's last read level is kept durably before the report is
-	// accepted; a failed write refuses it, so the host sends it again.
-	if err := s.host.recordReadsLevel(r.GetServerId()); err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
-	}
 	msg := heartbeatFromWire(r)
 	if err := s.host.ingestHeartbeatRecordingHealth(msg); err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)
+	}
+	// Then the host's last read level is kept on its node record. A failed
+	// write never refuses the heartbeat: the host is marked unkept (the
+	// finalize refuses it, its status says so) and the next heartbeat retries.
+	if err := s.host.recordReadsLevel(r.GetServerId()); err != nil {
+		s.host.log.Printf("blockmaster: %v (the finalize refuses this host until a later write succeeds)", err)
 	}
 	// A primary's attestation of its write-ACK stores. Only the holder of
 	// the volume's current line is taken; a failed write fails the report,
