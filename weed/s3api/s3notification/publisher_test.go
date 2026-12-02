@@ -176,7 +176,10 @@ func TestPublishGivesUpWaitingButKeepsTheRecord(t *testing.T) {
 	if waited := time.Since(start); waited < tp.ackWait || waited > tp.ackWait+time.Second {
 		t.Fatalf("waited %v, want about %v", waited, tp.ackWait)
 	}
-	waitUntil(t, "the record to reach the publisher", func() bool { return len(tp.topic("slow").published()) == 1 })
+	waitUntil(t, "the record to reach the publisher", func() bool {
+		f := tp.topic("slow")
+		return f != nil && len(f.published()) == 1
+	})
 	if d := dropped("slow"); d != 0 {
 		t.Fatalf("a late record was counted dropped %v times", d)
 	}
