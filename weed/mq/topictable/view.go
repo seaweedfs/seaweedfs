@@ -167,8 +167,12 @@ func sameTable(a, b *mq_pb.TopicTable) bool {
 }
 
 // evictLocked drops the least recently used views, never keep's, while all
-// of them hold more than maxCachedFiles data files. c.mu is held.
+// of them hold more than maxCachedFiles data files; a keep that alone holds
+// more is not kept either. c.mu is held.
 func (c *Tables) evictLocked(keep string) {
+	if entry := c.views[keep]; entry != nil && entry.view != nil && entry.view.fileCount() > maxCachedFiles {
+		delete(c.views, keep)
+	}
 	total := 0
 	for _, entry := range c.views {
 		if entry.view != nil {

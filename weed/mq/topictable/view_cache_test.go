@@ -118,6 +118,21 @@ func TestTablesEvictTheLeastRecentlyUsedViews(t *testing.T) {
 	}
 }
 
+// A view holding more data files than the whole cache may is answered but not
+// kept, and leaves the others cached.
+func TestTablesDoNotKeepAnOversizedView(t *testing.T) {
+	tables := NewTables(nil, nil)
+	tables.views["small"] = &cachedView{view: &View{files: map[string][]DataFile{"p": make([]DataFile, 3)}}, usedAt: time.Now().Add(-time.Hour)}
+	tables.views["big"] = &cachedView{view: &View{files: map[string][]DataFile{"p": make([]DataFile, maxCachedFiles+1)}}, usedAt: time.Now()}
+	tables.evictLocked("big")
+	if _, ok := tables.views["big"]; ok {
+		t.Error("kept a view larger than the cache")
+	}
+	if _, ok := tables.views["small"]; !ok {
+		t.Error("evicted a view the cache had room for")
+	}
+}
+
 type memFilerClient struct{ *s3tablestest.MemFiler }
 
 func (c memFilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
