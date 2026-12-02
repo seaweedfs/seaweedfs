@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path"
 	"sync"
@@ -98,7 +99,7 @@ func (s *FileStore) loadUsers() error {
 	for idx, user := range users {
 		// An omitted Uid must not decode to 0, which grants root access.
 		if ids[idx].Uid == nil {
-			user.Uid = NewUser(user.Username).Uid
+			user.Uid = usernameUid(user.Username)
 			glog.V(0).Infof("sftp user %s has no Uid, using %d", user.Username, user.Uid)
 		}
 		if ids[idx].Gid == nil {
@@ -122,6 +123,13 @@ func (s *FileStore) loadUsers() error {
 	}
 
 	return nil
+}
+
+// usernameUid picks an id in NewUser's range that stays the same across loads.
+func usernameUid(username string) uint32 {
+	h := fnv.New32a()
+	h.Write([]byte(username))
+	return 1000 + h.Sum32()%59000
 }
 
 // saveUsers saves users to the JSON file
