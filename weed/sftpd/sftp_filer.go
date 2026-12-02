@@ -487,6 +487,7 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	}
 	if flags.Acmodtime {
 		entry.Attributes.Mtime = int64(attrs.Mtime)
+		entry.Attributes.MtimeNs = 0
 	}
 	if flags.Size {
 		if size := uint64(attrs.Size); size != entry.Attributes.FileSize {

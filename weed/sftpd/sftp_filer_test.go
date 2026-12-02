@@ -334,7 +334,7 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
 		fake.mu.Lock()
-		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body))}}
+		fake.entries[r.URL.Path] = &filer_pb.Entry{Name: path.Base(r.URL.Path), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}}
 		fake.mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
 	}))
@@ -368,8 +368,8 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 		t.Errorf("uploaded mode %q body %q, want 600 and the body cut to 5 bytes", gotMode, gotBody)
 	}
 	got := fake.lastUpdate.GetEntry().GetAttributes()
-	if got.GetMtime() != mtime || os.FileMode(got.GetFileMode()).Perm() != 0600 {
-		t.Errorf("stored mtime %d mode %o, want %d and 600", got.GetMtime(), got.GetFileMode(), mtime)
+	if got.GetMtime() != mtime || got.GetMtimeNs() != 0 || os.FileMode(got.GetFileMode()).Perm() != 0600 {
+		t.Errorf("stored mtime %d.%09d mode %o, want %d.000000000 and 600", got.GetMtime(), got.GetMtimeNs(), got.GetFileMode(), mtime)
 	}
 	if fs.openUpload("/buckets/plain/new") != nil {
 		t.Error("closed upload is still tracked")
