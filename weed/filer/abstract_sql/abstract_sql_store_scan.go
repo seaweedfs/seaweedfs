@@ -268,10 +268,10 @@ func (store *AbstractSqlStore) listBucketNames(ctx context.Context, tx *sql.Tx, 
 }
 
 // scanOneTable reads one table in primary-key pages and hands the entries
-// strictly below dirPath to fn (the root itself is read separately). Key-value
-// records share the default table; GenDirAndName stores the raw key bytes as
-// their dirhash while entry rows hash the directory, so the mismatch
-// identifies them exactly.
+// strictly below dirPath to fn (the root itself is read separately). Unless
+// they have a table of their own, key-value records share the default table;
+// GenDirAndName stores the raw key bytes as their dirhash while entry rows
+// hash the directory, so the mismatch identifies them exactly.
 func (store *AbstractSqlStore) scanOneTable(ctx context.Context, tx *sql.Tx, t scanTable, dirPath util.FullPath, fn func(ctx context.Context, entry *filer.Entry) error) error {
 	type row struct {
 		dirHash   int64
@@ -317,7 +317,7 @@ func (store *AbstractSqlStore) scanOneTable(ctx context.Context, tx *sql.Tx, t s
 
 		for _, r := range page {
 			cursor = RowKey{DirHash: r.dirHash, Name: r.name, Directory: r.dir}
-			if r.dirHash != util.HashStringToLong(r.dir) {
+			if store.KvSqlGenerator == nil && r.dirHash != util.HashStringToLong(r.dir) {
 				continue // a key-value record, see GenDirAndName
 			}
 			fullPath := util.NewFullPath(t.base+r.dir, r.name)
