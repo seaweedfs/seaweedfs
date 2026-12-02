@@ -197,15 +197,8 @@ func heartbeatReceiver(stream master_pb.Seaweed_SendHeartbeatServer, timeout tim
 	return recv, func() { close(done) }
 }
 
-// unwrittenFileIdMargin is how far past a volume server's largest needle id
-// the master starts handing out file ids when that server first reports to it.
-//
-// The report gives the largest id the server holds, not the largest one handed
-// out: the ids of uploads that had not landed when the previous master was lost
-// are above it. Counting on from the report hands those out a second time, and
-// the upload that gets one shares its needle id with the upload still holding
-// the first: whichever lands second is refused for its cookie, and deleting
-// its file id, which goes by needle id, removes the other one's needle.
+// unwrittenFileIdMargin keeps a master that has just met a volume server from
+// reissuing ids a lost master handed out above the server's largest needle id.
 const unwrittenFileIdMargin = 1 << 24
 
 func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {

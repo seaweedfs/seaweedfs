@@ -9,10 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A volume server reports the largest needle id it holds. The ids handed out
-// to uploads that had not landed when the previous master was lost are above
-// it, so a master that has just met the server must not count on from there:
-// it would hand those ids out a second time.
 func TestSendHeartbeatStartsFileIdsPastTheUnwrittenOnes(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -21,7 +17,6 @@ func TestSendHeartbeatStartsFileIdsPastTheUnwrittenOnes(t *testing.T) {
 	}{
 		{name: "the first report of a server", reports: []uint64{1000},
 			wantNextId: 1000 + unwrittenFileIdMargin + 1},
-		// under one master every id handed out is known to it already
 		{name: "its later reports", reports: []uint64{1000, 1000 + unwrittenFileIdMargin + 500},
 			wantNextId: 1000 + unwrittenFileIdMargin + 500 + 1},
 		{name: "a server that holds nothing", reports: []uint64{0}, wantNextId: 1},
