@@ -267,7 +267,10 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 	if err != nil {
 		return total, 0, err
 	}
-	return total, end, flush()
+	if err := flush(); err != nil {
+		return total, 0, err
+	}
+	return total, end, nil
 }
 
 // topicTablePartition is the partition value of entry's row under spec, and

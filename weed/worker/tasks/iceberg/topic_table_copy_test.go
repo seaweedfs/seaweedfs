@@ -673,8 +673,8 @@ func TestTopicTableRerunAfterACrashBeforeCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := crashed.copyPartition(context.Background(), sealed, 0); err != nil {
-		t.Fatal(err)
+	if n, _, err := crashed.copyPartition(context.Background(), sealed, 0); err != nil || n != 4 {
+		t.Fatalf("copied %d rows: %v, want the 4 the last flush wrote", n, err)
 	}
 	orphan := crashed.files[0]
 
