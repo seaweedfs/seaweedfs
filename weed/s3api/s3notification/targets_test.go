@@ -83,7 +83,7 @@ func TestParseTargetsRejects(t *testing.T) {
 		"name with colon":     `{"targets":[{"name":"a:b","type":"topic"}]}`,
 		"name with slash":     `{"targets":[{"name":"a/b","type":"topic"}]}`,
 		"name too long":       `{"targets":[{"name":"` + strings.Repeat("a", 65) + `","type":"topic"}]}`,
-		"unknown field":       `{"targets":[{"name":"a","type":"topic","endpont":"x"}]}`,
+		"unknown field":       `{"targets":[{"name":"a","type":"topic","endpoints":"x"}]}`,
 		"unknown top field":   `{"target":[]}`,
 		"null target":         `{"targets":[null]}`,
 		"webhook no endpoint": `{"targets":[{"name":"a","type":"webhook"}]}`,

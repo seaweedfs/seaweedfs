@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"fmt"
 	"sync/atomic"
 
@@ -74,7 +75,7 @@ func (s3a *S3ApiServer) deleteCopiedChunks(chunks []*filer_pb.FileChunk) {
 		return
 	}
 	glog.V(1).Infof("copy failed, deleting %d chunks it wrote", len(written))
-	s3a.deleteOrphanedChunks(written)
+	s3a.deleteOrphanedChunks(context.Background(), written)
 }
 
 // chunkCopyRollback collects the chunks a sequential, multi-step copy writes

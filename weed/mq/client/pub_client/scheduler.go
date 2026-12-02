@@ -423,12 +423,15 @@ func (p *TopicPublisher) doConfigureTopic(ctx context.Context) (err error) {
 			lastErr = nil
 			return nil
 		} else {
-			lastErr = fmt.Errorf("%s: %v", brokerAddress, err)
+			lastErr = fmt.Errorf("%s: %w", brokerAddress, err)
 		}
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if lastErr != nil {
-		return fmt.Errorf("doConfigureTopic %s: %v", p.config.Topic, err)
+		return fmt.Errorf("doConfigureTopic %s: %w", p.config.Topic, lastErr)
 	}
 	return nil
 }

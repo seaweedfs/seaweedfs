@@ -5,13 +5,16 @@ import (
 	"errors"
 	"math/rand"
 	"os"
+	"runtime"
 	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
 // budgetTestViews returns one whole-chunk view per file id. The views lie past
@@ -24,6 +27,45 @@ func budgetTestViews(chunkSize int, fids ...string) *Interval[*ChunkView] {
 		views = &Interval[*ChunkView]{Value: &ChunkView{FileId: fids[i], ViewOffset: 2<<20 + int64(i*chunkSize), ViewSize: uint64(chunkSize), ChunkSize: uint64(chunkSize)}, Next: views}
 	}
 	return views
+}
+
+// waitForBudgetWaiter runs f in a goroutine and returns once that goroutine,
+// or a download it started, waits for room in the budget, failing if f
+// finished instead. The returned channel reports what f returns.
+func waitForBudgetWaiter(t *testing.T, f func() error) chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	started := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 64)
+		header := strings.TrimPrefix(string(buf[:runtime.Stack(buf, false)]), "goroutine ")
+		id, _, _ := strings.Cut(header, " ")
+		started <- id
+		done <- f()
+	}()
+	id := <-started
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("finished without waiting for room in the budget: %v", err)
+		default:
+		}
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			ours := strings.HasPrefix(header, "goroutine "+id+" ") || strings.Contains(g, " in goroutine "+id+"\n")
+			if ours && strings.Contains(header, "[select") && strings.Contains(g, "(*ReaderCacheBudget).reserve(") {
+				return done
+			}
+		}
+	}
+	t.Fatal("the reservation never waited for room in the budget")
+	return nil
 }
 
 // waitBudgetDrained waits until the budget holds nothing. A chunk dropped while
@@ -385,4 +427,87 @@ func TestReaderCacheBudgetStreamsStress(t *testing.T) {
 	}
 	waitBudgetDrained(t, budget)
 	t.Logf("%d reads with data", reads.Load())
+}
+
+// A reservation waiting for room wakes when the last stream leaves an idle
+// chunk, also one already out of the map, which leaving doesn't release.
+func TestReaderCacheBudgetWaitWakesWhenAStreamLeaves(t *testing.T) {
+	const chunkSize = 64 << 10
+	budget := NewReaderCacheBudget(int64(2 * mem.AllocationSize(chunkSize)))
+	rc := NewReaderCache(8, newMockChunkCacheForReaderCache(), nil, nil, budget)
+	defer rc.destroy()
+
+	left := newSingleChunkCacher(rc, "left", nil, false, chunkSize, false)
+	running := newSingleChunkCacher(rc, "running", nil, false, chunkSize, false)
+	for _, s := range []*SingleChunkCacher{left, running} {
+		if err := budget.reserve(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// left has finished and has one stream in it but isn't in the map; running
+	// holds the rest of the budget and doesn't finish during the test
+	budget.complete(left)
+	atomic.StoreInt32(&left.pins, 1)
+
+	waiting := newSingleChunkCacher(rc, "waiting", nil, false, chunkSize, false)
+	t.Cleanup(waiting.cancel)
+	reserved := waitForBudgetWaiter(t, func() error { return budget.reserve(waiting) })
+	// a stream reaching running takes away what the reservation waits for
+	atomic.StoreInt32(&running.pins, 1)
+	rc.unpin(left)
+
+	select {
+	case err := <-reserved:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reservation kept waiting after the last stream left an idle chunk")
+	}
+	budget.release(running)
+	budget.release(waiting)
+}
+
+// A reservation waiting for room wakes when a download a stream is in
+// reserves, as pinned chunks then hold more of the budget. A stream pins its
+// download before the download reserves.
+func TestReaderCacheBudgetWaitWakesWhenAPinnedDownloadReserves(t *testing.T) {
+	const big, small = 32 << 10, 16 << 10
+	budget := NewReaderCacheBudget(2 * big)
+	rc := NewReaderCache(8, newMockChunkCacheForReaderCache(), nil, nil, budget)
+	defer rc.destroy()
+
+	// idle has finished and has a stream in it, and running holds part of the
+	// rest and doesn't finish during the test
+	idle := newSingleChunkCacher(rc, "idle", nil, false, big, false)
+	running := newSingleChunkCacher(rc, "running", nil, false, small, false)
+	for _, s := range []*SingleChunkCacher{idle, running} {
+		if err := budget.reserve(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget.complete(idle)
+	atomic.StoreInt32(&idle.pins, 1)
+
+	waiting := newSingleChunkCacher(rc, "waiting", nil, false, big, false)
+	t.Cleanup(waiting.cancel)
+	reserved := waitForBudgetWaiter(t, func() error { return budget.reserve(waiting) })
+	// with the rest pinned too, the reservation can only get room from idle
+	pinned := newSingleChunkCacher(rc, "pinned", nil, false, small, false)
+	atomic.StoreInt32(&pinned.pins, 1)
+	if err := budget.reserve(pinned); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-reserved:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reservation kept waiting after a pinned download took the rest of the budget")
+	}
+	for _, s := range []*SingleChunkCacher{running, pinned, waiting} {
+		budget.release(s)
+	}
 }

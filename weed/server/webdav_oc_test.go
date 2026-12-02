@@ -173,15 +173,15 @@ func TestWriteRecordsContentMd5(t *testing.T) {
 	}
 
 	f := newFile(true)
-	write(f, 0, "hel")
-	write(f, 3, "lo")
-	if got, want := hex.EncodeToString(f.contentMd5()), hex.EncodeToString(util.Md5([]byte("hello"))); got != want {
+	write(f, 0, "abc")
+	write(f, 3, "def")
+	if got, want := hex.EncodeToString(f.contentMd5()), hex.EncodeToString(util.Md5([]byte("abcdef"))); got != want {
 		t.Errorf("in-order write MD5 = %q", got)
 	}
 
 	f = newFile(true)
-	write(f, 3, "lo")
-	write(f, 0, "hel")
+	write(f, 3, "def")
+	write(f, 0, "abc")
 	if f.contentMd5() != nil {
 		t.Error("out-of-order write got an MD5")
 	}
