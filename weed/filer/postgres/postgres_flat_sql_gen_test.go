@@ -32,13 +32,15 @@ func TestFlatStatementsAddressRowsByPath(t *testing.T) {
 	if !strings.Contains(update, "WHERE path=$1") || args[0] != "/dir/a.txt" {
 		t.Fatalf("update %s %v", update, args)
 	}
-	list, args := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
-	if !strings.Contains(list, "WHERE directory=$1") || args[0] != "/dir" {
+	list, args := gen.GetSqlListExclusive("filemeta", "/dir", "b", "%", 10)
+	if !strings.Contains(list, "WHERE path>$2 AND path<$3 AND directory=$1") || !strings.Contains(list, "ORDER BY path ASC") ||
+		fmt.Sprint(args) != fmt.Sprint([]interface{}{"/dir", "/dir/b", "/dir0", "%", int64(10)}) {
 		t.Fatalf("list %s %v", list, args)
 	}
 	gen.ForceBinaryCollation = true
-	if list, _ = gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10); !strings.Contains(list, `ORDER BY name COLLATE "C"`) {
-		t.Fatalf("list without a byte-ordered column: %s", list)
+	list, args = gen.GetSqlListInclusive("filemeta", "/", "", "%", 10)
+	if !strings.Contains(list, `WHERE path COLLATE "C">=$2`) || !strings.Contains(list, `ORDER BY path COLLATE "C"`) || args[1] != "/" || args[2] != "0" {
+		t.Fatalf("list without a byte-ordered column: %s %v", list, args)
 	}
 }
 

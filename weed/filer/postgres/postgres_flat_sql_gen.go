@@ -81,15 +81,22 @@ func (gen *SqlGenPostgresFlat) GetSqlScanPage(tableName string, after abstract_s
 }
 
 func (gen *SqlGenPostgresFlat) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
-	name := gen.nameExpr()
-	return fmt.Sprintf(`SELECT name, meta FROM "%s" WHERE directory=$1 AND %s>$2 AND %s like $3 ESCAPE '!' ORDER BY %s ASC LIMIT $4`, tableIdent(tableName), name, name, name),
-		[]interface{}{dir, startFileName, namePattern, limit}
+	return gen.listChildren(tableName, ">", dir, startFileName, namePattern, limit)
 }
 
 func (gen *SqlGenPostgresFlat) GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
-	name := gen.nameExpr()
-	return fmt.Sprintf(`SELECT name, meta FROM "%s" WHERE directory=$1 AND %s>=$2 AND %s like $3 ESCAPE '!' ORDER BY %s ASC LIMIT $4`, tableIdent(tableName), name, name, name),
-		[]interface{}{dir, startFileName, namePattern, limit}
+	return gen.listChildren(tableName, ">=", dir, startFileName, namePattern, limit)
+}
+
+// listChildren reads dir's path range, so the children come in path order.
+func (gen *SqlGenPostgresFlat) listChildren(tableName, op, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
+	path := "path"
+	if gen.ForceBinaryCollation {
+		path = `path COLLATE "C"`
+	}
+	base := strings.TrimSuffix(dir, "/")
+	return fmt.Sprintf(`SELECT name, meta FROM "%s" WHERE %s%s$2 AND %s<$3 AND directory=$1 AND name like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), path, op, path, path),
+		[]interface{}{dir, base + "/" + startFileName, base + "0", namePattern, limit}
 }
 
 // GetSqlListPath leaves meta out of the rows below dir's children, which a

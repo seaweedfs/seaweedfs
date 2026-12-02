@@ -3,6 +3,7 @@ package postgres_flat
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -267,5 +268,43 @@ func TestTableHasOnlyThePathIndex(t *testing.T) {
 		if err := store.DB.QueryRow(`SELECT count(*) FROM pg_index WHERE indrelid = to_regclass($1)`, table).Scan(&indexes); err != nil || indexes != 1 {
 			t.Fatalf("%s has %d indexes, %v", table, indexes, err)
 		}
+	}
+}
+
+// TestScanFindsEveryBucketTable scans from a store whose bucket cache is
+// empty, so every bucket table must come from listing /buckets.
+func TestScanFindsEveryBucketTable(t *testing.T) {
+	db := store_test.NewPostgresTestDatabase(t)
+	writer := newTestStore(t, db)
+	ctx := context.Background()
+	insert := func(p string, mode os.FileMode) {
+		if err := writer.InsertEntry(ctx, &filer.Entry{FullPath: util.FullPath(p), Attr: filer.Attr{Mode: mode}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var want []string
+	for _, bucket := range []string{"abc", "abc-d", "abc.d", "abc0", "abcd", "abd"} {
+		writer.OnBucketCreation(bucket)
+		insert("/buckets/"+bucket, os.ModeDir|0755)
+		insert("/buckets/"+bucket+"/obj", 0644)
+		want = append(want, "/buckets/"+bucket, "/buckets/"+bucket+"/obj")
+	}
+	insert("/buckets/.system/x", 0644)
+	insert("/bucketsx", 0644)
+	want = append(want, "/buckets/.system/x", "/bucketsx")
+
+	defer abstract_sql.SetScanPageSizeForTest(abstract_sql.SetScanPageSizeForTest(2))
+	reader := newTestStore(t, db)
+	var got []string
+	if err := reader.ScanEntries(ctx, "/", func(ctx context.Context, entry *filer.Entry) error {
+		got = append(got, string(entry.FullPath))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("scan found %v, want %v", got, want)
 	}
 }
