@@ -228,7 +228,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 	// Handle SSH requests and channels
 	go ssh.DiscardRequests(reqs)
 	for newChannel := range chans {
-		go s.handleChannel(newChannel, &userFs)
+		go s.handleChannel(ctx, newChannel, &userFs)
 	}
 }
 
@@ -268,7 +268,7 @@ func (s *SFTPService) monitorConnection(ctx context.Context, sshConn *ssh.Server
 }
 
 // handleChannel handles a single SSH channel.
-func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
+func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChannel, fs *SftpServer) {
 	if newChannel.ChannelType() != "session" {
 		_ = newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
 		return
@@ -298,7 +298,7 @@ func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
 					continue
 				}
 				_ = req.Reply(true, nil)
-				s.handleExec(channel, fs, exec.Command)
+				s.handleExec(ctx, channel, fs, exec.Command)
 			default:
 				_ = req.Reply(false, nil)
 			}

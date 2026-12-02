@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"golang.org/x/crypto/ssh"
@@ -37,6 +36,23 @@ func shellUnEscape(s string) string {
 	return shellUnEscapeRegex.ReplaceAllString(s, `$1`)
 }
 
+// trimCommand drops surrounding whitespace but keeps a trailing space that is
+// escaped, since it is part of the last file name (`md5sum a\ `)
+func trimCommand(command string) string {
+	command = strings.TrimLeft(command, " \t")
+	for len(command) > 0 && strings.ContainsRune(" \t\r\n", rune(command[len(command)-1])) {
+		backslashes := 0
+		for i := len(command) - 2; i >= 0 && command[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 == 1 {
+			break
+		}
+		command = command[:len(command)-1]
+	}
+	return command
+}
+
 type execRequest struct {
 	Command string
 }
@@ -46,11 +62,12 @@ type exitStatus struct {
 }
 
 // handleExec runs one exec request on channel and closes it, reporting the
-// exit status the way a shell would
-func (s *SFTPService) handleExec(channel ssh.Channel, fs *SftpServer, command string) {
+// exit status the way a shell would. ctx ends with the SSH connection, so a
+// hash of a large file stops reading once the client is gone.
+func (s *SFTPService) handleExec(ctx context.Context, channel ssh.Channel, fs *SftpServer, command string) {
 	defer channel.Close()
 	status := uint32(0)
-	if err := fs.execCommand(context.Background(), channel, command); err != nil {
+	if err := fs.execCommand(ctx, channel, command); err != nil {
 		status = 1
 		fmt.Fprintf(channel.Stderr(), "%v\n", err)
 		glog.V(1).Infof("sftp exec %q for %s: %v", command, fs.user.Username, err)
@@ -61,7 +78,7 @@ func (s *SFTPService) handleExec(channel ssh.Channel, fs *SftpServer, command st
 }
 
 func (fs *SftpServer) execCommand(ctx context.Context, out io.Writer, command string) error {
-	name, args, _ := strings.Cut(strings.TrimSpace(command), " ")
+	name, args, _ := strings.Cut(trimCommand(command), " ")
 	args = strings.TrimLeft(args, " ")
 	switch name {
 	case "echo":
@@ -72,7 +89,7 @@ func (fs *SftpServer) execCommand(ctx context.Context, out io.Writer, command st
 	case "sha1sum":
 		return fs.hashsum(ctx, out, "sha1", shellUnEscape(args))
 	case "df":
-		args = strings.TrimSpace(strings.TrimPrefix(args, "-k"))
+		args = strings.TrimLeft(strings.TrimPrefix(args, "-k"), " ")
 		return fs.df(ctx, out, shellUnEscape(args))
 	default:
 		return fmt.Errorf("%s: command not supported", name)
@@ -116,30 +133,34 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if entry.IsDirectory {
 		return "", errors.New("is a directory")
 	}
-	// the filer keeps the MD5 of files uploaded in one piece
+	// the filer keeps the MD5 of files uploaded in one piece, and writers
+	// clear it when they change the content; it is the same MD5 the S3 and
+	// WebDAV ETags report
 	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
 	h := newHash(kind)
-	if len(entry.Content) > 0 {
-		h.Write(entry.Content)
-	} else if _, err := io.Copy(h, filer.NewFileReader(fs, entry)); err != nil {
+	if err := fs.writeContent(ctx, absPath, entry, h); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// df prints the filer's volume capacity in df -k format; the path only has
-// to be one the user can reach
+// df prints the filer's volume capacity in df -k format; the path has to
+// exist inside the user's home
 func (fs *SftpServer) df(ctx context.Context, out io.Writer, userPath string) error {
 	if userPath == "" {
 		userPath = "/"
 	}
-	if _, err := fs.toAbsolutePath(userPath); err != nil {
+	absPath, err := fs.toAbsolutePath(userPath)
+	if err == nil {
+		_, err = fs.getEntry(absPath)
+	}
+	if err != nil {
 		return fmt.Errorf("df: %s: %w", userPath, err)
 	}
 	var resp *filer_pb.StatisticsResponse
-	err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+	err = fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		var err error
 		resp, err = client.Statistics(ctx, &filer_pb.StatisticsRequest{})
 		return err

@@ -3,7 +3,13 @@ package sftpd
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -36,7 +42,8 @@ func newExecTestServer(t *testing.T) *SftpServer {
 		"/home":             {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
 		"/home/alice":       {IsDirectory: true, Attributes: attr(0755)},
 		"/home/alice/dir":   {IsDirectory: true, Attributes: attr(0755)},
-		"/home/alice/a b":   {Attributes: attr(0644), Content: []byte("hello")},
+		"/home/alice/a b":   {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644, FileSize: 5}, Content: []byte("hello")},
+		"/home/alice/a ":    {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644, FileSize: 1}, Content: []byte("x")},
 		"/home/alice/sum":   {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644, FileSize: 3, Md5: []byte{0xab, 0xcd}}},
 		"/home/alice/drop":  {Attributes: attr(0644), Content: []byte("x")},
 		"/home/bob":         {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1001, FileMode: 0755}},
@@ -71,6 +78,9 @@ func TestExecCommands(t *testing.T) {
 		{`md5sum /a\ b`, "5d41402abc4b2a76b9719d911017c592  /a b\n"},
 		{`sha1sum a\ b`, "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d  a b\n"},
 		{"md5sum /sum", "abcd  /sum\n"},
+		{"md5sum a\\ \n", "9dd4e461268c8034f5c8564e155c67a6  a \n"},
+		{"md5sum a\\  ", "9dd4e461268c8034f5c8564e155c67a6  a \n"},
+		{"df -k dir", "Filesystem     1K-blocks      Used Available Use% Mounted on\nseaweedfs 4194304 1048576 3145728 25% /\n"},
 		{"df -k /", "Filesystem     1K-blocks      Used Available Use% Mounted on\nseaweedfs 4194304 1048576 3145728 25% /\n"},
 	} {
 		var out bytes.Buffer
@@ -94,6 +104,7 @@ func TestExecCommandsRefused(t *testing.T) {
 		"cat /a\\ b":              "an unsupported command",
 		"md5sum /a\\ b; rm -rf /": "a path that does not exist (no shell)",
 		"df ../../":               "a path outside the home",
+		"df -k /missing":          "a missing path",
 	} {
 		var out bytes.Buffer
 		if err := fs.execCommand(context.Background(), &out, command); err == nil {
@@ -101,5 +112,53 @@ func TestExecCommandsRefused(t *testing.T) {
 		} else if strings.Contains(out.String(), "  ") {
 			t.Errorf("%q printed a hash on %s", command, why)
 		}
+	}
+}
+
+// A file's holes and unstored tail are zeros, and they count toward its hash.
+func TestFileHashIncludesSparseGaps(t *testing.T) {
+	chunkA := []byte("AAAAAAAAAA")
+	chunkB := []byte("BBBBBBBBBB")
+	objects := map[string][]byte{"3,01": chunkA, "3,02": chunkB}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := objects[r.URL.Path[1:]]
+		if !ok {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(volume.Close)
+
+	fs := newCopyTestServer(t, volume.Listener.Addr().String(), map[string]*filer_pb.Entry{
+		"/home/sparse.bin": chunkedEntry(120, fileChunk("3,01", 0, 10), fileChunk("3,02", 90, 10)),
+		"/home/holes.bin":  chunkedEntry(10),
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	sparse := append(append(append(append([]byte{}, chunkA...), make([]byte, 80)...), chunkB...), make([]byte, 20)...)
+	for path, content := range map[string][]byte{"/home/sparse.bin": sparse, "/home/holes.bin": make([]byte, 10)} {
+		md5Want, sha1Want := md5.Sum(content), sha1.Sum(content)
+		for kind, want := range map[string]string{"md5": hex.EncodeToString(md5Want[:]), "sha1": hex.EncodeToString(sha1Want[:])} {
+			got, err := fs.fileHash(context.Background(), kind, path)
+			if err != nil {
+				t.Fatalf("%s %s: %v", kind, path, err)
+			}
+			if got != want {
+				t.Errorf("%s %s = %s, want %s", kind, path, got, want)
+			}
+		}
+	}
+}
+
+// Once the connection is gone, a hash stops instead of reading on.
+func TestFileHashStopsWhenCanceled(t *testing.T) {
+	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
+		"/home/big.bin": chunkedEntry(10, fileChunk("3,01", 0, 10)),
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := fs.fileHash(ctx, "sha1", "/home/big.bin"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hash with a canceled context: err = %v, want context.Canceled", err)
 	}
 }
