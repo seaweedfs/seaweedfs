@@ -87,6 +87,10 @@ type MessageQueueBroker struct {
 	topicCacheMu  sync.RWMutex
 	topicCacheTTL time.Duration
 
+	// readers of sealed generations a repartition retired, by partition directory
+	retiredReaders   map[string]*retiredReader
+	retiredReadersMu sync.Mutex
+
 	ctx      context.Context
 	cancel   context.CancelFunc
 	stopOnce sync.Once

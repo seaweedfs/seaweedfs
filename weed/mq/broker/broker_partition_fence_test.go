@@ -1,9 +1,11 @@
 package broker
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -60,6 +62,9 @@ type fencingFiler struct {
 	uploadGate chan struct{}
 	// the volume server answers reads of these file ids
 	chunks map[string][]byte
+	// keepUploads gives each upload its own file id and keeps what it sent in chunks
+	keepUploads bool
+	fileIds     atomic.Int32
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -204,7 +209,37 @@ func (f *fencingFiler) DistributedUnlock(context.Context, *filer_pb.UnlockReques
 }
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
-	return &filer_pb.AssignVolumeResponse{FileId: "3,01637037d6", Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
+	fileId := "3,01637037d6"
+	if f.keepUploads {
+		fileId = fmt.Sprintf("3,%02x637037d6", f.fileIds.Add(1)+1)
+	}
+	return &filer_pb.AssignVolumeResponse{FileId: fileId, Location: &filer_pb.Location{Url: strings.TrimPrefix(f.volume.URL, "http://")}}, nil
+}
+
+// keepUpload stores an upload's file part, as sent before any transfer encoding.
+func (f *fencingFiler) keepUpload(r *http.Request) (int, error) {
+	reader, err := r.MultipartReader()
+	if err != nil {
+		return 0, err
+	}
+	part, err := reader.NextPart()
+	if err != nil {
+		return 0, err
+	}
+	var body io.Reader = part
+	if part.Header.Get("Content-Encoding") == "gzip" {
+		if body, err = gzip.NewReader(part); err != nil {
+			return 0, err
+		}
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	f.chunks[strings.TrimPrefix(r.URL.Path, "/")] = data
+	f.mu.Unlock()
+	return len(data), nil
 }
 
 func (f *fencingFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -260,6 +295,16 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 		f.uploads.Add(1)
 		if f.uploadGate != nil {
 			<-f.uploadGate
+		}
+		if f.keepUploads {
+			size, err := f.keepUpload(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"size":%d}`, size)
+			return
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusCreated)
