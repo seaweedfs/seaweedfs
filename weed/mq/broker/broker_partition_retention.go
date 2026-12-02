@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -35,6 +36,7 @@ func (b *MessageQueueBroker) loopPurgeRetention() {
 			return
 		case <-ticker.C:
 			b.purgeTopicsPastRetention(b.ctx)
+			b.purgeTableCoveredLogs(b.ctx)
 			if b.isLockOwner() {
 				b.loadPartitionsPastRetention(b.ctx)
 				b.sealOrphanedPartitions(b.ctx)
@@ -164,11 +166,71 @@ func (b *MessageQueueBroker) purgeLoadedPartition(t topic.Topic, p *topic.LocalP
 	if b.ctx != nil {
 		ctx = b.ctx
 	}
+	if err := b.deleteTableCoveredLogs(ctx, t, p, time.Now()); err != nil {
+		glog.Warningf("delete %s %s log files its table holds: %v", t, p.Partition, err)
+	}
 	conf, err := b.getTopicConfFromCache(ctx, t)
 	if err != nil {
 		return
 	}
 	b.purgePastRetention(ctx, t, conf, p)
+}
+
+// purgeTableCoveredLogs deletes, in every partition this broker leads, the
+// log files its topic's table holds, which a writer that crashed after its
+// commit left behind.
+func (b *MessageQueueBroker) purgeTableCoveredLogs(ctx context.Context) {
+	for _, t := range b.localTopicManager.ListTopicsInMemory() {
+		conf, err := b.getTopicConfFromCache(ctx, t)
+		if err != nil || conf.Table == nil {
+			continue
+		}
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			p := b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition))
+			if p == nil {
+				continue
+			}
+			if err := b.deleteTableCoveredLogs(ctx, t, p, time.Now()); err != nil {
+				glog.Warningf("delete %s %s log files its table holds: %v", t, p.Partition, err)
+			}
+		}
+	}
+}
+
+// deleteTableCoveredLogs deletes p's log files below the offsets of its
+// table's snapshot LogDeleteGrace older than now, each under p's fence like a purge.
+func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic.Topic, p *topic.LocalPartition, now time.Time) error {
+	fence := p.Fence
+	if fence == nil || fence.IsLost() {
+		return nil
+	}
+	view, err := b.topicTableView(ctx, t)
+	if err != nil || view == nil {
+		return err
+	}
+	mark, err := view.DeletableMark(topictable.PartitionName(t, p.Partition), now)
+	if err != nil || mark <= 0 {
+		return err
+	}
+	var covered []*filer_pb.Entry
+	if err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		covered, err = topictable.CoveredLogFiles(ctx, client, t, p.Partition, mark)
+		return err
+	}); err != nil {
+		return err
+	}
+	partitionDir := topic.PartitionDir(t, p.Partition)
+	for _, file := range covered {
+		mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: partitionDir, Name: file.Name, IsDeleteData: true}
+		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutation); err != nil {
+			if errors.Is(err, errFenceLost) {
+				fence.MarkLost()
+			}
+			return fmt.Errorf("delete %s/%s: %w", partitionDir, file.Name, err)
+		}
+		glog.V(1).Infof("deleted %s/%s below its table's offset %d", partitionDir, file.Name, mark)
+	}
+	return nil
 }
 
 // purgePastRetention purges p, a partition this broker leads, past its topic's retention.
