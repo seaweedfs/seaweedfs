@@ -390,6 +390,29 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Warnings[]` | string | Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 | `Volumes[].HolesSuspected` | uint64 | (group of `Warnings`) Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 
+### `GET /status/wal-hold`
+
+Atomic WAL hold observations scoped to this process and store open. Go type `volume.walHoldStatusBody`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ProcessID` | string | holder process incarnation |
+| `VolumeID` | string | the served volume |
+| `WALHold` | object | atomic store-open observations |
+| `WALHold.OpenSequence` | uint64 | process-local store-open observation scope; compare with the status process identity |
+| `WALHold.ReclaimedBytes` | uint64 | — |
+| `WALHold.ExtentBytes` | uint64 | — |
+| `WALHold.Degraded` | bool | — |
+| `WALHold.Reason` | string | — |
+| `WALHold.ActiveWaiters` | int64 | — |
+| `WALHold.Commands` | uint64 | — |
+| `WALHold.StallAnswers` | uint64 | — |
+| `WALHold.CapAnswers` | uint64 | — |
+| `WALHold.WaitNanos` | uint64 | — |
+| `WALHold.LastWaitNanos` | int64 | — |
+| `WALHold.LastReason` | string | — |
+| `WALHold.FlusherPhase` | string | — |
+
 ### `GET /status/recovery`
 
 The engine's replica projection (only with recovery enabled). Go type `engine.ReplicaProjection`.
