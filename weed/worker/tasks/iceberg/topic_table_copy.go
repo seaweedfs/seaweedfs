@@ -223,7 +223,8 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 	}
 
 	next, end := start, sealed.End
-	read := logstore.GenMergedReadFunc(singleFilerClient{w.client}, w.t, sealed.Partition)
+	// the copy reads the logs themselves, never what the table already holds
+	read := logstore.GenMergedReadFunc(singleFilerClient{w.client}, w.t, sealed.Partition, nil)
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		if entry.Offset >= sealed.End {
 			return true, nil

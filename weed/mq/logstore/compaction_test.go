@@ -404,7 +404,7 @@ func TestParquetReadStopsWhenTheCallbackIsDone(t *testing.T) {
 	f.removeLogFiles()
 
 	var keys []string
-	_, isDone, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+	_, isDone, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePosition(1, -2), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		keys = append(keys, string(entry.Key))
 		return len(keys) == 3, nil
 	})
@@ -487,7 +487,7 @@ func (f *compactionFiler) putWindows(t *testing.T, first, count, size int) {
 // fetchOffsets fetches through the broker's merged reader as a Kafka fetch does.
 func fetchOffsets(t *testing.T, client listingFilerClient, end, start int64) (got []int64) {
 	t.Helper()
-	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenMergedReadFunc(client, compactionTopic, compactionPartition), func() {})
+	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, GenMergedReadFunc(client, compactionTopic, compactionPartition, nil), func() {})
 	t.Cleanup(lb.ShutdownLogBuffer)
 	if err := lb.InitializeOffsetFromExistingData(func() (int64, error) { return end - 1, nil }); err != nil {
 		t.Fatal(err)
@@ -545,7 +545,7 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 
 	for _, start := range []int64{0, 700} {
 		var got []int64
-		if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePositionFromOffset(start), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 			got = append(got, entry.Offset)
 			return false, nil
 		}); err != nil {
@@ -557,7 +557,7 @@ func TestMergedOffsetReadDeliversCompactedOffsetsOnce(t *testing.T) {
 	}
 	// the source logs still hold these offsets, so they are read as written
 	var first *filer_pb.LogEntry
-	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		first = entry
 		return true, nil
 	}); err != nil {
@@ -590,7 +590,7 @@ func TestMergedOffsetReadKeepsAMessageCompactionDropped(t *testing.T) {
 	}
 
 	var got []string
-	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
+	if _, _, err := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)(log_buffer.NewMessagePositionFromOffset(0), 0, func(entry *filer_pb.LogEntry) (bool, error) {
 		got = append(got, fmt.Sprintf("%d:%s", entry.Offset, entry.Data))
 		return false, nil
 	}); err != nil {
@@ -613,7 +613,7 @@ func TestMergedReadFailsWhenParquetCannotBeSetUp(t *testing.T) {
 	}
 	f.entries[compactionTopic.Dir()+"/topic.conf"] = &filer_pb.Entry{Name: "topic.conf", Content: conf, Attributes: &filer_pb.FuseAttributes{}}
 
-	read := GenMergedReadFunc(client, compactionTopic, compactionPartition)
+	read := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil)
 	_, _, err = read(log_buffer.NewMessagePositionFromOffset(0), 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil })
 	if err == nil {
 		t.Fatal("a read reaching parquet with an unusable schema returned no error")
@@ -634,7 +634,7 @@ func TestMergedReadRetriesATopicConfReadThatFailed(t *testing.T) {
 	f.mu.Lock()
 	f.failConfReads = 1
 	f.mu.Unlock()
-	read, cache := GenMergedReadFunc(client, compactionTopic, compactionPartition), log_buffer.NewDiskChunkCache()
+	read, cache := GenMergedReadFunc(client, compactionTopic, compactionPartition, nil), log_buffer.NewDiskChunkCache()
 	if messages, next, end, err := log_buffer.ReadFlushedMessagesAtOffset(read, cache, 0, 2000, 0, 3, 1<<20); err == nil {
 		t.Fatalf("read with topic.conf unreadable: %d messages, next %d, end %v; want an error", len(messages), next, end)
 	}

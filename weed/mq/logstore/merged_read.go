@@ -8,8 +8,63 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
-func GenMergedReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
-	return mergeReadFuncs(newLogReader(filerClient, t, p), newParquetReader(filerClient, t, p))
+// TableReader reads what a topic's Iceberg table holds of one partition: the
+// offsets below its Mark, which the partition's own files no longer serve.
+type TableReader interface {
+	Mark() int64
+	// Read is a parquetReadFunc over the table.
+	Read(startPosition log_buffer.MessagePosition, endOffset, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error)
+}
+
+// PartitionTable is the partition's table as it is now, nil for a topic without one.
+type PartitionTable func() (TableReader, error)
+
+// GenMergedReadFunc reads a partition's log files and compacted parquet, and,
+// when table is set, its topic's table below the table's high-water mark.
+func GenMergedReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition, table PartitionTable) log_buffer.LogReadFromDiskFuncType {
+	return tierReadFuncs(table, mergeReadFuncs(newLogReader(filerClient, t, p), newParquetReader(filerClient, t, p)))
+}
+
+// tierReadFuncs puts the table under readFiles: offsets below the mark come
+// from the table only, so files a crash left below it are never read twice.
+func tierReadFuncs(table PartitionTable, readFiles log_buffer.LogReadFromDiskFuncType) log_buffer.LogReadFromDiskFuncType {
+	if table == nil {
+		return readFiles
+	}
+	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		tableReader, err := table()
+		if err != nil {
+			return startPosition, false, err
+		}
+		if tableReader == nil {
+			return readFiles(startPosition, stopTsNs, eachLogEntryFn)
+		}
+		mark := tableReader.Mark()
+		if startPosition.IsOffsetBased {
+			if startPosition.Offset < mark {
+				position, isDone, err := tableReader.Read(startPosition, mark, stopTsNs, eachLogEntryFn)
+				if err != nil || isDone {
+					return position, isDone, err
+				}
+				startPosition = log_buffer.NewMessagePositionFromOffset(mark)
+			}
+			return readFiles(startPosition, stopTsNs, eachLogEntryFn)
+		}
+		tablePosition, isDone, err := tableReader.Read(startPosition, mark, stopTsNs, eachLogEntryFn)
+		if err != nil || isDone {
+			return tablePosition, isDone, err
+		}
+		position, isDone, err := readFiles(startPosition, stopTsNs, func(entry *filer_pb.LogEntry) (bool, error) {
+			if entry.Offset < mark {
+				return false, nil
+			}
+			return eachLogEntryFn(entry)
+		})
+		if err == nil && !isDone && tablePosition.Time.After(position.Time) {
+			position = tablePosition
+		}
+		return position, isDone, err
+	}
 }
 
 func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogReadFromDiskFuncType {

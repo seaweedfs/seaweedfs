@@ -1549,7 +1549,7 @@ type StreamingFlushedDataSource struct {
 }
 
 func NewStreamingFlushedDataSource(hms *HybridMessageScanner, partition topic.Partition, options HybridScanOptions) *StreamingFlushedDataSource {
-	mergedReadFn := logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition)
+	mergedReadFn := logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, nil)
 
 	return &StreamingFlushedDataSource{
 		hms:          hms,

@@ -87,7 +87,7 @@ func (b *MessageQueueBroker) retiredPartitionReader(ctx context.Context, t topic
 		return nil, fmt.Errorf("%s offsets: %w", dir, err)
 	}
 	r := &retiredReader{
-		readFromDisk: logstore.GenMergedReadFunc(b, t, partition),
+		readFromDisk: logstore.GenMergedReadFunc(b, t, partition, b.partitionTable(t, partition)),
 		chunks:       log_buffer.NewDiskChunkCache(),
 		created:      time.Now(),
 	}

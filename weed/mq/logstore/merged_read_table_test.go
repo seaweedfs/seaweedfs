@@ -1,0 +1,116 @@
+package logstore
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+)
+
+// fakeTable holds offsets 0..mark-1, a gap at 3, each at time 100+offset.
+type fakeTable struct {
+	mark  int64
+	reads int
+}
+
+func (f *fakeTable) Mark() int64 { return f.mark }
+
+func (f *fakeTable) Read(start log_buffer.MessagePosition, endOffset, stopTsNs int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+	f.reads++
+	next := int64(-1)
+	var lastTs int64
+	for offset := int64(0); offset < endOffset; offset++ {
+		ts := 100 + offset
+		if offset == 3 || (start.IsOffsetBased && offset < start.Offset) || (!start.IsOffsetBased && ts <= start.Time.UnixNano()) {
+			continue
+		}
+		next, lastTs = offset+1, ts
+		if done, err := each(&filer_pb.LogEntry{Offset: offset, TsNs: ts}); err != nil || done {
+			return log_buffer.NewMessagePositionFromOffset(next), done, err
+		}
+	}
+	if !start.IsOffsetBased {
+		return log_buffer.NewMessagePosition(lastTs, -2), false, nil
+	}
+	if next < 0 {
+		return start, false, nil
+	}
+	return log_buffer.NewMessagePositionFromOffset(next), false, nil
+}
+
+// logFiles holds offsets from..to, including leftovers a crash left below the mark.
+func logFiles(from, to int64) log_buffer.LogReadFromDiskFuncType {
+	return func(start log_buffer.MessagePosition, stopTsNs int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+		var lastTs int64
+		for offset := from; offset <= to; offset++ {
+			ts := 100 + offset
+			if (start.IsOffsetBased && offset < start.Offset) || (!start.IsOffsetBased && ts <= start.Time.UnixNano()) {
+				continue
+			}
+			lastTs = ts
+			if done, err := each(&filer_pb.LogEntry{Offset: offset, TsNs: ts}); err != nil || done {
+				return log_buffer.NewMessagePositionFromOffset(offset + 1), done, err
+			}
+		}
+		if !start.IsOffsetBased {
+			return log_buffer.NewMessagePosition(lastTs, -2), false, nil
+		}
+		return log_buffer.NewMessagePositionFromOffset(to + 1), false, nil
+	}
+}
+
+func readTiered(t *testing.T, read log_buffer.LogReadFromDiskFuncType, start log_buffer.MessagePosition, limit int) (offsets []int64, pos log_buffer.MessagePosition) {
+	t.Helper()
+	pos, _, err := read(start, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+		offsets = append(offsets, entry.Offset)
+		return limit > 0 && len(offsets) >= limit, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return offsets, pos
+}
+
+func TestTieredReadTakesOffsetsBelowTheMarkFromTheTableOnly(t *testing.T) {
+	table := &fakeTable{mark: 6}
+	read := tierReadFuncs(func() (TableReader, error) { return table, nil }, logFiles(4, 9))
+
+	got, pos := readTiered(t, read, log_buffer.NewMessagePositionFromOffset(1), 0)
+	if want := []int64{1, 2, 4, 5, 6, 7, 8, 9}; !slices.Equal(got, want) {
+		t.Errorf("offsets %v, want %v: leftovers 4 and 5 once, from the table", got, want)
+	}
+	if pos.Offset != 10 {
+		t.Errorf("position %d, want 10", pos.Offset)
+	}
+
+	got, _ = readTiered(t, read, log_buffer.NewMessagePositionFromOffset(1), 3)
+	if want := []int64{1, 2, 4}; !slices.Equal(got, want) {
+		t.Errorf("a read stopping in the table got %v, want %v", got, want)
+	}
+
+	reads := table.reads
+	got, _ = readTiered(t, read, log_buffer.NewMessagePositionFromOffset(7), 0)
+	if want := []int64{7, 8, 9}; !slices.Equal(got, want) || table.reads != reads {
+		t.Errorf("a read at or above the mark got %v and read the table %d times", got, table.reads-reads)
+	}
+}
+
+func TestTieredReadByTimeSkipsLeftoversBelowTheMark(t *testing.T) {
+	table := &fakeTable{mark: 6}
+	read := tierReadFuncs(func() (TableReader, error) { return table, nil }, logFiles(4, 9))
+	got, pos := readTiered(t, read, log_buffer.NewMessagePosition(101, -2), 0)
+	if want := []int64{2, 4, 5, 6, 7, 8, 9}; !slices.Equal(got, want) {
+		t.Errorf("offsets %v, want %v", got, want)
+	}
+	if pos.Time.UnixNano() != 109 {
+		t.Errorf("position %v, want time 109", pos.Time.UnixNano())
+	}
+}
+
+func TestTieredReadWithoutATableReadsTheFiles(t *testing.T) {
+	read := tierReadFuncs(func() (TableReader, error) { return nil, nil }, logFiles(0, 3))
+	if got, _ := readTiered(t, read, log_buffer.NewMessagePositionFromOffset(0), 0); !slices.Equal(got, []int64{0, 1, 2, 3}) {
+		t.Errorf("offsets %v", got)
+	}
+}
