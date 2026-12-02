@@ -129,7 +129,7 @@ func (b *MessageQueueBroker) purgeRetiredPartition(ctx context.Context, t topic.
 	defer guard.release()
 	partitionDir := topic.PartitionDir(t, partition)
 	for _, group := range groups {
-		if covered, err := guard.covers(group.last); err != nil || !covered {
+		if covered, err := guard.covers(group.last, group.tabled); err != nil || !covered {
 			return err
 		}
 		mutations := make([]*filer_pb.ObjectMutation, 0, len(group.names))
@@ -240,7 +240,7 @@ func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic
 		if !ok {
 			return nil
 		}
-		if held, err := guard.covers(last); err != nil || !held {
+		if held, err := guard.covers(last, true); err != nil || !held {
 			return err
 		}
 		mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: partitionDir, Name: file.Name, IsDeleteData: true}
@@ -297,10 +297,11 @@ func (b *MessageQueueBroker) guardTableDeletesAt(ctx context.Context, t topic.To
 	}}, nil
 }
 
-// covers reports whether the table holds every offset up to last now.
-func (g *tableDeletes) covers(last int64) (bool, error) {
+// covers reports whether the table holds every offset up to last now. With
+// no table now, files chosen by its rules are kept and others are not its.
+func (g *tableDeletes) covers(last int64, tabled bool) (bool, error) {
 	if g == nil {
-		return true, nil
+		return !tabled, nil
 	}
 	mark, err := g.mark()
 	return err == nil && last < mark, err
@@ -358,7 +359,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 
 	partitionDir := topic.PartitionDir(t, p.Partition)
 	for _, group := range groups {
-		if covered, err := guard.covers(group.last); err != nil || !covered {
+		if covered, err := guard.covers(group.last, group.tabled); err != nil || !covered {
 			return err
 		}
 		mutations := make([]*filer_pb.ObjectMutation, 0, len(group.names))
@@ -387,6 +388,8 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 type expiredGroup struct {
 	names []string
 	last  int64
+	// chosen by the table's rules too, so a topic that left the table since keeps it
+	tabled bool
 }
 
 func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic, partition topic.Partition, cutoff time.Time) (out []expiredGroup, earliestOffset int64, err error) {
@@ -557,7 +560,7 @@ func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic,
 		for _, name := range group {
 			last = max(last, lastOffset(name))
 		}
-		out = append(out, expiredGroup{names: group, last: last})
+		out = append(out, expiredGroup{names: group, last: last, tabled: view != nil})
 	}
 	return out, earliestOffset, nil
 }

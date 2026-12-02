@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable/topictabletest"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -172,6 +173,39 @@ func TestLeaderTakesNoLockWithNothingToDelete(t *testing.T) {
 	}
 	if files := f.partitionFiles(); !slices.Equal(files, []string{above, newest}) {
 		t.Fatalf("files left %v", files)
+	}
+}
+
+// A topic that leaves its table after the leader listed what the table held,
+// before the delete takes its guard, keeps every listed file: readers take
+// those offsets from the logs again.
+func TestLeaderKeepsCoveredLogsOfATopicThatLeftItsTable(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	tf := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+	b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+	name := topictable.PartitionName(fenceTestTopic, fenceTestPartition)
+	now := time.Now()
+	tb.AppendAt(t, now, map[string]int64{name: 10}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref})
+
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(start, 0, 5, now)
+	f.putLogFile(start.Add(time.Minute), 6, 9, now)
+	f.putLogFile(start.Add(2*time.Minute), 10, 19, now)
+	partitionDir := topic.PartitionDir(fenceTestTopic, fenceTestPartition)
+	f.onList = func(dir string) {
+		if dir == partitionDir {
+			// the owner detaches the topic while the leader lists
+			f.put(topicConfPath, topicConfEntry(&mq_pb.ConfigureTopicResponse{}))
+		}
+	}
+	if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, now.Add(topictable.LogDeleteGrace)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); len(files) != 3 {
+		t.Fatalf("files left %v, want all 3 once the topic left its table", files)
 	}
 }
 
