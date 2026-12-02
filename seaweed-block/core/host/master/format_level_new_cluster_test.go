@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
@@ -198,4 +201,163 @@ func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
 	if published, err := grant(); err != nil || !published {
 		t.Fatalf("v's grant after v's own report: err %v, published %v; want granted", err, published)
 	}
+}
+
+// On a new cluster an idle unreported host is info: the cluster stays ok. A
+// host that holds a placed volume waiting for its grant past the startup
+// window is a warning: the nodes degrade the cluster and the condition names
+// the volume and its wait (r2.877). Before the window it is still info.
+func TestAnIdleUnreportedHostLeavesTheClusterOKALateGrantDegradesIt(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {
+		t.Fatal(err)
+	}
+	condition := func(now time.Time) (ops.ObservationCondition, []ops.NodeEvidence, string) {
+		snap := r.m.ObservationSnapshot(now)
+		for _, n := range snap.Nodes {
+			for _, c := range n.Conditions {
+				if n.NodeName == "node-b" && c.Reason == "awaiting_first_report" {
+					return c, snap.Nodes, snap.Status
+				}
+			}
+		}
+		t.Fatal("node-b has no awaiting_first_report condition")
+		return ops.ObservationCondition{}, nil, ""
+	}
+	c, _, status := condition(time.Now())
+	if c.Severity != "info" || status != ops.ObservationStatusOK {
+		t.Fatalf("an idle unreported host: severity %q, cluster %q; want info and ok", c.Severity, status)
+	}
+	r.createVolume(t, "waiting")
+	r.place(t, "waiting", "node-b")
+	now := time.Now()
+	c, nodes, _ := condition(now) // first seen waiting now
+	if c.Severity != "info" || clusterStatus(nil, nodes) != ops.ObservationStatusOK {
+		t.Fatalf("a placed volume within its startup window: severity %q; want info", c.Severity)
+	}
+	c, nodes, _ = condition(now.Add(r.m.grantStartupWindow() + time.Second))
+	if c.Severity != "warning" || clusterStatus(nil, nodes) != ops.ObservationStatusDegraded || !strings.Contains(c.Message, "waiting (waiting") {
+		t.Fatalf("a placed volume past its startup window: severity %q, nodes status %q, message %q; want a warning naming the volume", c.Severity, clusterStatus(nil, nodes), c.Message)
+	}
+}
+
+// The grant waits are one reconciled set keyed by server and volume: two
+// unreported nodes holding waiting volumes do not reset each other's clocks
+// (both turn late together); a node whose process for u reported still shows
+// its silent process for v waiting; once v's process reports, v's wait and
+// its timer are gone.
+func TestGrantWaitsAreReconciledPerServerAndVolume(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	for _, n := range []string{"node-b", "node-c"} {
+		if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: n, DataAddr: "127.0.0.1:19341", CtrlAddr: "127.0.0.1:19342"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for vol, node := range map[string]string{"vb": "node-b", "vc": "node-c", "u": "node-c"} {
+		r.createVolume(t, vol)
+		r.place(t, vol, node)
+	}
+	if err := r.fgProcessHeartbeat("node-c", "proc-u", "u", 1); err != nil {
+		t.Fatal(err)
+	}
+	cond := func(now time.Time, node string) (ops.ObservationCondition, bool) {
+		for _, n := range r.m.ObservationSnapshot(now).Nodes {
+			for _, c := range n.Conditions {
+				if n.NodeName == node && c.Reason == "awaiting_first_report" {
+					return c, true
+				}
+			}
+		}
+		return ops.ObservationCondition{}, false
+	}
+	start := time.Now()
+	for _, node := range []string{"node-b", "node-c"} {
+		c, ok := cond(start, node)
+		if !ok || c.Severity != "info" {
+			t.Fatalf("%s at first sight: %+v %v; want an info wait", node, c, ok)
+		}
+	}
+	late := start.Add(r.m.grantStartupWindow() + time.Second)
+	for node, vol := range map[string]string{"node-b": "vb", "node-c": "vc"} {
+		c, ok := cond(late, node)
+		if !ok || c.Severity != "warning" || !strings.Contains(c.Message, vol+" (waiting") || strings.Contains(c.Message, "u (waiting") {
+			t.Fatalf("%s past the window: %+v %v; want a warning naming %s only (u's process reported)", node, c, ok, vol)
+		}
+	}
+	if err := r.fgProcessHeartbeat("node-c", "proc-vc", "vc", 1); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := cond(late, "node-c"); ok {
+		t.Fatalf("node-c after vc's process reported: %+v; want no wait", c)
+	}
+	if kept := r.m.grantWaitKept("node-c\x00vc"); kept {
+		t.Fatal("vc's wait timer outlived its process's report")
+	}
+	if kept := r.m.grantWaitKept("node-b\x00vb"); !kept {
+		t.Fatal("vb's wait timer was dropped by another node's reconcile")
+	}
+}
+
+// A status snapshot that read the placements before a newer one never
+// reconciles after it: snapshot A holds its read (no placement yet) while
+// vb is placed on an unreported node and snapshot B is started; B must wait
+// for A (the hook lets B through without blocking: only A is held), then
+// starts vb's wait at its own time, and that wait stays. Every wait is
+// bounded.
+func TestAnOlderStatusSnapshotNeverDropsANewerOnesWait(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19351", CtrlAddr: "127.0.0.1:19352"}); err != nil {
+		t.Fatal(err)
+	}
+	r.createVolume(t, "vb")
+	nowA := time.Now()
+	nowB := nowA.Add(time.Second)
+	var armed atomic.Bool
+	armed.Store(true)
+	aDone, bDone := make(chan struct{}), make(chan struct{})
+	bRanDuringA := false
+	r.m.testGrantWaitsRead = func() {
+		if !armed.CompareAndSwap(true, false) {
+			return // B, or any later snapshot: not held
+		}
+		r.place(t, "vb", "node-b")
+		go func() { r.m.ObservationSnapshot(nowB); close(bDone) }()
+		select {
+		case <-bDone:
+			bRanDuringA = true
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	go func() { r.m.ObservationSnapshot(nowA); close(aDone) }() // A: read before vb was placed
+	for name, done := range map[string]chan struct{}{"A": aDone, "B": bDone} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("snapshot %s did not finish", name)
+		}
+	}
+	r.m.testGrantWaitsRead = nil
+	if bRanDuringA {
+		t.Fatal("snapshot B reconciled while snapshot A held its older read")
+	}
+	first, kept := r.m.grantWaitFirst("node-b\x00vb")
+	if !kept || !first.Equal(nowB) {
+		t.Fatalf("vb's wait: first seen %v (kept %v), want %v (started by the newer snapshot, not dropped by the older one)", first, kept, nowB)
+	}
+}
+
+// grantWaitFirst is the first-seen time the master holds for key.
+func (h *Host) grantWaitFirst(key string) (time.Time, bool) {
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	first, ok := h.grantWait[key]
+	return first, ok
+}
+
+// grantWaitKept reports whether the master holds a first-seen time for key.
+func (h *Host) grantWaitKept(key string) bool {
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	_, ok := h.grantWait[key]
+	return ok
 }

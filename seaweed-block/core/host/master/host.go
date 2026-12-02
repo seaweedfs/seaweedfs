@@ -152,9 +152,14 @@ type Host struct {
 	statusLn            net.Listener
 	statusHTTP          *http.Server
 	journal             *journalIsolation
-	reads               *readsLevels     // each server's reported format read level (format_gate.go)
-	format              formatLevelState // the cluster's format level (format_gate.go)
-	finalizeMu          sync.Mutex       // serializes the format finalize and host retires (format_gate.go)
+	reads               *readsLevels         // each server's reported format read level (format_gate.go)
+	grantWaitMu         sync.Mutex           // one status snapshot reads and reconciles the grant waits at a time
+	grantWait           map[string]time.Time // "server\x00volume" -> first seen waiting for its grant without its process's report (format_gate.go grantWaits)
+	format              formatLevelState     // the cluster's format level (format_gate.go)
+	finalizeMu          sync.Mutex           // serializes the format finalize and host retires (format_gate.go)
+	// testGrantWaitsRead, when a test sets it, runs after a status snapshot
+	// has read its placements, still holding grantWaitMu.
+	testGrantWaitsRead func()
 	// testPublicationAdmission, when a test sets it before Start, wraps each
 	// publication admission: next runs the admission itself.
 	testPublicationAdmission func(ask authority.AssignmentAsk, next func() error) error

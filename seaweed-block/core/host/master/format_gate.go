@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
@@ -168,6 +169,86 @@ func (h *Host) awaitingFirstReport(server string) bool {
 	}
 	_, ok := h.reads.of(server, h.servedBy(server))
 	return !ok
+}
+
+// grantStartupWindow is how long a placed volume may wait for its grant on a
+// host that has not reported before the status calls it late: the master's
+// freshness window (a started holder reports within it).
+func (h *Host) grantStartupWindow() time.Duration {
+	return h.cfg.Freshness.EffectiveFreshnessWindow()
+}
+
+// grantWaitEntry is a placed volume whose holder process on a server has
+// not reported (no grant before its report) and that has no line yet.
+type grantWaitEntry struct {
+	volume string
+	waited time.Duration
+	late   bool // waited past the startup window
+}
+
+// grantWaits computes, once per status snapshot, the complete set of
+// (server, volume) grant waits at a level above 0: every placed slot without
+// an authority line whose own process on its server has not reported. The
+// first-seen times are reconciled against that one set: an entry that left
+// it (granted, reported, unplaced, removed) is dropped, a new one starts
+// now. The key is server and volume, so waits on different servers never
+// reset each other.
+func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
+	out := map[string][]grantWaitEntry{}
+	live := map[string]bool{}
+	// One snapshot at a time reads the placements, computes the set and
+	// reconciles against it: the read is under the lock, so a snapshot that
+	// read older placements never reconciles after a newer one and drops an
+	// entry it started.
+	h.grantWaitMu.Lock()
+	defer h.grantWaitMu.Unlock()
+	if h.grantWait == nil {
+		h.grantWait = map[string]time.Time{}
+	}
+	var placements []lifecycle.PlacementIntent
+	if stores := h.Lifecycle(); stores != nil {
+		placements = stores.Placements.ListPlacements()
+	}
+	if hook := h.testGrantWaitsRead; hook != nil {
+		hook()
+	}
+	if h.formatLevel() > 0 {
+		window := h.grantStartupWindow()
+		for _, p := range placements {
+			if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted {
+				continue
+			}
+			for _, slot := range p.Slots {
+				if slot.ServerID == "" {
+					continue
+				}
+				if _, reported := h.reads.entry(slot.ServerID, p.VolumeID, h.servedBy(slot.ServerID)); reported {
+					continue
+				}
+				key := slot.ServerID + "\x00" + p.VolumeID
+				live[key] = true
+				first, seen := h.grantWait[key]
+				if !seen {
+					first = now
+					h.grantWait[key] = now
+				}
+				waited := now.Sub(first)
+				if waited < 0 { // a caller's now taken before another snapshot started this wait
+					waited = 0
+				}
+				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
+			}
+		}
+	}
+	for k := range h.grantWait {
+		if !live[k] {
+			delete(h.grantWait, k)
+		}
+	}
+	for server := range out {
+		sort.Slice(out[server], func(i, j int) bool { return out[server][i].volume < out[server][j].volume })
+	}
+	return out
 }
 
 // placementTooOld names why server may not be chosen as a placement target
