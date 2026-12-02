@@ -276,7 +276,10 @@ func TestListAllPagesMissingDirectory(t *testing.T) {
 
 func TestUploadFileMode(t *testing.T) {
 	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{
-		"/buckets/plain": {Name: "plain", IsDirectory: true},
+		"/buckets/plain":         {Name: "plain", IsDirectory: true},
+		"/buckets/plain/private": {Name: "private", Attributes: &filer_pb.FuseAttributes{FileMode: 0600}},
+		"/buckets/plain/shared":  {Name: "shared", Attributes: &filer_pb.FuseAttributes{FileMode: 0664}},
+		"/buckets/plain/unset":   {Name: "unset", Attributes: &filer_pb.FuseAttributes{}},
 	})
 	var gotMode string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -293,6 +296,9 @@ func TestUploadFileMode(t *testing.T) {
 		want string
 	}{
 		{"default", sftp.NewRequest("Put", "/plain/new"), "644"},
+		{"overwrite keeps private mode", sftp.NewRequest("Put", "/plain/private"), "600"},
+		{"overwrite keeps shared mode", sftp.NewRequest("Put", "/plain/shared"), "664"},
+		{"overwrite of a file without a mode", sftp.NewRequest("Put", "/plain/unset"), "644"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

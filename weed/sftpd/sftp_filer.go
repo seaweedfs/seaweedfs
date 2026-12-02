@@ -162,7 +162,7 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	if err := fs.requireParentDir(absPath); err != nil {
 		return nil, err
 	}
-	if err := fs.checkWritable(absPath); err != nil {
+	if _, err := fs.checkWritable(absPath); err != nil {
 		return nil, err
 	}
 	// Create a temporary file to buffer writes
@@ -192,19 +192,20 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 }
 
 // checkWritable refuses an upload onto a directory, which the filer would
-// redirect to a child, or onto a protected entry.
-func (fs *SftpServer) checkWritable(absPath string) error {
+// redirect to a child, or onto a protected entry. It returns the existing
+// file, or nil when there is none.
+func (fs *SftpServer) checkWritable(absPath string) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(absPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if entry.IsDirectory {
-		return fmt.Errorf("%s is a directory", absPath)
+		return nil, fmt.Errorf("%s is a directory", absPath)
 	}
-	return fs.checkEntryProtected(absPath, entry)
+	return entry, fs.checkEntryProtected(absPath, entry)
 }
 
 func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) error {

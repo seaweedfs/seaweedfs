@@ -88,10 +88,17 @@ func (w *SeaweedSftpFileWriter) Close() error {
 	if err := w.fs.requireParentDir(w.absPath); err != nil {
 		return err
 	}
-	if err := w.fs.checkWritable(w.absPath); err != nil {
+	existing, err := w.fs.checkWritable(w.absPath)
+	if err != nil {
 		return err
+	}
+	// Like open(2) on an existing file, an overwrite keeps the file's mode;
+	// a zero mode is an entry written without one.
+	mode := w.permissions
+	if perm := os.FileMode(existing.GetAttributes().GetFileMode()).Perm(); perm != 0 {
+		mode = perm
 	}
 
 	// Stream the file to the absolute path (after HomeDir translation)
-	return w.fs.putFile(w.absPath, w.tmpFile, w.fs.user, w.permissions)
+	return w.fs.putFile(w.absPath, w.tmpFile, w.fs.user, mode)
 }
