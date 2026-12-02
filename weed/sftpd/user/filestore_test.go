@@ -1,6 +1,10 @@
 package user
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func newTestStore(users ...*User) *FileStore {
 	s := &FileStore{users: make(map[string]*User)}
@@ -32,5 +36,34 @@ func TestValidatePasswordRejectsEmpty(t *testing.T) {
 		if got := s.ValidatePassword(c.username, []byte(c.password)); got != c.want {
 			t.Errorf("ValidatePassword(%q, %q) = %v, want %v", c.username, c.password, got, c.want)
 		}
+	}
+}
+
+func TestLoadUsersOmittedUidIsNotRoot(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "users.json")
+	data := `[
+		{"Username": "carol", "Password": "pw", "HomeDir": "/shared", "Permissions": {"/shared": ["read", "list"]}},
+		{"Username": "admin", "Password": "pw", "HomeDir": "/", "Uid": 0, "Gid": 0},
+		{"Username": "dave", "Password": "pw", "HomeDir": "/dave", "Uid": 1001}
+	]`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	carol, _ := s.GetUser("carol")
+	if carol.Uid == 0 || carol.Gid != carol.Uid {
+		t.Errorf("carol: Uid=%d Gid=%d, want a non-root Uid with a matching Gid", carol.Uid, carol.Gid)
+	}
+	admin, _ := s.GetUser("admin")
+	if admin.Uid != 0 || admin.Gid != 0 {
+		t.Errorf("admin: Uid=%d Gid=%d, want the explicit 0/0", admin.Uid, admin.Gid)
+	}
+	dave, _ := s.GetUser("dave")
+	if dave.Uid != 1001 || dave.Gid != 1001 {
+		t.Errorf("dave: Uid=%d Gid=%d, want 1001/1001", dave.Uid, dave.Gid)
 	}
 }
