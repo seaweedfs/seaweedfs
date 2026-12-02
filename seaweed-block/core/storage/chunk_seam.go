@@ -322,6 +322,12 @@ type chunkLayerConfig struct {
 	// HEAD (every block absent, read lazily). False means an existing local
 	// volume. Never inferred from the local contents.
 	FreshFromHead bool
+	// FormatLevel is the cluster format level this attach runs at (the
+	// master's, through the assignment): at 0 a v1.0 store stays on the v1.0
+	// format; at 1 the attach upgrades it to v1.1. A store already on v1.1 is
+	// opened as v1.1 at either level, never downgraded. Absent (0) fails
+	// closed: an older master, or none yet, never starts an upgrade.
+	FormatLevel uint8
 	// CleanStop is the clean stop of this root's lineage that the start's
 	// claim was built on (nil: none). The v1.0.x upgrade seeds every whole
 	// local chunk with HEAD's hash only when it holds at the store's synced
@@ -526,6 +532,9 @@ type chunkLayerStats struct {
 	LastCutNs         int64               // when it completed (wall clock, Unix ns)
 	CutSeq            uint64              // successful cuts of this layer so far (in-process); the latest cut's identity
 	UpgradePass       UpgradePassStatus   // the upgrade compare pass after a v1.0 store's upgrade (v1.1): none, seeded, running, done or failed
+	// FormatLevelBehindVolume: attached at format level 0 to a store and HEAD
+	// already on v1.1 (format_level_behind_volume): served as v1.1.
+	FormatLevelBehindVolume bool
 	// BarrierOverBound counts cuts whose barrier copied more than the
 	// bound after the staging rounds.
 	BarrierOverBound uint64

@@ -41,6 +41,10 @@ type LayoutRemote struct {
 	vol VolumeRef
 	me  layout.HolderID
 
+	// headV11: commits write a v1.1 HEAD (SetHeadFormatV11, at attach);
+	// readV11: the HEAD last read is version 1 (HeadV11).
+	headV11, readV11 atomic.Bool
+
 	mu      sync.Mutex
 	session string
 	// visible is the HEAD generation the engine sees: it moves with this
@@ -398,6 +402,7 @@ func (l *LayoutRemote) headIdentityLocked(ctx context.Context) (layout.Head, sto
 	if h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID != l.me.ClaimID {
 		return layout.Head{}, storage.ChunkHead{}, fmt.Errorf("%w: HEAD is held by %s at epoch %d (claim %q)", storage.ErrChunkLayerFenced, h.Holder, h.Epoch, h.ClaimID)
 	}
+	l.readV11.Store(h.Version >= layout.HeadVersion1)
 	out := storage.ChunkHead{Gen: l.visible, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, Chunks: map[uint64]storage.ChunkRef{}, State: "active"}
 	if h.State == layout.StateDetached {
 		out.State = "detached"
@@ -565,7 +570,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: manifestSizesV11()}
+	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: l.manifestSizesV11()}
 	if delta {
 		plan, err := layout.PlanCommit(l.vol.Name, layout.CommitRequest{Delta: &d}, true)
 		if err != nil {
@@ -575,7 +580,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 		req.Delta, req.Plan = &d, &plan
-		if manifestSizesV11() {
+		if l.manifestSizesV11() {
 			if req.ManifestBytes, err = deltaManifestSize(h.CurrentBytes, d, plan); err != nil {
 				return layout.Head{}, layout.CommitRequest{}, false, err
 			}
@@ -585,7 +590,7 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 		if err != nil {
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
-		if manifestSizesV11() {
+		if l.manifestSizesV11() {
 			req.ManifestBytes = &size
 		}
 	}
@@ -946,9 +951,26 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 	return size, layoutRemoteErr(err)
 }
 
+// SetHeadFormatV11 is storage.ChunkHeadFormatter: the attaching layer's
+// format decides whether this remote's commits write a v1.1 HEAD (version 1,
+// the manifest sizes). Set once at attach, before any commit.
+func (l *LayoutRemote) SetHeadFormatV11(v11 bool) { l.headV11.Store(v11) }
+
+// HeadV11 is storage.ChunkHeadFormatter: whether the HEAD this remote last
+// read is version 1 (a v1.1 HEAD).
+func (l *LayoutRemote) HeadV11() bool { return l.readV11.Load() }
+
 // manifestSizesV11 says whether commits write the manifest sizes (v1.1 HEAD
-// fields): the build's draft v1.1 format. Tests of this package set it.
-var manifestSizesV11 = storage.ChunkV11Format
+// fields): the attaching layer's format. manifestSizesTestOverride, set by
+// this package's tests only, replaces it.
+func (l *LayoutRemote) manifestSizesV11() bool {
+	if f := manifestSizesTestOverride; f != nil {
+		return f()
+	}
+	return l.headV11.Load()
+}
+
+var manifestSizesTestOverride func() bool
 
 // manifestSize is the size of a root and the segments given.
 func manifestSize(root layout.Root, segs map[layout.SegName][]byte) (uint64, error) {
@@ -1115,8 +1137,8 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: manifestSizesV11()}
-	if manifestSizesV11() {
+	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: l.manifestSizesV11()}
+	if l.manifestSizesV11() {
 		req.ManifestBytes = &size
 	}
 	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)

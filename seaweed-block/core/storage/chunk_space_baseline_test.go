@@ -130,7 +130,7 @@ func TestSpaceMeasurementControls(t *testing.T) {
 	long := strings.Repeat("v", 101) // a 100-byte longer owner name
 	longer := heldPerChunk(t, chunks, 1, long)
 	t.Logf("held per chunk with keys 100 B longer: %.0f B (+%.0f)", longer, longer-geo[1])
-	if chunkV11Format {
+	if chunkFormatLevelTestFloor >= 1 {
 		// The ref table derives canonical keys from an interned owner prefix:
 		// a longer owner name costs once, not per chunk.
 		if d := longer - geo[1]; d > 10 || d < -10 {
@@ -157,7 +157,7 @@ func TestSpacePerChunkAt1TiBShape(t *testing.T) {
 	oneMap = chunkHead{}
 	per := heldPerChunk(t, chunks, 1, "v1")
 	t.Logf("SPACE at 1 TiB's chunk count (%d chunks, v1.1 format %v, canonical %d-byte keys): %.0f B/chunk held after attach; one flat map with its keys is %.0f B/chunk",
-		chunks, chunkV11Format, len(canonicalKey("v1", "309016fbc5b31531e1e7c44585851c7d", chunks-1, [32]byte{})), per, flat)
+		chunks, chunkFormatLevelTestFloor >= 1, len(canonicalKey("v1", "309016fbc5b31531e1e7c44585851c7d", chunks-1, [32]byte{})), per, flat)
 	if per > 200 {
 		t.Fatalf("SPACE: %.0f B/chunk held, want at most 200", per)
 	}

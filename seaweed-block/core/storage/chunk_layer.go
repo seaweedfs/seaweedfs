@@ -91,6 +91,12 @@ func (a *attachProgress) flush() {
 }
 
 type chunkLayerImpl struct {
+	// v11: this layer runs the v1.1 format (decided once at attach from its
+	// config's FormatLevel and the store's marker; attachFormatV11).
+	v11 bool
+	// formatBehind: attached at level 0 to a store and HEAD already on v1.1
+	// (a master fault; served as v1.1, reported on status and log).
+	formatBehind   bool
 	attachProgress attachProgress // attach only; loadPresence reports through it
 	// capMu serializes pre-copy admission and its recent measurements.
 	precopyFreeze  func(uint64, time.Time, chunkCutStats) bool
@@ -335,6 +341,13 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		syncDirFn:   syncDir,
 	}
 	l.chunkMut = make([]atomic.Uint64, l.numChunks)
+	storeMarked, _ := s.ChunkStateMarker()
+	var checkFormatHead bool
+	l.v11, checkFormatHead = attachFormat(cfg.FormatLevel, storeMarked)
+	formatter, _ := remote.(ChunkHeadFormatter)
+	if formatter != nil {
+		formatter.SetHeadFormatV11(l.v11)
+	}
 	l.attachProgress = attachProgress{report: cfg.AttachProgress}
 	defer l.attachProgress.flush() // work completed by a failed attempt still counts
 	var nb8 [8]byte
@@ -348,6 +361,14 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 	if err != nil {
 		l.cancel()
 		return nil, fmt.Errorf("storage: chunk layer attach: read HEAD: %w", err)
+	}
+	if checkFormatHead {
+		if formatter == nil || !formatter.HeadV11() {
+			l.cancel()
+			return nil, ErrFormatLevelBehindStore
+		}
+		l.formatBehind = true
+		log.Printf("level=WARN storage: chunk layer attach: format_level_behind_volume: assigned format level 0, the store and HEAD are on v1.1; served as v1.1")
 	}
 	l.remoteLSN = head.RemoteLSN
 	// A HEAD that already belongs to a newer epoch or a competing holder is
@@ -381,7 +402,7 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		if cfg.CreatedThisStart {
 			l.freshKnownZero = l.freshKnownZeroCandidates()
 		}
-	} else if marked, _ := s.ChunkStateMarker(); chunkV11Format && marked {
+	} else if storeMarked {
 		// The v1.1 record and the store's bits hold presence: a leftover
 		// .chunkpresence is never read (the open removes it).
 	} else if err := l.loadPresence(); err != nil {
@@ -389,9 +410,8 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		return nil, err
 	}
 	upgradedNow := false
-	if chunkV11Format {
-		marked, _ := s.ChunkStateMarker()
-		upgradedNow = !marked
+	if l.v11 {
+		upgradedNow = !storeMarked
 		l.shadow, err = l.openChunkRecordV11()
 	} else {
 		l.shadow, err = newChunkRecordShadow(l)
@@ -483,7 +503,7 @@ func (l *chunkLayerImpl) headRef(idx uint64) (chunkRef, bool) {
 // read whole: settlement, adoption, a fence) and the layer keeps h's
 // identity, no flat map (V4-B PR 4). Caller holds stMu or owns the layer.
 func (l *chunkLayerImpl) setHeadLocked(h chunkHead) {
-	if !chunkV11Format {
+	if !l.v11 {
 		l.head, l.refs = h, nil
 		return
 	}
@@ -503,7 +523,7 @@ func (l *chunkLayerImpl) setHeadLocked(h chunkHead) {
 // It returns HEAD as installed (identity only on the v1.1 format).
 func (l *chunkLayerImpl) readAttachHead(remote chunkRemote) (chunkHead, error) {
 	sr, segmented := remote.(ChunkSegmentReader)
-	if !chunkV11Format || !segmented {
+	if !l.v11 || !segmented {
 		head, err := remote.GetHead(l.ctx)
 		if err != nil {
 			return chunkHead{}, err
@@ -1613,7 +1633,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		inPlace := byChange && fromBase              // cur is the cut's base: its candidates only
 		finishCapturedCut(cur, h, nil, nil, inPlace) // nothing new: no CAS
 		persistCapturedMap(capturedVersions)
-		return chunkCutResult{H: h, Head: resultHead(cur), Noop: true, FullHash: all}, nil
+		return chunkCutResult{H: h, Head: l.resultHead(cur), Noop: true, FullHash: all}, nil
 	}
 	expected := chunkHeadVersion{Gen: baseHead.Gen, Epoch: baseHead.Epoch}
 	// On the v1.1 format the commit goes by change: one owned change set,
@@ -1661,7 +1681,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		finishCapturedCut(next, h, changed, newKeys, changes != nil)
 		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
-		return l.cutDone(chunkCutResult{H: h, Head: resultHead(next), FullHash: all}, detach), nil
+		return l.cutDone(chunkCutResult{H: h, Head: l.resultHead(next), FullHash: all}, detach), nil
 	}
 	// Precondition or unknown outcome: resolve by re-reading HEAD, never by
 	// a blind retry.
@@ -1705,7 +1725,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		finishCapturedCut(cur, h, changed, newKeys, false) // cur is HEAD as read: whole
 		l.shadowCommit(captured, capturedVersions)
 		persistCapturedMap(capturedVersions)
-		return l.cutDone(chunkCutResult{H: h, Head: resultHead(cur), FullHash: all}, detach), nil
+		return l.cutDone(chunkCutResult{H: h, Head: l.resultHead(cur), FullHash: all}, detach), nil
 	}
 	// HEAD moved past the CAS's base without it: it can never land, and
 	// what it staged was compared against a HEAD that is gone.
@@ -1831,10 +1851,10 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		l.setHeadLocked(copyHead(cur))
 		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
-		cut.Head = resultHead(cur)
+		cut.Head = l.resultHead(cur)
 		l.detached = &cut
 		r := cut
-		r.Head = resultHead(cur)
+		r.Head = l.resultHead(cur)
 		return detachApplied, r, nil
 	case l.supersededBy(cur):
 		l.fenced = true
@@ -2093,7 +2113,7 @@ func cutResultHead(h chunkHead, byChange bool) chunkHead {
 // resultHead is the HEAD every cut, settlement and detach outcome reports and
 // keeps: identity only on the v1.1 format, on every path (a whole read's,
 // a re-proposal's, a no-op's), so no result holds a chunk map; whole before.
-func resultHead(h chunkHead) chunkHead { return cutResultHead(h, chunkV11Format) }
+func (l *chunkLayerImpl) resultHead(h chunkHead) chunkHead { return cutResultHead(h, l.v11) }
 
 // noteSettledFromHeadLocked records the publication from the layer's HEAD,
 // whole (the ref table's image on the v1.1 format), to next, before next is
@@ -2243,7 +2263,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		l.remoteLSN = cur.RemoteLSN
 		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
-			cut.Head = resultHead(cur)
+			cut.Head = l.resultHead(cur)
 			l.detached = &cut
 			return errChunkLayerDetached
 		}
@@ -2417,6 +2437,7 @@ func (l *chunkLayerImpl) Stats() chunkLayerStats {
 		out.CurrentCut = &current
 	}
 	out.UpgradePass = l.upgradePassStatusLocked()
+	out.FormatLevelBehindVolume = l.formatBehind
 	out.Hydration.WorkerLimit = l.cfg.HydrationWorkers
 	out.Hydration.QueueDepth = l.cfg.HydrationQueueDepth
 	for _, f := range l.hydration {
