@@ -38,14 +38,23 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 		}
 	}
 
+	t := topic.FromPbTopic(request.Topic)
+	// taken before topicConfLock, as the table writer never takes that one
+	tableLocked := b.topicTableChangeNeedsLock(ctx, t, request)
+	if tableLocked {
+		unlockTable, err := b.lockTopicTable(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockTable()
+	}
 	ctx, unlock, err := b.lockTopicConf(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	t := topic.FromPbTopic(request.Topic)
 	if err = retryTopicConfChange(t, func() (err error) {
-		resp, err = b.configureTopic(ctx, t, request)
+		resp, err = b.configureTopic(ctx, t, request, tableLocked)
 		return err
 	}); err != nil {
 		return nil, err
@@ -54,7 +63,9 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 }
 
 // configureTopic makes one read-modify-write of t's topic.conf for request.
-func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, err error) {
+// It moves t off a table only when tableLocked says the caller holds
+// lockTopicTable.
+func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest, tableLocked bool) (resp *mq_pb.ConfigureTopicResponse, err error) {
 	var readErr error
 	// entry stays nil unless read, so a save then requires topic.conf still absent
 	var entry *filer_pb.Entry
@@ -92,11 +103,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			return resp, nil
 		}
 		if tableChanged && resp.Table != nil {
-			unlockTable, err := b.lockTopicTable(t)
-			if err != nil {
-				return nil, err
+			if !tableLocked {
+				return nil, errTopicTableChangedUnlocked(t)
 			}
-			defer unlockTable()
 			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
 				return nil, err
 			}
@@ -146,11 +155,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	}
 	table := requestedTopicTable(request.Table, prevTable)
 	if prevTable != nil && !topictable.SameTable(table, prevTable) {
-		unlockTable, err := b.lockTopicTable(t)
-		if err != nil {
-			return nil, err
+		if !tableLocked {
+			return nil, errTopicTableChangedUnlocked(t)
 		}
-		defer unlockTable()
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
 			return nil, err
 		}

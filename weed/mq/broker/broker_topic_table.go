@@ -173,8 +173,9 @@ const topicTableLockTTL = 30 * time.Second
 // lockTopicTable takes the lock the table writer of t holds through its
 // commit, so a change of t's table saved under it cannot land between the
 // writer's check of topic.conf and its commit, and the release check sees
-// that commit. A writer holding it past topicTableLockWait is Unavailable.
-func (b *MessageQueueBroker) lockTopicTable(t topic.Topic) (unlock func(), err error) {
+// that commit. A writer holding it past topicTableLockWait is Unavailable,
+// and a caller that gives up stops waiting at once.
+func (b *MessageQueueBroker) lockTopicTable(ctx context.Context, t topic.Topic) (unlock func(), err error) {
 	b.balancerRing.Lock()
 	client := b.balancerRing.client
 	b.balancerRing.Unlock()
@@ -183,15 +184,60 @@ func (b *MessageQueueBroker) lockTopicTable(t topic.Topic) (unlock func(), err e
 		client.TokenSource = security.FilerAdminToken
 	}
 	key := topictable.LockKey(t)
-	lock, err := client.NewBlockingLongLivedLockWithin(key, string(b.option.BrokerAddress()), topicTableLockTTL, topicTableLockWait)
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "topic %s table is being written, try again: lock %s: %v", t, key, err)
-	}
-	return func() {
+	release := func(lock *cluster.LiveLock) {
 		if err := lock.Stop(); err != nil {
 			glog.Warningf("release lock %s: %v", key, err)
 		}
-	}, nil
+	}
+	type grant struct {
+		lock *cluster.LiveLock
+		err  error
+	}
+	granted := make(chan grant, 1)
+	go func() {
+		lock, err := client.NewBlockingLongLivedLockWithin(key, string(b.option.BrokerAddress()), topicTableLockTTL, topicTableLockWait)
+		granted <- grant{lock, err}
+	}()
+	select {
+	case g := <-granted:
+		if g.err != nil {
+			return nil, status.Errorf(codes.Unavailable, "topic %s table is being written, try again: lock %s: %v", t, key, g.err)
+		}
+		return func() { release(g.lock) }, nil
+	case <-ctx.Done():
+		// the lock client cannot be interrupted, so a grant that still comes is let go
+		go func() {
+			if g := <-granted; g.err == nil {
+				release(g.lock)
+			}
+		}()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+// errTopicTableChangedUnlocked is a configure that found t's table changed
+// between its first read of topic.conf and the read it saves from, so it does
+// not hold the writer's lock the change needs; a retry takes it.
+func errTopicTableChangedUnlocked(t topic.Topic) error {
+	return status.Errorf(codes.Unavailable, "topic %s table changed while configuring, try again", t)
+}
+
+// topicTableChangeNeedsLock reports whether request may move t off the table
+// topic.conf names, which only a configure under lockTopicTable may do. It
+// reads topic.conf before topicConfLock is taken, so a configure waiting on
+// a writer holds up no other topic; configureTopic rechecks under the lock.
+func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t topic.Topic, request *mq_pb.ConfigureTopicRequest) bool {
+	if request.Table == nil {
+		return false
+	}
+	stored, err := b.fca.ReadTopicConfFromFiler(ctx, t)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return stored.Table != nil && !topictable.SameTable(requestedTopicTable(request.Table, stored.Table), stored.Table)
 }
 
 // releaseTopicTable lets topic t leave its table tt, for no table or another

@@ -494,6 +494,60 @@ func TestTopicTableChangeGivesUpOnALongWrite(t *testing.T) {
 	}
 }
 
+// A configure waiting for the table writer holds no lock other topics'
+// configures and lookups take, and stops waiting when its caller gives up.
+func TestTopicTableChangeWaitsOutsideTheTopicConfLock(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	f.locks = lock_manager.NewLockManager()
+	withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	writer := holdTopicTableLock(t, b)
+
+	detachCtx, cancelDetach := context.WithCancel(context.Background())
+	detached := make(chan error, 1)
+	go func() {
+		_, err := b.ConfigureTopic(detachCtx, &mq_pb.ConfigureTopicRequest{Topic: fenceTestTopic.ToPbTopic(), PartitionCount: 1,
+			MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}})
+		detached <- err
+	}()
+	time.Sleep(500 * time.Millisecond)
+
+	// a cache miss reads topic.conf under topicConfLock
+	b.invalidateTopicCache(fenceTestTopic)
+	lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLookup()
+	if _, err := b.LookupTopicBrokers(lookupCtx, &mq_pb.LookupTopicBrokersRequest{Topic: fenceTestTopic.ToPbTopic()}); err != nil {
+		t.Fatalf("a lookup behind a configure waiting on the table lock: %v", err)
+	}
+
+	cancelDetach()
+	select {
+	case err := <-detached:
+		if code := status.Code(err); code != codes.Canceled {
+			t.Fatalf("a cancelled detach: %v, want Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a cancelled detach still waits on the table lock")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored table %v after a cancelled detach", f.topicConf(t).Table)
+	}
+
+	// the grant the cancelled detach was still waiting for is let go
+	if err := writer.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	next := cluster.NewLockClient(b.grpcDialOption, b.currentFiler)
+	lock, err := next.NewBlockingLongLivedLockWithin(topictable.LockKey(fenceTestTopic), "next writer", 30*time.Second, 20*time.Second)
+	if err != nil {
+		t.Fatalf("the table lock after a cancelled detach: %v", err)
+	}
+	lock.Stop()
+}
+
 // A table whose policy hides it from the broker still holds the topic's
 // history, so the topic does not leave it.
 func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
