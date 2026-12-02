@@ -472,9 +472,17 @@ func (km *KMSManager) GetKMSHealth(ctx context.Context) map[string]error {
 	km.mu.RUnlock()
 
 	health := make(map[string]error, len(providers))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for name, provider := range providers {
-		health[name] = checkHealth(ctx, provider)
+		wg.Go(func() {
+			err := checkHealth(ctx, provider)
+			mu.Lock()
+			health[name] = err
+			mu.Unlock()
+		})
 	}
+	wg.Wait()
 	return health
 }
 

@@ -194,3 +194,29 @@ func TestLoadingAProviderChecksOnlyThatProvider(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthChecksDoNotWaitForEachOther(t *testing.T) {
+	release := make(chan struct{})
+	a := &stalledDescribe{KMSProvider: newCountingKMSProvider(), started: make(chan struct{}), release: release}
+	b := &stalledDescribe{KMSProvider: newCountingKMSProvider(), started: make(chan struct{}), release: release}
+	mgr := &KMSManager{
+		providers: map[string]KMSProvider{"a": a, "b": b},
+		configs:   make(map[string]*KMSConfig),
+		bucketKMS: make(map[string]string),
+	}
+
+	done := make(chan map[string]error, 1)
+	go func() { done <- mgr.GetKMSHealth(context.Background()) }()
+	for _, s := range []*stalledDescribe{a, b} {
+		select {
+		case <-s.started:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("a provider's health check waited for another's")
+		}
+	}
+	close(release)
+	if health := <-done; len(health) != 2 || health["a"] != nil || health["b"] != nil {
+		t.Fatalf("health = %v, want both providers healthy", health)
+	}
+}
