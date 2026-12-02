@@ -416,6 +416,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				glog.Errorf("CopyObjectHandler ValidateTags error %s: %v", r.URL, metadataErr)
 				return s3err.ErrInvalidTag
 			}
+			s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, updatedMetadata)
 			// Both ACL keys replace the source's grants on every fresh attempt.
 			applyPutObjectACL(r, &filer_pb.Entry{Extended: updatedMetadata})
 			updatedEntry := cloneProtoEntry(currentEntry)
@@ -554,6 +555,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
 		return
 	}
+	s3a.applyBucketDefaultStorageClass(r.Header, dstBucket, processedMetadata)
 
 	// mergeCopyMetadata drops stale managed keys before applying the new set,
 	// so REPLACE doesn't leak source values through the merge, as on self-copies.

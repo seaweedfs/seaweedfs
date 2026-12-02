@@ -341,6 +341,8 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 					entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
 					if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" {
 						entry.Extended[s3_constants.AmzStorageClass] = []byte(sc)
+					} else {
+						s3a.applyBucketDefaultStorageClass(r.Header, bucket, entry.Extended)
 					}
 					for key, value := range tagSet {
 						entry.Extended[S3TAG_PREFIX+key] = []byte(value)
@@ -711,6 +713,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		return "", headerCode, SSEResponseMetadata{}
 	}
 	storageClass := r.Header.Get(s3_constants.AmzStorageClass)
+	if storageClass == "" && object != "" {
+		storageClass = s3a.bucketDefaultStorageClass(bucket)
+	}
 	// NEW OPTIMIZATION: Write directly to volume servers, bypassing filer proxy
 	// This eliminates the filer proxy overhead for PUT operations
 	// Note: filePath is now passed directly instead of URL (no parsing needed)

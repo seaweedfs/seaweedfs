@@ -74,3 +74,21 @@ func (s3a *S3ApiServer) GetBucketDefaultStorageClassHandler(w http.ResponseWrite
 	}
 	writeSuccessResponseXML(w, r, DefaultStorageClassConfiguration{Xmlns: s3_constants.S3Namespace, DefaultStorageClass: sc})
 }
+
+// bucketDefaultStorageClass is the class a new object gets when its write names none; "" means STANDARD.
+func (s3a *S3ApiServer) bucketDefaultStorageClass(bucket string) string {
+	config, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		return ""
+	}
+	return config.DefaultStorageClass
+}
+
+func (s3a *S3ApiServer) applyBucketDefaultStorageClass(h http.Header, bucket string, metadata map[string][]byte) {
+	if h.Get(s3_constants.AmzStorageClass) != "" {
+		return
+	}
+	if sc := s3a.bucketDefaultStorageClass(bucket); sc != "" {
+		metadata[s3_constants.AmzStorageClass] = []byte(sc)
+	}
+}
