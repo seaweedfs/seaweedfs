@@ -121,9 +121,12 @@ jobs:
         weed/weed -config_dir="$RUNNER_TEMP/config" mini -ip=127.0.0.1 -ip.bind=127.0.0.1 \
           -dir="$RUNNER_TEMP/data" -s3.config="$GITHUB_WORKSPACE/docker/compose/s3.json" \
           -webdav=false -admin.ui=false > "$RUNNER_TEMP/weed.log" 2>&1 &
-        for i in $(seq 90); do curl -s -o /dev/null http://127.0.0.1:8333 && break; sleep 1; done
-        curl -s -o /dev/null http://127.0.0.1:8333 || { cat "$RUNNER_TEMP/weed.log"; exit 1; }
-        test "$(docker exec ${{ job.services.postgres.id }} psql -U postgres -Atc "SELECT count(*) FROM information_schema.columns WHERE table_name = 'filemeta' AND column_name = 'path'")" = 1
+        ready() {
+          curl -s -o /dev/null http://127.0.0.1:8333 &&
+          test "$(docker exec ${{ job.services.postgres.id }} psql -U postgres -Atc "SELECT count(*) FROM information_schema.columns WHERE table_name = 'filemeta' AND column_name = 'path'")" = 1
+        }
+        for i in $(seq 90); do ready && break; sleep 1; done
+        ready || { cat "$RUNNER_TEMP/weed.log"; exit 1; }
 
     - name: Run the S3 versioning suite
       env:
