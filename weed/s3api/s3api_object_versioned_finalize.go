@@ -236,7 +236,8 @@ func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, buck
 func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, object string, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	markerName := s3a.getVersionFileName("null")
-	var rest []*filer_pb.Entry
+	var first, last, newest *filer_pb.Entry
+	var newestId string
 	for startFrom := ""; ; {
 		entries, isLast, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, versionsPath, "", startFrom, false, filer.PaginationSize)
 		if err != nil {
@@ -244,8 +245,19 @@ func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, o
 			return 0, s3err.ErrInternalError, true
 		}
 		for _, entry := range entries {
-			if entry.Name != markerName && versionIdFromEntry(entry) != "" {
-				rest = append(rest, entry)
+			if entry.Name == markerName {
+				continue
+			}
+			id := versionIdFromEntry(entry)
+			if id == "" {
+				continue
+			}
+			if first == nil {
+				first = entry
+			}
+			last = entry
+			if newest == nil || compareVersionIds(id, newestId) < 0 {
+				newest, newestId = entry, id
 			}
 		}
 		if isLast || len(entries) == 0 {
@@ -254,8 +266,8 @@ func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, o
 		startFrom = entries[len(entries)-1].Name
 	}
 	useInvertedFormat := true
-	if newest, _, _, _ := selectLatestVersion(rest); newest != nil && newest != rest[0] {
-		if newest != rest[len(rest)-1] {
+	if newest != first {
+		if newest != last {
 			return 0, s3err.ErrNone, false
 		}
 		useInvertedFormat = false
