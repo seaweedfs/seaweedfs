@@ -62,6 +62,9 @@ func TestScopeRetainsDataKeepsOnlyStoredManifests(t *testing.T) {
 		{name: "stored manifest kept with a new chunk", requested: with(kept, stored.Chunks[1], newChunk)},
 		{name: "stored manifest kept by structured file id", requested: with(structured)},
 		{name: "held chunks retained flat", requested: with(held[0], held[1], stored.Chunks[1], newChunk)},
+		// weed mount truncates through a manifest by sending the chunks it
+		// holds, cut at the new size, instead of a shortened manifest.
+		{name: "truncate through the stored manifest", requested: with(held[0], &filer_pb.FileChunk{FileId: held[1].FileId, Offset: 10, Size: 5})},
 		{name: "manifest not stored", requested: with(&filer_pb.FileChunk{FileId: "4,0200005eed", Size: 20, IsChunkManifest: true}),
 			admission: "only a manifest stored", locked: "only a manifest stored"},
 		{name: "stored manifest changed", requested: with(resized),
