@@ -95,11 +95,15 @@ const (
 // finalizeAnswer is finalize-format's --json answer, one shape for every
 // outcome. Result is finalized, already, refused, unavailable or failed;
 // Reason the master's typed reason (or the gRPC code, "" on success); Hosts
-// the refused hosts, each with what it reported (empty otherwise).
+// the refused hosts, each with what it reported (empty otherwise); Listed the
+// hosts the master could not confirm and did not block on (a held volume
+// with no report, a host with no report, an old process holding no volume),
+// on a refusal and on a finalize alike.
 type finalizeAnswer struct {
 	Result      string         `json:"result"`
 	Reason      string         `json:"reason"`
 	Hosts       []finalizeHost `json:"hosts"`
+	Listed      []finalizeHost `json:"listed"`
 	FormatLevel uint32         `json:"format_level"`
 	Message     string         `json:"message"`
 }
@@ -112,7 +116,8 @@ type finalizeHost struct {
 // runClusterFinalizeFormat raises the cluster's format level to 1. Going
 // back to v1.0.x works only before it: afterwards a v1.0.x master or holder
 // refuses the store (an expected refusal, not damage). The master refuses
-// it while any registered host does not read level 1, naming each one.
+// it only while a process holding a volume reports a lower level, naming
+// each one; the hosts it could not confirm are listed, not blocking.
 func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("sw-block cluster finalize-format", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -121,10 +126,10 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	// The flag is declared for parsing and help only: the mode comes from the
 	// arguments as a whole, read before parsing, so a bad option in any
 	// position cannot leave it half-parsed.
-	fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, format_level, message")
+	fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, listed, format_level, message")
 	jsonMode := jsonRequested(args)
 	jsonOut := &jsonMode
-	answer := finalizeAnswer{Hosts: []finalizeHost{}}
+	answer := finalizeAnswer{Hosts: []finalizeHost{}, Listed: []finalizeHost{}}
 	defer func() {
 		if *jsonOut {
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
@@ -161,7 +166,8 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 		}
 		switch status.Code(err) {
 		case codes.FailedPrecondition:
-			answer.Hosts = finalizeHosts(md)
+			answer.Hosts = metadataHosts(md, lifecycleclient.HostMetadataPrefix)
+			answer.Listed = metadataHosts(md, lifecycleclient.UnconfirmedMetadataPrefix)
 			return fail("refused", reason, msg, finalizeExitRefused)
 		case codes.Unavailable, codes.DeadlineExceeded:
 			return fail("unavailable", reason, msg, finalizeExitTempFail)
@@ -169,6 +175,12 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 		return fail("failed", reason, msg, finalizeExitFailed)
 	}
 	answer.FormatLevel = resp.GetFormatLevel()
+	for _, u := range resp.GetUnconfirmed() {
+		answer.Listed = append(answer.Listed, finalizeHost{Server: u.GetServerId(), Reported: u.GetDetail()})
+		if !*jsonOut {
+			fmt.Fprintf(stdout, "not confirmed, not blocking: %s (%s)\n", u.GetServerId(), u.GetDetail())
+		}
+	}
 	if resp.GetAlready() {
 		answer.Result, answer.Message = "already", "already finalized; nothing written"
 		if !*jsonOut {
@@ -213,12 +225,12 @@ func jsonRequested(args []string) bool {
 	return want
 }
 
-// finalizeHosts reads the refused hosts from the refusal's typed metadata,
-// sorted by server id.
-func finalizeHosts(md map[string]string) []finalizeHost {
+// metadataHosts reads the hosts keyed by prefix from the refusal's typed
+// metadata, sorted by server id.
+func metadataHosts(md map[string]string, prefix string) []finalizeHost {
 	hosts := []finalizeHost{}
 	for k, v := range md {
-		if server, ok := strings.CutPrefix(k, lifecycleclient.HostMetadataPrefix); ok {
+		if server, ok := strings.CutPrefix(k, prefix); ok {
 			hosts = append(hosts, finalizeHost{Server: server, Reported: v})
 		}
 	}
