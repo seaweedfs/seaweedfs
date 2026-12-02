@@ -195,10 +195,16 @@ func TestFilerUploadChargeFollowsRequestMaxMB(t *testing.T) {
 // side by side.
 func TestFilerUploadChargeCoversInlineUploads(t *testing.T) {
 	const limit = 64 << 20
-	for _, target := range []string{"/dir/file?saveInside=true", "/etc/config.toml"} {
-		t.Run(target, func(t *testing.T) {
+	for _, tc := range []struct{ method, target string }{
+		{http.MethodPost, "/dir/file?saveInside=true"},
+		{http.MethodPost, "/etc/config.toml"},
+		{http.MethodPut, "/dir/file?saveInside=true"},
+		{http.MethodPut, "/etc/config.toml"},
+	} {
+		method, target := tc.method, tc.target
+		t.Run(method+" "+target, func(t *testing.T) {
 			fs := newLimitedFiler(limit, 0)
-			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader("data"))
+			req := httptest.NewRequest(method, target, strings.NewReader("data"))
 			req.ContentLength = 80 << 20
 			// The whole body, capped at the whole budget: over the budget it
 			// runs only on an idle filer either way.
@@ -214,7 +220,7 @@ func TestFilerUploadChargeCoversInlineUploads(t *testing.T) {
 			if !fs.waitForUploadSlot(httptest.NewRecorder(), req, fs.uploadCharge(req)) {
 				t.Fatal("an oversized inline upload was refused on an idle filer")
 			}
-			second := httptest.NewRequest(http.MethodPost, target, strings.NewReader("data"))
+			second := httptest.NewRequest(method, target, strings.NewReader("data"))
 			second.ContentLength = 80 << 20
 			if fs.waitForUploadSlot(httptest.NewRecorder(), second, fs.uploadCharge(second)) {
 				t.Fatal("a second 80 MiB inline upload was admitted beside the first")
@@ -231,16 +237,5 @@ func TestFilerUploadChargeCoversInlineUploads(t *testing.T) {
 				t.Fatalf("huge inline: charge %d, want the whole budget %d", got, limit)
 			}
 		})
-	}
-}
-
-// A PUT to an inline path still goes through the chunk loop, so it is charged by
-// chunks: charged its whole body it would only run on an idle filer.
-func TestFilerUploadChargeKeepsChunksForInlinePut(t *testing.T) {
-	fs := newLimitedFiler(64<<20, 0)
-	req := httptest.NewRequest(http.MethodPut, "/etc/config.toml", strings.NewReader("data"))
-	req.ContentLength = 1 << 30
-	if got := fs.uploadCharge(req); got != 4*4<<20 {
-		t.Fatalf("1 GiB PUT under /etc: charge %d, want four 4 MiB chunks", got)
 	}
 }

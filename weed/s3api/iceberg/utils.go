@@ -311,8 +311,14 @@ func classifyManagerError(err error) (int, string, string) {
 }
 
 func writeManagerError(w http.ResponseWriter, err error) {
+	reqErr := managerRequestError(err)
+	writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+}
+
+// managerRequestError is the answer classifyManagerError gives err.
+func managerRequestError(err error) *icebergRequestError {
 	status, typ, msg := classifyManagerError(err)
-	writeError(w, status, typ, msg)
+	return &icebergRequestError{status, typ, msg}
 }
 
 // A storage-layer error the catalog answers with a 4xx (access denied, not

@@ -60,7 +60,10 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
 		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
 			writeJsonError(w, r, http.StatusConflict, err)
-		case errStr == constants.ErrMsgBadDigest,
+		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
+			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+		case strings.HasPrefix(errStr, constants.ErrMsgInvalidOffset),
+			errStr == constants.ErrMsgBadDigest,
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
 			errStr == constants.ErrMsgAppendInlineMode,
 			errStr == constants.ErrMsgOffsetWriteInline,
@@ -103,20 +106,7 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	if so.SaveInside {
-		buf := bufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		if _, err := buf.ReadFrom(part1); err != nil {
-			bufPool.Put(buf)
-			return nil, nil, fmt.Errorf("read input: %w", err)
-		}
-		md5bytes = util.Md5(buf.Bytes())
-		if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
-			bufPool.Put(buf)
-			return nil, nil, errors.New(constants.ErrMsgBadDigest)
-		}
-		filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
-		bufPool.Put(buf)
-		return
+		return fs.saveInsideEntry(ctx, r, part1, fileName, contentType, so, chunkSize)
 	}
 
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, part1, chunkSize, fileName, contentType, contentLength, so)
@@ -150,6 +140,10 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 		return nil, nil, err
 	}
 
+	if so.SaveInside {
+		return fs.saveInsideEntry(ctx, r, r.Body, fileName, contentType, so, chunkSize)
+	}
+
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, r.Body, chunkSize, fileName, contentType, contentLength, so)
 
 	if err != nil {
@@ -168,6 +162,50 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 	}
 
 	return
+}
+
+// saveInsideMaxBytes bounds a body stored as inline content, which is held in
+// memory whole; config files are far smaller.
+const saveInsideMaxBytes = 16 << 20
+
+// saveInsideEntry stores the whole body as the entry's inline content, as
+// /etc files and saveInside=true uploads are kept, with no chunks.
+func (fs *FilerServer) saveInsideEntry(ctx context.Context, r *http.Request, body io.Reader, fileName, contentType string, so *operation.StorageOption, chunkSize int32) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
+	// Inline content is always written whole, so an offset into it cannot be honoured.
+	if offset, err := requestOffset(r); err != nil {
+		return nil, nil, err
+	} else if offset > 0 {
+		return nil, nil, errors.New(constants.ErrMsgOffsetWriteInline)
+	}
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer bufPool.Put(buf)
+	if _, err := buf.ReadFrom(io.LimitReader(body, saveInsideMaxBytes+1)); err != nil {
+		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	if buf.Len() > saveInsideMaxBytes {
+		return nil, nil, fmt.Errorf("%s: over %d bytes", constants.ErrMsgSaveInsideTooLarge, saveInsideMaxBytes)
+	}
+	md5bytes = util.Md5(buf.Bytes())
+	if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
+		return nil, nil, errors.New(constants.ErrMsgBadDigest)
+	}
+	filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
+	return
+}
+
+// requestOffset parses ?offset, which when present must be a non-negative integer.
+func requestOffset(r *http.Request) (int64, error) {
+	query := r.URL.Query()
+	if !query.Has("offset") {
+		return 0, nil
+	}
+	offset := query.Get("offset")
+	n, err := strconv.ParseInt(offset, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: '%s'", constants.ErrMsgInvalidOffset, offset)
+	}
+	return n, nil
 }
 
 func isAppend(r *http.Request) bool {

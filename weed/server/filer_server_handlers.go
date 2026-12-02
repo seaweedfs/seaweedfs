@@ -148,13 +148,12 @@ const (
 // -maxMB, as requestChunkSize resolves it, and the filer default when neither is
 // positive, so the charge never collapses to 0.
 //
-// A POST stored inside the filer entry (?saveInside=true, or under /etc) is
-// read into memory whole (doPostAutoChunk), so with a limit set it is charged
+// A POST or PUT stored inside the filer entry (?saveInside=true, or under /etc)
+// is read into memory whole (saveInsideEntry), so with a limit set it is charged
 // its whole declared length, at most the whole budget, and an unknown length is
 // charged the whole budget: it then runs only on an idle filer, the one place a
-// body of any size can be buffered without overshooting. A PUT there still goes
-// through the chunk loop and is charged by chunks. With no limit the charge
-// only feeds the gauge, so the chunk-based one is kept.
+// body of any size can be buffered without overshooting. With no limit the
+// charge only feeds the gauge, so the chunk-based one is kept.
 func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 	limit := fs.option.ConcurrentUploadLimit
 	query := r.URL.Query()
@@ -163,7 +162,7 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 		chunk = filerDefaultChunkSizeMB << 20
 	}
 	chunk = min(chunk, filerMaxChunkSizeMB<<20)
-	if limit > 0 && r.Method == http.MethodPost && (query.Get("saveInside") == "true" || strings.HasPrefix(r.URL.Path, "/etc")) {
+	if limit > 0 && (r.Method == http.MethodPost || r.Method == http.MethodPut) && (query.Get("saveInside") == "true" || util.IsEqualOrUnder(r.URL.Path, filer.DirectoryEtcRoot)) {
 		if r.ContentLength >= 0 {
 			return min(r.ContentLength, limit)
 		}
