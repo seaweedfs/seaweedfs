@@ -41,7 +41,6 @@ type walAdmission struct {
 	active      *walAdmissionTicket // an admitted append cannot be preempted
 	nextOrder   uint64
 	headVersion uint64
-	changed     chan struct{}
 	sem         chan struct{} // counting semaphore for concurrent appenders
 	walUsed     func() float64
 	notifyFn    func() // wakes flusher
