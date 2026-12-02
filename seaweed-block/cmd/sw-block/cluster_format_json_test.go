@@ -120,8 +120,25 @@ func TestClusterFinalizeFormatBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("a malformed command sent %d finalize RPCs", calls)
 	}
-	var out, errOut bytes.Buffer
-	if code := run([]string{"cluster", "finalize-format", "--bogus", "--json", "--json=false"}, &out, &errOut); code != 1 || out.Len() != 0 {
-		t.Fatalf("--json=false last: exit %d, stdout %q; want no JSON", code, out.String())
+	// The mode is the arguments' last --json, whatever a partial parse saw.
+	for _, tc := range []struct {
+		args []string
+		json bool
+	}{
+		{[]string{"cluster", "finalize-format", "--bogus", "--json", "--json=false"}, false},
+		{[]string{"cluster", "finalize-format", "--json", "--bogus", "--json=false"}, false},
+		{[]string{"cluster", "finalize-format", "--json=false", "--bogus", "--json"}, true},
+		{[]string{"cluster", "finalize-format", "--json=false", "--json", "--bogus"}, true},
+	} {
+		var out, errOut bytes.Buffer
+		code := run(tc.args, &out, &errOut)
+		var a finalizeAnswer
+		gotJSON := json.Unmarshal(out.Bytes(), &a) == nil && a.Result == "failed"
+		if code != 1 || gotJSON != tc.json || (!tc.json && out.Len() != 0) {
+			t.Fatalf("%v: exit %d, stdout %q; want JSON %v", tc.args, code, out.String(), tc.json)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("a malformed command sent %d finalize RPCs", calls)
 	}
 }

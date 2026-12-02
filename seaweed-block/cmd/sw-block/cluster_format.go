@@ -80,10 +80,12 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	master := fs.String("master", "", "blockmaster gRPC address (required)")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the master's answer")
-	jsonOut := fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, format_level, message")
-	// The mode is read before parsing, so a bad option in any position still
-	// answers in JSON when --json was asked for.
-	*jsonOut = jsonRequested(args)
+	// The flag is declared for parsing and help only: the mode comes from the
+	// arguments as a whole, read before parsing, so a bad option in any
+	// position cannot leave it half-parsed.
+	fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, format_level, message")
+	jsonMode := jsonRequested(args)
+	jsonOut := &jsonMode
 	answer := finalizeAnswer{Hosts: []finalizeHost{}}
 	defer func() {
 		if *jsonOut {

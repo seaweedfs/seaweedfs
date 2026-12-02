@@ -135,6 +135,19 @@ func TestWorkspaceCleanMoveBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
 	if code != wsExitRefusedLocally || json.Unmarshal([]byte(out), &a) != nil || a.Issued || a.Code != "InvalidArgument" || *dials != 0 || f.total() != 0 {
 		t.Fatalf("exit=%d out=%q answer=%+v dials=%d calls=%d", code, out, a, *dials, f.total())
 	}
+	// The mode is the arguments' last --json, whatever a partial parse saw.
+	for _, tc := range []struct {
+		extra []string
+		json  bool
+	}{
+		{[]string{"--json", "--bogus", "--json=false"}, false},
+		{[]string{"--json=false", "--bogus", "--json"}, true},
+	} {
+		code, out, _ := runCLI(append([]string{"ops", "workspace", "move"}, append(tc.extra, cleanMoveArgs(addr)[3:]...)...))
+		if code != wsExitRefusedLocally || (out != "") != tc.json || *dials != 0 || f.total() != 0 {
+			t.Fatalf("%v: exit=%d out=%q want JSON %v; dials=%d calls=%d", tc.extra, code, out, tc.json, *dials, f.total())
+		}
+	}
 }
 
 // force-move --json carries the master's typed reason from the refusal's
