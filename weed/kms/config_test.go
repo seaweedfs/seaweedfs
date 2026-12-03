@@ -178,6 +178,36 @@ func TestUnlistedDefaultProviderKeepsThePreviousProviders(t *testing.T) {
 	}
 }
 
+func TestDefaultProviderThatFailsKeepsTheGlobalProviderOpen(t *testing.T) {
+	RegisterProvider("failing-default-test", func(c util.Configuration) (KMSProvider, error) {
+		if c.GetBool("fail") {
+			return nil, errors.New("bad configuration")
+		}
+		return newCloseTracker(), nil
+	})
+	provider := func(fail bool) map[string]interface{} {
+		return map[string]interface{}{"type": "failing-default-test", "fail": fail, "cache_enabled": false}
+	}
+	defer SetGlobalKMSProvider(nil)
+	defer GetKMSManager().RemoveKMSProvider("failing-a")
+	defer GetKMSManager().RemoveKMSProvider("failing-b")
+
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"providers": map[string]interface{}{"failing-b": provider(false)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous := GetGlobalKMS().(*closeTracker)
+	if err := LoadKMSFromConfig(map[string]interface{}{
+		"providers": map[string]interface{}{"failing-a": provider(true), "failing-b": provider(false)},
+	}); err == nil {
+		t.Fatal("a load whose default provider fails succeeded")
+	}
+	if GetGlobalKMS() != previous || previous.closed {
+		t.Fatal("a load whose default provider fails left S3 on a closed provider")
+	}
+}
+
 func TestViperConfigMatchesMixedCaseProviderNames(t *testing.T) {
 	RegisterProvider("case-test", func(util.Configuration) (KMSProvider, error) {
 		return newCountingKMSProvider(), nil
