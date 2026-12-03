@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateRetention(t *testing.T) {
@@ -1291,5 +1292,52 @@ func TestRoutedDeleteOfLockedDeleteMarkerSkipsWormGuard(t *testing.T) {
 	}
 	if cond := f.txns[0].GetCondition(); cond != nil {
 		t.Fatalf("delete marker removal must not carry WORM guards, got %+v", cond)
+	}
+}
+
+func TestPutDirectoryMarkerOverLockedMarkerFailsClosedOnLookupError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		absent    bool
+		lookupErr error
+		want      int
+	}{
+		{name: "absent", absent: true, want: http.StatusOK},
+		{name: "locked", want: http.StatusForbidden},
+		{name: "lookup error", lookupErr: status.Error(codes.Unavailable, "filer unavailable"), want: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer, _ := newHeaderTestServer(t, s3_constants.VersioningEnabled)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			if !tc.absent {
+				filer.entries["/buckets/b/dir"] = &filer_pb.Entry{
+					Name:        "dir",
+					IsDirectory: true,
+					Content:     []byte("locked"),
+					Attributes:  &filer_pb.FuseAttributes{},
+					Extended:    map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)},
+				}
+			}
+			filer.lookupErr, filer.lookupFailKey = tc.lookupErr, "/buckets/b/dir"
+
+			req, probe := newHeaderTestRequest("/b/dir/", "dir/", "replaced", "Content-Type", "text/plain")
+			s3a.PutObjectHandler(probe, req)
+
+			require.Equal(t, tc.want, probe.Code, probe.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			entry := filer.entries["/buckets/b/dir"]
+			require.NotNil(t, entry)
+			if tc.absent {
+				require.Equal(t, "replaced", string(entry.Content))
+				return
+			}
+			require.Equal(t, "locked", string(entry.Content))
+			require.Equal(t, s3_constants.LegalHoldOn, string(entry.Extended[s3_constants.ExtLegalHoldKey]))
+		})
 	}
 }
