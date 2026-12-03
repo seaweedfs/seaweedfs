@@ -86,6 +86,14 @@ class PortTests(unittest.TestCase):
             control_head = git("rev-parse", "HEAD").decode().strip()
             self.assertIn(b".github/workflows/block-test.yml\0", run("post-merge-review-changed.sh", docs, control_head))
             self.assertTrue(run("docs-only-scope.sh", base, control_head).startswith(b"run "))
+            checker = root / ".github/block/scripts/public-text-check.sh"
+            checker.parent.mkdir(parents=True)
+            checker.write_text("pattern='disk" + "station'\n")
+            git("add", ".github"); git("commit", "-m", "checker pattern")
+            pattern_head = git("rev-parse", "HEAD").decode().strip()
+            title, body = root / "title.txt", root / "body.txt"
+            title.write_text("CI scope"); body.write_text("Checker patterns")
+            self.assertEqual(run("public-text-check.sh", control_head, pattern_head, str(title), str(body)), b"public-text: clean\n")
 
 
     def test_safe_merge_refuses_wrong_head_base_and_incomplete_jobs(self):

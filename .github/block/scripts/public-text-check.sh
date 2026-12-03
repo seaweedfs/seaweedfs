@@ -32,7 +32,7 @@ report() { # report WHERE < matching lines
 git diff --relative --no-color --no-renames -U0 "$mb" "$head" -- . \
   ':(exclude).github/scripts/public-text-check.sh' ':(exclude).github/scripts/public-text-check-test.sh'
 if [ -n "$(git rev-parse --show-prefix)" ]; then
-  git -C "$(git rev-parse --show-toplevel)" diff --no-color --no-renames -U0 "$mb" "$head" -- '.github/workflows/block-*.yml' '.github/dockerfiles/block-*.Dockerfile' '.github/block/**'
+  git -C "$(git rev-parse --show-toplevel)" diff --no-color --no-renames -U0 "$mb" "$head" -- '.github/workflows/block-*.yml' '.github/dockerfiles/block-*.Dockerfile' '.github/block/**' ':(exclude).github/block/scripts/public-text-check.sh'
 fi
 } |
   awk '
