@@ -188,13 +188,11 @@ func InitializeGlobalKMS(config *KMSConfig) error {
 // GetGlobalKMS returns the global KMS provider
 func GetGlobalKMS() KMSProvider {
 	globalKMSMutex.RLock()
-	provider, manager := globalKMSProvider, globalKMSManager
-	globalKMSMutex.RUnlock()
-
-	if provider != nil || manager == nil {
-		return provider
+	defer globalKMSMutex.RUnlock()
+	if globalKMSProvider != nil || globalKMSManager == nil {
+		return globalKMSProvider
 	}
-	return manager.defaultProvider()
+	return globalKMSManager.defaultProvider()
 }
 
 func (km *KMSManager) defaultProvider() KMSProvider {
