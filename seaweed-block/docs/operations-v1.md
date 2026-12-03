@@ -459,7 +459,7 @@ Verify the PVC and generated workload are gone:
 
 ```bash
 kubectl -n default get pvc sw-block-demo-pvc
-kubectl -n default get deploy -l app=sw-blockvolume
+kubectl -n kube-system get deploy -l app=sw-blockvolume
 sudo iscsiadm -m session
 ```
 
@@ -467,7 +467,7 @@ Expected output:
 
 ```text
 Error from server (NotFound): persistentvolumeclaims "sw-block-demo-pvc" not found
-No resources found in default namespace.
+No resources found in kube-system namespace.
 iscsiadm: No active sessions.
 ```
 
@@ -814,7 +814,7 @@ Then verify the retry boundary:
 
 ```bash
 kubectl -n default get pvc sw-block-demo-pvc
-kubectl -n default get deploy -l app=sw-blockvolume
+kubectl -n kube-system get deploy -l app=sw-blockvolume
 sudo iscsiadm -m session
 ```
 
@@ -822,7 +822,7 @@ Expected:
 
 ```text
 Error from server (NotFound): persistentvolumeclaims "sw-block-demo-pvc" not found
-No resources found in default namespace.
+No resources found in kube-system namespace.
 iscsiadm: No active sessions.
 ```
 
