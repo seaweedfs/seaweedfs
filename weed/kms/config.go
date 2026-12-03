@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,11 @@ func (c *configAdapter) value(key string) (interface{}, bool) {
 		return nil, false
 	}
 	return c.config[match], true
+}
+
+func (c *configAdapter) Get(key string) interface{} {
+	val, _ := c.value(key)
+	return val
 }
 
 // typed reads key as a T. TOML decodes integers as int64 and JSON as float64, so a whole
@@ -356,7 +362,7 @@ func (km *KMSManager) GetKMSProviderByName(name string) (KMSProvider, error) {
 	return provider, nil
 }
 
-// ListKMSProviders returns all configured KMS provider names
+// ListKMSProviders returns all configured KMS provider names in name order
 func (km *KMSManager) ListKMSProviders() []string {
 	km.mu.RLock()
 	defer km.mu.RUnlock()
@@ -365,6 +371,7 @@ func (km *KMSManager) ListKMSProviders() []string {
 	for name := range km.providers {
 		names = append(names, name)
 	}
+	sort.Strings(names)
 
 	return names
 }

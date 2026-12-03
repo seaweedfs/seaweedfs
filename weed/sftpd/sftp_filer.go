@@ -127,7 +127,12 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	case "Rmdir":
 		return fs.removeDir(absPath)
 	case "Setstat":
-		return fs.setFileStatWithRequest(absPath, r)
+		if w := fs.openUpload(absPath); w != nil {
+			if handled, err := w.setStat(r.AttrFlags(), r.Attributes()); handled {
+				return err
+			}
+		}
+		return fs.setFileStat(absPath, r.AttrFlags(), r.Attributes())
 	default:
 		return fmt.Errorf("unsupported: %s", r.Method)
 	}
@@ -162,7 +167,7 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	if err := fs.requireParentDir(absPath); err != nil {
 		return nil, err
 	}
-	if err := fs.checkWritable(absPath); err != nil {
+	if _, err := fs.checkWritable(absPath); err != nil {
 		return nil, err
 	}
 	// Create a temporary file to buffer writes
@@ -179,8 +184,8 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		}
 	}
 
-	return &SeaweedSftpFileWriter{
-		fs:          *fs,
+	w := &SeaweedSftpFileWriter{
+		fs:          fs,
 		req:         r,
 		absPath:     absPath,
 		tmpFile:     tmpFile,
@@ -188,23 +193,26 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		uid:         fs.user.Uid,
 		gid:         fs.user.Gid,
 		offset:      0,
-	}, nil
+	}
+	fs.trackUpload(w)
+	return w, nil
 }
 
 // checkWritable refuses an upload onto a directory, which the filer would
-// redirect to a child, or onto a protected entry.
-func (fs *SftpServer) checkWritable(absPath string) error {
+// redirect to a child, or onto a protected entry. It returns the existing
+// file, or nil when there is none.
+func (fs *SftpServer) checkWritable(absPath string) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(absPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if entry.IsDirectory {
-		return fmt.Errorf("%s is a directory", absPath)
+		return nil, fmt.Errorf("%s is a directory", absPath)
 	}
-	return fs.checkEntryProtected(absPath, entry)
+	return entry, fs.checkEntryProtected(absPath, entry)
 }
 
 func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) error {
@@ -457,7 +465,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	return nil
 }
 
-func (fs *SftpServer) setFileStatWithRequest(absPath string, r *sftp.Request) error {
+func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
 	if err := fs.checkFilePermission(absPath, "write"); err != nil {
 		return err
 	}
@@ -469,25 +477,29 @@ func (fs *SftpServer) setFileStatWithRequest(absPath string, r *sftp.Request) er
 		return err
 	}
 	dir, _ := util.FullPath(absPath).DirAndName()
-	// apply attrs
-	if r.AttrFlags().Permissions {
-		entry.Attributes.FileMode = uint32(r.Attributes().FileMode())
+	applyFileStat(entry, flags, attrs)
+	return fs.updateEntry(dir, entry)
+}
+
+func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) {
+	if flags.Permissions {
+		entry.Attributes.FileMode = uint32(attrs.FileMode())
 	}
-	if r.AttrFlags().UidGid {
-		entry.Attributes.Uid = uint32(r.Attributes().UID)
-		entry.Attributes.Gid = uint32(r.Attributes().GID)
+	if flags.UidGid {
+		entry.Attributes.Uid = uint32(attrs.UID)
+		entry.Attributes.Gid = uint32(attrs.GID)
 	}
-	if r.AttrFlags().Acmodtime {
-		entry.Attributes.Mtime = int64(r.Attributes().Mtime)
+	if flags.Acmodtime {
+		entry.Attributes.Mtime = int64(attrs.Mtime)
+		entry.Attributes.MtimeNs = 0
 	}
-	if r.AttrFlags().Size {
-		if size := uint64(r.Attributes().Size); size != entry.Attributes.FileSize {
+	if flags.Size {
+		if size := uint64(attrs.Size); size != entry.Attributes.FileSize {
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
 			entry.Attributes.Md5 = nil
 		}
 	}
-	return fs.updateEntry(dir, entry)
 }
 
 // ==================== Directory Operations ====================
@@ -647,10 +659,13 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 	return nil
 }
 
-func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User) error {
+// putFile uploads the file, then sets the owner to user and applies stats,
+// the attributes a client set while the upload buffered.
+func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User, mode os.FileMode, stats []fileStat) error {
 	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
-	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath}).String()
+	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}}
+	uploadUrl := (&url.URL{Scheme: "http", Host: fs.filerAddr.ToHttpAddress(), Path: filepath, RawQuery: query.Encode()}).String()
 	// Let the global HTTP client normalize the scheme to https:// when TLS is configured
 	normalizedUrl, err := util_http.NormalizeUrl(uploadUrl)
 	if err != nil {
@@ -702,8 +717,7 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 	if result.Error != "" {
 		return fmt.Errorf("filer error: %s", result.Error)
 	}
-	// Update file ownership using the same pattern as other functions
-	if user != nil {
+	if user != nil || len(stats) > 0 {
 		err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			// Look up the file to get its current entry
 			lookupResp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
@@ -718,10 +732,14 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 				return fmt.Errorf("file not found after upload: %s/%s", dir, filename)
 			}
 
-			// Update the entry with new uid/gid
 			entry := lookupResp.Entry
-			entry.Attributes.Uid = user.Uid
-			entry.Attributes.Gid = user.Gid
+			if user != nil {
+				entry.Attributes.Uid = user.Uid
+				entry.Attributes.Gid = user.Gid
+			}
+			for _, st := range stats {
+				applyFileStat(entry, st.flags, st.attrs)
+			}
 
 			// Update the entry in the filer
 			_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
@@ -731,6 +749,9 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 			return err
 		})
 
+		if err != nil && len(stats) > 0 {
+			return fmt.Errorf("set attributes of %s: %w", filepath, err)
+		}
 		if err != nil {
 			// Log the error but don't fail the whole operation
 			glog.Errorf("Failed to update file ownership for %s: %v", filepath, err)

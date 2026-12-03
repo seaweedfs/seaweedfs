@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,6 +162,14 @@ type Topology struct {
 	// (VolumeMarkReadonly/VolumeMarkWritable). nil keeps quarantine at the
 	// layout level only.
 	QuarantineVolumeFn func(dn *DataNode, vid needle.VolumeId, readOnly bool) error
+
+	// fileIdCeiling is the end of the file ids recorded through raft as
+	// handed out, and ownFileIdCeiling the one this master recorded last,
+	// under fileIdCeilingBy: another master can record the same value.
+	fileIdCeiling     atomic.Uint64
+	ownFileIdCeiling  atomic.Uint64
+	fileIdCeilingBy   string
+	fileIdCeilingLock sync.Mutex
 }
 
 type quarantinedVolume struct {
@@ -355,6 +364,7 @@ func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, puls
 	t.replicationAsMin = replicationAsMin
 
 	t.Sequence = seq
+	t.fileIdCeilingBy = strconv.FormatUint(rand.Uint64(), 36)
 
 	t.chanFullVolumes = make(chan storage.VolumeInfo)
 	t.chanCrowdedVolumes = make(chan storage.VolumeInfo)
@@ -721,6 +731,10 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if volumeLocationList == nil || volumeLocationList.Length() == 0 {
 		return "", 0, nil, shouldGrow, fmt.Errorf("%s available for collection:%s replication:%s ttl:%s", NoWritableVolumes, option.Collection, option.ReplicaPlacement.String(), option.Ttl.String())
 	}
+	nextFileId, err := t.nextFileId(requestedCount)
+	if err != nil {
+		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
+	}
 	// Track estimated assigned bytes to spread load between heartbeats. A flat
 	// fallback overcharges a small-file workload enough to mark near-empty
 	// volumes full, so prefer the volume's own average.
@@ -736,9 +750,109 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if volumeLayout.RecordAssign(vid, int64(pendingBytes)) {
 		volumeLayout.AdjustActiveVolumeCountForFull(vid)
 	}
-	nextFileId := t.Sequence.NextFileId(requestedCount)
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
 	return fileId, count, volumeLocationList, shouldGrow, nil
+}
+
+// fileIdCeilingStep is how many file ids are recorded as handed out at a time,
+// and so the most a change of master leaves unused.
+const fileIdCeilingStep = 1 << 20
+
+// nextFileId returns the first of count file ids to hand out.
+//
+// The sequence lives in memory, and a master that takes over learns from the
+// volume servers only the largest needle id written. The ids of uploads that
+// have not landed are above it: counting on from there hands them out a second
+// time, to an upload that then shares a needle id with another. So a master
+// records through raft how far it may hand ids out before it does, and every
+// master moves its sequence past what another one recorded.
+//
+// An id is handed out only when it was drawn under a ceiling this master
+// recorded itself. Recording one applies whatever the masters before it
+// recorded first, so an id drawn after that is past all of theirs; one drawn
+// before is not, and is dropped.
+func (t *Topology) nextFileId(count uint64) (uint64, error) {
+	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+		// ids made from the clock are not handed out twice
+		return t.Sequence.NextFileId(count), nil
+	}
+	if count > math.MaxUint32 {
+		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
+	}
+	for {
+		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
+		id := t.Sequence.NextFileId(count)
+		if id > math.MaxUint64-2*count-fileIdCeilingStep {
+			return 0, fmt.Errorf("file ids are used up at %d", id)
+		}
+		if own != 0 && own == ceiling && id+count <= ceiling {
+			return id, nil
+		}
+		// past the dropped draw and the next one, however large count is
+		if err := t.recordFileIdCeiling(ceiling, id+2*count+fileIdCeilingStep); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// recordFileIdCeiling records through raft that the file ids below ceiling may
+// be in use, unless the recorded ceiling is no longer the one the caller saw:
+// another assignment or another master moved it meanwhile, and the caller
+// draws again to see where it stands.
+func (t *Topology) recordFileIdCeiling(seen, ceiling uint64) error {
+	t.fileIdCeilingLock.Lock()
+	defer t.fileIdCeilingLock.Unlock()
+	if t.fileIdCeiling.Load() != seen {
+		return nil
+	}
+
+	command := NewMaxVolumeIdCommand(t.GetMaxVolumeId(), t.GetTopologyId())
+	command.FileIdCeiling = ceiling
+	command.FileIdCeilingBy = t.fileIdCeilingBy
+	t.ownFileIdCeiling.Store(ceiling)
+
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	var err error
+	if t.RaftServer != nil {
+		_, err = t.RaftServer.Do(command)
+	} else if t.HashicorpRaft != nil {
+		var b []byte
+		if b, err = json.Marshal(command); err == nil {
+			err = t.HashicorpRaft.Apply(b, time.Second).Error()
+		}
+	}
+	if err != nil {
+		t.ownFileIdCeiling.Store(0)
+		return err
+	}
+	t.RaiseFileIdCeiling(ceiling, t.fileIdCeilingBy)
+	return nil
+}
+
+// RaiseFileIdCeiling applies a ceiling recorded through raft: no master hands
+// out a file id at or past it without recording a higher one first. A master
+// that did not record it itself, or did before it restarted, moves its
+// sequence up to it, which is where it goes on from when it takes over.
+func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
+	if ceiling == 0 {
+		return
+	}
+	// before the ceiling is published, so no draw under it comes from below
+	if by == "" || by != t.fileIdCeilingBy || t.ownFileIdCeiling.Load() != ceiling {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	for {
+		recorded := t.fileIdCeiling.Load()
+		if ceiling <= recorded || t.fileIdCeiling.CompareAndSwap(recorded, ceiling) {
+			break
+		}
+	}
+}
+
+// FileIdCeiling returns the end of the file ids recorded as handed out.
+func (t *Topology) FileIdCeiling() uint64 {
+	return t.fileIdCeiling.Load()
 }
 
 func (t *Topology) GetVolumeLayout(collectionName string, rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType) *VolumeLayout {

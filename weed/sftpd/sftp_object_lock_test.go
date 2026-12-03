@@ -37,6 +37,7 @@ type lockTestFiler struct {
 	volume  string
 
 	lastUpdate *filer_pb.UpdateEntryRequest
+	updateErr  error
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -228,6 +229,9 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 func (f *lockTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
 	f.updates++
 	f.lastUpdate = req
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -250,14 +254,14 @@ func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
 			}
 			t.Fatalf("overwrite of %s: got %v, want os.ErrPermission", p, err)
 		}
-		if err := fs.setFileStatWithRequest("/buckets"+p, sftp.NewRequest("Setstat", p)); !errors.Is(err, os.ErrPermission) {
+		if err := fs.setFileStat("/buckets"+p, sftp.FileAttrFlags{}, &sftp.FileStat{}); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("setstat of %s: got %v, want os.ErrPermission", p, err)
 		}
 	}
 	if fake.updates != 0 {
 		t.Fatalf("setstat of a protected entry reached the filer")
 	}
-	if err := fs.setFileStatWithRequest("/buckets/b/unlocked", sftp.NewRequest("Setstat", "/b/unlocked")); err != nil {
+	if err := fs.setFileStat("/buckets/b/unlocked", sftp.FileAttrFlags{}, &sftp.FileStat{}); err != nil {
 		t.Fatalf("setstat of an unprotected entry: %v", err)
 	}
 	if _, ok := fake.lastUpdate.ExpectedExtended[s3_constants.ExtLegalHoldKey]; !ok {
@@ -423,7 +427,7 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		fs.bucketsDir = bucketsDir
 		for _, tt := range tests {
 			gotHeader = nil
-			if err := fs.putFile(tt.path, strings.NewReader("data"), nil); err != nil {
+			if err := fs.putFile(tt.path, strings.NewReader("data"), nil, 0644, nil); err != nil {
 				t.Fatalf("putFile %s: %v", tt.path, err)
 			}
 			mode := gotHeader[s3_constants.ExtObjectLockModeKey]
