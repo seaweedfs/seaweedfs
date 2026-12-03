@@ -222,6 +222,8 @@ type ambiguousPutFiler struct {
 	supersede  *filer_pb.Entry
 	txnErr     error
 	txnNoApply bool
+	// txnResp, when set, is the transaction's answer and nothing is applied.
+	txnResp *filer_pb.ObjectTransactionResponse
 	// beforeCreate runs inside CreateEntry's lock, before the condition is
 	// evaluated, letting a test land a racing write at the worst moment.
 	// beforeLookup runs inside LookupDirectoryEntry, letting a test delete a
@@ -338,6 +340,9 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 	f.txnCount++
 	if f.txnCheck != nil {
 		f.txnCheck(req)
+	}
+	if f.txnResp != nil {
+		return f.txnResp, nil
 	}
 	key := req.LockKey
 	if req.ConditionKey != "" {
@@ -1119,6 +1124,42 @@ func TestPutToFilerRoutedAmbiguousEmptyPutForeignWriteId(t *testing.T) {
 	}
 	if got := filerImpl.entries["/buckets/b/o"]; string(got.GetExtended()[s3_constants.SeaweedFSWriteId]) != "another-write" {
 		t.Fatalf("the older object's entry was replaced: %+v", got)
+	}
+}
+
+// A routed PUT whose name the filer refuses stored nothing, so it answers
+// KeyTooLongError whatever the body's size, and the uploaded chunks are freed.
+func TestPutToFilerRoutedNameTooLong(t *testing.T) {
+	for _, body := range []string{"", "hello world"} {
+		t.Run(fmt.Sprintf("%d-byte body", len(body)), func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			firstMutation := int32(0)
+			filerImpl := &ambiguousPutFiler{
+				volume:  volume,
+				entries: map[string]*filer_pb.Entry{},
+				txnResp: &filer_pb.ObjectTransactionResponse{
+					Error:          "mutation 0: entry name too long",
+					ErrorCode:      filer_pb.FilerError_ENTRY_NAME_TOO_LONG,
+					FailedMutation: &firstMutation,
+				},
+			}
+			filerAddr := startFakeFiler(t, filerImpl)
+			s3a := newPutTestServer(t, filerAddr)
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader(body), "b", "o", 1, 0, nil, false, "")
+			if code != s3err.ErrKeyTooLongError {
+				t.Fatalf("putToFiler returned %v, want KeyTooLongError", code)
+			}
+			if filerImpl.txnCount != 1 || filerImpl.stores != 0 {
+				t.Fatalf("refused PUT was retried: %d transactions, %d creates", filerImpl.txnCount, filerImpl.stores)
+			}
+			if body != "" && len(volume.deleted()) == 0 {
+				t.Fatal("the refused PUT's chunks were not deleted")
+			}
+		})
 	}
 }
 
