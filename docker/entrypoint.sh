@@ -6,17 +6,22 @@
 # processes would still get this mode's fips140 and refuse to start.
 # WEED_FIPS_MODE_DEFAULT is the mode when nothing else sets one; set it empty
 # to leave every process in its own default (fips140=off for Go, off for Rust).
-# A fips140 the caller puts in GODEBUG picks the mode too, for the Rust
-# binaries as well, unless WEED_FIPS_MODE is set; a Go process refuses to start
-# when its fips140 differs from WEED_FIPS_MODE or fips.mode.
+# A fips140 the caller puts in GODEBUG still picks the mode, for the Rust
+# binaries as well, unless WEED_FIPS_MODE is set, but is deprecated and warns;
+# a Go process refuses to start when its fips140 differs from WEED_FIPS_MODE or
+# fips.mode.
 # Transparent huge pages are a host-wide setting this image cannot change; to
 # turn them off for this process only, append GODEBUG=disablethp=1.
 export WEED_FIPS_MODE_DEFAULT="${WEED_FIPS_MODE_DEFAULT-on}"
-case "$(printf '%s\n' "$GODEBUG" | tr ',' '\n' | sed -n 's/^fips140=/=/p' | tail -n 1)" in
+godebug_fips140="$(printf '%s\n' "$GODEBUG" | tr ',' '\n' | sed -n 's/^fips140=/=/p' | tail -n 1)"
+case "$godebug_fips140" in
   =off | =) WEED_FIPS_MODE_DEFAULT=off ;;
   =on | =debug) WEED_FIPS_MODE_DEFAULT=on ;;
   =only) WEED_FIPS_MODE_DEFAULT=strict ;;
 esac
+if [ -n "$godebug_fips140" ] && [ -z "$WEED_FIPS_MODE" ]; then
+  echo "Warning: choosing the FIPS mode with GODEBUG=fips140 is deprecated; set WEED_FIPS_MODE=off, on or strict, which also covers the Rust binaries when they start without this entrypoint." >&2
+fi
 case "${WEED_FIPS_MODE:-$WEED_FIPS_MODE_DEFAULT}" in
   off) fips140=off ;;
   on) fips140=on ;;
