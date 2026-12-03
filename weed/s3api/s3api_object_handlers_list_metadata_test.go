@@ -1,0 +1,242 @@
+package s3api
+
+import (
+	"encoding/xml"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// minioStringMap decodes <UserMetadata> the way minio-go's StringMap does:
+// one key per child element, named after it.
+type minioStringMap map[string]string
+
+func (m *minioStringMap) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
+	*m = minioStringMap{}
+	for {
+		var e struct {
+			XMLName xml.Name
+			Value   string `xml:",chardata"`
+		}
+		err := d.Decode(&e)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		(*m)[e.XMLName.Local] = e.Value
+	}
+}
+
+type listMetadataTestPage struct {
+	XMLName  xml.Name `xml:"ListBucketResult"`
+	Contents []struct {
+		Key          string          `xml:"Key"`
+		Size         int64           `xml:"Size"`
+		UserMetadata *minioStringMap `xml:"UserMetadata"`
+	} `xml:"Contents"`
+}
+
+func metadataTestTree() map[string][]*filer_pb.Entry {
+	symlink := uint32(os.ModeSymlink | 0o777)
+	dir := &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o755)}
+	return map[string][]*filer_pb.Entry{
+		"/buckets/test": {
+			{Name: "a", IsDirectory: true, Attributes: dir},
+			{Name: "b", IsDirectory: true, Attributes: dir},
+		},
+		"/buckets/test/a": {
+			// Uploaded with a type and user metadata; the internal and xattr
+			// fields must not show, nor one no XML element can be named after.
+			{Name: "doc.txt", Attributes: &filer_pb.FuseAttributes{FileSize: 5, Mime: "text/plain", FileMode: 0o644},
+				Content: []byte("hello"),
+				Extended: map[string][]byte{
+					"X-Amz-Meta-Owner":          []byte("alice"),
+					"x-amz-meta-legacy":         []byte("v1"),
+					"X-Seaweedfs-Internal-Note": []byte("secret"),
+					"xattr-user.comment":        []byte("hidden"),
+					"X-Amz-Meta-A+b":            []byte("no element name"),
+				}},
+			// A symlink made through a mount: no data, no stored type.
+			{Name: "models", Attributes: &filer_pb.FuseAttributes{FileMode: symlink, SymlinkTarget: "/data/models/base"}},
+		},
+		"/buckets/test/b": { // in name order, as the filer lists
+			// No stored type: the name decides, as for HEAD.
+			{Name: "conf.json", Attributes: &filer_pb.FuseAttributes{FileSize: 2, FileMode: 0o644}, Content: []byte("{}")},
+			{Name: "link", Attributes: &filer_pb.FuseAttributes{FileMode: symlink, SymlinkTarget: "../数据/a b"}},
+		},
+	}
+}
+
+func metadataTestServer(t *testing.T, tree map[string][]*filer_pb.Entry) *S3ApiServer {
+	t.Helper()
+	filer := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+	return s3a
+}
+
+// listV2 runs ListObjectsV2Handler as identity; fromStore picks the recursive
+// store read for a listing without a delimiter, otherwise the directory walk.
+func listV2(t *testing.T, s3a *S3ApiServer, identity *Identity, fromStore bool, query url.Values) (string, listMetadataTestPage) {
+	t.Helper()
+	if !fromStore {
+		s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+		defer s3a.recursiveListDeclined.Delete("test")
+	}
+	query.Set("list-type", "2")
+	r := httptest.NewRequest(http.MethodGet, "/test?"+query.Encode(), nil)
+	r = mux.SetURLVars(r, map[string]string{"bucket": "test"})
+	if identity != nil {
+		r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+	}
+	w := httptest.NewRecorder()
+	s3a.ListObjectsV2Handler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var page listMetadataTestPage
+	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &page))
+	return w.Body.String(), page
+}
+
+func metadataByKey(page listMetadataTestPage) map[string]minioStringMap {
+	got := map[string]minioStringMap{}
+	for _, c := range page.Contents {
+		got[c.Key] = nil
+		if c.UserMetadata != nil {
+			got[c.Key] = *c.UserMetadata
+		}
+	}
+	return got
+}
+
+func TestListObjectsV2MetadataLikeMinIO(t *testing.T) {
+	s3a := metadataTestServer(t, metadataTestTree())
+	for _, fromStore := range []bool{true, false} {
+		body, page := listV2(t, s3a, nil, fromStore, url.Values{"metadata": {"true"}})
+		assert.Equal(t, map[string]minioStringMap{
+			"a/doc.txt":   {"content-type": "text/plain", "X-Amz-Meta-Owner": "alice", "X-Amz-Meta-Legacy": "v1"},
+			"a/models":    {"content-type": "inode/symlink", "X-Amz-Meta-Seaweedfs-Symlink-Target": "/data/models/base"},
+			"b/link":      {"content-type": "inode/symlink", "X-Amz-Meta-Seaweedfs-Symlink-Target": "../%E6%95%B0%E6%8D%AE/a%20b"},
+			"b/conf.json": {"content-type": "application/json"},
+		}, metadataByKey(page), "fromStore=%v", fromStore)
+		assert.NotContains(t, body, "secret")
+		assert.NotContains(t, body, "hidden")
+		assert.NotContains(t, body, "no element name")
+		assert.Contains(t, body, "<UserMetadata><content-type>inode/symlink</content-type>"+
+			"<X-Amz-Meta-Seaweedfs-Symlink-Target>/data/models/base</X-Amz-Meta-Seaweedfs-Symlink-Target></UserMetadata>")
+	}
+}
+
+// A listed object's metadata is what HEAD sends for it.
+func TestListObjectsV2MetadataMatchesHead(t *testing.T) {
+	s3a := metadataTestServer(t, metadataTestTree())
+	tree := metadataTestTree()
+	for _, dir := range []string{"/buckets/test/a", "/buckets/test/b"} {
+		for _, entry := range tree[dir] {
+			w := httptest.NewRecorder()
+			s3a.setResponseHeaders(w, httptest.NewRequest(http.MethodHead, "/test/x", nil), entry, 0)
+			head := map[string]string{"content-type": w.Header().Get("Content-Type")}
+			for k, v := range w.Header() {
+				if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") {
+					head[http.CanonicalHeaderKey(k)] = v[0]
+				}
+			}
+			delete(head, "X-Amz-Meta-A+b") // no XML element can be named so
+			listed := map[string]string{}
+			for _, item := range listUserMetadata(entry).Items {
+				listed[item.Key] = item.Value
+			}
+			assert.Equal(t, head, listed, entry.Name)
+		}
+	}
+}
+
+func TestListObjectsV2WithoutMetadataIsUnchanged(t *testing.T) {
+	s3a := metadataTestServer(t, metadataTestTree())
+	for _, fromStore := range []bool{true, false} {
+		plain, page := listV2(t, s3a, nil, fromStore, url.Values{})
+		assert.NotContains(t, plain, "UserMetadata")
+		assert.Len(t, page.Contents, 4)
+		other, _ := listV2(t, s3a, nil, fromStore, url.Values{"metadata": {"false"}})
+		assert.Equal(t, plain, other)
+	}
+}
+
+// As in MinIO, a key's metadata lists only for a caller that may read the key,
+// so a List grant alone shows no more than before.
+func TestListObjectsV2MetadataNeedsReadOnTheKey(t *testing.T) {
+	s3a := metadataTestServer(t, metadataTestTree())
+	lister := &Identity{Name: "lister", Account: &AccountAdmin, Actions: []Action{"List:test"}}
+	readerA := &Identity{Name: "reader-a", Account: &AccountAdmin, Actions: []Action{"List:test", "Read:test/a/*"}}
+	admin := &Identity{Name: "admin", Account: &AccountAdmin, Actions: []Action{s3_constants.ACTION_ADMIN}}
+	s3a.iam = &IdentityAccessManagement{identities: []*Identity{lister, readerA, admin}}
+	s3a.iam.isAuthEnabled = true
+
+	listedWith := func(identity *Identity, fromStore bool, query url.Values) map[string]bool {
+		query.Set("metadata", "true")
+		_, page := listV2(t, s3a, identity, fromStore, query)
+		got := map[string]bool{}
+		for _, c := range page.Contents {
+			got[c.Key] = c.UserMetadata != nil
+		}
+		return got
+	}
+	for _, fromStore := range []bool{true, false} {
+		assert.Equal(t, map[string]bool{"a/doc.txt": true, "a/models": true, "b/conf.json": true, "b/link": true}, listedWith(admin, fromStore, url.Values{}))
+		assert.Equal(t, map[string]bool{"a/doc.txt": false, "a/models": false, "b/conf.json": false, "b/link": false}, listedWith(lister, fromStore, url.Values{}))
+		assert.Equal(t, map[string]bool{"a/doc.txt": false, "a/models": false, "b/conf.json": false, "b/link": false}, listedWith(nil, fromStore, url.Values{}), "anonymous")
+		assert.Equal(t, map[string]bool{"a/doc.txt": true, "a/models": true, "b/conf.json": false, "b/link": false}, listedWith(readerA, fromStore, url.Values{}))
+	}
+	// A delimiter page lists through the walk.
+	assert.Equal(t, map[string]bool{"a/doc.txt": true, "a/models": true}, listedWith(readerA, true, url.Values{"prefix": {"a/"}, "delimiter": {"/"}}))
+	assert.Equal(t, map[string]bool{"b/conf.json": false, "b/link": false}, listedWith(readerA, true, url.Values{"prefix": {"b/"}, "delimiter": {"/"}}))
+}
+
+// Under encoding-type=url the page escapes the key, but the read check gets it
+// as stored.
+func TestListObjectsV2MetadataEncodingTypeURL(t *testing.T) {
+	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
+		"/buckets/test": {
+			{Name: "空 link", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0o777), SymlinkTarget: "../t"}},
+		},
+	})
+	reader := &Identity{Name: "r", Account: &AccountAdmin, Actions: []Action{"List:test", "Read:test/空*"}}
+	s3a.iam = &IdentityAccessManagement{identities: []*Identity{reader}}
+	s3a.iam.isAuthEnabled = true
+	for _, fromStore := range []bool{true, false} {
+		_, page := listV2(t, s3a, reader, fromStore, url.Values{"metadata": {"true"}, "encoding-type": {"url"}})
+		require.Len(t, page.Contents, 1)
+		assert.Equal(t, "%E7%A9%BA+link", page.Contents[0].Key)
+		require.NotNil(t, page.Contents[0].UserMetadata)
+		assert.Equal(t, "../t", (*page.Contents[0].UserMetadata)["X-Amz-Meta-Seaweedfs-Symlink-Target"])
+	}
+}
+
+func TestListUserMetadataRoundTrips(t *testing.T) {
+	in := ListUserMetadata{Items: []ListUserMetadataItem{{Key: "content-type", Value: "a<b"}, {Key: "X-Amz-Meta-K", Value: "v&w"}}}
+	out, err := xml.Marshal(struct {
+		XMLName xml.Name          `xml:"Contents"`
+		M       *ListUserMetadata `xml:"UserMetadata"`
+	}{M: &in})
+	require.NoError(t, err)
+	assert.Equal(t, "<Contents><UserMetadata><content-type>a&lt;b</content-type><X-Amz-Meta-K>v&amp;w</X-Amz-Meta-K></UserMetadata></Contents>", string(out))
+	var back struct {
+		M ListUserMetadata `xml:"UserMetadata"`
+	}
+	require.NoError(t, xml.Unmarshal(out, &back))
+	assert.Equal(t, in, back.M)
+}
