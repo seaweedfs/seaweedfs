@@ -6830,7 +6830,15 @@ impl Volume {
     ) -> Result<(), VolumeError> {
         // Go's Destroy holds dataFileAccessLock: file unlinking must exclude
         // in-flight I/O from a shared handle, not just borrow exclusivity.
-        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        // Callers hold the store write guard, and the vacuum-commit RPC holds
+        // the sync lock while it waits out leased readers, before it marks the
+        // volume compacting: refuse rather than stall the store behind it.
+        let Ok(_sync_guard) = self.data_file_sync_lock.try_lock() else {
+            return Err(VolumeError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("volume {} is busy", self.id),
+            )));
+        };
         let _guard = self.data_file_access_control.write_lock();
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:

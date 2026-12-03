@@ -3179,6 +3179,90 @@ mod tests {
         assert!(store.has_volume(vid), "the volume was deleted mid-commit");
     }
 
+    // The vacuum-commit RPC takes the sync lock and then waits out leased
+    // readers before it marks the volume compacting; an expiry deletion in
+    // that window must not wait for it under the store write lock.
+    #[test]
+    fn test_expiry_deletion_does_not_wait_for_a_commit_waiting_on_readers() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1367);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        store
+            .add_volume(
+                vid,
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        store.compact_volume(vid, 0, 0, |_| true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        vol.set_last_modified_ts_for_test(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(30 * 60),
+        );
+
+        let reader = vol.instance().read_lock();
+        let committing = vol.clone();
+        let commit = std::thread::spawn(move || {
+            let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
+            let _lease = committing.instance().write_lock();
+            committing.commit_compact_held()
+        });
+        while vol.data_file_sync_lock().try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (applied, done) = channel();
+        let recheck = std::thread::spawn(move || {
+            apply_volume_actions_to(
+                &mut store,
+                VolumeActions {
+                    delete_expired: vec![(0, vid)],
+                    ..Default::default()
+                },
+            );
+            let _ = applied.send(());
+            store
+        });
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+        drop(reader);
+        commit.join().unwrap().unwrap();
+        let store = recheck.join().unwrap();
+        assert!(!waited, "the expiry deletion waited for the commit");
+        assert!(store.has_volume(vid), "the volume was deleted mid-commit");
+    }
+
     // A shard mounted after the EC phase is held when the volume list is
     // taken; reporting "no EC shards" alongside it would clear it on the master.
     #[tokio::test]
