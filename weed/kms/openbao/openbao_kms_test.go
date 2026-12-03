@@ -178,13 +178,7 @@ func TestRefreshSurvivesAConfigurationReload(t *testing.T) {
 	server := httptest.NewServer(bao)
 	t.Cleanup(server.Close)
 	manager := seaweedkms.InitializeKMSManager()
-	t.Cleanup(func() {
-		// Removing it closes it only after the grace period, too.
-		if provider, err := manager.GetKMSProviderByName("reload-test"); err == nil {
-			provider.Close()
-		}
-		manager.RemoveKMSProvider("reload-test")
-	})
+	t.Cleanup(func() { manager.Close() })
 	config := &seaweedkms.KMSConfig{Provider: "openbao", Config: map[string]interface{}{
 		"address": server.URL, "role_id": "role", "secret_id": "secret",
 	}}
@@ -193,11 +187,6 @@ func TestRefreshSurvivesAConfigurationReload(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		if err := manager.AddKMSProvider("reload-test", config); err != nil {
 			t.Fatalf("AddKMSProvider: %v", err)
-		}
-		if i == 0 {
-			// The manager closes it only after a grace period, which outlasts the test.
-			replaced, _ := manager.GetKMSProviderByName("reload-test")
-			t.Cleanup(func() { replaced.Close() })
 		}
 	}
 	provider, err := manager.GetKMSProviderByName("reload-test")
