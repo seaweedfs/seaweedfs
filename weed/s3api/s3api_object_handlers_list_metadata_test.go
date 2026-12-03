@@ -354,15 +354,15 @@ func TestListVersionedObjectFromItsVersionFile(t *testing.T) {
 	assert.Equal(t, int64(5), page.Contents[0].Size)
 }
 
-// lookupFailingFiler fails every lookup in one directory, as a filer that
-// cannot be read for a moment.
+// lookupFailingFiler fails lookups in one directory (of one name, if set),
+// as a filer that cannot be read for a moment.
 type lookupFailingFiler struct {
 	*recursiveFakeFiler
-	failDir string
+	failDir, failName string
 }
 
 func (f *lookupFailingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if req.Directory == f.failDir {
+	if req.Directory == f.failDir && (f.failName == "" || req.Name == f.failName) {
 		return nil, status.Error(codes.PermissionDenied, "injected lookup failure")
 	}
 	return f.recursiveFakeFiler.LookupDirectoryEntry(ctx, req)
@@ -475,6 +475,22 @@ func TestListObjectsV2MetadataVersionFileLookup(t *testing.T) {
 		require.Equal(t, http.StatusOK, code, body)
 		assert.NotContains(t, body, "<Key>doc.txt</Key>")
 		assert.Contains(t, body, "<Key>z.txt</Key>")
+	})
+	t.Run("null object unreadable during the listing", func(t *testing.T) {
+		// A failed read of the null object is not its absence: retracting the
+		// key would page past an object that still exists.
+		unreadable := tree()
+		unreadable["/buckets/test"] = []*filer_pb.Entry{
+			{Name: "doc.txt", Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{FileSize: 3, Mtime: now - 100, FileMode: 0o644}},
+			unreadable["/buckets/test"][1],
+			{Name: "z.txt", Content: []byte("z"), Attributes: &filer_pb.FuseAttributes{FileSize: 1, Mtime: now, FileMode: 0o644}},
+		}
+		s3a := server(t, &lookupFailingFiler{
+			recursiveFakeFiler: &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: unreadable}},
+			failDir:            "/buckets/test", failName: "doc.txt",
+		})
+		code, body := list(t, s3a, url.Values{"metadata": {"true"}})
+		assert.Equal(t, http.StatusInternalServerError, code, body)
 	})
 	t.Run("version file unreadable", func(t *testing.T) {
 		withFile := tree()

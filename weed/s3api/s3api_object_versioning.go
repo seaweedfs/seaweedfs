@@ -2751,6 +2751,9 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 	// nullIsLatest signal), or that the pointer has not replicated to this
 	// filer while the version files have.
 	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
+	if regularErr != nil && !isFilerNotFound(regularErr) {
+		return nil, fmt.Errorf("read %s/%s: %w", bucket, normalizedObject, regularErr)
+	}
 	if regularErr == nil && nullIsLatest {
 		return regularEntry, nil
 	}
