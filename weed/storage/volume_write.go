@@ -48,10 +48,17 @@ var ErrVolumeNotEmpty = fmt.Errorf("volume not empty")
 // true the cloud-tier object backing the volume is left intact — used by
 // moves where another server is taking over the same .vif.
 func (v *Volume) Destroy(onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) (err error) {
+	// A compaction commit claims the volume before it takes these locks and
+	// holds them across its reload; claiming first refuses it instead of
+	// waiting it out under the location's volumes lock.
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return v.compactingError()
+	}
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
+	v.isCompactionInProgress.Store(false)
 	return v.destroyLocked(onlyEmpty, onlyGarbage, keepRemoteData)
 }
 

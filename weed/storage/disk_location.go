@@ -582,11 +582,6 @@ func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, onl
 	if !ok {
 		return
 	}
-	// Destroy would wait out a compaction commit under the volumes lock.
-	if v.isCompactionInProgress.Load() {
-		e = v.compactingError()
-		return
-	}
 	e = v.Destroy(onlyEmpty, onlyGarbage, keepRemoteData)
 	if e != nil {
 		return
