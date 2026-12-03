@@ -186,7 +186,7 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 	if w.Code != 200 || ctl.lastSnap.Name != "s1" || ctl.lastSnap.RequestID != "r" || ctl.lastSnap.Consistency != "app" || ctl.lastSnap.Labels["agent.step"] != "x" || ctl.lastSnap.ExpiresAtNs != 9 {
 		t.Fatalf("snapshot: %d %s %+v", w.Code, w.Body, ctl.lastSnap)
 	}
-	wantKeys(t, "snapshot", jsonKeys(t, w.Body.Bytes()), "volumeID", "name", "headGen", "headEpoch", "cutLSN", "createdNs", "chunkCount",
+	wantKeys(t, "snapshot", jsonKeys(t, w.Body.Bytes()), "volumeID", "name", "headGen", "headEpoch", "cutLSN", "createdNs",
 		"manifestBytes", "consistency", "labels", "replayed")
 
 	w = serve(t, s, http.MethodGet, "/chunk/snapshots?volume=v1&prefix=a&startAfter=b&limit=7&includeDeleting=true", "", "")
@@ -201,7 +201,7 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 		t.Fatalf("snapshots body: %v %s", err, w.Body)
 	}
 	wantKeys(t, "snapshots[0]", jsonKeys(t, list.Snapshots[0]), "name", "headGen", "headEpoch", "cutLSN", "createdNs", "state",
-		"chunkCount", "labels", "consistency", "parent")
+		"labels", "consistency", "parent")
 
 	w = serve(t, s, http.MethodPost, "/chunk/snapshot/delete", `{"volumeID":"v1","name":"s1"}`, "")
 	if w.Code != 200 {

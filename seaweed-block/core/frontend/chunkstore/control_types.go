@@ -122,7 +122,6 @@ type SnapshotInfo struct {
 	CutLSN     uint64             `json:"cutLSN"`
 	CreatedNs  int64              `json:"createdNs"`
 	State      string             `json:"state"`
-	ChunkCount int                `json:"chunkCount"`
 	// ManifestBytes is the snapshot's manifest size (its root and every
 	// segment), written once by the commit that named it; null when unknown
 	// (a snapshot named before v1.1 recorded it), never 0.

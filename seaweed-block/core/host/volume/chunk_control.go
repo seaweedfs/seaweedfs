@@ -205,7 +205,6 @@ type snapshotBody struct {
 	HeadEpoch     uint64            `json:"headEpoch"`
 	CutLSN        uint64            `json:"cutLSN"`
 	CreatedNs     int64             `json:"createdNs"`
-	ChunkCount    int               `json:"chunkCount"`
 	ManifestBytes *uint64           `json:"manifestBytes"` // null: unknown
 	Consistency   string            `json:"consistency"`
 	Labels        map[string]string `json:"labels"`
@@ -677,7 +676,7 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeChunkJSON(w, http.StatusOK, snapshotBody{VolumeID: info.VolumeID, Name: info.Name, HeadGen: info.HeadGen,
-		HeadEpoch: info.HeadEpoch, CutLSN: info.CutLSN, CreatedNs: info.CreatedNs, ChunkCount: info.ChunkCount,
+		HeadEpoch: info.HeadEpoch, CutLSN: info.CutLSN, CreatedNs: info.CreatedNs,
 		ManifestBytes: info.ManifestBytes, Consistency: info.Consistency, Labels: info.Labels, Replayed: info.Replayed})
 }
 

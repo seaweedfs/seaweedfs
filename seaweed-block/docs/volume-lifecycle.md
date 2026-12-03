@@ -650,3 +650,15 @@ admission. Permanent and lineage errors are not converted to retryable errors.
 - Never run SeaweedFS `volume.fsck` with its delete flags on a cluster holding
   walstore-chunk volumes: see
   [SeaweedFS maintenance commands that destroy chunk volumes](standalone-deployment.md#seaweedfs-maintenance-commands-that-destroy-chunk-volumes).
+
+### Snapshot chunk-count reporting
+
+Snapshot creation and listing answers omit `chunkCount`: it was never populated
+and reported a misleading zero even after data was written. A snapshot root names
+segments without a cached chunk count; an exact count would require reading all
+of those segments. These responses do not perform that extra manifest scan.
+Older retained operation results may still replay their original `chunkCount: 0`;
+that value is unknown, not an empty snapshot. `verify` reports chunk references
+across all distinct roots named by HEAD (the current image and snapshots),
+counting a shared reference again in each distinct root, rather than a single
+snapshot count or a count of unique physical objects.

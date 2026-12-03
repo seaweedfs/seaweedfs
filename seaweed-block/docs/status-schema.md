@@ -553,3 +553,17 @@ The frontends this host can serve. Go type `volume.FrontendCapabilitiesStatus`.
 | `frontendTransports[].preflight[].detail` | string | extra detail, such as the path probed (omitted when empty) |
 
 <!-- END GENERATED -->
+
+## Snapshot control responses
+
+The optional chunk-control routes are separate from the generated `GET /status/*`
+tables above. In v1.1.1, `POST /chunk/snapshot` success bodies, newly recorded
+snapshot-create operation results, and entries from `GET /chunk/snapshots` omit
+`chunkCount`. The field previously always contained an uncomputed `0`, even
+after data was written; omission does not mean the snapshot is empty.
+
+An older retained snapshot operation result is replayed without rewriting its
+bytes and may still contain `chunkCount: 0`; treat that value as unknown.
+No full manifest scan is added to creation or listing responses. The `verify`
+report counts references across all distinct roots named by HEAD, not the
+distinct chunks of one snapshot.
