@@ -1364,12 +1364,12 @@ fn build_heartbeat_with_ec_status(
             loc.disk_free_bytes.load(Ordering::Relaxed);
 
         for (_, vol) in loc.iter_volumes() {
-            let cur_max = vol.max_file_key();
-            if cur_max > max_file_key {
-                max_file_key = cur_max;
+            let status = vol.collect_status();
+            if status.max_file_key > max_file_key {
+                max_file_key = status.max_file_key;
             }
 
-            let volume_size = vol.dat_file_size().unwrap_or(0);
+            let volume_size = status.dat_file_size;
             let mut should_delete_volume = false;
 
             if vol.should_quarantine() {
@@ -1391,7 +1391,7 @@ fn build_heartbeat_with_ec_status(
                 // whose .dat legitimately lives in cloud storage. Only a present .dat is
                 // cached for 30s; a missing one is re-checked every heartbeat so the volume
                 // stays suppressed until the file returns. See issues/10004
-                if vol.file_count() > 0 && !vol.has_remote_file() {
+                if status.file_count > 0 && !vol.has_remote_file() {
                     const DISK_CHECK_INTERVAL_NS: i64 = 30 * 1_000_000_000;
                     let now_ns = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1418,9 +1418,9 @@ fn build_heartbeat_with_ec_status(
                     id: vol.id.0,
                     size: volume_size,
                     collection: vol.collection.clone(),
-                    file_count: vol.file_count() as u64,
-                    delete_count: vol.deleted_count() as u64,
-                    deleted_byte_count: vol.deleted_size(),
+                    file_count: status.file_count as u64,
+                    delete_count: status.deleted_count as u64,
+                    deleted_byte_count: status.deleted_size,
                     read_only,
                     read_only_can_delete,
                     replica_placement: vol.super_block().replica_placement.to_byte() as u32,
@@ -1430,7 +1430,7 @@ fn build_heartbeat_with_ec_status(
                     // The .dat mtime, as Go reports: the shell's quiet-period
                     // gates read this as "last touched", which a delete has to
                     // count towards even though the TTL clock ignores it.
-                    modified_at_second: vol.dat_file_mod_time() as i64,
+                    modified_at_second: status.dat_file_mod_time as i64,
                     disk_type: loc.disk_type.to_string(),
                     disk_id: disk_id as u32,
                     remote_storage_name,
@@ -1461,7 +1461,7 @@ fn build_heartbeat_with_ec_status(
             if !should_delete_volume {
                 let entry = disk_sizes.entry(vol.collection.clone()).or_insert((0, 0));
                 entry.0 += volume_size;
-                entry.1 += vol.deleted_size();
+                entry.1 += status.deleted_size;
             }
 
             // An entry here is what says the collection is still on this

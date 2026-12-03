@@ -1047,6 +1047,26 @@ fn vacuum_ttl_expired(
 }
 
 /// Holds `Volume::is_compacting` set; dropping it clears the flag.
+/// What the heartbeat reports about a loaded volume's files.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VolumeStatus {
+    pub max_file_key: NeedleId,
+    pub dat_file_size: u64,
+    pub dat_file_mod_time: u64,
+    pub file_count: i64,
+    pub deleted_count: i64,
+    pub deleted_size: u64,
+}
+
+/// Lets `collect_status` read the live volume again once a commit is done.
+struct CommitStatusHold<'a>(&'a Mutex<Option<VolumeStatus>>);
+
+impl Drop for CommitStatusHold<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 struct CompactionClaim(Arc<AtomicBool>);
 
 impl CompactionClaim {
@@ -1757,6 +1777,11 @@ pub struct Volume {
     /// Shared with an in-flight `CompactionJob`, which runs off the store lock.
     is_compacting: Arc<AtomicBool>,
 
+    /// Go's statusLock and commitStatus: while a compaction commit holds the
+    /// volume, `collect_status` answers with the status it started from
+    /// instead of waiting out the reload.
+    commit_status: Mutex<Option<VolumeStatus>>,
+
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
     /// remount that published a replacement) must fail closed instead of
@@ -1910,6 +1935,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1967,6 +1993,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -6042,7 +6069,42 @@ impl Volume {
 
     /// Get the modification time of the .dat file as Unix seconds.
     pub fn dat_file_mod_time(&self) -> u64 {
+        Self::dat_file_mod_time_io(&self.io.read().unwrap())
+    }
+
+    /// What the heartbeat reports about the volume's files. Mirrors Go's
+    /// collectStatus.
+    pub fn collect_status(&self) -> VolumeStatus {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(status) = *held {
+            return status;
+        }
         let io = self.io.read().unwrap();
+        drop(held);
+        let nm = io.nm.as_ref();
+        VolumeStatus {
+            max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
+            dat_file_size: self.current_dat_file_size_io(&io).unwrap_or(0),
+            dat_file_mod_time: Self::dat_file_mod_time_io(&io),
+            file_count: nm.map_or(0, |nm| nm.file_count()),
+            deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
+            deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+        }
+    }
+
+    /// Pins what `collect_status` reports to the status a compaction commit
+    /// starts from, until the returned guard drops. The commit closes the
+    /// files and reloads the compacted ones under the `io` write lock, which
+    /// on a large volume outlasts the master's heartbeat timeout, and the
+    /// heartbeat reads every volume of the server in turn. Mirrors Go's
+    /// holdStatusForCommit.
+    fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
+        let status = self.collect_status();
+        *self.commit_status.lock().unwrap() = Some(status);
+        CommitStatusHold(&self.commit_status)
+    }
+
+    fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {
         if let Some(dat_file) = io.dat_file.as_ref() {
             dat_file
                 .metadata()
@@ -6205,6 +6267,7 @@ impl Volume {
     }
 
     fn do_commit_compact(&self) -> Result<(), VolumeError> {
+        let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
         if let Err(e) = self.makeup_diff() {
