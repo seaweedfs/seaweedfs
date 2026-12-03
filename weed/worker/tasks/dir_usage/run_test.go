@@ -13,6 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk/treewalktest"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func shortLogMargin(t *testing.T) {
@@ -324,4 +327,54 @@ func TestRunGivesNoRecordToABucketDroppedWhileSeeded(t *testing.T) {
 	} else {
 		expectSeeded(t, b1, f.At(b1.TsNs))
 	}
+}
+
+// refusingClient refuses to create the entry it names.
+type refusingClient struct {
+	filer_pb.FilerClient
+	refuse string
+}
+
+func (c *refusingClient) WithFilerClient(streaming bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return c.FilerClient.WithFilerClient(streaming, func(client filer_pb.SeaweedFilerClient) error {
+		return fn(&refusingFilerClient{SeaweedFilerClient: client, refuse: c.refuse})
+	})
+}
+
+type refusingFilerClient struct {
+	filer_pb.SeaweedFilerClient
+	refuse string
+}
+
+func (c *refusingFilerClient) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	if req.GetEntry().GetName() == c.refuse {
+		return nil, status.Error(codes.Unavailable, "create refused")
+	}
+	return c.SeaweedFilerClient.CreateEntry(ctx, req, opts...)
+}
+
+func TestRunSavesTheOtherSeededRecordsWhenOneSaveFails(t *testing.T) {
+	shortLogMargin(t)
+	f, client := newTestFiler(t, time.Hour)
+	buildBuckets(f)
+	time.Sleep(logMargin + 10*time.Millisecond)
+
+	stats := &runStats{}
+	if err := run(context.Background(), &refusingClient{FilerClient: client, refuse: "b1.json"}, time.Now(), stats, func(string) {}); err == nil {
+		t.Fatalf("run reported no failure with b1's record refused")
+	}
+	records, cursor := loadRecords(t, client)
+	if records["/buckets/b1"] != nil || len(records) != 4 || stats.seeded != 4 {
+		t.Fatalf("seeded %d, records for %v, want every root but b1", stats.seeded, records)
+	}
+	expectCurrent(t, f, records, cursor)
+
+	if stats := runOnce(t, client); stats.seeded != 1 {
+		t.Errorf("the next run seeded %d roots, want b1 alone", stats.seeded)
+	}
+	records, cursor = loadRecords(t, client)
+	if records["/buckets/b1"] == nil {
+		t.Fatalf("b1 has no record after the next run")
+	}
+	expectCurrent(t, f, records, cursor)
 }

@@ -164,7 +164,12 @@ func run(ctx context.Context, client filer_pb.FilerClient, now time.Time, stats 
 		}
 		for _, record := range seeded {
 			if err := store.Save(ctx, record); err != nil {
-				return err
+				if ctx.Err() != nil {
+					return err
+				}
+				// the next run seeds this one again, not the whole batch
+				stats.failed = append(stats.failed, err.Error())
+				continue
 			}
 			stats.seeded++
 		}
