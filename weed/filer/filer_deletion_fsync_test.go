@@ -420,7 +420,9 @@ func TestRecursiveDeleteKeepsChunksAChildRuleRetains(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n := f.pendingDeletionCount(); n != 1 {
-		t.Fatalf("pending deletions %d, want 1: only /d/other.txt's chunk may be queued", n)
+	for path, fid := range files {
+		if got, want := f.deletionEpoch(fid) != 0, path == "/d/other.txt"; got != want {
+			t.Errorf("%s: chunk queued %v, want %v", path, got, want)
+		}
 	}
 }
