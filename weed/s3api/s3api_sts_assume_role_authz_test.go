@@ -58,12 +58,21 @@ func TestAssumeRole_NonAdminCallerAuthorizedByTrustPolicy(t *testing.T) {
 				Actions:     []string{"Read", "Write", "List", "Tagging"},
 				PolicyNames: []string{"DenyAssumeRole"},
 			},
+			{
+				Name:    "warehouse-admin",
+				Actions: []string{"Admin"},
+			},
 		},
 		ServiceAccounts: []*iam_pb.ServiceAccount{{
 			Id:         "sa:lakekeeper:readonly",
 			ParentUser: "lakekeeper",
 			Actions:    []string{"Read"},
 			Credential: &iam_pb.Credential{AccessKey: "lakekeeperreadkey", SecretKey: "lakekeeperreadsecret"},
+		}, {
+			Id:         "sa:warehouse-admin:sts",
+			ParentUser: "warehouse-admin",
+			Actions:    []string{"Read", "sts:AssumeRole", "sts:GetFederationToken"},
+			Credential: &iam_pb.Credential{AccessKey: "adminstskey", SecretKey: "adminstssecret"},
 		}},
 	}))
 	stsHandlers := NewSTSHandlers(manager.GetSTSService(), iam)
@@ -182,6 +191,23 @@ func TestAssumeRole_NonAdminCallerAuthorizedByTrustPolicy(t *testing.T) {
 	t.Run("restricted service account cannot assume its parent's roles", func(t *testing.T) {
 		rec := assume(t, "lakekeeperreadkey", "lakekeeperreadsecret", "OpenWarehouse")
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	})
+
+	t.Run("restricted service account cannot mint a session for its parent", func(t *testing.T) {
+		for _, action := range []string{"AssumeRole", "GetFederationToken"} {
+			body := url.Values{"Action": {action}, "Version": {"2011-06-15"}, "RoleSessionName": {"self"}, "Name": {"self"}}.Encode()
+			req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			require.NoError(t, signRequestV4(req, "adminstskey", "adminstssecret"))
+			rec := httptest.NewRecorder()
+			if action == "AssumeRole" {
+				stsHandlers.handleAssumeRole(rec, req)
+			} else {
+				stsHandlers.handleGetFederationToken(rec, req)
+			}
+			assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", action, rec.Body.String())
+		}
 	})
 
 	t.Run("session policy explicit deny blocks role chaining", func(t *testing.T) {
