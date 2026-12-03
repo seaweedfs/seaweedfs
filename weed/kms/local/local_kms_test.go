@@ -449,3 +449,28 @@ func TestOnDemandKeyByARN(t *testing.T) {
 	}
 	unwrap(t, p, resp)
 }
+
+func TestDecryptKeepsAKeyARNTheCiphertextNames(t *testing.T) {
+	arn := "arn:aws:kms:local:000000000000:key/a"
+	material, err := decodeKeyMaterial(keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := newLocalKey(arn, "", material, kms.KeyOriginExternal, nil)
+	legacy := &LocalKMSProvider{keys: map[string]*LocalKey{arn: legacyKey}}
+	legacyBlob, err := legacy.encryptDataKey(make([]byte, 32), legacyKey, testContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "`+arn+`", "key_material": "KEY_A"}]}`))
+	for want, blob := range map[string][]byte{arn: legacyBlob, "a": wrap(t, p, arn).CiphertextBlob} {
+		resp, err := p.Decrypt(context.Background(), &kms.DecryptRequest{CiphertextBlob: blob, EncryptionContext: testContext})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.KeyID != want {
+			t.Errorf("Decrypt returned key %q, want %q", resp.KeyID, want)
+		}
+	}
+}

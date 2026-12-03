@@ -484,8 +484,13 @@ func (p *LocalKMSProvider) Decrypt(ctx context.Context, req *kms.DecryptRequest)
 		}
 	}
 
+	// A key configured by its ARN once had that ARN as its ID, and callers stored it.
+	keyID := key.KeyID
+	if keyName(metadata.KeyID) == key.KeyID {
+		keyID = metadata.KeyID
+	}
 	return &kms.DecryptResponse{
-		KeyID:     key.KeyID,
+		KeyID:     keyID,
 		Plaintext: dataKey,
 	}, nil
 }
