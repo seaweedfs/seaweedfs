@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"math"
 	"sync/atomic"
 	"testing"
 
@@ -197,4 +198,31 @@ func (s *countingRaftServer) Do(command raft.Command) (interface{}, error) {
 	s.count.Add(1)
 	s.topo.RaiseFileIdCeiling(command.(*MaxVolumeIdCommand).FileIdCeiling)
 	return nil, nil
+}
+
+// One draw can be larger than the step a ceiling is recorded ahead by: the
+// record after it has to leave room for the whole of the next draw.
+func TestFileIdDrawLargerThanTheCeilingStep(t *testing.T) {
+	topo := newFileIdTestTopology()
+	records := &countingRaftServer{topo: topo}
+	topo.RaftServer = records
+	topo.Sequence.SetMax(1000)
+
+	const count = fileIdCeilingStep + 1
+	for i := 0; i < 3; i++ {
+		id, err := topo.nextFileId(count)
+		if err != nil {
+			t.Fatalf("hand out %d file ids: %v", count, err)
+		}
+		if id+count > topo.FileIdCeiling() {
+			t.Fatalf("file ids %d..%d handed out past the ceiling %d", id, id+count-1, topo.FileIdCeiling())
+		}
+	}
+	if got := records.count.Load(); got > 6 {
+		t.Fatalf("%d ceilings recorded for 3 draws", got)
+	}
+
+	if _, err := topo.nextFileId(math.MaxUint32 + 1); err == nil {
+		t.Fatalf("handed out more file ids at once than the sequence can be checked against")
+	}
 }

@@ -772,13 +772,17 @@ func (t *Topology) nextFileId(count uint64) (uint64, error) {
 		// ids made from the clock are not handed out twice
 		return t.Sequence.NextFileId(count), nil
 	}
+	if count > math.MaxUint32 {
+		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
+	}
 	for {
 		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
 		id := t.Sequence.NextFileId(count)
 		if own != 0 && own == ceiling && id+count <= ceiling {
 			return id, nil
 		}
-		if err := t.recordFileIdCeiling(ceiling, id+count+fileIdCeilingStep); err != nil {
+		// past the dropped draw and the next one, however large count is
+		if err := t.recordFileIdCeiling(ceiling, id+2*count+fileIdCeilingStep); err != nil {
 			return 0, err
 		}
 	}
