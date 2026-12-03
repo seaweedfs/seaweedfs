@@ -117,8 +117,8 @@ func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), 
 				cb.s3a.inFlightDataLimitCond.L.Lock()
 				defer cb.s3a.inFlightDataLimitCond.L.Unlock()
 				// Decrement counters
-				newUploads := atomic.AddInt64(&cb.s3a.inFlightUploads, -1)
-				newSize := atomic.AddInt64(&cb.s3a.inFlightDataSize, -charged)
+				newUploads := cb.s3a.inFlightUploads.Add(-1)
+				newSize := cb.s3a.inFlightDataSize.Add(-charged)
 				// Update metrics
 				stats.S3InFlightUploadCountGauge.Set(float64(newUploads))
 				stats.S3InFlightUploadBytesGauge.Set(float64(newSize))
@@ -195,12 +195,12 @@ func (cb *CircuitBreaker) waitForUploadSlot(w http.ResponseWriter, r *http.Reque
 	s3a := cb.s3a
 	s3a.inFlightDataLimitCond.L.Lock()
 	err := util.WaitUntil(r.Context(), s3a.inFlightDataLimitCond, s3a.option.InflightUploadDataTimeout, func() bool {
-		inFlightDataSize := atomic.LoadInt64(&s3a.inFlightDataSize)
+		inFlightDataSize := s3a.inFlightDataSize.Load()
 		if !util.UploadAdmits(inFlightDataSize, charged, s3a.option.ConcurrentUploadLimit) {
 			glog.V(4).Infof("wait because inflight data %d + %d > %d", inFlightDataSize, charged, s3a.option.ConcurrentUploadLimit)
 			return false
 		}
-		inFlightUploads := atomic.LoadInt64(&s3a.inFlightUploads)
+		inFlightUploads := s3a.inFlightUploads.Load()
 		if s3a.option.ConcurrentFileUploadLimit != 0 && inFlightUploads >= s3a.option.ConcurrentFileUploadLimit {
 			glog.V(4).Infof("wait because inflight uploads %d >= %d", inFlightUploads, s3a.option.ConcurrentFileUploadLimit)
 			return false
@@ -209,8 +209,8 @@ func (cb *CircuitBreaker) waitForUploadSlot(w http.ResponseWriter, r *http.Reque
 	})
 	if err == nil {
 		// Increment counters
-		newUploads := atomic.AddInt64(&s3a.inFlightUploads, 1)
-		newSize := atomic.AddInt64(&s3a.inFlightDataSize, charged)
+		newUploads := s3a.inFlightUploads.Add(1)
+		newSize := s3a.inFlightDataSize.Add(charged)
 		// Update metrics
 		stats.S3InFlightUploadCountGauge.Set(float64(newUploads))
 		stats.S3InFlightUploadBytesGauge.Set(float64(newSize))
