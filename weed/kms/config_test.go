@@ -750,6 +750,9 @@ func TestReplacedInstanceSetAsGlobalStaysOpen(t *testing.T) {
 	if created[0].isClosed() {
 		t.Fatal("the manager closed the instance it replaced while it's the global provider")
 	}
+	if !heldRetirement(created[0]) {
+		t.Fatal("an instance replaced while it's global isn't held")
+	}
 	SetGlobalKMSProvider(nil)
 	waitClosed(t, created[0])
 }
