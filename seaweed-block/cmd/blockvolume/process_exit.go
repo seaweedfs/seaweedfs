@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"sync"
@@ -236,6 +237,9 @@ func waitWorkspaceStop(e *processExit, f flags, h *volume.Host, requests <-chan 
 // An ACKed revocation completes with status zero. A failure to confirm that
 // ACK is retryable; a signal observed first still retains the signal status.
 // M2 Revoking -> Revoked; INV-WS-REVOKE-ACK-001, INV-WS-STARTUP-RETRY-001.
+// closeoutLog receives the closeout's failure lines (os.Stderr; tests replace it).
+var closeoutLog io.Writer = os.Stderr
+
 func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan error) {
 	if done == nil {
 		return
@@ -246,7 +250,12 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 			e.choose(workspaceExit{reason: "revoked"})
 			return
 		}
-		fmt.Fprintln(os.Stderr, "blockvolume: workspace lease closeout:", err)
+		// A signal stopped the process: the lease worker's stop request ended
+		// with it (run's own shutdown closes the volume), so a cancelled stop is
+		// expected, not a closeout failure; the exit keeps the signal status.
+		if !(e.parent.Err() != nil && errors.Is(err, context.Canceled)) {
+			fmt.Fprintln(closeoutLog, "blockvolume: workspace lease closeout:", err)
+		}
 	case <-time.After(workspaceLeaseCloseoutTimeout):
 		fmt.Fprintln(os.Stderr, "blockvolume: workspace lease closeout deadline")
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -405,7 +406,7 @@ func TestVolumeStopCutsThenStopsAndSaysWhatItPromises(t *testing.T) {
 		t.Fatalf("cuts %d, calls %v", h.cuts.Load(), h.calls)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if want := "recovery point in the object store: the cut at 2026-11-28T23:00:00Z; writes after it are on this host only"; lines[len(lines)-1] != want {
+	if want := fmt.Sprintf(stopRecoveryPoint, "2026-11-28T23:00:00Z"); lines[len(lines)-1] != want {
 		t.Fatalf("last line %q; want %q", lines[len(lines)-1], want)
 	}
 	if strings.Index(out, "+ cut") > strings.Index(out, "+ systemctl stop") {
@@ -774,7 +775,7 @@ func TestVolumeStopGuestConnectingAfterTheRead(t *testing.T) {
 		return nil
 	}
 	code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-	if code != 0 || !strings.Contains(out, "none connected (as counted") || !strings.Contains(out, "writes after it are on this host only") {
+	if code != 0 || !strings.Contains(out, "none connected (as counted") || !strings.Contains(out, "a write acknowledged after the cut (only from a guest that connected after the check) is on this host's disk only") {
 		t.Fatalf("guest after the read: %d %s %s", code, out, errs)
 	}
 }

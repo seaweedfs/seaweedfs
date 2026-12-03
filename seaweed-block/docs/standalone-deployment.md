@@ -524,8 +524,12 @@ mini uses the commands of the sections below; the steps there remain the way to 
 Its output ends with what it promises, and only that:
 
 ```text
-recovery point in the object store: the cut at <time>; writes after it are on this host only
+recovery point in the object store: the cut at <time>; the unit is stopped, and a write acknowledged after the cut (only from a guest that connected after the check) is on this host's disk only
 ```
+
+The line is printed after the unit stopped, so it speaks of the writes between the cut and the stop: with no guest counted at the check, only a guest that connected after it can have made one. A stop that went on with a guest connected or uncounted (`--force`) says so in the same place, and a `--no-cut` stop names the last confirmed cut instead.
+
+The commands print their own hints with the absolute path `/usr/local/bin/sw-block`: `sudo` on EL9 resets `PATH` to its `secure_path`, which has no `/usr/local/bin`, so a bare `sudo sw-block` is not found there. Run the commands of this page the same way on such a host.
 
 A walstore volume (no `--chunk-filer`) has no object store; its stop says so. `sw-block mini` stays a foreground trial with its own children; a mini and a unit cannot both serve one volume on a host (the host volume lock, and the store's lock on its root).
 
@@ -950,7 +954,7 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 
    Restart blockmaster to read it (it reads the cluster spec only at start). Volumes already serving keep serving through a short restart: each holder renews every 10 s or less and may serve until 20 s after its last renewal (the 30 s lease less half the 20 s clock-skew margin, with defaults), so a blockmaster that answers again within 10 s interrupts nothing (`TestPhase0BaselineMasterKilledAndRestartedUnderWrites`: killed and back after 5 s, no guest write fails). A longer restart is fail-closed: a holder whose lease ends stops I/O, exits 75 (`reason=lease_expired`), is started again by the unit and waits, and serves again once blockmaster is back and its barrier has passed, at least 50 s after the restart (`TestPhase0BaselineMasterDown60sOneVolume`, `TestUnitSurvivesTenMinuteMasterOutage`). Add restore targets ahead of time, several at once, to restart less often.
 
-   An entry without `size_bytes` creates no volume record; the restore creates it, with the snapshot's geometry. An entry with `size_bytes` creates an ordinary empty volume, and the restore into it is then refused with `target_exists` (`v2 is bound to another restore request`).
+   An entry without `size_bytes` creates no volume record; the restore creates it, with the snapshot's geometry. An entry with `size_bytes` creates an ordinary empty volume, and the restore into it is then refused with `target_exists` (`v2 already exists as a volume (for example a cluster-spec entry with size_bytes, which creates it empty)`). An entry missing altogether is refused with `not_admitted` (`volume "v2" is not in the static topology and the lifecycle product loop is off`): add the entry without `size_bytes` and restart blockmaster.
 2. **Create the restore:**
 
    ```bash

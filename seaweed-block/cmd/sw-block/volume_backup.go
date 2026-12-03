@@ -96,12 +96,12 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 	}
 	e, err := readEnvFile(filepath.Join(env.EtcDir, o.Volume+".env"))
 	if err != nil {
-		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Volume))
+		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo /usr/local/bin/sw-block volume start?)", err, o.Volume))
 	}
 	if e["SWB_DURABLE_IMPL"] != "walstore-chunk" {
 		return refuse("settings", o.Volume+" is walstore: it has no object store, so no snapshot (start it with --chunk-filer)")
 	}
-	again := fmt.Sprintf("sudo sw-block volume backup %s --name %s", o.Volume, shQuote(o.Name))
+	again := fmt.Sprintf("sudo /usr/local/bin/sw-block volume backup %s --name %s", o.Volume, shQuote(o.Name))
 	id := derivedID("backup", o.Volume, o.Name)
 	if err := env.step(stdout, "snapshot", fmt.Sprintf("snapshot %s as %s (request %s)", o.Volume, shQuote(o.Name), id)); err != nil {
 		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a cut that timed out keeps what it uploaded; to finish, run the same command (it resumes the same request and reuses completed uploads): %s\n", err, again)
@@ -111,7 +111,7 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 	if refusal != nil {
 		text := refusal.Code + ": " + refusal.Message
 		if refusal.Code == "snapshot_name_taken" {
-			return refuse("snapshot", fmt.Sprintf("%s; choose a new snapshot name: sudo sw-block volume backup %s --name <new-name>", text, o.Volume))
+			return refuse("snapshot", fmt.Sprintf("%s; choose a new snapshot name: sudo /usr/local/bin/sw-block volume backup %s --name <new-name>", text, o.Volume))
 		}
 		return refuse("snapshot", fmt.Sprintf("%s; a cut that timed out keeps what it uploaded; after correcting the refusal, run the same command (it resumes the same request and reuses completed uploads): %s", text, again))
 	}
@@ -121,7 +121,7 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 	}
 	fmt.Fprintf(stdout, "sw-block volume backup: snapshot %s of %s: head generation %d, cut LSN %d, at %s\n",
 		shQuote(a.Name), o.Volume, *a.HeadGen, *a.CutLSN, time.Unix(0, *a.CreatedNs).UTC().Format(time.RFC3339))
-	fmt.Fprintf(stdout, "Restore it into a new volume: sudo sw-block volume restore %s --snapshot %s --as <new> [flags]\n", o.Volume, shQuote(a.Name))
+	fmt.Fprintf(stdout, "Restore it into a new volume: sudo /usr/local/bin/sw-block volume restore %s --snapshot %s --as <new> [flags]\n", o.Volume, shQuote(a.Name))
 	return 0
 }
 
@@ -243,12 +243,12 @@ func parseVolumeRestore(args []string, stderr io.Writer) (restoreOpts, error) {
 
 // restoreCommands are the two ways on after a failure, as exact commands.
 func restoreCommands(o restoreOpts, args []string) (again, abort string) {
-	abort = fmt.Sprintf("sudo sw-block volume restore %s --snapshot %s --as %s --abort", o.Source, shQuote(o.Snapshot), o.New.VolumeID)
+	abort = fmt.Sprintf("sudo /usr/local/bin/sw-block volume restore %s --snapshot %s --as %s --abort", o.Source, shQuote(o.Snapshot), o.New.VolumeID)
 	q := make([]string, len(args))
 	for i, a := range args {
 		q[i] = shQuote(a)
 	}
-	return "sudo sw-block volume restore " + strings.Join(q, " "), abort
+	return "sudo /usr/local/bin/sw-block volume restore " + strings.Join(q, " "), abort
 }
 
 // volumeRestore restores a snapshot of a running volume into a new volume
@@ -269,7 +269,7 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 	}
 	src, err := readEnvFile(filepath.Join(env.EtcDir, o.Source+".env"))
 	if err != nil {
-		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Source))
+		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo /usr/local/bin/sw-block volume start?)", err, o.Source))
 	}
 	if src["SWB_DURABLE_IMPL"] != "walstore-chunk" {
 		return refuse("settings", o.Source+" is walstore: it has no snapshots to restore")
@@ -362,7 +362,7 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout, stderr io.Writer) int {
 	t := o.New.VolumeID
 	unit := volumeUnit(t)
-	again := fmt.Sprintf("sudo sw-block volume restore %s --snapshot %s --as %s --abort", o.Source, shQuote(o.Snapshot), t)
+	again := fmt.Sprintf("sudo /usr/local/bin/sw-block volume restore %s --snapshot %s --as %s --abort", o.Source, shQuote(o.Snapshot), t)
 	fail := func(step string, err error) int {
 		fmt.Fprintf(stderr, "sw-block volume restore --abort: %s: %v; run it again: %s\n", step, err, again)
 		return 1

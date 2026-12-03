@@ -442,7 +442,7 @@ func restoreArgs(h *fakeHost) []string {
 		"--ctrl-addr", "10.0.0.7:9302", "--status-addr", h.addr(), "--nvme-listen", "10.0.0.7:4430", "--wait", "1s", "--timeout", "5s"}
 }
 
-const abortCmd = "sudo sw-block volume restore vol-a --snapshot s1 --as vol-r --abort"
+const abortCmd = "sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r --abort"
 
 func restoreSetup(t *testing.T) (*fakeHost, verbEnv, *restoreMaster, *[]string) {
 	h := newFakeHost(t)
@@ -492,7 +492,7 @@ func TestVolumeBackupTakesOneSnapshotAndRerunReplays(t *testing.T) {
 		t.Fatalf("no --name: %d %s (posts %d)", code, errs, sh.postCount())
 	}
 	code, out, errs := runBackup(env, "vol-a", "--name", "backup-20261128T230000Z")
-	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || !strings.Contains(out, "sudo sw-block volume restore vol-a --snapshot backup-20261128T230000Z --as <new>") {
+	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || !strings.Contains(out, "sudo /usr/local/bin/sw-block volume restore vol-a --snapshot backup-20261128T230000Z --as <new>") {
 		t.Fatalf("backup: %d\n%s\n%s", code, out, errs)
 	}
 	if got := sh.label("backup-20261128T230000Z"); got != backupTag(derivedID("backup", "vol-a", "backup-20261128T230000Z")) {
@@ -529,7 +529,7 @@ func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
 			if c == "refuse" {
 				wantCode = 2
 			}
-			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "keeps what it uploaded") {
+			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo /usr/local/bin/sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "keeps what it uploaded") {
 				t.Fatalf("interrupted backup: %d %s", code, errs)
 			}
 			env.Step = nil
@@ -653,7 +653,7 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 				}
 				m.failNext = r.fail
 				code, _, errs := runRestore(env, restoreArgs(h)...)
-				if code != 1 || !strings.Contains(errs, "to finish, run the same command: sudo sw-block volume restore vol-a --snapshot s1 --as vol-r") ||
+				if code != 1 || !strings.Contains(errs, "to finish, run the same command: sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r") ||
 					!strings.Contains(errs, "to undo it: "+abortCmd) {
 					t.Fatalf("interrupted restore: %d\n%s", code, errs)
 				}
