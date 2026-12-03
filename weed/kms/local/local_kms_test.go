@@ -426,3 +426,14 @@ func TestCreateKeyWithIDTakesAnARN(t *testing.T) {
 		t.Error("CreateKeyWithID took an ARN of an ARN, which no request can name")
 	}
 }
+
+func TestKeyARNNamesNoAlias(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "customer-a", "key_material": "KEY_A", "aliases": ["a"]}]}`))
+	_, err := p.GenerateDataKey(context.Background(), &kms.GenerateDataKeyRequest{
+		KeyID:   "arn:aws:kms:local:000000000000:key/alias/a",
+		KeySpec: kms.KeySpecAES256,
+	})
+	if !hasCode(err, kms.ErrCodeNotFoundException) {
+		t.Fatalf("GenerateDataKey of a key ARN spelling an alias = %v, want NotFoundException", err)
+	}
+}

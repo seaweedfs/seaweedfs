@@ -531,10 +531,15 @@ func (p *LocalKMSProvider) Close() error {
 
 // getKey retrieves a key by ID, alias or ARN, creating it on-demand if it doesn't exist
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
+	name := keyName(keyIdentifier)
+	// A key ARN names a key ID, never an alias its ID happens to spell.
+	namedKey := func(key *LocalKey) bool {
+		return !strings.HasPrefix(keyIdentifier, localARNPrefix+"key/") || key.KeyID == name
+	}
 	p.mu.RLock()
 
 	// Try direct lookup first. An ARN with an empty key ID names "", which is no key.
-	if key, exists := p.keys[keyName(keyIdentifier)]; exists {
+	if key, exists := p.keys[name]; exists && namedKey(key) {
 		p.mu.RUnlock()
 		return key, nil
 	}
