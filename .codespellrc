@@ -1,6 +1,6 @@
 [codespell]
 # Ref: https://github.com/codespell-project/codespell#using-a-config-file
-skip = .git,.git-meta,.gitignore,.gitattributes,*.svg,go.sum,vendor,*.lock,*.css,*.min.*,.codespellrc,*_templ.go
+skip = .git,.git-meta,.gitignore,.gitattributes,*.svg,go.sum,vendor,*.lock,*.css,*.min.*,.codespellrc,*_templ.go,./seaweed-block
 check-hidden = true
 # Ignore camelCase and PascalCase identifiers (very common in Go/Rust/JS
 # source, e.g. allLocations, publishErr, ReadInside, FlushInterval).
