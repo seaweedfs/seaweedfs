@@ -296,7 +296,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if (dn == nil && heartbeat.Ip != "") || priorState {
 			ms.Topo.NoteAllocationEvidence()
 		}
-		ms.Topo.Sequence.SetMax(heartbeat.MaxFileKey)
+		ms.Topo.ReportMaxFileKey(heartbeat.MaxFileKey)
 		ms.Topo.UpAdjustMaxVolumeId(needle.VolumeId(heartbeat.MaxVolumeIdSeen))
 		// A HasNoVolumes report still carries the reporter's LastSeenTopologyId;
 		// skipping it would let an EC-only veteran's stale id miss the mismatch

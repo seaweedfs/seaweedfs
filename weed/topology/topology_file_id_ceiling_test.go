@@ -298,3 +298,31 @@ func TestPickForWriteChargesNothingWhenTheFileIdsAreNotRecorded(t *testing.T) {
 		t.Fatalf("an assignment that failed charged the volume %d bytes", pending)
 	}
 }
+
+// A master that kept no record of the ids it handed out, as before the ceiling
+// existed, leaves no ceiling to start from, or one the ids have gone past. The
+// largest id a volume server reports shows it, and the ids above that one may
+// be in use without having landed.
+func TestReportedFileKeyPastTheCeilingStartsAMarginOn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ceiling   uint64 // recorded by the masters before
+		reported  uint64
+		wantPast  uint64 // the first id handed out is past this one
+		wantBelow uint64
+	}{
+		{name: "no ceiling recorded", reported: 1000, wantPast: 1000 + unrecordedFileIdMargin, wantBelow: math.MaxUint64},
+		{name: "ids past the recorded ceiling", ceiling: 5000, reported: 6000, wantPast: 6000 + unrecordedFileIdMargin, wantBelow: math.MaxUint64},
+		{name: "ids under the recorded ceiling", ceiling: 5000, reported: 3000, wantPast: 4999, wantBelow: 5000 + unrecordedFileIdMargin},
+		{name: "a server that holds nothing", wantPast: 0, wantBelow: unrecordedFileIdMargin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := newFileIdTestTopology()
+			topo.RaiseFileIdCeiling(tc.ceiling, "")
+			topo.ReportMaxFileKey(tc.reported)
+			if id := handOut(t, topo); id <= tc.wantPast || id >= tc.wantBelow {
+				t.Fatalf("file id %d handed out first, want one past %d and below %d", id, tc.wantPast, tc.wantBelow)
+			}
+		})
+	}
+}

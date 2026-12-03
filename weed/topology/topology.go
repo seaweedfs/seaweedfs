@@ -850,6 +850,21 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	}
 }
 
+// unrecordedFileIdMargin is how far past a reported needle id the sequence
+// goes on when the id shows that file ids were handed out without a record.
+const unrecordedFileIdMargin = 1 << 24
+
+// ReportMaxFileKey takes the largest needle id a volume server holds. One at
+// or past the recorded ceiling was handed out by a master that kept no record,
+// as the masters did before the ceiling existed, and so may others above it
+// that have not landed: the sequence goes on a margin past it.
+func (t *Topology) ReportMaxFileKey(key uint64) {
+	if key > 0 && key >= t.fileIdCeiling.Load() && key < math.MaxUint64-unrecordedFileIdMargin {
+		key += unrecordedFileIdMargin
+	}
+	t.Sequence.SetMax(key)
+}
+
 // FileIdCeiling returns the end of the file ids recorded as handed out.
 func (t *Topology) FileIdCeiling() uint64 {
 	return t.fileIdCeiling.Load()
