@@ -188,8 +188,10 @@ func maybeAddAuth(req *http.Request, jwt string) {
 	}
 }
 
-func Delete(url string, jwt string) error {
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
+// Delete sends a DELETE to url. The request, its answer included, ends when
+// ctx does.
+func Delete(ctx context.Context, url string, jwt string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return err
 	}
@@ -219,8 +221,10 @@ func Delete(url string, jwt string) error {
 	return errors.New(string(body))
 }
 
-func DeleteProxied(url string, jwt string) (body []byte, httpStatus int, err error) {
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
+// DeleteProxied sends a DELETE to url and returns the answer's body and
+// status. The request, its answer included, ends when ctx does.
+func DeleteProxied(ctx context.Context, url string, jwt string) (body []byte, httpStatus int, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return
 	}

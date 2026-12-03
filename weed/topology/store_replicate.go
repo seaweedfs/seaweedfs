@@ -259,6 +259,12 @@ func replicateTo(ctx context.Context, uploader *operation.Uploader, data []byte,
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	_, err := uploader.UploadData(ctx, data, option)
+	return replicaDeadlineError(ctx, bound, err)
+}
+
+// replicaDeadlineError reports the failure of a forward that ran into its
+// bound as a deadline, also when the transport words it otherwise.
+func replicaDeadlineError(ctx context.Context, bound time.Duration, err error) error {
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w after %v: %v", context.DeadlineExceeded, bound, err)
 	}
@@ -324,7 +330,11 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			if jwt != "" && (!strings.HasPrefix(url, "https://") || !util_http.GetGlobalHttpClient().IsTLSVerified()) {
 				return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", location.Url)
 			}
-			return util_http.Delete(url, string(jwt))
+			// Bounded as a write forward is, so a peer that never answers
+			// does not hold the delete for the transport's header timeout.
+			ctx, cancel := context.WithTimeout(ctx, replicaRequestTimeout)
+			defer cancel()
+			return replicaDeadlineError(ctx, replicaRequestTimeout, util_http.Delete(ctx, url, string(jwt)))
 		}); err != nil {
 			reason := classifyReplicationError(err)
 			stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpDelete, reason).Inc()

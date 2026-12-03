@@ -560,6 +560,55 @@ func TestReplicatedWriteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
 	}
 }
 
+// TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers: a replica that
+// takes the forwarded delete and never answers fails the delete at the
+// forward bound, as a write does, not at the transport's 30 s response header
+// timeout.
+func TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
+	received := make(chan struct{}, 1)
+	release := make(chan struct{})
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- struct{}{}
+		<-release
+	}))
+	defer replica.Close()
+	defer close(release)
+
+	defer func(d time.Duration) { replicaRequestTimeout = d }(replicaRequestTimeout)
+	replicaRequestTimeout = 300 * time.Millisecond
+
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}},
+	})
+	volumeId := needle.VolumeId(1)
+	operation.InvalidateVolumeIdLocationCache(volumeId.String())
+	r := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/1,01637037d6", nil)
+	if err := r.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	n := &needle.Needle{Id: 1}
+
+	timeouts := stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpDelete, stats.FailureTimeout)
+	timeoutsBefore := testutil.ToFloat64(timeouts)
+	start := time.Now()
+	_, err := ReplicatedDelete(masterFn, dialOption, &storage.Store{}, volumeId, n, r, true)
+	elapsed := time.Since(start)
+	select {
+	case <-received:
+	default:
+		t.Fatal("the replica never received the forwarded delete")
+	}
+	if err == nil {
+		t.Fatal("a replica that never answers cannot ack the delete")
+	}
+	if elapsed < replicaRequestTimeout || elapsed > 5*time.Second {
+		t.Fatalf("delete failed after %v, want about the %v forward bound: %v", elapsed, replicaRequestTimeout, err)
+	}
+	if got := testutil.ToFloat64(timeouts) - timeoutsBefore; got != 1 {
+		t.Fatalf("replication timeout failures went up by %v, want 1: %v", got, err)
+	}
+}
+
 // TestReplicatedWriteGivesALargerBodyMoreTime: a replica that answers after
 // the bodiless bound, but within the bound for its body, still acks the write.
 func TestReplicatedWriteGivesALargerBodyMoreTime(t *testing.T) {
