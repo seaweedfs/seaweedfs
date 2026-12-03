@@ -319,9 +319,12 @@ func TestUploadRechecksTargetAtClose(t *testing.T) {
 		t.Fatalf("upload onto a directory was accepted")
 	}
 
-	w, err := fs.newFileWriter(sftp.NewRequest("Put", "/b/f"))
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
 	}
 	fake.mu.Lock()
 	fake.entries["/buckets/b/f"] = lockedEntry("f", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn})

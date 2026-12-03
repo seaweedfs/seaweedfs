@@ -210,12 +210,14 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	if flags.Append {
 		w.append, w.appendFrom = true, int64(filer.FileSize(existing))
 	}
-	// A read-write open reads the copied bytes, so whether it may read is
-	// decided on the entry they came from. Without read permission it still
-	// writes, like a write-only open. Only reading must not upload again.
-	if r.Pflags().Read && existing != nil {
-		w.readErr = fs.checkEntryPermission(absPath, existing, "read")
+	// Copied bytes are uploaded again only once the handle changes them. A
+	// read-write open reads them, so whether it may read is decided on the
+	// entry they came from. Without read permission it still writes.
+	if existing != nil {
 		w.skipUploadIfUnchanged = true
+		if flags.Read {
+			w.readErr = fs.checkEntryPermission(absPath, existing, "read")
+		}
 	}
 	fs.trackUpload(w)
 	return w, nil

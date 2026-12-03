@@ -138,3 +138,20 @@ func TestAppendAfterTruncate(t *testing.T) {
 		t.Errorf("uploaded = %q, want %q", got, []string{"abXY"})
 	}
 }
+
+func TestRefusedAppendLeavesFileAlone(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY|os.O_APPEND)
+	if err != nil {
+		t.Fatalf("open append: %v", err)
+	}
+	if _, err := f.WriteAt([]byte("12"), 0); err == nil {
+		t.Errorf("append: write at 0 succeeded")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 0 {
+		t.Errorf("uploaded %q after the only write was refused, want nothing", got)
+	}
+}
