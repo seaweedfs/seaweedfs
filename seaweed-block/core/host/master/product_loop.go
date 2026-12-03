@@ -255,7 +255,9 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 		h.noteGate(gateNoteTick, fmt.Sprintf("gate not run: the %d placements form no accepted topology", len(placements)))
 		return false, 0, 0, nil, nil
 	}
-	build := authority.BuildSnapshot(h.obs.Store().Snapshot(), topology, h.Publisher())
+	receipts := h.obs.Store().Snapshot()
+	build := authority.BuildSnapshot(receipts, topology, h.Publisher())
+	h.notePrimaryLosses(receipts, &build.Snapshot)
 	probeCount, blockedCount, directAsks := h.applyPromotionEvidenceGate(&build.Snapshot)
 	supported := supportedSnapshotVolumes(build.Snapshot)
 	unsupportedProbeCount, unsupportedBlockedCount, unsupportedDirectAsks := h.applyUnsupportedPromotionEvidenceGate(placements, build.Report, supported)
@@ -338,7 +340,13 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				}
 			}
 		}
-		if currentAcceptable && !readyCandidate {
+		// A recorded loss of the current primary (its own reports silent
+		// for the freshness window, on the master's receipt clock) is a
+		// replace trigger whatever the slot's flags still say: the tick
+		// runs a fencing round or records too-few, never a direct
+		// reassignment (that needs the primary's own not-ready answer).
+		lost := h.primaryLostAt(vol.VolumeID, vol.Authority.ReplicaID, vol.Authority.Epoch)
+		if currentAcceptable && !lost && !readyCandidate {
 			continue
 		}
 		probeCount++
@@ -357,8 +365,8 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// a survivor answered can be missing from the target.
 		// A primary in its boot grace is not replaced, so no fencing round
 		// cuts it off from its replicas while it starts.
-		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready)
-		bootGrace := replaceWanted && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
+		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready) || lost
+		bootGrace := replaceWanted && !lost && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
 		replacing := replaceWanted && !bootGrace
 		// decision names, on the gate's line, the branch this tick took, so a
 		// volume that keeps a lost primary says why.
@@ -377,6 +385,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			}
 		}
 		holdReason, holdWhy := "", ""
+		fencedReplace := false
 		if replacing && ok {
 			holdReason, holdWhy = automaticFailoverHold(result)
 		}
@@ -387,6 +396,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			h.recordVolumeBlockedEvent(vol.VolumeID, holdReason)
 		} else if (len(allowed) > 0 || emptyVolumeSurvivors(result, ok)) && replacing {
 			result, allowed = h.fencedDecision(vol.VolumeID, vol.Authority, result, len(candidates))
+			fencedReplace = len(allowed) > 0
 			decision = fmt.Sprintf("replace(fenced_at=%d)", vol.Authority.Epoch+1)
 			if len(allowed) == 0 {
 				decision = "replace(fencing_round_published_nothing)"
@@ -405,8 +415,8 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			decision = "replace(no_candidate_to_fence)"
 		}
 		if ok {
-			h.log.Printf("blockmaster: promotion gate volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v decision=%s",
-				vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, result.Candidates, allowed, decision)
+			h.log.Printf("blockmaster: promotion gate volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v primary_lost=%t decision=%s",
+				vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, result.Candidates, allowed, lost, decision)
 			h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
 		} else {
 			h.log.Printf("blockmaster: promotion gate volume=%s current=%s probe_unavailable", vol.VolumeID, vol.Authority.ReplicaID)
@@ -428,6 +438,15 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				slot.PromotionEvidence = adapter.PrimaryEvidence{}
 				slot.PlannedMoveAllowed = false
 			}
+		}
+		// A fenced replacement of a lost primary reaches the controller as
+		// a failover: its slot no longer reads acceptable, so the controller
+		// publishes the fenced target with its fenced evidence (the line is
+		// minted only at the fenced epoch), never keeping the old line nor
+		// routing the target as a planned rebalance without that epoch.
+		if lost && fencedReplace {
+			current := &vol.Slots[currentIdx]
+			current.Reachable, current.ReadyForPrimary = false, false
 		}
 		// After the (blocking) probe, judge the current primary from its
 		// own fresh heartbeat slot as it is now, not from the snapshot
@@ -795,8 +814,9 @@ func gateAcceptance(slot authority.ReplicaCandidate, servers map[string]authorit
 // volumes), and how the tick ended when it did not submit (the gate not run,
 // or its decisions dropped).
 const (
-	gateNoteBound = "bound"
-	gateNoteTick  = "tick"
+	gateNoteBound  = "bound"
+	gateNoteTick   = "tick"
+	gateNoteIngest = "ingest" // no report accepted from any server for the window (primary_loss.go)
 )
 
 // noteGate logs, once per change of its kind, why a product-loop tick left

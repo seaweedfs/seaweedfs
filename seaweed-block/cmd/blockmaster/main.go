@@ -212,7 +212,23 @@ func parseFlags(args []string) (flags, error) {
 	if f.launcherExternalISCSI && f.launcherCHAPSecretName == "" {
 		return flags{}, fmt.Errorf("cannot enable --launcher-external-iscsi without --launcher-iscsi-chap-secret-name")
 	}
+	if err := productLoopWithinFreshness(f.lifecycleLoop, f.freshnessWindow); err != nil {
+		return flags{}, err
+	}
 	return f, nil
+}
+
+// productLoopWithinFreshness refuses a product-loop interval of more than
+// half the freshness window: the promotion gate reads a loop gap longer than
+// the window as the master's own pause and restarts every primary's silence
+// clock, so with such an interval every tick would read as a pause and a
+// dead primary would never be replaced.
+func productLoopWithinFreshness(loop, freshness time.Duration) error {
+	window := authority.FreshnessConfig{FreshnessWindow: freshness}.EffectiveFreshnessWindow()
+	if loop > 0 && loop > window/2 {
+		return fmt.Errorf("--lifecycle-product-loop-interval %v is more than half of --freshness-window %v: every product-loop tick would read as the master's own pause, and a dead primary would never be replaced; set the interval to at most %v", loop, window, window/2)
+	}
+	return nil
 }
 
 func main() {
