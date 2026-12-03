@@ -223,7 +223,11 @@ func (p *recursiveListPage) append(key, dir string, entry *filer_pb.Entry, isDir
 		return
 	}
 	dirName, entryName, _ := entryUrlEncode(dir, entry.Name, p.req.encodingTypeUrl)
-	p.contents = append(p.contents, newListEntry(p.s3a, entry, "", dirName, entryName, p.bucketPrefix, p.req.fetchOwner, isDirectory, false))
+	item := newListEntry(p.s3a, entry, "", dirName, entryName, p.bucketPrefix, p.req.fetchOwner, isDirectory, false)
+	if p.req.userMetadata != nil {
+		item.UserMetadata = p.req.userMetadata(key, entry)
+	}
+	p.contents = append(p.contents, item)
 	p.lastKey = key
 }
 
