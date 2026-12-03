@@ -330,9 +330,9 @@ RF1 volume can use its static observation controller with the loop off.
 Turning the loop off later does not stop volumes already assigned; identical
 create and placement retries keep their existing result and conflict rules.
 
-New volumes are limited to **256 GiB** (274877906944 bytes). A larger create
+New volumes are limited to **1 TiB** (1099511627776 bytes). A larger create
 is refused with exit 78; its diagnostic includes `volume too large` and
-`exceeds the maximum of 274877906944 bytes`. No binding or placement follows.
+`exceeds the maximum of 1099511627776 bytes`. No binding or placement follows.
 
 To abandon the volume after creation or binding, delete the volume that never
 served:

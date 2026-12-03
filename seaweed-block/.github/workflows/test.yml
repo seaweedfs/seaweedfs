@@ -129,7 +129,7 @@ jobs:
 
       - name: Lab build tags stay out of images and releases
         if: matrix.suite == 'unit'
-        # swblock_lab_bigvol lifts the 256 GiB create cap and the local
+        # swblock_lab_bigvol lifts the 1 TiB create cap and the local
         # headroom refusal for scale rehearsals only; swblock_v11_format turns
         # on the draft v1.1 store format. The default test run pins the
         # release cap (TestReleaseBuildKeepsTheCreateCap) and the release
@@ -142,7 +142,7 @@ jobs:
           bash .github/scripts/lab-tag-check-test.sh
           for tags in swblock_lab_bigvol swblock_v11_format swblock_lab_bigvol,swblock_v11_format; do
             go vet -tags "$tags" ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
-            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'Lab|Headroom|Revision' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
+            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'Lab|Headroom|Revision|LegacyBound' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
             bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'TestV11FormatFollowsItsOwnTagAlone' ./core/storage/
           done
 

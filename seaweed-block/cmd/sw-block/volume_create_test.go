@@ -353,13 +353,13 @@ func testCreateAndPlaceLostReply(t *testing.T, lostReply string) {
 	args[len(args)-1] = "too-large"
 	for i := range args {
 		if args[i] == "--size-bytes" {
-			args[i+1] = "274877911040"
+			args[i+1] = "1099511631872" // 1 TiB + 4 KiB
 		}
 	}
 	beforeBindings := bindingCalls.Load()
 	out.Reset()
 	errout.Reset()
-	if code := run(args, &out, &errout); code != 78 || !strings.Contains(errout.String(), "exceeds the maximum of 274877906944 bytes") || out.Len() != 0 {
+	if code := run(args, &out, &errout); code != 78 || !strings.Contains(errout.String(), "exceeds the maximum of 1099511627776 bytes") || out.Len() != 0 {
 		t.Fatalf("size refusal: code=%d out=%q err=%q", code, &out, &errout)
 	}
 	if bindingCalls.Load() != beforeBindings {

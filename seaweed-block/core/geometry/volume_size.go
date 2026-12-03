@@ -16,16 +16,38 @@ const MaxVolumeBytes uint64 = (16 << 40) - 4096
 // created, so a volume that already exists keeps opening under
 // MaxVolumeBytes. A restore target takes its source's size.
 //
-// 256 GiB is 65,536 chunks of 4 MiB. A cut's commit checks the chunks it
-// names within one 2 s conditional update of HEAD; the worst of five
-// measured runs verified about 188,000 chunks in that time at 32 requests
-// in flight. Halved for the rest of the update (the HEAD write, the
-// manifest segments, a loaded or remote filer) and rounded down to a power
-// of two, that is 65,536 chunks.
+// 1 TiB is 262,144 chunks of 4 MiB. A cut's commit checks its chunks
+// before the HEAD update, under the cut's own time limit, and the bounded
+// HEAD step does constant work whatever the chunk count (the fixed-limits
+// table in docs/design/invariants.md); the 1 TiB gate rows measure it.
 //
 // A lab build (the swblock_lab_bigvol tag, volume_size_lab.go) raises it to
 // MaxVolumeBytes for scale rehearsals; a release build never carries that tag.
 const MaxNewVolumeBytes uint64 = newVolumeCap
+
+// MaxLegacyFormatVolumeBytes is the largest new volume at cluster format
+// level 0. A volume created there keeps the v1.0 store format, whose map
+// checkpoint refuses a volume above 256 GiB; a larger one needs format
+// level 1 (the finalize), which creates the v1.1 format.
+const MaxLegacyFormatVolumeBytes uint64 = 256 << 30
+
+// ErrSizeRequiresFormatLevel1 refuses a new volume above
+// MaxLegacyFormatVolumeBytes while the cluster's format level is 0.
+var ErrSizeRequiresFormatLevel1 = errors.New("size_requires_format_level_1")
+
+// ValidateNewVolumeSizeAtLevel is ValidateNewVolumeSize at the cluster's
+// format level: below level 1 a new volume is also held to
+// MaxLegacyFormatVolumeBytes (in any build), refused typed with the cure.
+// There is no forced upgrade.
+func ValidateNewVolumeSizeAtLevel(size uint64, level uint32) error {
+	if err := ValidateNewVolumeSize(size); err != nil {
+		return err
+	}
+	if level < 1 && size > MaxLegacyFormatVolumeBytes {
+		return fmt.Errorf("%w: %d bytes exceeds the maximum of %d bytes at cluster format level 0; finalize the v1.1 format (sw-block cluster finalize-format) for volumes up to %d bytes", ErrSizeRequiresFormatLevel1, size, MaxLegacyFormatVolumeBytes, MaxNewVolumeBytes)
+	}
+	return nil
+}
 
 // ErrVolumeTooLarge refuses a new volume above MaxNewVolumeBytes.
 var ErrVolumeTooLarge = errors.New("volume too large")

@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/auth"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/geometry"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -165,6 +166,9 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	s.host.log.Printf("blockmaster: CreateVolume volume=%q protocol=%q replication_factor=%d pvc=%q namespace=%q", spec.VolumeID, spec.Protocol, spec.ReplicationFactor, spec.PVCName, spec.PVCNamespace)
 	rec, err := s.host.createLifecycleVolume(ctx, spec)
 	if err != nil {
+		if errors.Is(err, geometry.ErrSizeRequiresFormatLevel1) {
+			return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %v", err), lifecycleclient.ReasonSizeRequiresFormatLevel1).Err()
+		}
 		if errors.Is(err, layout.ErrNoSnapshot) {
 			return nil, status.Errorf(codes.NotFound, "restore snapshot: %v", err)
 		}
@@ -205,6 +209,12 @@ func restoreRefusedForGood(err error) bool {
 // leaves the durable record not-ready; replay uses its same identity and
 // completes VOLUME/HEAD before publishing the one-way placement hint.
 func (h *Host) createLifecycleVolume(ctx context.Context, spec lifecycle.VolumeSpec) (lifecycle.VolumeRecord, error) {
+	// The size cap follows the cluster's format level: every create (the RPC,
+	// a restore target, the cluster-spec import) is admitted here, before any
+	// record; a binding needs that record.
+	if err := geometry.ValidateNewVolumeSizeAtLevel(spec.SizeBytes, h.formatLevel()); errors.Is(err, geometry.ErrSizeRequiresFormatLevel1) {
+		return lifecycle.VolumeRecord{}, err
+	}
 	rec, err := h.lifecycle.Volumes.CreateVolume(spec)
 	if err != nil {
 		return lifecycle.VolumeRecord{}, err

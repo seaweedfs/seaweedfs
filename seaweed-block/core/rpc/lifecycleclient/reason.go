@@ -26,6 +26,9 @@ const (
 	// ReasonHostHoldsWork: a host retire was refused because the host still
 	// holds a lease or an assignment for a volume.
 	ReasonHostHoldsWork = "HOST_HOLDS_WORK"
+	// ReasonSizeRequiresFormatLevel1: a new volume above 256 GiB was refused
+	// because the cluster's format level is 0 (finalize the v1.1 format).
+	ReasonSizeRequiresFormatLevel1 = "SIZE_REQUIRES_FORMAT_LEVEL_1"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in
