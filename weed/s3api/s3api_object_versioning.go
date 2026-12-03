@@ -2587,15 +2587,11 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 // - Before: N×1 to N×12 find operations per list
 // - After: 0 extra find operations (all metadata cached in .versions directory)
 //
+// Without useCached it reads the version file even when the cached metadata is
+// complete, since that keeps no type or user metadata.
+//
 // Returns ErrDeleteMarker if the latest version is a delete marker (expected condition, not an error).
-func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry) (*filer_pb.Entry, error) {
-	return s3a.latestVersionEntryFromDirectoryEntry(bucket, object, versionsDirEntry, true)
-}
-
-// latestVersionEntryFromDirectoryEntry is getLatestVersionEntryFromDirectoryEntry;
-// without useCached it reads the version file even when the pointer on the
-// .versions entry is complete, since the pointer keeps no type or user metadata.
-func (s3a *S3ApiServer) latestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry, useCached bool) (*filer_pb.Entry, error) {
+func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry, useCached bool) (*filer_pb.Entry, error) {
 	// Defensive nil check
 	if versionsDirEntry == nil {
 		return nil, fmt.Errorf("nil .versions directory entry")

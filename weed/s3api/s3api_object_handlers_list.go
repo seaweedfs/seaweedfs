@@ -630,7 +630,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				return fmt.Errorf("settle null object %s/%s: %w", p.dir, p.name, err)
 			}
 			fullObjectPath := strings.TrimPrefix(p.dir+"/"+p.name, bucketPrefix)
-			latest, lerr := s3a.latestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, versionsEntry, !cursor.readVersionFiles)
+			latest, lerr := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, versionsEntry, !cursor.readVersionFiles)
 			switch {
 			case lerr == nil:
 				if prefix := prefixForKey(p.dir, p.name); prefix != "" {
@@ -737,7 +737,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 					}
 					return "", fmt.Errorf("look up %s/%s%s: %w", fullDir, base, s3_constants.VersionsFolder, err)
 				}
-				latest, err := s3a.latestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry, !cursor.readVersionFiles)
+				latest, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry, !cursor.readVersionFiles)
 				if err != nil {
 					if errors.Is(err, ErrDeleteMarker) || errors.Is(err, filer_pb.ErrNotFound) {
 						continue
@@ -1559,7 +1559,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						fullObjectPath = bucketRelativePath + "/" + baseObjectName
 					}
 					// Use metadata from the already-fetched .versions directory entry
-					if latestVersionEntry, err := s3a.latestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry, !cursor.readVersionFiles); err == nil {
+					if latestVersionEntry, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry, !cursor.readVersionFiles); err == nil {
 						eachEntryFn(dir, latestVersionEntry)
 					} else if errors.Is(err, ErrDeleteMarker) {
 						// The current version is a delete marker, so a null object listed
