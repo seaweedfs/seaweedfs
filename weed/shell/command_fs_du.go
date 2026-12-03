@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -76,18 +77,18 @@ func (c *commandFsDu) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 	}
 
 	dir, name := util.FullPath(path).DirAndName()
-	walker := newDuWalker(commandEnv, *depth, duConcurrency)
-	total, err := walker.walkTop(context.Background(), util.FullPath(dir), name, writer)
-	if err != nil {
+	totals := newDuTotals(*depth, name, writer)
+	walker := &treewalk.Walker{Client: commandEnv, Concurrency: duConcurrency, PageSize: duPageSize}
+	if err := walker.Walk(context.Background(), util.FullPath(dir), name, totals); err != nil {
 		return err
 	}
 
-	walker.printTotals(writer)
+	totals.printTotals(writer)
 	if name == "" {
-		fmt.Fprintf(writer, "block:%4d\tlogical size:%10d\t%s\n", total.blocks, total.bytes, dir)
+		fmt.Fprintf(writer, "block:%4d\tlogical size:%10d\t%s\n", totals.top.blocks, totals.top.bytes, dir)
 	}
 
-	return walker.err()
+	return totals.err()
 
 }
 
@@ -112,207 +113,129 @@ var duPageSize uint32 = 1024
 // duConcurrency is how many directories fs.du lists at the same time.
 var duConcurrency = DefaultMaxParallelization
 
-// duWalker adds up directory trees depth first, listing up to concurrency
-// directories at a time. A subdirectory gets a goroutine of its own while the
-// concurrency allows one and is walked in place otherwise. Each directory is
-// listed a page at a time, and a page's subdirectories are walked before the
-// next page is listed, so memory grows with the depth of the tree and the
-// concurrency, not with the number or the width of its directories.
-type duWalker struct {
-	filerClient filer_pb.FilerClient
-	maxDepth    int
-	// one slot per goroutine walking beside the caller's
-	slots chan struct{}
+// duTotals adds up a walk. A directory's total is what its pages list plus
+// the totals of its subdirectories, which are done before it is.
+type duTotals struct {
+	maxDepth int
+	// with a prefix, each file it matches is printed
+	printFile func(dir util.FullPath, entry *filer_pb.Entry)
+	// with a prefix and no depth, nothing below a matched directory is walked
+	descend bool
 
 	mu sync.Mutex
+	// directories being walked: the files listed so far and the totals of the
+	// subdirectories that are done
+	running map[util.FullPath]duUsage
 	// directories 1 to maxDepth levels below the top
 	totals   map[util.FullPath]duUsage
+	top      duUsage
 	failures int
 	failure  error
 }
 
-func newDuWalker(filerClient filer_pb.FilerClient, maxDepth, concurrency int) *duWalker {
-	return &duWalker{
-		filerClient: filerClient,
-		maxDepth:    maxDepth,
-		slots:       make(chan struct{}, concurrency-1),
-		totals:      make(map[util.FullPath]duUsage),
+func newDuTotals(maxDepth int, prefix string, writer io.Writer) *duTotals {
+	d := &duTotals{
+		maxDepth: maxDepth,
+		descend:  prefix == "" || maxDepth > 0,
+		running:  make(map[util.FullPath]duUsage),
+		totals:   make(map[util.FullPath]duUsage),
 	}
-}
-
-// duChildren adds up the subdirectories of one directory as they finish.
-type duChildren struct {
-	wg    sync.WaitGroup
-	mu    sync.Mutex
-	total duUsage
-}
-
-func (c *duChildren) add(usage duUsage) {
-	c.mu.Lock()
-	c.total.add(usage)
-	c.mu.Unlock()
-}
-
-// wait returns the sum once the subdirectories walked by goroutines are done.
-func (c *duChildren) wait() duUsage {
-	c.wg.Wait()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.total
-}
-
-// walkTop adds up dir, or with a prefix only the entries of dir whose names
-// start with it. Each file a prefix matches is printed on a line of its own.
-func (w *duWalker) walkTop(ctx context.Context, dir util.FullPath, prefix string, writer io.Writer) (total duUsage, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	var printFile func(entry *filer_pb.Entry)
 	if prefix != "" {
-		printFile = func(entry *filer_pb.Entry) {
+		d.printFile = func(dir util.FullPath, entry *filer_pb.Entry) {
 			usage := fileDuUsage(entry)
 			fmt.Fprintf(writer, "block:%4d\tlogical size:%10d\t%s/%s\n", usage.blocks, usage.bytes, dir, entry.Name)
 		}
 	}
-	// with a prefix and no depth, nothing below a matched directory is printed
-	descend := prefix == "" || w.maxDepth > 0
+	return d
+}
 
-	var children duChildren
-	err = w.list(ctx, dir, prefix, printFile, func(files duUsage, subDirs []string) {
-		total.add(files)
-		if descend {
-			w.walkSubDirs(ctx, &children, dir, subDirs, 1)
+func (d *duTotals) Started(dir util.FullPath, depth int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.running[dir] = duUsage{}
+}
+
+func (d *duTotals) Listing(util.FullPath) {}
+
+func (d *duTotals) Listed(page *treewalk.Page) []string {
+	var files duUsage
+	var subDirs []string
+	for _, entry := range page.Entries {
+		if entry.IsDirectory {
+			subDirs = append(subDirs, entry.Name)
+			continue
 		}
-	})
+		files.add(fileDuUsage(entry))
+		// only the top directory is listed with the prefix
+		if page.Depth == 0 && d.printFile != nil {
+			d.printFile(page.Dir, entry)
+		}
+	}
+	d.mu.Lock()
+	usage := d.running[page.Dir]
+	usage.add(files)
+	d.running[page.Dir] = usage
+	d.mu.Unlock()
+	if page.Depth == 0 && !d.descend {
+		return nil
+	}
+	return subDirs
+}
+
+// Done adds a finished directory to its parent. If its listing failed, the
+// pages before the failure still count and the failure is recorded; the top
+// directory's failure is returned by the walk itself.
+func (d *duTotals) Done(dir util.FullPath, depth int, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	total := d.running[dir]
+	delete(d.running, dir)
+	if depth == 0 {
+		d.top = total
+		return
+	}
 	if err != nil {
-		// nothing is printed after this, so stop the walks under way
-		cancel()
-		children.wait()
-		return total, err
-	}
-	total.add(children.wait())
-	return total, nil
-}
-
-// walk adds up everything below dir, which is depth levels below the top. If
-// a page of its listing fails, the pages before it still count and the
-// failure is recorded.
-func (w *duWalker) walk(ctx context.Context, dir util.FullPath, depth int) (total duUsage) {
-	var children duChildren
-	err := w.list(ctx, dir, "", nil, func(files duUsage, subDirs []string) {
-		total.add(files)
-		w.walkSubDirs(ctx, &children, dir, subDirs, depth+1)
-	})
-	if err != nil {
-		w.fail(fmt.Errorf("%s: %w", dir, err))
-	}
-	total.add(children.wait())
-	if depth <= w.maxDepth {
-		w.mu.Lock()
-		w.totals[dir] = total
-		w.mu.Unlock()
-	}
-	return total
-}
-
-// list lists dir, or with a prefix only the entries starting with it, a page
-// at a time. Once a page's stream is done, eachPage gets the page's file usage
-// and subdirectory names, so no listing stays open while subdirectories are
-// walked. A page that fails is dropped and its error returned.
-func (w *duWalker) list(ctx context.Context, dir util.FullPath, prefix string, eachFile func(entry *filer_pb.Entry), eachPage func(files duUsage, subDirs []string)) error {
-	startFrom := ""
-	for {
-		var files duUsage
-		var subDirs []string
-		var count uint32
-		lastName := startFrom
-		err := filer_pb.List(ctx, w.filerClient, string(dir), prefix, func(entry *filer_pb.Entry, isLast bool) error {
-			count++
-			lastName = entry.Name
-			if entry.IsDirectory {
-				subDirs = append(subDirs, entry.Name)
-				return nil
-			}
-			files.add(fileDuUsage(entry))
-			if eachFile != nil {
-				eachFile(entry)
-			}
-			return nil
-		}, startFrom, false, duPageSize)
-		if err != nil {
-			return err
+		d.failures++
+		if d.failure == nil {
+			d.failure = fmt.Errorf("%s: %w", dir, err)
 		}
-		eachPage(files, subDirs)
-		if count < duPageSize {
-			return nil
-		}
-		// a store that does not move past the cursor would page forever
-		if lastName == startFrom {
-			return fmt.Errorf("list %s: pagination stuck at %q", dir, startFrom)
-		}
-		startFrom = lastName
+	}
+	parentDir, _ := dir.DirAndName()
+	parent := util.FullPath(parentDir)
+	usage := d.running[parent]
+	usage.add(total)
+	d.running[parent] = usage
+	if depth <= d.maxDepth {
+		d.totals[dir] = total
 	}
 }
 
-// walkSubDirs walks the named subdirectories of parent, which are depth levels
-// below the top, each in a goroutine of its own while a slot is free and in
-// place otherwise, and adds their totals to children.
-func (w *duWalker) walkSubDirs(ctx context.Context, children *duChildren, parent util.FullPath, names []string, depth int) {
-	for _, name := range names {
-		if ctx.Err() != nil {
-			return
-		}
-		child := parent.Child(name)
-		select {
-		case w.slots <- struct{}{}:
-			children.wg.Add(1)
-			go func() {
-				defer children.wg.Done()
-				usage := w.walk(ctx, child, depth)
-				<-w.slots
-				children.add(usage)
-			}()
-		default:
-			children.add(w.walk(ctx, child, depth))
-		}
-	}
-}
-
-func (w *duWalker) fail(err error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.failures++
-	if w.failure == nil {
-		w.failure = err
-	}
-}
-
-func (w *duWalker) err() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	switch w.failures {
+func (d *duTotals) err() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch d.failures {
 	case 0:
 		return nil
 	case 1:
-		return fmt.Errorf("the totals are incomplete: %w", w.failure)
+		return fmt.Errorf("the totals are incomplete: %w", d.failure)
 	}
-	return fmt.Errorf("the totals are incomplete, %d directories could not be listed in full, the first: %w", w.failures, w.failure)
+	return fmt.Errorf("the totals are incomplete, %d directories could not be listed in full, the first: %w", d.failures, d.failure)
 }
 
 // printTotals prints the directory totals the way du does: each directory
 // after the directories below it, and siblings in name order.
-func (w *duWalker) printTotals(writer io.Writer) {
+func (d *duTotals) printTotals(writer io.Writer) {
 	type dirTotal struct {
 		path  util.FullPath
 		parts []string
 		usage duUsage
 	}
-	w.mu.Lock()
-	dirs := make([]dirTotal, 0, len(w.totals))
-	for path, usage := range w.totals {
+	d.mu.Lock()
+	dirs := make([]dirTotal, 0, len(d.totals))
+	for path, usage := range d.totals {
 		dirs = append(dirs, dirTotal{path: path, parts: strings.Split(string(path), "/"), usage: usage})
 	}
-	w.mu.Unlock()
+	d.mu.Unlock()
 	sort.Slice(dirs, func(i, j int) bool {
 		a, b := dirs[i].parts, dirs[j].parts
 		for k := 0; k < len(a) && k < len(b); k++ {
@@ -323,7 +246,7 @@ func (w *duWalker) printTotals(writer io.Writer) {
 		// one holds the other: the one further down comes first
 		return len(a) > len(b)
 	})
-	for _, d := range dirs {
-		fmt.Fprintf(writer, "block:%4d\tlogical size:%10d\t%s\n", d.usage.blocks, d.usage.bytes, d.path)
+	for _, dir := range dirs {
+		fmt.Fprintf(writer, "block:%4d\tlogical size:%10d\t%s\n", dir.usage.blocks, dir.usage.bytes, dir.path)
 	}
 }
