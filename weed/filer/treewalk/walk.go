@@ -101,6 +101,10 @@ func (w *walk) walkDir(ctx context.Context, dir util.FullPath, depth int) {
 	w.visitor.Done(dir, depth, err)
 }
 
+// pageRetryFor is how long a page that fails with a transient error, as when
+// the filer restarts, is asked for again before the listing fails.
+const pageRetryFor = time.Minute
+
 // list lists dir a page at a time and starts the walks of the subdirectories
 // the visitor picks from each page before listing the next. A page that fails
 // is dropped and its error returned.
@@ -114,13 +118,16 @@ func (w *walk) list(ctx context.Context, dir util.FullPath, depth int, prefix st
 			return err
 		}
 		page := &Page{Dir: dir, Depth: depth, After: after, Start: time.Now()}
-		err := w.Client.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			var err error
-			page.Snapshot, err = filer_pb.DoSeaweedListWithSnapshot(ctx, client, dir, prefix, func(entry *filer_pb.Entry, isLast bool) error {
-				page.Entries = append(page.Entries, entry)
-				return nil
-			}, after, false, w.PageSize, 0)
-			return err
+		err := util.RetryWithBackoff(ctx, "list "+string(dir), pageRetryFor, util.IsTransientError, func() error {
+			page.Entries = nil
+			return w.Client.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				var err error
+				page.Snapshot, err = filer_pb.DoSeaweedListWithSnapshot(ctx, client, dir, prefix, func(entry *filer_pb.Entry, isLast bool) error {
+					page.Entries = append(page.Entries, entry)
+					return nil
+				}, after, false, w.PageSize, 0)
+				return err
+			})
 		})
 		page.End = time.Now()
 		if err != nil {
