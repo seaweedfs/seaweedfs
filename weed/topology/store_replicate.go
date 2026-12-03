@@ -317,6 +317,7 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 	stats.VolumeServerReplicationTargets.Observe(float64(replicaCount))
 
 	if replicaCount > 0 { //send to other replica locations
+		bound := replicaRequestTimeout
 		// background, not r.Context(): a client disconnect must not orphan replica deletes
 		if err = DistributedOperation(context.Background(), remoteLocations, func(_ context.Context, location operation.Location) error {
 			query := "?type=replicate"
@@ -335,9 +336,9 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			// Not derived from DistributedOperation's context, which ends
 			// when another replica fails: the needle is gone here already,
 			// so each replica must still be asked to drop its copy.
-			ctx, cancel := context.WithTimeout(context.Background(), replicaRequestTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), bound)
 			defer cancel()
-			return replicaDeadlineError(ctx, replicaRequestTimeout, util_http.Delete(ctx, url, string(jwt)))
+			return replicaDeadlineError(ctx, bound, util_http.Delete(ctx, url, string(jwt)))
 		}); err != nil {
 			reason := classifyReplicationError(err)
 			stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpDelete, reason).Inc()
