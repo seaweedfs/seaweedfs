@@ -83,6 +83,20 @@ func TestLseekFindsDataOutsideTheChunks(t *testing.T) {
 	}
 }
 
+func TestLseekFindsTheHoleInACachedRemoteFile(t *testing.T) {
+	wfs, fh := newOpenFileHandle(t, 0)
+	fh.SetEntry(&filer_pb.Entry{
+		Name:        "file.txt",
+		Attributes:  &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 100, Mtime: 2, Inode: fh.inode},
+		Chunks:      []*filer_pb.FileChunk{{FileId: "data", Offset: 0, Size: 10}},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteMtime: 1},
+	})
+
+	if got, status := lseek(wfs, fh, 0, SEEK_HOLE); status != fuse.OK || got != 10 {
+		t.Errorf("SEEK_HOLE from 0 = %d, %v; want 10, OK", got, status)
+	}
+}
+
 // Upload workers append chunks to the entry while lseek reads the size.
 func TestLseekReadsTheSizeUnderTheEntryLock(t *testing.T) {
 	wfs, fh := newOpenFileHandle(t, 0)

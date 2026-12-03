@@ -46,8 +46,8 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 	entry := fh.GetEntry()
 	entry.RLock()
 	fileSize := int64(filer.FileSize(entry.Entry))
-	// Inline content and a remote file's data are not in the chunk group.
-	dataOutsideChunks := len(entry.Entry.GetContent()) > 0 || entry.Entry.GetRemoteEntry() != nil
+	// Inline content and an uncached remote file's data are not in the chunk group.
+	dataOutsideChunks := len(entry.Entry.GetContent()) > 0 || entry.Entry.IsInRemoteOnly()
 	entry.RUnlock()
 	offset := max(int64(in.Offset), 0)
 
