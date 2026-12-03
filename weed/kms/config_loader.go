@@ -53,6 +53,18 @@ func (loader *ConfigLoader) LoadConfigurations() error {
 }
 
 func (loader *ConfigLoader) load(s *kmsSettings) error {
+	// S3 wraps and unwraps data keys with the default provider alone, so it comes from this
+	// config and not from the manager, which still holds the providers earlier loads listed.
+	if _, listed := s.providers[s.defaultProvider]; s.defaultProvider != "" && !listed {
+		return fmt.Errorf("default KMS provider %s isn't listed under providers", s.defaultProvider)
+	}
+	if s.defaultProvider == "" && len(s.names) > 0 {
+		s.defaultProvider = s.names[0]
+		if len(s.names) > 1 {
+			glog.Warningf("KMS default_provider isn't set, so S3 uses %s, the first provider by name. Adding a provider whose name sorts first would switch S3 to it, and objects encrypted before would be unreadable until default_provider names %s", s.defaultProvider, s.defaultProvider)
+		}
+	}
+
 	for _, name := range s.names {
 		if err := loader.loadSingleKMSProvider(name, s.providers[name]); err != nil {
 			glog.Errorf("Failed to load KMS provider %s: %v", name, err)
@@ -233,14 +245,6 @@ func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config in
 
 // initializeGlobalKMSProvider initializes the global KMS provider for backwards compatibility
 func (loader *ConfigLoader) initializeGlobalKMSProvider(defaultProviderName string) error {
-	if defaultProviderName == "" {
-		// If no default provider, try to use the first available provider
-		providers := loader.manager.ListKMSProviders()
-		if len(providers) > 0 {
-			defaultProviderName = providers[0]
-		}
-	}
-
 	if defaultProviderName == "" {
 		glog.V(2).Infof("No KMS providers configured, skipping global KMS initialization")
 		return nil
