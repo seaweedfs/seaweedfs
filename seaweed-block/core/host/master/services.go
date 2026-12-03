@@ -344,6 +344,10 @@ func (s *services) DeleteVolume(ctx context.Context, req *control.DeleteVolumeRe
 		}
 		return stores.WorkspaceBindings.DeleteVolume(req.GetVolumeId())
 	})
+	if errors.Is(err, authority.ErrWorkspaceHolderNotReleased) {
+		// Typed, so a client keys on the reason, never the message text.
+		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonHolderNotReleased).Err()
+	}
 	if err != nil {
 		return nil, workspaceError(err)
 	}

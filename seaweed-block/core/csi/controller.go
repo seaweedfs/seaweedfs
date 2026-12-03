@@ -9,6 +9,7 @@ import (
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/seaweedfs/seaweed-block/core/geometry"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -101,6 +102,15 @@ func (s *ControllerServer) resolveKubernetesMetadata(ctx context.Context, spec *
 	return nil
 }
 
+// DeletePendingPrefix starts the answer to a delete blockmaster refuses for
+// the volume's state (FailedPrecondition): blockmaster's reason follows it.
+const DeletePendingPrefix = "delete pending: blockmaster keeps the volume"
+
+// HolderNotReleasedNote follows a live-holder refusal: in this release a
+// Kubernetes volume's holder has no lease to release, so its delete stays
+// pending, and the note says how long the data stays.
+const HolderNotReleasedNote = "the volume's holder has not released it; the PV stays, and the volume's data stays only as long as its generated pod (ephemeral, the default) or on its node (hostpath restart persistence)"
+
 func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeRequest) (*csipb.DeleteVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
@@ -109,6 +119,16 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVo
 		return nil, status.Error(codes.Unimplemented, "dynamic provisioning is not configured")
 	}
 	if err := s.provisioner.DeleteVolume(ctx, req.GetVolumeId()); err != nil {
+		// blockmaster refuses a delete for the volume's state (a holder that
+		// has not released it, a pending move or placement, no lifecycle
+		// store): answer it typed with its reason, never as Internal.
+		if status.Code(err) == codes.FailedPrecondition {
+			reason := status.Convert(err).Message()
+			if lifecycleclient.Reason(err) == lifecycleclient.ReasonHolderNotReleased {
+				return nil, status.Errorf(codes.FailedPrecondition, "%s (%s): %s", DeletePendingPrefix, HolderNotReleasedNote, reason)
+			}
+			return nil, status.Errorf(codes.FailedPrecondition, "%s: %s", DeletePendingPrefix, reason)
+		}
 		return nil, status.Errorf(codes.Internal, "delete volume intent: %v", err)
 	}
 	return &csipb.DeleteVolumeResponse{}, nil
