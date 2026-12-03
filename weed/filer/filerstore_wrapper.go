@@ -487,6 +487,7 @@ func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath u
 		return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
 	}
 
+	orderedByName := fsw.listsInNameOrder(dirPath)
 	// lastFileName must stay at the last name delivered to eachEntryFunc; the
 	// raw scan cursor runs ahead over non-matching names and cannot be returned.
 	count := int64(0)
@@ -518,7 +519,8 @@ func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath u
 				return
 			}
 		}
-		if scanName >= prefix && !strings.HasPrefix(scanName, prefix) {
+		// A store that pages by path hash can still have matches on later pages.
+		if orderedByName && scanName >= prefix && !strings.HasPrefix(scanName, prefix) {
 			return
 		}
 	}
