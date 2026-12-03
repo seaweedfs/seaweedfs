@@ -58,9 +58,21 @@ var checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
 // timeout (a stalled filer or master cannot hold the command longer); exit
 // >= 0 means refused.
 func refuseUnlessSingleFiler(name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return refuseUnlessSingleFilerWithin(context.Background(), name, f, timeout, stdout, stderr)
+}
+
+// refuseUnlessSingleFilerWithin is refuseUnlessSingleFiler bounded by parent
+// too (a caller's whole-pass deadline or cancellation); a refusal names the
+// parent's cancellation cause.
+func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	err := checkSingleFiler(ctx, f)
+	if err != nil && parent.Err() != nil {
+		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
+			err = fmt.Errorf("%w (%v)", err, c)
+		}
+	}
 	switch {
 	case err == nil:
 		return -1

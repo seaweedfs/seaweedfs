@@ -859,6 +859,10 @@ sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --orph
 sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --depth data --timeout 10m --orphans
 ```
 
+`--timeout` is a no-progress window, not a bound on the pass: the pass fails only after that long without completing
+an object read, so a large volume with many snapshots is not cut off while it is still progressing. `--deadline`
+optionally bounds the whole pass.
+
 The JSON field `MasterIdentityChecked` states whether the full VOLUME id was checked against the master. Offline directory inspection reports `false`. A name without `--master` that has no VOLUME in the supplied directory is an argument error, with no store finding.
 
 

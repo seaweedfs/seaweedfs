@@ -216,3 +216,27 @@ func TestVerifyLayoutRequiresStableHeadForMissingAndOrphans(t *testing.T) {
 		})
 	}
 }
+
+// One directory listed in several pages renews a verify pass's window on
+// every page, not only once the whole directory is listed: listPages calls
+// onPage after each page.
+func TestLayoutStoreListRenewsOnEveryPage(t *testing.T) {
+	fb, id := verifyFixtureVolume(t)
+	dir := path.Join("/blocks", layout.VolumeDir("v", id), "seg")
+	s, err := NewLayoutStore(fb.fakeFiler, fb.fakeBlobs, path.Join("/blocks", layout.VolumeDir("v", id)), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < verifyListPage+3; i++ {
+		putFile(t, fb.fakeFiler, path.Join(dir, strings.Repeat("x", 4)+string(rune('A'+i%26))+string(rune('a'+i/26%26))+string(rune('a'+i/676))), []byte("s"))
+	}
+	pages := 0
+	names, err := s.listPages(context.Background(), dir, func() { pages++ })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := len(names)/verifyListPage + 1
+	if len(names) <= verifyListPage || pages != want {
+		t.Fatalf("listed %d names in %d renewals, want one renewal per page (%d pages of %d)", len(names), pages, want, verifyListPage)
+	}
+}

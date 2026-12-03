@@ -17,6 +17,12 @@ const verifyListPage = 1000
 // List returns the entry names of directory p under the store base, all
 // pages, in name order. A missing directory lists as empty.
 func (s *LayoutStore) List(ctx context.Context, p string) ([]string, error) {
+	return s.listPages(ctx, p, nil)
+}
+
+// listPages is List, calling onPage (when set) after each page read: a long
+// directory renews a verify pass's no-progress window page by page.
+func (s *LayoutStore) listPages(ctx context.Context, p string, onPage func()) ([]string, error) {
 	if !path.IsAbs(p) || path.Clean(p) != p || !strings.HasPrefix(p, path.Dir(s.root)+"/") {
 		return nil, errors.New("chunkstore: list path outside the store base")
 	}
@@ -26,6 +32,9 @@ func (s *LayoutStore) List(ctx context.Context, p string) ([]string, error) {
 		page, err := s.f.ListEntries(ctx, p, "", after, verifyListPage)
 		if err != nil {
 			return nil, err
+		}
+		if onPage != nil {
+			onPage()
 		}
 		for _, e := range page {
 			out = append(out, e.Name)
@@ -50,7 +59,8 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 		return layout.VerifyResult{}, errors.New("chunkstore: verify needs a clean absolute chunk base")
 	}
 	s := &LayoutStore{f: f, b: b, root: path.Join(base, vol)}
-	opts.List = s.List
+	progress := opts.Progress
+	opts.List = func(ctx context.Context, p string) ([]string, error) { return s.listPages(ctx, p, progress) }
 	opts.Stat = s.verifyStat
 	// Keep the generation from the same lookup as the HEAD bytes walked by
 	// Verify. A later lookup must confirm every observed HEAD, including live
@@ -95,6 +105,9 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 	sort.Strings(paths)
 	for _, p := range paths {
 		_, head, found, readErr := s.verifyHead(ctx, p)
+		if readErr == nil && progress != nil {
+			progress() // each final confirmation renews the pass's window
+		}
 		if heads[p].Gen == 0 || !found || readErr != nil || head.Gen == 0 || head.Gen != heads[p].Gen || head.VolumeID != heads[p].VolumeID {
 			why = fmt.Sprintf("HEAD changed or generation unavailable: %s", p)
 			if readErr != nil {

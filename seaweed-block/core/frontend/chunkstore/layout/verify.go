@@ -43,6 +43,10 @@ type VerifyOptions struct {
 	// Stat checks a chunk's presence and size without reading its body.
 	// In-memory callers may omit it and supply those bytes through Fetch.
 	Stat func(ctx context.Context, p string, expectedSize uint64) (found bool, err error)
+	// Progress, when set, is called after every object read (fetch, stat or
+	// list) that completed without error: a caller bounds the pass by the
+	// time since the last one, not by its total length.
+	Progress func()
 }
 
 // Finding is one problem found at Path (relative to <base>).
@@ -103,6 +107,34 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 	}
 	if opts.Orphans && opts.List == nil {
 		return VerifyResult{}, errors.New("layout: verify orphans needs a list")
+	}
+	if progress := opts.Progress; progress != nil {
+		inner := fetch
+		fetch = func(ctx context.Context, p string) ([]byte, bool, error) {
+			b, ok, err := inner(ctx, p)
+			if err == nil {
+				progress()
+			}
+			return b, ok, err
+		}
+		if stat := opts.Stat; stat != nil {
+			opts.Stat = func(ctx context.Context, p string, expectedSize uint64) (bool, error) {
+				ok, err := stat(ctx, p, expectedSize)
+				if err == nil {
+					progress()
+				}
+				return ok, err
+			}
+		}
+		if list := opts.List; list != nil {
+			opts.List = func(ctx context.Context, p string) ([]string, error) {
+				names, err := list(ctx, p)
+				if err == nil {
+					progress()
+				}
+				return names, err
+			}
+		}
 	}
 	v := &verifier{base: base, vol: vol, fetch: fetch, opts: opts, ownPool: map[string]bool{}, ownMeta: map[string]bool{}, owners: map[string]ownerID{}, checked: map[verifyChunkKey]bool{}, geometry: map[string]Geometry{}}
 	v.res.Complete = true
