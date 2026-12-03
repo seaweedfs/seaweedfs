@@ -258,7 +258,7 @@ func TestDeleteErrorWithoutBodyIsTheStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := Delete(server.URL, ""); err == nil || err.Error() != "500 Internal Server Error" {
+	if err := Delete(context.Background(), server.URL, ""); err == nil || err.Error() != "500 Internal Server Error" {
 		t.Errorf("got %v, want %q", err, "500 Internal Server Error")
 	}
 }
@@ -270,7 +270,7 @@ func TestDeleteReturnsInvalidRequestErrorBeforeAddingAuth(t *testing.T) {
 		}
 	}()
 
-	if err := Delete("http://[::1", "jwt"); err == nil {
+	if err := Delete(context.Background(), "http://[::1", "jwt"); err == nil {
 		t.Fatal("expected invalid request error")
 	}
 }
@@ -288,7 +288,7 @@ func TestDeleteTreatsNoContentAsSuccess(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := Delete(server.URL, ""); err != nil {
+	if err := Delete(context.Background(), server.URL, ""); err != nil {
 		t.Fatalf("expected 204 DELETE to succeed, got %v", err)
 	}
 }
@@ -300,7 +300,7 @@ func TestDeleteProxiedReturnsInvalidRequestErrorBeforeAddingAuth(t *testing.T) {
 		}
 	}()
 
-	if _, _, err := DeleteProxied("http://[::1", "jwt"); err == nil {
+	if _, _, err := DeleteProxied(context.Background(), "http://[::1", "jwt"); err == nil {
 		t.Fatal("expected invalid request error")
 	}
 }

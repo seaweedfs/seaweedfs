@@ -144,3 +144,38 @@ func TestFipsModeIsReadFromTheEnvironment(t *testing.T) {
 		t.Fatalf("got %v, want the %s value refused", err, FipsModeEnv)
 	}
 }
+
+func TestFipsModeDefaultAppliesWhenNothingElseSetsTheMode(t *testing.T) {
+	t.Setenv(FipsModeEnv, "")
+	t.Setenv(FipsModeDefaultEnv, "on")
+	cases := []struct{ env, toml, wantSource, wantMode string }{
+		{"", "", FipsModeDefaultEnv, "on"},
+		{"", "[fips]\nmode = \"\"\n", FipsModeDefaultEnv, "on"},
+		{"", "[fips]\nmode = \"strict\"\n", "security.toml: fips.mode", "strict"},
+		{"off", "", FipsModeEnv, "off"},
+	}
+	for _, tc := range cases {
+		t.Setenv(FipsModeEnv, tc.env)
+		source, mode, err := resolveFipsMode("security.toml", securityToml(t, tc.toml))
+		if err != nil || source != tc.wantSource || mode != tc.wantMode {
+			t.Errorf("env %q, file %q: got %q from %q, %v; want %q from %q", tc.env, tc.toml, mode, source, err, tc.wantMode, tc.wantSource)
+		}
+	}
+	t.Setenv(FipsModeEnv, "")
+	t.Setenv(FipsModeDefaultEnv, "")
+	if source, mode, err := resolveFipsMode("security.toml", securityToml(t, "")); err != nil || mode != "" {
+		t.Errorf("an empty default: got %q from %q, %v; want no mode", mode, source, err)
+	}
+}
+
+func TestFipsModeDefaultMismatchSaysHowToPickAnotherMode(t *testing.T) {
+	setFIPS140Godebug(t, "off")
+	err := checkResolvedFipsMode(FipsModeDefaultEnv, "on")
+	want := FipsModeDefaultEnv + ` is "on", which needs GODEBUG=fips140=on; this process runs with fips140=off; to run in another mode, set WEED_FIPS_MODE (or fips.mode) instead of the fips140 GODEBUG`
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v\nwant %s", err, want)
+	}
+	if err := checkResolvedFipsMode("security.toml: fips.mode", "on"); err == nil || strings.Contains(err.Error(), "instead of") {
+		t.Fatalf("a mismatch with the file should not carry the hint: %v", err)
+	}
+}

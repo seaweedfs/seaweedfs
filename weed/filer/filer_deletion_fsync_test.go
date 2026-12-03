@@ -394,3 +394,35 @@ func TestDurableDeleteRetriesAServerError(t *testing.T) {
 		t.Fatalf("the failed durable delete lost its pending record or fsync mark")
 	}
 }
+
+func TestRecursiveDeleteKeepsChunksAChildRuleRetains(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/d/keep", DisableChunkDeletion: true}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := f.CreateEntry(ctx, &Entry{FullPath: "/d", Attr: Attr{Mode: os.ModeDir | 0755}}, nil, false, false, nil, true, 255); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"/d/keep.txt":  "5,01637037d6",
+		"/d/other.txt": "5,02637037d6",
+	}
+	for path, fid := range files {
+		entry := &Entry{FullPath: util.FullPath(path), Attr: Attr{Mode: 0644, Mtime: time.Now()}, Chunks: []*filer_pb.FileChunk{{FileId: fid}}}
+		if err := f.CreateEntry(ctx, entry, nil, false, false, nil, true, 255); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	for path, fid := range files {
+		if got, want := f.deletionEpoch(fid) != 0, path == "/d/other.txt"; got != want {
+			t.Errorf("%s: chunk queued %v, want %v", path, got, want)
+		}
+	}
+}

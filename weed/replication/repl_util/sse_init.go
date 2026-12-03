@@ -44,8 +44,6 @@ func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
 	loader := kms.NewConfigLoader(util.GetViper())
 	if err := loader.LoadConfigurations(); err != nil {
 		glog.Warningf("KMS initialization from config failed: %v (SSE-KMS decryption will not be available)", err)
-	} else if err := loader.ValidateConfiguration(); err != nil {
-		glog.Warningf("KMS configuration validation failed: %v (SSE-KMS decryption will not be available)", err)
 	} else {
 		glog.V(0).Infof("KMS initialized for replication")
 	}
