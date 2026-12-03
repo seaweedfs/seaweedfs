@@ -579,8 +579,11 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Budget:              p.cfg.ChunkBudget,
 		COWSpillLimit:       p.cfg.ChunkCOWSpillLimit,
 		COWSpillFree:        spillFree(p.cfg.StorageRoot),
-		CaptureAllowed: func() error {
-			cur := p.view.Projection()
+		CaptureAllowed: func(ctx context.Context) error {
+			cur, err := p.projectionWithin(ctx)
+			if err != nil {
+				return err
+			}
 			if !cur.Healthy || cur.VolumeID != volumeID || lin.volumeID != volumeID {
 				return fmt.Errorf("%w: volume %s is not a healthy primary here", ErrChunkNotPrimary, volumeID)
 			}

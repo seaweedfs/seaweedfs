@@ -1350,7 +1350,7 @@ func (l *chunkLayerImpl) register() (done func(), err error) {
 	return l.wg.Done, nil
 }
 
-func (l *chunkLayerImpl) admit() (err error) {
+func (l *chunkLayerImpl) admit(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			l.abortCOW(err)
@@ -1373,7 +1373,7 @@ func (l *chunkLayerImpl) admit() (err error) {
 		return fmt.Errorf("%w: %w", errChunkCaptureRefused, errChunkBaseInstalling)
 	}
 	if gate := l.cfg.CaptureAllowed; gate != nil {
-		if err := gate(); err != nil {
+		if err := gate(ctx); err != nil {
 			return fmt.Errorf("%w: %w", errChunkCaptureRefused, err)
 		}
 	}
@@ -1669,7 +1669,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,
 			float64(st.HeadReadbackNs+st.CommitStateNs+st.MapPersistNs)/1e6, float64(st.TotalNs)/1e6, errorText)
 	}()
-	if err := l.admit(); err != nil {
+	if err := l.admit(ctx); err != nil {
 		return chunkCutResult{}, err
 	}
 	if hook := l.testAfterAdmitHook; hook != nil {
@@ -2032,7 +2032,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	if guestFrozen && !detach {
 		l.endCOWWindow(w)
 		l.requeueCut(all)
-		return chunkCutResult{}, errors.Join(ErrFrozenTailTooLarge, context.Cause(ctx), l.admit())
+		return chunkCutResult{}, errors.Join(ErrFrozenTailTooLarge, context.Cause(ctx), l.admit(ctx))
 	}
 
 	if h < baseHead.RemoteLSN && !l.supersededBy(baseHead) {
@@ -2211,7 +2211,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: commit check: %w: %w", errChunkRemoteUnavailable, err)
 	}
-	if err := l.admit(); err != nil { // admission re-checked right before the CAS
+	if err := l.admit(ctx); err != nil { // admission re-checked right before the CAS
 		l.requeueCut(all)
 		return chunkCutResult{}, err
 	}
@@ -2370,7 +2370,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
 	if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
-		if err := l.admit(); err != nil {
+		if err := l.admit(ctx); err != nil {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (%w); cancel refused: %w", errChunkCASOutcomeUnknown, err)
 		}
 		cancel := copyHead(baseHead)
@@ -2798,7 +2798,7 @@ func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, complet
 		// the capture admission again first: the HEAD read above may have
 		// blocked across a demotion or a lineage change. A refusal keeps
 		// the CAS unresolved.
-		if err := l.admit(); err != nil {
+		if err := l.admit(ctx); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal refused: %w", errChunkCASOutcomeUnknown, err)
 		}
 		if err := l.checkCommitFirstBy(ctx, base, proposalOf(*pending, changes), changes); err != nil {

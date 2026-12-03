@@ -329,6 +329,10 @@ type DurableProvider struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 	inflight    sync.WaitGroup
+
+	// projections is the one projection reader of capture admissions
+	// (provider_projection_flight.go); Close joins its read with a bound.
+	projections projectionFlight
 }
 
 type volHandle struct {
@@ -1244,6 +1248,9 @@ func (p *DurableProvider) Close() error {
 	// store is closed.
 	p.closeCancel()
 	p.inflight.Wait()
+	// The capture admissions' projection read: joined with a bound, holding
+	// no lock (provider_projection_flight.go).
+	p.joinProjectionReader(projectionReaderCloseWait)
 
 	var firstErr error
 	for _, h := range handles {

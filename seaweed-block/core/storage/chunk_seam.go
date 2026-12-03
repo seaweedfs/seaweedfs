@@ -353,8 +353,11 @@ type chunkLayerConfig struct {
 	// that last check and the CAS. Publication safety across a demotion
 	// rests on the epoch: a new primary's takeover raises the HEAD epoch, so
 	// the old primary's CAS fails and it fences (C6). Nil allows capture.
-	// COW workers may call this concurrently, between chunk claims.
-	CaptureAllowed func() error
+	// COW workers may call this concurrently, between chunk claims. ctx is
+	// the cut's: the check is made with the capture lock held, so a wait in it
+	// (the owner's own locks) must end when ctx does, and the cut then ends
+	// with ctx's error instead of holding the capture.
+	CaptureAllowed func(ctx context.Context) error
 	// ReadMissTimeout bounds one OnReadMiss remote fetch.
 	ReadMissTimeout time.Duration
 	// HydrationWorkers bounds layer-owned fetches (0 defaults to 2).

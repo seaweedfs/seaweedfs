@@ -179,7 +179,7 @@ func (l *chunkLayerImpl) precopyDetach(ctx context.Context, prepare func(context
 	pending := l.pending != nil
 	l.stMu.Unlock()
 	if externallyFrozen && !pending {
-		if err := l.admit(); err != nil {
+		if err := l.admit(ctx); err != nil {
 			return ChunkCutResult{}, err
 		}
 		tail := l.candidateTail()

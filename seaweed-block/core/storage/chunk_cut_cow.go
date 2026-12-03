@@ -623,7 +623,7 @@ func (l *chunkLayerImpl) fillMissing(ctx context.Context, base map[uint64]chunkR
 
 func (l *chunkLayerImpl) copyCOWEntry(w *cutCOWWindow, idx uint64) (capturedChunk, bool, error) {
 	for {
-		if err := l.admit(); err != nil {
+		if err := l.admit(w.ctx); err != nil {
 			w.abort(err)
 			return capturedChunk{}, false, err
 		}
@@ -653,7 +653,7 @@ func (l *chunkLayerImpl) copyCOWEntry(w *cutCOWWindow, idx uint64) (capturedChun
 			hook(idx, state == cowSaved)
 		}
 		if err == nil {
-			err = l.admit()
+			err = l.admit(w.ctx)
 		}
 		if err != nil {
 			w.abort(err)

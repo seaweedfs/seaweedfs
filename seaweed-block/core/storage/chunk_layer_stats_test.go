@@ -3,6 +3,7 @@ package storage
 // W3: per-cut stats (B9 7.1) and cumulative counters (7.2).
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -74,7 +75,7 @@ func TestChunkCutStats_RefusalsConflictsAndUnknown(t *testing.T) {
 	f := newFakeChunkRemote()
 	cfg := ctConfig(1)
 	refuse := false
-	cfg.CaptureAllowed = func() error {
+	cfg.CaptureAllowed = func(context.Context) error {
 		if refuse {
 			return errors.New("not primary")
 		}
