@@ -114,13 +114,18 @@ func isXMLNameTail(s string) bool {
 
 // listMetadataFor returns how a metadata=true listing fills a key's
 // UserMetadata: only when the caller may read that key, as MinIO checks
-// GetObject per key, so a List grant shows no more than before. An anonymous
+// GetObject per key, so a List grant shows no more than before. As for GET, the
+// bucket policy is decided again on the listed entry's tags. An anonymous
 // caller gets none.
 func (s3a *S3ApiServer) listMetadataFor(r *http.Request, bucket string) func(key string, entry *filer_pb.Entry) *ListUserMetadata {
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	return func(key string, entry *filer_pb.Entry) *ListUserMetadata {
 		if s3a.iam != nil && s3a.iam.isEnabled() &&
 			s3a.iam.authorizeObjectKeyAction(r, identity, http.MethodGet, s3_constants.ACTION_READ, bucket, key, "") != s3err.ErrNone {
+			return nil
+		}
+		keyReq := objectKeyPolicyRequest(r, http.MethodGet, bucket, key, "")
+		if code, _ := s3a.checkPolicyWithEntry(keyReq, bucket, key, string(s3_constants.ACTION_READ), "", entry.GetExtended()); code != s3err.ErrNone {
 			return nil
 		}
 		return listUserMetadata(entry)

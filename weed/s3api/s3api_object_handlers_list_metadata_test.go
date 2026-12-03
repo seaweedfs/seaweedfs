@@ -240,3 +240,34 @@ func TestListUserMetadataRoundTrips(t *testing.T) {
 	require.NoError(t, xml.Unmarshal(out, &back))
 	assert.Equal(t, in, back.M)
 }
+
+// A bucket policy that denies GetObject on an object's tags hides that
+// object's metadata from the listing, as it fails the GET.
+func TestListObjectsV2MetadataHonorsExistingObjectTagDeny(t *testing.T) {
+	tree := metadataTestTree()
+	tree["/buckets/test/a"][0].Extended[s3_constants.AmzObjectTaggingPrefix+"classification"] = []byte("confidential")
+	s3a := metadataTestServer(t, tree)
+	reader := &Identity{Name: "reader", Account: &AccountAdmin, Actions: []Action{"List:test", "Read:test"}}
+	s3a.iam = &IdentityAccessManagement{identities: []*Identity{reader}}
+	s3a.iam.isAuthEnabled = true
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.iam.policyEngine = s3a.policyEngine
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("test", `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{"Effect": "Allow", "Principal": "*", "Action": ["s3:ListBucket", "s3:GetObject"],
+			 "Resource": ["arn:aws:s3:::test", "arn:aws:s3:::test/*"]},
+			{"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::test/*",
+			 "Condition": {"StringEquals": {"s3:ExistingObjectTag/classification": "confidential"}}}
+		]
+	}`))
+	for _, fromStore := range []bool{true, false} {
+		body, page := listV2(t, s3a, reader, fromStore, url.Values{"metadata": {"true"}})
+		got := map[string]bool{}
+		for _, c := range page.Contents {
+			got[c.Key] = c.UserMetadata != nil
+		}
+		assert.Equal(t, map[string]bool{"a/doc.txt": false, "a/models": true, "b/conf.json": true, "b/link": true}, got, "fromStore=%v", fromStore)
+		assert.NotContains(t, body, "alice", "fromStore=%v", fromStore)
+	}
+}
