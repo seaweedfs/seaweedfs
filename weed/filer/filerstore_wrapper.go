@@ -488,13 +488,18 @@ func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath u
 	}
 
 	orderedByName := fsw.listsInNameOrder(dirPath)
+	// An unordered store may have to be read to its end, so read it in full pages.
+	scanLimit := limit
+	if !orderedByName {
+		scanLimit = max(limit, PaginationSize)
+	}
 	// lastFileName must stay at the last name delivered to eachEntryFunc; the
 	// raw scan cursor runs ahead over non-matching names and cannot be returned.
 	count := int64(0)
 	scanName, scanInclusive := startFileName, includeStartFile
 	for count < limit {
 		var page []*Entry
-		if scanName, err = actualStore.ListDirectoryEntries(ctx, dirPath, scanName, scanInclusive, limit, func(entry *Entry) (bool, error) {
+		if scanName, err = actualStore.ListDirectoryEntries(ctx, dirPath, scanName, scanInclusive, scanLimit, func(entry *Entry) (bool, error) {
 			page = append(page, entry)
 			return true, nil
 		}); err != nil {

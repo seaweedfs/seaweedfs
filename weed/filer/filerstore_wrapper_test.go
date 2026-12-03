@@ -247,11 +247,13 @@ func TestPrefixFilterEntriesCursorStaysAtLastDelivered(t *testing.T) {
 type unorderedPrefixListStore struct {
 	noPrefixListStore
 	nextName map[string]string // next entry in store order for each cursor
+	scans    int
 }
 
 func (*unorderedPrefixListStore) ListsUnordered() bool { return true }
 
 func (s *unorderedPrefixListStore) ListDirectoryEntries(_ context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, each ListEachEntryFunc) (string, error) {
+	s.scans++
 	name := s.nextName[startFileName]
 	if includeStartFile && startFileName != "" {
 		name = startFileName
@@ -299,4 +301,6 @@ func TestPrefixFilterEntriesOnUnorderedStore(t *testing.T) {
 		cursor = last
 	}
 	require.Equal(t, []string{"apricot", "alpha"}, delivered)
+	// One raw page per call, plus the empty page that ends the listing.
+	require.Equal(t, 4, store.scans)
 }
