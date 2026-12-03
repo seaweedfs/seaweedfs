@@ -157,6 +157,9 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if entry.IsDirectory {
 		return nil, fmt.Errorf("%s is a directory", r.Filepath)
 	}
+	if entry.Attributes.GetSymlinkTarget() != "" {
+		return nil, fmt.Errorf("%s is a symlink: %w", r.Filepath, sftp.ErrSSHFxOpUnsupported)
+	}
 	return NewSeaweedFileReaderAt(fs, entry), nil
 }
 
