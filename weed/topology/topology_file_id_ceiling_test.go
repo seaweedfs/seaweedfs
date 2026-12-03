@@ -53,8 +53,8 @@ func TestMasterTakingOverStartsPastTheFileIdsHandedOut(t *testing.T) {
 	// None of the three uploads has landed: the servers still report 1000.
 	for master := 2; master <= 3; master++ {
 		next := newFileIdTestTopology()
-		next.RaiseFileIdCeiling(recorded) // replayed from the raft log
-		next.Sequence.SetMax(written)     // reported by the volume servers
+		next.RaiseFileIdCeiling(recorded, "") // replayed from the raft log
+		next.Sequence.SetMax(written)         // reported by the volume servers
 		for i := 0; i < 3; i++ {
 			id := handOut(t, next)
 			if handedOut[id] != 0 {
@@ -105,10 +105,11 @@ type catchingUpRaftServer struct {
 
 func (s *catchingUpRaftServer) Do(command raft.Command) (interface{}, error) {
 	if s.pending != 0 {
-		s.topo.RaiseFileIdCeiling(s.pending)
+		s.topo.RaiseFileIdCeiling(s.pending, "previous")
 		s.pending = 0
 	}
-	s.topo.RaiseFileIdCeiling(command.(*MaxVolumeIdCommand).FileIdCeiling)
+	c := command.(*MaxVolumeIdCommand)
+	s.topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
 	return nil, nil
 }
 
@@ -119,7 +120,7 @@ func TestMasterTakingOverDropsAFileIdDrawnBeforeItCaughtUp(t *testing.T) {
 	const applied, pending = 5000, 9000 // the previous master handed out ids up to 9000
 
 	topo := newFileIdTestTopology()
-	topo.RaiseFileIdCeiling(applied)
+	topo.RaiseFileIdCeiling(applied, "")
 	topo.RaftServer = &catchingUpRaftServer{topo: topo, pending: pending}
 
 	for i := 0; i < 3; i++ {
@@ -196,7 +197,8 @@ type countingRaftServer struct {
 
 func (s *countingRaftServer) Do(command raft.Command) (interface{}, error) {
 	s.count.Add(1)
-	s.topo.RaiseFileIdCeiling(command.(*MaxVolumeIdCommand).FileIdCeiling)
+	c := command.(*MaxVolumeIdCommand)
+	s.topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
 	return nil, nil
 }
 
@@ -224,5 +226,39 @@ func TestFileIdDrawLargerThanTheCeilingStep(t *testing.T) {
 
 	if _, err := topo.nextFileId(math.MaxUint32 + 1); err == nil {
 		t.Fatalf("handed out more file ids at once than the sequence can be checked against")
+	}
+}
+
+// sameCeilingRaftServer is a master that has just taken over and proposes, as
+// its first ceiling, the very one the master before it recorded last and it
+// has not applied yet.
+type sameCeilingRaftServer struct {
+	raft.Server
+	topo     *Topology
+	previous uint64
+}
+
+func (s *sameCeilingRaftServer) Do(command raft.Command) (interface{}, error) {
+	c := command.(*MaxVolumeIdCommand)
+	if s.previous == 0 {
+		s.previous = c.FileIdCeiling
+		s.topo.RaiseFileIdCeiling(s.previous, "previous")
+	}
+	s.topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
+	return nil, nil
+}
+
+// The ceiling alone does not tell whose record it is: the one the master
+// before recorded moves the sequence even when this master proposed the same.
+func TestMasterTakingOverWithTheSameFileIdCeilingAsTheOneBefore(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.RaiseFileIdCeiling(5000, "")
+
+	raftServer := &sameCeilingRaftServer{topo: topo}
+	topo.RaftServer = raftServer
+	for i := 0; i < 3; i++ {
+		if id := handOut(t, topo); id < raftServer.previous {
+			t.Fatalf("file id %d handed out, below the %d the master before recorded as handed out", id, raftServer.previous)
+		}
 	}
 }

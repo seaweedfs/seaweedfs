@@ -18,7 +18,7 @@ func TestRaftStateKeepsTheFileIdCeiling(t *testing.T) {
 	}
 
 	recorded := newTopology()
-	recorded.RaiseFileIdCeiling(5000)
+	recorded.RaiseFileIdCeiling(5000, "")
 	snapshot, err := StateMachine{topo: recorded}.Save()
 	if err != nil {
 		t.Fatalf("save the raft state: %v", err)

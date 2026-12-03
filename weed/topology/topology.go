@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,9 +164,11 @@ type Topology struct {
 	QuarantineVolumeFn func(dn *DataNode, vid needle.VolumeId, readOnly bool) error
 
 	// fileIdCeiling is the end of the file ids recorded through raft as
-	// handed out, and ownFileIdCeiling the one this master recorded last.
+	// handed out, and ownFileIdCeiling the one this master recorded last,
+	// under fileIdCeilingBy: another master can record the same value.
 	fileIdCeiling     atomic.Uint64
 	ownFileIdCeiling  atomic.Uint64
+	fileIdCeilingBy   string
 	fileIdCeilingLock sync.Mutex
 }
 
@@ -361,6 +364,7 @@ func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, puls
 	t.replicationAsMin = replicationAsMin
 
 	t.Sequence = seq
+	t.fileIdCeilingBy = strconv.FormatUint(rand.Uint64(), 36)
 
 	t.chanFullVolumes = make(chan storage.VolumeInfo)
 	t.chanCrowdedVolumes = make(chan storage.VolumeInfo)
@@ -801,6 +805,7 @@ func (t *Topology) recordFileIdCeiling(seen, ceiling uint64) error {
 
 	command := NewMaxVolumeIdCommand(t.GetMaxVolumeId(), t.GetTopologyId())
 	command.FileIdCeiling = ceiling
+	command.FileIdCeilingBy = t.fileIdCeilingBy
 	t.ownFileIdCeiling.Store(ceiling)
 
 	t.RaftServerAccessLock.RLock()
@@ -818,7 +823,7 @@ func (t *Topology) recordFileIdCeiling(seen, ceiling uint64) error {
 		t.ownFileIdCeiling.Store(0)
 		return err
 	}
-	t.RaiseFileIdCeiling(ceiling)
+	t.RaiseFileIdCeiling(ceiling, t.fileIdCeilingBy)
 	return nil
 }
 
@@ -826,7 +831,7 @@ func (t *Topology) recordFileIdCeiling(seen, ceiling uint64) error {
 // out a file id at or past it without recording a higher one first. A master
 // that did not record it itself, or did before it restarted, moves its
 // sequence up to it, which is where it goes on from when it takes over.
-func (t *Topology) RaiseFileIdCeiling(ceiling uint64) {
+func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	if ceiling == 0 {
 		return
 	}
@@ -836,7 +841,7 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64) {
 			break
 		}
 	}
-	if t.ownFileIdCeiling.Load() != ceiling {
+	if by == "" || by != t.fileIdCeilingBy || t.ownFileIdCeiling.Load() != ceiling {
 		t.Sequence.SetMax(ceiling - 1)
 	}
 }
