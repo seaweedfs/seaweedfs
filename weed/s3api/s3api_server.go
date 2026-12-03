@@ -134,8 +134,8 @@ type S3ApiServer struct {
 	credentialManager     *credential.CredentialManager
 	bucketConfigCache     *BucketConfigCache
 	policyEngine          *BucketPolicyEngine // Engine for evaluating bucket policies
-	inFlightDataSize      int64
-	inFlightUploads       int64
+	inFlightDataSize      atomic.Int64
+	inFlightUploads       atomic.Int64
 	inFlightDataLimitCond *sync.Cond
 	draining              atomic.Bool
 	embeddedIam           *EmbeddedIamApi // Embedded IAM API server (when enabled)
