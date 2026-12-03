@@ -3154,11 +3154,12 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 			return s3err.ErrAccessDenied
 		}
 	case authorizeViaLegacyActions:
-		if !identity.CanDo(action, bucket, object) {
+		grants := &Identity{Name: identity.Name, Actions: identity.Actions}
+		if !grants.CanDo(action, bucket, object) {
 			// The multipart listing routes are gated on ACTION_READ, but a
 			// grant may name the listing operation itself.
 			listing := multipartListingAction(r, action)
-			if listing == "" || !identity.CanDo(listing, bucket, object) {
+			if listing == "" || !grants.CanDo(listing, bucket, object) {
 				return s3err.ErrAccessDenied
 			}
 		}

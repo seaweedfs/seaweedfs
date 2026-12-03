@@ -537,10 +537,18 @@ func TestServiceAccountActionsLimitParent(t *testing.T) {
 }
 
 func TestServiceAccountActionsAllowScopedUploadListing(t *testing.T) {
+	for _, parentAction := range []string{"Admin", "Read"} {
+		t.Run(parentAction, func(t *testing.T) {
+			testServiceAccountScopedUploadListing(t, parentAction)
+		})
+	}
+}
+
+func testServiceAccountScopedUploadListing(t *testing.T, parentAction string) {
 	parent := &iam_pb.Identity{
 		Name:        "parent",
 		Credentials: []*iam_pb.Credential{{AccessKey: "AKPARENT", SecretKey: "parent-secret"}},
-		Actions:     []string{"Admin"},
+		Actions:     []string{parentAction},
 	}
 	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{parent})
 	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
