@@ -73,3 +73,30 @@ func TestKvGetReportsAValueItCannotDecodeAsAnError(t *testing.T) {
 		t.Fatalf("a value that cannot be decoded was reported as missing: %v", err)
 	}
 }
+
+func TestDeleteEntryKeepsATopLevelDirectoryItCannotRead(t *testing.T) {
+	deleted := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			deleted = true
+			fmt.Fprint(w, `{"result":"deleted"}`)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"error":{"type":"cluster_block_exception","reason":"blocked"},"status":503}`)
+	}))
+	t.Cleanup(server.Close)
+	client, err := elastic.NewClient(elastic.SetURL(server.URL), elastic.SetSniff(false), elastic.SetHealthcheck(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &ElasticStore{client: client}
+
+	if err := store.DeleteEntry(context.Background(), util.FullPath("/topdir")); err == nil {
+		t.Fatal("delete succeeded although the directory could not be read")
+	}
+	if deleted {
+		t.Fatal("the entry was deleted without its index")
+	}
+}

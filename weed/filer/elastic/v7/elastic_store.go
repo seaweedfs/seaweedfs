@@ -4,6 +4,7 @@ package elastic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -192,6 +193,9 @@ func (store *ElasticStore) DeleteEntry(ctx context.Context, fullpath weed_util.F
 	// If we delete an entry at the top level, we should attempt to delete the corresponding Elasticsearch index.
 	if strings.Count(strFullpath, "/") == 1 {
 		entry, err2 := store.FindEntry(ctx, fullpath)
+		if err2 != nil && !errors.Is(err2, filer_pb.ErrNotFound) {
+			return err2
+		}
 		if err2 == nil && entry.IsDirectory() {
 			bucketIndex := indexPrefix + strFullpath[1:]
 			store.deleteIndex(ctx, bucketIndex)
