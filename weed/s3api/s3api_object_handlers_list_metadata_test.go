@@ -476,6 +476,31 @@ func TestListObjectsV2MetadataVersionFileLookup(t *testing.T) {
 		assert.NotContains(t, body, "<Key>doc.txt</Key>")
 		assert.Contains(t, body, "<Key>z.txt</Key>")
 	})
+	t.Run("stale pointer beside a directory", func(t *testing.T) {
+		// "doc.txt/" holds a child key and is newer than the remaining v1; it is
+		// not a null object of "doc.txt", so v1 stays the key's current version.
+		withDir := tree()
+		withDir["/buckets/test"] = []*filer_pb.Entry{
+			{Name: "doc.txt", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: now + 100, FileMode: uint32(os.ModeDir | 0o755)}},
+			withDir["/buckets/test"][1],
+		}
+		withDir["/buckets/test"][1].Extended[s3_constants.ExtLatestVersionIdKey] = []byte("v2")
+		withDir["/buckets/test"][1].Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_v2")
+		withDir["/buckets/test/doc.txt"] = []*filer_pb.Entry{{Name: "child", Content: []byte("c"),
+			Attributes: &filer_pb.FuseAttributes{FileSize: 1, Mtime: now, FileMode: 0o644}}}
+		withDir["/buckets/test/doc.txt"+s3_constants.VersionsFolder] = []*filer_pb.Entry{{Name: "v_v1", Content: []byte("hello"),
+			Attributes: &filer_pb.FuseAttributes{FileSize: 5, Mtime: now, FileMode: 0o644},
+			Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1"), "X-Amz-Meta-Owner": []byte("v1-owner")}}}
+		s3a := server(t, &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: withDir}})
+		code, body := list(t, s3a, url.Values{"metadata": {"true"}})
+		require.Equal(t, http.StatusOK, code, body)
+		var page listMetadataTestPage
+		require.NoError(t, xml.Unmarshal([]byte(body), &page))
+		assert.Equal(t, map[string]minioStringMap{
+			"doc.txt":       {"content-type": "text/plain; charset=utf-8", "X-Amz-Meta-Owner": "v1-owner"},
+			"doc.txt/child": {"content-type": "application/octet-stream"},
+		}, metadataByKey(page))
+	})
 	t.Run("null object unreadable during the listing", func(t *testing.T) {
 		// A failed read of the null object is not its absence: retracting the
 		// key would page past an object that still exists.
