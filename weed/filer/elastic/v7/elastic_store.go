@@ -169,6 +169,9 @@ func (store *ElasticStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 	if elastic.IsNotFound(err) {
 		return nil, filer_pb.ErrNotFound
 	}
+	if err != nil {
+		return nil, fmt.Errorf("find %s: %w", fullpath, err)
+	}
 	if searchResult != nil && searchResult.Found {
 		esEntry := &ESEntry{
 			ParentId: "",
@@ -177,7 +180,6 @@ func (store *ElasticStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 		err := jsoniter.Unmarshal(searchResult.Source, esEntry)
 		return esEntry.Entry, err
 	}
-	glog.ErrorfCtx(ctx, "find entry(%s),%v.", string(fullpath), err)
 	return nil, filer_pb.ErrNotFound
 }
 
