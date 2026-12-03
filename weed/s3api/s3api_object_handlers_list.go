@@ -1559,16 +1559,21 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						fullObjectPath = bucketRelativePath + "/" + baseObjectName
 					}
 					// Use metadata from the already-fetched .versions directory entry
-					if latestVersionEntry, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry, !cursor.readVersionFiles); err == nil {
+					if latestVersionEntry, latestErr := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry, !cursor.readVersionFiles); latestErr == nil {
 						eachEntryFn(dir, latestVersionEntry)
-					} else if errors.Is(err, ErrDeleteMarker) {
+					} else if errors.Is(latestErr, ErrDeleteMarker) {
 						// The current version is a delete marker, so a null object listed
 						// for the base path just before this directory is stale.
 						if cursor.retractEntry != nil {
 							cursor.retractEntry(dir, baseObjectName)
 						}
+					} else if errors.Is(latestErr, filer_pb.ErrNotFound) || status.Code(latestErr) == codes.NotFound {
+						glog.V(2).Infof("Skipping versioned object %s: %v", fullObjectPath, latestErr)
 					} else {
-						glog.V(2).Infof("Skipping versioned object %s due to error: %v", fullObjectPath, err)
+						// Skipping on any other failure would answer a page that silently
+						// lacks the key; fail the listing so the client retries it.
+						err = fmt.Errorf("resolve %s: %w", fullObjectPath, latestErr)
+						return
 					}
 					continue
 				}

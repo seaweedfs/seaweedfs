@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/xml"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // minioStringMap decodes <UserMetadata> the way minio-go's StringMap does:
@@ -349,4 +352,84 @@ func TestListVersionedObjectFromItsVersionFile(t *testing.T) {
 	require.Len(t, page.Contents, 1)
 	assert.Equal(t, "doc.txt", page.Contents[0].Key)
 	assert.Equal(t, int64(5), page.Contents[0].Size)
+}
+
+// lookupFailingFiler fails every lookup in one directory, as a filer that
+// cannot be read for a moment.
+type lookupFailingFiler struct {
+	*recursiveFakeFiler
+	failDir string
+}
+
+func (f *lookupFailingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Directory == f.failDir {
+		return nil, status.Error(codes.PermissionDenied, "injected lookup failure")
+	}
+	return f.recursiveFakeFiler.LookupDirectoryEntry(ctx, req)
+}
+
+// With metadata=true every versioned key reads its version file. A version
+// file removed since the pointer was written skips the key, as a missing
+// object would; any other failure fails the listing rather than answering a
+// page that silently lacks the key.
+func TestListObjectsV2MetadataVersionFileLookup(t *testing.T) {
+	now := time.Now().Unix()
+	tree := func() map[string][]*filer_pb.Entry {
+		return map[string][]*filer_pb.Entry{
+			"/buckets/test": {
+				{Name: "a.txt", Content: []byte("a"), Attributes: &filer_pb.FuseAttributes{FileSize: 1, Mtime: now, FileMode: 0o644}},
+				{Name: "doc.txt" + s3_constants.VersionsFolder, IsDirectory: true,
+					Attributes: &filer_pb.FuseAttributes{Mtime: now, FileMode: uint32(os.ModeDir | 0o755)},
+					Extended: map[string][]byte{
+						s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+						s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+						s3_constants.ExtLatestVersionSizeKey:     []byte("5"),
+						s3_constants.ExtLatestVersionMtimeKey:    []byte(strconv.FormatInt(now, 10)),
+						s3_constants.ExtLatestVersionETagKey:     []byte(`"5d41402abc4b2a76b9719d911017c592"`),
+					}},
+			},
+		}
+	}
+	server := func(t *testing.T, filer filer_pb.SeaweedFilerServer) *S3ApiServer {
+		s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+		s3a.option.BucketsPath = "/buckets"
+		s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+		s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+		return s3a
+	}
+	list := func(t *testing.T, s3a *S3ApiServer, query url.Values) (int, string) {
+		query.Set("list-type", "2")
+		r := httptest.NewRequest(http.MethodGet, "/test?"+query.Encode(), nil)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "test"})
+		w := httptest.NewRecorder()
+		s3a.ListObjectsV2Handler(w, r)
+		return w.Code, w.Body.String()
+	}
+
+	t.Run("version file gone", func(t *testing.T) {
+		s3a := server(t, &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree()}})
+		code, body := list(t, s3a, url.Values{"metadata": {"true"}})
+		require.Equal(t, http.StatusOK, code, body)
+		assert.Contains(t, body, "<Key>a.txt</Key>")
+		assert.NotContains(t, body, "<Key>doc.txt</Key>")
+		// Without metadata the cached pointer still lists it.
+		code, body = list(t, s3a, url.Values{})
+		require.Equal(t, http.StatusOK, code, body)
+		assert.Contains(t, body, "<Key>doc.txt</Key>")
+	})
+	t.Run("version file unreadable", func(t *testing.T) {
+		withFile := tree()
+		withFile["/buckets/test/doc.txt"+s3_constants.VersionsFolder] = []*filer_pb.Entry{{Name: "v_v1", Content: []byte("hello"),
+			Attributes: &filer_pb.FuseAttributes{FileSize: 5, Mtime: now, FileMode: 0o644},
+			Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}}}
+		s3a := server(t, &lookupFailingFiler{
+			recursiveFakeFiler: &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: withFile}},
+			failDir:            "/buckets/test/doc.txt" + s3_constants.VersionsFolder,
+		})
+		code, body := list(t, s3a, url.Values{"metadata": {"true"}})
+		assert.Equal(t, http.StatusInternalServerError, code, body)
+		code, body = list(t, s3a, url.Values{})
+		require.Equal(t, http.StatusOK, code, body)
+		assert.Contains(t, body, "<Key>doc.txt</Key>")
+	})
 }
