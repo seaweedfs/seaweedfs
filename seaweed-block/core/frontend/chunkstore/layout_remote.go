@@ -46,6 +46,7 @@ type LayoutRemote struct {
 	// readV11: the HEAD last read is version 1 (HeadV11).
 	headV11, readV11 atomic.Bool
 	headLevel        atomic.Uint32
+	levelSource      atomic.Pointer[func() uint8] // the holder's live format level (SetFormatLevelSource)
 
 	mu      sync.Mutex
 	session string
@@ -972,11 +973,23 @@ func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) bool {
 	return true
 }
 
-// atFormatLevel is ctx carrying this remote's format level for a HEAD write.
-// This package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
+// SetFormatLevelSource gives the remote its holder's live format level: a
+// HEAD write runs at the higher of the attach's level and that one, so a
+// holder that adopted a finalized level at a lease renewal writes at it
+// without a restart. The attach-time HEAD format is unchanged.
+func (l *LayoutRemote) SetFormatLevelSource(level func() uint8) {
+	l.levelSource.Store(&level)
+}
+
+// atFormatLevel is ctx carrying this remote's format level for a HEAD write:
+// the attach's, raised by the holder's live level when that is higher. This
+// package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
 // write as a level-1 attach would.
 func (l *LayoutRemote) atFormatLevel(ctx context.Context) context.Context {
 	level := uint8(l.headLevel.Load())
+	if src := l.levelSource.Load(); src != nil {
+		level = max(level, (*src)())
+	}
 	if f := manifestSizesTestOverride; f != nil && f() {
 		level = 1
 	}

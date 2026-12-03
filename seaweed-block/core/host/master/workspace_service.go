@@ -134,7 +134,9 @@ func workspaceError(err error) error {
 
 func leaseFact(p *authority.Publisher, volume string, l authority.WorkspaceLease) *control.WorkspaceLeaseFact {
 	// The client anchors this duration to its request START, not response arrival.
-	return &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: l.ReplicaID, Epoch: l.Epoch, ExpiresAtNs: l.ExpiresAtNS, ValidForNs: int64(p.WorkspaceLeaseValidity(l)), Revoking: l.Revoking}
+	// The cluster's format level rides along: a running holder adopts a higher
+	// level its binary reads at its next renewal (FormatGate: AdoptOnRenewal).
+	return &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: l.ReplicaID, Epoch: l.Epoch, ExpiresAtNs: l.ExpiresAtNS, ValidForNs: int64(p.WorkspaceLeaseValidity(l)), Revoking: l.Revoking, FormatLevel: p.FormatLevel()}
 }
 
 // holderMatches implements INV-AUTH-HOLDER-IDENTITY-001 for both holder RPCs.

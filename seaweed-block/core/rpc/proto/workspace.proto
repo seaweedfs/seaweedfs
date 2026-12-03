@@ -27,6 +27,10 @@ message WorkspaceEmpty {}
 message WorkspaceLeaseFact {
   string volume_id = 1; string replica_id = 2; uint64 epoch = 3;
   int64 expires_at_ns = 4; int64 valid_for_ns = 5; bool revoking = 6;
+  // The cluster's format level when the master answered (a renewal carries
+  // it): a running holder adopts a higher level its binary reads, so a
+  // finalize reaches it within one renewal. Absent (an older master) is 0.
+  uint32 format_level = 7;
 }
 // The typed reason of a RenewWorkspaceLease refusal, carried as a gRPC status
 // detail (code and text unchanged). A refusal without it is OTHER. MOVED and

@@ -139,6 +139,7 @@ core/frontend/chunkstore/layout_remote.go	EngineAdapter.ReadHead
 core/frontend/chunkstore/layout_remote.go	EngineAdapter.SendCommit
 core/frontend/chunkstore/layout_remote.go	EngineAdapter.SettleAbort
 core/frontend/chunkstore/layout_remote.go	EngineAdapter.TakeAbandon
+core/frontend/chunkstore/layout_remote.go	FormatGate.CutPublish
 core/frontend/chunkstore/layout_remote.go	FormatGate.Upgrade1
 core/frontend/chunkstore/layout_remote.go	PageChain.CRead
 core/frontend/chunkstore/layout_remote.go	StopAndRestart.SendCommit
@@ -171,6 +172,7 @@ core/frontend/durable/provider_chunk.go	CutTime.Admit
 core/frontend/durable/provider_chunk.go	CutWindow.Fail
 core/frontend/durable/provider_chunk.go	EngineAdapter.SettleResume
 core/frontend/durable/provider_chunk.go	EngineAdapter.StartStop
+core/frontend/durable/provider_chunk.go	FormatGate.CutPublish
 core/frontend/durable/provider_chunk.go	HolderInterface.StopBegin
 core/frontend/durable/provider_chunk.go	StopAndRestart.SendDetach
 core/frontend/durable/provider_chunk.go	StopAndRestart.SettleResume
@@ -197,6 +199,7 @@ core/host/master/services.go	FormatGate.Report
 core/host/master/store_attestation.go	ReplicationPeer.Attest
 core/host/master/workspace_binding.go	FormatGate.Grant
 core/host/master/workspace_service.go	FormatGate.Place
+core/host/master/workspace_service.go	FormatGate.Renew
 core/host/master/workspace_service.go	MoveAdmission.ReadForMove
 core/host/master/workspace_service.go	StopAndRestart.ReadClean
 core/host/volume/chunk_control.go	CutTime.InProgress
@@ -204,6 +207,7 @@ core/host/volume/chunk_control.go	CutWindow.Fail
 core/host/volume/chunk_control.go	FormatGate.Upgrade1
 core/host/volume/chunk_control.go	SnapOps.Start
 core/host/volume/host.go	FormatGate.Downgrade
+core/host/volume/host.go	FormatGate.Renew
 core/host/volume/host.go	FormatGate.Upgrade
 core/host/volume/manual_cut.go	CutTime.Admit
 core/host/volume/manual_cut.go	CutTime.InProgress
@@ -224,11 +228,14 @@ core/host/volume/recovery_watchdog.go	RecoveryProgress.Replay
 core/host/volume/recovery_watchdog.go	RecoveryProgress.Stall
 core/host/volume/recovery_watchdog.go	RecoveryProgress.ToFence
 core/host/volume/snapshot_operation.go	SnapOps.Start
+core/host/volume/workspace_lease.go	FormatGate.Renew
 core/host/volume/workspace_lease.go	HolderInterface.Expire
 core/host/volume/workspace_lease.go	MoveAdmission.StopOnExpiry
 core/host/volume/workspace_lease.go	MoveAdmission.Write
 core/host/volume/workspace_lease.go	SnapshotRemoval.Expire
 core/host/volume/workspace_lease.go	StopAndRestart.Write
+core/host/volume/workspace_runtime.go	FormatGate.Renew
+core/host/volume/workspace_startup.go	FormatGate.Renew
 core/lifecycle/store.go	VolumeCreate.MarkReady
 core/lifecycle/store.go	VolumeCreate.Record
 core/replication/peer.go	Promotion.Ship1

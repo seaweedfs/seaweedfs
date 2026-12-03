@@ -228,13 +228,17 @@ func (*WorkspaceEmpty) Descriptor() ([]byte, []int) {
 }
 
 type WorkspaceLeaseFact struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
-	ReplicaId     string                 `protobuf:"bytes,2,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	ExpiresAtNs   int64                  `protobuf:"varint,4,opt,name=expires_at_ns,json=expiresAtNs,proto3" json:"expires_at_ns,omitempty"`
-	ValidForNs    int64                  `protobuf:"varint,5,opt,name=valid_for_ns,json=validForNs,proto3" json:"valid_for_ns,omitempty"`
-	Revoking      bool                   `protobuf:"varint,6,opt,name=revoking,proto3" json:"revoking,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId    string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	ReplicaId   string                 `protobuf:"bytes,2,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
+	Epoch       uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	ExpiresAtNs int64                  `protobuf:"varint,4,opt,name=expires_at_ns,json=expiresAtNs,proto3" json:"expires_at_ns,omitempty"`
+	ValidForNs  int64                  `protobuf:"varint,5,opt,name=valid_for_ns,json=validForNs,proto3" json:"valid_for_ns,omitempty"`
+	Revoking    bool                   `protobuf:"varint,6,opt,name=revoking,proto3" json:"revoking,omitempty"`
+	// The cluster's format level when the master answered (a renewal carries
+	// it): a running holder adopts a higher level its binary reads, so a
+	// finalize reaches it within one renewal. Absent (an older master) is 0.
+	FormatLevel   uint32 `protobuf:"varint,7,opt,name=format_level,json=formatLevel,proto3" json:"format_level,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -309,6 +313,13 @@ func (x *WorkspaceLeaseFact) GetRevoking() bool {
 		return x.Revoking
 	}
 	return false
+}
+
+func (x *WorkspaceLeaseFact) GetFormatLevel() uint32 {
+	if x != nil {
+		return x.FormatLevel
+	}
+	return 0
 }
 
 // The typed reason of a RenewWorkspaceLease refusal, carried as a gRPC status
@@ -1286,7 +1297,7 @@ const file_workspace_proto_rawDesc = "" +
 	"\tserver_id\x18\x04 \x01(\tR\bserverId\".\n" +
 	"\x0fWorkspaceVolume\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\"\x10\n" +
-	"\x0eWorkspaceEmpty\"\xc8\x01\n" +
+	"\x0eWorkspaceEmpty\"\xeb\x01\n" +
 	"\x12WorkspaceLeaseFact\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1d\n" +
 	"\n" +
@@ -1295,7 +1306,8 @@ const file_workspace_proto_rawDesc = "" +
 	"\rexpires_at_ns\x18\x04 \x01(\x03R\vexpiresAtNs\x12 \n" +
 	"\fvalid_for_ns\x18\x05 \x01(\x03R\n" +
 	"validForNs\x12\x1a\n" +
-	"\brevoking\x18\x06 \x01(\bR\brevoking\"\xf3\x01\n" +
+	"\brevoking\x18\x06 \x01(\bR\brevoking\x12!\n" +
+	"\fformat_level\x18\a \x01(\rR\vformatLevel\"\xf3\x01\n" +
 	"\x15WorkspaceLeaseRefusal\x12G\n" +
 	"\x04kind\x18\x01 \x01(\x0e23.seaweedfs.block.control.WorkspaceLeaseRefusal.KindR\x04kind\x12$\n" +
 	"\x0eretry_after_ns\x18\x02 \x01(\x03R\fretryAfterNs\x12\x1a\n" +
