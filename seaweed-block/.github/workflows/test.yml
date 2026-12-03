@@ -151,29 +151,30 @@ jobs:
 
       - name: Test default configuration
         if: matrix.suite == 'unit'
-        # The runner disk is shared, so the long, disk-heavy, timing-sensitive
-        # packages do not run here on main or on train PRs: every train runs the
-        # whole suite (both configurations) on a separate test VM before it
-        # merges, and main moves only by those trains. A PR runs the light set
-        # plus every heavy package its own diff touches.
+        # Preserve the existing scope: main/train omit the four heavy packages;
+        # ordinary PRs add each only when its direct package files are touched.
+        # Three subprocesses share this ONE runner: storage, durable plus touched
+        # master/authority, and the remaining selected packages at -p=4.
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
-          pkgs=$(go list ./... | grep -vE '/core/(storage|frontend/durable|host/master|authority)$')
+          python3 -I .github/scripts/unit-test-shards-test.py
+          python3 -I .github/scripts/run-unit-groups-test.py
+          plan="$RUNNER_TEMP/unit-groups"
+          mkdir -p "$plan"
+          go list ./... >"$plan/all.txt"
+          mod=$(go list -m)
+          # Main pushes need no changed-path list; a shallow initial push may
+          # have no parent. Ordinary PRs use the merge commit's base parent.
+          : >"$plan/changed.txt"
           if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
-            mod=$(go list -m)
-            changed=$(git diff --name-only HEAD^1 HEAD)
-            for p in core/storage core/frontend/durable core/host/master core/authority; do
-              if printf '%s\n' "$changed" | grep -qE "^$p/[^/]+$"; then
-                pkgs="$pkgs $mod/$p"
-              fi
-            done
+            git diff --name-only HEAD^1 HEAD >"$plan/changed.txt"
           fi
-          # 20m per package: core/storage alone took 602 s on tp04 on main
-          # (2026-11-22), past the old 10m, so any PR touching it failed.
-          bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -p=1 -short -count=1 -timeout 20m $pkgs
+          python3 -I .github/scripts/unit-test-shards.py "$mod" "$plan" "$EVENT" "$HEAD_REF" "$plan/changed.txt" <"$plan/all.txt"
+          python3 -I .github/scripts/run-unit-groups.py "$plan" "$CI_EVIDENCE_DIR" "$RUNNER_TEMP/unit-group-tmp" \
+            bash .github/scripts/record-go-test.sh
 
       - name: Format v3 tagged tests
         if: matrix.suite == 'unit'
