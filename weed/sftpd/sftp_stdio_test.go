@@ -93,6 +93,9 @@ func TestServeStdio(t *testing.T) {
 	if err := client.Symlink("/a", "/b"); !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
 		t.Errorf("Symlink = %v, want OP_UNSUPPORTED", err)
 	}
+	if _, err := client.ReadLink("/a"); !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
+		t.Errorf("ReadLink = %v, want OP_UNSUPPORTED", err)
+	}
 	client.Close()
 
 	select {
@@ -121,5 +124,18 @@ func TestLinksAnswerOpUnsupported(t *testing.T) {
 		if err := fs.dispatchCmd(req); !errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
 			t.Errorf("%s %s -> %s: got %v, want OP_UNSUPPORTED", c.method, c.path, c.target, err)
 		}
+	}
+}
+
+// Without a Readlink handler pkg/sftp sends READLINK to Filelist, which would
+// list a folder and answer its first child's name as the link target.
+func TestReadlinkAnswersOpUnsupported(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/dir":       {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		"/home/dir/child": {Name: "child", Attributes: &filer_pb.FuseAttributes{}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	if _, err := fs.listDir(sftp.NewRequest("Readlink", "/home/dir")); !errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		t.Errorf("Readlink /home/dir: got %v, want OP_UNSUPPORTED", err)
 	}
 }

@@ -511,6 +511,9 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 // ==================== Directory Operations ====================
 
 func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
+	if r.Method != "List" && r.Method != "Stat" && r.Method != "Lstat" {
+		return nil, fmt.Errorf("%s: %w", r.Method, sftp.ErrSSHFxOpUnsupported)
+	}
 	absPath, err := fs.toAbsolutePath(r.Filepath)
 	if err != nil {
 		return nil, err
