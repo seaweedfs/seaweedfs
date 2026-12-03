@@ -835,14 +835,15 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	if ceiling == 0 {
 		return
 	}
+	// before the ceiling is published, so no draw under it comes from below
+	if by == "" || by != t.fileIdCeilingBy || t.ownFileIdCeiling.Load() != ceiling {
+		t.Sequence.SetMax(ceiling - 1)
+	}
 	for {
 		recorded := t.fileIdCeiling.Load()
 		if ceiling <= recorded || t.fileIdCeiling.CompareAndSwap(recorded, ceiling) {
 			break
 		}
-	}
-	if by == "" || by != t.fileIdCeilingBy || t.ownFileIdCeiling.Load() != ceiling {
-		t.Sequence.SetMax(ceiling - 1)
 	}
 }
 
