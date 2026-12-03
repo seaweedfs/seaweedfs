@@ -35,6 +35,8 @@ type lockTestFiler struct {
 	renames []*filer_pb.AtomicRenameEntryRequest
 	updates int
 	volume  string
+	// remote holds what CacheRemoteObjectToLocalCluster stores for a path
+	remote map[string]*filer_pb.Entry
 
 	lastUpdate *filer_pb.UpdateEntryRequest
 	updateErr  error

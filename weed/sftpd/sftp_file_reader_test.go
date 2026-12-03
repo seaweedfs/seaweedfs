@@ -12,6 +12,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A download is FileSize bytes: holes and an unstored tail read as zeros,
@@ -43,7 +45,7 @@ func TestDownloadReadsLogicalContent(t *testing.T) {
 	rw.fake.mu.Unlock()
 	if f, err := rw.client.Open("/b/remote"); err == nil {
 		f.Close()
-		t.Error("open of content only a remote store holds succeeded")
+		t.Error("open of content an unreachable remote store holds succeeded")
 	}
 	for name, want := range map[string]string{
 		"gap":    "AAAAAAAAAA" + z(10) + "BBBBBBBBBB",
@@ -118,5 +120,44 @@ func TestDownloadAcrossSections(t *testing.T) {
 func TestInlineReaderRefusesNegativeOffset(t *testing.T) {
 	if _, err := (inlineReaderAt{[]byte("abc"), 3}).ReadAt(make([]byte, 1), -1); err == nil {
 		t.Error("read at a negative offset succeeded")
+	}
+}
+
+func (f *lockTestFiler) CacheRemoteObjectToLocalCluster(_ context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := req.Directory + "/" + req.Name
+	cached, ok := f.remote[key]
+	if !ok {
+		return nil, status.Error(codes.Unavailable, "remote store unreachable")
+	}
+	f.entries[key] = cached
+	return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: cached}, nil
+}
+
+// Content only a remote store holds is cached into the cluster on open, as
+// a mount's read does, then read from the cached chunks.
+func TestDownloadCachesRemoteOnlyContent(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("AAAAAAAAAA"))
+	}))
+	t.Cleanup(volume.Close)
+	rw.fs.downloads = newDownloads(&SFTPServiceOptions{Filer: rw.fs.filerAddr, GrpcDialOption: rw.fs.grpcDialOption})
+	remote := &filer_pb.RemoteEntry{RemoteSize: 10}
+	cached := chunkedEntry(10, fileChunk("3,01", 0, 10))
+	cached.RemoteEntry = remote
+	rw.fake.mu.Lock()
+	rw.fake.volume = volume.Listener.Addr().String()
+	rw.fake.entries["/buckets/b/remote"] = &filer_pb.Entry{Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 10, FileMode: 0o644}, RemoteEntry: remote}
+	rw.fake.remote = map[string]*filer_pb.Entry{"/buckets/b/remote": cached}
+	rw.fake.mu.Unlock()
+	f, err := rw.client.Open("/b/remote")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+	if got, err := io.ReadAll(f); err != nil || string(got) != "AAAAAAAAAA" {
+		t.Errorf("read %q (err %v), want the cached content", got, err)
 	}
 }

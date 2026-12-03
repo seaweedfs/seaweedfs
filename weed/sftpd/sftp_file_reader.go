@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -32,11 +33,14 @@ func newDownloads(options *SFTPServiceOptions) *downloads {
 // newFileReaderAt reads FileSize bytes of the file, with zeros where no
 // chunk or inline content stores data.
 func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, error) {
+	if len(entry.Content) == 0 && entry.IsInRemoteOnly() {
+		var err error
+		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
+			return nil, err
+		}
+	}
 	size := int64(entry.GetAttributes().GetFileSize())
 	if len(entry.GetChunks()) == 0 {
-		if remote := entry.GetRemoteEntry(); len(entry.Content) == 0 && remote != nil && remote.RemoteSize > 0 {
-			return nil, fmt.Errorf("content of %s is not readable", absPath)
-		}
 		return inlineReaderAt{entry.Content, size}, nil
 	}
 	if fs.downloads == nil {
@@ -56,6 +60,25 @@ func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry
 		return nil, fmt.Errorf("read %s: %w", absPath, err)
 	}
 	return chunkReaderAt{ctx, group, size}, nil
+}
+
+// downloadRemoteEntry has the filer copy content only a remote store holds
+// into the cluster, as a mount's read does, and returns the cached entry.
+func (fs *SftpServer) downloadRemoteEntry(ctx context.Context, absPath string) (*filer_pb.Entry, error) {
+	dir, name := util.FullPath(absPath).DirAndName()
+	var entry *filer_pb.Entry
+	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.CacheRemoteObjectToLocalCluster(ctx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: dir, Name: name})
+		entry = resp.GetEntry()
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("download %s from its remote store: %w", absPath, err)
+	}
+	if entry == nil || entry.IsInRemoteOnly() {
+		return nil, fmt.Errorf("content of %s is not readable", absPath)
+	}
+	return entry, nil
 }
 
 type chunkReaderAt struct {
