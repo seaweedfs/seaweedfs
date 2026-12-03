@@ -70,7 +70,7 @@ func TestVolumeDeleteContinuesAcrossTransientObjectFailures(t *testing.T) {
 			code, out, logs := runChunk(cliArgs("volume-delete", volArgs("volume", v), []string{"--master", addr, "--request-id", "delete-progress", "--timeout", "150ms"})...)
 			if stuck {
 				e := chunkErrorOut(t, out)
-				if code != 1 || e.Code != "unavailable" || !e.Retryable || !strings.Contains(e.Message, "deleted 0 of") || !strings.Contains(e.Message, "/") || !strings.Contains(e.Message, "object deadline") {
+				if code != 1 || e.Code != "remote_unavailable" || !e.Retryable || !strings.Contains(e.Message, "deleted 0 of") || !strings.Contains(e.Message, "/") || !strings.Contains(e.Message, "object deadline") {
 					t.Fatalf("stalled delete: code=%d out=%s logs=%s", code, out, logs)
 				}
 				if time.Since(started) > 3*time.Second {
@@ -151,7 +151,7 @@ func TestVolumeDeleteRefreshesAnExpiredSweepAndWaitsFromLastRemoval(t *testing.T
 				return
 			}
 			e := chunkErrorOut(t, out)
-			if code != 1 || e.Code != "unavailable" || !e.Retryable || !strings.Contains(e.Message, "deleted 1 of 2") || !strings.Contains(e.Message, "stalled after first removal") {
+			if code != 1 || e.Code != "remote_unavailable" || !e.Retryable || !strings.Contains(e.Message, "deleted 1 of 2") || !strings.Contains(e.Message, "stalled after first removal") {
 				t.Fatalf("stall after progress: %d %s", code, out)
 			}
 			if elapsed := time.Since(f.removedAt); elapsed < bound || elapsed > bound+2*time.Second {
@@ -182,8 +182,8 @@ func TestVolumeDeleteReportsAStalledStoreWhileItWaits(t *testing.T) {
 	}
 	addr := startFakeLifecycle(t, &fakeLifecycle{})
 	code, out, logs := runChunk(cliArgs("volume-delete", volArgs("volume", v), []string{"--master", addr, "--request-id", "stalled", "--timeout", "800ms"})...)
-	if e := chunkErrorOut(t, out); code != 1 || e.Code != "unavailable" {
-		t.Fatalf("stalled store: code=%d out=%s logs=%s; want the bounded unavailable answer", code, out, logs)
+	if e := chunkErrorOut(t, out); code != 1 || e.Code != "remote_unavailable" {
+		t.Fatalf("stalled store: code=%d out=%s logs=%s; want the bounded remote_unavailable answer", code, out, logs)
 	}
 	var stall string
 	for _, l := range strings.Split(logs, "\n") {
@@ -267,7 +267,7 @@ func TestVolumeDeleteAnswerDoesNotWaitOnAStuckStderr(t *testing.T) {
 	t.Cleanup(func() { close(stuck.release) })
 	code, out, took := runVolumeDelete(t, "stuck-stderr", stuck, bound, 10*time.Second)
 	fast, got := chunkErrorOut(t, fastOut), chunkErrorOut(t, out)
-	if code != fastCode || got.Code != fast.Code || got.Retryable != fast.Retryable || got.Code != "unavailable" {
+	if code != fastCode || got.Code != fast.Code || got.Retryable != fast.Retryable || got.Code != "remote_unavailable" {
 		t.Fatalf("stuck stderr changed the answer: exit %d %+v, with a fast stderr exit %d %+v", code, got, fastCode, fast)
 	}
 	if took > bound+time.Second {
@@ -281,7 +281,7 @@ func TestVolumeDeleteAnswerDoesNotWaitOnAStuckStderr(t *testing.T) {
 func TestVolumeDeleteNeverWritesStderrConcurrently(t *testing.T) {
 	slow := &overlapStderr{delay: time.Second}
 	code, out, _ := runVolumeDelete(t, "overlap-stderr", slow, 400*time.Millisecond, 10*time.Second)
-	if e := chunkErrorOut(t, out); code != 1 || e.Code != "unavailable" {
+	if e := chunkErrorOut(t, out); code != 1 || e.Code != "remote_unavailable" {
 		t.Fatalf("answer %d %+v", code, e)
 	}
 	time.Sleep(1500 * time.Millisecond) // any write still in flight lands now

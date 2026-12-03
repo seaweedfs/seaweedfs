@@ -132,7 +132,7 @@ func RunMarkDeleting(ctx context.Context, st HeadStore, auth DeleteAuthority) (H
 			return next, changed, err
 		}
 		if err := auth.NoLiveLease(ctx); err != nil {
-			return Head{}, false, fmt.Errorf("%w: %v", ErrHolderActive, err)
+			return Head{}, false, fmt.Errorf("%w: %w", ErrHolderActive, err)
 		}
 		return next, true, nil
 	})

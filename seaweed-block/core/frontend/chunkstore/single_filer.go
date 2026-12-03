@@ -47,14 +47,15 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
 	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
 	if err != nil {
-		return fmt.Errorf("%w: filer %s configuration: %v", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
+		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
 	}
 	if len(cfg.GetMasters()) == 0 {
 		return fmt.Errorf("%w: filer %s reports no master, cannot list its group", ErrNotSingleFiler, c.cfg.FilerGRPC)
 	}
 	var tried, unanswered []string
+	var observationErr error
 	for {
-		ok, err := c.singleFilerRound(ctx, cfg, &tried, &unanswered)
+		ok, err := c.singleFilerRound(ctx, cfg, &tried, &unanswered, &observationErr)
 		if ok || err != nil {
 			return err
 		}
@@ -64,7 +65,11 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 			if len(unanswered) > 0 {
 				missing = "; every master must answer, these did not: " + strings.Join(unanswered, ", ") + " (rerun when they answer)"
 			}
-			return fmt.Errorf("%w: could not confirm filer %s as the only filer within %s: %s%s", ErrNotSingleFiler, c.cfg.FilerGRPC, singleFilerWait, strings.Join(tried, "; "), missing)
+			failure := fmt.Errorf("%w: could not confirm filer %s as the only filer within %s: %s%s", ErrNotSingleFiler, c.cfg.FilerGRPC, singleFilerWait, strings.Join(tried, "; "), missing)
+			if observationErr != nil {
+				return fmt.Errorf("%w: %w", failure, observationErr)
+			}
+			return failure
 		case <-time.After(singleFilerRetry):
 		}
 	}
@@ -73,7 +78,8 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 // singleFilerRound requires all configured masters to answer and agree.
 // A follower's list cannot confirm or refuse the census: only the leader
 // owns the registered filer list. Unknown views retry, never admit.
-func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfigurationResponse, tried, unanswered *[]string) (bool, error) {
+func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfigurationResponse, tried, unanswered *[]string, observationErr *error) (bool, error) {
+	*observationErr = nil
 	*tried, *unanswered = (*tried)[:0], (*unanswered)[:0]
 	leader := ""
 	reports := make(map[string]string)
@@ -90,6 +96,7 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		reported, err := masterLeader(actx, addr)
 		cancel()
 		if err != nil {
+			*observationErr = err
 			*tried = append(*tried, fmt.Sprintf("%s: leader report: %v", addr, err))
 			*unanswered = append(*unanswered, addr)
 			complete = false
@@ -112,6 +119,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		own, err := masterLeader(actx, leader)
 		cancel()
 		if err != nil || own != leader {
+			if err != nil {
+				*observationErr = err
+			}
 			*tried = append(*tried, fmt.Sprintf("leader %s self-report %q: %v", leader, own, err))
 			return false, nil
 		}
@@ -120,6 +130,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup())
 	cancel()
 	if err != nil || ctx.Err() != nil {
+		if err != nil {
+			*observationErr = err
+		}
 		*tried = append(*tried, fmt.Sprintf("leader %s list: %v", leader, err))
 		return false, nil
 	}
@@ -130,6 +143,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	confirmed, err := masterLeader(actx, leader)
 	cancel()
 	if err != nil || confirmed != leader || ctx.Err() != nil {
+		if err != nil {
+			*observationErr = err
+		}
 		*tried = append(*tried, fmt.Sprintf("leader %s after list reports %q: %v", leader, confirmed, err))
 		return false, nil
 	}

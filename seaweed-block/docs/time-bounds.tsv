@@ -35,20 +35,20 @@ cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	context.WithTimeout	1	69	per-c
 cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	time.Now().Add	1	84	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded wait
 cmd/sw-block/catalog_snapshot_operation.go	chunkCatalogSnapshotDeleteAnswer	time.After	1	49	control-timer	NONE: no model row maps this file yet	retry pause inside the snapshot-delete command's window
 cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeout	1	68	per-call	CutTime.Poll	the single-filer start check, bounded by --timeout and by its caller's pass
-cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	153	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
-cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	168	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
-cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	289	control-timer	CutTime.Poll	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
-cmd/sw-block/chunk_b.go	volumeFlags.ref	context.WithTimeout	1	100	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/chunk_b.go	bCommand.run	context.WithTimeout	1	158	pending-fix	NONE: no model row maps this file yet	unmeasured: applies each catalog command's own budget (its newBCommand row); open while snapshot delete and retain are unmeasured
-cmd/sw-block/chunk_b.go	chunkSnapshots	newBCommand	1	174	per-call	NONE: no model row maps this file yet	lists one volume's snapshot names from one HEAD read (30 s)
-cmd/sw-block/chunk_b.go	snapshotDeleteFormatLevel	context.WithTimeout	1	215	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/chunk_b.go	chunkSnapshotDelete	newBCommand	1	250	pending-fix	NONE: no model row maps this file yet	unmeasured: a snapshot delete stages intents across the snapshot's chunks under 30 s; a measurement at the cap or a window is owed
-cmd/sw-block/chunk_b.go	chunkShowContext	newBCommand	1	315	per-call	NONE: no model row maps this file yet	one volume record and one HEAD read (30 s)
-cmd/sw-block/chunk_b.go	chunkUsage	newBCommand	1	346	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "at the 1 TiB cap usage took 8.45 s against its 60 s default"
-cmd/sw-block/chunk_b.go	chunkRestore	newBCommand	1	360	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "it took 0.42 s at the 1 TiB cap"
-cmd/sw-block/chunk_b.go	chunkRestore	context.WithTimeout	1	376	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "it took 0.42 s at the 1 TiB cap"
-cmd/sw-block/chunk_b.go	chunkRelease	newBCommand	1	415	per-call	NONE: no model row maps this file yet	releases one restore target from its source (30 s)
-cmd/sw-block/chunk_b.go	chunkRetain	newBCommand	1	473	pending-fix	NONE: no model row maps this file yet	unmeasured: retain retires expired snapshots under 5 min; a measurement at the cap or a window is owed
+cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	155	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
+cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	170	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
+cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	291	control-timer	CutTime.Poll	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
+cmd/sw-block/chunk_b.go	volumeFlags.ref	context.WithTimeout	1	103	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/chunk_b.go	bCommand.run	context.WithTimeout	1	164	pending-fix	NONE: no model row maps this file yet	unmeasured: applies each catalog command's own budget (its newBCommand row); open while snapshot delete and retain are unmeasured
+cmd/sw-block/chunk_b.go	chunkSnapshots	newBCommand	1	180	per-call	NONE: no model row maps this file yet	lists one volume's snapshot names from one HEAD read (30 s)
+cmd/sw-block/chunk_b.go	snapshotDeleteFormatLevel	context.WithTimeout	1	221	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/chunk_b.go	chunkSnapshotDelete	newBCommand	1	256	pending-fix	NONE: no model row maps this file yet	unmeasured: a snapshot delete stages intents across the snapshot's chunks under 30 s; a measurement at the cap or a window is owed
+cmd/sw-block/chunk_b.go	chunkShowContext	newBCommand	1	321	per-call	NONE: no model row maps this file yet	one volume record and one HEAD read (30 s)
+cmd/sw-block/chunk_b.go	chunkUsage	newBCommand	1	352	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "at the 1 TiB cap usage took 8.45 s against its 60 s default"
+cmd/sw-block/chunk_b.go	chunkRestore	newBCommand	1	366	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "it took 0.42 s at the 1 TiB cap"
+cmd/sw-block/chunk_b.go	chunkRestore	context.WithTimeout	1	382	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "it took 0.42 s at the 1 TiB cap"
+cmd/sw-block/chunk_b.go	chunkRelease	newBCommand	1	419	per-call	NONE: no model row maps this file yet	releases one restore target from its source (30 s)
+cmd/sw-block/chunk_b.go	chunkRetain	newBCommand	1	477	pending-fix	NONE: no model row maps this file yet	unmeasured: retain retires expired snapshots under 5 min; a measurement at the cap or a window is owed
 cmd/sw-block/chunk_diag.go	diagWriter.close	time.NewTimer	1	68	per-call	NONE: no model row maps this file yet	drain of one diagnostics writer on close
 cmd/sw-block/chunk_loop.go	chunkPostLoop	time.Now().Add	1	72	pending-fix	NONE: no model row maps this file yet	CLI cut retry loop's one absolute end; fix #964
 cmd/sw-block/chunk_loop.go	chunkStats	context.WithDeadline	1	181	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
@@ -140,11 +140,11 @@ core/frontend/chunkstore/maintenance_request.go	maintenanceCall	context.WithTime
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	time.After	1	35	control-timer	CutTime.CallTimeout	retry pause after a timed-out maintenance read
 core/frontend/chunkstore/maintenance_request.go	maintenanceMutation	context.WithTimeout	1	51	per-call	CutTime.CallTimeout	one maintenance mutation request
 core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeout	1	45	per-call	NONE: no model row maps this file yet	one RPC or request
-core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	time.After	1	68	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
-core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	89	per-call	NONE: no model row maps this file yet	one RPC or request
-core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	2	111	per-call	NONE: no model row maps this file yet	one RPC or request
-core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	3	119	per-call	NONE: no model row maps this file yet	one RPC or request
-core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	4	129	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	time.After	1	73	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
+core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	95	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	2	118	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	3	129	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	4	142	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/startup_head_probe.go	BCatalog.cleanStartupProbes	context.WithTimeout	1	60	per-call	NONE: no model row maps this file yet	startup probe cleanup: one bounded step each
 core/frontend/chunkstore/startup_head_probe.go	BCatalog.cleanStartupProbes	time.NewTimer	1	83	per-call	NONE: no model row maps this file yet	startup probe cleanup: one bounded step each
 core/frontend/chunkstore/startup_head_probe.go	BCatalog.cleanStartupProbes	context.WithTimeout	2	92	per-call	NONE: no model row maps this file yet	startup probe cleanup: one bounded step each

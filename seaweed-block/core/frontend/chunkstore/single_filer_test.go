@@ -489,3 +489,22 @@ func TestSingleFilerCensusUsesTheAgreedLeader(t *testing.T) {
 		refusedAtBound(t, "master never answers", c)
 	})
 }
+
+func TestCheckSingleFilerKeepsTransportCause(t *testing.T) {
+	shortBounds(t)
+	t.Run("configuration", func(t *testing.T) {
+		c, _ := startConfigFiler(t, &configFiler{err: status.Error(codes.Unavailable, "filer unavailable")})
+		err := c.CheckSingleFiler(context.Background())
+		if !errors.Is(err, ErrNotSingleFiler) || status.Code(err) != codes.Unavailable {
+			t.Fatalf("lost configuration failure provenance: %v", err)
+		}
+	})
+	t.Run("master-round", func(t *testing.T) {
+		c, _ := startConfigFiler(t, &configFiler{masters: []string{deadAddress(t)}})
+		err := c.CheckSingleFiler(context.Background())
+		code := status.Code(err)
+		if !errors.Is(err, ErrNotSingleFiler) || (code != codes.Unavailable && code != codes.DeadlineExceeded) {
+			t.Fatalf("lost master failure provenance: %v", err)
+		}
+	})
+}

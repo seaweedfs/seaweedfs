@@ -115,7 +115,7 @@ func deleteVolumeWithProgress(ctx context.Context, cat *chunkstore.BCatalog, ref
 	skippedSet := map[layout.RootName]bool{}
 	var lastErr error
 	stalled := func(err error) error {
-		return &chunkstore.CatalogError{Code: "unavailable", Retryable: true, Message: fmt.Sprintf("deleted %d of %d objects; no progress at %s; retry with the same --request-id", len(done), total, object), Err: err}
+		return &chunkstore.CatalogError{Code: codeUnavailableCLI, Retryable: true, Message: fmt.Sprintf("deleted %d of %d objects; no progress at %s; retry with the same --request-id", len(done), total, object), Err: err}
 	}
 	// stderr is the command's diagWriter: its writes never block, so a slow
 	// stderr delays neither a sweep, the retry window nor the answer.

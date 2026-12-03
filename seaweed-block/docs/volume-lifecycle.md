@@ -529,7 +529,7 @@ A delete of a large volume may take several minutes or invocations. `--timeout` 
 whole growing delete. Confirmed object removals extend that window. Progress
 on stderr reports `deleted N of M objects` for this invocation; stdout remains
 one JSON answer. A filer timeout or unavailable error is retried while progress
-continues. If the no-progress window expires, the answer has `code: unavailable`,
+continues. If the no-progress window expires, the answer has `code: remote_unavailable`,
 `retryable: true`, and the progress, blocked object and cause. Already-absent
 objects count as done. Permanent refusals retain their existing codes.
 Keep the `--request-id` and use the same one if you have to run the command again.

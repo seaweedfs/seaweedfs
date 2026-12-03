@@ -26,7 +26,7 @@ func jsonCode(t *testing.T, out []byte) string {
 // master refused for a foreign source is restore_source_not_own (from its
 // typed reason; an untyped FailedPrecondition stays not_admitted), and a
 // volume the master does not know is volume_not_found (any other resolve
-// failure stays bad_request).
+// transport failure is retryable remote_unavailable).
 func TestOpsChunkTypedRefusalCodes(t *testing.T) {
 	prevRestore, prevResolve := restoreCreateRPC, resolveVolumeID
 	t.Cleanup(func() { restoreCreateRPC, resolveVolumeID = prevRestore, prevResolve })
@@ -55,7 +55,7 @@ func TestOpsChunkTypedRefusalCodes(t *testing.T) {
 		code string
 	}{
 		{"unknown volume", status.Error(codes.NotFound, "volume not found"), chunkExitFailed, "volume_not_found"},
-		{"master unreachable", status.Error(codes.Unavailable, "connection refused"), 2, codeBadRequestCLI},
+		{"master unreachable", status.Error(codes.Unavailable, "connection refused"), chunkExitFailed, codeUnavailableCLI},
 	} {
 		resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{}, c.err }
 		var out, errs bytes.Buffer

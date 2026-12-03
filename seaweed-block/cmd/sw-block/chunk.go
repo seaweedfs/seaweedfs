@@ -70,12 +70,14 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 	err := checkSingleFiler(ctx, f)
 	if err != nil && parent.Err() != nil {
 		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
-			err = fmt.Errorf("%w (%v)", err, c)
+			err = fmt.Errorf("%w (%w)", err, c)
 		}
 	}
 	switch {
 	case err == nil:
 		return -1
+	case chunkCanceled(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) || chunkTransportFailure(err):
+		return chunkResult(name, nil, err, stdout, stderr)
 	case errors.Is(err, chunkstore.ErrNotSingleFiler):
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	default:
@@ -351,8 +353,12 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 		switch {
 		case errors.As(err, &ce):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
-		case errors.Is(err, context.DeadlineExceeded):
+		case chunkCanceled(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
+		case chunkTransportFailure(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
 		case layoutCode(err) != "":
 			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrBusy))
 		default:
@@ -374,6 +380,7 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 // CLI-side error codes, the same as the routes' (B9 §2.2 and the rulings
 // of 2026-11-15).
 const (
+	codeCanceledCLI    = "canceled"
 	codeBadRequestCLI  = "bad_request"
 	codeInternalCLI    = "internal"
 	codeUnavailableCLI = "remote_unavailable"
