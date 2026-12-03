@@ -662,7 +662,7 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
-	writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
+	writeChunkJSON(w, http.StatusAccepted, snapshotOperationAdmissionAnswer(req.VolumeID, op))
 }
 
 func (s *StatusServer) handleChunkSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -995,6 +995,7 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 			if err := json.Unmarshal(op.Result, &result); err != nil {
 				return result, err
 			}
+			result.Replayed = true
 			return result, nil
 		}
 		if op.State == "refused" {

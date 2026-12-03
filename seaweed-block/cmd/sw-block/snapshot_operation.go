@@ -44,6 +44,15 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 		}
 		return 0
 	}
+	if a.Answer.State == "succeeded" {
+		if len(a.Answer.Result) == 0 || !json.Valid(a.Answer.Result) {
+			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation has no result", false)
+		}
+		if err := writeAll(stdout, a.Answer.Result); err != nil {
+			return chunkExitFailed
+		}
+		return 0
+	}
 	base := addr
 	if !strings.Contains(base, "://") {
 		base = "http://" + base

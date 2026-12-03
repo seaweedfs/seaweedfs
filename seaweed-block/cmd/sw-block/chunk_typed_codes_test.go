@@ -55,7 +55,7 @@ func TestOpsChunkTypedRefusalCodes(t *testing.T) {
 		code string
 	}{
 		{"unknown volume", status.Error(codes.NotFound, "volume not found"), chunkExitFailed, "volume_not_found"},
-		{"master unreachable", status.Error(codes.Unavailable, "connection refused"), chunkExitFailed, codeUnavailableCLI},
+		{"master unreachable", status.Error(codes.Unavailable, "connection refused"), 75, codeUnavailableCLI},
 	} {
 		resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{}, c.err }
 		var out, errs bytes.Buffer

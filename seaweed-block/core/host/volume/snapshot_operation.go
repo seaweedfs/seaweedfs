@@ -25,6 +25,7 @@ func snapshotOperationTerminalAnswer(op chunkstore.SnapshotOperation) (chunkstor
 	}
 	var result chunkstore.SnapshotInfo
 	err := json.Unmarshal(op.Result, &result)
+	result.Replayed = true
 	return result, err, true
 }
 
@@ -58,6 +59,20 @@ func snapshotOperationPublicAnswer(volume string, op chunkstore.SnapshotOperatio
 		result = op.Result
 	}
 	return snapshotOperationAnswer{Handle: snapshotOperationLocation(volume, op), ID: op.ID, Target: op.VolumeID.String(), Verb: op.Verb, State: op.State, Result: result, Code: op.ErrorCode, Message: op.ErrorMessage, Status: op.ErrorStatus}
+}
+
+// Admission of an already succeeded create is a replay. Decorate only the
+// response: the retained immutable outcome stays byte-identical.
+func snapshotOperationAdmissionAnswer(volume string, op chunkstore.SnapshotOperation) snapshotOperationAnswer {
+	answer := snapshotOperationPublicAnswer(volume, op)
+	if op.Verb == "create" && op.State == "succeeded" {
+		var result map[string]json.RawMessage
+		if json.Unmarshal(op.Result, &result) == nil && result != nil {
+			result["replayed"] = json.RawMessage("true")
+			answer.Result = result
+		}
+	}
+	return answer
 }
 
 func snapshotOperationLocation(volume string, op chunkstore.SnapshotOperation) string {

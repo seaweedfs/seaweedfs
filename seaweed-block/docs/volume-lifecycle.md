@@ -539,8 +539,11 @@ volume's object listing or verification report to check its remaining objects.
 
 **If you sealed and then stopped `blockvolume` with a signal, keep it stopped**
 and disable its unit so it cannot restart. Run step 4 without restarting,
-revoking or waiting for an ACK. Before the lease horizon it exits 1 with typed
-`code: not_admitted` and a message naming `live until <T>`; nothing is deleted.
+revoking or waiting for an ACK. A Reserve refusal exits 1 with non-retryable
+`code: not_admitted`, `stop the volume first` and `live until <T>`; nothing is
+persisted or deleted. Because this recovery has already stopped the holder,
+keep it stopped and wait until T. Only the final barrier after the reservation
+is committed exits 75 with retryable `not_admitted` and the same-ID horizon advice.
 Retry with the **same request id** at or after T until it completes, within the
 original horizon plus a bounded margin. Do not issue a start or move during the
 wait: a new lease starts a new wait. A restarted sealed holder is replay-only,
@@ -610,7 +613,8 @@ admission. Permanent and lineage errors are not converted to retryable errors.
 | `sw-block ops chunk detach: plain_detach_busy: durable: plain detach requires idle frontend I/O` | I/O was in flight; nothing changed | Stop the writer, retry step 3 |
 | detach answers `detach_aborted` | Nothing was published; the volume serves here again | Retry step 3 |
 | detach answers `outcome_unknown` | The seal may have landed; I/O stays stopped | Retry step 3: it settles the outcome |
-| volume-delete: `not_admitted: ... workspace: deletion refused before persistence: workspace delete: live until <time>: ...` | The volume's lease is still live: it was not revoked and acknowledged, or its lease horizon has not passed; nothing was persisted | "Delete a volume", step 2, then run it again after the horizon |
+| volume-delete Reserve: `not_admitted` (non-retryable, exit 1): `stop the volume first: ... deletion refused before persistence: ... live until <time>: ...` | A live-holder reservation was refused; nothing was persisted. Waiting alone cannot stop a serving holder renewing its horizon. | "Delete a volume", stop procedure first. If the holder is already stopped, keep it stopped and resume the same request after the printed horizon. |
+| volume-delete final barrier: `not_admitted` (retryable, exit 75), `retry the same --request-id after <time>` | The reservation is committed and blocks new grants; waiting out the remaining lease is sufficient. | Repeat the same request ID after the printed horizon. |
 | volume-delete: `snapshot_has_dependents: ... layout: a snapshot has dependents: snapshot "s1" has 1` | A restored volume still depends on that snapshot (ordinary snapshots never refuse a delete: they are deleted with the volume). The delete had already reserved the volume: it does not serve again (`ops workspace show` answers `workspace: volume is being deleted`, exit 1), and nothing was deleted yet (`TestOpsChunkVolumeDeleteRefusedByDependentsLeavesTheVolumeReserved`) | Delete the restored volume, or release its dependence, then run the same volume-delete again with the same `--request-id` ("Delete a volume", step 3) |
 | snapshot: `snapshot_exists ... this request's attempt was aborted; delete the name to reuse it` | An earlier attempt of this request did not finish and was swept | `snapshot-delete` the name, then take the snapshot again |
 | snapshot: `snapshot_deleting ... is being deleted; wait for the delete to finish, then reuse the name` | The request was repeated while its snapshot is being deleted | Wait for the delete to finish; take the snapshot again if it is still wanted |

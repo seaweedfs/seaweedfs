@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
@@ -24,6 +26,10 @@ import (
 // concurrent writer on another. This is a startup census, not an ongoing
 // fence: a filer added to the group later is not detected.
 var ErrNotSingleFiler = errors.New("chunkstore: block metadata needs exactly one filer")
+
+// ErrSingleFilerWindowExpired labels an internal startup/progress budget.
+// Callers must not use it for their own cancellation or absolute deadline.
+var ErrSingleFilerWindowExpired = errors.New("chunkstore: single-filer internal window elapsed")
 
 // singleFilerWait bounds the whole check; singleFilerRetry spaces the
 // rounds; singleFilerAttempt bounds one master call within the remaining
@@ -42,8 +48,22 @@ var (
 // disagreement and an empty leader listing retry within the startup bound.
 // The leader listing another filer or several refuses immediately.
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, singleFilerWait)
+	ctx, cancel := context.WithTimeoutCause(ctx, singleFilerWait, ErrSingleFilerWindowExpired)
 	defer cancel()
+	// Every failure phase uses the same owned-context winner, including
+	// retry pauses, master RPCs and a canceled target-address lookup.
+	err := c.checkSingleFiler(ctx)
+	if err == nil {
+		return nil
+	}
+	err = singleFilerContextError(ctx, err)
+	if !errors.Is(err, ErrNotSingleFiler) {
+		return fmt.Errorf("%w: %w", ErrNotSingleFiler, err)
+	}
+	return err
+}
+
+func (c *SWFS) checkSingleFiler(ctx context.Context) error {
 	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
 	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
 	if err != nil {
@@ -51,6 +71,13 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	}
 	if len(cfg.GetMasters()) == 0 {
 		return fmt.Errorf("%w: filer %s reports no master, cannot list its group", ErrNotSingleFiler, c.cfg.FilerGRPC)
+	}
+	// Validate the whole configured set before waiting for any master. A
+	// malformed address cannot recover by retrying a census round.
+	for _, master := range cfg.GetMasters() {
+		if _, err := grpcAddress(master); err != nil {
+			return fmt.Errorf("%w: master %s: %v; every master must answer, these did not: %s (rerun when they answer)", ErrNotSingleFiler, master, err, master)
+		}
 	}
 	var tried, unanswered []string
 	var observationErr error
@@ -261,4 +288,18 @@ func grpcAddress(a string) (string, error) {
 		return "", fmt.Errorf("bad server address %q", a)
 	}
 	return net.JoinHostPort(host, strconv.Itoa(p+10000)), nil
+}
+
+// Inspect one owned context's completion before its immutable winning cause.
+// Do not mix the parent's pre-expiry cause with the child's later Err.
+func singleFilerContextError(ctx context.Context, err error) error {
+	done := ctx.Err()
+	if done == nil {
+		return err
+	}
+	cause := context.Cause(ctx)
+	if errors.Is(cause, ErrSingleFilerWindowExpired) {
+		return fmt.Errorf("%w: %w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), cause, err)
+	}
+	return fmt.Errorf("%w: %w: %v", done, cause, err)
 }

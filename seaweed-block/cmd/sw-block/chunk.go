@@ -65,10 +65,10 @@ func refuseUnlessSingleFiler(name string, f chunkstore.Filer, timeout time.Durat
 // too (a caller's whole-pass deadline or cancellation); a refusal names the
 // parent's cancellation cause.
 func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, chunkstore.ErrSingleFilerWindowExpired)
 	defer cancel()
 	err := checkSingleFiler(ctx, f)
-	if err != nil && parent.Err() != nil {
+	if err != nil && !errors.Is(err, chunkstore.ErrSingleFilerWindowExpired) && parent.Err() != nil {
 		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
 			err = fmt.Errorf("%w (%w)", err, c)
 		}
@@ -219,11 +219,12 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))), false)
 	}
 	// The route's error body is already the CLI's error body: relay it.
-	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, e.Message)
+	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, chunkErrorAdvice(e.Code, e.Retryable, e.Message))
 	if err := writeAll(stdout, out); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk %s: write the error: %v\n", name, err)
+		return chunkExitFailed
 	}
-	return chunkExitFailed
+	return chunkErrorExit(chunkExitFailed, e.Code, e.Retryable)
 }
 
 func chunkCut(args []string, stdout, stderr io.Writer) int {
@@ -366,13 +367,19 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 		var ce *chunkstore.CatalogError
 		switch {
 		case errors.As(err, &ce):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
+			exit := chunkExitFailed
+			if name == "volume-delete" && ce.Code == "not_admitted" && ce.Retryable {
+				exit = 75 // temporary admission refusal; retry the same request ID
+			}
+			return chunkFail(name, stdout, stderr, exit, ce.Code, ce.Detail(), ce.Retryable)
 		case chunkCanceled(err):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
-		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled):
+		case errors.Is(err, context.DeadlineExceeded):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
 		case chunkTransportFailure(err):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
+		case errors.Is(err, errVerifyStalled):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
 		case layoutCode(err) != "":
 			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrBusy))
 		default:
@@ -410,6 +417,8 @@ type chunkErrBody struct {
 // {code,message,retryable} on stdout, as the routes answer it, a log line on
 // stderr, and the exit code. The message does not repeat the code.
 func chunkFail(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool) int {
+	exit = chunkErrorExit(exit, code, retryable)
+	message = chunkErrorAdvice(code, retryable, message)
 	prefix := "sw-block ops chunk"
 	if name != "" {
 		prefix += " " + name
@@ -432,4 +441,18 @@ func writeAll(w io.Writer, p []byte) error {
 		err = io.ErrShortWrite
 	}
 	return err
+}
+
+// CLI temporary remote failures use EX_TEMPFAIL consistently across commands.
+func chunkErrorExit(exit int, code string, retryable bool) int {
+	if code == codeUnavailableCLI && retryable {
+		return 75
+	}
+	return exit
+}
+func chunkErrorAdvice(code string, retryable bool, message string) string {
+	if code == codeUnavailableCLI && retryable {
+		return message + "; retry the same operation when the remote is reachable"
+	}
+	return message
 }

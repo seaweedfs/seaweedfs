@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"google.golang.org/grpc"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,11 +106,11 @@ func TestOpsChunkTransportFailureMatrix(t *testing.T) {
 					var out, diag bytes.Buffer
 					exit := runOpsChunk(args, &out, &diag)
 					e := chunkErrorOut(t, out.String())
-					wantCode, wantRetry := "remote_unavailable", true
+					wantCode, wantRetry, wantExit := "remote_unavailable", true, 75
 					if failure.name == "rpc-canceled" {
-						wantCode, wantRetry = "canceled", false
+						wantCode, wantRetry, wantExit = "canceled", false, 1
 					}
-					if calls.Load() == 0 || exit != 1 || e.Code != wantCode || e.Retryable != wantRetry {
+					if calls.Load() == 0 || exit != wantExit || e.Code != wantCode || e.Retryable != wantRetry || (wantCode == codeUnavailableCLI && !strings.Contains(e.Message, "retry")) {
 						t.Errorf("calls=%d exit=%d answer=%+v", calls.Load(), exit, e)
 					}
 				})
@@ -134,13 +135,13 @@ func TestOpsChunkVerifyUnreachableCensusPreservesTransport(t *testing.T) {
 	previousCheck := checkSingleFiler
 	t.Cleanup(func() { checkSingleFiler = previousCheck })
 	checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
-		call, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		call, cancel := context.WithTimeoutCause(ctx, 50*time.Millisecond, chunkstore.ErrSingleFilerWindowExpired)
 		defer cancel()
 		return previousCheck(call, f)
 	}
 	code, out, _ := runChunk("verify", "--volume", "v1", "--chunk-filer", addr, "--timeout", "5s")
 	e := chunkErrorOut(t, out)
-	if code != 1 || e.Code != "remote_unavailable" || !e.Retryable {
+	if code != 75 || e.Code != "remote_unavailable" || !e.Retryable {
 		t.Fatalf("exit=%d answer=%+v", code, e)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"net"
 	"testing"
 	"time"
 
@@ -65,5 +66,36 @@ func TestChunkCensusKeepsItsParentCancellationCause(t *testing.T) {
 				t.Fatalf("answer=%+v error=%v", answer, err)
 			}
 		})
+	}
+}
+
+func TestChunkCensusInternalWinnerSurvivesLaterCallerDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	client, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	parent, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	previous := checkSingleFiler
+	t.Cleanup(func() { checkSingleFiler = previous })
+	checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
+		err := previous(ctx, f)
+		stop(context.DeadlineExceeded) // after the internal window's classified result
+		return err
+	}
+	var out, diag bytes.Buffer
+	exit := refuseUnlessSingleFilerWithin(parent, "verify", client, time.Millisecond, &out, &diag)
+	answer := chunkErrorOut(t, out.String())
+	if exit != 75 || answer.Code != "remote_unavailable" || !answer.Retryable {
+		t.Fatalf("late caller overrode first internal expiry: %d %+v", exit, answer)
 	}
 }

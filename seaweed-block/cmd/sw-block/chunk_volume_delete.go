@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,17 +86,43 @@ func (m *masterAuthority) Reserve(ctx context.Context) error {
 
 func (m *masterAuthority) NoLiveLease(ctx context.Context) error {
 	_, err := m.lc.CheckVolumeNoLiveLease(ctx, m.req)
-	return authorityErr(err)
+	return finalLeaseBarrierErr(err)
 }
 
-// authorityErr: FailedPrecondition and InvalidArgument are definite
-// refusals; anything else (unavailable, deadline, a lost response) leaves
+// authorityErr projects Reserve refusals before a reservation is committed.
+// A dated live-holder refusal requires stopping the volume, not timed retry.
+// Anything else (unavailable, deadline, a lost response) leaves
 // the outcome unknown and a rerun decides.
 func authorityErr(err error) error {
+	// Reserve has not committed authority to delete. A live holder can renew
+	// its horizon indefinitely, so waiting alone is not the cure.
+	result := finalLeaseBarrierErr(err)
+	var refusal *chunkstore.CatalogError
+	if errors.As(result, &refusal) && refusal.Code == "not_admitted" && refusal.Retryable {
+		refusal.Retryable = false
+		refusal.Message = "stop the volume first"
+	}
+	return result
+}
+
+// finalLeaseBarrierErr is only for NoLiveLease after Reserve committed.
+// Grants are closed there, so the dated lease horizon can be waited out.
+func finalLeaseBarrierErr(err error) error {
 	switch status.Code(err) {
 	case codes.OK:
 		return nil
-	case codes.FailedPrecondition, codes.InvalidArgument:
+	case codes.FailedPrecondition:
+		// The authority emits this exact horizon clause for its lease barrier.
+		// Other refusals need their own cure, not an automatic timed retry.
+		if _, rest, ok := strings.Cut(status.Convert(err).Message(), "workspace delete: live until "); ok {
+			if stamp, reason, ok := strings.Cut(rest, ": "); ok && reason != "" {
+				if until, parseErr := time.Parse(time.RFC3339Nano, stamp); parseErr == nil {
+					return &chunkstore.CatalogError{Code: "not_admitted", Message: "retry the same --request-id after " + until.UTC().Format(time.RFC3339Nano), Retryable: true, Err: fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)}
+				}
+			}
+		}
+		return fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)
+	case codes.InvalidArgument:
 		return fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)
 	}
 	return err

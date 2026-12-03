@@ -31,7 +31,7 @@ func TestOpsChunkCatalogUnavailableIsTyped(t *testing.T) {
 	for _, command := range []string{"snapshots", "show"} {
 		code, out, _ := runChunk(cliArgs(command, volArgs("volume", v))...)
 		e := chunkErrorOut(t, out)
-		if code != chunkExitFailed || e.Code != chunkstore.CodeRemoteUnavailable || !e.Retryable {
+		if code != 75 || e.Code != chunkstore.CodeRemoteUnavailable || !e.Retryable {
 			t.Fatalf("%s: exit=%d answer=%+v", command, code, e)
 		}
 	}
@@ -110,7 +110,11 @@ func TestCatalogTransportClassificationKeepsDefiniteAnswers(t *testing.T) {
 			var out, diag bytes.Buffer
 			exit := chunkResult("snapshots", nil, tc.err, &out, &diag)
 			e := chunkErrorOut(t, out.String())
-			if exit != chunkExitFailed || e.Code != tc.code || e.Retryable != tc.retry {
+			wantExit := chunkExitFailed
+			if tc.code == codeUnavailableCLI {
+				wantExit = 75
+			}
+			if exit != wantExit || e.Code != tc.code || e.Retryable != tc.retry {
 				t.Fatalf("exit=%d answer=%+v", exit, e)
 			}
 		})

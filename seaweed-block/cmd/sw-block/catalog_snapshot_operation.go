@@ -31,7 +31,7 @@ func chunkRunCatalogSnapshotDelete(ctx context.Context, cat *chunkstore.BCatalog
 }
 
 func chunkCatalogSnapshotDeleteAnswer(ctx context.Context, cat *chunkstore.BCatalog, volume chunkstore.VolumeRef, op chunkstore.SnapshotOperation, work chunkstore.SnapshotDeleteWork, noWait bool, stderr io.Writer) (any, error) {
-	fmt.Fprintf(stderr, "snapshot-delete %s request id %s instance %s sequence %d; repeat with the same --request-id to resume\n", snapshotIncarnation(op), op.ID, op.Instance, op.Sequence)
+	fmt.Fprintf(stderr, "snapshot-delete %s request id %s instance %s sequence %d; keep the same --request-id if resuming\n", snapshotIncarnation(op), op.ID, op.Instance, op.Sequence)
 	if op.State == "refused" {
 		return nil, catalogSnapshotDeleteRefusal(op)
 	}
@@ -63,6 +63,12 @@ func chunkCatalogSnapshotDeleteAnswer(ctx context.Context, cat *chunkstore.BCata
 	}
 	if errors.Is(err, layout.ErrBusy) {
 		return nil, err // A caller without a window must not start endless retries.
+	}
+	if errors.Is(err, layout.ErrHasDependents) {
+		return nil, &chunkstore.CatalogError{Code: "snapshot_has_dependents", Message: "remove dependent volumes or release their dependency before resuming the same --request-id", Err: err}
+	}
+	if chunkTransportFailure(err) || chunkCanceled(err) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
 	}
 	if err != nil {
 		return nil, &chunkstore.CatalogError{Code: "no_progress", Message: err.Error() + "; resume with --request-id " + op.ID, Retryable: true, Err: err}
