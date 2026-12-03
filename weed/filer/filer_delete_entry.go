@@ -240,7 +240,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						}
 					}
 					if err != nil && !ignoreRecursiveError {
-						break
+						return err
 					}
 					// A row-at-a-time sweep can fail after some files are gone.
 					// Queue their chunks while each successful deletion is known.

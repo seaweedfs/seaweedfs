@@ -1625,3 +1625,40 @@ func TestMaybeLazyListFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
 	f.maybeLazyListFromRemote(fetchCtx, util.FullPath("/buckets/mybucket"))
 	assert.Equal(t, 0, stub.listDirCalls)
 }
+
+func TestDeleteEntryMetaAndData_RecursiveRemoteChildDeleteErrorKeepsFolder(t *testing.T) {
+	const storageType = "stub_lazy_delete_folder_child_error"
+	stub := &stubRemoteClient{deleteErr: errors.New("remote delete failed")}
+	defer registerStubMaker(t, storageType, stub)()
+
+	conf := &remote_pb.RemoteConf{Name: "childerr", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:   "childerr",
+		Bucket: "mybucket",
+		Path:   "/",
+	})
+
+	store := newStubFilerStore()
+	dirPath := util.FullPath("/buckets/mybucket/subdir")
+	store.entries[string(dirPath)] = &Entry{
+		FullPath: dirPath,
+		Attr:     Attr{Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0), Mode: os.ModeDir | 0755},
+	}
+	childPath := util.FullPath("/buckets/mybucket/subdir/child.txt")
+	store.entries[string(childPath)] = &Entry{
+		FullPath: childPath,
+		Attr:     Attr{Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0), Mode: 0644, FileSize: 50},
+		Remote:   &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 50},
+	}
+	f := newTestFiler(t, store, rs)
+
+	err := f.DeleteEntryMetaAndData(context.Background(), dirPath, true, false, false, false, nil, time.Time{})
+	require.Error(t, err)
+	for _, p := range []util.FullPath{dirPath, childPath} {
+		_, findErr := store.FindEntry(context.Background(), p)
+		require.NoError(t, findErr, "%s was deleted after its remote delete failed", p)
+	}
+	require.Empty(t, stub.removeCalls)
+}
