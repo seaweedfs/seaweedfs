@@ -41,8 +41,7 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Lseek", fh.fh, util.SharedLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
-	// Read the size under the entry lock: upload workers append chunks
-	// under it, and filer.FileSize walks them.
+	// Upload workers append chunks under the entry lock.
 	entry := fh.GetEntry()
 	entry.RLock()
 	fileSize := int64(filer.FileSize(entry.Entry))
@@ -63,10 +62,8 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 		return ENXIO
 	}
 
-	// Writes that are not uploaded yet are not in the chunk group either.
-	// A file whose data is not all in its chunks is answered as one data
-	// range without holes, as lseek(2) allows: SEEK_DATA finds data at the
-	// offset and SEEK_HOLE finds the hole at the end of the file.
+	// Pending uploads are not in the chunk group either; report one data
+	// range up to the end of the file, as lseek(2) allows.
 	if dataOutsideChunks || fh.dirtyPages.HasPendingUploads() {
 		if in.Whence == SEEK_DATA {
 			out.Offset = uint64(offset)
