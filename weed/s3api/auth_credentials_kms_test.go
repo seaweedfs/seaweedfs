@@ -7,10 +7,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
-// resetKMS drops the providers a test loaded.
+// resetKMS drops the providers a test loaded and closes the ones still in their grace period.
 func resetKMS(t *testing.T) {
 	t.Cleanup(func() {
 		if err := kms.LoadKMSFromConfig(nil); err != nil {
+			t.Error(err)
+		}
+		if err := kms.GetKMSManager().Close(); err != nil {
 			t.Error(err)
 		}
 	})
