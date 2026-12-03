@@ -481,8 +481,14 @@ func TestSettingOfTheWrongTypeFailsTheProvider(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "size") {
 		t.Fatalf("a string setting read as an int = %v, want an error naming size", err)
 	}
-	if !built[len(built)-1].isClosed() {
+	if len(built) != 2 {
+		t.Fatalf("built %d providers, want 2", len(built))
+	}
+	if !built[1].isClosed() {
 		t.Fatal("the provider that read a setting of the wrong type wasn't closed")
+	}
+	if built[0].isClosed() {
+		t.Fatal("the rejected load closed the installed provider")
 	}
 }
 
