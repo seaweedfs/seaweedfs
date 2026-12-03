@@ -40,8 +40,11 @@ jobs:
     # it is the merge gate, and the organization's shared GitHub-hosted queue held
     # it 30-55 minutes before it started. A PR from a fork never runs there.
     runs-on: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository)) && 'tp04-seaweed-block' || 'ubuntu-latest' }}
+    # unit: a PR touching core/storage and core/frontend/durable adds both packages to the
+    # default step (measured 32 min on the self-hosted runner) before the v3-tagged step
+    # (measured 7-8 min), so 40 min cancelled the job; 60 min is about 1.5x that sum.
     # process: 44 tests in 4 parallel shards of about 13 min each (55 min in sequence).
-    timeout-minutes: ${{ matrix.suite == 'unit' && 40 || 90 }}
+    timeout-minutes: ${{ matrix.suite == 'unit' && 60 || 90 }}
     env:
       # Pure-Go build: no package in the default build needs cgo, and the
       # hosted runner should not depend on a C toolchain being present.
