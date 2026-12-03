@@ -233,8 +233,9 @@ type ProviderConfig struct {
 	// Maintenance runs serially for an attached healthy volume. Zero interval disables
 	// it. Callback ownership ends only after cancellation and worker settlement.
 	ChunkMaintenanceInterval time.Duration
-	ChunkMaintenanceTimeout  time.Duration
-	ChunkMaintenance         func(context.Context, string) error
+	// ChunkMaintenanceTimeout is the no-progress window, not a total pass bound.
+	ChunkMaintenanceTimeout time.Duration
+	ChunkMaintenance        func(context.Context, string) error
 	// ChunkSnapshotPeriod schedules a named snapshot of each attached
 	// healthy volume on its stable per-volume grid after HEAD's latest snapshot
 	// (zero disables it; no history means due now). ChunkScheduledSnapshot

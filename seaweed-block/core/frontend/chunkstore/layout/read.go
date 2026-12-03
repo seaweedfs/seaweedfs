@@ -176,6 +176,7 @@ func (r *Reader) Open(ctx context.Context, rn RootName) (*Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: root %s: %v", ErrCorrupt, rn, err)
 	}
+	reportMaintenanceRead(ctx)
 	return &Image{r: r, root: root}, nil
 }
 
@@ -197,6 +198,7 @@ func (img *Image) Segment(ctx context.Context, shard uint64) (seg Segment, ok bo
 	if seg.Shard != shard {
 		return Segment{}, false, fmt.Errorf("%w: segment %s holds shard %d", ErrCorrupt, n, seg.Shard)
 	}
+	reportMaintenanceRead(ctx)
 	return seg, true, nil
 }
 

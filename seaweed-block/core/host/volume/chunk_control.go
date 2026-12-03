@@ -427,6 +427,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, chunkstore.CodeRemoteFull, true
 	case errors.Is(err, layout.ErrQueueFull):
 		return http.StatusConflict, chunkstore.CodeQueueFull, true
+	case errors.Is(err, layout.ErrBusy):
+		return http.StatusConflict, "layout_busy", true
 	case errors.Is(err, storage.ErrChunkRemoteUnavailable):
 		return http.StatusServiceUnavailable, chunkstore.CodeRemoteUnavailable, true
 	case errors.Is(err, durable.ErrNotChunkVolume), errors.Is(err, durable.ErrVolumeNotOpen):

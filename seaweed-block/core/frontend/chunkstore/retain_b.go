@@ -132,22 +132,35 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 		snaps = append(snaps, retain.Snapshot{Name: n, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresNs: sn.Meta.ExpiresNs, Labels: sn.Meta.Labels})
 	}
 	res := RetainResult{Policy: p, Decisions: retain.Plan(p, snaps, now), Deleted: []string{}, DryRun: dryRun}
-	for _, d := range res.Decisions {
+	ctx = layout.WithMaintenancePhase(ctx, layout.MaintenanceRetention)
+	for i, d := range res.Decisions {
+		report := func() {
+			layout.ReportMaintenanceStep(ctx, 1, uint64(i+1))
+		}
 		if d.Keep {
+			report()
 			continue
 		}
 		if dryRun {
 			res.Deleted = append(res.Deleted, d.Name)
 			continue
 		}
-		if _, err := layout.RunRetireSnapshot(ctx, s, d.Name, now.UnixNano()); err != nil {
+		done, err := c.acquirePublishers(ctx, v)
+		if err != nil {
+			return res, err
+		}
+		_, err = layout.RunRetireSnapshot(ctx, s, d.Name, now.UnixNano())
+		done()
+		if err != nil {
 			if errors.Is(err, layout.ErrPinned) || errors.Is(err, layout.ErrHasDependents) {
 				res.Refused = append(res.Refused, d.Name)
+				report()
 				continue
 			}
 			return res, err
 		}
 		res.Deleted = append(res.Deleted, d.Name)
+		report()
 	}
 	return res, nil
 }

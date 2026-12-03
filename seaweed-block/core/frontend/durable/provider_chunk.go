@@ -1436,26 +1436,24 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 		if timeout <= 0 {
 			timeout = time.Minute
 		}
-		err := boundedPass(ctx, layer, current, timeout, func(passCtx context.Context) error {
-			p.mu.Lock()
-			h := p.volumes[volumeID]
-			var slot *maintenanceSlot
-			if h != nil && h.chunk == layer {
-				slot = h.maintenance
-			}
-			p.mu.Unlock()
-			if slot == nil {
-				return p.cfg.ChunkMaintenance(passCtx, volumeID)
-			}
+		p.mu.Lock()
+		h := p.volumes[volumeID]
+		var slot *maintenanceSlot
+		if h != nil && h.chunk == layer {
+			slot = h.maintenance
+		}
+		p.mu.Unlock()
+		passCtx := ctx
+		if slot != nil {
 			slot.begin()
-			err := p.cfg.ChunkMaintenance(context.WithValue(passCtx, maintenanceContextKey{}, slot), volumeID)
-			observedErr := err
-			if observedErr == nil {
-				observedErr = passCtx.Err()
-			}
-			slot.end(observedErr)
-			return err
+			passCtx = context.WithValue(ctx, maintenanceContextKey{}, slot)
+		}
+		err := maintenancePass(passCtx, layer, current, timeout, func(passCtx context.Context) error {
+			return p.cfg.ChunkMaintenance(passCtx, volumeID)
 		})
+		if slot != nil {
+			slot.end(err)
+		}
 		if err == nil && observed != nil {
 			seen = observed
 		}

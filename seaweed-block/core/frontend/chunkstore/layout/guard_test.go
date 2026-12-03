@@ -238,6 +238,9 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 	removals := func(n ast.Node) []string {
 		var names []string
 		ast.Inspect(n, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false // Its body is checked as a separate block below.
+			}
 			if c, ok := n.(*ast.CallExpr); ok {
 				if sel, ok := c.Fun.(*ast.SelectorExpr); ok && (strings.HasPrefix(sel.Sel.Name, "Delete") || strings.HasPrefix(sel.Sel.Name, "Remove")) {
 					names = append(names, sel.Sel.Name)
@@ -336,6 +339,27 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 		}
 	}
 	return bad
+}
+
+func TestRemoverGuardChecksBatchCallbackBodies(t *testing.T) {
+	for _, guarded := range []bool{false, true} {
+		gate := ""
+		if guarded {
+			gate = `if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil { return err }`
+		}
+		src := `package layout
+func (c *Cleaner) removePlanned() error {
+ return runCleanerBatch(ctx, head, func(ctx C) error {
+ ` + gate + `
+ if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil { return err }
+ return nil
+ })
+}`
+		bad := removerOrderFindings(t, map[string]string{"remove.go": src})
+		if guarded && len(bad) != 0 || !guarded && !strings.Contains(strings.Join(bad, "\n"), "without a mark gate immediately before it") {
+			t.Fatalf("guarded=%v callback findings=%v", guarded, bad)
+		}
+	}
 }
 
 // deleteOrderFindings checks DeleteVolume's order in the sources: among its

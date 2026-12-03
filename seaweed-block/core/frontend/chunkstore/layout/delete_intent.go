@@ -224,6 +224,7 @@ func pendingDeleteIntent(h Head, expected *ListCursor) error {
 // over guest writes. Every object still passes the normal live-root and
 // conditional removal checks in Cleaner.removePlanned.
 func RunConsumeSnapshotDeleteIntent(ctx context.Context, st ListChainStore, r *Reader) (Head, error) {
+	ctx = maintenanceReads(WithMaintenancePhase(ctx, MaintenanceIntent), 1)
 	var after *ListCursor
 	attempted := false
 	h, err := runTransition(ctx, st, CauseListAdvance, func(h Head) (Head, bool, error) {

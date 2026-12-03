@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // chunkRunCatalogSnapshotDelete is the CLI-owned execution/observation seam.
@@ -37,6 +39,31 @@ func chunkCatalogSnapshotDeleteAnswer(ctx context.Context, cat *chunkstore.BCata
 		return map[string]any{"operation_id": op.ID, "volume_id": op.VolumeID.String(), "incarnation": snapshotIncarnation(op), "instance": op.Instance, "sequence": op.Sequence, "state": op.State}, nil
 	}
 	answer, err := cat.RunSnapshotDeleteOperation(ctx, volume, op, work)
+	_, bounded := ctx.Deadline()
+	for bounded && errors.Is(err, layout.ErrBusy) {
+		// Resume the captured incarnation, never re-admit the snapshot name.
+		// The enclosing command's window bounds both pauses and attempts.
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(100 * time.Millisecond):
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		st, readErr := cat.Store(volume)
+		if readErr != nil {
+			return nil, readErr
+		}
+		op, readErr = st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence)
+		if readErr != nil {
+			return nil, readErr
+		}
+		answer, err = cat.RunSnapshotDeleteOperation(ctx, volume, op, work)
+	}
+	if errors.Is(err, layout.ErrBusy) {
+		return nil, err // A caller without a window must not start endless retries.
+	}
 	if err != nil {
 		return nil, &chunkstore.CatalogError{Code: "no_progress", Message: err.Error() + "; resume with --request-id " + op.ID, Retryable: true, Err: err}
 	}

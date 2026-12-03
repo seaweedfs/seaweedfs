@@ -126,7 +126,7 @@ func TestMaintenanceAuthorityLossCancelsHeldPass(t *testing.T) {
 	}
 }
 
-func TestMaintenancePassHasOneDeadline(t *testing.T) {
+func TestMaintenancePassHasOneNoProgressWindow(t *testing.T) {
 	entered := make(chan error, 1)
 	three := make(chan struct{})
 	var completed atomic.Int32
@@ -136,7 +136,7 @@ func TestMaintenancePassHasOneDeadline(t *testing.T) {
 		ChunkMaintenance: func(ctx context.Context, _ string) error {
 			<-ctx.Done()
 			select {
-			case entered <- ctx.Err():
+			case entered <- context.Cause(ctx):
 			default:
 			}
 			if completed.Add(1) == 3 {
@@ -175,7 +175,7 @@ func TestMaintenancePassHasOneDeadline(t *testing.T) {
 	}
 	select {
 	case err := <-entered:
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, durable.ErrMaintenanceNoProgress) {
 			t.Fatal(err)
 		}
 	default:

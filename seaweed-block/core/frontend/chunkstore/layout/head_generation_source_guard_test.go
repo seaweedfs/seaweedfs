@@ -184,7 +184,10 @@ func TestHeadGenerationComparedOnlyByConditionalUpdate(t *testing.T) {
 	// not raw filer HEAD generation. Pin both syntax and count: a new or removed
 	// site forces review. No no-op-cut authority comparison is allowed here.
 	allowed := map[string]int{
-		"core/frontend/chunkstore/layout_verify.go VerifyLayout head.Gen != heads[p].Gen": 1, // read-only observation window; TestVerifyLayoutRequiresStableHeadForMissingAndOrphans
+		"core/frontend/chunkstore/clean_b.go RemoveUnreachableAll fresh.Gen != closed.Gen":  1, // cache provenance; TestMaintenanceBatchDropsReachabilityAfterPublication
+		"core/frontend/chunkstore/clean_b.go RemoveUnreachableAll opened.Gen != base.Gen+1": 1, // refuse stale preparation after begin; TestMaintenanceBatchDropsReachabilityAfterPublication
+		"core/frontend/chunkstore/layout/remove.go removePlanned h.Gen != batch.base.Gen":   2, // close read/view race before preparing; TestMaintenanceBatchDropsReachabilityAfterPublication
+		"core/frontend/chunkstore/layout_verify.go VerifyLayout head.Gen != heads[p].Gen":   1, // read-only observation window; TestVerifyLayoutRequiresStableHeadForMissingAndOrphans
 
 		"core/storage/chunk_head_belt.go confirmChunkHead got.Gen != want.Gen":   1, // publication confirmation
 		"core/storage/chunk_layer.go captureLocked sc.headGen == l.head.Gen":     1, // staged image cache

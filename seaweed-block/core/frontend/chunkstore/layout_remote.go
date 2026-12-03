@@ -35,10 +35,11 @@ type sessionStore interface {
 }
 
 type LayoutRemote struct {
-	st  sessionStore
-	r   *layout.Reader
-	vol VolumeRef
-	me  layout.HolderID
+	admission *cleanAdmission
+	st        sessionStore
+	r         *layout.Reader
+	vol       VolumeRef
+	me        layout.HolderID
 
 	// headV11: commits write a v1.1 HEAD (SetHeadFormat, at attach), at
 	// the format level headLevel (the HEAD write guard's input);
@@ -158,7 +159,7 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 	if err != nil {
 		return nil, err
 	}
-	return &LayoutRemote{st: st, r: r, vol: v, me: me}, nil
+	return &LayoutRemote{st: st, r: r, vol: v, me: me, admission: &cat.cleaningCursor(v).admission}, nil
 }
 
 // SetSnapshot names the snapshot the next commit at or past position from
@@ -237,8 +238,17 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 // beginSessionLocked opens a new session (no session is open) and returns
 // the HEAD its begin wrote.
 func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, error) {
+	// Preserve own-cleaner cancellation/join before waiting on another batch.
+	// Its cancellation prevents that pass from re-entering while we join it.
 	if err := l.stopCleaningLocked(ctx); err != nil {
 		return layout.Head{}, err
+	}
+	if l.admission != nil {
+		done, err := l.admission.publisher(ctx)
+		if err != nil {
+			return layout.Head{}, layoutRemoteErr(err)
+		}
+		defer done()
 	}
 	if _, err := l.rollBackLocked(ctx); err != nil {
 		return layout.Head{}, err
@@ -1311,14 +1321,41 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 
 	// Resume only the dedicated delete intent. A generic list is consumed by
 	// its own protocol; membership alone must not grant delete authority.
+	var intentPage uint64
 	for h.List != nil && h.List.Kind == layout.ListSnapshotDeleteIntent {
 		if err := cctx.Err(); err != nil {
 			return err
 		}
-		h, err = layout.RunConsumeSnapshotDeleteIntent(cctx, l.st, l.r)
+		intentPage++
+		// Intent consumption publishes a cursor; it is publisher interest,
+		// not a clean activity, and never nests a clean-batch admission.
+		var releaseIntent func()
+		if l.admission != nil {
+			releaseIntent, err = l.admission.publisher(cctx)
+			if err != nil {
+				return layoutRemoteErr(err)
+			}
+		}
+		h, err = layout.RunConsumeSnapshotDeleteIntent(layout.WithMaintenanceIntentPage(cctx, intentPage), l.st, l.r)
+		if releaseIntent != nil {
+			releaseIntent()
+		}
 		if err != nil {
 			return layoutRemoteErr(err)
 		}
+	}
+	// Acquire outside l.mu: a cut may need that mutex to cancel/join us.
+	// The catalog releases this lease at its initial durable close, before
+	// acquiring any per-page lease; defer covers non-catalog/error callbacks.
+	if l.admission != nil {
+		release, err := l.admission.batch(cctx)
+		if err != nil {
+			return layoutRemoteErr(err)
+		}
+		initial := &cleanAdmissionLease{done: release, gate: l.admission}
+		defer initial.release()
+		cctx = context.WithValue(cctx, initialCleanAdmissionKey{}, initial)
+		cctx = context.WithValue(cctx, heldCleanAdmissionKey{}, initial)
 	}
 	bh, err := layout.RunBeginClean(cctx, l.st, l.me, c)
 	if err != nil {
