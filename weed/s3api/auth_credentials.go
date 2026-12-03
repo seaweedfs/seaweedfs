@@ -2151,7 +2151,7 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 		r.Header.Set(s3_constants.AmzAccountId, identity.Account.Id)
 		return s3err.ErrNone
 	}
-	if !(action == s3_constants.ACTION_LIST && bucket == "") && !identity.allowsPermissionBoundary(action, bucket, object) {
+	if !(action == s3_constants.ACTION_LIST && bucket == "") && !identity.allowsPermissionBoundary(r, action, bucket, object) {
 		return s3err.ErrAccessDenied
 	}
 
@@ -2264,7 +2264,7 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 	if identity == nil {
 		return false
 	}
-	if !identity.allowsPermissionBoundary(action, bucket, objectKey) {
+	if !identity.allowsPermissionBoundary(nil, action, bucket, objectKey) {
 		return false
 	}
 	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
@@ -2322,14 +2322,19 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 	return false
 }
 
-func (identity *Identity) allowsPermissionBoundary(action Action, bucket string, objectKey string) bool {
+func (identity *Identity) allowsPermissionBoundary(r *http.Request, action Action, bucket string, objectKey string) bool {
 	if identity == nil {
 		return false
 	}
 	if len(identity.permissionBoundary) == 0 {
 		return true
 	}
-	return (&Identity{Actions: identity.permissionBoundary}).CanDo(action, bucket, objectKey)
+	boundary := &Identity{Actions: identity.permissionBoundary}
+	if boundary.CanDo(action, bucket, objectKey) {
+		return true
+	}
+	listing := multipartListingAction(r, action)
+	return listing != "" && boundary.CanDo(listing, bucket, objectKey)
 }
 
 // hasListAction reports whether the identity carries any List-scoped legacy
@@ -3122,7 +3127,7 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 		glog.V(3).Infof("VerifyActionPermission called with nil identity for action %s on %s/%s", action, bucket, object)
 		return s3err.ErrAccessDenied
 	}
-	if !identity.allowsPermissionBoundary(action, bucket, object) {
+	if !identity.allowsPermissionBoundary(r, action, bucket, object) {
 		return s3err.ErrAccessDenied
 	}
 
@@ -3317,7 +3322,7 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	if identity == nil {
 		return s3err.ErrAccessDenied
 	}
-	if !identity.allowsPermissionBoundary(action, bucket, objectKey) {
+	if !identity.allowsPermissionBoundary(r, action, bucket, objectKey) {
 		return s3err.ErrAccessDenied
 	}
 	if identity.isAdmin() {
@@ -3410,7 +3415,7 @@ func (iam *IdentityAccessManagement) AuthorizeObjectAclWrite(r *http.Request, id
 
 // authorizeWithIAM authorizes requests using the IAM integration policy engine
 func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity *Identity, action Action, bucket string, object string) s3err.ErrorCode {
-	if !identity.allowsPermissionBoundary(action, bucket, object) {
+	if !identity.allowsPermissionBoundary(r, action, bucket, object) {
 		return s3err.ErrAccessDenied
 	}
 	ctx := r.Context()

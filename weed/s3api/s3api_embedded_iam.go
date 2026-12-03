@@ -2707,7 +2707,7 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		}
 		resource = fmt.Sprintf("arn:aws:iam:::user/%s", target)
 	}
-	if !identity.allowsPermissionBoundary(Action("iam:"+action), resource, "") {
+	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
 	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {

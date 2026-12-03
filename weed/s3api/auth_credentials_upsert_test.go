@@ -3,12 +3,14 @@ package s3api
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -532,4 +534,32 @@ func TestServiceAccountActionsLimitParent(t *testing.T) {
 	s3a.iam.RemoveIdentity("parent")
 	_, _, found = s3a.iam.LookupByAccessKey("AKSERVICE")
 	assert.False(t, found)
+}
+
+func TestServiceAccountActionsAllowScopedUploadListing(t *testing.T) {
+	parent := &iam_pb.Identity{
+		Name:        "parent",
+		Credentials: []*iam_pb.Credential{{AccessKey: "AKPARENT", SecretKey: "parent-secret"}},
+		Actions:     []string{"Admin"},
+	}
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{parent})
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{{
+			Id:         "sa:parent:uploads",
+			ParentUser: "parent",
+			Actions:    []string{"ListBucketMultipartUploads:demo"},
+			Credential: &iam_pb.Credential{AccessKey: "AKSERVICE", SecretKey: "service-secret"},
+		}},
+	}))
+	resolved, _, found := s3a.iam.LookupByAccessKey("AKSERVICE")
+	require.True(t, found)
+
+	uploads := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/demo?uploads", nil), map[string]string{"bucket": "demo"})
+	assert.Equal(t, s3err.ErrNone, s3a.iam.VerifyActionPermission(uploads, resolved, s3_constants.ACTION_READ, "demo", ""))
+	assert.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(uploads, resolved, s3_constants.ACTION_READ))
+
+	get := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/demo/key", nil), map[string]string{"bucket": "demo", "object": "key"})
+	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.VerifyActionPermission(get, resolved, s3_constants.ACTION_READ, "demo", "key"))
+	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.authorizeRequest(get, resolved, s3_constants.ACTION_READ))
 }
