@@ -158,6 +158,14 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A folder has no content to read; without this a download of one would
+	// silently produce an empty file.
+	if entry.IsDirectory {
+		return nil, fmt.Errorf("%s is a directory", r.Filepath)
+	}
+	if entry.Attributes.GetSymlinkTarget() != "" {
+		return nil, fmt.Errorf("%s is a symlink: %w", r.Filepath, sftp.ErrSSHFxOpUnsupported)
+	}
 	return NewSeaweedFileReaderAt(fs, entry), nil
 }
 
