@@ -140,8 +140,13 @@ These are narrow alpha claims tied to documented gates. See
 ## Release images
 
 
-Current validated published quickstart image tag: `sha-dc2972d0059b`.
-This tag covers the v0.4 read-only/status foundation path. The v0.5
+Install the chart from a release tag with that release's images (`:vX.Y.Z`; see
+the [Kubernetes quickstart](quickstart-kubernetes.md#step-0---get-the-repository-and-the-cli)).
+v1.1.0 is affected: its generated blockvolume pod cannot start, so use the first
+release with that fix; the end-to-end path is validated only there.
+The chart passes flags that older images do not know: the earlier quickstart tag
+`sha-dc2972d0059b` (the v0.4 read-only/status path) no longer runs with the
+current chart. The v0.5
 bounded lifecycle-owner path requires matching `sw-block` and `sw-block-csi`
 images published from the Phase 44 release commit; do not use the older
 quickstart tag to validate lifecycle-owner behavior.

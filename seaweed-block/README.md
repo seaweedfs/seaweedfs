@@ -200,14 +200,17 @@ it is not the `--durable-impl` default.
 
 ## Quick start: Kubernetes (alpha)
 
-For supported lab clusters, not production. From the repository root, with
-`kubectl` and `helm` configured:
+For supported lab clusters, not production. v1.1.0 is affected (its generated
+blockvolume pod cannot start); use the first release with the fix, as the
+[Kubernetes quickstart](docs/quickstart-kubernetes.md) says. From a checkout of
+that release tag, with `kubectl` and `helm` configured, `sw-block` in `PATH`, and
+the TLS Secrets created (Step 0 and Step 2 of the quickstart):
 
 ```bash
-go build -o sw-block ./cmd/sw-block && export PATH="$PWD:$PATH"
+TAG=<the fixed release tag>
 sw-block ops generate-helm-values --out values.day1.yaml \
-  --image ghcr.io/seaweedfs/seaweed-block:sha-dc2972d0059b \
-  --csi-image ghcr.io/seaweedfs/seaweed-block-csi:sha-dc2972d0059b
+  --image ghcr.io/seaweedfs/seaweed-block:$TAG \
+  --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG
 helm install sw-block charts/seaweed-block --namespace kube-system \
   --create-namespace -f values.day1.yaml --wait --timeout 10m
 SW_BLOCK_INSTALL_MODE=helm SW_BLOCK_HELM_RELEASE=sw-block \
@@ -217,10 +220,9 @@ SW_BLOCK_HELM_NAMESPACE=kube-system SW_BLOCK_HELM_VALUES_FILE=values.day1.yaml \
 
 The last command writes a PVC from one pod and reads it from a replacement
 pod; expect `first_volume_status=ok` in
-`/tmp/sw-block-basic-app-*/first-volume-summary.txt`. `sha-dc2972d0059b` is
-the validated tag for the v0.4 read-only status path; later paths need
-matching [release images](docs/kubernetes-status.md#release-images), and
-`:alpha` is for smoke tests only. Each step's output is in the [Kubernetes
+`/tmp/sw-block-basic-app-*/first-volume-summary.txt`. Use the images of the
+release you checked out: the chart needs flags that older images lack. `:alpha`
+is for smoke tests only. Each step's output is in the [Kubernetes
 quickstart](docs/quickstart-kubernetes.md). To clean up:
 
 ```bash
