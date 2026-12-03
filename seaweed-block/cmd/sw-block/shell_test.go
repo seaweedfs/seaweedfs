@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -92,6 +93,21 @@ func (s inspectionControlServer) GetClusterStatus(ctx context.Context, q *contro
 	for _, event := range r.Events {
 		event.NodeName = "host-b"
 	}
+	if s.mode == "second-volume-elsewhere" {
+		// A second volume on the same host, served by a holder whose status
+		// address is not given.
+		v2 := proto.Clone(r.Volumes[0]).(*control.VolumeEvidence)
+		v2.VolumeId = "v2"
+		r.Volumes = append(r.Volumes, v2)
+	}
+	if s.mode == "second-volume-stopped" {
+		// A second volume on the same host, stopped cleanly: the master says
+		// so, its holder is gone (no observation) and its lease is revoked.
+		v2 := proto.Clone(r.Volumes[0]).(*control.VolumeEvidence)
+		v2.VolumeId, v2.Status, v2.Reason = "v2", ops.ObservationStatusStopped, ops.ReasonStoppedCleanly
+		v2.Replicas = []*control.ReplicaEvidence{{ReplicaId: "r2", ServerId: "host-b"}}
+		r.Volumes = append(r.Volumes, v2)
+	}
 	return r, err
 }
 func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
@@ -114,12 +130,14 @@ func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.Wo
 		l.Revoking = true
 	case "lease-wrong-holder":
 		l.ReplicaId = "r3"
+	case "second-volume-stopped":
+		l.Revoking = q.GetVolumeId() == "v2"
 	}
 	return &control.WorkspaceStatus{Lease: l}, nil
 }
 func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
-		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
+		{"healthy", ""}, {"first-addr-unrelated", ""}, {"first-addr-down", ""}, {"holder-500", "volume.frontend"}, {"second-volume-elsewhere", "volume.frontend"}, {"second-volume-stopped", ""}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
@@ -137,6 +155,14 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			defer srv.Stop()
 			defer ln.Close()
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.mode == "holder-500" {
+					http.Error(w, "holder failure", http.StatusInternalServerError)
+					return
+				}
+				if (tc.mode == "second-volume-elsewhere" || tc.mode == "second-volume-stopped") && r.URL.Query().Get("volume") == "v2" {
+					http.NotFound(w, r) // this holder serves v1 only
+					return
+				}
 				if r.URL.Path == "/status" {
 					body := map[string]any{"VolumeID": "v1", "ReplicaID": "r2", "Epoch": 2, "FrontendPrimaryReady": tc.mode != "frontend-false", "Version": "test-rev"}
 					if tc.mode == "version-missing" {
@@ -207,16 +233,67 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}))
 			defer h.Close()
 			var out, errout bytes.Buffer
-			code := run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "host-b", "-status-addr", h.URL, "-c", "cluster.check -o json"}, &out, &errout)
+			args := []string{"shell", "-master", ln.Addr().String(), "-server-id", "host-b"}
+			if tc.mode == "first-addr-unrelated" {
+				// -status-addr repeats: an unrelated holder first (it serves no
+				// v1), then v1's own.
+				other := httptest.NewServer(http.NotFoundHandler())
+				defer other.Close()
+				args = append(args, "-status-addr", other.URL)
+			}
+			if tc.mode == "first-addr-down" {
+				// A stopped holder's address first (connection refused), then
+				// v1's own: the refusal does not hide v1's holder.
+				down := httptest.NewServer(http.NotFoundHandler())
+				downURL := down.URL
+				down.Close()
+				args = append(args, "-status-addr", downURL)
+			}
+			args = append(args, "-status-addr", h.URL)
+			if tc.mode == "first-addr-unrelated" {
+				// And another after it: every address counts, not only the last.
+				last := httptest.NewServer(http.NotFoundHandler())
+				defer last.Close()
+				args = append(args, "-status-addr", last.URL)
+			}
+			args = append(args, "-c", "cluster.check -o json")
+			code := run(args, &out, &errout)
 			rows := requireInspectionOutput(t, out.Bytes())
 			for _, r := range rows {
 				if r.Status == "FAIL" && (r.See != "docs/troubleshooting.md#"+strings.ReplaceAll(r.ID, ".", "") || r.Cure == "") {
 					t.Fatalf("failure lacks a working page link and cure: %+v", r)
 				}
 			}
+			// Every FAIL's cure names the cause the case injected: a holder whose
+			// status page did not answer gets the reachability cure on every
+			// holder row; any other failure gets its check's own cure.
+			for id, r := range rows {
+				if r.Status != "FAIL" {
+					continue
+				}
+				want := ""
+				for _, c := range inspectionChecks {
+					if c.ID == id {
+						want = c.Cure
+					}
+				}
+				if tc.mode == "holder-500" && r.Reach == "host" {
+					want = holderUnreachableCure
+				}
+				if id == tc.id && r.Cure != want {
+					t.Fatalf("%s: cure %q, want %q for this cause", id, r.Cure, want)
+				}
+			}
 			if tc.id != "" {
 				want := "FAIL"
-				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" || tc.mode == "retention-only" || tc.mode == "missing-cleaning-error" || tc.mode == "null-cleaning-error" || tc.mode == "missing-cleaning-head-gen" || tc.mode == "null-cleaning-head-gen" || tc.mode == "missing-cleaning-breakdown" || tc.mode == "no-chunk-store" {
+				if tc.mode == "second-volume-elsewhere" {
+					for _, id := range []string{"volume.frontend", "volume.chunkstore", "volume.cut", "volume.cleaning"} {
+						if r := rows[id]; r.Status == "FAIL" || !strings.Contains(r.Finding, "no given -status-addr serves v2") {
+							t.Fatalf("a volume whose status address was not given: %+v, want not checked here, never FAIL", r)
+						}
+					}
+				}
+				if tc.mode == "second-volume-elsewhere" || tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" || tc.mode == "retention-only" || tc.mode == "missing-cleaning-error" || tc.mode == "null-cleaning-error" || tc.mode == "missing-cleaning-head-gen" || tc.mode == "null-cleaning-head-gen" || tc.mode == "missing-cleaning-breakdown" || tc.mode == "no-chunk-store" {
 					want = "not checked here"
 				}
 				if tc.mode == "no-chunk-store" {
@@ -249,6 +326,15 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}
 			if code != 3 {
 				t.Fatalf("expected incomplete only for missing filer, exit=%d out=%s", code, &out)
+			}
+			if tc.mode == "second-volume-stopped" {
+				// Every per-volume check answers stopped for v2, never FAIL, and
+				// v1's checks are unchanged (asserted ok below).
+				for _, id := range []string{"host.heartbeat", "volume.assigned", "volume.lease", "volume.frontend", "volume.chunkstore", "volume.cut", "volume.cleaning", "versions.equal", "clock.skew"} {
+					if r := rows[id]; !strings.Contains(r.Finding, "v2: stopped") {
+						t.Fatalf("a cleanly stopped volume: %+v, want v2 stopped", r)
+					}
+				}
 			}
 			if tc.mode == "completed-head-gen-note" {
 				if finding := rows["volume.cleaning"].Finding; !strings.Contains(finding, "HEAD read unavailable after completed cleaning") {

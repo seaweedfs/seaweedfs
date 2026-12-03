@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -24,15 +25,32 @@ type inspectionCheck struct {
 	Run                    func(*inspectionObservation) checkFinding
 }
 
-type checkFinding struct{ Status, Finding string }
+// checkFinding is one check's outcome. Cure, when set, replaces the check's
+// own cure: it names the cause this finding actually found (a holder that
+// does not answer is not the check's usual fault).
+type checkFinding struct{ Status, Finding, Cure string }
 type inspectionResult struct {
 	ID, Title, Reach, Status, Finding string
 	Cure, See                         string `json:",omitempty"`
 }
 
-func checkOK(s string) checkFinding        { return checkFinding{"ok", s} }
-func checkFail(s string) checkFinding      { return checkFinding{"FAIL", s} }
-func checkElsewhere(s string) checkFinding { return checkFinding{"not checked here", s} }
+func checkOK(s string) checkFinding        { return checkFinding{"ok", s, ""} }
+func checkFail(s string) checkFinding      { return checkFinding{"FAIL", s, ""} }
+func checkElsewhere(s string) checkFinding { return checkFinding{"not checked here", s, ""} }
+
+// stoppedFinding is every per-volume check's answer for a volume the master
+// reports stopped cleanly: nothing serves it, on purpose. Not a FAIL.
+var stoppedFinding = checkFinding{"stopped", "stopped cleanly (its holder released the lease); attach it to serve it", ""}
+
+// holderUnreachableCure is the cure of every holder check whose holder status
+// page did not answer: the check's own cure would name a fault it never saw.
+const holderUnreachableCure = "the volume's holder did not answer its status page: check that its blockvolume runs (systemctl status) and that -status-addr is that holder's --status-addr, then run the check again."
+
+// checkHolderFail is a holder check's FAIL for a status page that did not
+// answer.
+func checkHolderFail(err error) checkFinding {
+	return checkFinding{"FAIL", err.Error(), holderUnreachableCure}
+}
 
 type holderInspection struct {
 	VolumeID, ReplicaID, Version, NotReadyReason string
@@ -88,6 +106,7 @@ type inspectedVolume struct {
 	holder                holderInspection
 	durable               durableInspection
 	holderErr, durableErr error
+	notServed             string // a local volume no given -status-addr serves
 	local                 bool
 }
 type inspectionObservation struct {
@@ -140,12 +159,20 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 				iv := inspectedVolume{evidence: v}
 				iv.lease, iv.leaseErr = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v.VolumeID})
 				iv.local = primaryInspectionHost(v) != "" && primaryInspectionHost(v) == s.serverID
-				if iv.local {
-					iv.holderErr = s.readHolder(ctx, "/status", v.VolumeID, &iv.holder)
-					if iv.holderErr == nil && (iv.holder.VolumeID != v.VolumeID || iv.holder.ReplicaID != v.PrimaryReplica || iv.holder.Epoch != v.Epoch) {
-						iv.holderErr = errors.New("holder status identity differs from master's primary")
+				if iv.local && v.Status != ops.ObservationStatusStopped {
+					addr, err := s.holderAddress(ctx, v.VolumeID, &iv.holder)
+					switch {
+					case errors.Is(err, errVolumeNotServedHere):
+						// Another holder on this host serves it; its address was not given.
+						iv.notServed = "no given -status-addr serves " + v.VolumeID + "; add its holder's status address"
+					case err != nil:
+						iv.holderErr, iv.durableErr = err, err
+					default:
+						if iv.holder.VolumeID != v.VolumeID || iv.holder.ReplicaID != v.PrimaryReplica || iv.holder.Epoch != v.Epoch {
+							iv.holderErr = errors.New("holder status identity differs from master's primary")
+						}
+						iv.durableErr = s.readHolderAt(ctx, addr, "/status/durable", v.VolumeID, &iv.durable)
 					}
-					iv.durableErr = s.readHolder(ctx, "/status/durable", v.VolumeID, &iv.durable)
 				}
 				o.volumes = append(o.volumes, iv)
 			}
@@ -172,6 +199,9 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 		if f.Status == "FAIL" {
 			code = 1
 			r.Cure = c.Cure
+			if f.Cure != "" {
+				r.Cure = f.Cure
+			}
 			r.See = "docs/troubleshooting.md#" + strings.ReplaceAll(c.ID, ".", "")
 		} else if f.Status == "not checked here" && code == 0 {
 			code = 3
@@ -194,11 +224,55 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 	return code
 }
 
+// errHolderStatusNotFound is a holder's 404: it does not serve that volume.
+var errHolderStatusNotFound = errors.New("holder does not serve this volume")
+
+// errVolumeNotServedHere: none of the given status addresses serves the volume.
+var errVolumeNotServedHere = errors.New("no given status address serves this volume")
+
+// holderAddress finds which given status address serves volume (one holder
+// per volume) and reads its /status into dst.
+func (s inspectionShell) holderAddress(ctx context.Context, volume string, dst any) (string, error) {
+	return s.holderRead(ctx, "/status", volume, dst)
+}
+
+// readHolder reads path for volume from whichever given status address
+// serves it.
 func (s inspectionShell) readHolder(ctx context.Context, path, volume string, dst any) error {
-	if s.statusAddr == "" {
-		return errors.New("status page is off: start blockvolume with --status-addr 127.0.0.1:<port>")
+	_, err := s.holderRead(ctx, path, volume, dst)
+	return err
+}
+
+// holderRead tries every given status address and returns the first that
+// answers path for volume. An address that does not answer (a stopped holder
+// on the same host) does not hide a later one that serves the volume. When
+// none serves it, the first failure other than 404 is returned; only when
+// every address answered 404 is it errVolumeNotServedHere.
+func (s inspectionShell) holderRead(ctx context.Context, path, volume string, dst any) (string, error) {
+	if len(s.statusAddrs) == 0 {
+		return "", errors.New("status page is off: start blockvolume with --status-addr 127.0.0.1:<port>")
 	}
-	base := s.statusAddr
+	var failed error
+	for _, addr := range s.statusAddrs {
+		if v := reflect.ValueOf(dst); v.Kind() == reflect.Pointer && !v.IsNil() {
+			v.Elem().SetZero() // nothing a failed address decoded survives
+		}
+		err := s.readHolderAt(ctx, addr, path, volume, dst)
+		if err == nil {
+			return addr, nil
+		}
+		if !errors.Is(err, errHolderStatusNotFound) && failed == nil {
+			failed = err
+		}
+	}
+	if failed != nil {
+		return "", failed
+	}
+	return "", errVolumeNotServedHere
+}
+
+func (s inspectionShell) readHolderAt(ctx context.Context, addr, path, volume string, dst any) error {
+	base := addr
 	if !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
@@ -224,6 +298,9 @@ func (s inspectionShell) readHolder(ctx context.Context, path, volume string, ds
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%s returned HTTP 404: %w", path, errHolderStatusNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s returned HTTP %d", path, resp.StatusCode)
 	}
@@ -253,24 +330,37 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		return checkElsewhere("no selected volume evidence")
 	}
 	state := "ok"
-	allNotApplicable := true
+	allNotApplicable, allStopped := true, true
+	cure, plain := "", false // the failing volumes' cause-specific cure; plain: one failed for the check's own reason
 	parts := []string{}
 	for _, v := range o.volumes {
 		var f checkFinding
-		if local && !v.local {
+		if v.evidence.Status == ops.ObservationStatusStopped {
+			f = stoppedFinding
+		} else if local && !v.local {
 			host := primaryInspectionHost(v.evidence)
 			if host == "" {
 				host = "unknown holder host"
 			}
 			f = checkElsewhere("run on " + host)
+		} else if local && v.notServed != "" {
+			f = checkElsewhere(v.notServed)
 		} else {
 			f = run(v)
 		}
 		if f.Status != "not applicable" {
 			allNotApplicable = false
 		}
+		if f.Status != "stopped" {
+			allStopped = false
+		}
 		if f.Status == "FAIL" {
 			state = "FAIL"
+			if f.Cure != "" && cure == "" {
+				cure = f.Cure
+			} else if f.Cure == "" {
+				plain = true
+			}
 		} else if f.Status == "not checked here" && state != "FAIL" {
 			state = "not checked here"
 		}
@@ -278,8 +368,13 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 	}
 	if state == "ok" && allNotApplicable {
 		state = "not applicable"
+	} else if state == "ok" && allStopped {
+		state = "stopped"
 	}
-	return checkFinding{state, strings.Join(parts, "; ")}
+	if plain {
+		cure = "" // a volume failed for the check's own reason: its own cure applies
+	}
+	return checkFinding{state, strings.Join(parts, "; "), cure}
 }
 func (o *inspectionObservation) reachable() checkFinding {
 	if o.masterErr != nil {
@@ -359,7 +454,7 @@ func (o *inspectionObservation) lease() checkFinding {
 func (o *inspectionObservation) frontend() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.holder.FrontendPrimaryReady == nil {
 			return checkFail("frontend readiness field unavailable")
@@ -373,10 +468,10 @@ func (o *inspectionObservation) frontend() checkFinding {
 func (o *inspectionObservation) chunkstore() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.durableErr != nil {
-			return checkFail(v.durableErr.Error())
+			return checkHolderFail(v.durableErr)
 		}
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
@@ -400,17 +495,17 @@ func (o *inspectionObservation) chunkstore() checkFinding {
 func (o *inspectionObservation) cut() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.durableErr != nil {
-			return checkFail(v.durableErr.Error())
+			return checkHolderFail(v.durableErr)
 		}
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
 			if d.Impl == "walstore" {
-				return checkFinding{"not applicable", "no chunk store"}
+				return checkFinding{"not applicable", "no chunk store", ""}
 			}
 			if d.Chunk == nil || d.Chunk.Stats == nil {
 				return checkFail("cut counters unavailable")
@@ -448,17 +543,17 @@ func (o *inspectionObservation) cut() checkFinding {
 func (o *inspectionObservation) cleaning() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.durableErr != nil {
-			return checkFail(v.durableErr.Error())
+			return checkHolderFail(v.durableErr)
 		}
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
 			if d.Impl == "walstore" {
-				return checkFinding{"not applicable", "no chunk store"}
+				return checkFinding{"not applicable", "no chunk store", ""}
 			}
 			if d.Chunk == nil || d.Chunk.Maintenance == nil {
 				return checkElsewhere("last cleaning result not exposed by this build; see maintenance log")
@@ -498,7 +593,7 @@ func (o *inspectionObservation) cleaning() checkFinding {
 func (o *inspectionObservation) versions() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if unknownInspectionVersion(o.cluster.ProductRevision) || unknownInspectionVersion(v.holder.Version) {
 			return checkFail("master or holder revision unavailable")

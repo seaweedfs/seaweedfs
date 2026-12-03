@@ -85,8 +85,8 @@ cmd/sw-block/mini.go	mini	time.Now().Add	1	523	per-call	NONE: no model row maps 
 cmd/sw-block/mini.go	mini	context.WithTimeout	1	525	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/mini.go	mini	time.After	1	540	control-timer	NONE: no model row maps this file yet	resolve-wait poll
 cmd/sw-block/mini.go	mini	time.After	2	568	control-timer	NONE: no model row maps this file yet	resolve-wait poll
-cmd/sw-block/shell.go	inspectionShell.execute	context.WithTimeout	1	195	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/shell_check.go	inspectionShell.check	context.WithTimeout	1	104	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/shell.go	inspectionShell.execute	context.WithTimeout	1	206	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/shell_check.go	inspectionShell.check	context.WithTimeout	1	123	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/snapshot_operation.go	chunkObserveSnapshot	context.WithTimeout	1	66	per-call	SnapOps.Send	one CLI request (operator --timeout)
 cmd/sw-block/snapshot_operation.go	chunkObserveSnapshot	time.NewTimer	1	113	control-timer	SnapOps.Send	poll or delay timer
 cmd/sw-block/volume_backup.go	volumeSnapshot	context.WithTimeout	1	136	pending-fix	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)

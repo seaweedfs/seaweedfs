@@ -26,7 +26,7 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 		return cluster
 	}
 
-	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements)
+	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements, h.lastHeartbeat)
 	cluster.Volumes = h.observationVolumes(snapshot)
 	waits := h.grantWaits(now)
 	for i := range cluster.Nodes {
@@ -62,7 +62,19 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 	return cluster
 }
 
-func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle.PlacementIntent) []ops.NodeEvidence {
+// lastHeartbeat is the time of serverID's newest heartbeat the observation
+// store accepted.
+func (h *Host) lastHeartbeat(serverID string) (time.Time, bool) {
+	if h.obs == nil || h.obs.Store() == nil {
+		return time.Time{}, false
+	}
+	return h.obs.Store().LatestObservedAt(serverID)
+}
+
+// observationNodes reports each registered node with its newest heartbeat;
+// a node registration's SeenAt (set when it registered, so frozen across a
+// master restart) is the fallback only when no heartbeat is held.
+func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle.PlacementIntent, lastHeartbeat func(string) (time.Time, bool)) []ops.NodeEvidence {
 	replicaCounts := map[string]int{}
 	for _, placement := range placements {
 		for _, slot := range placement.Slots {
@@ -85,7 +97,7 @@ func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle
 			FrontendNetworkClass: node.Labels[lifecycle.FrontendNetworkClassLabel],
 			Schedulable:          true,
 			Ready:                true,
-			LastHeartbeatAt:      node.SeenAt,
+			LastHeartbeatAt:      nodeHeartbeat(node, lastHeartbeat),
 			ReplicaCount:         replicaCounts[node.ServerID],
 		})
 	}
@@ -242,7 +254,35 @@ func (h *Host) observationVolume(volumeID string, rec lifecycle.VolumeRecord, pl
 			Message:  "authority controller rejected the latest observed topology",
 		})
 	}
+	if hasLine && line.Assigned && h.stoppedCleanly(volumeID, line) {
+		volume.Status = ops.ObservationStatusStopped
+		volume.Reason = ops.ReasonStoppedCleanly
+		volume.Conditions = append(volume.Conditions, ops.ObservationCondition{
+			Type:     "Stopped",
+			Status:   "true",
+			Reason:   ops.ReasonStoppedCleanly,
+			Severity: "info",
+			Message:  "stopped: its holder released the lease cleanly; attach it to serve it again",
+		})
+	}
 	return volume
+}
+
+// stoppedCleanly reports a volume stopped on purpose, from the master's own
+// lease record: the revocation ACK recorded for the line's holder at its
+// epoch (accepted only for a detached HEAD within the lease, and cleared by
+// the next move). A lease that ended by expiry or a forced move has no such
+// ACK. Missing slot observations are expected then; any other unsupported
+// topology still blocks.
+func (h *Host) stoppedCleanly(volumeID string, line authority.AuthorityBasis) bool {
+	ws := h.Publisher().WorkspaceState(volumeID)
+	if ws == nil || ws.Ack == nil || ws.Ack.Epoch != line.Epoch || ws.Ack.ReplicaID != line.ReplicaID {
+		return false
+	}
+	if unsupported, ok := h.Controller().LastUnsupported(volumeID); ok && !unsupportedReasonsAllowPromotionProbe(strings.Split(unsupported.Reason, ",")) {
+		return false
+	}
+	return true
 }
 
 // formatTooOldConditions names, at format level 1 and above, each server
@@ -466,4 +506,13 @@ func hostFromAddr(addr string) string {
 		return host
 	}
 	return addr
+}
+
+func nodeHeartbeat(node lifecycle.NodeRegistration, lastHeartbeat func(string) (time.Time, bool)) time.Time {
+	if lastHeartbeat != nil {
+		if at, ok := lastHeartbeat(node.ServerID); ok && at.After(node.SeenAt) {
+			return at
+		}
+	}
+	return node.SeenAt
 }

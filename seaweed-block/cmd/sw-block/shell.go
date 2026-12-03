@@ -16,8 +16,19 @@ import (
 )
 
 type inspectionShell struct {
-	master, filer, chunkPath, statusAddr, serverID string
-	timeout, maxClockSkew                          time.Duration
+	master, filer, chunkPath, serverID string
+	statusAddrs                        statusAddrList
+	timeout, maxClockSkew              time.Duration
+}
+
+// statusAddrList is the repeatable -status-addr flag: the loopback status
+// addresses of this host's holders, one per volume.
+type statusAddrList []string
+
+func (l *statusAddrList) String() string { return strings.Join(*l, ",") }
+func (l *statusAddrList) Set(v string) error {
+	*l = append(*l, v)
+	return nil
 }
 
 func runShell(args []string, input io.Reader, stdout, stderr io.Writer) int {
@@ -28,14 +39,14 @@ func runShell(args []string, input io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&s.master, "master", "", "blockmaster address")
 	fs.StringVar(&s.filer, "filer", "", "filer address, for direct store inspections")
 	fs.StringVar(&s.chunkPath, "chunkPath", defaultChunkPathCLI, "block metadata directory")
-	fs.StringVar(&s.statusAddr, "status-addr", "", "this host's loopback holder status address")
+	fs.Var(&s.statusAddrs, "status-addr", "a loopback holder status address on this host; repeat it, one per volume")
 	local, _ := os.Hostname()
 	fs.StringVar(&s.serverID, "server-id", local, "this host's blockvolume server-id")
 	fs.DurationVar(&s.timeout, "timeout", 10*time.Second, "bound for each command")
 	fs.DurationVar(&s.maxClockSkew, "max-clock-skew", 20*time.Second, "master's configured workspace skew bound")
 	fs.StringVar(&command, "c", "", "one command instead of reading stdin")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || s.master == "" || s.timeout <= 0 || s.maxClockSkew <= 0 {
-		fmt.Fprintln(stderr, "usage: sw-block shell -master ADDR [-filer ADDR] [-status-addr ADDR -server-id ID] [-c 'cluster.status -o json']")
+		fmt.Fprintln(stderr, "usage: sw-block shell -master ADDR [-filer ADDR] [-status-addr ADDR ... -server-id ID] [-c 'cluster.status -o json']")
 		return 2
 	}
 	if command != "" {

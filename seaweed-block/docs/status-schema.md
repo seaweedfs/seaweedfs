@@ -132,7 +132,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Closed` | bool | the backend was closed |
 | `Volumes[].WriteProfile` | object | write-path counters since start |
 | `Volumes[].WriteProfile.DurabilityLatency` | object | latency distributions of writes, flushes and syncs |
-| `Volumes[].WriteProfile.DurabilityLatency.Frontend` | object | per-request latency at the frontend, by stage |
+| `Volumes[].WriteProfile.DurabilityLatency.Frontend` | object | per-request latency at the frontend (NVMe/TCP, iSCSI and ublk), by stage |
 | `Volumes[].WriteProfile.DurabilityLatency.Frontend.WriteTotal` | object | end-to-end latency of writes |
 | `Volumes[].WriteProfile.DurabilityLatency.Frontend.WriteTotal.Count` | uint64 | samples observed |
 | `Volumes[].WriteProfile.DurabilityLatency.Frontend.WriteTotal.SumNanos` | uint64 | their total nanoseconds |

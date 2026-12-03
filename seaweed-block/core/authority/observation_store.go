@@ -198,6 +198,18 @@ func (s *ObservationStore) ServerOfSlotAt(volumeID, replicaID, dataAddr, ctrlAdd
 	return server, found
 }
 
+// LatestObservedAt is the time of serverID's newest accepted observation (its
+// last heartbeat), or false when the store holds none for it.
+func (s *ObservationStore) LatestObservedAt(serverID string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	obs, ok := s.observations[serverID]
+	if !ok || obs.ObservedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return obs.ObservedAt, true
+}
+
 // SlotFactOnServer never substitutes a same-replica claim from another host.
 func (s *ObservationStore) SlotFactOnServer(serverID, volumeID, replicaID string) (SlotFact, bool) {
 	s.mu.Lock()
