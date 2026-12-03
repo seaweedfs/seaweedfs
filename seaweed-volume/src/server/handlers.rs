@@ -828,6 +828,41 @@ fn replica_request_timeout(body_len: usize) -> std::time::Duration {
         )
 }
 
+/// How a pooled connection the peer has closed fails a request, depending on
+/// when its close reached this side. Mirrors Go's inner resend in
+/// `upload_content`.
+fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(err);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// Sends a replica forward, once more on a new connection when the first
+/// attempt rode a pooled connection the peer had closed.
+async fn send_replica_request(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let resend = request.try_clone();
+    let sent = request.send().await;
+    match resend {
+        Some(resend) if sent.as_ref().is_err_and(is_stale_connection_error) => {
+            tracing::debug!("resend replica request: {:?}", sent.err());
+            resend.send().await
+        }
+        _ => sent,
+    }
+}
+
 fn replica_request(
     client: &reqwest::Client,
     method: axum::http::Method,
@@ -978,7 +1013,7 @@ async fn do_replicated_request(
         }
 
         futures.push(async move {
-            match req_builder.send().await {
+            match send_replica_request(req_builder).await {
                 Ok(r)
                     if r.status().is_success()
                         || (allow_delete && r.status() == StatusCode::NOT_FOUND) =>
@@ -5705,6 +5740,46 @@ pub(crate) mod tests {
             took >= bound && took < bound + std::time::Duration::from_secs(5),
             "{took:?}"
         );
+    }
+
+    /// A replica that resets the connection mid-body, as one closing a
+    /// pooled connection at its idle timeout does, gets the forward once more.
+    #[tokio::test]
+    async fn test_replicated_write_resends_after_a_connection_reset() {
+        use tokio::io::AsyncReadExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (received, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![0u8; 1024];
+            let _ = socket.read(&mut head).await;
+            socket.set_zero_linger().unwrap();
+            drop(socket);
+            let app = axum::Router::new()
+                .fallback(move |body: bytes::Bytes| {
+                    let _ = received.send(body.len());
+                    async { StatusCode::CREATED }
+                })
+                .layer(axum::extract::DefaultBodyLimit::disable());
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let body = bytes::Bytes::from(vec![7u8; 8 << 20]);
+        let sent = do_replicated_request(
+            &state,
+            1,
+            axum::http::Method::POST,
+            "/1,01ab",
+            "",
+            &axum::http::HeaderMap::new(),
+            Some(body.clone()),
+            None,
+        )
+        .await;
+        sent.expect("the resend reaches the replica on a new connection");
+        assert_eq!(receipts.try_recv(), Ok(body.len()));
     }
 
     /// A peer that accepts the connection but never answers (a silent
