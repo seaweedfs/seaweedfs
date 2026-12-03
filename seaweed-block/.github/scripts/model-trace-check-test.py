@@ -35,6 +35,19 @@ class ModelTraceTests(unittest.TestCase):
     def test_unmapped_files_keep_existing_policy(self):
         self.assertEqual(checker.check("existing prose", ["docs/a.md", "core/a.go.bak"], self.mapping), [])
 
+    def test_line_only_rebase_keeps_committed_mapping_and_obligations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "a.go"
+            mapping = Path(tmp) / "model-code-trace.tsv"
+            mapping.write_text("core/a.go\tEngineAdapter.Begin\n", encoding="utf-8")
+            committed = mapping.read_bytes()
+            for padding in ("", "// unrelated rebase\n\n\n"):
+                source.write_text(padding + "package a\nfunc begin() {}\n", encoding="utf-8")
+                actual = checker.read_mapping(mapping)
+                self.assertEqual(checker.check("EngineAdapter.Begin", ["core/a.go"], actual), [])
+                self.assertEqual(len(checker.check("Other.Begin", ["core/a.go"], actual)), 1)
+                self.assertEqual(mapping.read_bytes(), committed)
+
     def test_repository_map_covers_claimed_head_create(self):
         mapping = checker.read_mapping(SCRIPT.parent.parent / "model-code-trace.tsv")
         paths = ["core/frontend/chunkstore/layout/create.go"]
@@ -71,6 +84,36 @@ class ModelTraceTests(unittest.TestCase):
                     mapping.write_text(content, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         checker.read_mapping(mapping)
+
+    def test_mapping_requires_sorted_unique_rows_after_a_union(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "map.tsv"
+            a = "core/a.go\tEngineAdapter.Begin\n"
+            b = "core/b.go\tMoveAdmission.Revoke\n"
+            for content in (b + a, a + a):
+                with self.subTest(content=content):
+                    mapping.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "sorted and unique"):
+                        checker.read_mapping(mapping)
+            mapping.write_text(a + b, encoding="utf-8")
+            self.assertEqual(set(checker.read_mapping(mapping)), {"core/a.go", "core/b.go"})
+
+    def test_union_merge_retains_concurrent_model_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("ours", "base", "theirs")]
+            a = "core/a.go\tEngineAdapter.Begin\n"
+            b = "core/b.go\tMoveAdmission.Revoke\n"
+            c = "core/c.go\tVolumeCreate.Claim\n"
+            for path, content in zip(paths, (a + b, a, a + c)):
+                path.write_text(content, encoding="utf-8")
+            merged = subprocess.run(["git", "merge-file", "--union", "-p", *map(str, paths)],
+                                    capture_output=True, check=True, text=True).stdout
+            self.assertEqual(set(merged.splitlines()), {a.strip(), b.strip(), c.strip()})
+            paths[0].write_text("\n".join(sorted(set(merged.splitlines()))) + "\n", encoding="utf-8")
+            self.assertEqual(set(checker.read_mapping(paths[0])), {"core/a.go", "core/b.go", "core/c.go"})
+        attr = subprocess.run(["git", "check-attr", "merge", "--", ".github/model-code-trace.tsv"],
+                              cwd=SCRIPT.parent.parent.parent, capture_output=True, check=True, text=True)
+        self.assertEqual(attr.stdout.strip(), ".github/model-code-trace.tsv: merge: union")
 
 
 if __name__ == "__main__":

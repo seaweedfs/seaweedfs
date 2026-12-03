@@ -28,8 +28,8 @@ func repoRoot(t *testing.T) string {
 // Every fixed time bound in core/ and cmd/ has one row in docs/time-bounds.tsv
 // naming its class and model row; a per-call bound never wraps a loop over
 // chunks or objects; a pending-fix row names its fix PR and a ruled-total row
-// cites the release-note line that states it. TIME_BOUNDS_UPDATE=1 refreshes
-// the line numbers, drops vanished sites and appends new ones as unclassified
+// cites the release-note line that states it. TIME_BOUNDS_UPDATE=1
+// drops vanished sites and appends new ones as unclassified
 // (which still fails until classified).
 func TestTheTimeBoundRegistryNamesEveryBound(t *testing.T) {
 	root := repoRoot(t)
@@ -166,11 +166,6 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 			return append(s, site{Path: "cmd/v.go", Func: "chunkVerify", Kind: "watchVerifyProgress", Ordinal: 1, Line: 9}), r
 		}, "is not in"},
 		{"a row for a vanished bound", func(s []site, r []row) ([]site, []row) { return s[1:], r }, "no such bound"},
-		{"a moved bound with a stale line", func(s []site, r []row) ([]site, []row) {
-			s = append([]site(nil), s...)
-			s[0].Line = 11
-			return s, r
-		}, "refresh with TIME_BOUNDS_UPDATE=1"},
 		{"a per-call bound around a chunk loop", func(s []site, r []row) ([]site, []row) {
 			s = append([]site(nil), s...)
 			s[0].Loops = []string{"12: l.chunks"}
@@ -200,7 +195,7 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 	}
 }
 
-// The update mode keeps each row's class, model and note, refreshes its line,
+// The update mode keeps each row's class, model and note without source locations,
 // drops vanished sites and appends new ones as unclassified.
 func TestTheRegistryUpdateKeepsClassesAndAddsNewSitesUnclassified(t *testing.T) {
 	old := []row{
@@ -215,8 +210,50 @@ func TestTheRegistryUpdateKeepsClassesAndAddsNewSitesUnclassified(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 2 || rows[0].Line != 12 || rows[0].Class != "control-timer" || rows[0].Note != "poll" ||
+	if len(rows) != 2 || rows[0].Line != 0 || rows[0].Class != "control-timer" || rows[0].Note != "poll" ||
 		rows[1].Func != "new" || rows[1].Class != unclassified {
 		t.Fatalf("updated rows %+v", rows)
+	}
+}
+
+// A rebase that adds lines before a bound must not change either committed
+// registry. Locations remain available from the scanner for CI diagnostics.
+func TestLineOnlyRebaseLeavesBothRegistriesUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bounds.go")
+	source := "package example\nimport (\"context\"; \"time\")\nfunc wait() { context.WithTimeout(context.Background(), time.Second) }\n"
+	write := func(text string) []site {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sites, err := scanFile(path, "core/example.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sites
+	}
+	before := write(source)
+	rows := []row{{site: before[0], Class: "per-call", Model: "Example.Wait", Note: "one call"}}
+	traceText := "core/example.go\tExample.Wait\n"
+	trace := parseTrace(traceText)
+	registry := update(nil, before, rows, trace)
+	after := write("// unrelated rebase\n\n\n" + source)
+	if after[0].Line <= before[0].Line {
+		t.Fatal("fixture did not move the bound")
+	}
+	if got := update(nil, after, rows, trace); got != registry {
+		t.Fatalf("line-only rebase changes committed registry:\nbefore:\n%safter:\n%s", registry, got)
+	}
+	_, parsed, err := parseRegistry(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := check(after, parsed, parseTrace(traceText), nil); len(problems) != 0 {
+		t.Fatalf("line-only rebase fails classifications/model check: %v", problems)
+	}
+	parsed[0].Class = "wrong"
+	problems := strings.Join(check(after, parsed, trace, nil), "\n")
+	if !strings.Contains(problems, "core/example.go:6") || !strings.Contains(problems, `class "wrong"`) {
+		t.Fatalf("classification error must report the regenerated location: %s", problems)
 	}
 }

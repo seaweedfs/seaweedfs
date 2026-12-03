@@ -11,6 +11,7 @@ PURE = re.compile(rf"NONE \(pure function of ({IDENT})\)")
 
 def read_mapping(path):
     mapping = {}
+    previous = None
     for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
@@ -25,6 +26,9 @@ def read_mapping(path):
             raise ValueError(f"mapping line {number}: expected a repository-relative exact path")
         if not ACTION.fullmatch(action):
             raise ValueError(f"mapping line {number}: invalid Module.Action")
+        if previous is not None and line <= previous:
+            raise ValueError(f"mapping line {number}: rows must be sorted and unique; sort and deduplicate the union")
+        previous = line
         mapping.setdefault(file, set()).add(action)
     if not mapping:
         raise ValueError("model mapping is empty; populate it before enabling this gate")

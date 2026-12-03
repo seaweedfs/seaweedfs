@@ -13,7 +13,7 @@ import (
 const (
 	registryPath = "docs/time-bounds.tsv"
 	tracePath    = ".github/model-code-trace.tsv"
-	header       = "path\tfunc\tkind\tn\tline\tclass\tmodel\tnote"
+	header       = "path\tfunc\tkind\tn\tclass\tmodel\tnote"
 )
 
 // The classes a bound may have.
@@ -61,16 +61,15 @@ func parseRegistry(text string) (comments []string, rows []row, err error) {
 			continue
 		}
 		f := strings.Split(line, "\t")
-		if len(f) != 8 {
-			return nil, nil, fmt.Errorf("%s:%d: %d columns, want 8", registryPath, i+1, len(f))
+		if len(f) != 7 {
+			return nil, nil, fmt.Errorf("%s:%d: %d columns, want 7", registryPath, i+1, len(f))
 		}
-		n, err1 := strconv.Atoi(f[3])
-		ln, err2 := strconv.Atoi(f[4])
-		if err1 != nil || err2 != nil {
-			return nil, nil, fmt.Errorf("%s:%d: n and line must be numbers", registryPath, i+1)
+		n, err := strconv.Atoi(f[3])
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s:%d: n must be a number", registryPath, i+1)
 		}
-		rows = append(rows, row{site: site{Path: f[0], Func: f[1], Kind: f[2], Ordinal: n, Line: ln},
-			Class: f[5], Model: f[6], Note: f[7], lineNo: i + 1})
+		rows = append(rows, row{site: site{Path: f[0], Func: f[1], Kind: f[2], Ordinal: n},
+			Class: f[4], Model: f[5], Note: f[6], lineNo: i + 1})
 	}
 	if !seenHeader {
 		return nil, nil, fmt.Errorf("%s: no header", registryPath)
@@ -116,7 +115,9 @@ func check(sites []site, rows []row, trace map[string]map[string]bool, readDoc f
 		}
 	}
 	seen := map[string]bool{}
+	locations := map[string]int{}
 	for _, s := range sites {
+		locations[s.key()] = s.Line
 		r, ok := byKey[s.key()]
 		if !ok {
 			bad("%s:%d: %s in %s is not in %s (add a row naming its class and model row; TIME_BOUNDS_UPDATE=1 adds it as %s)",
@@ -124,16 +125,13 @@ func check(sites []site, rows []row, trace map[string]map[string]bool, readDoc f
 			continue
 		}
 		seen[s.key()] = true
-		if r.Line != s.Line {
-			bad("%s:%d: %s in %s is listed at line %d (refresh with TIME_BOUNDS_UPDATE=1)", s.Path, s.Line, s.Kind, s.Func, r.Line)
-		}
 		if r.Class == "per-call" && len(s.Loops) > 0 {
 			bad("%s:%d: per-call %s in %s, but its function then loops over chunks or objects (%s): a total around sized work is not per-call",
 				s.Path, s.Line, s.Kind, s.Func, strings.Join(s.Loops, "; "))
 		}
 	}
 	for _, r := range rows {
-		where := fmt.Sprintf("%s:%d (%s %s in %s)", registryPath, r.lineNo, r.Path, r.Kind, r.Func)
+		where := fmt.Sprintf("%s:%d (%s:%d %s in %s)", registryPath, r.lineNo, r.Path, locations[r.key()], r.Kind, r.Func)
 		if !seen[r.key()] {
 			bad("%s: no such bound in the code any more; remove the row", where)
 		}
@@ -199,8 +197,8 @@ func checkModel(where string, r row, trace map[string]map[string]bool, all map[s
 	return out
 }
 
-// update rewrites the registry for the scanned sites: listed rows keep their class, model and note with refreshed
-// line numbers, rows for vanished sites are dropped, and new sites are appended as unclassified.
+// update writes stable site identities and reviewed classifications. Source lines
+// are scanned for diagnostics only; vanished sites drop and new sites are unclassified.
 func update(comments []string, sites []site, rows []row, trace map[string]map[string]bool) string {
 	byKey := map[string]row{}
 	for _, r := range rows {
@@ -219,7 +217,7 @@ func update(comments []string, sites []site, rows []row, trace map[string]map[st
 				r.Model = strings.Join(sortedKeys(acts), "; ")
 			}
 		}
-		fmt.Fprintf(&b, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n", s.Path, s.Func, s.Kind, s.Ordinal, s.Line, r.Class, r.Model, r.Note)
+		fmt.Fprintf(&b, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n", s.Path, s.Func, s.Kind, s.Ordinal, r.Class, r.Model, r.Note)
 	}
 	return b.String()
 }
