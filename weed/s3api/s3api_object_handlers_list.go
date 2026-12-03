@@ -1568,6 +1568,11 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 							cursor.retractEntry(dir, baseObjectName)
 						}
 					} else if errors.Is(latestErr, filer_pb.ErrNotFound) || status.Code(latestErr) == codes.NotFound {
+						// Nothing current remains, so a null object listed just before
+						// this directory is stale, as settlePendingNull also finds.
+						if cursor.retractEntry != nil {
+							cursor.retractEntry(dir, baseObjectName)
+						}
 						glog.V(2).Infof("Skipping versioned object %s: %v", fullObjectPath, latestErr)
 					} else {
 						// Skipping on any other failure would answer a page that silently

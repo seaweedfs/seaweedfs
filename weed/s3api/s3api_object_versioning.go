@@ -2684,6 +2684,11 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	latestVersionPath := path.Join(versionsObjectPath, latestVersionFile)
 	latestVersionEntry, err := s3a.getEntry(bucketDir, latestVersionPath)
 	if err != nil {
+		// The pointer names a version file that is gone: find the current
+		// version by rescanning .versions/, as GET does for a stale pointer.
+		if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+			return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
+		}
 		return nil, fmt.Errorf("failed to get latest version file %s: %w", latestVersionPath, err)
 	}
 

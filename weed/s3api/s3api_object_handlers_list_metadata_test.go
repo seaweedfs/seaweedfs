@@ -368,6 +368,20 @@ func (f *lookupFailingFiler) LookupDirectoryEntry(ctx context.Context, req *file
 	return f.recursiveFakeFiler.LookupDirectoryEntry(ctx, req)
 }
 
+// lookupMissingFiler answers one entry as missing to lookups while listings
+// still return it, as when it is removed during a listing.
+type lookupMissingFiler struct {
+	*recursiveFakeFiler
+	dir, name string
+}
+
+func (f *lookupMissingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Directory == f.dir && req.Name == f.name {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return f.recursiveFakeFiler.LookupDirectoryEntry(ctx, req)
+}
+
 // With metadata=true every versioned key reads its version file. A version
 // file removed since the pointer was written skips the key, as a missing
 // object would; any other failure fails the listing rather than answering a
@@ -416,6 +430,51 @@ func TestListObjectsV2MetadataVersionFileLookup(t *testing.T) {
 		code, body = list(t, s3a, url.Values{})
 		require.Equal(t, http.StatusOK, code, body)
 		assert.Contains(t, body, "<Key>doc.txt</Key>")
+	})
+	t.Run("stale pointer lists the version that remains", func(t *testing.T) {
+		// The null object lists before its .versions sibling, whose pointer names
+		// a removed file; the remaining v1 is newer than the null object.
+		stale := tree()
+		stale["/buckets/test"] = []*filer_pb.Entry{
+			{Name: "doc.txt", Content: []byte("old"),
+				Attributes: &filer_pb.FuseAttributes{FileSize: 3, Mtime: now - 100, FileMode: 0o644},
+				Extended:   map[string][]byte{"X-Amz-Meta-Owner": []byte("null-owner")}},
+			stale["/buckets/test"][1],
+			{Name: "z.txt", Content: []byte("z"), Attributes: &filer_pb.FuseAttributes{FileSize: 1, Mtime: now, FileMode: 0o644}},
+		}
+		stale["/buckets/test"][1].Extended[s3_constants.ExtLatestVersionIdKey] = []byte("v2")
+		stale["/buckets/test"][1].Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_v2")
+		stale["/buckets/test/doc.txt"+s3_constants.VersionsFolder] = []*filer_pb.Entry{{Name: "v_v1", Content: []byte("hello"),
+			Attributes: &filer_pb.FuseAttributes{FileSize: 5, Mtime: now, FileMode: 0o644},
+			Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1"), "X-Amz-Meta-Owner": []byte("v1-owner")}}}
+		s3a := server(t, &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: stale}})
+		code, body := list(t, s3a, url.Values{"metadata": {"true"}})
+		require.Equal(t, http.StatusOK, code, body)
+		var page listMetadataTestPage
+		require.NoError(t, xml.Unmarshal([]byte(body), &page))
+		assert.Equal(t, map[string]minioStringMap{
+			"doc.txt": {"content-type": "text/plain; charset=utf-8", "X-Amz-Meta-Owner": "v1-owner"},
+			"z.txt":   {"content-type": "text/plain; charset=utf-8"},
+		}, metadataByKey(page))
+		assert.Len(t, page.Contents, 2)
+	})
+	t.Run("null object removed during the listing", func(t *testing.T) {
+		// The walk saw the null object, but by the time the stale pointer is
+		// rescanned it is gone too and no version remains: the key is retracted.
+		gone := tree()
+		gone["/buckets/test"] = []*filer_pb.Entry{
+			{Name: "doc.txt", Content: []byte("old"), Attributes: &filer_pb.FuseAttributes{FileSize: 3, Mtime: now - 100, FileMode: 0o644}},
+			gone["/buckets/test"][1],
+			{Name: "z.txt", Content: []byte("z"), Attributes: &filer_pb.FuseAttributes{FileSize: 1, Mtime: now, FileMode: 0o644}},
+		}
+		s3a := server(t, &lookupMissingFiler{
+			recursiveFakeFiler: &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: gone}},
+			dir:                "/buckets/test", name: "doc.txt",
+		})
+		code, body := list(t, s3a, url.Values{"metadata": {"true"}})
+		require.Equal(t, http.StatusOK, code, body)
+		assert.NotContains(t, body, "<Key>doc.txt</Key>")
+		assert.Contains(t, body, "<Key>z.txt</Key>")
 	})
 	t.Run("version file unreadable", func(t *testing.T) {
 		withFile := tree()
