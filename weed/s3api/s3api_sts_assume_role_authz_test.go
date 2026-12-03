@@ -59,6 +59,12 @@ func TestAssumeRole_NonAdminCallerAuthorizedByTrustPolicy(t *testing.T) {
 				PolicyNames: []string{"DenyAssumeRole"},
 			},
 		},
+		ServiceAccounts: []*iam_pb.ServiceAccount{{
+			Id:         "sa:lakekeeper:readonly",
+			ParentUser: "lakekeeper",
+			Actions:    []string{"Read"},
+			Credential: &iam_pb.Credential{AccessKey: "lakekeeperreadkey", SecretKey: "lakekeeperreadsecret"},
+		}},
 	}))
 	stsHandlers := NewSTSHandlers(manager.GetSTSService(), iam)
 
@@ -171,6 +177,11 @@ func TestAssumeRole_NonAdminCallerAuthorizedByTrustPolicy(t *testing.T) {
 		// policy that explicitly denies sts:AssumeRole; the deny must win.
 		rec := assume(t, denyAccessKey, denySecretKey, "DenyTestWarehouse")
 		assert.Equal(t, http.StatusForbidden, rec.Code, "explicit identity-side deny must block AssumeRole even when the trust policy admits the caller")
+	})
+
+	t.Run("restricted service account cannot assume its parent's roles", func(t *testing.T) {
+		rec := assume(t, "lakekeeperreadkey", "lakekeeperreadsecret", "OpenWarehouse")
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	})
 
 	t.Run("session policy explicit deny blocks role chaining", func(t *testing.T) {
