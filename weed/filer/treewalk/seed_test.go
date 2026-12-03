@@ -357,7 +357,18 @@ func TestSeedLeavesOutADirectoryRenamedAwayBeforeItsParentWasListed(t *testing.T
 // before the walk lists its new parent, and logs the move a while after that
 // listing ended. The listing already counted what the events report.
 func TestSeedRecognizesAMoveListedBeforeItsEvents(t *testing.T) {
+	testSeedRecognizesAMoveListedBeforeItsEvents(t, 0)
+}
+
+// TestSeedRecognizesAMoveOnAFilerClockAhead has the filer stamp its events
+// on a clock that runs ahead of the worker's by more than the margin.
+func TestSeedRecognizesAMoveOnAFilerClockAhead(t *testing.T) {
+	testSeedRecognizesAMoveListedBeforeItsEvents(t, 2*time.Second)
+}
+
+func testSeedRecognizesAMoveListedBeforeItsEvents(t *testing.T, skew time.Duration) {
 	f := treewalktest.NewFiler()
+	f.Skew = skew
 	f.Mkdir("/r")
 	f.Mkdir("/o")
 	f.Mkdir("/r/q")

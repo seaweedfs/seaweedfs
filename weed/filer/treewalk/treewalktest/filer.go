@@ -43,6 +43,8 @@ type Filer struct {
 	Listed     func(dir string, name string)
 	// Fail, if set, can refuse a listing of dir with an error.
 	Fail func(dir string) error
+	// Skew is how far the filer's clock runs ahead of the test's.
+	Skew time.Duration
 
 	mu      sync.Mutex
 	entries map[util.FullPath]*filer_pb.Entry
@@ -60,8 +62,12 @@ func NewFiler() *Filer {
 	}
 }
 
+func (f *Filer) now() int64 {
+	return time.Now().Add(f.Skew).UnixNano()
+}
+
 func (f *Filer) stamp() int64 {
-	ts := time.Now().UnixNano()
+	ts := f.now()
 	if ts <= f.lastTs {
 		ts = f.lastTs + 1
 	}
@@ -303,7 +309,7 @@ func (f *Filer) nextChild(dir util.FullPath, after, prefix string) *filer_pb.Ent
 func (f *Filer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	// with nothing in flight, the filer has logged everything up to now
-	snapshot := max(f.lastTs, time.Now().UnixNano())
+	snapshot := max(f.lastTs, f.now())
 	f.mu.Unlock()
 	if f.BeforeList != nil {
 		f.BeforeList(req.Directory)
@@ -349,7 +355,7 @@ func (f *Filer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream
 	for {
 		f.mu.Lock()
 		// every event stamped at or before now is in the log
-		now := time.Now().UnixNano()
+		now := f.now()
 		i := sort.Search(len(f.log), func(i int) bool { return f.log[i].TsNs > cursor })
 		batch := append([]*filer_pb.SubscribeMetadataResponse(nil), f.log[i:]...)
 		f.mu.Unlock()

@@ -140,6 +140,9 @@ type seedRun[V any] struct {
 	lastEvent int64
 	// untilNs, once the walk is done, is where the seed ends
 	untilNs int64
+	// ahead is how far the filer's clock is known to run ahead of this one:
+	// the filer cannot stamp a position later than its own now
+	ahead   int64
 	failure error
 }
 
@@ -205,12 +208,13 @@ func (s *Seed[V]) Run(ctx context.Context, root util.FullPath) (int64, error) {
 	}
 
 	// The last page ended before now, so every page has expired by untilNs.
-	untilNs := time.Now().UnixNano() + r.margin
 	r.mu.Lock()
+	ahead := r.ahead
+	untilNs := time.Now().UnixNano() + ahead + r.margin
 	r.untilNs = untilNs
 	r.mu.Unlock()
 	select {
-	case <-time.After(time.Until(time.Unix(0, untilNs))):
+	case <-time.After(time.Until(time.Unix(0, untilNs-ahead))):
 	case <-ctx.Done():
 		stopFollowing()
 		<-followed
@@ -379,6 +383,7 @@ func (r *seedRun[V]) Listed(page *Page) []string {
 		endNs:    page.End.UnixNano(),
 		values:   make(map[string]*V, len(page.Entries)),
 	}
+	r.noteFilerClock(page.Snapshot, page.End)
 	var subDirs []string
 	for _, entry := range page.Entries {
 		p.last = entry.Name
@@ -432,6 +437,7 @@ func (r *seedRun[V]) receive(event *filer_pb.SubscribeMetadataResponse) error {
 	if r.failure != nil {
 		return r.failure
 	}
+	r.noteFilerClock(event.TsNs, arrived)
 	if r.untilNs != 0 && event.TsNs > r.untilNs {
 		return nil
 	}
@@ -460,6 +466,15 @@ func (r *seedRun[V]) listingSince(t time.Time) bool {
 	return false
 }
 
+// noteFilerClock learns from a position the filer had reached by local time
+// at how far its clock runs ahead. It stops learning once the seed's end is
+// set, so that every page expires by then.
+func (r *seedRun[V]) noteFilerClock(tsNs int64, at time.Time) {
+	if tsNs > 0 && r.untilNs == 0 {
+		r.ahead = max(r.ahead, tsNs-at.UnixNano())
+	}
+}
+
 // advance expires the pages whose listing ended more than a margin before
 // position: the events from there on are after anything the pages show.
 func (r *seedRun[V]) advance(position int64) {
@@ -469,7 +484,7 @@ func (r *seedRun[V]) advance(position int64) {
 	r.position = position
 	expired := 0
 	for _, p := range r.expiring {
-		if p.endNs+r.margin >= position {
+		if p.endNs+r.ahead+r.margin >= position {
 			break
 		}
 		r.held -= len(p.values)
