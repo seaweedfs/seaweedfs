@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // The path in a non-empty-folder failure is the client's, so the marker has to
@@ -116,6 +117,77 @@ func TestDeleteFolderKeepsSharedHardLinkChunks(t *testing.T) {
 	_, err := store.KvGet(ctx, hardLinkId)
 	require.NoError(t, err, "surviving link must keep the inode record")
 	require.Equal(t, 0, f.pendingDeletionCount())
+}
+
+func TestRecursiveDeleteRespectsDisableChunkDeletion(t *testing.T) {
+	const dir = "/buckets/bkt/dir"
+	files := []struct {
+		name string
+		fid  string
+	}{
+		{"keep_data.bin", "3,01637037d6"},
+		{"other.bin", "3,02637037d6"},
+		{"sub/keep_data.bin", "3,03637037d6"},
+		{"sub/other.bin", "3,04637037d6"},
+	}
+	for _, tc := range []struct {
+		name      string
+		prefixes  []string
+		wantQueue []string
+	}{
+		{name: "trailing_slash", prefixes: []string{dir + "/"}},
+		{
+			name:      "child_prefix",
+			prefixes:  []string{dir + "/keep", dir + "/sub/keep"},
+			wantQueue: []string{"other.bin", "sub/other.bin"},
+		},
+		{name: "inherited", prefixes: []string{dir}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStubFilerStore()
+			f := newTestFiler(t, store, NewFilerRemoteStorage())
+			ctx := context.Background()
+			for _, prefix := range tc.prefixes {
+				require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
+					LocationPrefix: prefix, DisableChunkDeletion: true,
+				}))
+			}
+			// Exercise both fsync batches and a nested rule that must not undo
+			// inherited chunk protection.
+			for prefix, fsync := range map[string]bool{dir + "/keep_data": true, dir + "/other.bin": true, dir + "/sub/keep_data": false} {
+				require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
+					LocationPrefix: prefix, Fsync: proto.Bool(fsync),
+				}))
+			}
+			for _, path := range []string{dir, dir + "/sub"} {
+				require.NoError(t, f.CreateEntry(ctx, &Entry{
+					FullPath: util.FullPath(path), Attr: Attr{Mode: os.ModeDir | 0755},
+				}, nil, false, false, nil, true, 255))
+			}
+			for _, file := range files {
+				require.NoError(t, f.CreateEntry(ctx, &Entry{
+					FullPath: util.FullPath(dir + "/" + file.name), Attr: Attr{Mode: 0644},
+					Chunks: []*filer_pb.FileChunk{{FileId: file.fid}},
+				}, nil, false, false, nil, true, 255))
+			}
+
+			require.NoError(t, f.DeleteEntryMetaAndData(ctx, dir, true, false, true, false, nil, time.Time{}))
+
+			for _, file := range files {
+				want := false
+				for _, name := range tc.wantQueue {
+					want = want || name == file.name
+				}
+				if got := f.deletionEpoch(file.fid) != 0; got != want {
+					t.Errorf("chunk %s queued = %v, want %v", file.name, got, want)
+				}
+				_, err := f.FindEntry(ctx, util.FullPath(dir+"/"+file.name))
+				require.ErrorIs(t, err, filer_pb.ErrNotFound)
+			}
+			_, err := f.FindEntry(ctx, dir)
+			require.ErrorIs(t, err, filer_pb.ErrNotFound)
+		})
+	}
 }
 
 func TestDeleteEntryMetaAndData_IfNotModifiedAfterSubsecond(t *testing.T) {
