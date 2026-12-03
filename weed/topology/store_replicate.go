@@ -318,7 +318,7 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 
 	if replicaCount > 0 { //send to other replica locations
 		// background, not r.Context(): a client disconnect must not orphan replica deletes
-		if err = DistributedOperation(context.Background(), remoteLocations, func(ctx context.Context, location operation.Location) error {
+		if err = DistributedOperation(context.Background(), remoteLocations, func(_ context.Context, location operation.Location) error {
 			query := "?type=replicate"
 			if fsync {
 				query += "&fsync=true"
@@ -332,7 +332,10 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			}
 			// Bounded as a write forward is, so a peer that never answers
 			// does not hold the delete for the transport's header timeout.
-			ctx, cancel := context.WithTimeout(ctx, replicaRequestTimeout)
+			// Not derived from DistributedOperation's context, which ends
+			// when another replica fails: the needle is gone here already,
+			// so each replica must still be asked to drop its copy.
+			ctx, cancel := context.WithTimeout(context.Background(), replicaRequestTimeout)
 			defer cancel()
 			return replicaDeadlineError(ctx, replicaRequestTimeout, util_http.Delete(ctx, url, string(jwt)))
 		}); err != nil {

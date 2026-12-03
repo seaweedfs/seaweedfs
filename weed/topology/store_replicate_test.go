@@ -609,6 +609,60 @@ func TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
 	}
 }
 
+// TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails: the needle is
+// gone here already, so when one replica fails the delete, the delete to
+// another replica goes on instead of being cancelled with it.
+func TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "disk failure", http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+	received := make(chan struct{}, 1)
+	proceed := make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	gaveUp := make(chan error, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- struct{}{}
+		<-proceed
+		// A forwarder that gives up on the delete closes its connection.
+		select {
+		case <-r.Context().Done():
+			gaveUp <- r.Context().Err()
+		case <-time.After(200 * time.Millisecond):
+			gaveUp <- nil
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer other.Close()
+	defer release()
+
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{
+			{Url: strings.TrimPrefix(failing.URL, "http://")},
+			{Url: strings.TrimPrefix(other.URL, "http://")},
+		},
+	})
+	volumeId := needle.VolumeId(1)
+	operation.InvalidateVolumeIdLocationCache(volumeId.String())
+	r := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/1,01637037d6", nil)
+	if err := r.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ReplicatedDelete(masterFn, dialOption, &storage.Store{}, volumeId, &needle.Needle{Id: 1}, r, true); err == nil {
+		t.Fatal("a replica that failed the delete cannot ack it")
+	}
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other replica never got the delete")
+	}
+	release()
+	if err := <-gaveUp; err != nil {
+		t.Fatalf("the delete to the other replica was given up when the first replica failed: %v", err)
+	}
+}
+
 // TestReplicatedWriteGivesALargerBodyMoreTime: a replica that answers after
 // the bodiless bound, but within the bound for its body, still acks the write.
 func TestReplicatedWriteGivesALargerBodyMoreTime(t *testing.T) {
