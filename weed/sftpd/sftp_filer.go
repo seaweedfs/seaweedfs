@@ -166,7 +166,7 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if entry.Attributes.GetSymlinkTarget() != "" {
 		return nil, fmt.Errorf("%s is a symlink: %w", r.Filepath, sftp.ErrSSHFxOpUnsupported)
 	}
-	return NewSeaweedFileReaderAt(fs, entry), nil
+	return fs.newFileReaderAt(r.Context(), absPath, entry)
 }
 
 func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
