@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -104,53 +104,6 @@ func expiresAt(entry *filer.Entry) (deadline time.Time, ok bool) {
 	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
 }
 
-// oldestLogTsNs is when the oldest metadata log the filer keeps starts; the
-// events before it are gone. With no log kept it is runNow.
-func oldestLogTsNs(ctx context.Context, client filer_pb.SeaweedFilerClient, runNow time.Time) (int64, error) {
-	day, err := firstName(ctx, client, filer.SystemLogDir, func(name string) bool {
-		_, err := time.Parse("2006-01-02", name)
-		return err == nil
-	})
-	if err != nil || day == "" {
-		return runNow.UnixNano(), err
-	}
-	minute, err := firstName(ctx, client, filer.SystemLogDir+"/"+day, func(name string) bool {
-		if len(name) < 5 {
-			return false
-		}
-		_, err := time.Parse("15-04", name[:5])
-		return err == nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	stamp := day + "-00-00"
-	if minute != "" {
-		stamp = day + "-" + minute[:5]
-	}
-	t, err := time.Parse("2006-01-02-15-04", stamp)
-	return t.UnixNano(), err
-}
-
-// firstName is the smallest name in dir that valid accepts. The whole
-// directory is read, since some stores do not list in name order.
-func firstName(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, valid func(string) bool) (string, error) {
-	first := ""
-	err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
-		if valid(entry.Name) && (first == "" || entry.Name < first) {
-			first = entry.Name
-		}
-		return nil
-	}, "", false, math.MaxInt32)
-	if errors.Is(err, filer_pb.ErrNotFound) {
-		err = nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("list %s: %w", dir, err)
-	}
-	return first, nil
-}
-
 // cursorName is keyed by the store signature, so cursors that filer.sync
 // copies into another cluster's store are never read there.
 func cursorName(signature int32) string {
@@ -229,9 +182,13 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 	}
 
 	runNow := time.Now()
-	logStart, err := oldestLogTsNs(ctx, client, runNow)
+	logStart, err := treewalk.LogStartTsNs(ctx, client)
 	if err != nil {
 		return fmt.Errorf("metadata log start: %w", err)
+	}
+	if logStart == 0 {
+		// no log kept: the events before now are gone
+		logStart = runNow.UnixNano()
 	}
 	cursors := make(map[string]ruleCursor, len(rules))
 	var walk []string
