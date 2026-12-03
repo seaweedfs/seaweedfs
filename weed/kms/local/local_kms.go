@@ -245,6 +245,9 @@ func configuredKey(fields map[string]interface{}) (*LocalKey, error) {
 func aliasNames(aliases []string) ([]string, error) {
 	names := make([]string, len(aliases))
 	for i, alias := range aliases {
+		if strings.HasPrefix(alias, localARNPrefix+"key/") {
+			return nil, fmt.Errorf("aliases[%d] is a key ARN, not an alias", i)
+		}
 		names[i] = aliasName(keyName(alias))
 		if err := checkName(fmt.Sprintf("aliases[%d]", i), strings.TrimPrefix(names[i], "alias/")); err != nil {
 			return nil, err

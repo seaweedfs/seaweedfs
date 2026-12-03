@@ -319,6 +319,7 @@ func TestInvalidKeyConfig(t *testing.T) {
 		"material as key_id":          `{"keys": [{"key_id": "KEY_A"}]}`,
 		"material as key_id, newline": `{"keys": [{"key_id": "KEY_A\n", "key_material": "KEY_B"}]}`,
 		"key_id an empty ARN":         `{"keys": [{"key_id": "arn:aws:kms:local:000000000000:key/", "key_material": "KEY_A"}]}`,
+		"alias a key ARN":             `{"keys": [{"key_id": "a", "key_material": "KEY_A", "aliases": ["arn:aws:kms:local:000000000000:key/b"]}]}`,
 		"material as key_id, twice":   `{"keys": [{"key_id": "KEY_A", "key_material": "KEY_B"}, {"key_id": "KEY_A", "key_material": "KEY_B"}]}`,
 		"material as alias, twice":    `{"keys": [{"key_id": "a", "key_material": "KEY_B", "aliases": ["KEY_A", "KEY_A"]}]}`,
 		"material as alias key_id":    `{"keys": [{"key_id": "alias/KEY_A", "key_material": "KEY_B"}]}`,
