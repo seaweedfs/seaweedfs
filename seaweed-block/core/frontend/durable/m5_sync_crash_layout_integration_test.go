@@ -102,7 +102,9 @@ func qd1LayoutWeed(t *testing.T) string {
 	run("master", "master", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), "-volumeSizeLimitMB=256", "-defaultReplication=000")
 	wait(master)
 	run("volume", "volume", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+master, "-max=32")
-	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+master, "-defaultStoreDir="+filepath.Join(dir, "f"))
+	// Its own filer group: another cluster's filer that reaches this master
+	// (a port pair picked alike) is not counted by this cluster's census.
+	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+master, "-defaultStoreDir="+filepath.Join(dir, "f"), "-filerGroup="+fmt.Sprintf("swt%016x", rand.Uint64()))
 	grpc := fmt.Sprintf("127.0.0.1:%d", fp+10000)
 	wait(grpc)
 	return grpc

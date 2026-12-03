@@ -6,6 +6,8 @@ package main_test
 // Only real loopback SeaweedFS processes and per-test temporary state are used.
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -240,12 +242,19 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 	if err := w4ListeningWithin(c.master, 20*time.Second); err != nil {
 		return c, err
 	}
+	if err := c.exitedEarly("master"); err != nil {
+		return c, err
+	}
 	vp := w4PickPortPair(t, used, "volume")
 	run("volume", "volume", "-ip="+testListenHost(), fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, fmt.Sprintf("-max=%d", o.VolumeMax))
 	fp := w4PickPortPair(t, used, "filer")
 	c.filerHTTP = fmt.Sprintf("%s:%d", testListenHost(), fp)
 	c.filerGRPC = fmt.Sprintf("%s:%d", testListenHost(), fp+10000)
-	filerArgs := []string{"filer", "-ip=" + testListenHost(), fmt.Sprintf("-port=%d", fp), "-master=" + c.master, "-defaultStoreDir=" + filepath.Join(dir, "f")}
+	// Each cluster's filer has its own filer group: a filer of another
+	// cluster that reaches this cluster's master (a port pair two concurrent
+	// starts picked alike) registers in its own group, so neither cluster's
+	// single-filer census counts it.
+	filerArgs := []string{"filer", "-ip=" + testListenHost(), fmt.Sprintf("-port=%d", fp), "-master=" + c.master, "-defaultStoreDir=" + filepath.Join(dir, "f"), "-filerGroup=" + w4FilerGroup(t)}
 	if o.FilerBind != "" {
 		filerArgs = append(filerArgs, "-ip.bind="+o.FilerBind)
 		c.filerHTTP = net.JoinHostPort(o.FilerBind, fmt.Sprint(fp))
@@ -274,7 +283,38 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	// A master that could not bind its port has exited by now; the port
+	// answered for another cluster's master, which the servers above then
+	// joined. Start again on fresh ports.
+	if err := c.exitedEarly("master"); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// exitedEarly reports a server of this start that has already exited: its
+// port answered, but for another process.
+func (c *w4WeedCluster) exitedEarly(name string) error {
+	p := c.procs[name]
+	if p == nil || p.done == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return fmt.Errorf("weed %s exited (%v) although its port answered: another process holds that port", name, *p.exit)
+	default:
+		return nil
+	}
+}
+
+// w4FilerGroup is a filer group no other cluster on the host uses.
+func w4FilerGroup(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 6)
+	if _, err := crand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return "swt" + hex.EncodeToString(b)
 }
 
 // w4WeedProc is one weed process; a restart replaces it under the same name,

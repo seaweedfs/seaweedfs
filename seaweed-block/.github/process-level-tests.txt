@@ -89,3 +89,7 @@ TestProcedureLogTimesUseTheUTCInstant
 # Snapshot operation intent and publication receipts survive real holder kills.
 TestSnapshotOperationIntentAndPublicationCrashBoundaries
 TestSnapshotOperationKillReceiptRejectsOrdinaryExit
+
+# Two weed clusters side by side: a filer of one that reaches the other's master
+# is in its own filer group, so the other's single-filer census still passes.
+TestWeedClustersSideBySideKeepTheirOwnFilerCensus

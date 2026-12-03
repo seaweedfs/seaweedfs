@@ -130,7 +130,9 @@ func startWeedSized(t *testing.T, security string, sizeMB, max int) *weedCluster
 	run("master", "master", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), fmt.Sprintf("-volumeSizeLimitMB=%d", sizeMB), "-defaultReplication=000")
 	waitTCP(t, c.master, 20*time.Second)
 	run("volume", "volume", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, fmt.Sprintf("-max=%d", max))
-	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+c.master, "-defaultStoreDir="+filepath.Join(dir, "f"))
+	// Its own filer group: another cluster's filer that reaches this master
+	// (a port pair picked alike) is not counted by this cluster's census.
+	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+c.master, "-defaultStoreDir="+filepath.Join(dir, "f"), "-filerGroup="+fmt.Sprintf("swt%016x", rand.Uint64()))
 	waitTCP(t, c.filerGRPC, 30*time.Second)
 
 	// Wait until an assign succeeds (volume registered, volumes growable).
