@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/raft"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
 
 // newFileIdTestTopology is a master's topology without a raft server: what it
@@ -260,5 +261,22 @@ func TestMasterTakingOverWithTheSameFileIdCeilingAsTheOneBefore(t *testing.T) {
 		if id := handOut(t, topo); id < raftServer.previous {
 			t.Fatalf("file id %d handed out, below the %d the master before recorded as handed out", id, raftServer.previous)
 		}
+	}
+}
+
+// An assignment that cannot record its file ids hands out none, so it does not
+// count against the volume either.
+func TestPickForWriteChargesNothingWhenTheFileIdsAreNotRecorded(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":0, "replication":"000"}], "limit":10}}}}`, 30*1024*1024)
+	topo.RaftServer = failingRaftServer{}
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+
+	if fid, _, _, _, err := topo.PickForWrite(1, &VolumeGrowOption{ReplicaPlacement: rp}, vl, 0); err == nil {
+		t.Fatalf("file id %s handed out without a record of it", fid)
+	}
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	if pending := vl.sizeTracking[1].effectiveSize - vl.sizeTracking[1].reportedSize; pending != 0 {
+		t.Fatalf("an assignment that failed charged the volume %d bytes", pending)
 	}
 }
