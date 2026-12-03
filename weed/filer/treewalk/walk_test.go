@@ -33,7 +33,7 @@ func (v *recordingVisitor) Started(dir util.FullPath, depth int) {
 	v.started[dir]++
 }
 
-func (v *recordingVisitor) Listing(util.FullPath) {}
+func (v *recordingVisitor) Listing(context.Context, util.FullPath) error { return nil }
 
 func (v *recordingVisitor) Listed(page *Page) []string {
 	v.mu.Lock()
@@ -110,12 +110,13 @@ type countingVisitor struct {
 	requests int
 }
 
-func (v *countingVisitor) Listing(util.FullPath) {
+func (v *countingVisitor) Listing(context.Context, util.FullPath) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.out++
 	v.requests++
 	v.most = max(v.most, v.out)
+	return nil
 }
 
 func (v *countingVisitor) Listed(page *Page) []string {
@@ -144,5 +145,34 @@ func TestWalkerListsUpToConcurrencyDirectoriesAtOnce(t *testing.T) {
 		if v.most > concurrency || concurrency > 1 && v.most < 2 {
 			t.Errorf("concurrency %d: %d listings out at once", concurrency, v.most)
 		}
+	}
+}
+
+// cancelingVisitor cancels the walk as the last page of its top directory
+// is listed.
+type cancelingVisitor struct {
+	*recordingVisitor
+	cancel context.CancelFunc
+}
+
+func (v *cancelingVisitor) Listed(page *Page) []string {
+	subDirs := v.recordingVisitor.Listed(page)
+	if page.Depth == 0 && page.Last {
+		v.cancel()
+	}
+	return subDirs
+}
+
+func TestWalkerFailsAWalkStoppedOnTheLastPage(t *testing.T) {
+	f := treewalktest.NewFiler()
+	f.Put("/top/a/f", 1, 1)
+	f.Put("/top/b/f", 1, 1)
+	client := treewalktest.Serve(t, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := &cancelingVisitor{recordingVisitor: newRecordingVisitor(), cancel: cancel}
+	walker := &Walker{Client: client, Concurrency: 1, PageSize: 100}
+	if err := walker.Walk(ctx, "/top", "", v); err == nil {
+		t.Errorf("a walk stopped before its subdirectories succeeded")
 	}
 }

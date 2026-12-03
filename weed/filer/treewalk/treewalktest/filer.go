@@ -26,7 +26,7 @@ import (
 // the filer does: a recursive delete logs the entries below a directory
 // before the directory, and a rename logs the directory and then everything
 // it moved, once the whole move is done. A listing says it is complete
-// through the last event logged when it started.
+// through the time it started, when every change stamped before is logged.
 type Filer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 
@@ -41,11 +41,15 @@ type Filer struct {
 	// each entry the listing sent, both without the lock.
 	BeforeList func(dir string)
 	Listed     func(dir string, name string)
+	// Fail, if set, can refuse a listing of dir with an error.
+	Fail func(dir string) error
 
 	mu      sync.Mutex
 	entries map[util.FullPath]*filer_pb.Entry
 	lastTs  int64
 	log     []*filer_pb.SubscribeMetadataResponse
+	// the events of directories dropped with what was below them
+	dropped map[int64]bool
 }
 
 func NewFiler() *Filer {
@@ -182,6 +186,10 @@ func (f *Filer) DropQuietly(path util.FullPath) {
 	}
 	if old != nil {
 		f.logEvent(parentOf(path), old, nil, "")
+		if f.dropped == nil {
+			f.dropped = make(map[int64]bool)
+		}
+		f.dropped[f.lastTs] = true
 	}
 }
 
@@ -261,7 +269,15 @@ func (f *Filer) At(tsNs int64) map[util.FullPath]*filer_pb.Entry {
 		}
 		n := event.EventNotification
 		if n.OldEntry != nil {
-			delete(tree, util.FullPath(event.Directory).Child(n.OldEntry.Name))
+			path := util.FullPath(event.Directory).Child(n.OldEntry.Name)
+			delete(tree, path)
+			if f.dropped[event.TsNs] {
+				for below := range tree {
+					if below.IsUnder(path) {
+						delete(tree, below)
+					}
+				}
+			}
 		}
 		if n.NewEntry != nil {
 			tree[util.FullPath(filer_pb.MetadataEventTargetDirectory(event)).Child(n.NewEntry.Name)] = n.NewEntry
@@ -286,10 +302,16 @@ func (f *Filer) nextChild(dir util.FullPath, after, prefix string) *filer_pb.Ent
 
 func (f *Filer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
-	snapshot := f.lastTs
+	// with nothing in flight, the filer has logged everything up to now
+	snapshot := max(f.lastTs, time.Now().UnixNano())
 	f.mu.Unlock()
 	if f.BeforeList != nil {
 		f.BeforeList(req.Directory)
+	}
+	if f.Fail != nil {
+		if err := f.Fail(req.Directory); err != nil {
+			return err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

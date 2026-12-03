@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
 )
 
@@ -87,10 +89,22 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 	}
 	var proposals []*plugin_pb.JobProposal
 	for _, address := range pluginworker.OneFilerPerStore(ctx, filers, h.grpcDialOption, sender) {
+		// Two runs on one store would overwrite each other's records and
+		// cursor, whichever filer each started from.
+		var signature int32
+		err := pb.WithGrpcFilerClient(false, 0, address, h.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+			conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			signature = conf.GetSignature()
+			return err
+		})
+		if err != nil {
+			_ = sender.SendActivity(pluginworker.BuildDetectorActivity("filer_unreachable", fmt.Sprintf("filer %s: %v", address, err), nil))
+			continue
+		}
 		proposals = append(proposals, &plugin_pb.JobProposal{
 			JobType:    jobType,
 			ProposalId: fmt.Sprintf("dir-usage-%s-%d", address, time.Now().UnixNano()),
-			DedupeKey:  fmt.Sprintf("%s:%s", jobType, address),
+			DedupeKey:  fmt.Sprintf("%s:%d", jobType, signature),
 			Priority:   plugin_pb.JobPriority_JOB_PRIORITY_LOW,
 			Summary:    fmt.Sprintf("Bring the directory usage of the store of filer %s up to date", address),
 			Parameters: map[string]*plugin_pb.ConfigValue{

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -75,40 +76,76 @@ func subscribe(ctx context.Context, client filer_pb.FilerClient, clientName, pre
 }
 
 // LogStartTsNs is when the oldest metadata log the filer keeps starts; the
-// events before it are gone. It is 0 when no log is kept.
+// events before it are gone. It is 0 when no log is kept. A day with no log
+// left in it, as a purge that stopped midway leaves, is passed over.
 func LogStartTsNs(ctx context.Context, client filer_pb.SeaweedFilerClient) (int64, error) {
-	day, err := firstName(ctx, client, filer.SystemLogDir, func(name string) bool {
+	days, err := names(ctx, client, filer.SystemLogDir, func(name string) bool {
 		_, err := time.Parse("2006-01-02", name)
-		return err == nil
-	})
-	if err != nil || day == "" {
-		return 0, err
-	}
-	minute, err := firstName(ctx, client, filer.SystemLogDir+"/"+day, func(name string) bool {
-		if len(name) < 5 {
-			return false
-		}
-		_, err := time.Parse("15-04", name[:5])
 		return err == nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	stamp := day + "-00-00"
-	if minute != "" {
-		stamp = day + "-" + minute[:5]
+	sort.Strings(days)
+	for _, day := range days {
+		minutes, err := names(ctx, client, filer.SystemLogDir+"/"+day, func(name string) bool {
+			if len(name) < 5 {
+				return false
+			}
+			_, err := time.Parse("15-04", name[:5])
+			return err == nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		if len(minutes) == 0 {
+			continue
+		}
+		sort.Strings(minutes)
+		t, err := time.Parse("2006-01-02-15-04", day+"-"+minutes[0][:5])
+		return t.UnixNano(), err
 	}
-	t, err := time.Parse("2006-01-02-15-04", stamp)
-	return t.UnixNano(), err
+	return 0, nil
 }
 
-// firstName is the smallest name in dir that valid accepts. The whole
-// directory is read, since some stores do not list in name order.
-func firstName(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, valid func(string) bool) (string, error) {
-	first := ""
+// SnapshotTsNs is the log position the filer says it has logged every event
+// up to, from a listing of dir that reads one entry; 0 when the filer does
+// not say.
+func SnapshotTsNs(ctx context.Context, client filer_pb.FilerClient, dir util.FullPath) (int64, error) {
+	var snapshot int64
+	err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		var err error
+		snapshot, err = filer_pb.DoSeaweedListWithSnapshot(ctx, c, dir, "", func(*filer_pb.Entry, bool) error { return nil }, "", false, 1, 0)
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("list %s: %w", dir, err)
+	}
+	return snapshot, nil
+}
+
+// waitForSnapshot returns once the filer says it has logged every event up
+// to tsNs. A filer that does not say is taken to have.
+func waitForSnapshot(ctx context.Context, client filer_pb.FilerClient, dir util.FullPath, tsNs int64) error {
+	for {
+		snapshot, err := SnapshotTsNs(ctx, client, dir)
+		if err != nil || snapshot == 0 || snapshot >= tsNs {
+			return err
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+}
+
+// names are the names in dir that valid accepts.
+func names(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string, valid func(string) bool) ([]string, error) {
+	var found []string
 	err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
-		if valid(entry.Name) && (first == "" || entry.Name < first) {
-			first = entry.Name
+		if valid(entry.Name) {
+			found = append(found, entry.Name)
 		}
 		return nil
 	}, "", false, math.MaxInt32)
@@ -116,7 +153,7 @@ func firstName(ctx context.Context, client filer_pb.SeaweedFilerClient, dir stri
 		err = nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("list %s: %w", dir, err)
+		return nil, fmt.Errorf("list %s: %w", dir, err)
 	}
-	return first, nil
+	return found, nil
 }

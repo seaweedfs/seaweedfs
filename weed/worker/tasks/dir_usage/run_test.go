@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -290,5 +291,37 @@ func TestRunWithoutALogSeedsAgainOnlyOnceTheCursorIsStale(t *testing.T) {
 	// and does not hold it for a job that stopped longer ago
 	if stats := runAt(t, client, time.Now().Add(8*24*time.Hour)); stats.seeded != 5 || stats.removed != 5 {
 		t.Errorf("seeded %d and removed %d records with a stale cursor, want all 5 of each", stats.seeded, stats.removed)
+	}
+}
+
+// TestRunGivesNoRecordToABucketDroppedWhileSeeded drops a bucket while the
+// buckets folder is walked, the way a store that drops a whole bucket does,
+// and makes it again. The walk must not keep what it counted of the old one.
+func TestRunGivesNoRecordToABucketDroppedWhileSeeded(t *testing.T) {
+	shortLogMargin(t)
+	f, client := newTestFiler(t, time.Hour)
+	buildBuckets(f)
+	var dropped sync.Once
+	f.BeforeList = func(dir string) {
+		if dir == "/buckets/b2" {
+			dropped.Do(func() {
+				f.DropQuietly("/buckets/b1")
+				f.Put("/buckets/b1/again", 9, 1)
+			})
+		}
+	}
+	runOnce(t, client)
+	records, _ := loadRecords(t, client)
+	if records["/buckets/b1"] != nil {
+		t.Fatalf("the dropped bucket has a record: %+v", records["/buckets/b1"].Dirs)
+	}
+	if stats := runOnce(t, client); stats.seeded != 1 {
+		t.Errorf("seeded %d roots, want b1 again", stats.seeded)
+	}
+	records, _ = loadRecords(t, client)
+	if b1 := records["/buckets/b1"]; b1 == nil {
+		t.Errorf("no record for the bucket made again")
+	} else {
+		expectSeeded(t, b1, f.At(b1.TsNs))
 	}
 }

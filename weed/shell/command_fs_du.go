@@ -168,7 +168,7 @@ func (d *duTotals) Started(dir util.FullPath, depth int) {
 	d.running[dir] = duUsage{}
 }
 
-func (d *duTotals) Listing(util.FullPath) {}
+func (d *duTotals) Listing(context.Context, util.FullPath) error { return nil }
 
 func (d *duTotals) Listed(page *treewalk.Page) []string {
 	var files duUsage

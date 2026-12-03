@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ func duReport(commandEnv *CommandEnv, path util.FullPath, depth int, writer io.W
 		return err
 	}
 	var records []*dirusage.Record
+	// roots below path with no record yet, which the totals leave out
+	var missing []string
 	root, inRoot := roots.RootOf(path)
 	switch {
 	case inRoot:
@@ -63,6 +66,16 @@ func duReport(commandEnv *CommandEnv, path util.FullPath, depth int, writer io.W
 		if len(records) == 0 {
 			return fmt.Errorf("no records below %s yet: the dir_usage worker job keeps them once it is enabled", path)
 		}
+		current, err := roots.List(ctx, commandEnv)
+		if err != nil {
+			return err
+		}
+		for currentRoot := range current {
+			if currentRoot.IsUnder(path) && all[currentRoot] == nil {
+				missing = append(missing, string(currentRoot))
+			}
+		}
+		sort.Strings(missing)
 	default:
 		return fmt.Errorf("the dir_usage worker job keeps no totals of %s", path)
 	}
@@ -101,7 +114,10 @@ func duReport(commandEnv *CommandEnv, path util.FullPath, depth int, writer io.W
 	if usage, found := totals[path]; found {
 		fmt.Fprintf(writer, "block:%4d\tlogical size:%10d\t%s\n", usage.blocks, usage.bytes, path)
 	} else {
-		fmt.Fprintf(writer, "%s holds less than %d%% of %s and counts toward the directory above it\n", path, dirusage.MinSharePercent, root)
+		fmt.Fprintf(writer, "the record of %s keeps no total of %s: what is there counts toward the directory above it\n", root, path)
+	}
+	if len(missing) > 0 {
+		fmt.Fprintf(writer, "not counted, no record yet: %s\n", strings.Join(missing, " "))
 	}
 	at := time.Unix(0, oldest)
 	fmt.Fprintf(writer, "as of %s, %s ago\n", at.UTC().Format(time.RFC3339), time.Since(at).Round(time.Second))

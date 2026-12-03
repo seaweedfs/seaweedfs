@@ -108,11 +108,34 @@ func RootsOf(ctx context.Context, client filer_pb.SeaweedFilerClient) (Roots, in
 	if err != nil {
 		return Roots{}, 0, fmt.Errorf("filer configuration: %w", err)
 	}
-	buckets := conf.GetDirBuckets()
-	if buckets == "" {
+	return NewRoots(conf.GetDirBuckets()), conf.Signature, nil
+}
+
+// NewRoots takes the buckets folder as filer.toml spells it.
+func NewRoots(buckets string) Roots {
+	if buckets = strings.TrimRight(buckets, "/"); buckets == "" {
 		buckets = "/buckets"
 	}
-	return Roots{Buckets: util.FullPath(buckets)}, conf.Signature, nil
+	return Roots{Buckets: util.FullPath(buckets)}
+}
+
+// List lists the buckets and the top-level directories outside the buckets
+// folder.
+func (r Roots) List(ctx context.Context, client filer_pb.FilerClient) (map[util.FullPath]bool, error) {
+	roots := make(map[util.FullPath]bool)
+	for _, dir := range []util.FullPath{"/", r.Buckets} {
+		err := filer_pb.List(ctx, client, string(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
+			if path := dir.Child(entry.Name); entry.IsDirectory && r.IsRoot(path) {
+				roots[path] = true
+			}
+			return nil
+		}, "", false, math.MaxInt32)
+		// no buckets folder yet: no buckets
+		if err != nil && !(dir == r.Buckets && errors.Is(err, filer_pb.ErrNotFound)) {
+			return nil, fmt.Errorf("list %s: %w", dir, err)
+		}
+	}
+	return roots, nil
 }
 
 // container is the top-level directory the buckets folder is in. Outside the

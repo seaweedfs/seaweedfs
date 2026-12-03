@@ -2,7 +2,6 @@ package dir_usage
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -22,9 +21,8 @@ const (
 	seedPageSize    = 1024
 )
 
-// logMargin is how long after a change its event is logged at most: a replay
-// stops this long before now, and a seed follows the events this long past
-// its walk. Tests shorten it.
+// logMargin is the seeds' Margin, how long after a change its event is
+// logged at most. Tests shorten it.
 var logMargin = time.Minute
 
 type runStats struct {
@@ -76,7 +74,17 @@ func run(ctx context.Context, client filer_pb.FilerClient, now time.Time, stats 
 		}
 	}
 
-	untilNs := max(now.Add(-logMargin).UnixNano(), cursorTsNs)
+	// The replay ends where the filer says it has logged every event, on its
+	// own clock: a subscription with an end stops once it read all the filer
+	// logged. The cursor never goes back.
+	untilNs, err := treewalk.SnapshotTsNs(ctx, client, "/")
+	if err != nil {
+		return err
+	}
+	if untilNs == 0 {
+		untilNs = now.Add(-logMargin).UnixNano()
+	}
+	untilNs = max(untilNs, cursorTsNs)
 	if len(records) > 0 {
 		progress(fmt.Sprintf("replaying the events of %d records", len(records)))
 		t := newTracker(roots, records)
@@ -111,7 +119,7 @@ func run(ctx context.Context, client filer_pb.FilerClient, now time.Time, stats 
 		return err
 	}
 
-	current, err := listRoots(ctx, client, roots)
+	current, err := roots.List(ctx, client)
 	if err != nil {
 		return err
 	}
@@ -165,25 +173,6 @@ func run(ctx context.Context, client filer_pb.FilerClient, now time.Time, stats 
 		return fmt.Errorf("%s", strings.Join(stats.failed, "; "))
 	}
 	return nil
-}
-
-// listRoots lists the buckets and the top-level directories outside the
-// buckets folder.
-func listRoots(ctx context.Context, client filer_pb.FilerClient, roots dirusage.Roots) (map[util.FullPath]bool, error) {
-	current := make(map[util.FullPath]bool)
-	for _, dir := range []util.FullPath{"/", roots.Buckets} {
-		err := filer_pb.List(ctx, client, string(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
-			if path := dir.Child(entry.Name); entry.IsDirectory && roots.IsRoot(path) {
-				current[path] = true
-			}
-			return nil
-		}, "", false, math.MaxInt32)
-		// no buckets folder yet: no buckets
-		if err != nil && !(dir == roots.Buckets && errors.Is(err, filer_pb.ErrNotFound)) {
-			return nil, fmt.Errorf("list %s: %w", dir, err)
-		}
-	}
-	return current, nil
 }
 
 // tracker applies metadata events to the records.
@@ -452,8 +441,16 @@ func (s *seeding) started(dir util.FullPath, depth int) {
 }
 
 // change adds what changed in dir to each directory being walked or kept
-// above it. An entry of the container is a root, or no one's.
+// above it. An entry of the container is a root: one that goes away during
+// the walk gets no record, since a store that drops a whole bucket logs no
+// event for what was in it; the next run seeds it if it comes back.
 func (s *seeding) change(dir util.FullPath, name string, from, to *dirusage.Usage) {
+	if path := dir.Child(name); s.roots.IsRoot(path) {
+		if to == nil {
+			delete(s.totals, path)
+		}
+		return
+	}
 	_, totals, rel := s.of(dir)
 	if totals == nil {
 		return

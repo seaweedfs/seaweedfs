@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk/treewalktest"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type testValue struct {
@@ -387,5 +390,69 @@ func TestSeedRecognizesAMoveListedBeforeItsEvents(t *testing.T) {
 	counted.compare(f.At(atNs), "/r", "")
 	if counted.mismatch > 0 {
 		t.Errorf("%d changes did not start from what was counted", counted.mismatch)
+	}
+}
+
+// TestSeedStopsWaitingWhenCanceled cancels a seed whose walk waits for the
+// pages to free names that no event will free.
+func TestSeedStopsWaitingWhenCanceled(t *testing.T) {
+	f := treewalktest.NewFiler()
+	for i := 0; i < 5; i++ {
+		f.Put(util.FullPath(fmt.Sprintf("/r/d%d/f", i)), 1, 1)
+	}
+	client := treewalktest.Serve(t, f)
+	seed, _ := newSeedForTest(t, client, 2, 1)
+	seed.Margin = time.Hour
+	seed.maxHeld = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	done := make(chan error, 1)
+	go func() {
+		_, err := seed.Run(ctx, "/r")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Errorf("a canceled seed succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the seed still runs 10s after it was canceled")
+	}
+}
+
+func TestSeedReportsTheListingThatFailed(t *testing.T) {
+	f := treewalktest.NewFiler()
+	f.Put("/r/a/f", 1, 1)
+	f.Put("/r/b/f", 1, 1)
+	f.Fail = func(dir string) error {
+		if dir == "/r/a" {
+			return status.Error(codes.PermissionDenied, "not yours")
+		}
+		return nil
+	}
+	client := treewalktest.Serve(t, f)
+	seed, _ := newSeedForTest(t, client, 2, 1)
+	_, err := seed.Run(context.Background(), "/r")
+	if err == nil || !strings.Contains(err.Error(), "/r/a") || !strings.Contains(err.Error(), "not yours") {
+		t.Errorf("seed error %v, want the failed listing of /r/a", err)
+	}
+}
+
+func TestLogStartPassesOverADayLeftEmpty(t *testing.T) {
+	f := treewalktest.NewFiler()
+	f.Mkdir(filer.SystemLogDir + "/2026-12-01")
+	f.Put(filer.SystemLogDir+"/2026-12-02/08-30.00000001", 1, 0)
+	f.Put(filer.SystemLogDir+"/2026-12-03/00-00.00000001", 1, 0)
+	client := treewalktest.Serve(t, f)
+	err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		got, err := LogStartTsNs(context.Background(), c)
+		if want := time.Date(2026, 12, 2, 8, 30, 0, 0, time.UTC).UnixNano(); err != nil || got != want {
+			t.Errorf("log start %v, %v, want %v", time.Unix(0, got).UTC(), err, time.Unix(0, want).UTC())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

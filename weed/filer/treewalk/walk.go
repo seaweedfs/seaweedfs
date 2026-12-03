@@ -38,8 +38,9 @@ type Visitor interface {
 	// Started is called before the first page of dir is listed.
 	Started(dir util.FullPath, depth int)
 	// Listing is called before each page is asked for. It can hold the walk
-	// back by not returning yet.
-	Listing(dir util.FullPath)
+	// back by not returning yet, and stop the listing of dir with an error.
+	// It returns once ctx ends.
+	Listing(ctx context.Context, dir util.FullPath) error
 	// Listed is called with each page once its stream is done. It returns the
 	// subdirectories among the page's entries to walk.
 	Listed(page *Page) (subDirs []string)
@@ -109,7 +110,9 @@ func (w *walk) list(ctx context.Context, dir util.FullPath, depth int, prefix st
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		w.visitor.Listing(dir)
+		if err := w.visitor.Listing(ctx, dir); err != nil {
+			return err
+		}
 		page := &Page{Dir: dir, Depth: depth, After: after, Start: time.Now()}
 		err := w.Client.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			var err error
@@ -127,7 +130,9 @@ func (w *walk) list(ctx context.Context, dir util.FullPath, depth int, prefix st
 		subDirs := w.visitor.Listed(page)
 		w.walkSubDirs(ctx, dir, subDirs, depth+1, children)
 		if page.Last {
-			return nil
+			// a walk stopped midway may have left out some of the page's
+			// subdirectories
+			return ctx.Err()
 		}
 		// a store that does not move past the cursor would page forever
 		last := page.Entries[len(page.Entries)-1].Name

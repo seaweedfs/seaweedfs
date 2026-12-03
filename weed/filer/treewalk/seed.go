@@ -43,6 +43,10 @@ const seedMaxHeld = 1 << 20
 // is how the mount's metadata cache builds a directory from a listing and the
 // events around it, with the per-name replace standing in for the cache's
 // overwrite, which a running total cannot do.
+//
+// A directory removed with one event for itself alone, as when a store drops
+// a whole bucket, leaves what was listed below it counted: Change is told of
+// the directory going, and the caller drops what it counted below it.
 type Seed[V any] struct {
 	Client      filer_pb.FilerClient
 	ClientName  string
@@ -164,15 +168,20 @@ func (s *Seed[V]) Run(ctx context.Context, root util.FullPath) (int64, error) {
 	stopWaking := context.AfterFunc(ctx, func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		r.fail(context.Cause(ctx))
 		r.cond.Broadcast()
 	})
 	defer stopWaking()
 
 	// Every page is complete through a position at least as late as this
 	// one, so the events after it are all the walk needs.
-	sinceNs, err := r.startSnapshot(ctx, root)
+	sinceNs, err := SnapshotTsNs(ctx, s.Client, root)
 	if err != nil {
 		return 0, err
+	}
+	if sinceNs == 0 {
+		// a filer that does not say: start a margin before the walk
+		sinceNs = time.Now().UnixNano() - r.margin
 	}
 	followCtx, stopFollowing := context.WithCancel(ctx)
 	defer stopFollowing()
@@ -184,8 +193,10 @@ func (s *Seed[V]) Run(ctx context.Context, root util.FullPath) (int64, error) {
 
 	walker := &Walker{Client: s.Client, Concurrency: s.Concurrency, PageSize: s.PageSize}
 	err = walker.Walk(ctx, root, "", r)
-	if err == nil {
-		err = r.err()
+	// a failure below root cancels the walk, and root's listing then fails
+	// with the cancellation instead
+	if failure := r.err(); failure != nil {
+		err = failure
 	}
 	if err != nil {
 		stopFollowing()
@@ -204,6 +215,14 @@ func (s *Seed[V]) Run(ctx context.Context, root util.FullPath) (int64, error) {
 		stopFollowing()
 		<-followed
 		return 0, context.Cause(ctx)
+	}
+	// A subscription that ends at untilNs stops once it has read all the
+	// filer logged, so the filer must have logged everything up to untilNs
+	// first, on its own clock.
+	if err := waitForSnapshot(ctx, s.Client, root, untilNs); err != nil {
+		stopFollowing()
+		<-followed
+		return 0, err
 	}
 	// The open subscription may not have delivered everything up to untilNs
 	// yet. One that ends there reads what is left.
@@ -229,24 +248,6 @@ func (s *Seed[V]) Run(ctx context.Context, root util.FullPath) (int64, error) {
 		return 0, fmt.Errorf("seed %s: %d names and %d directories still kept at the end", root, r.held, len(r.root.children))
 	}
 	return untilNs, nil
-}
-
-// startSnapshot is the snapshot of a listing of root that reads one entry.
-func (r *seedRun[V]) startSnapshot(ctx context.Context, root util.FullPath) (int64, error) {
-	var snapshot int64
-	err := r.seed.Client.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		var err error
-		snapshot, err = filer_pb.DoSeaweedListWithSnapshot(ctx, client, root, "", func(*filer_pb.Entry, bool) error { return nil }, "", false, 1, 0)
-		return err
-	})
-	if err != nil {
-		return 0, fmt.Errorf("list %s: %w", root, err)
-	}
-	if snapshot == 0 {
-		// a filer that does not say: start a margin before the walk
-		snapshot = time.Now().UnixNano() - r.margin
-	}
-	return snapshot, nil
 }
 
 // follow keeps a subscription open from sinceNs until ctx ends, and opens it
@@ -339,13 +340,26 @@ func (r *seedRun[V]) Started(dir util.FullPath, depth int) {
 // Listing holds the walk back while the pages keep too many names, and
 // records the request, so that no event is applied before the page it may
 // show in is known.
-func (r *seedRun[V]) Listing(dir util.FullPath) {
+func (r *seedRun[V]) Listing(ctx context.Context, dir util.FullPath) error {
+	stopWaking := context.AfterFunc(ctx, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.cond.Broadcast()
+	})
+	defer stopWaking()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for r.held >= r.maxHeld && r.failure == nil {
+	for r.held >= r.maxHeld && r.failure == nil && ctx.Err() == nil {
 		r.cond.Wait()
 	}
+	if r.failure != nil {
+		return r.failure
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.inFlight[dir] = time.Now()
+	return nil
 }
 
 func (r *seedRun[V]) Listed(page *Page) []string {

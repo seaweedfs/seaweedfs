@@ -73,13 +73,15 @@ func TestFsDuReportPrintsTheRecordsInsteadOfWalking(t *testing.T) {
 			"block:   1\tlogical size:         5\t/buckets/b2",
 			"block:  11\tlogical size:      1005\t/buckets",
 		}},
+		// /etc holds the records here, and has none of its own
 		{[]string{"-report", "-depth=1", "/"}, []string{
 			"block:  11\tlogical size:      1005\t/buckets",
 			"block:   2\tlogical size:         7\t/home",
 			"block:  13\tlogical size:      1012\t/",
+			"not counted, no record yet: /etc",
 		}},
 		{[]string{"-report", "/buckets/b/a/small"}, []string{
-			"/buckets/b/a/small holds less than 1% of /buckets/b and counts toward the directory above it",
+			"the record of /buckets/b keeps no total of /buckets/b/a/small: what is there counts toward the directory above it",
 		}},
 	} {
 		server.resetCounts()
@@ -96,9 +98,11 @@ func TestFsDuReportPrintsTheRecordsInsteadOfWalking(t *testing.T) {
 		if got := strings.Join(lines[:len(lines)-1], "\n"); got != strings.Join(c.lines, "\n") {
 			t.Errorf("fs.du %s printed\n%s\nwant\n%s", strings.Join(c.args, " "), got, strings.Join(c.lines, "\n"))
 		}
+		// the records, and the folders holding the buckets and the
+		// top-level directories to tell which have none
 		server.mu.Lock()
 		for dir := range server.listed {
-			if !strings.HasPrefix(dir, dirusage.Dir) {
+			if !strings.HasPrefix(dir, dirusage.Dir) && dir != "/" && dir != "/buckets" {
 				t.Errorf("fs.du %s listed %s", strings.Join(c.args, " "), dir)
 			}
 		}
@@ -118,5 +122,24 @@ func TestFsDuReportSaysWhenThereIsNoRecord(t *testing.T) {
 		if out, err := runFsDu(t, commandEnv, args...); err == nil {
 			t.Errorf("fs.du %s: no error, printed\n%s", strings.Join(args, " "), out)
 		}
+	}
+}
+
+func TestFsDuReportSaysWhichBucketsItLeavesOut(t *testing.T) {
+	server := newFsDuTestFilerServer()
+	server.addFile("/buckets/b/f", 1000)
+	// a bucket created since the last run, or whose record was deleted to
+	// have it seeded again
+	server.addDir("/buckets/new")
+	server.addRecord(t, "buckets", &dirusage.Record{Version: dirusage.Version, Root: "/buckets/b", TsNs: time.Now().UnixNano(), Dirs: map[string]dirusage.Usage{
+		"": {Bytes: 1000, Chunks: 1},
+	}})
+	commandEnv := newFsDuTestCommandEnv(t, server)
+	out, err := runFsDu(t, commandEnv, "-report", "-depth=1", "/buckets")
+	if err != nil {
+		t.Fatalf("fs.du -report /buckets: %v", err)
+	}
+	if !strings.Contains(out, "not counted, no record yet: /buckets/new\n") || !strings.Contains(out, "logical size:      1000\t/buckets\n") {
+		t.Errorf("fs.du -report /buckets printed\n%s", out)
 	}
 }
