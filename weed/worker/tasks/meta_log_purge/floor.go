@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/dirusage"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/dailyrun"
@@ -24,9 +25,9 @@ import (
 const (
 	logDayLayout = "2006-01-02"
 	day          = 24 * time.Hour
-	// A cursor not saved for this long belongs to a job that is not running,
-	// so it does not hold the log back.
-	cursorStaleAfter = 7 * day
+	// CursorStaleAfter: a cursor not saved for this long belongs to a job
+	// that is not running, so it does not hold the log back.
+	CursorStaleAfter = 7 * day
 )
 
 // cursorDirs hold the saved positions of the jobs that replay the metadata log.
@@ -34,6 +35,7 @@ var cursorDirs = []string{
 	filer.DirectoryEtcSeaweedFS + "/filer_ttl",
 	dailyrun.CursorDir,
 	filer.SyncCursorDir,
+	dirusage.Dir,
 }
 
 // RetentionFloor reports how long the metadata log of the store behind client
@@ -190,7 +192,7 @@ func oldestLiveCursorNs(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	for _, dir := range cursorDirs {
 		var walks, names []string
 		err := filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
-			if entry.IsDirectory || runNow.Sub(time.Unix(entry.GetAttributes().GetMtime(), 0)) > cursorStaleAfter {
+			if entry.IsDirectory || runNow.Sub(time.Unix(entry.GetAttributes().GetMtime(), 0)) > CursorStaleAfter {
 				return nil
 			}
 			if strings.HasPrefix(entry.Name, dailyrun.WalkCheckpointPrefix) {

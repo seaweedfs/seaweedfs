@@ -94,6 +94,7 @@ var jobTypeLaneMap = map[string]SchedulerLane{
 	"s3_lifecycle":   LaneLifecycle,
 	"filer_ttl":      LaneLifecycle,
 	"meta_log_purge": LaneLifecycle,
+	"dir_usage":      LaneLifecycle,
 
 	// Lance table maintenance. Without these the job types fall back to the
 	// default lane, which serialises everything under the cluster admin lock
