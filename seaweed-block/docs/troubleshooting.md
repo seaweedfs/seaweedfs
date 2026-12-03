@@ -26,14 +26,16 @@ blockmaster requires mutual TLS: see [authenticate the control API](operator-gui
 
 ## master.lifecycle
 
-blockmaster runs without `--lifecycle-store`: walstore-chunk volumes need it, so start blockmaster with it and
-restart.
+blockmaster answers no workspace query: start it with `--workspace-rpc=true` and a writable `--lifecycle-store`
+(with the shipped unit, under /var/lib/sw-block-master), then restart.
 
 **What you see:** `FAIL master.lifecycle: lifecycle store unavailable`. The same check reports
 `workspace RPC disabled` when blockmaster runs without `--workspace-rpc`, which walstore-chunk volumes also need.
 
 **Fix:** set `--lifecycle-store` and `--workspace-rpc` on blockmaster (see
-[standalone deployment](standalone-deployment.md#blockmaster-settings)) and restart it.
+[standalone deployment](standalone-deployment.md#blockmaster-settings)) and restart it. The shipped unit makes only
+/var/lib/sw-block-master writable, so a lifecycle store elsewhere (for example under /var/lib/sw-block) stops
+blockmaster with `read-only file system`.
 
 ## master.version
 

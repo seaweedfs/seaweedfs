@@ -121,9 +121,11 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 		if err == nil {
 			defer conn.Close()
 			client := control.NewWorkspaceServiceClient(conn)
-			// A nonexistent name still distinguishes a missing lifecycle store or disabled RPC.
+			// A nonexistent name still distinguishes a missing lifecycle store or
+			// disabled RPC: blockmaster refuses those first, and answers an absent
+			// name only once both are in place.
 			_, err = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "__cluster_check__"})
-			if status.Code(err) == codes.NotFound {
+			if status.Code(err) == codes.NotFound || (status.Code(err) == codes.FailedPrecondition && status.Convert(err).Message() == ops.WorkspaceVolumeAbsent) {
 				err = nil
 			}
 			o.lifecycleErr = err

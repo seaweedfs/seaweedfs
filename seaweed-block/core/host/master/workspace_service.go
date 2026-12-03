@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
@@ -25,7 +26,7 @@ func (s *services) workspaceVolume(volume string) error {
 	}
 	r, ok := s.host.lifecycle.Volumes.GetVolume(volume)
 	if !ok || r.Spec.ReplicationFactor != 1 {
-		return status.Error(codes.FailedPrecondition, "workspace move requires an existing RF1 volume")
+		return status.Error(codes.FailedPrecondition, ops.WorkspaceVolumeAbsent)
 	}
 	// Deletion first: a deleted name's CreateVolume is refused, so it must
 	// never be told to retry it.
@@ -53,7 +54,7 @@ func (s *services) workspaceVolumeForRenewal(volume string) error {
 	}
 	r, ok := s.host.lifecycle.Volumes.GetVolumeSnapshot(volume)
 	if !ok || r.Spec.ReplicationFactor != 1 {
-		return status.Error(codes.FailedPrecondition, "workspace move requires an existing RF1 volume")
+		return status.Error(codes.FailedPrecondition, ops.WorkspaceVolumeAbsent)
 	}
 	if s.host.lifecycle.Deletions.ReservedSnapshot(volume) {
 		if s.host.lifecycle.Deletions.CommittedSnapshot(volume) {

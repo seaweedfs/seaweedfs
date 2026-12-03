@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -97,8 +98,13 @@ func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.Wo
 	if s.mode == "disabled" {
 		return nil, status.Error(codes.FailedPrecondition, "workspace RPC disabled")
 	}
+	if s.mode == "store-missing" {
+		return nil, status.Error(codes.FailedPrecondition, "lifecycle store unavailable")
+	}
 	if q.GetVolumeId() == "__cluster_check__" {
-		return nil, status.Error(codes.NotFound, "not found")
+		// As blockmaster answers an absent name once the RPC is enabled and
+		// the lifecycle store is open.
+		return nil, status.Error(codes.FailedPrecondition, ops.WorkspaceVolumeAbsent)
 	}
 	l := &control.WorkspaceLeaseFact{ReplicaId: "r2", Epoch: 2, ValidForNs: int64(time.Second)}
 	switch s.mode {
@@ -113,7 +119,7 @@ func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.Wo
 }
 func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
-		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
+		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
