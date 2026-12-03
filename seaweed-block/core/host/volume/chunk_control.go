@@ -87,6 +87,7 @@ type ChunkCutStatsBody struct {
 	COWSaveNs          int64  `json:"cowSaveNs"`
 	COWWaitNs          int64  `json:"cowWaitNs"`
 	BarrierPauseNs     int64  `json:"barrierPauseNs"`
+	BarrierReleaseNs   int64  `json:"barrierReleaseNs"`
 	LockWaitNs         int64  `json:"lockWaitNs"`
 	DrainNs            int64  `json:"drainNs"`
 	CASWriteNs         int64  `json:"casWriteNs"`
@@ -141,6 +142,7 @@ func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 		COWWALReadAttempts:    s.COWWALReadAttempts,
 		COWLocalReadNs:        s.COWLocalReadNs,
 		BarrierPauseNs:        s.BarrierPauseNs,
+		BarrierReleaseNs:      s.BarrierReleaseNs,
 		LockWaitNs:            s.LockWaitNs,
 		DrainNs:               s.DrainNs,
 		CASWriteNs:            s.CASWriteNs,

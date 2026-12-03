@@ -247,6 +247,7 @@ type chunkLayerImpl struct {
 	testAfterStageReadHook       func(idx uint64)       // after a staging read, before its result is kept
 	testAfterBarrierSyncHook     func(h uint64)         // under the capture barrier, right after Sync fixed H
 	testBeforeBarrierLockHook    func()                 // right before the capture barrier's Lock request
+	testBarrierUnlockHook        func()                 // in the release span, right before the barrier's Unlock (a stand-in for its wake work)
 	testBeforeRecordMarksHook    func()                 // after a cut's compare, before it records its marks
 	testAfterCompareHook         func(idx uint64)       // after a captured chunk is compared (and marked if equal)
 	syncDirFn                    func(dir string) error // directory fsync after a rename; syncDir in production
@@ -1773,14 +1774,31 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, cause
 	}
 	// Resume rejected tentative admission before any ordinary COW upload.
+	// unlockBarrier reads the pause's end clock right before the barrier's
+	// Unlock: Unlock admits the parked readers and then wakes each of them
+	// before it returns, and that wake work belongs to the release
+	// (BarrierReleaseNs), not to the guest pause.
+	unlockBarrier := func() time.Time {
+		at := time.Now()
+		if hook := l.testBarrierUnlockHook; hook != nil {
+			hook()
+		}
+		l.s.captureMu.Unlock()
+		return at
+	}
 	unlockCapture := func() {
 		l.paused = false
-		l.s.captureMu.Unlock()
+		drainedHere := !detach && releasePrecopy != nil
+		at := unlockBarrier()
 		releaseExtentHold()
-		if !detach && releasePrecopy != nil {
+		if drainedHere {
 			releasePrecopy()
 			releasePrecopy = nil
+			st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds() // a drained guest is back only now
+		} else {
+			st.BarrierPauseNs = at.Sub(pauseStart).Nanoseconds()
 		}
+		st.BarrierReleaseNs = time.Since(at).Nanoseconds()
 	}
 	if hook := l.testBeforeBarrierLockHook; hook != nil {
 		hook()
@@ -1811,7 +1829,6 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	if err != nil {
 		unlockCapture()
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
 		return chunkCutResult{}, fmt.Errorf("storage: capture sync: %w", err)
 	}
 	l.cutPhase("candidates")
@@ -1850,13 +1867,19 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// guest pause runs to that release, as before. An ordinary cut's guest
 	// is back now, and its pause did O(1) work.
 	drained := releasePrecopy != nil
-	l.s.captureMu.Unlock()
+	// An ordinary cut's guest is back from the Unlock on: the pause ends there.
+	// The Unlock's own wakes, the hold's release and the flusher's wake are
+	// reported apart (BarrierReleaseNs).
+	unlocked := unlockBarrier()
+	st.WindowSetupNs += unlocked.Sub(windowStart).Nanoseconds()
+	if !drained {
+		st.BarrierPauseNs = unlocked.Sub(pauseStart).Nanoseconds()
+	}
 	releaseExtentHold()
-	st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
 	if !drained {
 		l.paused = false
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
 	}
+	st.BarrierReleaseNs = time.Since(unlocked).Nanoseconds()
 	releaseDrain := func() {
 		if drained {
 			if releasePrecopy != nil && !detach {

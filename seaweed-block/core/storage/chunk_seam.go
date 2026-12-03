@@ -463,8 +463,9 @@ type chunkCutStats struct {
 	COWSaveNs          int64
 	COWWaitNs          int64
 	// BarrierPauseNs is the guest pause: from the capture barrier's Lock
-	// request until it is released. LockWaitNs is its first part, the wait for
-	// writers already holding the capture barrier shared.
+	// request to the start of its Unlock (BarrierReleaseNs below is the rest).
+	// LockWaitNs is its first part, the wait for writers already holding the
+	// capture barrier shared.
 	BarrierPauseNs  int64
 	LockWaitNs      int64
 	DrainNs         int64
@@ -482,6 +483,12 @@ type chunkCutStats struct {
 	MapPersistNs    int64
 	CASResult       string
 	TotalNs         int64
+
+	// BarrierReleaseNs is the barrier's release, outside the guest pause: the
+	// Unlock (which wakes each guest writer parked on the barrier), releasing
+	// the flusher hold and waking the flusher. A failed sync's exit splits the
+	// same way.
+	BarrierReleaseNs int64
 	// Pre-copy (staging by the copy-on-write side budget, M5 Stage):
 	// StageRounds staging rounds staged StagedChunks chunks outside the
 	// barrier; StagedChunksUsed of the uploads in HEAD came from staging.
