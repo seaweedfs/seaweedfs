@@ -148,7 +148,7 @@ func (b *fakeBroker) FetchMessage(ctx context.Context, req *mq_pb.FetchMessageRe
 	hook := b.onFetch
 	b.mu.Unlock()
 	if hook != nil {
-		hook()
+		hook(req)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1235,8 +1235,11 @@ func TestALeadThatLostItsLockDoesNotSend(t *testing.T) {
 	s.broker.appendRecords("a", "b")
 	var once sync.Once
 	s.broker.mu.Lock()
-	s.broker.onFetch = func() {
-		once.Do(func() { s.locks.holder(ForwarderLockPrefix + "lost").held.Store(false) })
+	s.broker.onFetch = func(req *mq_pb.FetchMessageRequest) {
+		// another partition can fetch first, so lose the lock on the records' one
+		if req.Partition.RangeStart == 0 {
+			once.Do(func() { s.locks.holder(ForwarderLockPrefix + "lost").held.Store(false) })
+		}
 	}
 	s.broker.mu.Unlock()
 	s.forwarder(t, "gw1").Sync(s.registry(t, "lost"))
