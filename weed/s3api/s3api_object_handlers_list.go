@@ -1740,6 +1740,14 @@ func getListObjectsV2Args(values url.Values) (prefix, startAfter, delimiter stri
 	token = OptionalString{set: values.Has("continuation-token"), string: values.Get("continuation-token")}
 	startAfter = values.Get("start-after")
 	delimiter = values.Get("delimiter")
+	if !validListParams(prefix, startAfter) {
+		errCode = s3err.ErrInvalidArgument
+		return
+	}
+	if !validListParams(decodeListContinuationToken(token.string)) {
+		errCode = s3err.ErrInvalidContinuationToken
+		return
+	}
 	if encodingTypeUrl, errCode = parseEncodingType(values); errCode != s3err.ErrNone {
 		return
 	}
@@ -1757,6 +1765,10 @@ func getListObjectsV1Args(values url.Values) (prefix, marker, delimiter string, 
 	prefix = values.Get("prefix")
 	marker = values.Get("marker")
 	delimiter = values.Get("delimiter")
+	if !validListParams(prefix, decodeListContinuationToken(marker)) {
+		errCode = s3err.ErrInvalidArgument
+		return
+	}
 	if encodingTypeUrl, errCode = parseEncodingType(values); errCode != s3err.ErrNone {
 		return
 	}
@@ -1767,6 +1779,17 @@ func getListObjectsV1Args(values url.Values) (prefix, marker, delimiter string, 
 	allowUnordered = values.Get("allow-unordered") == "true"
 	errCode = s3err.ErrNone
 	return
+}
+
+// validListParams reports whether every listing parameter is valid UTF-8, the
+// only form a filer request can carry.
+func validListParams(params ...string) bool {
+	for _, p := range params {
+		if !utf8.ValidString(p) {
+			return false
+		}
+	}
+	return true
 }
 
 // parseEncodingType reports whether encoding-type=url was requested. AWS

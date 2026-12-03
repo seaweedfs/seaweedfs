@@ -2026,6 +2026,10 @@ func (s3a *S3ApiServer) ListObjectVersionsHandler(w http.ResponseWriter, r *http
 	keyMarker := decodeListContinuationToken(query.Get("key-marker"))
 	versionIdMarker := query.Get("version-id-marker")
 	delimiter := query.Get("delimiter")
+	if !validListParams(prefix, keyMarker) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidArgument)
+		return
+	}
 
 	encodingTypeUrl, errCode := parseEncodingType(query)
 	if errCode != s3err.ErrNone {
