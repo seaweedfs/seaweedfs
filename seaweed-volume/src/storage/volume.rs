@@ -6933,6 +6933,12 @@ impl Volume {
         self.io.read().unwrap()
     }
 
+    /// Holds `io` the way a compaction commit's reload does.
+    #[cfg(test)]
+    pub(crate) fn io_write_for_test(&self) -> std::sync::RwLockWriteGuard<'_, VolumeIo> {
+        self.io.write().unwrap()
+    }
+
     /// Holds the lock a write waits on behind another write's fsync.
     #[cfg(test)]
     pub(crate) fn sync_lock_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
