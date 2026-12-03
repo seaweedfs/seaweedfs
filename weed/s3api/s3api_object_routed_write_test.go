@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -654,6 +655,32 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	}
 	if req.Mutations[2].Type != filer_pb.ObjectMutation_RECOMPUTE_LATEST {
 		t.Fatalf("recompute mutation = %+v", req.Mutations[2])
+	}
+}
+
+// A routed mkfile the filer refuses keeps the refusal's sentinel, so callers
+// map it as they map the same refusal from CreateEntry.
+func TestRoutedMkFileKeepsFilerErrorCode(t *testing.T) {
+	firstMutation := int32(0)
+	fake := &fakeTxnFiler{resp: &filer_pb.ObjectTransactionResponse{
+		Error:          "mutation 0: entry name too long",
+		ErrorCode:      filer_pb.FilerError_ENTRY_NAME_TOO_LONG,
+		FailedMutation: &firstMutation,
+	}}
+	owner := startFakeFiler(t, fake)
+	s3a := &S3ApiServer{
+		option: &S3ApiServerOption{
+			BucketsPath:    "/buckets",
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+
+	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "")
+	if !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Fatalf("writeMultipartObject returned %v, want ErrEntryNameTooLong", err)
+	}
+	if code := filerErrorToS3Error(err); code != s3err.ErrKeyTooLongError {
+		t.Fatalf("filerErrorToS3Error(%v) = %v, want KeyTooLongError", err, code)
 	}
 }
 
