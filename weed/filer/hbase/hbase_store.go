@@ -110,8 +110,6 @@ func (store *HbaseStore) DeleteEntry(ctx context.Context, path util.FullPath) (e
 	return store.doDelete(ctx, store.cfMetaDir, []byte(path))
 }
 
-func (*HbaseStore) DeletesFolderChildrenIndividually() bool { return true }
-
 func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.FullPath) error {
 
 	family := map[string][]string{store.cfMetaDir: {COLUMN_NAME}}

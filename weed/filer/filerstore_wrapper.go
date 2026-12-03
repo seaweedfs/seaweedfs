@@ -122,27 +122,15 @@ func (fsw *FilerStoreWrapper) getActualStore(path util.FullPath) (store FilerSto
 	return
 }
 
-func (fsw *FilerStoreWrapper) underlyingStoreForDirectory(dirPath util.FullPath) FilerStore {
-	store := fsw.getActualStore(dirPath + "/")
-	if t, ok := store.(*FilerStorePathTranslator); ok {
-		return t.actualStore
-	}
-	return store
-}
-
 // listsInNameOrder reports whether a listing of dirPath can start at a file
 // name the store did not hand out itself.
 func (fsw *FilerStoreWrapper) listsInNameOrder(dirPath util.FullPath) bool {
-	u, ok := fsw.underlyingStoreForDirectory(dirPath).(UnorderedListingStore)
-	return !ok || !u.ListsUnordered()
-}
-
-func deletesFolderChildrenIndividually(store FilerStore, dirPath util.FullPath) bool {
-	if fsw, ok := store.(*FilerStoreWrapper); ok {
-		store = fsw.underlyingStoreForDirectory(dirPath)
+	store := fsw.getActualStore(dirPath + "/")
+	if t, ok := store.(*FilerStorePathTranslator); ok {
+		store = t.actualStore
 	}
-	d, ok := store.(IndividualFolderDeleteStore)
-	return ok && d.DeletesFolderChildrenIndividually()
+	u, ok := store.(UnorderedListingStore)
+	return !ok || !u.ListsUnordered()
 }
 
 // SameActualStore reports whether two paths resolve to the same underlying

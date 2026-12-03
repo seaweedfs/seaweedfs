@@ -106,13 +106,6 @@ type UnorderedListingStore interface {
 	ListsUnordered() bool
 }
 
-// IndividualFolderDeleteStore deletes the rows of a directory one at a time.
-// The filer can remove files with chunks during its walk and reclaim each
-// file's chunks as soon as its row has been deleted.
-type IndividualFolderDeleteStore interface {
-	DeletesFolderChildrenIndividually() bool
-}
-
 // EntryScanner is an optional FilerStore capability: visit every entry at and
 // below dirPath, in any order, from one consistent snapshot of the store.
 //
