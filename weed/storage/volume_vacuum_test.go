@@ -1448,3 +1448,59 @@ func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
 		t.Fatalf("status after the commit = %+v, want the compacted volume", m)
 	}
 }
+
+// The heartbeat deletes an expired TTL volume under the location's volumes
+// lock, so a delete that waits out a commit stalls the heartbeat with it.
+func TestDeleteVolumeDoesNotWaitForCommit(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{v.Id: v}}
+	v.location = loc
+	for i := uint64(1); i <= 2; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := loc.deleteVolumeById(v.Id, false, false, false)
+		deleted <- err
+	}()
+	var deleteErr error
+	select {
+	case deleteErr = <-deleted:
+	case <-time.After(5 * time.Second):
+		v.dataFileAccessLock.RUnlock()
+		<-committed
+		t.Fatal("delete waited for the commit")
+	}
+	v.dataFileAccessLock.RUnlock()
+	if err := <-committed; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if deleteErr == nil {
+		t.Fatal("deleted a volume mid-commit")
+	}
+	if _, ok := loc.volumes[v.Id]; !ok {
+		t.Fatal("the refused delete dropped the volume")
+	}
+}
