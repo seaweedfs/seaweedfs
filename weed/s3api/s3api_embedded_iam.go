@@ -2693,12 +2693,6 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
 	}
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {
-		return s3err.ErrNone
-	}
-	if identity.isAdmin() {
-		return s3err.ErrNone
-	}
 	// Self-target actions authorize against the target identity's ARN. The
 	// account segment stays empty so existing arn:aws:iam:::* wildcard
 	// grants keep matching.
@@ -2712,6 +2706,15 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 			target = identity.Name
 		}
 		resource = fmt.Sprintf("arn:aws:iam:::user/%s", target)
+	}
+	if !identity.allowsPermissionBoundary(Action("iam:"+action), resource, "") {
+		return s3err.ErrAccessDenied
+	}
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {
+		return s3err.ErrNone
+	}
+	if identity.isAdmin() {
+		return s3err.ErrNone
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }

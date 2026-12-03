@@ -141,17 +141,37 @@ type IdentityAccessManagement struct {
 }
 
 type Identity struct {
-	Name          string
-	Account       *Account
-	Credentials   []*Credential
-	Actions       []Action
-	PolicyNames   []string               // Attached IAM policy names
-	PrincipalArn  string                 // ARN for IAM authorization (e.g., "arn:aws:iam::account-id:user/username")
-	Disabled      bool                   // User status: false = enabled (default), true = disabled
-	Claims        map[string]interface{} // JWT claims for policy substitution
-	IsStatic      bool                   // Whether identity was loaded from static config (immutable)
-	IdentityClaim string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
-	Certificates  []*iam_pb.CertificateMatch
+	Name                 string
+	Account              *Account
+	Credentials          []*Credential
+	Actions              []Action
+	permissionBoundary   []Action
+	serviceAccountParent *Identity
+	PolicyNames          []string               // Attached IAM policy names
+	PrincipalArn         string                 // ARN for IAM authorization (e.g., "arn:aws:iam::account-id:user/username")
+	Disabled             bool                   // User status: false = enabled (default), true = disabled
+	Claims               map[string]interface{} // JWT claims for policy substitution
+	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
+	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
+	Certificates         []*iam_pb.CertificateMatch
+}
+
+func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, credential *Credential) *Identity {
+	if len(sa.Actions) == 0 {
+		return parent
+	}
+	identity := *parent
+	identity.Credentials = []*Credential{credential}
+	identity.serviceAccountParent = parent
+	identity.permissionBoundary = make([]Action, 0, len(sa.Actions))
+	for _, action := range sa.Actions {
+		identity.permissionBoundary = append(identity.permissionBoundary, Action(action))
+	}
+	return &identity
+}
+
+func (identity *Identity) belongsTo(parent *Identity) bool {
+	return identity == parent || identity != nil && identity.serviceAccountParent == parent
 }
 
 // Account represents a system user, a system user can
@@ -959,7 +979,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 			Expiration: sa.Expiration, // Populate expiration from service account
 		}
 		parentIdent.Credentials = append(parentIdent.Credentials, cred)
-		accessKeyIdent[sa.Credential.AccessKey] = parentIdent
+		accessKeyIdent[sa.Credential.AccessKey] = identityForServiceAccount(parentIdent, sa, cred)
 		glog.V(3).Infof("Loaded service account %s for parent %s (expiration: %d)", sa.Id, sa.ParentUser, sa.Expiration)
 	}
 
@@ -1169,7 +1189,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			oldIdentity := identities[existingIdx]
 			for _, oldCred := range oldIdentity.Credentials {
 				// Only remove if it still points to this identity
-				if accessKeyIdent[oldCred.AccessKey] == oldIdentity {
+				if accessKeyIdent[oldCred.AccessKey].belongsTo(oldIdentity) {
 					delete(accessKeyIdent, oldCred.AccessKey)
 				}
 			}
@@ -1209,7 +1229,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			}
 			delete(nameToIdentity, existing.Name)
 			for _, cred := range existing.Credentials {
-				if accessKeyIdent[cred.AccessKey] == existing {
+				if accessKeyIdent[cred.AccessKey].belongsTo(existing) {
 					delete(accessKeyIdent, cred.AccessKey)
 				}
 			}
@@ -1246,18 +1266,18 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		}
 
 		// Check if this access key already exists in parent's credentials to avoid duplicates
-		alreadyExists := false
+		var existingCredential *Credential
 		for _, existingCred := range parentIdent.Credentials {
 			if existingCred.AccessKey == sa.Credential.AccessKey {
-				alreadyExists = true
+				existingCredential = existingCred
 				break
 			}
 		}
 
-		if alreadyExists {
+		if existingCredential != nil {
 			glog.V(3).Infof("Service account %s credential already exists for parent %s, skipping", sa.Id, sa.ParentUser)
 			// Ensure accessKeyIdent mapping is correct
-			accessKeyIdent[sa.Credential.AccessKey] = parentIdent
+			accessKeyIdent[sa.Credential.AccessKey] = identityForServiceAccount(parentIdent, sa, existingCredential)
 			continue
 		}
 
@@ -1269,7 +1289,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			Expiration: sa.Expiration,
 		}
 		parentIdent.Credentials = append(parentIdent.Credentials, cred)
-		accessKeyIdent[sa.Credential.AccessKey] = parentIdent
+		accessKeyIdent[sa.Credential.AccessKey] = identityForServiceAccount(parentIdent, sa, cred)
 		glog.V(3).Infof("Loaded service account %s for dynamic parent %s (expiration: %d)", sa.Id, sa.ParentUser, sa.Expiration)
 	}
 
@@ -2131,6 +2151,9 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 		r.Header.Set(s3_constants.AmzAccountId, identity.Account.Id)
 		return s3err.ErrNone
 	}
+	if !(action == s3_constants.ACTION_LIST && bucket == "") && !identity.allowsPermissionBoundary(action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 
 	// For ListBuckets, authorization is performed in the handler by iterating
 	// through buckets and checking permissions for each. Skip the global check here.
@@ -2241,7 +2264,10 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 	if identity == nil {
 		return false
 	}
-	if identity.isAdmin() {
+	if !identity.allowsPermissionBoundary(action, bucket, objectKey) {
+		return false
+	}
+	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 		return true
 	}
 	for _, a := range identity.Actions {
@@ -2296,6 +2322,16 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 	return false
 }
 
+func (identity *Identity) allowsPermissionBoundary(action Action, bucket string, objectKey string) bool {
+	if identity == nil {
+		return false
+	}
+	if len(identity.permissionBoundary) == 0 {
+		return true
+	}
+	return (&Identity{Actions: identity.permissionBoundary}).CanDo(action, bucket, objectKey)
+}
+
 // hasListAction reports whether the identity carries any List-scoped legacy
 // action (e.g. "List", "List:*", "List:prefix-*") or has administrative
 // privileges. Used to decide whether a ListBuckets request from an anonymous
@@ -2321,6 +2357,9 @@ func (identity *Identity) hasListAction() bool {
 
 func (identity *Identity) isAdmin() bool {
 	if identity == nil {
+		return false
+	}
+	if len(identity.permissionBoundary) > 0 && !slices.Contains(identity.permissionBoundary, s3_constants.ACTION_ADMIN) {
 		return false
 	}
 	return slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN)
@@ -3083,6 +3122,9 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 		glog.V(3).Infof("VerifyActionPermission called with nil identity for action %s on %s/%s", action, bucket, object)
 		return s3err.ErrAccessDenied
 	}
+	if !identity.allowsPermissionBoundary(action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 
 	switch iam.authorizationRoute(r, identity) {
 	case authorizeViaIAMIntegration:
@@ -3101,7 +3143,7 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 			// No matching statement: a native bare Admin grant survives
 			// attaching a policy (issue #11226). Scoped actions are not
 			// consulted because inline policies flatten lossily into Actions.
-			if identity.isAdmin() {
+			if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 				return s3err.ErrNone
 			}
 			return s3err.ErrAccessDenied
@@ -3132,7 +3174,7 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 func (iam *IdentityAccessManagement) canListBucketsFromOwnerIndex(r *http.Request, identity *Identity) (ok bool, granted []string) {
 	// Fail closed on a nil identity: the scan path filters every bucket out
 	// without dereferencing it, while the index path would need its name.
-	if identity == nil || identity.isAdmin() {
+	if identity == nil || identity.isAdmin() || len(identity.permissionBoundary) > 0 {
 		return false, nil
 	}
 
@@ -3275,6 +3317,9 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	if identity == nil {
 		return s3err.ErrAccessDenied
 	}
+	if !identity.allowsPermissionBoundary(action, bucket, objectKey) {
+		return s3err.ErrAccessDenied
+	}
 	if identity.isAdmin() {
 		return s3err.ErrNone
 	}
@@ -3365,6 +3410,9 @@ func (iam *IdentityAccessManagement) AuthorizeObjectAclWrite(r *http.Request, id
 
 // authorizeWithIAM authorizes requests using the IAM integration policy engine
 func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity *Identity, action Action, bucket string, object string) s3err.ErrorCode {
+	if !identity.allowsPermissionBoundary(action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 	ctx := r.Context()
 
 	// The evaluation below consults the bucket-policy:<bucket> mirror, so the
@@ -3392,7 +3440,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	// an explicit Deny in an attached policy still wins. This runs before the
 	// auth-path switch so an Admin identity without a session principal or
 	// PrincipalArn is still authorized through its native grant.
-	if identity.isAdmin() {
+	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 		s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 		principal := buildPrincipalARN(identity, r)
 		if !iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn) {
