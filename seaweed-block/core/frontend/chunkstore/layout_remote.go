@@ -653,7 +653,7 @@ func (l *LayoutRemote) checkCommit(ctx context.Context, expected storage.ChunkHe
 		}
 		req.Plan = &plan
 	}
-	if err := layout.CheckCommitObjects(ctx, h, l.st, l.vol.Name, l.me, req); err != nil {
+	if err := layout.CheckCommitObjects(ctx, h, cutVerificationObjects{l.st}, l.vol.Name, l.me, req); err != nil {
 		if errors.Is(err, layout.ErrNotPrepared) {
 			l.forceView = true // as CASHead: the re-read drops what the ended session staged
 			return fmt.Errorf("%w: %w", storage.ErrChunkHeadPrecondition, err)

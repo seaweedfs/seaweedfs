@@ -30,7 +30,7 @@ func TestStatusServer_ChunkUnknownPathIsJSON404(t *testing.T) {
 		}
 	}
 	// The known routes are unaffected.
-	if w := serve(t, s, http.MethodGet, "/chunk/cut", "", ""); w.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET /chunk/cut: %d, want 405", w.Code)
+	if w := serve(t, s, http.MethodDelete, "/chunk/cut", "", ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("DELETE /chunk/cut: %d, want 405", w.Code)
 	}
 }

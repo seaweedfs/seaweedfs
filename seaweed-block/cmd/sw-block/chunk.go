@@ -222,21 +222,30 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 func chunkCut(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("cut", stderr)
 	var (
-		volumeID, statusAddr string
-		minLSN               uint64
-		timeout              time.Duration
+		volumeID, statusAddr, deadlineText string
+		minLSN                             uint64
+		timeout                            time.Duration
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
 	fs.Uint64Var(&minLSN, "min-lsn", 0, "fail unless the cut reaches this LSN")
-	fs.DurationVar(&timeout, "timeout", 60*time.Second, chunkTimeoutHelp)
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "no-progress window for this cut; answered polls alone do not renew it")
+	fs.StringVar(&deadlineText, "deadline", "", "optional absolute RFC3339 deadline")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("cut", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
-	return chunkPostLoop("cut", statusAddr, "/chunk/cut", timeout, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
+	var deadline time.Time
+	if deadlineText != "" {
+		var err error
+		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
+		if err != nil || deadline.IsZero() || !time.Unix(0, deadline.UnixNano()).Equal(deadline) {
+			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
+		}
+	}
+	return chunkObserveCut(statusAddr, timeout, deadline, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
 }
 
 func chunkSnapshot(args []string, stdout, stderr io.Writer) int {

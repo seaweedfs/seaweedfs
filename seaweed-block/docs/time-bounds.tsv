@@ -34,10 +34,10 @@ cmd/sparrow/s5_bootstrap.go	runS5Bootstrap	context.WithTimeout	1	54	per-call	NON
 cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	context.WithTimeout	1	69	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded step
 cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	time.Now().Add	1	84	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded wait
 cmd/sw-block/catalog_snapshot_operation.go	chunkCatalogSnapshotDeleteAnswer	time.After	1	49	control-timer	NONE: no model row maps this file yet	retry pause inside the snapshot-delete command's window
-cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeout	1	68	per-call	NONE: no model row maps this file yet	the single-filer start check, bounded by --timeout and by its caller's pass
-cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	153	pending-fix	NONE: no model row maps this file yet	CLI chunk POST observation deadline (manual cut and its waiters); fix #964 (poll by cut id)
-cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	168	pending-fix	NONE: no model row maps this file yet	CLI manual-cut observation total; fix #964 (poll by cut id)
-cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	280	control-timer	NONE: no model row maps this file yet	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
+cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeout	1	68	per-call	CutTime.Poll	the single-filer start check, bounded by --timeout and by its caller's pass
+cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	153	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
+cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	168	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
+cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	289	control-timer	CutTime.Poll	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
 cmd/sw-block/chunk_b.go	volumeFlags.ref	context.WithTimeout	1	100	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/chunk_b.go	bCommand.run	context.WithTimeout	1	158	pending-fix	NONE: no model row maps this file yet	unmeasured: applies each catalog command's own budget (its newBCommand row); open while snapshot delete and retain are unmeasured
 cmd/sw-block/chunk_b.go	chunkSnapshots	newBCommand	1	174	per-call	NONE: no model row maps this file yet	lists one volume's snapshot names from one HEAD read (30 s)
@@ -50,8 +50,8 @@ cmd/sw-block/chunk_b.go	chunkRestore	context.WithTimeout	1	376	ruled-total	NONE:
 cmd/sw-block/chunk_b.go	chunkRelease	newBCommand	1	415	per-call	NONE: no model row maps this file yet	releases one restore target from its source (30 s)
 cmd/sw-block/chunk_b.go	chunkRetain	newBCommand	1	473	pending-fix	NONE: no model row maps this file yet	unmeasured: retain retires expired snapshots under 5 min; a measurement at the cap or a window is owed
 cmd/sw-block/chunk_diag.go	diagWriter.close	time.NewTimer	1	68	per-call	NONE: no model row maps this file yet	drain of one diagnostics writer on close
-cmd/sw-block/chunk_loop.go	chunkPostLoop	time.Now().Add	1	75	pending-fix	NONE: no model row maps this file yet	CLI cut retry loop's one absolute end; fix #964
-cmd/sw-block/chunk_loop.go	chunkStats	context.WithDeadline	1	184	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/chunk_loop.go	chunkPostLoop	time.Now().Add	1	72	pending-fix	NONE: no model row maps this file yet	CLI cut retry loop's one absolute end; fix #964
+cmd/sw-block/chunk_loop.go	chunkStats	context.WithDeadline	1	181	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/chunk_verify.go	chunkVerify	context.WithTimeoutCause	1	94	availability-contract	NONE: no model row maps this file yet	the operator's optional --deadline (off by default), an absolute total the operator chooses
 cmd/sw-block/chunk_verify.go	chunkVerify	watchVerifyProgress	1	97	no-progress-window	NONE: no model row maps this file yet	verify's --timeout: the pass ends only after that long with no object read completed (each read renews it)
 cmd/sw-block/chunk_volume_delete.go	chunkVolumeDelete	newBCommand	1	35	no-progress-window	NONE: no model row maps this file yet	growing command: no total; the budget is one sweep and the no-progress window
@@ -60,6 +60,7 @@ cmd/sw-block/chunk_volume_delete.go	deleteVolumeWithProgress	time.NewTimer	1	203
 cmd/sw-block/cluster_format.go	runClusterFormatLevel	context.WithTimeout	1	75	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/cluster_format.go	runClusterFinalizeFormat	context.WithTimeout	1	158	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/cluster_format.go	runClusterRetireHost	context.WithTimeout	1	295	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/cut_progress_poll.go	chunkObserveCut	context.WithDeadline	1	61	no-progress-window	CutTime.Poll; CutTime.CliSilent	observation deadline renewed only by a strict sequence rise, or shortened by the user-chosen absolute deadline
 cmd/sw-block/failover.go	runOpsFailover	context.WithTimeout	1	102	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/log_collect.go	inspectionShell.collectLogs	context.WithTimeout	1	197	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/main.go	runOpsStatus	context.WithTimeout	1	904	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
@@ -152,12 +153,12 @@ core/frontend/chunkstore/startup_head_probe.go	BCatalog.checkConditionalHead	con
 core/frontend/chunkstore/startup_head_probe.go	BCatalog.checkConditionalHead	context.WithTimeout	2	129	per-call	NONE: no model row maps this file yet	one conditional HEAD probe at startup
 core/frontend/chunkstore/swfs.go	newBlobHTTPClient	http.Client.Timeout	1	93	per-call	VolumeCreate.Land	one HTTP request
 core/frontend/durable/chunk_snapshot_schedule.go	DurableProvider.chunkSnapshotLoop	time.NewTimer	1	288	control-timer	NONE: no model row maps this file yet	snapshot schedule timer
-core/frontend/durable/chunk_snapshot_schedule.go	DurableProvider.chunkSnapshotLoop	boundedPass	1	321	pending-fix	NONE: no model row maps this file yet	scheduled snapshot's fixed total (two cut bounds); removed by #964
+core/frontend/durable/chunk_snapshot_schedule.go	DurableProvider.chunkSnapshotLoop	boundedPass	1	318	no-progress-window	NONE: no model row maps this file yet	zero total timeout: joins authority watcher under the shared completed-cut-step progress window
 core/frontend/durable/hold_kzhold.go	DurableProvider.HoldBeforeChunkFreshRetireForTest	time.Now().Add	1	21	per-call	NONE: no model row maps this file yet	a test seam's bounded hold
 core/frontend/durable/maintenance_progress.go	maintenancePass	time.AfterFunc	1	29	no-progress-window	CutTime.Complete; CutTime.Fail; CutTime.Tick	the maintenance pass's window: renewed by each completed step, no total
 core/frontend/durable/precopy_admission.go	StorageBackend.admitPrecopy	context.WithDeadline	1	145	per-call	NONE: no model row maps this file yet	one RPC or request
-core/frontend/durable/provider.go	DurableProvider.waitHealthy	context.WithTimeout	1	900	per-call	NONE: no model row maps this file yet	one provider open, bounded by OpenTimeout
-core/frontend/durable/provider.go	DurableProvider.waitHealthy	time.After	1	910	control-timer	NONE: no model row maps this file yet	health poll
+core/frontend/durable/provider.go	DurableProvider.waitHealthy	context.WithTimeout	1	901	per-call	NONE: no model row maps this file yet	one provider open, bounded by OpenTimeout
+core/frontend/durable/provider.go	DurableProvider.waitHealthy	time.After	1	911	control-timer	NONE: no model row maps this file yet	health poll
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkAuthorityWait	time.After	1	360	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	attach retry pause
 core/frontend/durable/provider_chunk.go	DurableProvider.newChunkLayer	context.WithTimeout	1	496	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	attach: one geometry check, one HEAD claim
 core/frontend/durable/provider_chunk.go	DurableProvider.newChunkLayer	context.WithTimeout	2	515	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	attach: one geometry check, one HEAD claim
@@ -168,13 +169,12 @@ core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	tim
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	time.NewTimer	1	1336	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	poll or delay timer
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	boundedPass	1	1348	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	snapshot-name probe: one bounded listing that grows with snapshot names, not with chunks
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	time.NewTimer	2	1419	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	poll or delay timer
-core/frontend/durable/provider_chunk.go	boundedPass	context.WithTimeout	1	1490	pending-fix	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	maintenance pass total (retention plus cleaning); fix #969 (no-progress window per object)
-core/frontend/durable/provider_chunk.go	DurableProvider.chunkCutContext	context.WithTimeout	1	1606	pending-fix	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	the cut's fixed total around changed-chunk uploads; fix #964 (cut progress window)
-core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterFunc	1	1755	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
-core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterFunc	2	1768	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
-core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	context.WithDeadline	1	1892	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
-core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	time.After	1	1970	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach retry backoff
-core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	context.WithTimeout	1	1980	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	one detach retry attempt
+core/frontend/durable/provider_chunk.go	boundedPass	context.WithTimeout	1	1493	pending-fix	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	maintenance pass total (retention plus cleaning); fix #969 (no-progress window per object)
+core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterFunc	1	1787	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
+core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterFunc	2	1800	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
+core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	context.WithDeadline	1	1924	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
+core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	time.After	1	2002	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach retry backoff
+core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	context.WithTimeout	1	2012	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	one detach retry attempt
 core/frontend/durable/storage_adapter.go	StorageBackend.admitAfterAttachUnqueued	context.WithTimeout	1	767	per-call	EngineAdapter.GuestWrite; HolderInterface.Write; WALHold.Resubmit	one RPC or request
 core/frontend/iscsi/session.go	Session.collectWriteData	SetReadDeadline	1	470	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/frontend/memback/provider.go	Provider.Open	time.After	1	69	control-timer	NONE: no model row maps this file yet	open poll
@@ -196,14 +196,16 @@ core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1
 core/host/master/workspace_service.go	services.AckWorkspaceRevoked	context.WithTimeout	1	236	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout	1	355	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.PreviewWorkspaceMove	context.WithTimeout	1	623	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
-core/host/volume/chunk_control.go	chunkContext	context.WithTimeout	1	524	pending-fix	SnapOps.Start	HTTP chunk handlers' default 5 min total (manual cut, snapshot, backup); fix #964 and its waiter follow-up
-core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	context.WithTimeout	1	713	pending-fix	SnapOps.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
-core/host/volume/chunk_control.go	chunkControl.snapshotOperationAttempt	context.WithTimeout	1	946	per-call	SnapOps.Start	one RPC or request
-core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Now().Add	1	1079	pending-fix	SnapOps.Start	unmeasured: the holder's snapshot-delete resume loop (30 s) around intent preparation; a measurement at the cap or a window is owed
-core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.After	1	1102	control-timer	SnapOps.Start	resume loop poll
+core/host/volume/chunk_control.go	chunkContext	context.WithTimeout	1	571	pending-fix	SnapOps.Start	HTTP chunk handlers' default 5 min total (manual cut, snapshot, backup); fix #964 and its waiter follow-up
+core/host/volume/chunk_control.go	StatusServer.handleChunkCut	time.NewTimer	1	626	per-call	CutTime.InProgress	one POST observation answers by W or earlier on a sequence rise or terminal result; worker owns the independent cut window
+core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	context.WithTimeout	1	798	pending-fix	SnapOps.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+core/host/volume/chunk_control.go	chunkControl.snapshotOperationAttempt	context.WithTimeout	1	1032	per-call	SnapOps.Start	one RPC or request
+core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Now().Add	1	1166	pending-fix	SnapOps.Start	unmeasured: the holder's snapshot-delete resume loop (30 s) around intent preparation; a measurement at the cap or a window is owed
+core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.After	1	1189	control-timer	SnapOps.Start	resume loop poll
 core/host/volume/host.go	Host.runRoleRetry	time.After	1	550	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	role retry delay
 core/host/volume/host.go	Host.runHeartbeat	context.WithTimeout	1	792	per-call	FormatGate.Downgrade; FormatGate.Upgrade	one RPC or request
 core/host/volume/host.go	Host.runSubscribe	time.After	1	962	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	subscribe retry backoff
+core/host/volume/manual_cut.go	chunkControl.startManualCut	context.WithDeadline	1	84	availability-contract	CutTime.Admit	optional absolute deadline chosen by the caller, independent of the cut inactivity window
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.afterSessionClose	context.WithTimeout	1	115	per-call	NONE: no model row maps this file yet	one RPC or request
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.PublishHealthy	context.WithTimeout	1	197	per-call	NONE: no model row maps this file yet	one RPC or request
 core/host/volume/probe_round.go	Host.runProbeRounds	time.After	1	45	control-timer	FencingRound.Answer	probe retry backoff
@@ -246,11 +248,15 @@ core/storage/chunk_head_belt.go	confirmChunkTakeover	time.NewTimer	1	171	availab
 core/storage/chunk_hydrate_all.go	chunkLayerImpl.HydrateAllAt	time.NewTimer	1	68	control-timer	NONE: no model row maps this file yet	hydration pacing and retry backoff
 core/storage/chunk_hydrate_all.go	chunkLayerImpl.HydrateAllAt	time.NewTimer	2	104	control-timer	NONE: no model row maps this file yet	hydration pacing and retry backoff
 core/storage/chunk_hydration.go	chunkLayerImpl.hydrationWorker	context.WithTimeout	1	212	per-call	NONE: no model row maps this file yet	one chunk fetch
+core/storage/chunk_manual_cut.go	chunkLayerImpl.captureManualCut	time.NewTimer	1	172	control-timer	CutTime.Settle	unavailable settlement read backoff; no progress credit
 core/storage/chunk_precopy.go	chunkLayerImpl.precopyDetach	context.WithTimeout	1	157	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "Precopy detach keeps its fixed budgets; it is refused in v1.1"
 core/storage/chunk_precopy.go	chunkLayerImpl.precopyDetach	context.WithTimeout	2	203	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "Precopy detach keeps its fixed budgets; it is refused in v1.1"
 core/storage/chunk_upgrade_pass.go	upgradePass.Run	time.NewTimer	1	356	control-timer	NONE: no model row maps this file yet	upgrade-pass pacing pause
-core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	context.WithTimeout	1	25	pending-fix	NONE: no model row maps this file yet	a 30 s total over one object's upload retries (it wraps the retry loop and its backoff); fix #964 (a per-request deadline and the cut's no-progress window)
-core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	time.NewTimer	1	55	control-timer	NONE: no model row maps this file yet	upload retry backoff
+core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	context.WithTimeout	1	34	per-call	CutWindow.CallTimeout; CutWindow.Start	one immutable PUT or verification GET inside the cut inactivity window; no total retry deadline
+core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	context.WithTimeout	2	46	per-call	CutWindow.CallTimeout; CutWindow.Start	one immutable PUT or verification GET inside the cut inactivity window; no total retry deadline
+core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	time.NewTimer	1	59	control-timer	CutWindow.CallTimeout; CutWindow.Start	same-object upload retry backoff; no progress credit
+core/storage/cut_progress_window.go	WithCutProgressWindow	time.AfterFunc	1	40	no-progress-window	CutWindow.Tick; CutWindow.Complete	completed-own-object inactivity window; no total cut bound
+core/storage/cut_progress_window.go	RunCutRequest	context.WithTimeout	1	132	per-call	CutWindow.CallTimeout	one metadata request inside the cut inactivity window
 core/storage/group_commit.go	GroupCommitter.Run	time.NewTimer	1	81	control-timer	NONE: no model row maps this file yet	group commit batching delay
 core/storage/wal_admission.go	walAdmission.acquireContext	time.NewTimer	1	128	per-call	WALHold.Arrive	one write's admission wait, under its command budget
 core/storage/wal_admission.go	walAdmission.acquireContext	time.After	1	239	control-timer	WALHold.Arrive	admission re-check poll

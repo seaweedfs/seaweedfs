@@ -217,13 +217,13 @@ func (l *chunkLayerImpl) holdCOWDestructive() func() {
 }
 
 // The caller owns captureMu exclusive, so no writer can miss this publication.
-func (l *chunkLayerImpl) installCOWWindow(covers func(uint64) bool, spill cowSpillCap) (*cutCOWWindow, error) {
+func (l *chunkLayerImpl) installCOWWindow(ctx context.Context, covers func(uint64) bool, spill cowSpillCap) (*cutCOWWindow, error) {
 	size := uint64(l.blockSize) * l.chunkBlocks
 	if size == 0 || size > math.MaxInt64 || l.numChunks > math.MaxInt64/size {
 		return nil, fmt.Errorf("%w: side-store geometry", errCutCOWAborted)
 	}
 	w := &cutCOWWindow{layer: l, ended: make(chan struct{}), entries: make(map[uint64]*cutCOWEntry), covers: covers, spillLimit: spill.bytes, spillCause: spill.cause, chunkBytes: int64(size)}
-	w.ctx, w.cancel = context.WithCancel(context.Background())
+	w.ctx, w.cancel = context.WithCancel(ctx)
 	_, reserved, limit := l.cutPayloadWorkers()
 	savers := min(max(1, int((16<<20)/int64(size))), int((limit-reserved)/(2*int64(size))))
 	// Active saver buffers are reserved independently of upload concurrency.

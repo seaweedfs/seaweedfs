@@ -1,0 +1,253 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 75 and seed 5137826134122098777 with 4 workers on 8 cores with 14288MB heap and 64MB offheap memory [pid: 2513441] (Linux 7.0.0-1020-azure amd64, Ubuntu 17.0.21.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file recorded-model/CutTime.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module CutTime
+Starting... (2026-12-02 20:42:04)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-02 20:42:04.
+Error: Invariant CliNoEarlyExit is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ phase = "admitting"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 2: <Busy line 98, col 9 to line 102, col 90 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 3: <LinkDrop line 173, col 13 to line 174, col 110 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "silent"
+/\ restarted = FALSE
+/\ linkLost = TRUE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 4: <CliTick line 241, col 12 to line 244, col 123 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "silent"
+/\ restarted = FALSE
+/\ linkLost = TRUE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 1
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 1
+/\ pollAge = 1
+/\ ever = {}
+/\ total = 1
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 5: <CliTick line 241, col 12 to line 244, col 123 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "silent"
+/\ restarted = FALSE
+/\ linkLost = TRUE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 2
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 2
+/\ pollAge = 2
+/\ ever = {}
+/\ total = 2
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 6: <CliTick line 241, col 12 to line 244, col 123 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "silent"
+/\ restarted = FALSE
+/\ linkLost = TRUE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 3
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 3
+/\ pollAge = 3
+/\ ever = {}
+/\ total = 3
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 7: <CliTick line 241, col 12 to line 244, col 123 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "silent"
+/\ restarted = FALSE
+/\ linkLost = TRUE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 4
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 4
+/\ pollAge = 3
+/\ ever = {}
+/\ total = 4
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 8: <CliGiveUp line 207, col 15 to line 215, col 91 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = TRUE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "silent"
+/\ restarted = FALSE
+/\ linkLost = TRUE
+/\ lastSeq = 0
+/\ cli = "timeout"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 4
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 4
+/\ pollAge = 3
+/\ ever = {}
+/\ total = 4
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+1531 states generated, 780 distinct states found, 333 states left on queue.
+The depth of the complete state graph search is 9.
+The average outdegree of the complete state graph is 2 (minimum is 0, the maximum 8 and the 95th percentile is 4).
+Finished in 00s at (2026-12-02 20:42:04)

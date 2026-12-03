@@ -460,3 +460,38 @@ func TestSnapshotOperationNameConflictRemainsRefusedAfterRemoval(t *testing.T) {
 		t.Fatalf("refusal changed: status=%d/%d code=%s/%s err=%v", status, againStatus, code, againCode, err)
 	}
 }
+
+// An uncertain answer does not restore a displaced worker's authority to
+// change its receipt, whether fencing is detected before or after publication.
+func TestSnapshotOperationUnknownAuthorityLossKeepsReceiptForReadmission(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"fenced", storage.ErrChunkLayerFenced},
+		{"epoch-stale", durable.ErrChunkEpochStale},
+		{"not-primary", durable.ErrChunkNotPrimary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dp, f, _, _ := limitVolume(t)
+			p := &snapshotOperationAnswerFault{DurableProvider: dp, before: errors.Join(storage.ErrChunkCASOutcomeUnknown, tc.cause)}
+			req := ChunkSnapshotRequest{Name: "daily", RequestID: "authority-lost-before-publication"}
+			_, err := NewChunkControl(p, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+			if !errors.Is(err, tc.cause) || !errors.Is(err, storage.ErrChunkCASOutcomeUnknown) {
+				t.Fatalf("lost typed causes: %v", err)
+			}
+			st, err := f.Catalog.Store(f.Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+			if err != nil || !found || op.State != "running" {
+				t.Fatalf("displaced worker mutated receipt: %+v found=%v err=%v", op, found, err)
+			}
+			if _, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil {
+				t.Fatalf("readmission failed: %v", err)
+			}
+		})
+	}
+}

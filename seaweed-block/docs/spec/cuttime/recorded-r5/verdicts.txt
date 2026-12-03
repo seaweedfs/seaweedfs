@@ -1,0 +1,26 @@
+safe_cut: OK
+safe_cut_deadline: OK
+safe_cut_late: OK
+mut_answer_late: Invariant CliUnknownOnlySilent is violated.
+mut_attempt_renews: Invariant NoSilentStall is violated.
+mut_busy_when_free: Invariant BusyOnlyWhenHeld is violated.
+mut_cli_no_slack: Invariant CliUnknownOnlySilent is violated.
+mut_cli_no_window: Invariant CliNoSilentWait is violated.
+mut_cli_total_timeout: Invariant CliNoEarlyExit is violated.
+mut_global_renews: Invariant CliNoSilentWait is violated.
+mut_no_call_deadline: Invariant NoLongCall is violated.
+mut_queued_stalls: Invariant NoQueuedStall is violated.
+mut_repost: Invariant CliBusyNotOwn is violated.
+mut_restart_as_failed: Invariant CliNoEarlyExit is violated.
+mut_retry_loses_progress: Invariant ProgressKept is violated.
+mut_timeout_renews: Invariant NoSilentStall is violated.
+mut_total_cap: Invariant NoEarlyFail is violated.
+mut_window_not_reset: Invariant NoEarlyFail is violated.
+wit_busy: Invariant WitBusy is violated.
+wit_cli_deadline: Invariant WitCliDeadline is violated.
+wit_cli_stalled: Invariant WitCliStalled is violated.
+wit_restart_unknown: Invariant WitRestartUnknown is violated.
+wit_slow_no_fail: Invariant WitSlowNoFail is violated.
+wit_stalled_retry_pub: Invariant WitStalledRetryPub is violated.
+wit_timed_out_then_pub: Invariant WitTimedOutThenPub is violated.
+wit_unknown_then_pub: Invariant WitUnknownThenPub is violated.

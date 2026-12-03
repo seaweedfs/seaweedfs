@@ -47,6 +47,7 @@ type ChunkControl interface {
 
 // ChunkCutResponse is the body of a successful POST /chunk/cut (§3.1).
 type ChunkCutResponse struct {
+	CutID         string                      `json:"cutID,omitempty"`
 	CandidateTail *storage.ChunkCandidateTail `json:"candidateTail,omitempty"`
 	VolumeID      string                      `json:"volumeID"`
 	CutLSN        uint64                      `json:"cutLSN"`
@@ -218,6 +219,8 @@ type chunkFrozenRefusalBody struct {
 }
 
 type chunkErrorBody struct {
+	CutID  string `json:"cutID,omitempty"`
+	Reason string `json:"reason,omitempty"`
 	*chunkFrozenRefusalBody
 	Code      string `json:"code"`
 	Message   string `json:"message"`
@@ -305,7 +308,40 @@ const codeHostSlotBusy = "host_slot_busy"
 // progress; status reports it as Chunk.Stats.UpgradePass).
 const codeInProgress = "in_progress"
 
+// Marks the cut route, including its shared admission/decoding errors, so
+// every JSON answer identifies the same protocol without an opt-in field.
+type cutAPIResponseWriter struct{ http.ResponseWriter }
+
+func cutAPIAnswer(v any) (map[string]json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("cut answer must be an object")
+	}
+	version, err := json.Marshal(chunkstore.CutAPIVersion)
+	if err != nil {
+		return nil, err
+	}
+	fields["apiVersion"] = version
+	return fields, nil
+}
+
 func writeChunkJSON(w http.ResponseWriter, status int, v any) {
+	if _, cut := w.(cutAPIResponseWriter); cut {
+		answer, err := cutAPIAnswer(v)
+		if err != nil {
+			status = http.StatusInternalServerError
+			v = map[string]any{"apiVersion": chunkstore.CutAPIVersion, "code": codeInternal, "message": "encode cut answer", "retryable": false}
+		} else {
+			v = answer
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -324,6 +360,11 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 		msg = ce.Detail() // the code is in its own field
 	}
 	body := chunkErrorBody{Code: code, Message: msg, Retryable: retryable}
+	var busy *storage.CutBusyError
+	if errors.As(err, &busy) {
+		body.CutID = busy.CutID
+		body.Reason = busy.Reason
+	}
 	var refusal *storage.FrozenRefusal
 	// INV-WS-FREEZE-ACCOUNTING-001: transport observation, never a second forecast.
 	if code == "frozen_tail_too_large" && errors.As(err, &refusal) {
@@ -338,6 +379,10 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // attempt was also refused or the re-read failed on the remote; otherwise
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
+	var busy *storage.CutBusyError
+	if errors.As(err, &busy) {
+		return http.StatusConflict, "cut_busy", true
+	}
 	if errors.Is(err, chunkstore.ErrSnapshotOperationRetired) {
 		return http.StatusGone, "operation_retired", false
 	}
@@ -357,6 +402,14 @@ func chunkErrorCode(err error) (int, string, bool) {
 	var ce *chunkstore.CatalogError
 	var pass *storage.ErrUpgradePassInProgress
 	switch {
+	case errors.Is(err, storage.ErrChunkCASOutcomeUnknown):
+		// A possibly landed publication cannot be reported as a failed cut,
+		// even when its settlement also exhausted the progress window.
+		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
+	case errors.Is(err, storage.ErrChunkLayerFenced):
+		return http.StatusConflict, codeFenced, false
+	case errors.Is(err, storage.ErrCutStalled):
+		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
 		return http.StatusConflict, codeInProgress, true
 	case errors.Is(err, durable.ErrPlainDetachBusy):
@@ -386,12 +439,6 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusConflict, "layout_refused", false
 	case errors.As(err, &ce):
 		return catalogStatus(ce.Code), ce.Code, ce.Retryable
-	case errors.Is(err, storage.ErrChunkLayerFenced):
-		return http.StatusConflict, codeFenced, false
-	case errors.Is(err, storage.ErrChunkCASOutcomeUnknown):
-		// An earlier CAS may still land: report that even when this
-		// attempt was also refused (the re-proposal re-checks admission).
-		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
 	case errors.Is(err, storage.ErrChunkLSNBehind):
 		return http.StatusConflict, codeLSNBehind, false
 	case errors.Is(err, durable.ErrChunkAwaitingAuthority):
@@ -525,13 +572,19 @@ func chunkContext(r *http.Request, timeoutMs int64) (context.Context, context.Ca
 }
 
 func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
+	w = cutAPIResponseWriter{w}
+	if r.Method == http.MethodGet {
+		s.handleManualCutStatus(w, r)
+		return
+	}
 	if !s.chunkAdmit(w, r, http.MethodPost) {
 		return
 	}
 	var req struct {
-		VolumeID  string `json:"volumeID"`
-		MinLSN    uint64 `json:"minLSN"`
-		TimeoutMs int64  `json:"timeoutMs"`
+		VolumeID   string `json:"volumeID"`
+		MinLSN     uint64 `json:"minLSN"`
+		TimeoutMs  int64  `json:"timeoutMs"`
+		DeadlineNs *int64 `json:"deadlineNs"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -540,14 +593,46 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 	if ctl == nil {
 		return
 	}
-	ctx, cancel := chunkContext(r, req.TimeoutMs)
-	defer cancel()
-	res, err := ctl.Cut(ctx, req.VolumeID, req.MinLSN)
+	window := chunkstore.DefaultOpDeadline
+	if req.TimeoutMs > 0 {
+		if req.TimeoutMs > int64(((1<<63-1)-int64(manualCutObservationSlack))/int64(time.Millisecond)) {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window is too large")
+			return
+		}
+		window = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	if req.TimeoutMs < 0 {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window must be positive")
+		return
+	}
+	executor, ok := ctl.(manualCutExecutor)
+	if !ok {
+		writeChunkErr(w, http.StatusConflict, chunkstore.CodeNotChunkVolume, false, "volume control does not support manual cut handles")
+		return
+	}
+	var deadline time.Time
+	if req.DeadlineNs != nil {
+		deadline = time.Unix(0, *req.DeadlineNs)
+		if !time.Now().Before(deadline) {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut deadline has expired")
+			return
+		}
+	}
+	h, err := executor.startManualCut(r.Context(), req.VolumeID, req.MinLSN, window, deadline)
 	if err != nil {
 		writeChunkFailure(w, err)
 		return
 	}
-	writeChunkJSON(w, http.StatusOK, res)
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	select {
+	case <-h.done:
+	case <-storage.CutProgressSignal(h.ctx):
+	case <-timer.C:
+	case <-r.Context().Done():
+		return
+	}
+	executor.writeManualCut(w, h)
 }
 
 func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -770,6 +855,7 @@ type chunkControl struct {
 	opCtx                    context.Context
 	opCancel                 context.CancelFunc
 	opJobs                   map[string]struct{}
+	cuts                     map[string]*manualCutHandle
 	opClosed, opJoinedClosed bool
 	opJoined                 chan struct{}
 }
@@ -956,9 +1042,10 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 				stop()
 				return result, terminalErr
 			}
-			_, code, _ := chunkErrorCode(err)
-			if code == codeFenced || code == codeEpochStale || code == codeNotPrimary {
-				// A displaced worker may observe a receipt, but cannot mutate it.
+			if errors.Is(err, storage.ErrChunkLayerFenced) || errors.Is(err, durable.ErrChunkEpochStale) || errors.Is(err, durable.ErrChunkNotPrimary) {
+				// Authority comes from the typed cause, independently of the wire
+				// outcome_unknown precedence. A displaced worker may observe a
+				// receipt, but cannot mutate it.
 				stop()
 				return chunkstore.SnapshotInfo{}, err
 			}

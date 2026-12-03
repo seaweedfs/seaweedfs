@@ -48,6 +48,25 @@ func (f *fakeChunkControl) Cut(ctx context.Context, vol string, minLSN uint64) (
 	f.lastMin = minLSN
 	return f.cut, f.err
 }
+
+// The route fixture supplies an immediately completed manual handle. Real
+// worker admission, ownership and polling are exercised in manual_cut_test.go.
+func (f *fakeChunkControl) startManualCut(ctx context.Context, volume string, minLSN uint64, window time.Duration, deadline time.Time) (*manualCutHandle, error) {
+	ctx, stop := storage.WithCutProgressWindow(ctx, window)
+	defer stop()
+	result, err := f.Cut(ctx, volume, minLSN)
+	if err != nil {
+		return nil, err
+	}
+	result.CutID = "fixture-cut"
+	done := make(chan struct{})
+	close(done)
+	return &manualCutHandle{id: result.CutID, volume: volume, ctx: ctx, done: done, ended: time.Now(), result: result}, nil
+}
+func (f *fakeChunkControl) writeManualCut(w http.ResponseWriter, h *manualCutHandle) {
+	(&chunkControl{}).writeManualCut(w, h)
+}
+
 func (f *fakeChunkControl) Snapshot(ctx context.Context, vol string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
 	f.calls++
 	f.remember(ctx)
@@ -152,16 +171,16 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 	s := chunkServer(t, ctl, true)
 
 	w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","minLSN":7,"timeoutMs":1000}`, "")
-	if w.Code != 200 || ctl.lastMin != 7 || ctl.deadline <= 0 || ctl.deadline > time.Second {
+	if w.Code != 200 || ctl.lastMin != 7 || ctl.deadline != 0 {
 		t.Fatalf("cut: %d %s (minLSN %d, deadline %v)", w.Code, w.Body, ctl.lastMin, ctl.deadline)
 	}
-	// A timeoutMs too large for a Duration is clamped to OpDeadline, not overflowed.
-	if w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":9223372036855}`, ""); w.Code != 200 ||
-		ctl.deadline < chunkstore.DefaultOpDeadline-time.Minute || ctl.deadline > chunkstore.DefaultOpDeadline {
-		t.Fatalf("cut with a huge timeoutMs: %d (deadline %v), want OpDeadline", w.Code, ctl.deadline)
+	// A cut window is not a total context deadline. Overflow is refused
+	// before conversion, rather than silently wrapping or imposing a cap.
+	if w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":9223372036855}`, ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("overflowed cut window: %d %s", w.Code, w.Body)
 	}
 	// The chunk layer fills the cut statistics (§3.1), so the body carries them.
-	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
+	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "apiVersion", "cutID", "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
 
 	w = serve(t, s, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"s1","requestID":"r","labels":{"agent.step":"x"},"consistency":"app","expiresAtNs":9}`, "")
 	if w.Code != 200 || ctl.lastSnap.Name != "s1" || ctl.lastSnap.RequestID != "r" || ctl.lastSnap.Consistency != "app" || ctl.lastSnap.Labels["agent.step"] != "x" || ctl.lastSnap.ExpiresAtNs != 9 {
@@ -218,6 +237,8 @@ func TestStatusServer_ChunkErrorBodyIsTyped(t *testing.T) {
 		{fmt.Errorf("%w: %w", storage.ErrChunkCaptureRefused, storage.ErrChunkReconciling), "reconciling", 409, true},
 		{fmt.Errorf("%w: %w", storage.ErrChunkReconciling, context.DeadlineExceeded), "reconciling", 409, true},
 		{fmt.Errorf("x: %w", storage.ErrChunkCASOutcomeUnknown), "outcome_unknown", 503, true},
+		{errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrCutStalled), "outcome_unknown", 503, true},
+		{errors.Join(storage.ErrChunkLayerFenced, storage.ErrCutStalled), "fenced", 409, false},
 		{fmt.Errorf("x: %w", storage.ErrChunkHeadPrecondition), "head_conflict", 409, true},
 		{fmt.Errorf("x: %w", layout.ErrPrecondition), "head_conflict", 409, true}, // a raced catalog transition (snapshot delete)
 		{fmt.Errorf("x: %w", layout.ErrQueueFull), "queue_full", 409, true},
@@ -297,8 +318,8 @@ func TestStatusServer_ChunkRequestGuards(t *testing.T) {
 		t.Fatalf("other volume: %d %s", w.Code, w.Body)
 	}
 	// Transport errors are JSON too (ruling of 2026-11-15).
-	if w := serve(t, s, http.MethodGet, "/chunk/cut", "", ""); w.Code != http.StatusMethodNotAllowed || code(w) != "method_not_allowed" {
-		t.Fatalf("GET on a POST route: %d %s", w.Code, w.Body)
+	if w := serve(t, s, http.MethodDelete, "/chunk/cut", "", ""); w.Code != http.StatusMethodNotAllowed || code(w) != "method_not_allowed" {
+		t.Fatalf("DELETE on the cut route: %d %s", w.Code, w.Body)
 	}
 	if w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, "10.0.0.9:4000"); w.Code != http.StatusForbidden || code(w) != "forbidden" {
 		t.Fatalf("non-loopback client: %d %s", w.Code, w.Body)

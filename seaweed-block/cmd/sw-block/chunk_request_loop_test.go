@@ -104,7 +104,7 @@ const (
 	detachAborted = `{"code":"detach_aborted","message":"durable: detach aborted; the volume keeps serving on this host","retryable":true}`
 	detachFenced  = `{"code":"fenced","message":"HEAD belongs to a newer epoch or another holder","retryable":false}`
 	sealed        = `{"volumeID":"v1","cutLSN":9,"headGen":5,"headEpoch":1,"lastWrittenLSN":9}`
-	cutUnknown    = `{"code":"outcome_unknown","message":"storage: chunk HEAD CAS outcome unknown","retryable":true}`
+	cutUnknown    = `{"apiVersion":1,"code":"outcome_unknown","message":"storage: chunk HEAD CAS outcome unknown","retryable":true}`
 )
 
 // The request loop: a snapshot whose work outlasts one request finishes across requests, every request carrying
@@ -342,14 +342,18 @@ func TestChunkLoopReportsTheHolderProgressSinceTheFirstRequest(t *testing.T) {
 	}
 }
 
-// cut and the plain detach loop the same way; the sealed generation is printed once.
-func TestChunkCutAndPlainDetachRepeatTimedOutRequests(t *testing.T) {
+// A cut with an unidentified admission outcome must not start a second cut.
+// Plain detach retains its retry loop; the sealed generation is printed once.
+func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
 	shortLoop(t, 200*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
 	s := &scripted{replies: []scriptedReply{{503, cutUnknown}, {200, `{"volumeID":"v1","cutLSN":9}`}}}
 	srv := s.start(t)
 	code, out, errs := runChunk("cut", "--volume", "v1", "--status-addr", srv.URL, "--timeout", "5s")
-	if code != 0 || out != `{"volumeID":"v1","cutLSN":9}` || len(s.recorded()) != 2 {
+	if code != chunkExitUnknown || !strings.Contains(out, `"code":"outcome_unknown"`) || len(s.recorded()) != 1 {
 		t.Fatalf("cut: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s.recorded()))
+	}
+	if s.recorded()[0].body["observe"] != nil {
+		t.Fatal("cut still sends the removed observe opt-in")
 	}
 	if strings.Contains(errs, "stopped guest I/O") {
 		t.Fatalf("cut stderr %q: an outcome_unknown cut does not stop guest I/O", errs)

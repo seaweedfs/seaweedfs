@@ -296,7 +296,11 @@ func assertServing(t *testing.T, p *durable.DurableProvider, b frontend.Backend,
 func TestWALStoreChunk_FailedDetachUploadResumes(t *testing.T) {
 	remote, p, b := detachFixture(t)
 	remote.set(func(r *faultRemote) { r.putErr = errInjected })
-	if _, _, err := p.DetachVolume(context.Background(), "v1"); !errors.Is(err, durable.ErrDetachAborted) {
+	// Upload retries need a silence window, not the production freeze budget,
+	// to exercise the abort-and-resume ordering under a persistent failure.
+	failed, cancel := storage.WithCutProgressWindow(context.Background(), time.Second)
+	defer cancel()
+	if _, _, err := p.DetachVolume(failed, "v1"); !errors.Is(err, durable.ErrDetachAborted) {
 		t.Fatalf("detach with failing uploads: %v; want ErrDetachAborted", err)
 	}
 	remote.set(func(r *faultRemote) { r.putErr = nil })

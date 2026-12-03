@@ -189,15 +189,15 @@ func TestHeadGenerationComparedOnlyByConditionalUpdate(t *testing.T) {
 		"core/frontend/chunkstore/layout/remove.go removePlanned h.Gen != batch.base.Gen":   2, // close read/view race before preparing; TestMaintenanceBatchDropsReachabilityAfterPublication
 		"core/frontend/chunkstore/layout_verify.go VerifyLayout head.Gen != heads[p].Gen":   1, // read-only observation window; TestVerifyLayoutRequiresStableHeadForMissingAndOrphans
 
-		"core/storage/chunk_head_belt.go confirmChunkHead got.Gen != want.Gen":   1, // publication confirmation
-		"core/storage/chunk_layer.go captureLocked sc.headGen == l.head.Gen":     1, // staged image cache
-		"core/storage/chunk_layer.go noopCutHead root.Gen == baseHead.Gen":       1, // no-op cut keeps its base while HEAD's image token is unchanged
-		"core/storage/chunk_layer.go captureLocked cur.Gen == expected.Gen":      1, // unresolved CAS base
-		"core/storage/chunk_layer.go SettleDetach cur.Gen == base.Gen":           2, // pending and cancelled CAS base
-		"core/storage/chunk_layer.go resolvePending cur.Gen == base.Gen":         2, // pending and cancelled CAS base
-		"core/storage/chunk_layer.go stage sc.headGen == l.head.Gen":             1, // staged image cache
-		"core/storage/chunk_memremote.go CASHead expected.Gen != m.head.Gen":     1, // in-memory conditional update
-		"core/storage/chunk_publish_settled.go noteSettled next.Gen == prev.Gen": 1, // publication notification deduplication
+		"core/storage/chunk_head_belt.go confirmChunkHead got.Gen != want.Gen":         1, // publication confirmation
+		"core/storage/chunk_layer.go captureInvocationLocked sc.headGen == l.head.Gen": 1, // staged image cache
+		"core/storage/chunk_layer.go noopCutHead root.Gen == baseHead.Gen":             1, // no-op cut keeps its base while HEAD's image token is unchanged
+		"core/storage/chunk_layer.go captureInvocationLocked cur.Gen == expected.Gen":  1, // unresolved CAS base
+		"core/storage/chunk_layer.go SettleDetach cur.Gen == base.Gen":                 2, // pending and cancelled CAS base
+		"core/storage/chunk_layer.go resolvePendingWithProgress cur.Gen == base.Gen":   2, // pending and cancelled CAS base
+		"core/storage/chunk_layer.go stage sc.headGen == l.head.Gen":                   1, // staged image cache
+		"core/storage/chunk_memremote.go CASHead expected.Gen != m.head.Gen":           1, // in-memory conditional update
+		"core/storage/chunk_publish_settled.go noteSettled next.Gen == prev.Gen":       1, // publication notification deduplication
 	}
 	seen := map[string]int{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

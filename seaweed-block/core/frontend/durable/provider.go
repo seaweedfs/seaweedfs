@@ -228,7 +228,8 @@ type ProviderConfig struct {
 	// passed since the volume's last successful cut (of any kind). Zero
 	// disables the timer.
 	ChunkCaptureInterval time.Duration
-	// ChunkCutTimeout bounds a cut as a whole; zero uses five minutes.
+	// ChunkCutTimeout is the inactivity window between completed payload
+	// uploads, not a total cut deadline; zero uses five minutes.
 	ChunkCutTimeout time.Duration
 	// Maintenance runs serially for an attached healthy volume. Zero interval disables
 	// it. Callback ownership ends only after cancellation and worker settlement.

@@ -1,11 +1,11 @@
 package volume
 
 import (
- "github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"net/http"
 	"testing"
@@ -59,9 +59,12 @@ func TestChunkFrozenDetachWireContractAndPrecedence(t *testing.T) {
 }
 func TestChunkCheckpointCarriesCandidateTail(t *testing.T) {
 	tail := &storage.ChunkCandidateTail{Bytes: 4096, Estimate: time.Second, Known: true, RateSamples: 3, BytesPerSecond: 4096}
-	p := &fakeChunkProvider{cut: storage.ChunkCutResult{CandidateTail: tail}}
+	p := &handleCutProvider{work: func(context.Context) (storage.ChunkCutResult, error) {
+		return storage.ChunkCutResult{CandidateTail: tail}, nil
+	}}
 	s := chunkServer(t, NewChunkControl(p, nil, chunkstore.VolumeRef{}), true)
 	w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, "")
+	w = awaitManualCutAnswer(t, s, w)
 	var body ChunkCutResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 || body.CandidateTail == nil || *body.CandidateTail != *tail {
 		t.Fatalf("cut response lost tail: %d %s %v", w.Code, w.Body, err)

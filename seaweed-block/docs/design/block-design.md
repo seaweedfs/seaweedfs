@@ -398,3 +398,94 @@ stateDiagram-v2
     Released --> [*]
     Removed --> [*]
 ```
+
+
+### Cut progress window
+
+The cut's transfer work follows CutWindow r1 and CutTime r8c. The provider and
+HTTP control use an inactivity window, not a total duration limit. Completed
+payload uploads and successful ownership/adoption checks of own-plan objects
+renew it. A per-call deadline cancels an unanswered upload or verification
+read; retrying the same immutable payload does not renew progress. A silent
+cut returns `cut_stalled` and retains completed immutable work for retry,
+provided no publication is uncertain. An observed manual worker settles a
+lost publish answer by reading HEAD within the same window. A completed
+read of its own proposal renews W and raises its sequence only while authority
+is retained. A foreign-holder read is terminal without renewal: a proved landed
+proposal returns its result, otherwise it is definite fenced. Every pending
+proposal records its creating invocation's tag. Inherited recovery completes
+before this invocation's own barrier, raises one progress step, and never supplies
+its result. A landed proposal succeeds; an unapplied proposal is retried with its uploads kept.
+Unanswered settlement exhausts W as `outcome_unknown`, never `cut_stalled`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> RecoverInherited
+    RecoverInherited --> Uploading: no inherited proposal, or settled / own barrier
+    RecoverInherited --> Fenced: inherited settlement proves foreign owner
+    Uploading --> Uploading: completed upload / keep payload, renew W
+    Uploading --> Verifying: last upload completed
+    Verifying --> Verifying: own-plan object verified or adopted / renew W
+    Verifying --> Stalled: W without a completed object step
+    Uploading --> Uploading: per-call timeout / cancel call, retry without renewal
+    Uploading --> Stalled: W without completed upload
+    Stalled --> Uploading: retry / keep completed payloads
+    Verifying --> Published: all objects proved, HEAD publication confirmed
+    Verifying --> Settling: publish answer lost
+    Settling --> Published: read-back proves own proposal landed
+    Settling --> Settling: same-owner completed read / renew W and sequence
+    Settling --> Settling: read-back and same-proposal retry / keep uploads
+    Settling --> Unknown: W without completed settlement read
+    Settling --> Fenced: authoritative foreign-holder proof / no renewal
+```
+
+Caller cancellation and explicitly selected absolute deadlines still end work;
+no timer grants publication, readiness or resource admission. The returned
+payload count and bytes describe each attempt, including the final answer;
+per-attempt phase logs and rate samples retain their existing scope.
+
+### Cut CLI observation projection (Draft)
+
+Every manual POST enters the handle path. The client POSTs once, then polls read-only status by the holder's in-memory
+cut ID. It accepts only that cut's sequence rises
+as progress. `--timeout` remains 60 seconds by default, now an inactivity
+window; observation adds five seconds of slack. `--deadline` is an optional
+absolute RFC3339 timestamp. A stalled terminal answer exits 1; unanswered or
+unchanging observation expires as `outcome_unknown`, exit 3. An unknown ID
+after holder restart also exits unknown. Immediate admission `cut_busy` exits
+4 (retryable); it never re-POSTs the CLI's own cut. Replies use JSON HTTP. Every cut-route answer includes integer `apiVersion: 1`; clients send no version field. Compatibility is one direction: a newer CLI supports holders at N and N-1; an older CLI refuses a newer holder. Only a valid unversioned initial synchronous 200 uses the v1.0 fallback; other missing, malformed or unsupported versions return typed `unsupported_api_version` naming both versions, without another POST or a claim about the cut outcome. This changes neither persisted format nor the cut lifecycle. An unsupported response always exits 3 (unknown), still typed `unsupported_api_version`: HTTP status cannot prove non-admission. Only a supported, explicit admission refusal can establish failure; no protocol-error path posts again.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Admission: POST once
+    Admission --> Polling: in_progress with cut ID
+    note right of Polling
+      Response version N/N-1 required.
+      Other versions refuse locally,
+      without claiming a cut outcome.
+    end note
+    Admission --> Busy: capture lock held or four handles retained
+    Polling --> Polling: same ID, sequence rise / renew Wc
+    Polling --> Polling: same sequence or unanswered / do not renew
+    Polling --> Success: terminal result
+    Success --> Retained: terminal reply may be lost
+    Failed --> Retained: terminal error reply may be lost
+    Retained --> Retired: Wc since cut ended
+    Retained --> Retained: read-only terminal replay
+    Polling --> Failed: cut_stalled
+    Polling --> Unknown: Wc silent, holder restart or absolute deadline
+    Polling --> Unknown: terminal settlement outcome_unknown
+```
+
+Intended projection, not yet qualified (INV-CUT-HANDLE-LIFETIME-001 is STUB):
+the control owns and joins each admitted worker. The initial call returns
+within W_cut, and polls read the completed-step sequence without renewing it.
+Four handles per volume remain until Wc after their terminal result; sending
+an answer does not retire it. At capacity admission returns cut_busy with
+reason handles_full, without eviction. Scheduled cuts get no polling handle.
+Focused controls cover retention, restart and cancellation. Native/race and
+real CLI qualification remain owed.
+Cuts do not use snapshot receipts. This section does not claim a complete or
+merge-ready cut API. The model and supplied run are in `docs/spec/cuttime`.
+
+Manual POSTs have one path: a terminal result or 202 progress with a retained handle. There is no synchronous compatibility branch or opt-in field. The CLI polls only after 202, so a v1.0 holder's immediate terminal answer still completes without a poll. `TestManualCutDefaultPostUsesHandleAndPromptProgress`, `TestManualCutExplicitDeadlineCancelsTheHandleWorker` and `TestCutCLILegacyTerminalAnswerNeedsNoPolling` cover this boundary.

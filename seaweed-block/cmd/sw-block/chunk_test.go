@@ -46,9 +46,9 @@ func runChunk(args ...string) (int, string, string) {
 }
 
 func TestOpsChunk_HTTPCommandsSendSpecRequests(t *testing.T) {
-	srv, got := chunkServer(t, 200, `{"volumeID":"v1","cutLSN":9}`)
+	srv, got := chunkServer(t, 200, `{"volumeID":"v1","cutLSN":9,"headGen":4}`)
 	addr := strings.TrimPrefix(srv.URL, "http://")
-	if code, out, errs := runChunk("cut", "--volume", "v1", "--status-addr", addr, "--min-lsn", "7", "--timeout", "2s"); code != 0 || out != `{"volumeID":"v1","cutLSN":9}` {
+	if code, out, errs := runChunk("cut", "--volume", "v1", "--status-addr", addr, "--min-lsn", "7", "--timeout", "2s"); code != 0 || out != `{"volumeID":"v1","cutLSN":9,"headGen":4}` {
 		t.Fatalf("cut: %d %q %q", code, out, errs)
 	}
 	code, _, errs := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--label", "agent.step=npm-ci", "--consistency", "app")
@@ -84,7 +84,7 @@ func TestOpsChunk_HTTPCommandsSendSpecRequests(t *testing.T) {
 }
 
 func TestOpsChunk_HTTPFailureIsTyped(t *testing.T) {
-	srv, _ := chunkServer(t, 409, `{"code":"not_primary","message":"volume v1 is not a healthy primary here","retryable":false}`)
+	srv, _ := chunkServer(t, 409, `{"apiVersion":1,"code":"not_primary","message":"volume v1 is not a healthy primary here","retryable":false}`)
 	code, out, errs := runChunk("cut", "--volume", "v1", "--status-addr", srv.URL)
 	if e := chunkErrorOut(t, out); code != chunkExitFailed || e.Code != "not_primary" || e.Message != "volume v1 is not a healthy primary here" || e.Retryable ||
 		!strings.Contains(errs, "not_primary: volume v1 is not a healthy primary here") {
@@ -123,10 +123,10 @@ func TestOpsChunk_ErrorsAreJSONOnStdout(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	addr := dead.URL
 	dead.Close()
-	if code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", addr); code != chunkExitFailed {
+	if code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", addr); code != chunkExitUnknown {
 		t.Fatalf("unreachable blockvolume: exit %d %q", code, out)
-	} else if e := chunkErrorOut(t, out); e.Code != "remote_unavailable" || !e.Retryable {
-		t.Fatalf("unreachable blockvolume: %+v, want remote_unavailable and retryable", e)
+	} else if e := chunkErrorOut(t, out); e.Code != "outcome_unknown" || !e.Retryable {
+		t.Fatalf("unreachable blockvolume: %+v, want outcome_unknown and retryable", e)
 	}
 
 	store := newMemChunkStore()

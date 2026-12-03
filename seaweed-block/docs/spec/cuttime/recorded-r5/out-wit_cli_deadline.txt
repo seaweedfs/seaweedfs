@@ -1,0 +1,195 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 91 and seed 8219572715188354794 with 4 workers on 8 cores with 14288MB heap and 64MB offheap memory [pid: 2513898] (Linux 7.0.0-1020-azure amd64, Ubuntu 17.0.21.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file recorded-model/CutTime.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module CutTime
+Starting... (2026-12-02 20:42:14)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-02 20:42:14.
+Error: Invariant WitCliDeadline is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ phase = "admitting"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "none"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 2: <Admit line 94, col 10 to line 96, col 102 of module CutTime>
+/\ phase = "uploading"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "none"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 3: <Tick line 230, col 9 to line 238, col 120 of module CutTime>
+/\ phase = "uploading"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 1
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "none"
+/\ realCli = 1
+/\ pollAge = 1
+/\ ever = {}
+/\ total = 1
+/\ real = 1
+/\ pollOut = TRUE
+/\ since = 1
+/\ age = 0
+
+State 4: <Tick line 230, col 9 to line 238, col 120 of module CutTime>
+/\ phase = "uploading"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 2
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "none"
+/\ realCli = 2
+/\ pollAge = 2
+/\ ever = {}
+/\ total = 2
+/\ real = 2
+/\ pollOut = TRUE
+/\ since = 2
+/\ age = 0
+
+State 5: <Tick line 230, col 9 to line 238, col 120 of module CutTime>
+/\ phase = "uploading"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 3
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "none"
+/\ realCli = 3
+/\ pollAge = 3
+/\ ever = {}
+/\ total = 3
+/\ real = 3
+/\ pollOut = TRUE
+/\ since = 3
+/\ age = 0
+
+State 6: <CliGiveUp line 207, col 15 to line 215, col 91 of module CutTime>
+/\ phase = "cancelled"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "deadline"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 3
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "none"
+/\ realCli = 3
+/\ pollAge = 3
+/\ ever = {}
+/\ total = 3
+/\ real = 3
+/\ pollOut = TRUE
+/\ since = 3
+/\ age = 0
+
+801 states generated, 430 distinct states found, 197 states left on queue.
+The depth of the complete state graph search is 8.
+The average outdegree of the complete state graph is 2 (minimum is 0, the maximum 8 and the 95th percentile is 4).
+Finished in 00s at (2026-12-02 20:42:14)

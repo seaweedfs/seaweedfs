@@ -287,10 +287,6 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 	defer close(workerDone)
 	timer := time.NewTimer(time.Until(slot.due()))
 	defer timer.Stop()
-	timeout := 2 * p.cfg.ChunkCutTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
 	cut := func(ctx context.Context) (storage.ChunkHead, error) {
 		r, err := p.CutVolume(hostlimit.WithClass(ctx, hostlimit.Urgent), volumeID, 0)
 		return r.Head, err
@@ -318,9 +314,11 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 			// Restoring: HEAD names chunks this volume has not fetched yet.
 			err = &SnapshotSkip{Reason: SnapshotSkipRestoring}
 		} else {
-			err = boundedPass(ctx, layer, current, timeout, func(passCtx context.Context) error {
+			passCtx, end := p.chunkCutContext(ctx)
+			err = boundedPass(passCtx, layer, current, 0, func(passCtx context.Context) error {
 				return p.cfg.ChunkScheduledSnapshot(passCtx, volumeID, at, cut)
 			})
+			end()
 		}
 		if ctx.Err() != nil {
 			return

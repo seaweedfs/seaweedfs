@@ -1,0 +1,108 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 65 and seed 8329595248835825465 with 4 workers on 8 cores with 14288MB heap and 64MB offheap memory [pid: 2513857] (Linux 7.0.0-1020-azure amd64, Ubuntu 17.0.21.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file recorded-model/CutTime.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module CutTime
+Starting... (2026-12-02 20:42:13)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-02 20:42:13.
+Error: Invariant WitBusy is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ phase = "admitting"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 2: <Busy line 98, col 9 to line 102, col 90 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "waiting"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+State 3: <CliBusy line 184, col 15 to line 185, col 123 of module CutTime>
+/\ phase = "busy"
+/\ done = {}
+/\ stallQueued = FALSE
+/\ cliEarly = FALSE
+/\ attempts = 1
+/\ hung = FALSE
+/\ link = "up"
+/\ restarted = FALSE
+/\ linkLost = FALSE
+/\ lastSeq = 0
+/\ cli = "busy"
+/\ busyOwn = FALSE
+/\ failedOnce = FALSE
+/\ inflight = 0
+/\ cliSince = 0
+/\ timedOutOnce = FALSE
+/\ busyFalse = FALSE
+/\ early = FALSE
+/\ other = "running"
+/\ realCli = 0
+/\ pollAge = 0
+/\ ever = {}
+/\ total = 0
+/\ real = 0
+/\ pollOut = TRUE
+/\ since = 0
+/\ age = 0
+
+77 states generated, 50 distinct states found, 29 states left on queue.
+The depth of the complete state graph search is 5.
+The average outdegree of the complete state graph is 3 (minimum is 0, the maximum 8 and the 95th percentile is 8).
+Finished in 00s at (2026-12-02 20:42:13)
