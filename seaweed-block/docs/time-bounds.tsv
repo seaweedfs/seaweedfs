@@ -60,7 +60,7 @@ cmd/sw-block/chunk_volume_delete.go	deleteVolumeWithProgress	time.NewTimer	1	con
 cmd/sw-block/cluster_format.go	runClusterFormatLevel	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/cluster_format.go	runClusterFinalizeFormat	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/cluster_format.go	runClusterRetireHost	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/cut_progress_poll.go	chunkObserveCut	context.WithDeadline	1	no-progress-window	CutTime.Poll; CutTime.CliSilent	observation deadline renewed only by a strict sequence rise, or shortened by the user-chosen absolute deadline
+cmd/sw-block/cut_progress_poll.go	chunkObserveHandle	context.WithDeadline	1	no-progress-window	CutTime.CliGiveUp; CutTime.CliServerUnknown; CutTime.CliSilent; CutTime.HolderRestart; CutTime.Poll	one admission or read of the observed handle, bounded by the observation window (renewed only by that handle's sequence rise) or the explicit --deadline
 cmd/sw-block/failover.go	runOpsFailover	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/log_collect.go	inspectionShell.collectLogs	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/main.go	runOpsStatus	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
@@ -89,17 +89,20 @@ cmd/sw-block/shell.go	inspectionShell.execute	context.WithTimeout	1	per-call	NON
 cmd/sw-block/shell_check.go	inspectionShell.check	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/snapshot_operation.go	chunkObserveSnapshot	context.WithTimeout	1	per-call	SnapOps.Send	one CLI request (operator --timeout)
 cmd/sw-block/snapshot_operation.go	chunkObserveSnapshot	time.NewTimer	1	control-timer	SnapOps.Send	poll or delay timer
-cmd/sw-block/volume_backup.go	volumeSnapshot	context.WithTimeout	1	pending-fix	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+cmd/sw-block/volume_backup.go	volumeSnapshot	context.WithDeadline	1	availability-contract	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	the operator's optional absolute --deadline for the whole backup, independent of each read's bound
 cmd/sw-block/volume_backup.go	volumeSnapshot	set.Timeout	1	pending-fix	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+cmd/sw-block/volume_backup.go	volumeSnapshot	context.WithTimeout	1	pending-fix	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+cmd/sw-block/volume_backup.go	observeSnapshotOperation	context.WithTimeout	1	per-call	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	one read of the snapshot operation (operator --timeout); the operation ends itself (stalled)
+cmd/sw-block/volume_backup.go	observeSnapshotOperation	time.After	1	control-timer	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	snapshot operation poll
 cmd/sw-block/volume_backup.go	volumeRestore	context.WithTimeout	1	ruled-total	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	docs/releases/v1.1.md: "it took 0.42 s at the 1 TiB cap"
 cmd/sw-block/volume_backup.go	volumeRestoreAbort	context.WithTimeout	1	per-call	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	one CLI request (operator --timeout)
 cmd/sw-block/volume_create.go	runOpsVolumeCreate	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/volume_resolve.go	runOpsVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/volume_verbs.go	runVolume	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
-cmd/sw-block/volume_verbs.go	volumeStart	time.Now().Add	1	per-call	NONE: no model row maps this file yet	volume start: the operator's --wait for it to serve
-cmd/sw-block/volume_verbs.go	volumeStart	time.After	1	control-timer	NONE: no model row maps this file yet	volume start poll
-cmd/sw-block/volume_verbs.go	volumeCut	context.WithTimeout	1	pending-fix	NONE: no model row maps this file yet	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
-cmd/sw-block/volume_verbs.go	volumeCut	set.Timeout	1	pending-fix	NONE: no model row maps this file yet	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+cmd/sw-block/volume_verbs.go	runVolume	http.Client.Timeout	1	per-call	CutTime.Poll	one HTTP request
+cmd/sw-block/volume_verbs.go	volumeStart	time.Now().Add	1	per-call	CutTime.Poll	volume start: the operator's --wait for it to serve
+cmd/sw-block/volume_verbs.go	volumeStart	time.After	1	control-timer	CutTime.Poll	volume start poll
+cmd/sw-block/volume_verbs.go	volumeCut	set.Timeout	1	pending-fix	CutTime.Poll	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+cmd/sw-block/volume_verbs.go	volumeCut	context.WithDeadline	1	no-progress-window	CutTime.CliGiveUp; CutTime.Poll	one admission or read of the stop's cut, bounded by its window (renewed only by that cut's sequence rise) or the explicit --deadline
 cmd/sw-block/workspace.go	runWorkspaceForceMove	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/workspace.go	runWorkspaceLostRange	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/workspace_clean.go	runWorkspaceCleanMove	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
@@ -198,7 +201,7 @@ core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout
 core/host/master/workspace_service.go	services.PreviewWorkspaceMove	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/volume/chunk_control.go	chunkContext	context.WithTimeout	1	pending-fix	SnapOps.Start	HTTP chunk handlers' default 5 min total (manual cut, snapshot, backup); fix #964 and its waiter follow-up
 core/host/volume/chunk_control.go	StatusServer.handleChunkCut	time.NewTimer	1	per-call	CutTime.InProgress	one POST observation answers by W or earlier on a sequence rise or terminal result; worker owns the independent cut window
-core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	context.WithTimeout	1	pending-fix	SnapOps.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	time.NewTimer	1	per-call	CutTime.InProgress	one POST observation: answers at the detach handle's terminal result or when W elapses, whichever comes first (or ends with the request); the handle owns its window
 core/host/volume/chunk_control.go	chunkControl.snapshotOperationAttempt	context.WithTimeout	1	per-call	SnapOps.Start	one RPC or request
 core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Now().Add	1	pending-fix	SnapOps.Start	unmeasured: the holder's snapshot-delete resume loop (30 s) around intent preparation; a measurement at the cap or a window is owed
 core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.After	1	control-timer	SnapOps.Start	resume loop poll
@@ -208,6 +211,8 @@ core/host/volume/host.go	Host.runSubscribe	time.After	1	control-timer	FormatGate
 core/host/volume/manual_cut.go	chunkControl.startManualCut	context.WithDeadline	1	availability-contract	CutTime.Admit	optional absolute deadline chosen by the caller, independent of the cut inactivity window
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.afterSessionClose	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.PublishHealthy	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
+core/host/volume/plain_detach_handle.go	chunkControl.startPlainDetach	context.WithDeadline	1	availability-contract	CutTime.OtherEnd; CutTime.OtherStep; CutTime.Preempt; CutTime.Settle; CutTime.SettleStall	optional absolute deadline chosen by the caller for the whole detach, independent of the handle's inactivity window
+core/host/volume/plain_detach_handle.go	chunkControl.settlePlainDetach	time.After	1	control-timer	CutTime.OtherEnd; CutTime.OtherStep; CutTime.Preempt; CutTime.Settle; CutTime.SettleStall	settlement read-back retry backoff, inside the handle's window
 core/host/volume/probe_round.go	Host.runProbeRounds	time.After	1	control-timer	FencingRound.Answer	probe retry backoff
 core/host/volume/probe_round.go	Host.probeStreamOnce	context.WithTimeout	1	per-call	FencingRound.Answer	one RPC or request
 core/host/volume/status_server.go	StatusServer.Start	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection

@@ -294,22 +294,23 @@ func TestManualCutServerCloseCancelsCaptureBeforeJoiningSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-entered
-		snapshotDone := make(chan error, 1)
-		go func() {
-			_, err := c.Snapshot(context.Background(), "v1", ChunkSnapshotRequest{Name: "queued"})
-			snapshotDone <- err
-		}()
+		// The snapshot is an operation: its worker waits behind the capture.
+		op, err := c.startSnapshotOperation(context.Background(), "v1", ChunkSnapshotRequest{Name: "queued", RequestID: "queued-r1"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		synctest.Wait()
-		select {
-		case err := <-snapshotDone:
-			t.Fatalf("snapshot did not wait behind capture: %v", err)
-		default:
+		snapshotQueued := func() bool {
+			c.opMu.Lock()
+			defer c.opMu.Unlock()
+			_, queued := c.opJobs[op.ID]
+			return queued
 		}
 		c.opMu.Lock()
 		admissions := c.opAdmissions
 		c.opMu.Unlock()
-		if admissions != 2 {
-			t.Fatalf("wanted cut and snapshot registered: %d", admissions)
+		if admissions != 1 || !snapshotQueued() {
+			t.Fatalf("wanted the cut admitted and the snapshot waiting behind it: admissions %d queued %v", admissions, snapshotQueued())
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -321,9 +322,7 @@ func TestManualCutServerCloseCancelsCaptureBeforeJoiningSnapshot(t *testing.T) {
 		default:
 			t.Fatal("Close left observed cut running")
 		}
-		select {
-		case <-snapshotDone:
-		default:
+		if snapshotQueued() {
 			t.Fatal("Close left snapshot worker running")
 		}
 	})

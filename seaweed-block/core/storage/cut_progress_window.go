@@ -24,6 +24,8 @@ type cutProgressWindow struct {
 	stopped  bool
 	sequence uint64
 	changed  chan struct{}
+	links    cutProgressLinks // windows this window's steps also renew (LinkCutProgress)
+	held     bool             // a queued owner holds its own stall timer (HoldCutProgressWindow)
 }
 
 // WithCutProgressWindow bounds silence, never total cut duration. Nested
@@ -48,7 +50,7 @@ func WithCutProgressWindow(ctx context.Context, window time.Duration) (context.C
 }
 func (w *cutProgressWindow) expire() {
 	w.mu.Lock()
-	if w.stopped {
+	if w.stopped || w.held {
 		w.mu.Unlock()
 		return
 	}
@@ -78,18 +80,111 @@ func reportCompletedCutStep(ctx context.Context) {
 	if w == nil {
 		return
 	}
+	// The step and the snapshot of its links are one critical section on
+	// the link set: a link made concurrently either precedes the step (and
+	// is credited) or follows it (and is not), never a pre-link step.
+	w.links.mu.Lock()
+	var dsts []*cutProgressWindow
+	if w.step() {
+		if cutStepDeliveryHook != nil {
+			cutStepDeliveryHook()
+		}
+		dsts = w.linkedWindowsLocked()
+	}
+	w.links.mu.Unlock()
+	for _, d := range dsts {
+		d.step()
+	}
+}
+
+// cutStepDeliveryHook runs between a step and the delivery to its links
+// (tests only; nil in production).
+var cutStepDeliveryHook func()
+
+// CutCaptureAdmitted marks ctx's owner as admitted to the capture lock: a
+// window held while it was queued (HoldCutProgressWindow) starts now. The
+// capture paths call it right after acquiring the lock.
+func CutCaptureAdmitted(ctx context.Context) {
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.held && !w.stopped {
+		w.held = false
+		w.last = time.Now()
+		w.timer.Reset(w.window)
+	}
+	w.mu.Unlock()
+}
+
+// CutWindowHeld reports whether ctx's window is still held (its owner is
+// still queued for the capture lock).
+func CutWindowHeld(ctx context.Context) bool {
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.held && !w.stopped
+}
+
+// HoldCutProgressWindow keeps ctx's window from running out while its owner
+// is queued (a plain detach behind a manual cut, CutTime DetachQ): steps
+// still raise its sequence, but its own no-progress window starts only at
+// its capture admission (CutCaptureAdmitted) or the returned release.
+// Release is idempotent; a context without a window holds nothing.
+func HoldCutProgressWindow(ctx context.Context) func() {
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return func() {}
+	}
+	w.mu.Lock()
+	if !w.stopped {
+		w.held = true
+		w.timer.Stop()
+	}
+	w.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.mu.Lock()
+			if w.held && !w.stopped {
+				w.held = false
+				w.last = time.Now()
+				w.timer.Reset(w.window)
+			}
+			w.mu.Unlock()
+		})
+	}
+}
+
+// step records one completed step on w, renewing it, and reports whether w
+// was still live.
+func (w *cutProgressWindow) step() bool {
 	w.mu.Lock()
 	if w.stopped {
 		w.mu.Unlock()
-		return
+		return false
 	}
 	now := time.Now()
+	if w.held {
+		// Queued: the step raises the sequence only; the window is not armed.
+		w.sequence++
+		select {
+		case w.changed <- struct{}{}:
+		default:
+		}
+		w.mu.Unlock()
+		return true
+	}
 	if now.Sub(w.last) >= w.window {
 		w.stopped = true
 		w.timer.Stop()
 		w.mu.Unlock()
 		w.cancel(ErrCutStalled)
-		return
+		return false
 	}
 	w.last = now
 	w.sequence++
@@ -99,6 +194,7 @@ func reportCompletedCutStep(ctx context.Context) {
 	}
 	w.timer.Reset(w.window)
 	w.mu.Unlock()
+	return true
 }
 
 // CutWindowError preserves the typed silence cause through storage adapters

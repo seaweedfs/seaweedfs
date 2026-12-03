@@ -149,6 +149,8 @@ type fakeHost struct {
 	cutMode   atomic.Value // "ok", "fail", "hang"
 	cuts      atomic.Int64
 	published atomic.Int64 // cuts the fake published although their answer was lost
+	posts     atomic.Int64 // cut admissions (POSTs)
+	polls     atomic.Int64 // observed-cut answers given
 	lastCutNs atomic.Int64
 	name      string // the volume /status names (vol-a unless a test sets it)
 	srv       *httptest.Server
@@ -179,10 +181,62 @@ func newFakeHost(t *testing.T) *fakeHost {
 	})
 	mux.HandleFunc("/chunk/cut", func(w http.ResponseWriter, r *http.Request) {
 		h.cuts.Add(1)
+		if r.Method == http.MethodPost {
+			h.posts.Add(1)
+		}
 		switch h.cutMode.Load().(string) {
+		case "observed": // in progress past the window, its sequence rising, then the cut
+			if seq := h.polls.Add(1); seq <= 4 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "foreign-success": // this stop's cut c1 progresses, then another cut c2 answers success
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "volumeID": "vol-a", "cutID": "c2", "cutLSN": 9, "headGen": 4})
+		case "idless-refusal-after-progress": // admitted c1, then a refusal naming no cut (a restarting holder)
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "not_primary", "message": "not the primary"})
+		case "unversioned-stalled-after-progress": // admitted c1, then an unversioned stall naming c1
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "cut_stalled", "cutID": "c1", "message": "stalled"})
+		case "null-version":
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": nil, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "unversioned-progress": // unversioned progress, then an unversioned matching success
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "unversioned-with-id": // an initial unversioned success naming a handle
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "bad-version-terminal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 9, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "bad-version-progress":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 9, "code": "in_progress", "cutID": "c1", "sequence": 1})
+		case "observed-silent": // in progress, its sequence never rising
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": 1})
 		case "fail":
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_primary", "message": "not the primary"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "not_primary", "message": "not the primary"})
 		case "drop": // published (the holder confirms it), then the answer is lost
 			h.lastCutNs.Store(time.Date(2026, 11, 28, 22, 59, 0, 0, time.UTC).UnixNano())
 			h.published.Add(1)
@@ -808,5 +862,51 @@ func TestTheUnitOnlyFlagsAreListed(t *testing.T) {
 		if _, ok := mini[f]; ok {
 			t.Errorf("--%s is listed as unit-only but mini passes it", f)
 		}
+	}
+}
+
+// The stop's cut is observed (CutTime r7): one admission, then the cut is
+// read by its id while it progresses past the window, and the stop waits
+// for it instead of giving up at the window.
+func TestVolumeStopObservesALongCutByItsID(t *testing.T) {
+	h, env := startedHost(t, true)
+	env.Poll = 10 * time.Millisecond
+	h.cutMode.Store("observed")
+	code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 30 * time.Millisecond})
+	if code != 0 || h.posts.Load() != 1 || h.polls.Load() != 5 || h.called("stop sw-blockvolume@vol-a.service") != 1 {
+		t.Fatalf("stop over a progressing cut: %d %s (posts %d, answers %d)", code, errs, h.posts.Load(), h.polls.Load())
+	}
+}
+
+// A cut whose sequence stops rising is an unknown outcome once the window
+// and its slack pass: the stop refuses and leaves the unit running.
+func TestVolumeStopGivesUpUnknownWhenItsCutStopsProgressing(t *testing.T) {
+	prev := volumeCutSlack
+	volumeCutSlack = 50 * time.Millisecond
+	t.Cleanup(func() { volumeCutSlack = prev })
+	h, env := startedHost(t, true)
+	env.Poll = 10 * time.Millisecond
+	h.cutMode.Store("observed-silent")
+	code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 50 * time.Millisecond})
+	if code == 0 || !strings.Contains(errs, "unknown") || h.posts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 0 {
+		t.Fatalf("stop over a silent cut: %d %s (posts %d), want an unknown outcome with the unit left running", code, errs, h.posts.Load())
+	}
+}
+
+// The stop stops the unit only on its own cut's success in the protocol it
+// speaks: another cut's success after this stop's cut was admitted, or an
+// answer in an unsupported cut API version, is an unknown outcome and the
+// unit keeps running.
+func TestVolumeStopAcceptsOnlyItsOwnCutInItsProtocol(t *testing.T) {
+	for _, mode := range []string{"foreign-success", "bad-version-terminal", "bad-version-progress", "null-version", "unversioned-progress", "unversioned-with-id", "idless-refusal-after-progress", "unversioned-stalled-after-progress"} {
+		t.Run(mode, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			env.Poll = 5 * time.Millisecond
+			h.cutMode.Store(mode)
+			code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 100 * time.Millisecond})
+			if code == 0 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(errs, "was refused") || h.posts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 0 {
+				t.Fatalf("%s: %d %s (posts %d), want unknown with the unit left running", mode, code, errs, h.posts.Load())
+			}
+		})
 	}
 }

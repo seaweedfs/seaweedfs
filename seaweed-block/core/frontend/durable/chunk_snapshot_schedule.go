@@ -315,6 +315,8 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 			err = &SnapshotSkip{Reason: SnapshotSkipRestoring}
 		} else {
 			passCtx, end := p.chunkCutContext(ctx)
+			// A scheduled snapshot: a plain detach may preempt it (CutTime r7).
+			passCtx = storage.WithScheduledCut(passCtx)
 			err = boundedPass(passCtx, layer, current, 0, func(passCtx context.Context) error {
 				return p.cfg.ChunkScheduledSnapshot(passCtx, volumeID, at, cut)
 			})

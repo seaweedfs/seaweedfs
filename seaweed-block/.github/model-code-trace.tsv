@@ -11,6 +11,8 @@ cmd/sw-block/volume_backup.go	RestoreCommand.Abort
 cmd/sw-block/volume_backup.go	RestoreCommand.AbortVerify
 cmd/sw-block/volume_backup.go	RestoreCommand.Run
 cmd/sw-block/volume_backup.go	RestoreCommand.Start
+cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
+cmd/sw-block/volume_verbs.go	CutTime.Poll
 core/authority/workspace.go	HolderInterface.ForcedMove
 core/authority/workspace.go	HolderInterface.PlannedMove
 core/authority/workspace.go	MoveAdmission.Ack
@@ -174,6 +176,8 @@ core/frontend/durable/provider_chunk.go	StopAndRestart.SendDetach
 core/frontend/durable/provider_chunk.go	StopAndRestart.SettleResume
 core/frontend/durable/provider_layout.go	EngineAdapter.SettleDown
 core/frontend/durable/provider_layout.go	StopAndRestart.SettleDown
+core/frontend/durable/provider_preempt.go	CutTime.Preempt
+core/frontend/durable/provider_preempt.go	CutTime.Settle
 core/frontend/durable/storage_adapter.go	EngineAdapter.GuestWrite
 core/frontend/durable/storage_adapter.go	HolderInterface.Write
 core/frontend/durable/storage_adapter.go	WALHold.Resubmit
@@ -205,6 +209,11 @@ core/host/volume/manual_cut.go	CutTime.Admit
 core/host/volume/manual_cut.go	CutTime.InProgress
 core/host/volume/manual_cut.go	CutTime.Poll
 core/host/volume/manual_cut.go	CutTime.Retire
+core/host/volume/plain_detach_handle.go	CutTime.OtherEnd
+core/host/volume/plain_detach_handle.go	CutTime.OtherStep
+core/host/volume/plain_detach_handle.go	CutTime.Preempt
+core/host/volume/plain_detach_handle.go	CutTime.Settle
+core/host/volume/plain_detach_handle.go	CutTime.SettleStall
 core/host/volume/primary_evidence.go	FencingRound.Adopt
 core/host/volume/primary_evidence.go	Promotion.Adopt
 core/host/volume/primary_evidence.go	Promotion.Refuse
@@ -255,6 +264,8 @@ core/storage/chunk_manual_cut.go	CutTime.Settle
 core/storage/chunk_manual_cut.go	CutTime.SettleInherited
 core/storage/chunk_manual_cut.go	CutTime.SettleStall
 core/storage/chunk_manual_cut.go	HolderInterface.Fence
+core/storage/chunk_preempt.go	CutTime.OtherStep
+core/storage/chunk_preempt.go	CutTime.Preempt
 core/storage/chunk_public.go	FormatGate.Upgrade1
 core/storage/chunk_seam.go	FormatGate.Upgrade1
 core/storage/chunk_state_upgrade.go	SlotFence.Publish

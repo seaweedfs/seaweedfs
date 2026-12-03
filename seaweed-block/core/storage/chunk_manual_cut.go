@@ -29,6 +29,9 @@ type captureMutex struct {
 	changed *sync.Cond
 	held    bool
 	id      string
+	// preempt cancels the holder when it is a scheduled cut (CutTime r7: a
+	// plain detach preempts it); nil for any other holder. Cleared on unlock.
+	preempt context.CancelCauseFunc
 }
 
 func (m *captureMutex) Lock() {
@@ -65,6 +68,7 @@ func (m *captureMutex) Unlock() {
 	}
 	m.held = false
 	m.id = ""
+	m.preempt = nil
 	if m.changed != nil {
 		m.changed.Broadcast()
 	}

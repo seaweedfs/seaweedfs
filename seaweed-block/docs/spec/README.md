@@ -575,8 +575,8 @@ closed frontend may enter PlainStop; abort does not clear its closed bit.
 empty (TLC 2.19 with the tools hash above). `PlainDetach_no_idle.cfg` violates
 `IdleAtStop` in 8 distinct states. This remains an admission model, not a timing
 model. Caller deadline and cancellation are witnessed natively by
-`TestOfflineSealUsesCallerDeadline`, `TestOfflineSealCallerCancelCanRetry` and
-`TestChunkPlainDetachUsesCallerDeadline`; live-detach bounds retain their tests.
+`TestOfflineSealUsesCallerDeadline` and `TestOfflineSealCallerCancelCanRetry`; over HTTP
+the caller is the plain detach handle; live-detach bounds retain their tests.
 The HTTP plain caller must supply positive timeoutMs; `TestChunkPlainDetachRequiresExplicitBound` witnesses rejection before provider dispatch.
 
 ### Workspace move reply precedence
@@ -744,9 +744,9 @@ manual-cut busy refusal, and one admission POST followed by read-only status
 polls using the holder's in-memory cut ID. A restart loses that ID and answers
 unknown, while stored immutable work remains adoptable. Only the observed
 cut's sequence rises renew the CLI window; a selected deadline stays absolute.
-[Configurations](cuttime/cfg), [supplied verdicts](cuttime/recorded-r6/verdicts.txt)
-and [recorded coverage](cuttime/recorded-r6/coverage.txt) preserve the model
-owner's 30/30 exhaustive results, with no bound verdict. This is not a new
+[Configurations](cuttime/cfg) and the [current verdicts](cuttime/verdicts.txt)
+summarize the model owner's exhaustive results (r6: 30/30; r8c: 46/46), with no
+bound verdict. This is not a new
 implementation-side model run. CLI, server worker ownership and bounded terminal-handle retention have
 focused projection controls; native/race and real CLI qualification remain owed.
 

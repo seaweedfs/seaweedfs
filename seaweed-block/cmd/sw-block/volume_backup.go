@@ -42,6 +42,7 @@ func derivedID(prefix string, parts ...string) string {
 type backupOpts struct {
 	Volume, Name string
 	Timeout      time.Duration
+	Deadline     time.Time // optional absolute bound on the snapshot (--deadline)
 }
 
 func parseVolumeBackup(args []string, stderr io.Writer) (backupOpts, error) {
@@ -49,9 +50,17 @@ func parseVolumeBackup(args []string, stderr io.Writer) (backupOpts, error) {
 	fs.SetOutput(stderr)
 	var o backupOpts
 	fs.StringVar(&o.Name, "name", "", "snapshot name (required: the same --name resumes this backup)")
-	fs.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound on the snapshot")
+	fs.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound on each request to the holder; the snapshot itself is bounded by its progress (a silent snapshot ends stalled and the same command resumes it)")
+	deadline := fs.String("deadline", "", "optional absolute RFC3339 deadline: the only total bound on the wait")
 	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
 		return o, err
+	}
+	if *deadline != "" {
+		d, err := time.Parse(time.RFC3339Nano, *deadline)
+		if err != nil || d.IsZero() {
+			return o, errors.New("--deadline must be an absolute RFC3339 time")
+		}
+		o.Deadline = d
 	}
 	if fs.NArg() != 1 || !volumeNameRE.MatchString(fs.Arg(0)) {
 		fmt.Fprintln(stderr, volumeHelp())
@@ -107,7 +116,7 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a cut that timed out keeps what it uploaded; to finish, run the same command (it resumes the same request and reuses completed uploads): %s\n", err, again)
 		return 1
 	}
-	a, refusal, err := volumeSnapshot(ctx, env, e["SWB_STATUS_ADDR"], o.Volume, o.Name, id, o.Timeout)
+	a, refusal, err := volumeSnapshot(ctx, env, e["SWB_STATUS_ADDR"], o.Volume, o.Name, id, o.Timeout, o.Deadline)
 	if refusal != nil {
 		text := refusal.Code + ": " + refusal.Message
 		if refusal.Code == "snapshot_name_taken" {
@@ -127,35 +136,77 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 
 type snapshotRefusal struct{ Code, Message string }
 
-// volumeSnapshot is the holder's POST /chunk/snapshot with a fixed request
-// id. Only a complete answer naming this volume and name is the snapshot; a
+// volumeSnapshot is the holder's asynchronous snapshot operation with a
+// fixed request id (F05): one POST with Prefer: respond-async, then the
+// operation handle is read until it ends; timeout bounds each request and
+// deadline, when set, is the only total bound. The holder bounds a silent
+// snapshot cut by its progress window (the operation then ends stalled, and
+// the same command resumes it). Only a complete answer naming this volume and name is the snapshot; a
 // refusal returns its code and message; anything else is an unknown outcome
 // that the same request resolves (a snapshot is one conditional HEAD write:
 // it exists or it does not, and a replay finds it).
-func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requestID string, timeout time.Duration) (snapshotAnswer, *snapshotRefusal, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	body, _ := json.Marshal(map[string]any{"volumeID": volume, "name": name, "requestID": requestID, "consistency": "crash", "labels": map[string]string{backupLabel: backupTag(requestID)}})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/snapshot", bytes.NewReader(body))
-	if err != nil {
-		return snapshotAnswer{}, nil, err
+func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requestID string, timeout time.Duration, deadline time.Time) (snapshotAnswer, *snapshotRefusal, error) {
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
-	req.Header.Set("Content-Type", "application/json")
+	body, _ := json.Marshal(map[string]any{"volumeID": volume, "name": name, "requestID": requestID, "consistency": "crash", "labels": map[string]string{backupLabel: backupTag(requestID)}})
 	client := *env.HTTP
 	client.Timeout = timeout + 5*time.Second
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	unknown := func(why string) (snapshotAnswer, *snapshotRefusal, error) {
 		return snapshotAnswer{}, nil, fmt.Errorf("the snapshot's outcome is unknown (%s)", why)
 	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, "http://"+status+"/chunk/snapshot", bytes.NewReader(body))
+	if err != nil {
+		cancel()
+		return snapshotAnswer{}, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Prefer", "respond-async")
 	resp, err := client.Do(req)
 	if err != nil {
+		cancel()
 		return unknown(err.Error())
 	}
-	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	cancel()
 	if err != nil {
 		return unknown("answer unreadable: " + err.Error())
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode == http.StatusAccepted {
+		var adm snapshotOperationIdentity
+		if json.Unmarshal(b, &adm) != nil || adm.ID != requestID || adm.Target == "" || adm.Handle == "" || adm.Handle != resp.Header.Get("Location") {
+			return unknown("the admission answer does not identify this backup's operation")
+		}
+		if b, err = observeSnapshotOperation(ctx, env, client, status, adm, timeout); err != nil {
+			return unknown(err.Error())
+		}
+		var op struct {
+			State   string          `json:"state"`
+			Result  json.RawMessage `json:"result"`
+			Code    string          `json:"code"`
+			Message string          `json:"message"`
+		}
+		if json.Unmarshal(b, &op) != nil {
+			return unknown("operation answer unreadable")
+		}
+		switch op.State {
+		case "succeeded":
+			b = op.Result
+		case "refused":
+			return snapshotAnswer{}, &snapshotRefusal{Code: op.Code, Message: op.Message}, nil
+		default:
+			return unknown("the snapshot operation " + op.State + "; run the same command to resume it")
+		}
+	} else if resp.StatusCode == http.StatusOK {
+		// A holder without snapshot operations predates this release: the
+		// asynchronous operation replaced its synchronous answer.
+		return unknown("the holder answered without a snapshot operation; upgrade it to this release, then run the same command")
+	} else {
 		var eb struct{ Code, Message string }
 		if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" {
 			return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
@@ -173,6 +224,85 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 		return snapshotAnswer{}, &snapshotRefusal{Code: "snapshot_name_taken", Message: fmt.Sprintf("%s already has a snapshot %s that this command did not take (its %s label is %q); choose another --name", volume, shQuote(name), backupLabel, got)}, nil
 	}
 	return a, nil, nil
+}
+
+// snapshotOperationIdentity names one admitted snapshot operation: its
+// request id, target incarnation and handle.
+type snapshotOperationIdentity struct {
+	ID     string `json:"operation_id"`
+	Target string `json:"target"`
+	Handle string `json:"handle"`
+}
+
+// matches reports whether a status answer is the admitted operation's: the
+// same request id, target and handle (which names its incarnation).
+func (o snapshotOperationIdentity) matches(adm snapshotOperationIdentity) bool {
+	return o.ID == adm.ID && o.Target == adm.Target && o.Handle == adm.Handle
+}
+
+// observeSnapshotOperation reads the snapshot operation at location until
+// it ends (succeeded, refused or stalled), each read bounded by timeout,
+// and returns its last answer. Interruption or the context's deadline ends
+// the wait with an error: the operation runs on, and the same command
+// resumes it.
+func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Client, status string, adm snapshotOperationIdentity, timeout time.Duration) ([]byte, error) {
+	location := adm.Handle
+	if !strings.HasPrefix(location, "/") {
+		return nil, fmt.Errorf("the holder named no operation handle")
+	}
+	// Unreadable answers end the wait once none was read for this long; a
+	// progressing operation has no total bound.
+	silence := timeout + volumeCutSlack
+	lastRead := time.Now()
+	for {
+		if time.Since(lastRead) > silence {
+			return nil, fmt.Errorf("the snapshot operation could not be read for %s", silence)
+		}
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, "http://"+status+location, nil)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		var b []byte
+		if err == nil {
+			b, err = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if err == nil && resp.StatusCode != http.StatusOK {
+				var eb struct{ Code string }
+				if resp.StatusCode == http.StatusNotFound && json.Unmarshal(b, &eb) == nil && eb.Code == "operation_not_found" {
+					cancel()
+					return nil, fmt.Errorf("the holder no longer knows the snapshot operation")
+				}
+				err = fmt.Errorf("operation status http %d", resp.StatusCode)
+			}
+		}
+		cancel()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("the wait for the snapshot operation ended: %w", ctx.Err())
+		}
+		if err == nil {
+			var op struct {
+				snapshotOperationIdentity
+				State string `json:"state"`
+			}
+			if json.Unmarshal(b, &op) == nil {
+				lastRead = time.Now()
+				if !op.matches(adm) {
+					return nil, fmt.Errorf("the holder answered for another operation (%s)", op.ID)
+				}
+				if op.State != "accepted" && op.State != "running" {
+					return b, nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("the wait for the snapshot operation ended: %w", ctx.Err())
+		case <-time.After(env.Poll):
+		}
+	}
 }
 
 type restoreOpts struct {

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 )
 
@@ -418,6 +419,7 @@ type stopOpts struct {
 	Volume       string
 	Force, NoCut bool
 	Timeout      time.Duration
+	Deadline     time.Time // optional absolute bound on the cut (--deadline)
 }
 
 func parseVolumeStop(args []string, stderr io.Writer) (stopOpts, error) {
@@ -426,9 +428,17 @@ func parseVolumeStop(args []string, stderr io.Writer) (stopOpts, error) {
 	var o stopOpts
 	fs.BoolVar(&o.Force, "force", false, "stop although a guest is connected (it gets I/O errors), or although whether one is connected cannot be read")
 	fs.BoolVar(&o.NoCut, "no-cut", false, "stop without a cut (or although the cut failed): the recovery point in the object store does not move")
-	fs.DurationVar(&o.Timeout, "timeout", 2*time.Minute, "bound on the cut")
+	fs.DurationVar(&o.Timeout, "timeout", 2*time.Minute, "the cut's progress window: the stop waits while the cut progresses and gives up (outcome unknown) only after this long without progress")
+	deadline := fs.String("deadline", "", "optional absolute RFC3339 deadline: the only total bound on the cut")
 	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
 		return o, err
+	}
+	if *deadline != "" {
+		d, err := time.Parse(time.RFC3339Nano, *deadline)
+		if err != nil || d.IsZero() {
+			return o, errors.New("--deadline must be an absolute RFC3339 time")
+		}
+		o.Deadline = d
 	}
 	if fs.NArg() != 1 || !volumeNameRE.MatchString(fs.Arg(0)) {
 		fmt.Fprintln(stderr, volumeHelp())
@@ -522,7 +532,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		// The time printed is taken before the request: the cut's barrier is
 		// no earlier, so "writes after it" never claims a write the cut missed.
 		cutAt := env.Now()
-		res, err := volumeCut(ctx, env, status, o.Volume, o.Timeout)
+		res, err := volumeCut(ctx, env, status, o.Volume, o.Timeout, o.Deadline)
 		if err != nil {
 			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host; %s. "+
 				"A cut that timed out keeps what it uploaded: running the same command again continues from it. "+
@@ -556,55 +566,136 @@ func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdo
 // cutAnswer is the part of POST /chunk/cut's success body volume stop checks.
 type cutAnswer struct {
 	VolumeID string  `json:"volumeID"`
+	CutID    string  `json:"cutID"`
 	CutLSN   *uint64 `json:"cutLSN"`  // required (0 is a legitimate empty volume's)
 	HeadGen  *uint64 `json:"headGen"` // required
 }
 
-// volumeCut is POST /chunk/cut, one request bounded by timeout. Only a
+// volumeCutSlack is added to the stop's cut window before silence is an
+// unknown outcome (a test shortens it).
+var volumeCutSlack = 5 * time.Second
+
+// volumeCut is the stop's observed manual cut (CutTime r7): one POST; an
+// answer within the window is the cut's, otherwise the cut's
+// handle is read by its id until it ends. Only a rise of its sequence renews
+// the wait: no rise for timeout plus slack, or the deadline passed, is an
+// unknown outcome, as is a holder that no longer knows the id. Only a
 // complete success answer for this volume is a cut; a refusal is an error,
-// and anything else (no answer, a timeout, an unreadable or foreign answer,
-// outcome_unknown) is an unknown outcome: the cut may have published.
-func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration) (cutAnswer, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	body, _ := json.Marshal(map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()})
+// and anything else is an unknown outcome: the cut may have published.
+func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration, deadline time.Time) (cutAnswer, error) {
+	slack := volumeCutSlack
+	payload := map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()}
+	if !deadline.IsZero() {
+		payload["deadlineNs"] = deadline.UnixNano()
+	}
+	body, _ := json.Marshal(payload)
 	unknown := func(why string) (cutAnswer, error) {
 		return cutAnswer{}, fmt.Errorf("the cut's outcome is unknown (%s): it may have published", why)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/cut", bytes.NewReader(body))
-	if err != nil {
-		return cutAnswer{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
 	client := *env.HTTP
-	client.Timeout = timeout + 5*time.Second
-	resp, err := client.Do(req)
-	if err != nil {
-		return unknown(err.Error())
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return unknown("answer unreadable: " + err.Error())
-	}
-	if resp.StatusCode != http.StatusOK {
-		var eb struct{ Code, Message string }
-		if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" {
-			return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
+	client.Timeout = timeout + slack
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	id, seen, last := "", uint64(0), time.Now()
+	for {
+		until := last.Add(timeout + slack)
+		if !deadline.IsZero() && deadline.Before(until) {
+			until = deadline
 		}
-		return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
+		if !time.Now().Before(until) {
+			return unknown("no progress within the window, or the deadline passed; cut id " + id)
+		}
+		method, url := http.MethodPost, "http://"+status+"/chunk/cut"
+		var reqBody io.Reader = bytes.NewReader(body)
+		if id != "" {
+			method, url, reqBody = http.MethodGet, url+"?volumeID="+volume+"&cutID="+id, nil
+		}
+		rctx, cancel := context.WithDeadline(ctx, until)
+		req, err := http.NewRequestWithContext(rctx, method, url, reqBody)
+		if err != nil {
+			cancel()
+			return cutAnswer{}, err
+		}
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			if id == "" {
+				return unknown(err.Error())
+			}
+			time.Sleep(min(env.Poll, time.Until(until)))
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		cancel()
+		if err != nil {
+			return unknown("answer unreadable: " + err.Error())
+		}
+		// Every answer speaks this CLI's integer cut API version (this
+		// CLI's or the one before). Only the first answer may lack it, as a
+		// synchronous 200 without a cut id from an older holder.
+		var proto struct {
+			Version json.RawMessage `json:"apiVersion"`
+		}
+		if json.Unmarshal(b, &proto) != nil {
+			return unknown("answer is not a cut answer")
+		}
+		legacy := len(proto.Version) == 0
+		if legacy && (id != "" || resp.StatusCode != http.StatusOK) {
+			return unknown("answer carries no cut API version")
+		}
+		if !legacy {
+			var v int
+			if strings.TrimSpace(string(proto.Version)) == "null" || json.Unmarshal(proto.Version, &v) != nil || v < max(0, chunkstore.CutAPIVersion-1) || v > chunkstore.CutAPIVersion {
+				return unknown("unsupported or invalid cut API version")
+			}
+		}
+		if resp.StatusCode == http.StatusAccepted {
+			var p struct {
+				Code     string `json:"code"`
+				CutID    string `json:"cutID"`
+				Sequence uint64 `json:"sequence"`
+			}
+			if json.Unmarshal(b, &p) != nil || p.Code != "in_progress" || p.CutID == "" || (id != "" && p.CutID != id) {
+				return unknown("progress answer not this cut's")
+			}
+			id = p.CutID
+			if p.Sequence > seen {
+				seen, last = p.Sequence, time.Now()
+			}
+			time.Sleep(min(env.Poll, max(0, time.Until(until))))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			var eb struct {
+				Code, Message string
+				CutID         string `json:"cutID"`
+			}
+			if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" || eb.Code == "unknown_cut_id" || (id != "" && eb.CutID != id) {
+				return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
+			}
+			return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
+		}
+		var a cutAnswer
+		if err := json.Unmarshal(b, &a); err != nil {
+			return unknown("answer not a cut: " + err.Error())
+		}
+		if a.VolumeID != volume {
+			return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
+		}
+		if id != "" && a.CutID != id {
+			return unknown(fmt.Sprintf("answer is cut %q, not this stop's %q", a.CutID, id))
+		}
+		if legacy && a.CutID != "" {
+			return unknown("an unversioned answer names a cut handle")
+		}
+		if a.CutLSN == nil || a.HeadGen == nil {
+			return unknown("answer lacks cutLSN or headGen")
+		}
+		return a, nil
 	}
-	var a cutAnswer
-	if err := json.Unmarshal(b, &a); err != nil {
-		return unknown("answer not a cut: " + err.Error())
-	}
-	if a.VolumeID != volume {
-		return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
-	}
-	if a.CutLSN == nil || a.HeadGen == nil {
-		return unknown("answer lacks cutLSN or headGen")
-	}
-	return a, nil
 }
 
 // lastConfirmedCut says when the holder last confirmed a cut (in its

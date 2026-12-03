@@ -1086,6 +1086,8 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			continue
 		}
 		cutCtx, cancel := p.chunkCutContext(ctx)
+		// A scheduled cut: a plain detach may preempt it (CutTime r7).
+		cutCtx = storage.WithScheduledCut(cutCtx)
 		if taker != nil && ticket == nil {
 			dueAt := s.lastSuccess.Add(pol.interval)
 			if !s.firstDue.IsZero() {
@@ -2022,6 +2024,11 @@ func (p *DurableProvider) retryUnknownDetach(volumeID string, h *volHandle, laye
 				how, _, err = layer.SettleDetach(ctx)
 			}
 			cancel()
+			// A completed read-back of this holder's HEAD is one step; a foreign
+			// HEAD (fenced) is terminal and renews nothing (CutTime r8c).
+			if err == nil && how != storage.DetachFenced {
+				h.readBacks.Add(1)
+			}
 			switch {
 			case err == nil && how == storage.DetachApplied:
 				log.Printf("durable: unknown stop of volume=%s resolved: detached", volumeID)

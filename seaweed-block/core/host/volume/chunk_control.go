@@ -36,7 +36,6 @@ type ChunkControl interface {
 	// Cut takes one quiesced cut; with minLSN > 0 it fails unless the cut
 	// reaches minLSN (MakeRemoteDurable's contract).
 	Cut(ctx context.Context, volumeID string, minLSN uint64) (ChunkCutResponse, error)
-	Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error)
 	ListSnapshots(ctx context.Context, volumeID string, opts chunkstore.ListOptions) ([]chunkstore.SnapshotInfo, string, error)
 	DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error)
 	Detach(ctx context.Context, volumeID string) (ChunkDetachResponse, error)
@@ -195,20 +194,6 @@ type ChunkDetachResponse struct {
 	HeadGen        uint64                 `json:"headGen"`
 	HeadEpoch      uint64                 `json:"headEpoch"`
 	LastWrittenLSN uint64                 `json:"lastWrittenLSN"`
-}
-
-// snapshotBody is POST /chunk/snapshot's success body, exactly §3.2's fields.
-type snapshotBody struct {
-	VolumeID      string            `json:"volumeID"`
-	Name          string            `json:"name"`
-	HeadGen       uint64            `json:"headGen"`
-	HeadEpoch     uint64            `json:"headEpoch"`
-	CutLSN        uint64            `json:"cutLSN"`
-	CreatedNs     int64             `json:"createdNs"`
-	ManifestBytes *uint64           `json:"manifestBytes"` // null: unknown
-	Consistency   string            `json:"consistency"`
-	Labels        map[string]string `json:"labels"`
-	Replayed      bool              `json:"replayed"`
 }
 
 type chunkFrozenRefusalBody struct {
@@ -657,29 +642,27 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 	if ctl == nil {
 		return
 	}
+	// A snapshot is an operation: the client asks for it with Prefer:
+	// respond-async and reads its handle. The synchronous snapshot answer
+	// and its in-flight replay are gone.
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "a snapshot is an operation: send Prefer: respond-async and read its handle")
+		return
+	}
+	async, ok := ctl.(snapshotOperationExecutor)
+	if !ok {
+		writeChunkErr(w, http.StatusConflict, "snapshot_operations_unsupported", false, "snapshot operations unsupported")
+		return
+	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
-		if async, ok := ctl.(snapshotOperationExecutor); ok {
-			op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
-			if err != nil {
-				writeChunkFailure(w, err)
-				return
-			}
-			w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
-			writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
-			return
-		}
-	}
-	info, err := ctl.Snapshot(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID,
-		Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
+	op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
 	if err != nil {
 		writeChunkFailure(w, err)
 		return
 	}
-	writeChunkJSON(w, http.StatusOK, snapshotBody{VolumeID: info.VolumeID, Name: info.Name, HeadGen: info.HeadGen,
-		HeadEpoch: info.HeadEpoch, CutLSN: info.CutLSN, CreatedNs: info.CreatedNs,
-		ManifestBytes: info.ManifestBytes, Consistency: info.Consistency, Labels: info.Labels, Replayed: info.Replayed})
+	w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
+	writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
 }
 
 func (s *StatusServer) handleChunkSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -775,6 +758,9 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		Frozen            bool   `json:"frozen,omitempty"`
 		FreezeStartedAtNs int64  `json:"freezeStartedAtNs,omitempty"`
 		AllowOverBudget   bool   `json:"allowOverBudget,omitempty"`
+		// A plain detach answers within timeoutMs, else in_progress with its
+		// handle's id to poll at /chunk/cut?cutID= (CutTime r7).
+		DeadlineNs *int64 `json:"deadlineNs,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -788,16 +774,52 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach requires positive timeoutMs")
 		return
 	}
+	if req.Plain && req.TimeoutMs > int64(((1<<63-1)-int64(manualCutObservationSlack))/int64(time.Millisecond)) {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach window is too large")
+		return
+	}
+	if req.Plain {
+		// A plain detach runs on a cut handle: its answers speak the
+		// versioned cut API, as its polls on /chunk/cut do.
+		w = cutAPIResponseWriter{w}
+	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
 		return
 	}
-	ctx, cancel := chunkContext(r, req.TimeoutMs)
-	if req.Plain { // M5 PlainStop -> Quiesce: offline work is bounded by its caller.
-		cancel()
-		const maxTimeoutMs = int64((1<<63 - 1) / time.Millisecond)
-		ctx, cancel = context.WithTimeout(r.Context(), time.Duration(min(req.TimeoutMs, maxTimeoutMs))*time.Millisecond)
+	if executor, ok := ctl.(*chunkControl); ok && req.Plain {
+		var deadline time.Time
+		if req.DeadlineNs != nil {
+			deadline = time.Unix(0, *req.DeadlineNs)
+			if !time.Now().Before(deadline) {
+				writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "detach deadline has expired")
+				return
+			}
+		}
+		window := time.Duration(req.TimeoutMs) * time.Millisecond
+		h, err := executor.startPlainDetach(req.VolumeID, window, deadline)
+		if err != nil {
+			writeChunkFailure(w, err)
+			return
+		}
+		timer := time.NewTimer(window)
+		defer timer.Stop()
+		select {
+		case <-h.done:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+		executor.writeManualCut(w, h)
+		return
 	}
+	if req.Plain {
+		// The plain detach handle (startPlainDetach) replaced the one-request
+		// plain detach; a control without handles cannot run it.
+		writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
+		return
+	}
+	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
 	var res ChunkDetachResponse
 	var err error
@@ -807,15 +829,6 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		// answering this typed refusal rather than an unknown-field 400.
 		writeChunkErr(w, http.StatusConflict, "frozen_detach_unsupported", false, "frozen detach is not supported in this release; stop the guest and send a plain detach")
 		return
-	} else if req.Plain {
-		plain, ok := ctl.(interface {
-			DetachPlain(context.Context, string) (ChunkDetachResponse, error)
-		})
-		if !ok {
-			writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
-			return
-		}
-		res, err = plain.DetachPlain(ctx, req.VolumeID)
 	} else {
 		res, err = ctl.Detach(ctx, req.VolumeID)
 	}
@@ -885,41 +898,6 @@ func (c *chunkControl) Cut(ctx context.Context, volumeID string, minLSN uint64) 
 
 // Snapshot belongs to the data path: its commit names the snapshot in HEAD.
 // The control never records a second catalog entry after an ordinary cut.
-func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
-	c.opMu.Lock()
-	if c.opClosed {
-		c.opMu.Unlock()
-		return chunkstore.SnapshotInfo{}, storage.ErrChunkLayerClosed
-	}
-	_, duplicate := c.opJobs[req.RequestID]
-	duplicate = duplicate && req.RequestID != ""
-	if !duplicate && req.RequestID != "" {
-		if len(c.opJobs)+c.opAdmissions >= snapshotOperationQueueLimit {
-			c.opMu.Unlock()
-			return chunkstore.SnapshotInfo{}, &chunkstore.CatalogError{Code: "operation_capacity", Message: "snapshot operation queue is full; retry the same request ID", Retryable: true}
-		}
-		c.opJobs[req.RequestID] = struct{}{}
-	}
-	c.opAdmissions++
-	c.opMu.Unlock()
-	ctx, cancel := context.WithCancel(ctx)
-	stopRoot := context.AfterFunc(c.opCtx, cancel)
-	defer func() {
-		stopRoot()
-		cancel()
-		c.opMu.Lock()
-		if !duplicate && req.RequestID != "" {
-			delete(c.opJobs, req.RequestID)
-		}
-		c.opAdmissions--
-		c.maybeJoinSnapshotOperationsLocked()
-		c.opMu.Unlock()
-	}()
-	if duplicate {
-		return c.snapshotOperationInFlight(ctx, volumeID, req)
-	}
-	return c.snapshotOperationAttempt(ctx, volumeID, req, nil)
-}
 func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID string, req ChunkSnapshotRequest, expected *chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error) {
 	if _, err := c.catalogVolume(volumeID); err != nil {
 		return chunkstore.SnapshotInfo{}, err
@@ -999,6 +977,14 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 			}
 			if sn, named := h.Snapshots[req.Name]; named && (sn.Meta.Operation == nil || sn.Meta.Operation.Instance != op.Instance) {
 				op, err = store.AdvanceSnapshotOperation(ctx, op, "refused", nil, "snapshot_exists", chunkstore.SnapshotOperationFailure{Status: http.StatusConflict, Message: "snapshot name already belongs to another operation"})
+				if err != nil {
+					return chunkstore.SnapshotInfo{}, err
+				}
+			} else if !named && len(h.Snapshots) >= layout.MaxSnapshots {
+				// A HEAD already at the limit refuses a new name before any
+				// provider work; a provider error after execution stays
+				// resumable (stalled), never terminal.
+				op, err = store.AdvanceSnapshotOperation(ctx, op, "refused", nil, "snapshot_limit", chunkstore.SnapshotOperationFailure{Status: http.StatusConflict, Message: fmt.Sprintf("at most %d snapshots per volume; delete a snapshot, or let retention prune", layout.MaxSnapshots)})
 				if err != nil {
 					return chunkstore.SnapshotInfo{}, err
 				}

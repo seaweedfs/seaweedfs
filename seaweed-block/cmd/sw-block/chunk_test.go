@@ -23,15 +23,29 @@ type chunkRoute struct {
 func chunkServer(t *testing.T, status int, reply string) (*httptest.Server, *[]chunkRoute) {
 	t.Helper()
 	var got []chunkRoute
+	results := map[string]string{} // snapshot request id -> its operation's result
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		var m map[string]any
 		_ = json.Unmarshal(b, &m)
+		if id := r.URL.Query().Get("request_id"); r.Method == http.MethodGet && r.URL.Path == "/chunk/operations" && results[id] != "" {
+			_, _ = io.WriteString(w, `{"operation_id":"`+id+`","state":"succeeded","result":`+results[id]+`}`)
+			return
+		}
 		if r.Method != http.MethodPost {
 			t.Errorf("%s %s: want POST", r.Method, r.URL.Path)
 		}
 		got = append(got, chunkRoute{path: r.URL.Path, body: m})
 		w.Header().Set("Content-Type", "application/json")
+		// A snapshot is an operation: its success answer is the operation's
+		// result, read from the handle after the admission.
+		if id, _ := m["requestID"].(string); status == http.StatusOK && r.Header.Get("Prefer") == "respond-async" {
+			results[id] = reply
+			w.Header().Set("Location", "/chunk/operations?request_id="+id)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"operation_id":"`+id+`","state":"accepted"}`)
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, reply)
 	}))

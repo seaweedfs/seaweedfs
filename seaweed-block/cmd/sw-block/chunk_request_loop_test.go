@@ -29,15 +29,32 @@ type scripted struct {
 	replies []scriptedReply
 	hold    time.Duration
 	status  func(n int, volume string) (int, string, time.Duration)
+	// sync answers a 200 reply as it is even to an asynchronous snapshot
+	// request (a holder older than this release). Otherwise such a reply is
+	// the snapshot operation's result: admitted (202), then read succeeded.
+	sync bool
 
 	mu    sync.Mutex
 	posts []postRecord
 	gets  int
+	ops   map[string]string // request id -> the operation's result
 }
 
 func (s *scripted) start(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/chunk/operations" {
+			id := r.URL.Query().Get("request_id")
+			s.mu.Lock()
+			result, ok := s.ops[id]
+			s.mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, `{"operation_id":"`+id+`","state":"succeeded","result":`+result+`}`)
+			return
+		}
 		if r.Method != http.MethodPost {
 			s.mu.Lock()
 			n := s.gets
@@ -74,6 +91,18 @@ func (s *scripted) start(t *testing.T) *httptest.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if id, _ := m["requestID"].(string); rep.status == http.StatusOK && !s.sync && r.Header.Get("Prefer") == "respond-async" {
+			s.mu.Lock()
+			if s.ops == nil {
+				s.ops = map[string]string{}
+			}
+			s.ops[id] = rep.body
+			s.mu.Unlock()
+			w.Header().Set("Location", "/chunk/operations?request_id="+id)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"operation_id":"`+id+`","state":"accepted"}`)
+			return
+		}
 		w.WriteHeader(rep.status)
 		_, _ = io.WriteString(w, rep.body)
 	}))
@@ -343,8 +372,9 @@ func TestChunkLoopReportsTheHolderProgressSinceTheFirstRequest(t *testing.T) {
 }
 
 // A cut with an unidentified admission outcome must not start a second cut.
-// Plain detach retains its retry loop; the sealed generation is printed once.
-func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
+// A plain detach runs on a handle too: a refused admission is reported as it
+// is, without a second POST; a sealed answer prints its generation once.
+func TestChunkCutUnknownAndPlainDetachRefusalAreNotReposted(t *testing.T) {
 	shortLoop(t, 200*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
 	s := &scripted{replies: []scriptedReply{{503, cutUnknown}, {200, `{"volumeID":"v1","cutLSN":9}`}}}
 	srv := s.start(t)
@@ -358,11 +388,19 @@ func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
 	if strings.Contains(errs, "stopped guest I/O") {
 		t.Fatalf("cut stderr %q: an outcome_unknown cut does not stop guest I/O", errs)
 	}
-	s2 := &scripted{replies: []scriptedReply{{503, timedOut}, {200, sealed}}}
+	// A plain detach's answers speak the versioned cut API.
+	versioned := func(body string) string { return `{"apiVersion":1,` + body[1:] }
+	s2 := &scripted{replies: []scriptedReply{{503, versioned(timedOut)}, {200, versioned(sealed)}}}
 	srv2 := s2.start(t)
 	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv2.URL, "--timeout", "5s")
-	if code != 0 || out != sealed || len(s2.recorded()) != 2 {
-		t.Fatalf("plain detach: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s2.recorded()))
+	if code != chunkExitFailed || out != versioned(timedOut) || len(s2.recorded()) != 1 {
+		t.Fatalf("refused plain detach: exit %d stdout %q stderr %q, %d requests, want the refusal and one request", code, out, errs, len(s2.recorded()))
+	}
+	s3 := &scripted{replies: []scriptedReply{{200, versioned(sealed)}}}
+	srv3 := s3.start(t)
+	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv3.URL, "--timeout", "5s")
+	if code != 0 || out != versioned(sealed) || len(s3.recorded()) != 1 {
+		t.Fatalf("plain detach: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s3.recorded()))
 	}
 	if n := strings.Count(errs, "sealed HEAD generation: 5"); n != 1 {
 		t.Fatalf("stderr %q: the sealed generation is printed %d times, want once", errs, n)
@@ -387,7 +425,10 @@ func TestChunkDetachOutcomeUnknownSettles(t *testing.T) {
 		{"fenced", []scriptedReply{{503, detachUnknown}, {409, detachFenced}}, chunkExitFailed, detachFenced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, plain := range []bool{false, true} {
+			// A non-plain detach still settles by repeating the request. An observed
+			// plain detach is never re-posted: a handle the holder ends outcome_unknown
+			// is reported unknown.
+			for _, plain := range []bool{false} {
 				s := &scripted{replies: tc.replies}
 				srv := s.start(t)
 				args := []string{"detach", "--volume", "v1", "--status-addr", srv.URL, "--timeout", "5s"}
@@ -455,5 +496,18 @@ func TestChunkDetachTimeoutHelpNamesTheGuestStop(t *testing.T) {
 	_, _, errs := runChunk("detach", "-h")
 	if !strings.Contains(errs, "a long --timeout can mean a guest stop that long") {
 		t.Fatalf("detach help %q", errs)
+	}
+}
+
+// A holder that answers a snapshot synchronously, without an operation, is
+// older than this release: the command ends unknown (exit 3) naming the
+// upgrade, and relays no snapshot.
+func TestChunkSnapshotSynchronousHolderIsUnsupported(t *testing.T) {
+	shortLoop(t, 200*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
+	s := &scripted{replies: []scriptedReply{{200, published}}, sync: true}
+	srv := s.start(t)
+	code, out, errs := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "5s")
+	if code != chunkExitUnknown || strings.Contains(out, `"cutLSN"`) || !strings.Contains(out, "upgrade it") {
+		t.Fatalf("exit %d stdout %q stderr %q: want unknown naming the upgrade", code, out, errs)
 	}
 }

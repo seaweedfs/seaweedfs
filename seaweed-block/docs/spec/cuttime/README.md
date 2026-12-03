@@ -2,9 +2,10 @@
 
 The supplied r8c refinement makes foreign-HEAD settlement terminal (NoRetryAfterFence)
 and separates inherited recovery from the current invocation's result (OwnResult).
-Its exhaustive BFS verdicts are preserved in `recorded-r8c/RESULT.txt`: 46/46,
+Its exhaustive BFS verdicts are summarized in `verdicts.txt`: 46/46,
 four safe configurations, all expected mutant violations and witnesses, no bound.
-No new local model run is claimed. The earlier r8b evidence remains recorded.
+No new local model run is claimed. Raw model-checker outputs are not kept; earlier
+rounds' verdicts are superseded by these.
 
 Projection: `captureManualCut` settles an inherited proposal before calling
 `captureInvocationLocked` for its own barrier. Each proposal records its creating
@@ -39,7 +40,7 @@ is immediate `cut_busy` with reason `handles_full`, with no eviction. Scheduled
 cuts have no polling handles. The capacity number is a projection bound;
 retention and lost-answer behavior are modeled by Retire and ReplyLost.
 
-`recorded-r6` preserves the supplied 30/30 exhaustive results, no bound verdict.
+The supplied r6 results were 30/30 exhaustive, no bound verdict (superseded by r8c).
 Safe configurations explored 18,019, 43,899 and 30,139 states. All 18 mutants
 violated their intended invariants; all nine witnesses were reached. These are
 supplied results, not a new implementation-side model run. Only provenance

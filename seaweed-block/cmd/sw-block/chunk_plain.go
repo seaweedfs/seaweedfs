@@ -12,9 +12,11 @@ import (
 
 // M5 PlainStop -> Quiesce, INV-CUT-PLAIN-DETACH-001. Keep stdout JSON
 // unchanged; the separate human readout identifies the seal to the operator.
-func chunkPlainDetachPost(addr, volume string, timeout time.Duration, body map[string]any, stdout, stderr io.Writer) int {
+func chunkPlainDetachPost(addr, volume string, timeout time.Duration, deadline time.Time, body map[string]any, stdout, stderr io.Writer) int {
 	var out bytes.Buffer
-	code := chunkPostLoop("detach", addr, "/chunk/detach", timeout, body, &out, stderr)
+	// CutTime r7: one admission, then the detach's handle is polled; only its
+	// sequence rises renew the wait, and --deadline is the only total bound.
+	code := chunkObserveHandle("detach", "/chunk/detach", addr, timeout, deadline, body, &out, stderr)
 	if code != ops.VolumeStatusExitOK {
 		if err := writeAll(stdout, out.Bytes()); err != nil {
 			fmt.Fprintf(stderr, "sw-block ops chunk detach: write result: %v\n", err)

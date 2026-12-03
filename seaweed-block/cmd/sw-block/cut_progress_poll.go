@@ -22,8 +22,16 @@ const chunkExitCutBusy = 4
 // Only this cut's completed-step sequence renews observation.
 // A chosen deadline remains absolute across every request.
 func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body map[string]any, stdout, stderr io.Writer) int {
+	return chunkObserveHandle("cut", "/chunk/cut", addr, window, deadline, body, stdout, stderr)
+}
+
+// chunkObserveHandle admits an observed operation at route (a cut, or a
+// plain detach, CutTime r7) once, then reads its status by the handle's id
+// on the shared /chunk/cut status route. Only this handle's sequence rises
+// renew observation; a chosen deadline stays absolute.
+func chunkObserveHandle(name, route, addr string, window time.Duration, deadline time.Time, body map[string]any, stdout, stderr io.Writer) int {
 	if window < time.Millisecond || window > time.Duration(1<<63-1)-cutObservationSlack {
-		return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--timeout must be at least 1ms and leave room for observation slack", false)
+		return chunkFail(name, stdout, stderr, 2, codeBadRequestCLI, "--timeout must be at least 1ms and leave room for observation slack", false)
 	}
 	body["timeoutMs"] = window.Milliseconds()
 	if !deadline.IsZero() {
@@ -31,7 +39,7 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, err.Error(), false)
+		return chunkFail(name, stdout, stderr, 2, codeBadRequestCLI, err.Error(), false)
 	}
 	if !strings.Contains(addr, "://") {
 		addr = "http://" + addr
@@ -46,9 +54,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	unknown := func(why string) int {
 		if id != "" {
-			why += "; cut id " + id
+			why += "; id " + id
 		}
-		return chunkFail("cut", stdout, stderr, chunkExitUnknown, "outcome_unknown", why, true)
+		return chunkFail(name, stdout, stderr, chunkExitUnknown, "outcome_unknown", why, true)
 	}
 	for {
 		until := last.Add(bound)
@@ -56,20 +64,20 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 			until = deadline
 		}
 		if !time.Now().Before(until) {
-			return unknown("cut observation window or explicit deadline expired")
+			return unknown(name + " observation window or explicit deadline expired")
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), until)
-		method, endpoint := http.MethodPost, strings.TrimRight(addr, "/")+"/chunk/cut"
+		method, endpoint := http.MethodPost, strings.TrimRight(addr, "/")+route
 		var requestBody io.Reader = bytes.NewReader(payload)
 		if id != "" {
 			method = http.MethodGet
-			endpoint += "?" + url.Values{"volumeID": {fmt.Sprint(body["volumeID"])}, "cutID": {id}}.Encode()
+			endpoint = strings.TrimRight(addr, "/") + "/chunk/cut?" + url.Values{"volumeID": {fmt.Sprint(body["volumeID"])}, "cutID": {id}}.Encode()
 			requestBody = nil
 		}
 		req, err := http.NewRequestWithContext(ctx, method, endpoint, requestBody)
 		if err != nil {
 			cancel()
-			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, err.Error(), false)
+			return chunkFail(name, stdout, stderr, 2, codeBadRequestCLI, err.Error(), false)
 		}
 		if method == http.MethodPost {
 			req.Header.Set("Content-Type", "application/json")
@@ -78,7 +86,7 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 		var raw []byte
 		if err != nil && id == "" {
 			cancel()
-			return unknown("cut admission answer was not received; no second cut was started")
+			return unknown(name + " admission answer was not received (" + err.Error() + "); no second one was started")
 		}
 		if err == nil {
 			raw, err = io.ReadAll(io.LimitReader(resp.Body, chunkResponseLimit+1))
@@ -90,7 +98,7 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 		cancel()
 		// Late sequence rises cannot revive silence already exhausted.
 		if !time.Now().Before(until) {
-			return unknown("cut observation window or explicit deadline expired")
+			return unknown(name + " observation window or explicit deadline expired")
 		}
 		if err == nil {
 			var protocol struct {
@@ -121,9 +129,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 					CutLSN   *uint64 `json:"cutLSN"`
 					HeadGen  *uint64 `json:"headGen"`
 				}
-				if json.Unmarshal(raw, &result) == nil && (id == "" || result.CutID == id) && result.VolumeID == body["volumeID"] && result.CutLSN != nil && result.HeadGen != nil && (!legacy || result.CutID == "") {
+				if json.Unmarshal(raw, &result) == nil && (id == "" || result.CutID == id) && result.VolumeID == body["volumeID"] && (result.CutLSN != nil || name == "detach") && result.HeadGen != nil && (!legacy || result.CutID == "") {
 					if err := writeAll(stdout, raw); err != nil {
-						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
+						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
 						return chunkExitFailed
 					}
 					return 0
@@ -143,27 +151,34 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 				if resp.StatusCode == http.StatusAccepted && answer.Code == "in_progress" {
 					if id == "" && answer.ID != "" {
 						id = answer.ID
-						fmt.Fprintf(stderr, "sw-block ops chunk cut: cut id %s\n", id)
+						fmt.Fprintf(stderr, "sw-block ops chunk "+name+": id %s\n", id)
 					}
 					if answer.ID == id && answer.Sequence > seen {
 						seen = answer.Sequence
 						last = time.Now()
 					}
 				} else if id == "" && answer.Code == "cut_busy" {
-					fmt.Fprintf(stderr, "sw-block ops chunk cut: %s: %s\n", answer.Code, answer.Message)
+					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
 					if err := writeAll(stdout, raw); err != nil {
-						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
+						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
 						return chunkExitFailed
 					}
 					return chunkExitCutBusy
-				} else if answer.Code == "unknown_cut_id" && answer.ID == id && id != "" {
-					return unknown("holder no longer knows this cut id")
-				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
-					return unknown("cut publication settlement exhausted its progress window")
-				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
-					fmt.Fprintf(stderr, "sw-block ops chunk cut: %s: %s\n", answer.Code, answer.Message)
+				} else if id == "" && name == "detach" && resp.StatusCode != http.StatusAccepted && answer.ID == "" {
+					// A plain detach refused at admission started nothing: report the
+					// typed refusal as it is (the detach keeps its existing failure answer).
 					if err := writeAll(stdout, raw); err != nil {
-						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
+						return chunkExitFailed
+					}
+					return chunkExitFailed
+				} else if answer.Code == "unknown_cut_id" && answer.ID == id && id != "" {
+					return unknown("holder no longer knows this id")
+				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
+					return unknown(name + " publication settlement exhausted its progress window")
+				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
+					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
+					if err := writeAll(stdout, raw); err != nil {
+						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
 						return chunkExitFailed
 					}
 					return chunkExitFailed
@@ -172,9 +187,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 		}
 		if id == "" {
 			if err != nil {
-				return unknown("cut admission answer could not be read: " + err.Error())
+				return unknown(name + " admission answer could not be read: " + err.Error())
 			}
-			return unknown("cut admission answer did not identify its outcome")
+			return unknown(name + " admission answer did not identify its outcome")
 		}
 		// Prompt short polling keeps the observation gap within the modeled slack.
 		next := last.Add(bound)

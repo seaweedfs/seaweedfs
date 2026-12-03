@@ -182,12 +182,21 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 	// The chunk layer fills the cut statistics (§3.1), so the body carries them.
 	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "apiVersion", "cutID", "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
 
-	w = serve(t, s, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"s1","requestID":"r","labels":{"agent.step":"x"},"consistency":"app","expiresAtNs":9}`, "")
-	if w.Code != 200 || ctl.lastSnap.Name != "s1" || ctl.lastSnap.RequestID != "r" || ctl.lastSnap.Consistency != "app" || ctl.lastSnap.Labels["agent.step"] != "x" || ctl.lastSnap.ExpiresAtNs != 9 {
-		t.Fatalf("snapshot: %d %s %+v", w.Code, w.Body, ctl.lastSnap)
+	// A snapshot is an operation (its answer's fields: the snapshot
+	// operation tests): without Prefer: respond-async it is refused, and a
+	// control without operations refuses it as unsupported.
+	w = serve(t, s, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"s1","requestID":"r"}`, "")
+	if w.Code != http.StatusBadRequest || ctl.lastSnap.Name != "" {
+		t.Fatalf("synchronous snapshot: %d %s, want 400 and no call", w.Code, w.Body)
 	}
-	wantKeys(t, "snapshot", jsonKeys(t, w.Body.Bytes()), "volumeID", "name", "headGen", "headEpoch", "cutLSN", "createdNs",
-		"manifestBytes", "consistency", "labels", "replayed")
+	req := httptest.NewRequest(http.MethodPost, "/chunk/snapshot", strings.NewReader(`{"volumeID":"v1","name":"s1","requestID":"r"}`))
+	req.RemoteAddr = "127.0.0.1:5555"
+	req.Header.Set("Prefer", "respond-async")
+	w = httptest.NewRecorder()
+	s.chunkMux().ServeHTTP(w, req)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "snapshot_operations_unsupported") || ctl.lastSnap.Name != "" {
+		t.Fatalf("snapshot without operations: %d %s, want 409 snapshot_operations_unsupported", w.Code, w.Body)
+	}
 
 	w = serve(t, s, http.MethodGet, "/chunk/snapshots?volume=v1&prefix=a&startAfter=b&limit=7&includeDeleting=true", "", "")
 	if w.Code != 200 || ctl.lastOpts != (chunkstore.ListOptions{Prefix: "a", StartAfter: "b", Limit: 7, IncludeDeleting: true}) {

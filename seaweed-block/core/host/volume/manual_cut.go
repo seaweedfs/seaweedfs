@@ -14,12 +14,16 @@ const manualCutObservationSlack = 5 * time.Second
 
 type manualCutHandle struct {
 	id, volume string
-	ctx        context.Context
-	done       chan struct{}
-	ended      time.Time
-	retention  time.Duration
-	result     ChunkCutResponse
-	err        error
+	// kind is "" for a manual cut, handleKindDetach for an observed plain
+	// detach (one store, one status route; plain_detach_handle.go).
+	kind      string
+	ctx       context.Context
+	done      chan struct{}
+	ended     time.Time
+	retention time.Duration
+	result    ChunkCutResponse
+	detach    ChunkDetachResponse
+	err       error
 }
 type manualCutExecutor interface {
 	startManualCut(context.Context, string, uint64, time.Duration, time.Time) (*manualCutHandle, error)
@@ -52,9 +56,18 @@ func (c *chunkControl) startManualCut(admission context.Context, volume string, 
 		return nil, storage.ErrChunkLayerClosed
 	}
 	c.retireManualCutsLocked(time.Now())
-	if len(c.cuts) >= manualCutHandleLimit {
+	if c.handlesOfKindLocked("") >= manualCutHandleLimit {
 		c.opMu.Unlock()
 		return nil, &storage.CutBusyError{Reason: "handles_full"}
+	}
+	// Detach priority (CutTime r8d): while a stop's handle is live, a new
+	// manual cut is refused, retryably, naming the stop; the stop takes the
+	// capture lock next, and no stream of manual cuts can postpone it.
+	for _, d := range c.cuts {
+		if d.kind == handleKindDetach && d.ended.IsZero() {
+			c.opMu.Unlock()
+			return nil, &storage.CutBusyError{CutID: d.id, Reason: "detach_in_progress"}
+		}
 	}
 	if c.cuts == nil {
 		c.cuts = make(map[string]*manualCutHandle)
@@ -112,7 +125,7 @@ func (*manualCutUnsupported) Error() string {
 
 func (c *chunkControl) writeManualCut(w http.ResponseWriter, h *manualCutHandle) {
 	c.opMu.Lock()
-	result, err, ended, ctx := h.result, h.err, h.ended, h.ctx
+	result, detach, err, ended, ctx := h.result, h.detach, h.err, h.ended, h.ctx
 	c.opMu.Unlock()
 	if ended.IsZero() {
 		writeChunkJSON(w, http.StatusAccepted, struct {
@@ -125,6 +138,13 @@ func (c *chunkControl) writeManualCut(w http.ResponseWriter, h *manualCutHandle)
 	if err != nil {
 		status, code, retry := chunkErrorCode(err)
 		writeChunkJSON(w, status, chunkErrorBody{CutID: h.id, Code: code, Message: err.Error(), Retryable: retry})
+		return
+	}
+	if h.kind == handleKindDetach {
+		writeChunkJSON(w, http.StatusOK, struct {
+			ChunkDetachResponse
+			CutID string `json:"cutID"`
+		}{detach, h.id})
 		return
 	}
 	writeChunkJSON(w, http.StatusOK, result)
