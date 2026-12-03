@@ -101,11 +101,20 @@ func newStreamTestReaderCache(chunkCache chunk_cache.ChunkCache) *ReaderCache {
 	return rc
 }
 
-// in reports whether the stream is positioned in fileId's chunk.
-func (stream *chunkStream) in(fileId string) bool {
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	return stream.cacher != nil && stream.cacher.chunkFileId == fileId
+// waitForReads waits until n reads are registered on fileId's download.
+func waitForReads(t *testing.T, rc *ReaderCache, fileId string, n int32) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		rc.RLock()
+		cacher := rc.downloaders[fileId]
+		rc.RUnlock()
+		if cacher != nil && atomic.LoadInt32(&cacher.readers) >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d reads never registered on %s", n, fileId)
+		}
+	}
 }
 
 func isRetained(rc *ReaderCache, fileId string) bool {
@@ -922,6 +931,83 @@ func TestChunkReadAtBoundaryReadKeepsALaterReadsPosition(t *testing.T) {
 	}
 }
 
+// Each read on a reader moves a position of its own, so an overlapping read
+// can't release the chunk another read stops in, by finishing that chunk or by
+// leaving it for another one. The read that stops further into the file keeps
+// its chunk cached for the read that goes on from there.
+func TestChunkReadAtOverlappingReadsKeepTheirOwnPositions(t *testing.T) {
+	const chunkSize = 64 << 10
+	const base = 2 << 20
+	type read struct {
+		offset int64
+		size   int
+	}
+	tests := map[string]struct{ inFlight, overlapping read }{
+		"finishing the chunk":            {read{base + chunkSize + 32<<10, 32 << 10}, read{base + chunkSize, 16 << 10}},
+		"finishing it across a boundary": {read{base + 56<<10, 8<<10 + chunkSize}, read{base + chunkSize, 16 << 10}},
+		"leaving it":                     {read{base + chunkSize, 16 << 10}, read{base, 16 << 10}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rc := NewReaderCache(64, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+				return []string{"unused"}, nil
+			}, nil)
+			defer rc.destroy()
+			var mu sync.Mutex
+			fetches := map[string]int{}
+			var releaseOnce sync.Once
+			release := make(chan struct{})
+			defer releaseOnce.Do(func() { close(release) })
+			rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, fileId string, _ util_http.RefreshUrlsFunc) (int, error) {
+				mu.Lock()
+				fetches[fileId]++
+				mu.Unlock()
+				if fileId == "chunk1" {
+					<-release
+				}
+				return len(buffer), nil
+			}
+			reader := NewChunkReaderAtFromClient(context.Background(), rc, sequentialChunkViews(base, chunkSize, 3), base+3*chunkSize, 0)
+			defer reader.ReleaseStream()
+
+			done := make(chan error, 2)
+			start := func(r read) {
+				go func() {
+					_, err := reader.ReadAt(make([]byte, r.size), r.offset)
+					done <- err
+				}()
+			}
+			start(tc.inFlight)
+			waitForReads(t, rc, "chunk1", 1)
+			start(tc.overlapping)
+			pending := 2
+			if tc.overlapping.offset < base+chunkSize {
+				// it doesn't read chunk1, so it ends while the read in flight waits
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				pending--
+			} else {
+				waitForReads(t, rc, "chunk1", 2)
+			}
+			releaseOnce.Do(func() { close(release) })
+			for ; pending > 0; pending-- {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := reader.ReadAt(make([]byte, 16<<10), base+chunkSize+16<<10); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if fetches["chunk1"] != 1 {
+				t.Errorf("chunk1 fetched %d times, want 1", fetches["chunk1"])
+			}
+		})
+	}
+}
+
 // A read across a chunk boundary leaves the stream's chunk before it makes
 // room for the chunks it reads, as a read of one chunk does, so with pinned
 // chunks at the limit it doesn't evict another stream's chunk. It still reads
@@ -1067,9 +1153,9 @@ func TestChunkReadAtBoundaryReadDoesNotQueueTheChunkItLeaves(t *testing.T) {
 }
 
 // A read across a chunk boundary starts its other chunks while the chunk the
-// stream leaves still downloads, here for a concurrent read on the same reader,
-// even with more views of that chunk than chunks run at once, and it doesn't
-// start a goroutine for each of those views.
+// stream leaves still downloads, here for a read on the same reader that gave
+// up waiting for it, even with more views of that chunk than chunks run at
+// once, and it doesn't start a goroutine for each of those views.
 func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 	const chunkSize = 64 << 10
 	const base = 2 << 20
@@ -1101,20 +1187,16 @@ func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 	reader := NewChunkReaderAtFromClient(context.Background(), rc, chunkViewList(list...), base+2*chunkSize, 0)
 	defer reader.ReleaseStream()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	head := make(chan error, 1)
 	go func() {
-		_, err := reader.ReadAt(make([]byte, step/2), base)
+		_, _, err := reader.ReadAtWithTime(ctx, make([]byte, step/2), base)
 		head <- err
 	}()
-	for deadline := time.Now().Add(5 * time.Second); !reader.stream.in("chunk0"); time.Sleep(time.Millisecond) {
-		select {
-		case err := <-head:
-			t.Fatalf("the head read finished before the stream entered chunk0: %v", err)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the stream never entered chunk0")
-		}
+	waitForReads(t, rc, "chunk0", 1)
+	cancel()
+	if err := <-head; err != context.Canceled {
+		t.Fatalf("the head read: got %v, want context.Canceled", err)
 	}
 	before := runtime.NumGoroutine()
 	boundary := make(chan error, 1)
@@ -1131,10 +1213,8 @@ func TestChunkReadAtBoundaryReadDoesNotWaitForTheChunkItLeaves(t *testing.T) {
 		t.Error("chunk1 was not fetched while chunk0 was still downloading")
 	}
 	gateOnce.Do(func() { close(gate) })
-	for _, done := range []chan error{head, boundary} {
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+	if err := <-boundary; err != nil {
+		t.Fatal(err)
 	}
 }
 
