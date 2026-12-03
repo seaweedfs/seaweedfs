@@ -190,6 +190,31 @@ func TestRecursiveDeleteRespectsDisableChunkDeletion(t *testing.T) {
 	}
 }
 
+func TestRecursiveDeleteQueuesChunksOnlyAfterStoreDelete(t *testing.T) {
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, NewFilerRemoteStorage())
+	ctx := context.Background()
+	for _, entry := range []*Entry{
+		{FullPath: "/dir", Attr: Attr{Mode: os.ModeDir | 0755}},
+		{FullPath: "/dir/file", Attr: Attr{Mode: 0644}, Chunks: []*filer_pb.FileChunk{{FileId: "3,01637037d6"}}},
+	} {
+		require.NoError(t, f.CreateEntry(ctx, entry, nil, false, false, nil, true, 255))
+	}
+
+	store.deleteFolderErr = errors.New("store unavailable")
+	require.ErrorContains(t, f.DeleteEntryMetaAndData(ctx, "/dir", true, false, true, false, nil, time.Time{}), "store unavailable")
+	require.Zero(t, f.pendingDeletionCount(), "a failed store delete must not queue live chunks")
+	_, err := f.FindEntry(ctx, "/dir/file")
+	require.NoError(t, err)
+
+	// Retrying as a metadata-only delete must not reuse the failed batch.
+	store.deleteFolderErr = nil
+	require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/dir", true, false, false, false, nil, time.Time{}))
+	require.Zero(t, f.pendingDeletionCount(), "a metadata-only delete must not queue chunks")
+	_, err = f.FindEntry(ctx, "/dir/file")
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+}
+
 func TestDeleteEntryMetaAndData_IfNotModifiedAfterSubsecond(t *testing.T) {
 	store := newStubFilerStore()
 	f := newTestFiler(t, store, NewFilerRemoteStorage())

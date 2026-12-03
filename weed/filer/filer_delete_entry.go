@@ -241,16 +241,17 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						break
 					}
 					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
-					subChunksToDelete := &chunksToDelete
-					if shouldDeleteChunks && f.FilerConf.MatchStorageRule(string(sub.FullPath)).GetFsync() {
-						subChunksToDelete = &fsyncChunksToDelete
-					}
 					if len(sub.HardLinkId) != 0 {
 						// it goes now, the way a single delete takes it;
 						// DeleteFolderChildren below takes the other children
 						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks)
-					} else {
-						if shouldDeleteChunks {
+					} else if shouldDeleteChunks {
+						rule := f.FilerConf.MatchStorageRule(string(sub.FullPath))
+						if !rule.DisableChunkDeletion {
+							subChunksToDelete := &chunksToDelete
+							if rule.GetFsync() {
+								subChunksToDelete = &fsyncChunksToDelete
+							}
 							*subChunksToDelete = append(*subChunksToDelete, sub.GetChunks()...)
 						}
 					}
@@ -277,11 +278,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	}
 
 	f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, signatures)
-	if !f.FilerConf.MatchStorageRule(string(entry.FullPath)).DisableChunkDeletion {
-		// a child's own path decides fsync, as when it is deleted alone
-		f.doDeleteChunks(ctx, chunksToDelete, false)
-		f.doDeleteChunks(ctx, fsyncChunksToDelete, true)
-	}
+	// Each child's own path decides chunk protection and fsync, as when it is deleted alone.
+	f.doDeleteChunks(ctx, chunksToDelete, false)
+	f.doDeleteChunks(ctx, fsyncChunksToDelete, true)
 
 	return nil
 }
