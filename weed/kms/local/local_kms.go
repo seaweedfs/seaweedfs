@@ -740,6 +740,10 @@ func (p *LocalKMSProvider) CreateKey(description string, aliases []string) (*Loc
 
 // CreateKeyWithID creates a key with a specific keyID, refusing one that's already taken.
 func (p *LocalKMSProvider) CreateKeyWithID(keyID, description string) (*LocalKey, error) {
+	keyID, err := keyIDName("keyID", keyID)
+	if err != nil {
+		return nil, err
+	}
 	keyMaterial, err := randomKeyMaterial()
 	if err != nil {
 		return nil, err

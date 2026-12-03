@@ -409,3 +409,16 @@ func TestCreateKeyAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateKeyWithIDTakesAnARN(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{}`)).(*LocalKMSProvider)
+	arn := "arn:aws:kms:local:000000000000:key/customer-a"
+	if _, err := p.CreateKeyWithID(arn, "test"); err != nil {
+		t.Fatal(err)
+	}
+	for _, keyID := range []string{arn, "customer-a"} {
+		if got, err := p.GetKeyID(context.Background(), keyID); err != nil || got != "customer-a" {
+			t.Errorf("GetKeyID(%q) = %q, %v, want customer-a", keyID, got, err)
+		}
+	}
+}
