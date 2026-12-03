@@ -417,16 +417,20 @@ func (mc *MetaCache) DiscardDirectoryBuilds(resetFn func()) {
 // UpdateEntry stores a local write against the entry. versionTsNs is the
 // filer log position the write restates — a section refresh listed before it
 // must not roll the content back — or zero when no position describes it,
-// which marks the content unversioned.
+// which marks the content unversioned. When the store refuses the write, the
+// listing of the entry's directory is dropped (see dropListingOfRefusedUpdate).
 func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
-	defer mc.Unlock()
-	if err := mc.localStore.UpdateEntry(ctx, entry); err != nil {
-		return err
+	err := mc.localStore.UpdateEntry(ctx, entry)
+	if err == nil {
+		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 	}
-	mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(entry.FullPath)
+	}
+	return err
 }
 
 // UpdateEntryChecked is UpdateEntry gated under the cache lock: when the
@@ -435,17 +439,33 @@ func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versio
 // write is skipped instead of restoring old contents or a removed name.
 func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
-	defer mc.Unlock()
 	if mc.entryVersionBlocksLocked(ctx, entry.FullPath, versionTsNs, false) ||
 		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
+		mc.Unlock()
 		return nil
 	}
-	if err := mc.localStore.UpdateEntry(ctx, entry); err != nil {
-		return err
+	err := mc.localStore.UpdateEntry(ctx, entry)
+	if err == nil {
+		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 	}
-	mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(entry.FullPath)
+	}
+	return err
+}
+
+// dropListingOfRefusedUpdate answers an update the local store could not
+// take, as when the cache disk is full: the store still holds the entry as it
+// was, so the listing of its directory is dropped and read from the filer
+// again, as dropListingsOf does for an event. It runs after the cache lock is
+// released, like dropListingsOf.
+func (mc *MetaCache) dropListingOfRefusedUpdate(path util.FullPath) {
+	if mc.dropListingFn != nil {
+		dir, _ := path.DirAndName()
+		mc.dropListingFn(util.FullPath(dir))
+	}
 }
 
 // TouchDirMtimeCtime updates the mtime and ctime of a directory entry
