@@ -1401,7 +1401,7 @@ func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	// Remove from maps
 	delete(iam.nameToIdentity, name)
 	for _, cred := range identity.Credentials {
-		if iam.accessKeyIdent[cred.AccessKey] == identity {
+		if iam.accessKeyIdent[cred.AccessKey].belongsTo(identity) {
 			delete(iam.accessKeyIdent, cred.AccessKey)
 		}
 	}

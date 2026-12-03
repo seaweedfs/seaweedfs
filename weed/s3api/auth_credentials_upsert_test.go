@@ -524,4 +524,12 @@ func TestServiceAccountActionsLimitParent(t *testing.T) {
 	require.NoError(t, s3a.iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}, false, true))
 	_, _, found = s3a.iam.LookupByAccessKey("AKSERVICE")
 	assert.False(t, found)
+
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities:      []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{serviceAccount},
+	}))
+	s3a.iam.RemoveIdentity("parent")
+	_, _, found = s3a.iam.LookupByAccessKey("AKSERVICE")
+	assert.False(t, found)
 }
