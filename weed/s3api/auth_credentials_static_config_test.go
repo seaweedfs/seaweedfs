@@ -590,7 +590,7 @@ func TestIdentitiesFileKMSErrorsAreReported(t *testing.T) {
 	iam := &IdentityAccessManagement{}
 	for content, wantErr := range map[string]bool{
 		`{"identities":[]}`:                      false,
-		`not json`:                               false,
+		`not json`:                               true,
 		`{"kms":{"default_provider":true}}`:      true,
 		`{"kms":{"providers":"vault"}}`:          true,
 		`{"kms":{"default_provider":"missing"}}`: true,
