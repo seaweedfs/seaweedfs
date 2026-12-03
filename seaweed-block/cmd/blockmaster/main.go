@@ -274,6 +274,7 @@ func run(f flags) int {
 		fmt.Fprintln(os.Stderr, "blockmaster: dynamic lifecycle topology enabled by cluster-spec node inventory; assignments will be derived from verified placement intents")
 	}
 	cfg := master.Config{
+		EphemeralLauncherState:           (f.launcherManifestDir != "" || f.launcherKubernetesApply) && f.launcherStateHostPath == "",
 		AuthorityStoreDir:                f.authorityStore,
 		LifecycleStoreDir:                f.lifecycleStore,
 		Listen:                           f.listen,

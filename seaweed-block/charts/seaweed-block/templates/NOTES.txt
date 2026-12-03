@@ -6,6 +6,13 @@ Next checks:
   kubectl -n {{ .Release.Namespace }} rollout status ds/sw-block-csi-node --timeout=120s
 
 Create volumes through Kubernetes PVCs using StorageClass {{ .Values.storageClass.name }}.
+{{- if .Values.blockmaster.stateHostPath }}
+
+Volume state is kept on each node under {{ .Values.blockmaster.stateHostPath }}.
+{{- else }}
+
+WARNING: ephemeral restart persistence loses all data whenever a holder pod restarts (blockmaster.stateHostPath is empty).
+{{- end }}
 
 This chart is read-only/operator-free alpha packaging. It does not install a
 mutating dashboard, operator CRDs, backup/restore, or upgrade safety.

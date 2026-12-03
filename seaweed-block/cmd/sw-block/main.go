@@ -1692,7 +1692,10 @@ type helmValuesImage struct {
 }
 
 type helmValuesBlockmaster struct {
-	StateHostPath string `yaml:"stateHostPath,omitempty"`
+	// StateHostPath is written even when empty (ephemeral), so the chart's
+	// hostpath default is never inherited silently.
+	StateHostPath *string           `yaml:"stateHostPath,omitempty"`
+	NodeSelector  map[string]string `yaml:"nodeSelector,omitempty"`
 }
 
 type helmValuesRestart struct {
@@ -1798,8 +1801,8 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&chapUsername, "chap-username", "sw-block", "iSCSI CHAP username")
 	fs.StringVar(&chapSecret, "chap-secret", "", "iSCSI CHAP shared secret; generated when needed and omitted")
 	fs.BoolVar(&stage2Multipath, "stage2-multipath", false, "enable Stage 2 multipath chart values")
-	fs.StringVar(&restartPersistence, "restart-persistence", "ephemeral", "restart persistence mode: ephemeral or hostpath")
-	fs.StringVar(&stateHostPath, "state-hostpath", "/var/lib/sw-block", "hostPath base used when --restart-persistence=hostpath")
+	fs.StringVar(&restartPersistence, "restart-persistence", "hostpath", "restart persistence mode: hostpath (default) or ephemeral (ephemeral restart persistence loses all data whenever a holder pod restarts)")
+	fs.StringVar(&stateHostPath, "state-hostpath", "/var/lib/sw-block/k8s", "hostPath base used when --restart-persistence=hostpath")
 	fs.StringVar(&frontendIPMapRaw, "frontend-ip-map", "", "optional comma-separated Kubernetes node to frontend/data-plane IP map, for example m01=10.0.0.181,m02=10.0.0.184")
 	fs.StringVar(&frontendClass, "frontend-network-class", "", "network class for --frontend-ip-map values: management_lan, 100gbe_tcp, or 100gbe_roce")
 	fs.DurationVar(&timeout, "timeout", 10*time.Second, "kubectl discovery timeout")
@@ -1929,8 +1932,12 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	}
 	values.Restart = &helmValuesRestart{Mode: restartPersistence}
 	if restartPersistence == "hostpath" {
-		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: stateHostPath}
+		// blockmaster's stores live on one node: pin it to the first selected one.
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &stateHostPath, NodeSelector: map[string]string{"kubernetes.io/hostname": selected[0].Name}}
 		values.Restart.StateHostPath = stateHostPath
+	} else {
+		ephemeral := ""
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &ephemeral}
 	}
 	for i, node := range selected {
 		ip := node.InternalIP
@@ -1999,6 +2006,8 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "restart_persistence_mode=%s\n", restartPersistence)
 	if restartPersistence == "hostpath" {
 		fmt.Fprintf(stdout, "state_hostpath=%s\n", stateHostPath)
+	} else {
+		fmt.Fprintln(stdout, "warning=ephemeral restart persistence loses all data whenever a holder pod restarts")
 	}
 	return ops.VolumeStatusExitOK
 }

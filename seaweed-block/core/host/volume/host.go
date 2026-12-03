@@ -1326,3 +1326,10 @@ func (h *Host) emitSupportingReadyMarker(info adapter.AssignmentInfo) {
 	default:
 	}
 }
+
+// ReplicaStoreRecord asks the master for this replica's store record
+// (LifecycleService.GetReplicaStore) before the local store is opened.
+func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStoreResponse, error) {
+	return control.NewLifecycleServiceClient(h.conn).GetReplicaStore(ctx, &control.GetReplicaStoreRequest{
+		ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID})
+}

@@ -57,10 +57,20 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 			Type: "FormatLevel", Status: "AwaitingReport", Reason: "awaiting_first_report", Severity: severity, Message: message,
 		})
 	}
+	if h.cfg.EphemeralLauncherState {
+		cluster.Conditions = append(cluster.Conditions, ops.ObservationCondition{
+			Type: "StatePersistence", Status: "Ephemeral", Reason: "ephemeral_restart_persistence", Severity: "warning",
+			Message: EphemeralStateMessage,
+		})
+	}
 	cluster.Events = h.events.list("")
 	cluster.Status = clusterStatus(cluster.Volumes, cluster.Nodes)
 	return cluster
 }
+
+// EphemeralStateMessage is the one sentence every surface of ephemeral
+// restart persistence says.
+const EphemeralStateMessage = "ephemeral restart persistence loses all data whenever a holder pod restarts"
 
 // lastHeartbeat is the time of serverID's newest heartbeat the observation
 // store accepted.

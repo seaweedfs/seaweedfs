@@ -10,6 +10,21 @@
 {{- if and (ne .Values.blockmaster.durableImpl "walstore") (not .Values.compat.launcherDurableImplFlag) -}}
 {{- fail "blockmaster.durableImpl requires compat.launcherDurableImplFlag=true because older published images do not accept --launcher-durable-impl" -}}
 {{- end -}}
+{{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
+{{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
+{{- end -}}
+{{- if and .Values.blockmaster.stateHostPath (not .Values.restartPersistence.acknowledgeEphemeralDataLoss) -}}
+{{- $running := lookup "apps/v1" "Deployment" .Release.Namespace "sw-blockmaster" -}}
+{{- if $running -}}
+{{- $persistent := false -}}
+{{- range $running.spec.template.spec.volumes -}}
+{{- if and (eq .name "state") .hostPath -}}{{- $persistent = true -}}{{- end -}}
+{{- end -}}
+{{- if not $persistent -}}
+{{- fail "this release runs with ephemeral state: switching to blockmaster.stateHostPath discards its volumes' data (still live in their pods until they restart), and their holders then refuse to start empty: set restartPersistence.acknowledgeEphemeralDataLoss=true to switch anyway" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

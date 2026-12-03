@@ -137,6 +137,11 @@ func reportWorkspaceExit(out workspaceExit) int {
 	return out.code
 }
 
+// lostStoreDetail is store_lost's cure: the volume's creation ended with a
+// store this host no longer has (a wiped or missing state directory, or a
+// re-created store), and a walstore volume has no other copy here.
+const lostStoreDetail = "this replica's local store is missing or was re-created; its data is not on this host: restore it from a replica or a backup (an operator's call); a fresh empty store is never served"
+
 // INV-WS-STARTUP-RETRY-001: one decision combines a newer other-replica
 // authority fact and the provider's generation-bound foreign-HEAD proof.
 // durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
@@ -145,6 +150,9 @@ func reportWorkspaceExit(out workspaceExit) int {
 func durableOpenFatalExit(err error) (int, string) {
 	if errors.Is(err, storage.ErrStoreFormatNewer) {
 		return exitWorkspaceSuperseded, "store_format_newer"
+	}
+	if errors.Is(err, durable.ErrLostStore) {
+		return exitWorkspaceSuperseded, "store_lost"
 	}
 	return 1, ""
 }

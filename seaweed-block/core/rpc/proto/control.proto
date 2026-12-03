@@ -131,6 +131,13 @@ service LifecycleService {
     // client (the snapshot CLI) decides its write route from. A client that
     // cannot reach the master runs at level 0.
     rpc FormatLevel(FormatLevelRequest) returns (FormatLevelResponse);
+    // GetReplicaStore answers a holder, before it opens its local store,
+    // whether the master lists the volume and, once the volume's creation
+    // has ended, the store it recorded for this replica. Read-only. A plain
+    // walstore holder creates a store only on an explicit listed and
+    // creating answer; with creation ended it refuses a missing or other
+    // store. Node-only: the caller's identity must be server_id.
+    rpc GetReplicaStore(GetReplicaStoreRequest) returns (GetReplicaStoreResponse);
     // RetireHost removes a registered host from the node inventory, so it no
     // longer counts for the format finalize or for placement. Refused
     // (FAILED_PRECONDITION, reason HOST_HOLDS_WORK) while the host holds a
@@ -711,4 +718,27 @@ message FormatLevelRequest {}
 
 message FormatLevelResponse {
     uint32 format_level = 1;
+}
+
+message GetReplicaStoreRequest {
+    string server_id = 1;
+    string volume_id = 2;
+    string replica_id = 3;
+}
+
+message GetReplicaStoreResponse {
+    // listed: the master has a volume record for volume_id.
+    bool listed = 1;
+    // creation_ended: the volume's creation has ended (its durable creation
+    // fact). A holder then never creates a store.
+    bool creation_ended = 2;
+    // store_id: the store recorded for this replica (16 bytes), when one is;
+    // empty for a volume or replica without a recorded store.
+    bytes store_id = 3;
+    // replicated: the volume has more than one replica slot and this replica
+    // is not its line's primary. Such a replica is rebuilt from its peers
+    // (the existing path). The store admission above applies to a
+    // single-replica volume, whose local store is its only copy, and to the
+    // line's primary of a replicated one.
+    bool replicated = 4;
 }

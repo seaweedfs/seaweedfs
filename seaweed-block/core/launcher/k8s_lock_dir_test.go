@@ -78,3 +78,24 @@ func TestK8sRendererGivesTheBlockVolumeItsHostLockDirectory(t *testing.T) {
 		})
 	}
 }
+
+// With state on the node (hostPath), each generated holder pod is pinned to
+// the node of its replica, so a restart or reschedule finds its state.
+func TestK8sRendererPinsAHostPathHolderToItsNode(t *testing.T) {
+	plan := sampleWorkloadPlan()
+	plan.Replicas[0].KubernetesNodeName = "node-a"
+	plan.Replicas[1].KubernetesNodeName = "node-b"
+	manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333", StateHostPathBase: "/var/lib/sw-block/k8s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range manifests {
+		var d blockVolumeDeployment
+		if err := yaml.Unmarshal(m.YAML, &d); err != nil {
+			t.Fatal(err)
+		}
+		if got := d.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"]; got != plan.Replicas[i].KubernetesNodeName {
+			t.Fatalf("%s pinned to %q, want its replica's node %q", m.Name, got, plan.Replicas[i].KubernetesNodeName)
+		}
+	}
+}

@@ -2552,7 +2552,8 @@ func TestOpsGenerateHelmValuesSingleNodeFromKubernetes(t *testing.T) {
 		"ready_kubernetes_nodes=1",
 		"discovered_kubernetes_nodes=3",
 		"target_node=m02",
-		"restart_persistence_mode=ephemeral",
+		"restart_persistence_mode=hostpath",
+		"state_hostpath=/var/lib/sw-block/k8s",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -2570,7 +2571,8 @@ func TestOpsGenerateHelmValuesSingleNodeFromKubernetes(t *testing.T) {
 		"externalStatus: false",
 		"rejectLoopbackPublishTargets: false",
 		"restartPersistence:",
-		"mode: ephemeral",
+		"mode: hostpath",
+		"stateHostPath: /var/lib/sw-block/k8s",
 		"expectedSlotsPerVolume: 1",
 		"enabled: false",
 		"name: m02",
@@ -2615,7 +2617,8 @@ func TestOpsGenerateHelmValuesMultiNodeExternalISCSI(t *testing.T) {
 		"chap_enabled=true",
 		"protocol=iscsi",
 		"ack_profile=sync-quorum",
-		"restart_persistence_mode=ephemeral",
+		"restart_persistence_mode=hostpath",
+		"state_hostpath=/var/lib/sw-block/k8s",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -2634,7 +2637,8 @@ func TestOpsGenerateHelmValuesMultiNodeExternalISCSI(t *testing.T) {
 		"externalStatus: false",
 		"rejectLoopbackPublishTargets: true",
 		"restartPersistence:",
-		"mode: ephemeral",
+		"mode: hostpath",
+		"stateHostPath: /var/lib/sw-block/k8s",
 		"enabled: true",
 		"secret: fixed-chap-secret",
 		"name: m01",

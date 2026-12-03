@@ -41,6 +41,10 @@ import (
 // Config holds the master host construction inputs. Flag parsing
 // lives in cmd/blockmaster; this type is the testable seam.
 type Config struct {
+	// EphemeralLauncherState: the launcher renders generated blockvolume
+	// state on an emptyDir (no --launcher-state-hostpath); cluster status
+	// then says that it loses all data whenever a holder pod restarts.
+	EphemeralLauncherState bool
 	// Auth authenticates and authorizes every gRPC call (phase 0): nil is
 	// development mode (plaintext; every call is marked so, and the node
 	// checks admit it).
