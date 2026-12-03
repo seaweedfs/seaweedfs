@@ -241,8 +241,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						break
 					}
 					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
+					subRule := f.FilerConf.MatchStorageRule(string(sub.FullPath))
 					subChunksToDelete := &chunksToDelete
-					if shouldDeleteChunks && f.FilerConf.MatchStorageRule(string(sub.FullPath)).GetFsync() {
+					if shouldDeleteChunks && subRule.GetFsync() {
 						subChunksToDelete = &fsyncChunksToDelete
 					}
 					if len(sub.HardLinkId) != 0 {
@@ -250,7 +251,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						// DeleteFolderChildren below takes the other children
 						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks)
 					} else {
-						if shouldDeleteChunks {
+						if shouldDeleteChunks && !subRule.DisableChunkDeletion {
 							*subChunksToDelete = append(*subChunksToDelete, sub.GetChunks()...)
 						}
 					}
