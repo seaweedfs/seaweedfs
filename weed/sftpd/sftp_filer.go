@@ -181,17 +181,29 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	if err := fs.requireParentDir(absPath); err != nil {
 		return nil, err
 	}
-	if _, err := fs.checkWritable(absPath); err != nil {
+	flags := r.Pflags()
+	exclusive := flags.Creat && flags.Excl
+	if existing, err := fs.checkWritable(absPath); err != nil {
 		return nil, err
+	} else if existing == nil && !flags.Creat {
+		return nil, &os.PathError{Op: "open", Path: r.Filepath, Err: os.ErrNotExist}
 	}
 	// Create a temporary file to buffer writes
 	tmpFile, err := os.CreateTemp("", "sftp-upload-*")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
+	// Take the name at open, so a concurrent exclusive create fails.
+	if exclusive {
+		if err := fs.createEmptyFile(absPath, r.Filepath); err != nil {
+			tmpFile.Close()
+			os.Remove(tmpFile.Name())
+			return nil, err
+		}
+	}
 	// Without O_TRUNC the client writes into the existing file, so start from its current bytes.
 	var existing *filer_pb.Entry
-	if !r.Pflags().Trunc {
+	if !flags.Trunc && !exclusive {
 		if existing, err = fs.copyExistingContent(absPath, tmpFile); err != nil {
 			tmpFile.Close()
 			os.Remove(tmpFile.Name())
@@ -209,15 +221,46 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		gid:         fs.user.Gid,
 		offset:      0,
 	}
-	// A read-write open reads the copied bytes, so whether it may read is
-	// decided on the entry they came from. Without read permission it still
-	// writes, like a write-only open. Only reading must not upload again.
-	if r.Pflags().Read && existing != nil {
-		w.readErr = fs.checkEntryPermission(absPath, existing, "read")
+	if flags.Append {
+		w.append, w.appendFrom = true, int64(filer.FileSize(existing))
+	}
+	// Copied bytes are uploaded again only once the handle changes them. A
+	// read-write open reads them, so whether it may read is decided on the
+	// entry they came from. Without read permission it still writes.
+	if existing != nil {
 		w.skipUploadIfUnchanged = true
+		if flags.Read {
+			w.readErr = fs.checkEntryPermission(absPath, existing, "read")
+		}
 	}
 	fs.trackUpload(w)
 	return w, nil
+}
+
+// createEmptyFile fails with os.ErrExist when the name is taken.
+func (fs *SftpServer) createEmptyFile(absPath, clientPath string) error {
+	dir, name := util.FullPath(absPath).DirAndName()
+	now := time.Now().Unix()
+	err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
+			Directory: dir,
+			Entry: &filer_pb.Entry{
+				Name: name,
+				Attributes: &filer_pb.FuseAttributes{
+					Mtime:    now,
+					Crtime:   now,
+					FileMode: 0644,
+					Uid:      fs.user.Uid,
+					Gid:      fs.user.Gid,
+				},
+			},
+			OExcl: true,
+		})
+	})
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		return &os.PathError{Op: "open", Path: clientPath, Err: os.ErrExist}
+	}
+	return err
 }
 
 // checkWritable refuses an upload onto a directory, which the filer would
