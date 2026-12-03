@@ -60,6 +60,21 @@ func aliasName(alias string) string {
 	return "alias/" + alias
 }
 
+// keyName returns the name a key or alias ARN is stored under, as AWS KMS accepts either form.
+func keyName(keyIdentifier string) string {
+	rest, ok := strings.CutPrefix(keyIdentifier, localARNPrefix)
+	if !ok {
+		return keyIdentifier
+	}
+	if keyID, ok := strings.CutPrefix(rest, "key/"); ok {
+		return keyID
+	}
+	if strings.HasPrefix(rest, "alias/") {
+		return rest
+	}
+	return keyIdentifier
+}
+
 func newLocalKey(keyID, description string, material []byte, origin kms.KeyOrigin, aliases []string) *LocalKey {
 	return &LocalKey{
 		KeyID:       keyID,
@@ -230,7 +245,10 @@ func configuredKey(fields map[string]interface{}) (*LocalKey, error) {
 func aliasNames(aliases []string) ([]string, error) {
 	names := make([]string, len(aliases))
 	for i, alias := range aliases {
-		names[i] = aliasName(alias)
+		if strings.HasPrefix(alias, localARNPrefix+"key/") {
+			return nil, fmt.Errorf("aliases[%d] is a key ARN, not an alias", i)
+		}
+		names[i] = aliasName(keyName(alias))
 		if err := checkName(fmt.Sprintf("aliases[%d]", i), strings.TrimPrefix(names[i], "alias/")); err != nil {
 			return nil, err
 		}
@@ -239,11 +257,15 @@ func aliasNames(aliases []string) ([]string, error) {
 }
 
 func keyIDName(field, keyID string) (string, error) {
+	keyID = keyName(keyID)
 	if err := checkName(field, keyID); err != nil {
 		return "", err
 	}
 	if strings.HasPrefix(keyID, "alias/") {
 		return "", fmt.Errorf("%s is an alias, not a key ID", field)
+	}
+	if keyName(keyID) != keyID {
+		return "", fmt.Errorf("%s is an ARN inside an ARN", field)
 	}
 	return keyID, nil
 }
@@ -462,8 +484,13 @@ func (p *LocalKMSProvider) Decrypt(ctx context.Context, req *kms.DecryptRequest)
 		}
 	}
 
+	// A key configured by its ARN once had that ARN as its ID, and callers stored it.
+	keyID := key.KeyID
+	if keyName(metadata.KeyID) == key.KeyID {
+		keyID = metadata.KeyID
+	}
 	return &kms.DecryptResponse{
-		KeyID:     key.KeyID,
+		KeyID:     keyID,
 		Plaintext: dataKey,
 	}, nil
 }
@@ -507,12 +534,17 @@ func (p *LocalKMSProvider) Close() error {
 	return nil
 }
 
-// getKey retrieves a key by ID or alias, creating it on-demand if it doesn't exist
+// getKey retrieves a key by ID, alias or ARN, creating it on-demand if it doesn't exist
 func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
+	name := keyName(keyIdentifier)
+	// A key ARN names a key ID, never an alias its ID happens to spell.
+	namedKey := func(key *LocalKey) bool {
+		return !strings.HasPrefix(keyIdentifier, localARNPrefix+"key/") || key.KeyID == name
+	}
 	p.mu.RLock()
 
-	// Try direct lookup first
-	if key, exists := p.keys[keyIdentifier]; exists {
+	// Try direct lookup first. An ARN with an empty key ID names "", which is no key.
+	if key, exists := p.keys[name]; exists && namedKey(key) {
 		p.mu.RUnlock()
 		return key, nil
 	}
@@ -531,17 +563,19 @@ func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 	p.mu.RUnlock()
 
 	// Key doesn't exist - create on-demand if enabled and key identifier is reasonable
-	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(keyIdentifier) {
-		glog.V(1).Infof("Creating on-demand local KMS key: %s", keyIdentifier)
-		key, err := p.createOnDemandKey(keyIdentifier)
+	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(name) {
+		glog.V(1).Infof("Creating on-demand local KMS key: %s", name)
+		key, err := p.createOnDemandKey(name)
 		if err != nil {
 			return nil, &kms.KMSError{
 				Code:    kms.ErrCodeKMSInternalFailure,
-				Message: fmt.Sprintf("Failed to create on-demand key %s: %v", keyIdentifier, err),
+				Message: fmt.Sprintf("Failed to create on-demand key %s: %v", name, err),
 				KeyID:   keyIdentifier,
 			}
 		}
-		return key, nil
+		if namedKey(key) {
+			return key, nil
+		}
 	}
 
 	return nil, &kms.KMSError{
@@ -724,6 +758,10 @@ func (p *LocalKMSProvider) CreateKey(description string, aliases []string) (*Loc
 
 // CreateKeyWithID creates a key with a specific keyID, refusing one that's already taken.
 func (p *LocalKMSProvider) CreateKeyWithID(keyID, description string) (*LocalKey, error) {
+	keyID, err := keyIDName("keyID", keyID)
+	if err != nil {
+		return nil, err
+	}
 	keyMaterial, err := randomKeyMaterial()
 	if err != nil {
 		return nil, err
