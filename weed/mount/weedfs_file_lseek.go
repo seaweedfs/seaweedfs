@@ -41,7 +41,14 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Lseek", fh.fh, util.SharedLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
-	fileSize := int64(filer.FileSize(fh.GetEntry().GetEntry()))
+	// Read the size under the entry lock: upload workers append chunks
+	// under it, and filer.FileSize walks them.
+	entry := fh.GetEntry()
+	entry.RLock()
+	fileSize := int64(filer.FileSize(entry.Entry))
+	// Inline content and a remote file's data are not in the chunk group.
+	dataOutsideChunks := len(entry.Entry.GetContent()) > 0 || entry.Entry.GetRemoteEntry() != nil
+	entry.RUnlock()
 	offset := max(int64(in.Offset), 0)
 
 	glog.V(4).Infof(
@@ -54,6 +61,19 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 		return ENXIO
 	} else if in.Whence == SEEK_DATA && offset == fileSize {
 		return ENXIO
+	}
+
+	// Writes that are not uploaded yet are not in the chunk group either.
+	// A file whose data is not all in its chunks is answered as one data
+	// range without holes, as lseek(2) allows: SEEK_DATA finds data at the
+	// offset and SEEK_HOLE finds the hole at the end of the file.
+	if dataOutsideChunks || fh.dirtyPages.HasPendingUploads() {
+		if in.Whence == SEEK_DATA {
+			out.Offset = uint64(offset)
+		} else {
+			out.Offset = uint64(fileSize)
+		}
+		return fuse.OK
 	}
 
 	// Create a context that will be cancelled when the cancel channel receives a signal
