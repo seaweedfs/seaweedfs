@@ -144,6 +144,7 @@ jobs:
           bash .github/scripts/lab-tag-check.sh .
           bash .github/scripts/lab-tag-check-test.sh
           python3 -I .github/scripts/release-binary-assets-test.py
+          python3 -I .github/scripts/pr-gate-base-test.py
           for tags in swblock_lab_bigvol swblock_v11_format swblock_lab_bigvol,swblock_v11_format; do
             go vet -tags "$tags" ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
             bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'Lab|Headroom|Revision|LegacyBound' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
