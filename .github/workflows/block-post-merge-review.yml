@@ -36,7 +36,7 @@ jobs:
     # same runners, passes. Unlabelled PRs only echo here, so the hosted
     # queue costs little; the merge gate does not wait for it unless the PR
     # is labelled.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BLOCK_RUNNER_LABEL || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Not labelled

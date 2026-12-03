@@ -27,8 +27,12 @@ class PortTests(unittest.TestCase):
         for name in ("test", "spec-trace", "post-merge-review", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()
             self.assertIn("working-directory: seaweed-block", text)
-            self.assertIn("vars.BLOCK_RUNNER_LABEL", text)
-            self.assertIn("|| 'ubuntu-latest'", text)
+            if name == "post-merge-review":
+                self.assertIn("runs-on: ubuntu-latest", text)
+                self.assertNotIn("BLOCK_RUNNER_LABEL", text)
+            else:
+                self.assertIn("vars.BLOCK_RUNNER_LABEL", text)
+                self.assertIn("|| 'ubuntu-latest'", text)
             if "go-version-file:" in text: self.assertIn("go-version-file: seaweed-block/go.mod", text)
             if name != "known-bugs":
                 self.assertIn('"seaweed-block/**"', text)
