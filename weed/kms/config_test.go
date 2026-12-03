@@ -330,6 +330,7 @@ func TestAnInvalidEntryFailsLikeAProviderThatDoesntBuild(t *testing.T) {
 				"on-b":         map[string]interface{}{"provider": "entry-b"},
 				"not-a-table":  "entry-b",
 				"not-a-string": map[string]interface{}{"provider": 1},
+				"":             map[string]interface{}{"provider": "entry-b"},
 			},
 		}); err != nil {
 			t.Fatalf("an invalid entry S3 doesn't use failed the reload: %v", err)
@@ -342,6 +343,9 @@ func TestAnInvalidEntryFailsLikeAProviderThatDoesntBuild(t *testing.T) {
 			if p, _ := GetKMSManager().GetKMSProvider(bucket); p != a {
 				t.Fatalf("the invalid bucket entry %s wasn't skipped", bucket)
 			}
+		}
+		if name := GetKMSManager().GetBucketKMSProvider(""); name != "entry-a" {
+			t.Fatalf("the bucket entry without a name was mapped to %s", name)
 		}
 
 		global := GetGlobalKMS()

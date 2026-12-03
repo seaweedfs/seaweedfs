@@ -110,6 +110,10 @@ func parseKMSSettings(kmsConfig map[string]interface{}, providerName func(string
 		return nil, err
 	}
 	for bucket, raw := range buckets {
+		if bucket == "" {
+			glog.Errorf("Skipping a KMS bucket mapping with an empty bucket name")
+			continue
+		}
 		fields, ok := raw.(map[string]interface{})
 		if !ok {
 			glog.Errorf("Invalid KMS configuration for bucket %s, skipping the mapping", bucket)
