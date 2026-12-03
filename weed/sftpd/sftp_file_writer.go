@@ -2,6 +2,7 @@
 package sftpd
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -67,6 +68,10 @@ type SeaweedSftpFileWriter struct {
 	// readErr, when set, is returned by every read: the user may write the
 	// file but not read it.
 	readErr error
+	// With APPEND, writes below appendFrom are refused. Offsets are kept:
+	// pkg/sftp may run pipelined writes in any order.
+	append     bool
+	appendFrom int64
 }
 
 type fileStat struct {
@@ -118,6 +123,7 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 		if err := w.tmpFile.Truncate(int64(attrs.Size)); err != nil {
 			return true, err
 		}
+		w.appendFrom = min(w.appendFrom, int64(attrs.Size))
 		flags.Size = false
 	}
 	w.changed = true // the upload on close applies it
@@ -137,6 +143,9 @@ func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
 func (w *SeaweedSftpFileWriter) WriteAt(p []byte, off int64) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.append && off < w.appendFrom {
+		return 0, fmt.Errorf("append to %s: write at offset %d is below the end of the file", w.req.Filepath, off)
+	}
 	w.changed = true
 	return w.tmpFile.WriteAt(p, off)
 }

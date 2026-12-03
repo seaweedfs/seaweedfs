@@ -114,7 +114,7 @@ func TestNewFileWriterChecksTargetFile(t *testing.T) {
 	}
 
 	write := func(path string) error {
-		w, err := fs.newFileWriter(&sftp.Request{Filepath: path})
+		w, err := fs.newFileWriter(uploadRequest(path))
 		if writer, ok := w.(*SeaweedSftpFileWriter); ok {
 			_ = os.Remove(writer.tmpFile.Name())
 			_ = writer.tmpFile.Close()
@@ -200,7 +200,7 @@ func TestRequireParentDirEnforced(t *testing.T) {
 		t.Error("mkdir under an existing parent did not create the entry")
 	}
 
-	w, err := fs.newFileWriter(&sftp.Request{Filepath: "/d/f.txt"})
+	w, err := fs.newFileWriter(uploadRequest("/d/f.txt"))
 	if err != nil {
 		t.Fatalf("open upload under an existing parent: %v", err)
 	}
