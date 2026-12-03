@@ -35,6 +35,54 @@ func TestNonEmptyFolderClassification(t *testing.T) {
 	}
 }
 
+type rowDeleteFolderStore struct{ *rowListingStore }
+
+func (*rowDeleteFolderStore) DeletesFolderChildrenIndividually() bool { return true }
+
+func (s *rowDeleteFolderStore) DeleteFolderChildren(ctx context.Context, dir util.FullPath) error {
+	for _, name := range s.listDirectoryChildNames(dir, "", false, "") {
+		if err := s.DeleteEntry(ctx, dir.Child(name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestRecursiveDeleteQueuesOnlyChunksOfDeletedRows(t *testing.T) {
+	for _, ignoreErrors := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignoreRecursiveError=%t", ignoreErrors), func(t *testing.T) {
+			ctx := t.Context()
+			store := &rowDeleteFolderStore{&rowListingStore{stubFilerStore: newStubFilerStore()}}
+			f := newTestFiler(t, newStubFilerStore(), NewFilerRemoteStorage())
+			f.Store.AddPathSpecificStore("/mnt/", "rows", store)
+			fsync := true
+			require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mnt/d/a", Fsync: &fsync}))
+			require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mnt/d/keep", DisableChunkDeletion: true}))
+			store.entries["/d"] = &Entry{FullPath: "/d", Attr: Attr{Mode: os.ModeDir | 0755}}
+			for path, fid := range map[string]string{"/d/a": "3,01", "/d/b": "3,02", "/d/c": "3,03", "/d/keep": "3,04"} {
+				store.entries[path] = &Entry{FullPath: util.FullPath(path), Chunks: []*filer_pb.FileChunk{{FileId: fid}}}
+			}
+			store.deleteErrByPath["/d/b"] = errors.New("row delete failed")
+
+			err := f.DeleteEntryMetaAndData(ctx, "/mnt/d", true, ignoreErrors, true, false, nil, time.Time{})
+			require.ErrorContains(t, err, "row delete failed")
+			require.NotContains(t, store.entries, "/d/a")
+			for _, path := range []string{"/d", "/d/b", "/d/c", "/d/keep"} {
+				require.Contains(t, store.entries, path)
+			}
+			require.Equal(t, 1, f.pendingDeletionCount())
+			require.NotZero(t, f.deletionEpoch("3,01"))
+			require.Contains(t, f.fsyncDeletionIds([]string{"3,01"}), "3,01")
+
+			delete(store.deleteErrByPath, "/d/b")
+			require.NoError(t, f.DeleteEntryMetaAndData(ctx, "/mnt/d", true, ignoreErrors, true, false, nil, time.Time{}))
+			require.Empty(t, store.entries)
+			require.Equal(t, 3, f.pendingDeletionCount())
+			require.Zero(t, f.deletionEpoch("3,04"))
+		})
+	}
+}
+
 func TestKeepRemoteObjectMarkerOnlyLivesOnDeleteEvents(t *testing.T) {
 	store := newStubFilerStore()
 	f := newTestFiler(t, store, NewFilerRemoteStorage())

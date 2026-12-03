@@ -33,6 +33,7 @@ func (s *deleteFolderScanner) Close() error {
 type deleteFolderClient struct {
 	gohbase.Client
 	scanner   *deleteFolderScanner
+	failAt    string
 	deleteErr error
 	attempted []string
 }
@@ -41,7 +42,10 @@ func (c *deleteFolderClient) Scan(*hrpc.Scan) hrpc.Scanner { return c.scanner }
 
 func (c *deleteFolderClient) Delete(m *hrpc.Mutate) (*hrpc.Result, error) {
 	c.attempted = append(c.attempted, string(m.Key()))
-	return nil, c.deleteErr
+	if string(m.Key()) == c.failAt {
+		return nil, c.deleteErr
+	}
+	return nil, nil
 }
 
 func TestDeleteFolderChildren(t *testing.T) {
@@ -51,22 +55,25 @@ func TestDeleteFolderChildren(t *testing.T) {
 		name      string
 		rows      []string
 		endErr    error
+		failAt    string
 		deleteErr error
 		wantErr   error
+		attempts  int
 	}{
-		{name: "EOF", rows: []string{"/dir/a"}, endErr: io.EOF},
-		{name: "prefix boundary", rows: []string{"/dir/a", "/other/b"}, endErr: scanErr},
-		{name: "scan error after a row", rows: []string{"/dir/a"}, endErr: scanErr, wantErr: scanErr},
-		{name: "row delete error", rows: []string{"/dir/a", "/dir/b"}, endErr: io.EOF, deleteErr: deleteErr, wantErr: deleteErr},
+		{name: "EOF", rows: []string{"/dir/a"}, endErr: io.EOF, attempts: 1},
+		{name: "prefix boundary", rows: []string{"/dir/a", "/other/b"}, endErr: scanErr, attempts: 1},
+		{name: "scan error after a row", rows: []string{"/dir/a"}, endErr: scanErr, wantErr: scanErr, attempts: 1},
+		{name: "row delete error", rows: []string{"/dir/a", "/dir/b"}, endErr: io.EOF, failAt: "/dir/a", deleteErr: deleteErr, wantErr: deleteErr, attempts: 1},
+		{name: "row delete error after a row", rows: []string{"/dir/a", "/dir/b", "/dir/c"}, endErr: io.EOF, failAt: "/dir/b", deleteErr: deleteErr, wantErr: deleteErr, attempts: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scanner := &deleteFolderScanner{rows: tc.rows, endErr: tc.endErr}
-			client := &deleteFolderClient{scanner: scanner, deleteErr: tc.deleteErr}
+			client := &deleteFolderClient{scanner: scanner, failAt: tc.failAt, deleteErr: tc.deleteErr}
 			store := &HbaseStore{Client: client, table: []byte("filemeta"), cfMetaDir: "meta"}
 
 			err := store.DeleteFolderChildren(t.Context(), "/dir")
 			require.ErrorIs(t, err, tc.wantErr)
-			require.Equal(t, []string{"/dir/a"}, client.attempted)
+			require.Equal(t, tc.rows[:tc.attempts], client.attempted)
 			require.True(t, scanner.closed)
 		})
 	}

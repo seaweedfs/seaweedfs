@@ -196,8 +196,10 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 		f.noteRemoteDeletion(entry.FullPath, true, dirTombstoneTs)
 	}
 
-	//collect all the chunks of this layer and delete them together at the end
+	// Bulk stores release this directory's chunks after their sweep succeeds.
 	var chunksToDelete, fsyncChunksToDelete []*filer_pb.FileChunk
+	deleteFilesIndividually := shouldDeleteChunks && deletesFolderChildrenIndividually(f.Store, entry.FullPath) &&
+		!f.FilerConf.MatchStorageRule(string(entry.FullPath)).DisableChunkDeletion
 	lastFileName := ""
 	includeLastFile := false
 	// A store that keeps each bucket apart drops a deleted bucket whole, so
@@ -240,18 +242,24 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					if err != nil && !ignoreRecursiveError {
 						break
 					}
-					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
-					subChunksToDelete := &chunksToDelete
-					if shouldDeleteChunks && f.FilerConf.MatchStorageRule(string(sub.FullPath)).GetFsync() {
-						subChunksToDelete = &fsyncChunksToDelete
+					// A row-at-a-time sweep can fail after some files are gone.
+					// Queue their chunks while each successful deletion is known.
+					if deleteFilesIndividually && len(sub.HardLinkId) == 0 && len(sub.GetChunks()) > 0 {
+						if err := f.Store.DeleteOneEntry(ctx, sub); err != nil {
+							return fmt.Errorf("filer store delete %s: %w", sub.FullPath, err)
+						}
+						f.DeleteChunks(ctx, sub.FullPath, sub.GetChunks())
 					}
+					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
 					if len(sub.HardLinkId) != 0 {
 						// it goes now, the way a single delete takes it;
 						// DeleteFolderChildren below takes the other children
 						err = f.deleteLinkedName(ctx, sub, shouldDeleteChunks)
-					} else {
-						if shouldDeleteChunks {
-							*subChunksToDelete = append(*subChunksToDelete, sub.GetChunks()...)
+					} else if shouldDeleteChunks && !deleteFilesIndividually {
+						if f.FilerConf.MatchStorageRule(string(sub.FullPath)).GetFsync() {
+							fsyncChunksToDelete = append(fsyncChunksToDelete, sub.GetChunks()...)
+						} else {
+							chunksToDelete = append(chunksToDelete, sub.GetChunks()...)
 						}
 					}
 				}
