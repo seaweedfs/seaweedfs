@@ -15,7 +15,8 @@ test, see [write test (scratch host only)](#write-test-scratch-host-only).
 
 ## Upgrade order
 
-Upgrade `blockmaster` first, then `blockvolume`. Assignments and workspace
+Upgrade the `sw-block` CLI first: it works with holders of its own version and one older, not the reverse. Then
+upgrade `blockmaster`, then `blockvolume`. Assignments and workspace
 lease requests require the assigned server id. A new volume against an older
 pre-release master stays not serving until the master is upgraded; an older
 volume must also be upgraded to gain the assignment guard. Do not use endpoint

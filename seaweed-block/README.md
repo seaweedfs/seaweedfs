@@ -20,25 +20,35 @@ before v1.1. Do not run it for data you keep. v1.0.x releases ship from the `rel
 
 ## Install
 
-The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI. The commands on this page are for v1.0.0.
-**Option 1:** copy them from the v1.0.0 image,
-`ghcr.io/seaweedfs/seaweed-block:v1.0.0` (index digest
-`sha256:648980beb519a086349d44367e9d19ba6ae94b8939456ae3eb7b7bb5e4b3b28b`):
+The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI, all three from one release: replace `TAG`
+below with the release, for example `v1.1.0`.
+
+**Option 1:** download the release tarball and check it. Releases from v1.1.0 onwards carry it:
 
 ```bash
-docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:v1.0.0
+curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/sw-block-TAG-linux-amd64.tar.gz
+curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-TAG-linux-amd64.tar.gz --strip-components=1
+./blockvolume --version
+```
+
+**Option 1b:** copy them from the release image `ghcr.io/seaweedfs/seaweed-block:TAG` (the release page gives its
+index digest):
+
+```bash
+docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:TAG
 for b in blockmaster blockvolume sw-block; do docker cp swb-extract:/usr/local/bin/$b .; done
 docker rm swb-extract && ./blockvolume --version
 ```
 
-**Option 2:** build from the tag `v1.0.0` (the Go version in `go.mod`):
+**Option 2:** build from the tag `TAG` (the Go version in `go.mod`):
 ```bash
-git clone --branch v1.0.0 https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+git clone --branch TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
 for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
 ```
 
 **Option 3:** Helm, see the [Kubernetes quick start](#quick-start-kubernetes-alpha).
-Services: [standalone deployment](docs/standalone-deployment.md). Operator guide (supported setup, sizing, recovery point, host loss, limits): [operator guide](docs/operator-guide.md).
+Services: [standalone deployment](docs/standalone-deployment.md). Operations manual (install, upgrade and finalize, isolation, monitoring, typed errors): [operations manual](docs/operations-manual.md). Operator guide (supported setup, sizing, recovery point, host loss, limits): [operator guide](docs/operator-guide.md).
 
 ## Try it
 

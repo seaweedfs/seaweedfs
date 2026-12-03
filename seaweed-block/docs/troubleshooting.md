@@ -37,6 +37,9 @@ blockmaster answers no workspace query: start it with `--workspace-rpc=true` and
 
 **What you see:** `FAIL master.lifecycle: lifecycle store unavailable`. The same check reports
 `workspace RPC disabled` when blockmaster runs without `--workspace-rpc`, which walstore-chunk volumes also need.
+In v1.1.0 this check also fails with `workspace move requires an existing RF1 volume` on a correct cluster-spec
+setup. That is not a fault, and the cure above does not apply: check the setup with `sw-block ops workspace show`
+(exit 0).
 
 **Fix:** set `--lifecycle-store` and `--workspace-rpc` on blockmaster (see
 [standalone deployment](standalone-deployment.md#blockmaster-settings)) and restart it. The shipped unit makes only
