@@ -318,10 +318,18 @@ kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
 In another terminal:
 
 ```bash
-sw-block ops cluster --master-api 127.0.0.1:9333
-sw-block ops report --master-api 127.0.0.1:9333 --out /tmp/sw-block-report
-sw-block ops dashboard --master-api 127.0.0.1:9333 --listen 127.0.0.1:9334
+MASTER_TLS=(--master-tls-cert "$HOME/.sw-block-alpha-tls/operator-status.crt"
+            --master-tls-key "$HOME/.sw-block-alpha-tls/operator-status.key"
+            --master-ca "$HOME/.sw-block-alpha-tls/ca.crt")
+sw-block ops cluster --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}"
+sw-block ops report --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}" --out /tmp/sw-block-report
+sw-block ops dashboard --master-api 127.0.0.1:9333 "${MASTER_TLS[@]}" --listen 127.0.0.1:9334
 ```
+
+These read-only commands use the viewer certificate issued for `operator-status`
+in Step 2. Keep its private key local. The flags default to `SW_BLOCK_TLS_CERT`,
+`SW_BLOCK_TLS_KEY`, and `SW_BLOCK_TLS_CA` when set. Supply all three TLS files;
+the client verifies the master certificate against the CA.
 
 ## Use Your Own PVC
 

@@ -1074,6 +1074,7 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 	fs.StringVar(&claimProfile, "claim-profile", "", "promotion-readiness claim profile for live evidence")
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
+	masterTLS := evidenceMasterTLSFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
@@ -1090,7 +1091,7 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 	} else if masterAPIAddr != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		cluster, err = readMasterClusterEvidence(ctx, masterAPIAddr)
+		cluster, err = readMasterClusterEvidenceWithTLS(ctx, masterAPIAddr, masterTLS)
 	} else {
 		if productRevision == "" {
 			productRevision = buildinfo.Version("sw-block")
@@ -1190,16 +1191,7 @@ func liveNodeEvidenceNamespace(namespace string) string {
 }
 
 func readMasterClusterEvidence(ctx context.Context, masterAddr string) (ops.ClusterEvidence, error) {
-	conn, err := link.DialMasterFromEnv(masterAddr)
-	if err != nil {
-		return ops.ClusterEvidence{}, err
-	}
-	defer conn.Close()
-	resp, err := control.NewClusterEvidenceServiceClient(conn).GetClusterStatus(ctx, &control.GetClusterStatusRequest{})
-	if err != nil {
-		return ops.ClusterEvidence{}, err
-	}
-	return clusterEvidenceFromWire(resp), nil
+	return readMasterClusterEvidenceWithTLS(ctx, masterAddr, nil)
 }
 
 func clusterEvidenceFromWire(resp *control.ClusterStatusResponse) ops.ClusterEvidence {
@@ -1425,6 +1417,7 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&claimProfile, "claim-profile", "", "promotion-readiness claim profile for live evidence")
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
+	masterTLS := evidenceMasterTLSFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return ops.VolumeStatusExitInvalid
 	}
@@ -1447,7 +1440,7 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 	case masterAPIAddr != "":
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		cluster, err = readMasterClusterEvidence(ctx, masterAPIAddr)
+		cluster, err = readMasterClusterEvidenceWithTLS(ctx, masterAPIAddr, masterTLS)
 	default:
 		if productRevision == "" {
 			productRevision = buildinfo.Version("sw-block")
@@ -1531,6 +1524,7 @@ func runOpsDashboard(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
 	fs.DurationVar(&serveDuration, "serve-duration", 0, "optional test duration; 0 serves until interrupted")
+	masterTLS := evidenceMasterTLSFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return ops.VolumeStatusExitInvalid
 	}
@@ -1545,6 +1539,7 @@ func runOpsDashboard(args []string, stdout, stderr io.Writer) int {
 		Namespace:         namespace,
 		MasterAddr:        masterAddr,
 		MasterAPIAddr:     masterAPIAddr,
+		MasterTLS:         masterTLS,
 		EvidenceOutDir:    evidenceOutDir,
 		ProductRevision:   productRevision,
 		ClaimProfile:      claimProfile,
@@ -1617,6 +1612,7 @@ type dashboardClusterOptions struct {
 	Namespace         string
 	MasterAddr        string
 	MasterAPIAddr     string
+	MasterTLS         *link.TLSFiles
 	EvidenceOutDir    string
 	ProductRevision   string
 	ClaimProfile      string
@@ -1636,7 +1632,7 @@ func loadDashboardCluster(options dashboardClusterOptions) (ops.ClusterEvidence,
 	case options.MasterAPIAddr != "":
 		ctx, cancel := context.WithTimeout(context.Background(), options.Timeout)
 		defer cancel()
-		cluster, err = readMasterClusterEvidence(ctx, options.MasterAPIAddr)
+		cluster, err = readMasterClusterEvidenceWithTLS(ctx, options.MasterAPIAddr, options.MasterTLS)
 		live = true
 	default:
 		productRevision := options.ProductRevision
