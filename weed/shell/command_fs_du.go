@@ -36,10 +36,18 @@ func (c *commandFsDu) Help() string {
 	# also print the total of every directory down to 2 levels below /dir, like du -d 2
 	fs.du -depth=2 /dir
 
+	# print what the dir_usage worker job keeps instead of walking
+	fs.du -report -depth=2 /buckets/b
+
 	Flags go before the path. A directory is printed after the directories
 	below it, and the total of /dir comes last. If listing a directory fails,
 	what was listed of it before the failure still counts, and the command
 	then fails, saying that the totals are incomplete.
+
+	With -report nothing is walked. The dir_usage worker job keeps the totals
+	of each bucket, and of the directories holding at least 1% of it, and
+	fs.du prints those and how old they are. A smaller directory counts
+	toward the directory above it.
 `
 }
 
@@ -55,6 +63,7 @@ func (c *commandFsDu) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 
 	duCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	depth := duCommand.Int("depth", 0, "also print the total of each directory down to this many levels below the given one")
+	report := duCommand.Bool("report", false, "print the totals the dir_usage worker job keeps instead of walking")
 	if err = duCommand.Parse(args); err != nil {
 		return err
 	}
@@ -70,6 +79,10 @@ func (c *commandFsDu) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 	path, err := commandEnv.parseUrl(findInputDirectory(duCommand.Args()))
 	if err != nil {
 		return err
+	}
+
+	if *report {
+		return duReport(commandEnv, util.FullPath(path), *depth, writer)
 	}
 
 	if commandEnv.isDirectory(path) {
@@ -222,20 +235,29 @@ func (d *duTotals) err() error {
 	return fmt.Errorf("the totals are incomplete, %d directories could not be listed in full, the first: %w", d.failures, d.failure)
 }
 
-// printTotals prints the directory totals the way du does: each directory
-// after the directories below it, and siblings in name order.
+// printTotals prints the directory totals the way du does.
 func (d *duTotals) printTotals(writer io.Writer) {
+	d.mu.Lock()
+	totals := make(map[util.FullPath]duUsage, len(d.totals))
+	for path, usage := range d.totals {
+		totals[path] = usage
+	}
+	d.mu.Unlock()
+	printDuOrder(writer, totals)
+}
+
+// printDuOrder prints totals the way du does: each directory after the
+// directories below it, and siblings in name order.
+func printDuOrder(writer io.Writer, totals map[util.FullPath]duUsage) {
 	type dirTotal struct {
 		path  util.FullPath
 		parts []string
 		usage duUsage
 	}
-	d.mu.Lock()
-	dirs := make([]dirTotal, 0, len(d.totals))
-	for path, usage := range d.totals {
+	dirs := make([]dirTotal, 0, len(totals))
+	for path, usage := range totals {
 		dirs = append(dirs, dirTotal{path: path, parts: strings.Split(string(path), "/"), usage: usage})
 	}
-	d.mu.Unlock()
 	sort.Slice(dirs, func(i, j int) bool {
 		a, b := dirs[i].parts, dirs[j].parts
 		for k := 0; k < len(a) && k < len(b); k++ {
