@@ -1,0 +1,300 @@
+package topology
+
+import (
+	"math"
+	"sync/atomic"
+	"testing"
+
+	"github.com/seaweedfs/raft"
+	"github.com/seaweedfs/seaweedfs/weed/sequence"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+)
+
+// newFileIdTestTopology is a master's topology without a raft server: what it
+// records as handed out applies to itself only, and a test carries it over to
+// the next master the way the raft log would.
+func newFileIdTestTopology() *Topology {
+	return NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+}
+
+// handOut is what PickForWrite does for the file id of one upload.
+func handOut(t *testing.T, topo *Topology) uint64 {
+	t.Helper()
+	id, err := topo.nextFileId(1)
+	if err != nil {
+		t.Fatalf("hand out a file id: %v", err)
+	}
+	return id
+}
+
+// A volume server reports the largest needle id it holds. The ids handed out
+// to uploads that have not landed are above it, so a master that takes over
+// must not count on from the report: it has to start past what the masters
+// before it recorded as handed out. That holds again for the master after it,
+// when none of the ids in between has landed either.
+func TestMasterTakingOverStartsPastTheFileIdsHandedOut(t *testing.T) {
+	const written = 1000
+
+	first := newFileIdTestTopology()
+	first.Sequence.SetMax(written)
+	handedOut := map[uint64]int{}
+	for i := 0; i < 3; i++ {
+		handedOut[handOut(t, first)] = 1
+	}
+	if len(handedOut) != 3 {
+		t.Fatalf("the first master handed out %v, want three ids", handedOut)
+	}
+	recorded := first.FileIdCeiling()
+	for id := range handedOut {
+		if id <= written || id >= recorded {
+			t.Fatalf("file id %d handed out with %d written and ids recorded up to %d", id, written, recorded)
+		}
+	}
+
+	// None of the three uploads has landed: the servers still report 1000.
+	for master := 2; master <= 3; master++ {
+		next := newFileIdTestTopology()
+		next.RaiseFileIdCeiling(recorded, "") // replayed from the raft log
+		next.Sequence.SetMax(written)         // reported by the volume servers
+		for i := 0; i < 3; i++ {
+			id := handOut(t, next)
+			if handedOut[id] != 0 {
+				t.Fatalf("master %d handed out file id %d, which master %d handed out before it", master, id, handedOut[id])
+			}
+			handedOut[id] = master
+		}
+		recorded = next.FileIdCeiling()
+	}
+}
+
+// The master that records a ceiling goes on counting where it was: the ids up
+// to the ceiling are its own to hand out, and one record covers a step of them.
+func TestRecordingAFileIdCeilingKeepsTheSequence(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.Sequence.SetMax(1000)
+	first := handOut(t, topo)
+	recorded := topo.FileIdCeiling()
+	for want := first + 1; want < first+100; want++ {
+		if id := handOut(t, topo); id != want {
+			t.Fatalf("handed out file id %d, want %d", id, want)
+		}
+	}
+	if got := topo.FileIdCeiling(); got != recorded {
+		t.Fatalf("ceiling moved from %d to %d within a step of ids", recorded, got)
+	}
+
+	// crossing the ceiling records the next one, and no id is at or past it
+	topo.Sequence.SetMax(recorded - 2)
+	for i := 0; i < 3; i++ {
+		if id := handOut(t, topo); id >= topo.FileIdCeiling() {
+			t.Fatalf("file id %d handed out at or past the recorded ceiling %d", id, topo.FileIdCeiling())
+		}
+	}
+	if topo.FileIdCeiling() == recorded {
+		t.Fatalf("ids handed out past the ceiling %d without a new record", recorded)
+	}
+}
+
+// catchingUpRaftServer is the raft server of a master that has just taken
+// over: the entries the master before it committed are applied on the way to
+// its own first one.
+type catchingUpRaftServer struct {
+	raft.Server
+	topo    *Topology
+	pending uint64 // a ceiling the previous master recorded, not applied here yet
+}
+
+func (s *catchingUpRaftServer) Do(command raft.Command) (interface{}, error) {
+	if s.pending != 0 {
+		s.topo.RaiseFileIdCeiling(s.pending, "previous")
+		s.pending = 0
+	}
+	c := command.(*MaxVolumeIdCommand)
+	s.topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
+	return nil, nil
+}
+
+// A master that has just taken over may not have applied the last ceiling of
+// the one before it when its first assignment comes. The id it has drawn by
+// then may be one the other master handed out: it must not go out.
+func TestMasterTakingOverDropsAFileIdDrawnBeforeItCaughtUp(t *testing.T) {
+	const applied, pending = 5000, 9000 // the previous master handed out ids up to 9000
+
+	topo := newFileIdTestTopology()
+	topo.RaiseFileIdCeiling(applied, "")
+	topo.RaftServer = &catchingUpRaftServer{topo: topo, pending: pending}
+
+	for i := 0; i < 3; i++ {
+		if id := handOut(t, topo); id < pending {
+			t.Fatalf("file id %d handed out, below the %d the master before recorded as handed out", id, pending)
+		}
+	}
+}
+
+// Ids made from the clock cannot be handed out twice, and are far apart:
+// recording a ceiling for them would cost a raft entry per id.
+func TestSnowflakeFileIdsRecordNoCeiling(t *testing.T) {
+	seq, err := sequence.NewSnowflakeSequencer("127.0.0.1:9333", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo := NewTopology("test", seq, 32*1024, 5, false)
+	handOut(t, topo)
+	if got := topo.FileIdCeiling(); got != 0 {
+		t.Fatalf("ceiling %d recorded for a snowflake id", got)
+	}
+}
+
+// Assignments run side by side: no id goes out twice or at the ceiling, and
+// crossing it does not take a record per assignment that was waiting.
+func TestConcurrentAssignmentsShareAFileIdCeiling(t *testing.T) {
+	topo := newFileIdTestTopology()
+	records := &countingRaftServer{topo: topo}
+	topo.RaftServer = records
+	topo.Sequence.SetMax(1000)
+	handOut(t, topo)
+	topo.Sequence.SetMax(topo.FileIdCeiling() - 500) // about to cross
+
+	const workers, each = 16, 200
+	ids := make(chan uint64, workers*each)
+	done := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for i := 0; i < each; i++ {
+				id, err := topo.nextFileId(1)
+				if err != nil {
+					t.Errorf("hand out a file id: %v", err)
+					return
+				}
+				ids <- id
+			}
+		}()
+	}
+	for w := 0; w < workers; w++ {
+		<-done
+	}
+	close(ids)
+	seen := map[uint64]bool{}
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("file id %d handed out twice", id)
+		}
+		if id >= topo.FileIdCeiling() {
+			t.Fatalf("file id %d handed out at or past the ceiling %d", id, topo.FileIdCeiling())
+		}
+		seen[id] = true
+	}
+	if got := records.count.Load(); got > 3 {
+		t.Fatalf("%d ceilings recorded for one crossing", got)
+	}
+}
+
+type countingRaftServer struct {
+	raft.Server
+	topo  *Topology
+	count atomic.Int32
+}
+
+func (s *countingRaftServer) Do(command raft.Command) (interface{}, error) {
+	s.count.Add(1)
+	c := command.(*MaxVolumeIdCommand)
+	s.topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
+	return nil, nil
+}
+
+// One draw can be larger than the step a ceiling is recorded ahead by: the
+// record after it has to leave room for the whole of the next draw.
+func TestFileIdDrawLargerThanTheCeilingStep(t *testing.T) {
+	topo := newFileIdTestTopology()
+	records := &countingRaftServer{topo: topo}
+	topo.RaftServer = records
+	topo.Sequence.SetMax(1000)
+
+	const count = fileIdCeilingStep + 1
+	for i := 0; i < 3; i++ {
+		id, err := topo.nextFileId(count)
+		if err != nil {
+			t.Fatalf("hand out %d file ids: %v", count, err)
+		}
+		if id+count > topo.FileIdCeiling() {
+			t.Fatalf("file ids %d..%d handed out past the ceiling %d", id, id+count-1, topo.FileIdCeiling())
+		}
+	}
+	if got := records.count.Load(); got > 6 {
+		t.Fatalf("%d ceilings recorded for 3 draws", got)
+	}
+
+	if _, err := topo.nextFileId(math.MaxUint32 + 1); err == nil {
+		t.Fatalf("handed out more file ids at once than the sequence can be checked against")
+	}
+}
+
+// A volume server can report a needle id near the largest one: a draw there
+// is refused rather than recording a ceiling that wraps around.
+func TestFileIdDrawNearTheLargestId(t *testing.T) {
+	topo := newFileIdTestTopology()
+	records := &countingRaftServer{topo: topo}
+	topo.RaftServer = records
+	topo.Sequence.SetMax(math.MaxUint64 - 2)
+
+	for i := 0; i < 2; i++ {
+		if id, err := topo.nextFileId(2); err == nil {
+			t.Fatalf("handed out file id %d next to the largest one", id)
+		}
+	}
+	if got := records.count.Load(); got != 0 {
+		t.Fatalf("%d ceilings recorded for draws that were refused", got)
+	}
+}
+
+// sameCeilingRaftServer is a master that has just taken over and proposes, as
+// its first ceiling, the very one the master before it recorded last and it
+// has not applied yet.
+type sameCeilingRaftServer struct {
+	raft.Server
+	topo     *Topology
+	previous uint64
+}
+
+func (s *sameCeilingRaftServer) Do(command raft.Command) (interface{}, error) {
+	c := command.(*MaxVolumeIdCommand)
+	if s.previous == 0 {
+		s.previous = c.FileIdCeiling
+		s.topo.RaiseFileIdCeiling(s.previous, "previous")
+	}
+	s.topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
+	return nil, nil
+}
+
+// The ceiling alone does not tell whose record it is: the one the master
+// before recorded moves the sequence even when this master proposed the same.
+func TestMasterTakingOverWithTheSameFileIdCeilingAsTheOneBefore(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.RaiseFileIdCeiling(5000, "")
+
+	raftServer := &sameCeilingRaftServer{topo: topo}
+	topo.RaftServer = raftServer
+	for i := 0; i < 3; i++ {
+		if id := handOut(t, topo); id < raftServer.previous {
+			t.Fatalf("file id %d handed out, below the %d the master before recorded as handed out", id, raftServer.previous)
+		}
+	}
+}
+
+// An assignment that cannot record its file ids hands out none, so it does not
+// count against the volume either.
+func TestPickForWriteChargesNothingWhenTheFileIdsAreNotRecorded(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":0, "replication":"000"}], "limit":10}}}}`, 30*1024*1024)
+	topo.RaftServer = failingRaftServer{}
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+
+	if fid, _, _, _, err := topo.PickForWrite(1, &VolumeGrowOption{ReplicaPlacement: rp}, vl, 0); err == nil {
+		t.Fatalf("file id %s handed out without a record of it", fid)
+	}
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	if pending := vl.sizeTracking[1].effectiveSize - vl.sizeTracking[1].reportedSize; pending != 0 {
+		t.Fatalf("an assignment that failed charged the volume %d bytes", pending)
+	}
+}

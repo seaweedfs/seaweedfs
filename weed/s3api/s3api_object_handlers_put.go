@@ -318,8 +318,12 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			// must read there too — a routed read can miss a marker the owner
 			// has not received yet.
 			existing, existErr := s3a.getEntry(fullDirPath, entryName)
-			if existErr != nil {
+			if errors.Is(existErr, filer_pb.ErrNotFound) {
 				return s3err.ErrNone
+			}
+			if existErr != nil {
+				glog.Errorf("PutObjectHandler: cannot read existing marker %s/%s: %v", bucket, object, existErr)
+				return s3err.ErrInternalError
 			}
 			if lockErr := s3a.enforceObjectLockOnEntry(existing, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); lockErr != nil {
 				glog.V(2).Infof("PutObjectHandler: object lock permissions check failed for %s/%s: %v", bucket, object, lockErr)

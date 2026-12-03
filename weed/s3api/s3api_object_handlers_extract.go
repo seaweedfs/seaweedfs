@@ -267,8 +267,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			// must read there too — a routed read can miss a marker the owner
 			// has not received yet.
 			existing, existErr := s3a.getEntry(dirName, entryName)
-			if existErr != nil {
+			if errors.Is(existErr, filer_pb.ErrNotFound) {
 				return s3err.ErrNone
+			}
+			if existErr != nil {
+				glog.Errorf("extractZipObject: cannot read existing marker %s/%s: %v", bucket, memberKey, existErr)
+				return s3err.ErrInternalError
 			}
 			if lockErr := s3a.enforceObjectLockOnEntry(existing, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
 				return s3err.ErrAccessDenied
