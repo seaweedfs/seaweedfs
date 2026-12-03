@@ -976,6 +976,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				if errors.Is(err, errObjectPrecondition) {
 					return s3err.ErrPreconditionFailed
 				}
+				if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+					return s3err.ErrKeyTooLongError
+				}
 				// The transaction may have committed the object before failing on
 				// the upload removal; a surviving entry references the manifests.
 				if exists, err := s3a.exists(dirName, entryName, false); err != nil || exists {
@@ -1073,6 +1076,9 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 			if errors.Is(err, errObjectPrecondition) {
 				return s3err.ErrPreconditionFailed
+			}
+			if errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+				return s3err.ErrKeyTooLongError
 			}
 			// The transaction may have committed the object before failing on
 			// the upload removal; a surviving entry references the manifests.
