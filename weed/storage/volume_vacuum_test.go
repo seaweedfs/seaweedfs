@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -1375,5 +1376,64 @@ func TestVacuumKeepsLargestNeedleId(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The heartbeat reads every volume of the server in turn, so one that waits
+// out a long commit stalls the whole heartbeat until the master drops the
+// server.
+func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	for i := uint64(1); i <= 3; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	// A reader the commit has to wait out keeps its exclusive lock pending,
+	// which queues every later RLock behind it.
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	reported := make(chan *master_pb.VolumeInformationMessage, 1)
+	go func() {
+		_, m := v.ToVolumeInformationMessage(nil)
+		reported <- m
+	}()
+	var during *master_pb.VolumeInformationMessage
+	select {
+	case during = <-reported:
+	case <-time.After(5 * time.Second):
+		v.dataFileAccessLock.RUnlock()
+		<-committed
+		t.Fatal("status read waited for the commit")
+	}
+	v.dataFileAccessLock.RUnlock()
+	if err := <-committed; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if during == nil || during.FileCount != 3 || during.DeleteCount != 1 {
+		t.Fatalf("status during the commit = %+v, want the volume as the commit started", during)
+	}
+	_, m := v.ToVolumeInformationMessage(nil)
+	if m == nil || m.FileCount != 2 || m.DeleteCount != 0 {
+		t.Fatalf("status after the commit = %+v, want the compacted volume", m)
 	}
 }

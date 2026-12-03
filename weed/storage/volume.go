@@ -50,6 +50,11 @@ type Volume struct {
 	// released so readers of this volume do not wait on it.
 	dataFileSyncLock     sync.Mutex
 	superBlockAccessLock sync.Mutex
+	// statusLock orders a compaction commit's start against status reads, so
+	// that while commitStatus is set no read queues behind the commit's
+	// exclusive dataFileAccessLock.
+	statusLock   sync.Mutex
+	commitStatus *volumeStatus
 
 	// The batch worker exists only once the volume takes a durable write. Most
 	// never do -- read-only, remote-tiered, or written without fsync -- and a
@@ -494,8 +499,24 @@ func (v *Volume) expiredLongEnough(maxDelayMinutes uint32) bool {
 	return false
 }
 
+// volumeStatus is what collectStatus reports about a loaded volume.
+type volumeStatus struct {
+	maxFileKey   types.NeedleId
+	datFileSize  int64
+	modTime      time.Time
+	fileCount    uint64
+	deletedCount uint64
+	deletedSize  uint64
+}
+
 func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, modTime time.Time, fileCount, deletedCount, deletedSize uint64, ok bool) {
+	v.statusLock.Lock()
+	if s := v.commitStatus; s != nil {
+		v.statusLock.Unlock()
+		return s.maxFileKey, s.datFileSize, s.modTime, s.fileCount, s.deletedCount, s.deletedSize, true
+	}
 	v.dataFileAccessLock.RLock()
+	v.statusLock.Unlock()
 	defer v.dataFileAccessLock.RUnlock()
 
 	if v.nm == nil || v.DataBackend == nil {
@@ -511,6 +532,26 @@ func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, 
 	deletedSize = v.nm.DeletedSize()
 
 	return
+}
+
+// holdStatusForCommit pins what collectStatus reports to the volume's status
+// as a compaction commit starts. The commit holds dataFileAccessLock across
+// makeupDiff and the reload, which on a large volume outlasts the master's
+// heartbeat timeout, and the heartbeat reads every volume of the server in
+// turn. The returned func lets status reads see the live volume again.
+func (v *Volume) holdStatusForCommit() (release func()) {
+	maxFileKey, datFileSize, modTime, fileCount, deletedCount, deletedSize, ok := v.collectStatus()
+	if !ok {
+		return func() {}
+	}
+	v.statusLock.Lock()
+	v.commitStatus = &volumeStatus{maxFileKey, datFileSize, modTime, fileCount, deletedCount, deletedSize}
+	v.statusLock.Unlock()
+	return func() {
+		v.statusLock.Lock()
+		v.commitStatus = nil
+		v.statusLock.Unlock()
+	}
 }
 
 // ToVolumeInformationMessage fills into with what the master is told about this
