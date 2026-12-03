@@ -89,6 +89,10 @@ func TestServeStdio(t *testing.T) {
 			t.Errorf("%s advertised = %v, want %v", name, ok, want)
 		}
 	}
+	var status *sftp.StatusError
+	if err := client.Symlink("/a", "/b"); !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
+		t.Errorf("Symlink = %v, want OP_UNSUPPORTED", err)
+	}
 	client.Close()
 
 	select {
