@@ -13,7 +13,8 @@ import (
 // segments and the chunks they name. It never writes or deletes. With
 // Orphans it also lists the volume's own pool, seg and root names that no
 // reachable root names (removal 7' deletes those inside the lease; Verify
-// only reports them).
+// only reports them). For a deleted volume it also reports leftover lists/
+// pages; live or deleting volumes can still have pending list work.
 
 // Verify depths.
 const (
@@ -442,6 +443,23 @@ func (v *verifier) orphans(ctx context.Context, h Head) error {
 		return nil
 	}
 	var found []Finding
+	// A deleted incarnation has no remaining list consumer. Do not infer
+	// reachability for list pages of a live/deleting volume: pending work and
+	// in-flight staging can legitimately keep them outside a root graph.
+	if h.State == StateDeleted {
+		names, err := v.opts.List(ctx, path.Join(v.base, v.vol, ListDir))
+		if err != nil {
+			return fmt.Errorf("layout: list %s: %w", path.Join(v.vol, ListDir), err)
+		}
+		for _, n := range names {
+			rel, err := (ListRef{Hash: n, Pages: 1}).Path()
+			if err != nil {
+				found = append(found, Finding{FindMalformed, path.Join(v.vol, ListDir, n), err.Error()})
+			} else {
+				found = append(found, Finding{FindOrphan, path.Join(v.vol, rel), "list page remains in a deleted volume directory; report only"})
+			}
+		}
+	}
 	for _, dir := range []string{RootDir, SegDir} {
 		names, err := v.opts.List(ctx, path.Join(v.base, v.vol, dir))
 		if err != nil {

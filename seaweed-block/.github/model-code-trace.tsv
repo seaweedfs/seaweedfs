@@ -206,3 +206,7 @@ core/frontend/chunkstore/layout/list_chain.go	QueueCap.Produce
 core/frontend/chunkstore/layout/delete_intent.go	QueueCap.Consume
 core/frontend/chunkstore/clean_intent_b.go	QueueCap.Consume
 core/frontend/chunkstore/layout/commit.go	QueueCap.TakeBack
+core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Stage
+core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Land
+core/frontend/chunkstore/layout/list_chain.go	VolDelSweep.Stage
+core/frontend/chunkstore/layout/list_chain.go	VolDelSweep.Land

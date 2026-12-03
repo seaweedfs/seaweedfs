@@ -283,7 +283,7 @@ func rootRefs(ctx context.Context, r *layout.Reader, rn layout.RootName) ([]layo
 	return out, err
 }
 
-// listObjects lists the volume's pool, segment and root entries.
+// listObjects lists the volume's pool, segment, root and immutable list entries.
 func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, error) {
 	dir := path.Join(c.base, v.Dir())
 	var out []string
@@ -300,7 +300,7 @@ func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, erro
 			out = append(out, path.Join(layout.PoolDir, b, n))
 		}
 	}
-	for _, sub := range []string{layout.SegDir, layout.RootDir} {
+	for _, sub := range []string{layout.SegDir, layout.RootDir, layout.ListDir} {
 		names, err := c.listAll(ctx, path.Join(dir, sub))
 		if err != nil {
 			return nil, err

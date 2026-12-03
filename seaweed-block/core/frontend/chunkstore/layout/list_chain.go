@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ListCursor is HEAD's bounded continuation. Generation identifies the
@@ -114,6 +115,11 @@ func listSession(h Head, me HolderID, session, kind string) error {
 	return nil
 }
 
+// ListStageRequestTimeout is VolDelSweep r3's RT: each staging attempt starts
+// its own deadline before HEAD is read, including its subsequent object write.
+// This bounds client waiting; it cannot cancel an already queued server apply.
+const ListStageRequestTimeout = 30 * time.Second
+
 // StageListPage writes a bounded page in the already-open snap session.
 // Ending the session during I/O may leave an orphan, but cannot authorize
 // its later publication: that CAS checks the original generation/session.
@@ -121,6 +127,8 @@ func StageListPage(ctx context.Context, st ListChainStore, me HolderID, session 
 	if p.Kind == ListSnapshotDeleteIntent {
 		return ListRef{}, fmt.Errorf("%w: use non-retagging snapshot-delete staging", ErrIdentity)
 	}
+	ctx, cancel := context.WithTimeout(ctx, ListStageRequestTimeout)
+	defer cancel()
 	h, found, err := st.ReadHead(ctx)
 	if err != nil {
 		return ListRef{}, err

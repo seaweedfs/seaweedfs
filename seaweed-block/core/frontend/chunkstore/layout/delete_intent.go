@@ -38,6 +38,8 @@ func StageSnapshotDeletePage(ctx context.Context, st ListChainStore, base uint64
 	if err != nil {
 		return ListRef{}, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, ListStageRequestTimeout)
+	defer cancel()
 	h, found, err := st.ReadHead(ctx)
 	if err != nil {
 		return ListRef{}, err
@@ -81,38 +83,43 @@ func adoptDeleteIntentPage(ctx context.Context, st ListChainStore, volume Volume
 	}
 	writer := deleteIntentWriter(base, ref)
 	for round := 0; round < maxEnsureRounds; round++ {
-		meta, found, err := st.Stat(ctx, rel)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return ErrListPageMissing
-		}
-		if meta.Volume != volume {
-			return ErrIdentity
-		}
-		h, exists, err := st.ReadHead(ctx)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return ErrHeadAbsent
-		}
-		if h.VolumeID != volume {
-			return ErrIdentity
-		}
-		if err := deleteIntentWindow(h, base); err != nil {
-			return err
-		}
-		if meta.Session == writer && meta.Mark == "" {
-			return nil
-		}
-		err = st.Reuse(ctx, rel, meta, writer)
+		err := func() error {
+			ctx, cancel := context.WithTimeout(ctx, ListStageRequestTimeout)
+			defer cancel()
+			meta, found, err := st.Stat(ctx, rel)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return ErrListPageMissing
+			}
+			if meta.Volume != volume {
+				return ErrIdentity
+			}
+			h, exists, err := st.ReadHead(ctx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return ErrHeadAbsent
+			}
+			if h.VolumeID != volume {
+				return ErrIdentity
+			}
+			if err := deleteIntentWindow(h, base); err != nil {
+				return err
+			}
+			if meta.Session == writer && meta.Mark == "" {
+				return nil
+			}
+			return st.Reuse(ctx, rel, meta, writer)
+		}()
 		if errors.Is(err, ErrPrecondition) {
 			continue
 		}
 		return err
 	}
+
 	return fmt.Errorf("%w: delete intent page kept moving during adoption", ErrPrecondition)
 }
 
