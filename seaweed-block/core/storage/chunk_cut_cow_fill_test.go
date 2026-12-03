@@ -51,7 +51,12 @@ func TestCutCOWV3_HeldFillIsCancelledByAbortAndDrained(t *testing.T) {
 	if w == nil {
 		t.Fatal("missing active window")
 	}
+	w.mu.Lock() // the copier adds entries under the window's lock
 	e := w.entries[2]
+	w.mu.Unlock()
+	if e == nil {
+		t.Fatal("no window entry for chunk 2")
+	}
 	e.mu.Lock()
 	state := e.state
 	e.mu.Unlock()
