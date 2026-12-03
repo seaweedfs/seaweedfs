@@ -264,6 +264,9 @@ func keyIDName(field, keyID string) (string, error) {
 	if strings.HasPrefix(keyID, "alias/") {
 		return "", fmt.Errorf("%s is an alias, not a key ID", field)
 	}
+	if keyName(keyID) != keyID {
+		return "", fmt.Errorf("%s is an ARN inside an ARN", field)
+	}
 	return keyID, nil
 }
 

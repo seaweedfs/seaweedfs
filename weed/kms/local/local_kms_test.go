@@ -422,4 +422,7 @@ func TestCreateKeyWithIDTakesAnARN(t *testing.T) {
 			t.Errorf("GetKeyID(%q) = %q, %v, want customer-a", keyID, got, err)
 		}
 	}
+	if _, err := p.CreateKeyWithID(arn[:strings.LastIndex(arn, "/")+1]+arn, "test"); err == nil {
+		t.Error("CreateKeyWithID took an ARN of an ARN, which no request can name")
+	}
 }
