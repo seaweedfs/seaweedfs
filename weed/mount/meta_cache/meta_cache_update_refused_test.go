@@ -27,6 +27,7 @@ func TestRefusedUpdateDropsTheListingOfItsDirectory(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			mc, store, dropped, _ := newFullDiskMetaCache(t, "/", "/d")
+			defer mc.Shutdown()
 			entry := &filer.Entry{
 				FullPath:        "/d/f",
 				Attr:            filer.Attr{Mode: 0o644, Crtime: time.Unix(1, 0), Mtime: time.Unix(1, 0)},
