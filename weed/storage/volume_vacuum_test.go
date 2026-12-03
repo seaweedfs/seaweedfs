@@ -1402,6 +1402,8 @@ func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
 		t.Fatalf("compact: %v", err)
 	}
 
+	footprint := v.diskFootprint()
+
 	// A reader the commit has to wait out keeps its exclusive lock pending,
 	// which queues every later RLock behind it.
 	v.dataFileAccessLock.RLock()
@@ -1412,12 +1414,18 @@ func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	reported := make(chan *master_pb.VolumeInformationMessage, 1)
+	type status struct {
+		message   *master_pb.VolumeInformationMessage
+		footprint uint64
+	}
+	reported := make(chan status, 1)
 	go func() {
+		// MaybeAdjustVolumeMax reads the footprint just before each heartbeat.
+		f := v.diskFootprint()
 		_, m := v.ToVolumeInformationMessage(nil)
-		reported <- m
+		reported <- status{m, f}
 	}()
-	var during *master_pb.VolumeInformationMessage
+	var during status
 	select {
 	case during = <-reported:
 	case <-time.After(5 * time.Second):
@@ -1429,8 +1437,11 @@ func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
 	if err := <-committed; err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if during == nil || during.FileCount != 3 || during.DeleteCount != 1 || during.CompactRevision != 0 {
-		t.Fatalf("status during the commit = %+v, want the volume as the commit started", during)
+	if m := during.message; m == nil || m.FileCount != 3 || m.DeleteCount != 1 || m.CompactRevision != 0 {
+		t.Fatalf("status during the commit = %+v, want the volume as the commit started", m)
+	}
+	if during.footprint != footprint {
+		t.Fatalf("footprint during the commit = %d, want %d", during.footprint, footprint)
 	}
 	_, m := v.ToVolumeInformationMessage(nil)
 	if m == nil || m.FileCount != 2 || m.DeleteCount != 0 || m.CompactRevision != 1 {

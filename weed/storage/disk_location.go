@@ -796,11 +796,9 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 		if vol.IsReadOnly() {
 			continue
 		}
-		datSize, idxSize, _ := vol.FileStat()
-		// A preallocated volume already holds its space on disk.
-		datSize = max(datSize, vol.datAllocatedSize())
-		unUsedSpaceVolume := int64(volumeSizeLimit) - int64(datSize+idxSize)
-		glog.V(4).Infof("Volume stats for %d: volumeSizeLimit=%d, datSize=%d idxSize=%d unused=%d", vol.Id, volumeSizeLimit, datSize, idxSize, unUsedSpaceVolume)
+		footprint := vol.diskFootprint()
+		unUsedSpaceVolume := int64(volumeSizeLimit) - int64(footprint)
+		glog.V(4).Infof("Volume stats for %d: volumeSizeLimit=%d, footprint=%d unused=%d", vol.Id, volumeSizeLimit, footprint, unUsedSpaceVolume)
 		if unUsedSpaceVolume >= 0 {
 			unUsedSpace += uint64(unUsedSpaceVolume)
 		}

@@ -891,13 +891,7 @@ impl DiskLocation {
             if vol.is_read_only() {
                 continue;
             }
-            // A preallocated volume already holds its space on disk.
-            let dat_size = vol
-                .dat_file_size()
-                .unwrap_or(0)
-                .max(vol.dat_allocated_size());
-            let idx_size = vol.idx_file_size();
-            let used = dat_size + idx_size;
+            let used = vol.disk_footprint();
             if volume_size_limit > used {
                 unused += volume_size_limit - used;
             }

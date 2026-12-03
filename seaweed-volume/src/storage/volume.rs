@@ -1059,8 +1059,15 @@ pub struct VolumeStatus {
     pub compaction_revision: u16,
 }
 
+/// What a compaction commit pins for status reads while it holds the volume.
+#[derive(Clone, Copy)]
+struct CommitStatus {
+    status: VolumeStatus,
+    disk_footprint: u64,
+}
+
 /// Lets `collect_status` read the live volume again once a commit is done.
-struct CommitStatusHold<'a>(&'a Mutex<Option<VolumeStatus>>);
+struct CommitStatusHold<'a>(&'a Mutex<Option<CommitStatus>>);
 
 impl Drop for CommitStatusHold<'_> {
     fn drop(&mut self) {
@@ -1781,7 +1788,7 @@ pub struct Volume {
     /// Go's statusLock and commitStatus: while a compaction commit holds the
     /// volume, `collect_status` answers with the status it started from
     /// instead of waiting out the reload.
-    commit_status: Mutex<Option<VolumeStatus>>,
+    commit_status: Mutex<Option<CommitStatus>>,
 
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
@@ -6053,10 +6060,13 @@ impl Volume {
     /// exceeds the file size when the file was preallocated with
     /// `FALLOC_FL_KEEP_SIZE`.
     pub fn dat_allocated_size(&self) -> u64 {
+        Self::dat_allocated_size_io(&self.io.read().unwrap())
+    }
+
+    fn dat_allocated_size_io(io: &VolumeIo) -> u64 {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let io = self.io.read().unwrap();
             io.dat_file
                 .as_ref()
                 .and_then(|f| f.metadata().ok())
@@ -6064,6 +6074,7 @@ impl Volume {
         }
         #[cfg(not(unix))]
         {
+            let _ = io;
             0
         }
     }
@@ -6077,8 +6088,8 @@ impl Volume {
     /// collectStatus.
     pub fn collect_status(&self) -> VolumeStatus {
         let held = self.commit_status.lock().unwrap();
-        if let Some(status) = *held {
-            return status;
+        if let Some(pinned) = *held {
+            return pinned.status;
         }
         let io = self.io.read().unwrap();
         drop(held);
@@ -6102,8 +6113,30 @@ impl Volume {
     /// holdStatusForCommit.
     fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
         let status = self.collect_status();
-        *self.commit_status.lock().unwrap() = Some(status);
+        let disk_footprint = self.disk_footprint();
+        *self.commit_status.lock().unwrap() = Some(CommitStatus {
+            status,
+            disk_footprint,
+        });
         CommitStatusHold(&self.commit_status)
+    }
+
+    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
+    /// the volume, a preallocated .dat in full. While a commit holds the
+    /// volume it is the footprint the commit started from. Mirrors Go's
+    /// diskFootprint.
+    pub fn disk_footprint(&self) -> u64 {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.disk_footprint;
+        }
+        let io = self.io.read().unwrap();
+        drop(held);
+        let dat_size = self
+            .current_dat_file_size_io(&io)
+            .unwrap_or(0)
+            .max(Self::dat_allocated_size_io(&io));
+        dat_size + io.nm.as_ref().map_or(0, |nm| nm.index_file_size())
     }
 
     fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {

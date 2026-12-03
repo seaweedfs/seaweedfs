@@ -3819,6 +3819,7 @@ mod tests {
         let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
         let before = vol.collect_status();
         assert_eq!(before.file_count, 1);
+        let footprint = vol.disk_footprint();
         let (_hook, in_window, release) = hold_commit_in_swap_window(vid);
         let commit = commit_like_the_rpc(store.clone(), vid);
         in_window
@@ -3826,12 +3827,14 @@ mod tests {
             .expect("the commit never reached its swap window");
 
         let during = vol.collect_status();
+        let footprint_during = vol.disk_footprint();
         release.send(()).unwrap();
         commit
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the commit never finished")
             .unwrap();
         assert_eq!(during, before);
+        assert_eq!(footprint_during, footprint);
         let after = vol.collect_status();
         assert_eq!(after.file_count, 1);
         assert!(after.dat_file_size > 0);

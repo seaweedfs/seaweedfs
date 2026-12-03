@@ -53,8 +53,9 @@ type Volume struct {
 	// statusLock orders a compaction commit's start against status reads, so
 	// that while commitStatus is set no read queues behind the commit's
 	// exclusive dataFileAccessLock.
-	statusLock   sync.Mutex
-	commitStatus *volumeStatus
+	statusLock      sync.Mutex
+	commitStatus    *volumeStatus
+	commitFootprint uint64
 
 	// The batch worker exists only once the volume takes a durable write. Most
 	// never do -- read-only, remote-tiered, or written without fsync -- and a
@@ -241,20 +242,32 @@ func (v *Volume) FileStat() (datSize uint64, idxSize uint64, modTime time.Time) 
 	return // -1 causes integer overflow and the volume to become unwritable.
 }
 
-// datAllocatedSize returns the disk space held by the .dat file, or 0 when it is unknown.
-func (v *Volume) datAllocatedSize() uint64 {
+// diskFootprint is the .dat and .idx bytes UnUsedSpace counts against the
+// volume, a preallocated .dat in full. While a commit holds the volume it is
+// the footprint the commit started from.
+func (v *Volume) diskFootprint() uint64 {
+	v.statusLock.Lock()
+	if v.commitStatus != nil {
+		defer v.statusLock.Unlock()
+		return v.commitFootprint
+	}
 	v.dataFileAccessLock.RLock()
+	v.statusLock.Unlock()
 	defer v.dataFileAccessLock.RUnlock()
 
-	df, ok := v.DataBackend.(*backend.DiskFile)
-	if !ok {
+	if v.DataBackend == nil {
 		return 0
 	}
-	fi, err := df.File.Stat()
-	if err != nil {
-		return 0
+	var datSize, idxSize uint64
+	if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
+		datSize, idxSize = uint64(datFileSize), v.nm.IndexFileSize()
 	}
-	return AllocatedSize(fi)
+	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
+		if fi, err := df.File.Stat(); err == nil {
+			datSize = max(datSize, AllocatedSize(fi))
+		}
+	}
+	return datSize + idxSize
 }
 
 func (v *Volume) ContentSize() uint64 {
@@ -543,8 +556,9 @@ func (v *Volume) holdStatusForCommit() (release func()) {
 	if !ok {
 		return func() {}
 	}
+	footprint := v.diskFootprint()
 	v.statusLock.Lock()
-	v.commitStatus = &status
+	v.commitStatus, v.commitFootprint = &status, footprint
 	v.statusLock.Unlock()
 	return func() {
 		v.statusLock.Lock()
