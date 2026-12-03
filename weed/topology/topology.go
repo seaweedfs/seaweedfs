@@ -782,6 +782,9 @@ func (t *Topology) nextFileId(count uint64) (uint64, error) {
 	for {
 		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
 		id := t.Sequence.NextFileId(count)
+		if id > math.MaxUint64-2*count-fileIdCeilingStep {
+			return 0, fmt.Errorf("file ids are used up at %d", id)
+		}
 		if own != 0 && own == ceiling && id+count <= ceiling {
 			return id, nil
 		}

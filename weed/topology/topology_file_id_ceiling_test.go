@@ -230,6 +230,24 @@ func TestFileIdDrawLargerThanTheCeilingStep(t *testing.T) {
 	}
 }
 
+// A volume server can report a needle id near the largest one: a draw there
+// is refused rather than recording a ceiling that wraps around.
+func TestFileIdDrawNearTheLargestId(t *testing.T) {
+	topo := newFileIdTestTopology()
+	records := &countingRaftServer{topo: topo}
+	topo.RaftServer = records
+	topo.Sequence.SetMax(math.MaxUint64 - 2)
+
+	for i := 0; i < 2; i++ {
+		if id, err := topo.nextFileId(2); err == nil {
+			t.Fatalf("handed out file id %d next to the largest one", id)
+		}
+	}
+	if got := records.count.Load(); got != 0 {
+		t.Fatalf("%d ceilings recorded for draws that were refused", got)
+	}
+}
+
 // sameCeilingRaftServer is a master that has just taken over and proposes, as
 // its first ceiling, the very one the master before it recorded last and it
 // has not applied yet.
