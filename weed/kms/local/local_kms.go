@@ -558,17 +558,19 @@ func (p *LocalKMSProvider) getKey(keyIdentifier string) (*LocalKey, error) {
 	p.mu.RUnlock()
 
 	// Key doesn't exist - create on-demand if enabled and key identifier is reasonable
-	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(keyIdentifier) {
-		glog.V(1).Infof("Creating on-demand local KMS key: %s", keyIdentifier)
-		key, err := p.createOnDemandKey(keyIdentifier)
+	if keyIdentifier != "" && p.enableOnDemandCreate && p.isReasonableKeyIdentifier(name) {
+		glog.V(1).Infof("Creating on-demand local KMS key: %s", name)
+		key, err := p.createOnDemandKey(name)
 		if err != nil {
 			return nil, &kms.KMSError{
 				Code:    kms.ErrCodeKMSInternalFailure,
-				Message: fmt.Sprintf("Failed to create on-demand key %s: %v", keyIdentifier, err),
+				Message: fmt.Sprintf("Failed to create on-demand key %s: %v", name, err),
 				KeyID:   keyIdentifier,
 			}
 		}
-		return key, nil
+		if namedKey(key) {
+			return key, nil
+		}
 	}
 
 	return nil, &kms.KMSError{

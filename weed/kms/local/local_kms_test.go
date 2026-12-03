@@ -437,3 +437,15 @@ func TestKeyARNNamesNoAlias(t *testing.T) {
 		t.Fatalf("GenerateDataKey of a key ARN spelling an alias = %v, want NotFoundException", err)
 	}
 }
+
+func TestOnDemandKeyByARN(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"enableOnDemandCreate": true}`))
+	resp := wrap(t, p, "arn:aws:kms:local:000000000000:key/bucket-key")
+	if resp.KeyID != "bucket-key" {
+		t.Fatalf("on-demand key from an ARN has ID %q, want bucket-key", resp.KeyID)
+	}
+	if again := wrap(t, p, "bucket-key"); again.KeyID != "bucket-key" {
+		t.Fatalf("GenerateDataKey(bucket-key) used key %q", again.KeyID)
+	}
+	unwrap(t, p, resp)
+}
