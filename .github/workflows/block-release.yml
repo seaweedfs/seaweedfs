@@ -50,6 +50,12 @@ jobs:
             echo "refusing to publish: tag ${version} is not vX.Y.Z or vX.Y.Z-pre" >&2
             exit 1
           fi
+          notes="seaweed-block/docs/releases/${version%%-*}.md"
+          if [[ ! -s "${notes}" ]]; then
+            echo "refusing to publish: release notes ${notes} are missing or empty" >&2
+            exit 1
+          fi
+          echo "notes=${notes}" >> "$GITHUB_OUTPUT"
           stable=false
           move_alpha=false
           if [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -95,12 +101,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BLOCK_DIGEST: ${{ steps.block.outputs.digest }}
+          NOTES: ${{ steps.tags.outputs.notes }}
         shell: bash
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#seaweed-block/}"
-          notes="seaweed-block/docs/releases/${version%%-*}.md"
-          test -s "$notes"
           out="$RUNNER_TEMP/block-release"
           mkdir -p "$out/bin"
           docker pull "${BLOCK_IMAGE}@${BLOCK_DIGEST}"
@@ -113,6 +118,6 @@ jobs:
           asset="sw-block-${version}-linux-amd64.tar.gz"
           tar -C "$out/bin" -czf "$out/$asset" blockmaster blockvolume sw-block
           (cd "$out" && sha256sum "$asset" >SHA256SUMS)
-          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "Seaweed Block $version" --notes-file "$notes")
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "Seaweed Block $version" --notes-file "$NOTES")
           if [[ "$version" == *-* ]]; then args+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" "${args[@]}"
