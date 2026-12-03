@@ -31,6 +31,8 @@ type SftpServer struct {
 	filerSigningExpiresAfter int
 	bucketsDir               string
 
+	downloads *downloads // shared by all sessions
+
 	uploadsMu sync.Mutex
 	uploads   map[string][]*SeaweedSftpFileWriter
 }

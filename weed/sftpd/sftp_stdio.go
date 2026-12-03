@@ -61,6 +61,7 @@ func ServeStdio(options *SFTPServiceOptions, u *user.User, rw io.ReadWriteCloser
 		options.FilerSigningExpiresAfter,
 		options.BucketsDir,
 	)
+	fs.downloads = newDownloads(options)
 	if u.HomeDir != "/" {
 		if err := fs.EnsureHomeDirectory(); err != nil {
 			glog.Errorf("Failed to ensure home directory for user %s: %v", u.Username, err)

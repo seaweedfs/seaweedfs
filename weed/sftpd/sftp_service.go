@@ -24,6 +24,7 @@ type SFTPService struct {
 	options     SFTPServiceOptions
 	userStore   user.Store
 	authManager *auth.Manager
+	downloads   *downloads
 }
 
 // SFTPServiceOptions contains all configuration options for the SFTP service.
@@ -60,7 +61,7 @@ type SFTPServiceOptions struct {
 
 // NewSFTPService creates a new service instance.
 func NewSFTPService(options *SFTPServiceOptions) *SFTPService {
-	service := SFTPService{options: *options}
+	service := SFTPService{options: *options, downloads: newDownloads(options)}
 
 	// Initialize user store
 	userStore, err := user.NewFileStore(options.UserStoreFile)
@@ -218,6 +219,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		s.options.FilerSigningExpiresAfter,
 		s.options.BucketsDir,
 	)
+	userFs.downloads = s.downloads
 
 	// Ensure home directory exists with proper permissions
 	if err := userFs.EnsureHomeDirectory(); err != nil {

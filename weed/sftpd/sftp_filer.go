@@ -152,7 +152,7 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewSeaweedFileReaderAt(fs, entry), nil
+	return fs.newFileReaderAt(r.Context(), absPath, entry)
 }
 
 func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
