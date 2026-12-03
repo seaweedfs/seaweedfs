@@ -2499,7 +2499,6 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
-// setResponseHeaders sets all standard HTTP response headers from entry metadata
 // objectContentType is the Content-Type GET and HEAD send for entry, and a
 // metadata=true listing shows: the stored type, else inode/symlink for a
 // symlink, else one guessed from the name.
@@ -2520,6 +2519,7 @@ func objectContentType(entry *filer_pb.Entry) string {
 	return mimeType
 }
 
+// setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
 	if entry == nil {
