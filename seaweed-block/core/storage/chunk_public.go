@@ -51,6 +51,7 @@ var (
 	ErrCutCOWAborted          = errCutCOWAborted
 	ErrChunkKeyExists         = errChunkKeyExists
 	ErrChunkHeadPrecondition  = errChunkHeadPrecondition
+	ErrChunkHeadWriteRefused  = errChunkHeadWriteRefused
 	ErrChunkHeadDeleted       = errChunkHeadDeleted
 	ErrChunkLayerFenced       = errChunkLayerFenced
 	ErrChunkEvictRefused      = errChunkEvictRefused

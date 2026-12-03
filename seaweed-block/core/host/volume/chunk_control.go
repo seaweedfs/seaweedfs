@@ -438,6 +438,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusConflict, "layout_refused", false
 	case errors.As(err, &ce):
 		return catalogStatus(ce.Code), ce.Code, ce.Retryable
+	case errors.Is(err, layout.ErrFormatLevelBelowHeadVersion):
+		return http.StatusConflict, "format_level_below_head_version", false
 	case errors.Is(err, storage.ErrChunkLSNBehind):
 		return http.StatusConflict, codeLSNBehind, false
 	case errors.Is(err, durable.ErrChunkAwaitingAuthority):

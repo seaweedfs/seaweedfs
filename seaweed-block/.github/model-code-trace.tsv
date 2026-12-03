@@ -284,3 +284,8 @@ cmd/sw-block/cut_progress_poll.go	CutTime.CliServerUnknown
 core/storage/chunk_manual_cut.go	HolderInterface.Fence
 core/storage/chunk_manual_cut.go	CutTime.SettleInherited
 core/storage/cut_progress_window.go	CutWindow.CallTimeout
+core/frontend/chunkstore/layout_remote.go	FormatGate.Upgrade1
+core/storage/chunk_layer.go	FormatGate.Upgrade1
+core/storage/chunk_seam.go	FormatGate.Upgrade1
+core/storage/chunk_public.go	FormatGate.Upgrade1
+core/host/volume/chunk_control.go	FormatGate.Upgrade1

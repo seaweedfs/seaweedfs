@@ -1489,6 +1489,9 @@ func layoutRemoteErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, layout.ErrFormatLevelBelowHeadVersion):
+		// The shared format guard answered before any conditional HEAD write.
+		return fmt.Errorf("%w: %w", storage.ErrChunkHeadWriteRefused, err)
 	case errors.Is(err, layout.ErrNotHolder), errors.Is(err, layout.ErrStaleEpoch), errors.Is(err, layout.ErrDetached),
 		errors.Is(err, layout.ErrPositionBehind):
 		return fmt.Errorf("%w: %w", storage.ErrChunkLayerFenced, err)

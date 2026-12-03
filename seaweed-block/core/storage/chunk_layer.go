@@ -2237,6 +2237,13 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 		persistCapturedMap(capturedVersions)
 		return l.cutDone(chunkCutResult{H: h, Head: l.resultHead(next), FullHash: all}, detach), nil
 	}
+	if errors.Is(casErr, errChunkHeadWriteRefused) && !errors.Is(casErr, errChunkCASOutcomeUnknown) {
+		// An answered pre-write refusal cannot land later. Keep reusable
+		// uploads, but do not invent a pending proposal or a settlement wait.
+		st.CASResult = "refused"
+		l.requeueCut(all)
+		return chunkCutResult{}, casErr
+	}
 	// Precondition or unknown outcome: resolve by re-reading HEAD, never by
 	// a blind retry.
 	keepPending := func() {

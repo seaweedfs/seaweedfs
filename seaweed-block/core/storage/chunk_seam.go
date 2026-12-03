@@ -226,8 +226,9 @@ func chunkHeadIsDetached(h chunkHead) bool { return h.State == chunkHeadDetached
 // exists, or once existed, fails with errChunkKeyExists and never replaces
 // stored bytes. CASHead installs next only when the stored HEAD matches
 // expected and returns the new generation; a mismatch fails with
-// errChunkHeadPrecondition. Any other CASHead error leaves the outcome
-// unknown: the caller re-reads HEAD after every such result before any
+// errChunkHeadPrecondition. errChunkHeadWriteRefused proves this call made
+// no conditional write and preserves its typed refusal. Any other CASHead
+// error leaves the outcome unknown: the caller re-reads HEAD before any
 // further CAS, never retries blindly, and reports no success or frontier
 // advance while it is unresolved.
 //
@@ -698,6 +699,7 @@ var (
 	errChunkLayerNotImplemented = errors.New("storage: chunk layer not implemented")
 	errChunkKeyExists           = errors.New("storage: chunk key already exists")
 	errChunkHeadPrecondition    = errors.New("storage: chunk HEAD precondition failed")
+	errChunkHeadWriteRefused    = errors.New("storage: chunk HEAD write refused before publication")
 	errChunkHeadDeleted         = errors.New("storage: chunk HEAD is being deleted or deleted")
 	errChunkLayerFenced         = errors.New("storage: chunk layer fenced")
 	errChunkEvictRefused        = errors.New("storage: chunk eviction refused")

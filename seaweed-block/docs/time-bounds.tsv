@@ -196,12 +196,12 @@ core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1
 core/host/master/workspace_service.go	services.AckWorkspaceRevoked	context.WithTimeout	1	236	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout	1	355	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.PreviewWorkspaceMove	context.WithTimeout	1	623	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
-core/host/volume/chunk_control.go	chunkContext	context.WithTimeout	1	570	pending-fix	SnapOps.Start	HTTP chunk handlers' default 5 min total (manual cut, snapshot, backup); fix #964 and its waiter follow-up
-core/host/volume/chunk_control.go	StatusServer.handleChunkCut	time.NewTimer	1	625	per-call	CutTime.InProgress	one POST observation answers by W or earlier on a sequence rise or terminal result; worker owns the independent cut window
-core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	context.WithTimeout	1	797	pending-fix	SnapOps.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
-core/host/volume/chunk_control.go	chunkControl.snapshotOperationAttempt	context.WithTimeout	1	1031	per-call	SnapOps.Start	one RPC or request
-core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Now().Add	1	1165	pending-fix	SnapOps.Start	unmeasured: the holder's snapshot-delete resume loop (30 s) around intent preparation; a measurement at the cap or a window is owed
-core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.After	1	1188	control-timer	SnapOps.Start	resume loop poll
+core/host/volume/chunk_control.go	chunkContext	context.WithTimeout	1	572	pending-fix	SnapOps.Start	HTTP chunk handlers' default 5 min total (manual cut, snapshot, backup); fix #964 and its waiter follow-up
+core/host/volume/chunk_control.go	StatusServer.handleChunkCut	time.NewTimer	1	627	per-call	CutTime.InProgress	one POST observation answers by W or earlier on a sequence rise or terminal result; worker owns the independent cut window
+core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	context.WithTimeout	1	799	pending-fix	SnapOps.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
+core/host/volume/chunk_control.go	chunkControl.snapshotOperationAttempt	context.WithTimeout	1	1033	per-call	SnapOps.Start	one RPC or request
+core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Now().Add	1	1167	pending-fix	SnapOps.Start	unmeasured: the holder's snapshot-delete resume loop (30 s) around intent preparation; a measurement at the cap or a window is owed
+core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.After	1	1190	control-timer	SnapOps.Start	resume loop poll
 core/host/volume/host.go	Host.runRoleRetry	time.After	1	550	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	role retry delay
 core/host/volume/host.go	Host.runHeartbeat	context.WithTimeout	1	792	per-call	FormatGate.Downgrade; FormatGate.Upgrade	one RPC or request
 core/host/volume/host.go	Host.runSubscribe	time.After	1	962	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	subscribe retry backoff
