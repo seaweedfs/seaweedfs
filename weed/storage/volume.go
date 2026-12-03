@@ -501,19 +501,20 @@ func (v *Volume) expiredLongEnough(maxDelayMinutes uint32) bool {
 
 // volumeStatus is what collectStatus reports about a loaded volume.
 type volumeStatus struct {
-	maxFileKey   types.NeedleId
-	datFileSize  int64
-	modTime      time.Time
-	fileCount    uint64
-	deletedCount uint64
-	deletedSize  uint64
+	maxFileKey      types.NeedleId
+	datFileSize     int64
+	modTime         time.Time
+	fileCount       uint64
+	deletedCount    uint64
+	deletedSize     uint64
+	compactRevision uint16
 }
 
-func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, modTime time.Time, fileCount, deletedCount, deletedSize uint64, ok bool) {
+func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
 	v.statusLock.Lock()
-	if s := v.commitStatus; s != nil {
+	if pinned := v.commitStatus; pinned != nil {
 		v.statusLock.Unlock()
-		return s.maxFileKey, s.datFileSize, s.modTime, s.fileCount, s.deletedCount, s.deletedSize, true
+		return *pinned, true
 	}
 	v.dataFileAccessLock.RLock()
 	v.statusLock.Unlock()
@@ -523,15 +524,13 @@ func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, 
 		return
 	}
 
-	ok = true
-
-	maxFileKey = v.nm.MaxFileKey()
-	datFileSize, modTime, _ = v.DataBackend.GetStat()
-	fileCount = uint64(v.nm.FileCount())
-	deletedCount = uint64(v.nm.DeletedCount())
-	deletedSize = v.nm.DeletedSize()
-
-	return
+	status.maxFileKey = v.nm.MaxFileKey()
+	status.datFileSize, status.modTime, _ = v.DataBackend.GetStat()
+	status.fileCount = uint64(v.nm.FileCount())
+	status.deletedCount = uint64(v.nm.DeletedCount())
+	status.deletedSize = v.nm.DeletedSize()
+	status.compactRevision = v.SuperBlock.CompactionRevision
+	return status, true
 }
 
 // holdStatusForCommit pins what collectStatus reports to the volume's status
@@ -540,12 +539,12 @@ func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, 
 // heartbeat timeout, and the heartbeat reads every volume of the server in
 // turn. The returned func lets status reads see the live volume again.
 func (v *Volume) holdStatusForCommit() (release func()) {
-	maxFileKey, datFileSize, modTime, fileCount, deletedCount, deletedSize, ok := v.collectStatus()
+	status, ok := v.collectStatus()
 	if !ok {
 		return func() {}
 	}
 	v.statusLock.Lock()
-	v.commitStatus = &volumeStatus{maxFileKey, datFileSize, modTime, fileCount, deletedCount, deletedSize}
+	v.commitStatus = &status
 	v.statusLock.Unlock()
 	return func() {
 		v.statusLock.Lock()
@@ -559,7 +558,7 @@ func (v *Volume) holdStatusForCommit() (release func()) {
 // the volumes it reports fills the same message for all the rest.
 func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMessage) (types.NeedleId, *master_pb.VolumeInformationMessage) {
 
-	maxFileKey, volumeSize, modTime, fileCount, deletedCount, deletedSize, ok := v.collectStatus()
+	status, ok := v.collectStatus()
 
 	if !ok {
 		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
@@ -572,7 +571,7 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	// legitimately lives in cloud storage. Only a present .dat is cached for 30s; a
 	// missing one is re-checked every heartbeat so the volume stays suppressed until
 	// the file returns.
-	if fileCount > 0 && !v.HasRemoteFile() {
+	if status.fileCount > 0 && !v.HasRemoteFile() {
 		const diskCheckIntervalNs = 30 * int64(time.Second)
 		now := time.Now().UnixNano()
 		if now-v.lastDiskCheckNs.Load() > diskCheckIntervalNs {
@@ -589,22 +588,22 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 		volumeInfo = &master_pb.VolumeInformationMessage{}
 	}
 	volumeInfo.Id = uint32(v.Id)
-	volumeInfo.Size = uint64(volumeSize)
+	volumeInfo.Size = uint64(status.datFileSize)
 	volumeInfo.Collection = v.Collection
-	volumeInfo.FileCount = fileCount
-	volumeInfo.DeleteCount = deletedCount
-	volumeInfo.DeletedByteCount = deletedSize
+	volumeInfo.FileCount = status.fileCount
+	volumeInfo.DeleteCount = status.deletedCount
+	volumeInfo.DeletedByteCount = status.deletedSize
 	volumeInfo.ReadOnly, volumeInfo.ReadOnlyCanDelete = v.reportedReadOnly()
 	volumeInfo.ReplicaPlacement = uint32(v.ReplicaPlacement.Byte())
 	volumeInfo.Version = uint32(v.Version())
 	volumeInfo.Ttl = v.Ttl.ToUint32()
-	volumeInfo.CompactRevision = uint32(v.SuperBlock.CompactionRevision)
-	volumeInfo.ModifiedAtSecond = modTime.Unix()
+	volumeInfo.CompactRevision = uint32(status.compactRevision)
+	volumeInfo.ModifiedAtSecond = status.modTime.Unix()
 	volumeInfo.DiskType = string(v.location.DiskType)
 	volumeInfo.DiskId = v.diskId
 	volumeInfo.RemoteStorageName, volumeInfo.RemoteStorageKey = v.RemoteStorageNameKey()
 
-	return maxFileKey, volumeInfo
+	return status.maxFileKey, volumeInfo
 }
 
 func (v *Volume) RemoteStorageNameKey() (storageName, storageKey string) {

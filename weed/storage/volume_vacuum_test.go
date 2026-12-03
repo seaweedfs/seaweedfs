@@ -331,7 +331,7 @@ func TestCommitCompactWithoutTempFilesKeepsVolumeLoaded(t *testing.T) {
 	if err := v.CommitCompact(); err == nil {
 		t.Fatal("second commit succeeded without .cpd/.cpx")
 	}
-	if _, _, _, _, _, _, ok := v.collectStatus(); !ok {
+	if _, ok := v.collectStatus(); !ok {
 		t.Fatal("volume dropped out of the heartbeat after the refused commit")
 	}
 	if _, err := os.Stat(v.FileName(".cpc")); !os.IsNotExist(err) {
@@ -373,7 +373,7 @@ func TestCommitCompactMakeupDiffFailureKeepsVolumeLoaded(t *testing.T) {
 	if err := v.CommitCompact(); err == nil {
 		t.Fatal("commit succeeded with a mismatched compaction revision")
 	}
-	if _, _, _, _, _, _, ok := v.collectStatus(); !ok {
+	if _, ok := v.collectStatus(); !ok {
 		t.Fatal("volume dropped out of the heartbeat after a failed makeupDiff")
 	}
 	for i, want := range written {
@@ -1429,11 +1429,11 @@ func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
 	if err := <-committed; err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if during == nil || during.FileCount != 3 || during.DeleteCount != 1 {
+	if during == nil || during.FileCount != 3 || during.DeleteCount != 1 || during.CompactRevision != 0 {
 		t.Fatalf("status during the commit = %+v, want the volume as the commit started", during)
 	}
 	_, m := v.ToVolumeInformationMessage(nil)
-	if m == nil || m.FileCount != 2 || m.DeleteCount != 0 {
+	if m == nil || m.FileCount != 2 || m.DeleteCount != 0 || m.CompactRevision != 1 {
 		t.Fatalf("status after the commit = %+v, want the compacted volume", m)
 	}
 }

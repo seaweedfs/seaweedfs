@@ -1426,7 +1426,7 @@ fn build_heartbeat_with_ec_status(
                     replica_placement: vol.super_block().replica_placement.to_byte() as u32,
                     version: vol.super_block().version.0 as u32,
                     ttl: vol.super_block().ttl.to_u32(),
-                    compact_revision: vol.super_block().compaction_revision as u32,
+                    compact_revision: status.compaction_revision as u32,
                     // The .dat mtime, as Go reports: the shell's quiet-period
                     // gates read this as "last touched", which a delete has to
                     // count towards even though the TTL clock ignores it.

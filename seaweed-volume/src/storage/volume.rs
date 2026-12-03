@@ -1056,6 +1056,7 @@ pub struct VolumeStatus {
     pub file_count: i64,
     pub deleted_count: i64,
     pub deleted_size: u64,
+    pub compaction_revision: u16,
 }
 
 /// Lets `collect_status` read the live volume again once a commit is done.
@@ -6089,6 +6090,7 @@ impl Volume {
             file_count: nm.map_or(0, |nm| nm.file_count()),
             deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
             deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+            compaction_revision: self.super_block.read().unwrap().compaction_revision,
         }
     }
 
