@@ -53,9 +53,8 @@ class PortTests(unittest.TestCase):
         self.assertIn('docker pull "${BLOCK_IMAGE}@${BLOCK_DIGEST}"', text)
         self.assertIn('gh release create "$GITHUB_REF_NAME"', text)
         self.assertIn('--latest=false', text)
-        self.assertIn('vars.BLOCK_RUNNER_LABEL', text)
-        self.assertIn("|| 'ubuntu-latest'", text)
-        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', text)
+        self.assertIn("runs-on: ubuntu-latest", text)
+        self.assertNotIn("BLOCK_RUNNER_LABEL", text)
         self.assertIn('sw-block-${version}-linux-amd64.tar.gz', text)
         self.assertNotIn("go build", text)
         for name in ("sw-block", "blockcsi"):

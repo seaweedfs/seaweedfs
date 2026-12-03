@@ -19,7 +19,7 @@ jobs:
   publish:
     # Publish only from a version tag; a manual run from a branch must not move :alpha.
     if: startsWith(github.ref, 'refs/tags/seaweed-block/v')
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BLOCK_RUNNER_LABEL || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
