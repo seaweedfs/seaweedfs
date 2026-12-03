@@ -2589,6 +2589,13 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 //
 // Returns ErrDeleteMarker if the latest version is a delete marker (expected condition, not an error).
 func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry) (*filer_pb.Entry, error) {
+	return s3a.latestVersionEntryFromDirectoryEntry(bucket, object, versionsDirEntry, true)
+}
+
+// latestVersionEntryFromDirectoryEntry is getLatestVersionEntryFromDirectoryEntry;
+// without useCached it reads the version file even when the pointer on the
+// .versions entry is complete, since the pointer keeps no type or user metadata.
+func (s3a *S3ApiServer) latestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry, useCached bool) (*filer_pb.Entry, error) {
 	// Defensive nil check
 	if versionsDirEntry == nil {
 		return nil, fmt.Errorf("nil .versions directory entry")
@@ -2619,7 +2626,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	mtimeBytes, hasMtime := versionsDirEntry.Extended[s3_constants.ExtLatestVersionMtimeKey]
 	etagBytes, hasEtag := versionsDirEntry.Extended[s3_constants.ExtLatestVersionETagKey]
 
-	if hasSize && hasMtime && hasEtag {
+	if useCached && hasSize && hasMtime && hasEtag {
 		size, sizeErr := strconv.ParseUint(string(sizeBytes), 10, 64)
 		mtime, mtimeErr := strconv.ParseInt(string(mtimeBytes), 10, 64)
 		if sizeErr == nil && mtimeErr == nil {
@@ -2677,7 +2684,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	glog.V(3).Infof("getLatestVersionEntryFromDirectoryEntry: fetching version file for %s/%s (no cached metadata)", bucket, normalizedObject)
 
 	bucketDir := s3a.bucketDir(bucket)
-	versionsObjectPath := path.Join(normalizedObject, s3_constants.VersionsFolder)
+	versionsObjectPath := normalizedObject + s3_constants.VersionsFolder
 	latestVersionPath := path.Join(versionsObjectPath, latestVersionFile)
 	latestVersionEntry, err := s3a.getEntry(bucketDir, latestVersionPath)
 	if err != nil {

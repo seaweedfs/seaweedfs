@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -270,4 +271,82 @@ func TestListObjectsV2MetadataHonorsExistingObjectTagDeny(t *testing.T) {
 		assert.Equal(t, map[string]bool{"a/doc.txt": false, "a/models": true, "b/conf.json": true, "b/link": true}, got, "fromStore=%v", fromStore)
 		assert.NotContains(t, body, "alice", "fromStore=%v", fromStore)
 	}
+}
+
+// On a versioned bucket the pointer cached on a .versions folder keeps no
+// type, user metadata or tags, so a metadata=true listing reads the current
+// version's file, as GET and HEAD do: the version's own fields list, and the
+// tag recheck sees the version's tags.
+func TestListObjectsV2MetadataOfTheCurrentVersion(t *testing.T) {
+	now := time.Now().Unix()
+	versions := func(name, versionId string, size int) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name + s3_constants.VersionsFolder, IsDirectory: true,
+			Attributes: &filer_pb.FuseAttributes{Mtime: now, FileMode: uint32(os.ModeDir | 0o755)},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte(versionId),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + versionId),
+				s3_constants.ExtLatestVersionSizeKey:     []byte(strconv.Itoa(size)),
+				s3_constants.ExtLatestVersionMtimeKey:    []byte(strconv.FormatInt(now, 10)),
+				s3_constants.ExtLatestVersionETagKey:     []byte(`"5d41402abc4b2a76b9719d911017c592"`),
+			}}
+	}
+	version := func(versionId, mime string, extended map[string]string) *filer_pb.Entry {
+		e := &filer_pb.Entry{Name: "v_" + versionId, Content: []byte("hello"),
+			Attributes: &filer_pb.FuseAttributes{FileSize: 5, Mtime: now, Mime: mime, FileMode: 0o644},
+			Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte(versionId)}}
+		for k, v := range extended {
+			e.Extended[k] = []byte(v)
+		}
+		return e
+	}
+	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
+		"/buckets/test": {versions("doc.txt", "v1", 5), versions("hid.txt", "v2", 5)},
+		"/buckets/test/doc.txt" + s3_constants.VersionsFolder: {version("v1", "text/csv", map[string]string{"X-Amz-Meta-Owner": "bob"})},
+		"/buckets/test/hid.txt" + s3_constants.VersionsFolder: {version("v2", "text/csv", map[string]string{
+			"X-Amz-Meta-Owner": "carol", s3_constants.AmzObjectTaggingPrefix + "classification": "confidential"})},
+	})
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+	reader := &Identity{Name: "reader", Account: &AccountAdmin, Actions: []Action{"List:test", "Read:test"}}
+	s3a.iam = &IdentityAccessManagement{identities: []*Identity{reader}}
+	s3a.iam.isAuthEnabled = true
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.iam.policyEngine = s3a.policyEngine
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("test", `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{"Effect": "Allow", "Principal": "*", "Action": ["s3:ListBucket", "s3:GetObject"],
+			 "Resource": ["arn:aws:s3:::test", "arn:aws:s3:::test/*"]},
+			{"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::test/*",
+			 "Condition": {"StringEquals": {"s3:ExistingObjectTag/classification": "confidential"}}}
+		]
+	}`))
+
+	body, page := listV2(t, s3a, reader, true, url.Values{"metadata": {"true"}})
+	assert.Equal(t, map[string]minioStringMap{"doc.txt": {"content-type": "text/csv", "X-Amz-Meta-Owner": "bob"}, "hid.txt": nil}, metadataByKey(page))
+	assert.NotContains(t, body, "carol")
+	plain, page := listV2(t, s3a, reader, true, url.Values{})
+	assert.NotContains(t, plain, "UserMetadata")
+	assert.Len(t, page.Contents, 2)
+}
+
+// A .versions pointer that names the current version's file without the cached
+// size, mtime and ETag lists the object from that file, found in "<key>.versions".
+func TestListVersionedObjectFromItsVersionFile(t *testing.T) {
+	now := time.Now().Unix()
+	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
+		"/buckets/test": {{Name: "doc.txt" + s3_constants.VersionsFolder, IsDirectory: true,
+			Attributes: &filer_pb.FuseAttributes{Mtime: now, FileMode: uint32(os.ModeDir | 0o755)},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+			}}},
+		"/buckets/test/doc.txt" + s3_constants.VersionsFolder: {{Name: "v_v1", Content: []byte("hello"),
+			Attributes: &filer_pb.FuseAttributes{FileSize: 5, Mtime: now, FileMode: 0o644},
+			Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}}},
+	})
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+	_, page := listV2(t, s3a, nil, true, url.Values{})
+	require.Len(t, page.Contents, 1)
+	assert.Equal(t, "doc.txt", page.Contents[0].Key)
+	assert.Equal(t, int64(5), page.Contents[0].Size)
 }

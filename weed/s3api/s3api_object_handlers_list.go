@@ -420,6 +420,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 	cursor := &ListingCursor{
 		maxKeys:               maxKeys,
 		prefixEndsOnDelimiter: prefixEndsOnDelimiter,
+		readVersionFiles:      req.userMetadata != nil,
 	}
 
 	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false
@@ -456,6 +457,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		*cursor = ListingCursor{
 			maxKeys:               maxKeys,
 			prefixEndsOnDelimiter: prefixEndsOnDelimiter,
+			readVersionFiles:      req.userMetadata != nil,
 		}
 		if delimiter != "/" {
 			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys)
@@ -628,7 +630,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				return fmt.Errorf("settle null object %s/%s: %w", p.dir, p.name, err)
 			}
 			fullObjectPath := strings.TrimPrefix(p.dir+"/"+p.name, bucketPrefix)
-			latest, lerr := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, versionsEntry)
+			latest, lerr := s3a.latestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, versionsEntry, !cursor.readVersionFiles)
 			switch {
 			case lerr == nil:
 				if prefix := prefixForKey(p.dir, p.name); prefix != "" {
@@ -735,7 +737,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 					}
 					return "", fmt.Errorf("look up %s/%s%s: %w", fullDir, base, s3_constants.VersionsFolder, err)
 				}
-				latest, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry)
+				latest, err := s3a.latestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry, !cursor.readVersionFiles)
 				if err != nil {
 					if errors.Is(err, ErrDeleteMarker) || errors.Is(err, filer_pb.ErrNotFound) {
 						continue
@@ -1042,6 +1044,10 @@ type ListingCursor struct {
 	// probeTotalBudget overrides hiddenProbeTotalBudget for the request-wide probe
 	// ceiling; 0 means use the package default.
 	probeTotalBudget int
+	// readVersionFiles lists a versioned object from its current version's file,
+	// not the pointer cached on its .versions folder, which keeps no type or user
+	// metadata; a metadata=true listing needs them.
+	readVersionFiles bool
 	// retractEntry undoes the listing of a base-path null object once its .versions
 	// sibling reveals that the current version is a delete marker.
 	retractEntry func(dir, name string)
@@ -1553,7 +1559,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						fullObjectPath = bucketRelativePath + "/" + baseObjectName
 					}
 					// Use metadata from the already-fetched .versions directory entry
-					if latestVersionEntry, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry); err == nil {
+					if latestVersionEntry, err := s3a.latestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry, !cursor.readVersionFiles); err == nil {
 						eachEntryFn(dir, latestVersionEntry)
 					} else if errors.Is(err, ErrDeleteMarker) {
 						// The current version is a delete marker, so a null object listed
