@@ -189,7 +189,22 @@ func TestAssumeRole_NonAdminCallerAuthorizedByTrustPolicy(t *testing.T) {
 	})
 
 	t.Run("restricted service account cannot assume its parent's roles", func(t *testing.T) {
-		rec := assume(t, "lakekeeperreadkey", "lakekeeperreadsecret", "OpenWarehouse")
+		require.NoError(t, manager.CreateRole(ctx, "", "ParentWarehouse", &integration.RoleDefinition{
+			RoleName: "ParentWarehouse",
+			TrustPolicy: &policy.PolicyDocument{
+				Version: "2012-10-17",
+				Statement: []policy.Statement{{
+					Effect:    "Allow",
+					Principal: map[string]interface{}{"AWS": "arn:aws:iam::" + defaultAccountID + ":user/lakekeeper"},
+					Action:    []string{"sts:AssumeRole"},
+				}},
+			},
+			AttachedPolicies: []string{"WarehouseAccess"},
+		}))
+		rec := assume(t, accessKey, secretKey, "ParentWarehouse")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		rec = assume(t, "lakekeeperreadkey", "lakekeeperreadsecret", "ParentWarehouse")
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	})
 
