@@ -238,7 +238,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 						}
 					}
 					if err != nil && !ignoreRecursiveError {
-						break
+						return err
 					}
 					f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, sub), nil, shouldDeleteChunks, isFromOtherCluster, nil)
 					subChunksToDelete := &chunksToDelete
