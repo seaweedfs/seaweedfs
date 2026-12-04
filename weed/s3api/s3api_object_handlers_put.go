@@ -77,9 +77,10 @@ type BucketDefaultEncryptionResult struct {
 
 // SSEResponseMetadata holds encryption metadata needed for HTTP response headers
 type SSEResponseMetadata struct {
-	SSEType          string
-	KMSKeyID         string
-	BucketKeyEnabled bool
+	SSEType           string
+	KMSKeyID          string
+	BucketKeyEnabled  bool
+	EncryptionContext string
 	// Checksum fields for S3 additional checksum support
 	ChecksumHeaderName string // e.g. "X-Amz-Checksum-Sha256"
 	ChecksumValue      string // base64-encoded checksum value
@@ -1927,6 +1928,10 @@ func (s3a *S3ApiServer) setSSEResponseHeaders(w http.ResponseWriter, r *http.Req
 			w.Header().Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, sseMetadata.KMSKeyID)
 		} else if keyID := r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId); keyID != "" {
 			w.Header().Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, keyID)
+		}
+
+		if sseMetadata.EncryptionContext != "" {
+			w.Header().Set(s3_constants.AmzServerSideEncryptionContext, sseMetadata.EncryptionContext)
 		}
 
 		// Set bucket-key-enabled header if it was enabled

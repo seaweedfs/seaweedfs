@@ -1,0 +1,155 @@
+package s3api
+
+import (
+	"crypto/md5"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/require"
+)
+
+func newMultipartInitiateSSETestServer(t *testing.T, bucketEncryption *s3_pb.EncryptionConfiguration) (*S3ApiServer, *ambiguousPutFiler) {
+	t.Helper()
+	km := GetSSES3KeyManager()
+	oldSuperKey := km.superKey
+	km.superKey = make([]byte, 32)
+	for i := range km.superKey {
+		km.superKey[i] = byte(i + 1)
+	}
+	t.Cleanup(func() { km.superKey = oldSuperKey })
+
+	f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{}}
+	f.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = NewIdentityAccessManagementWithStore(s3a.option, nil, "memory")
+	t.Cleanup(s3a.iam.Shutdown)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Encryption: bucketEncryption})
+	return s3a, f
+}
+
+func initiateMultipartWithHeaders(s3a *S3ApiServer, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "http://s3/b/o?uploads", nil)
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	s3a.NewMultipartUploadHandler(rr, req)
+	return rr
+}
+
+func TestNewMultipartUploadReturnsSSEHeaders(t *testing.T) {
+	customerKey := make([]byte, 32)
+	for i := range customerKey {
+		customerKey[i] = byte(0x40 + i)
+	}
+	keySum := md5.Sum(customerKey)
+	customerKeyB64 := base64.StdEncoding.EncodeToString(customerKey)
+	customerKeyMD5 := base64.StdEncoding.EncodeToString(keySum[:])
+	kmsContext := base64.StdEncoding.EncodeToString([]byte(`{"department":"finance"}`))
+
+	sseHeaders := []string{
+		s3_constants.AmzServerSideEncryption,
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
+		s3_constants.AmzServerSideEncryptionContext,
+		s3_constants.AmzServerSideEncryptionBucketKeyEnabled,
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
+	}
+
+	tests := []struct {
+		name             string
+		bucketEncryption *s3_pb.EncryptionConfiguration
+		request          map[string]string
+		want             map[string]string
+	}{
+		{
+			name: "no encryption",
+		},
+		{
+			name:    "explicit SSE-S3",
+			request: map[string]string{s3_constants.AmzServerSideEncryption: "AES256"},
+			want:    map[string]string{s3_constants.AmzServerSideEncryption: "AES256"},
+		},
+		{
+			name: "explicit SSE-KMS",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryption:                 "aws:kms",
+				s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      "mpu-key",
+				s3_constants.AmzServerSideEncryptionContext:          kmsContext,
+				s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
+			},
+			want: map[string]string{
+				s3_constants.AmzServerSideEncryption:                 "aws:kms",
+				s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      "mpu-key",
+				s3_constants.AmzServerSideEncryptionContext:          kmsContext,
+				s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
+			},
+		},
+		{
+			name:             "bucket default SSE-S3",
+			bucketEncryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"},
+			want:             map[string]string{s3_constants.AmzServerSideEncryption: "AES256"},
+		},
+		{
+			name:             "bucket default SSE-KMS",
+			bucketEncryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: "bucket-key", BucketKeyEnabled: true},
+			want: map[string]string{
+				s3_constants.AmzServerSideEncryption:                 "aws:kms",
+				s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      "bucket-key",
+				s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
+			},
+		},
+		{
+			name:             "SSE-C over a bucket default",
+			bucketEncryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"},
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryptionCustomerAlgorithm: "AES256",
+				s3_constants.AmzServerSideEncryptionCustomerKey:       customerKeyB64,
+				s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    customerKeyMD5,
+			},
+			want: map[string]string{
+				s3_constants.AmzServerSideEncryptionCustomerAlgorithm: "AES256",
+				s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    customerKeyMD5,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, _ := newMultipartInitiateSSETestServer(t, tc.bucketEncryption)
+			rr := initiateMultipartWithHeaders(s3a, tc.request)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			for _, header := range sseHeaders {
+				require.Equal(t, tc.want[header], rr.Header().Get(header), header)
+			}
+			require.NotContains(t, rr.Body.String(), "ServerSideEncryption")
+			require.NotContains(t, rr.Body.String(), "SSEKMS")
+		})
+	}
+}
+
+func TestNewMultipartUploadSSEHeadersMatchUploadEntry(t *testing.T) {
+	s3a, f := newMultipartInitiateSSETestServer(t, &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: "bucket-key"})
+	rr := initiateMultipartWithHeaders(s3a, nil)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var uploadEntry *filer_pb.Entry
+	for path, entry := range f.entries {
+		if strings.HasPrefix(path, "/buckets/b/"+s3_constants.MultipartUploadsFolder+"/") {
+			uploadEntry = entry
+		}
+	}
+	require.NotNil(t, uploadEntry)
+	require.Equal(t, string(uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSKeyID]), rr.Header().Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
+	require.Empty(t, rr.Header().Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled))
+}

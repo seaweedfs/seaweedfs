@@ -150,6 +150,7 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 			w.Header().Set(s3_constants.AmzChecksumType, response.ChecksumType)
 		}
 	}
+	s3a.setSSEResponseHeaders(w, r, response.SSE)
 
 	writeSuccessResponseXML(w, r, response)
 
