@@ -369,3 +369,24 @@ func TestLevelDbNeedleMapSavedCountersAcrossUnload(t *testing.T) {
 		t.Fatalf("counters after unload+close = %+v, recount = %+v", m.mapMetric, want)
 	}
 }
+
+// Bytes a failed append left past the last whole row are not reflected in the
+// counters, so the close must not save them against that size.
+func TestLevelDbNeedleMapTornIdxSavesNoCounters(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	writeMixForTest(t, m, 1)
+	if _, err := m.indexFile.WriteAt([]byte{1, 2, 3, 4, 5}, m.indexFileOffset); err != nil {
+		t.Fatalf("write torn row: %v", err)
+	}
+	m.Close()
+
+	db, err := leveldb.OpenFile(filepath.Join(dir, "snap.ldb"), nil)
+	if err != nil {
+		t.Fatalf("open ldb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("counters saved over a torn .idx: %v", err)
+	}
+}

@@ -223,6 +223,10 @@ func (m *LevelDbNeedleMap) saveMetricSnapshot() {
 		glog.Warningf("stat %s before saving counters: %v", m.indexFile.Name(), err)
 		return
 	}
+	// a failed append can leave part of a row the counters never saw
+	if stat.Size() != m.indexFileOffset {
+		return
+	}
 	buf := make([]byte, metricSnapshotSize)
 	for i, v := range []uint64{
 		uint64(stat.Size()),

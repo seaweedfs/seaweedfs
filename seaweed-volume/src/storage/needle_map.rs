@@ -663,7 +663,7 @@ impl RedbNeedleMap {
             meta.insert(META_IDX_SIZE, self.idx_file_offset)
                 .map_err(|e| io::Error::other(format!("redb insert meta: {}", e)))?;
             drop(meta);
-            if save_metric {
+            if save_metric && !self.idx_torn {
                 let mut saved = txn
                     .open_table(METRIC_TABLE)
                     .map_err(|e| io::Error::other(format!("redb open metric: {}", e)))?;
