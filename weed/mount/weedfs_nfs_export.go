@@ -58,6 +58,10 @@ type exportedHandles struct {
 	// currentPath, when set, gives the inode's path as the mount knows it now,
 	// which a rename moves before it updates the open handles.
 	currentPath func(inode uint64) util.FullPath
+	// unwritten counts, per inode, the writes the writer took from dirty and
+	// has not finished: in flight, or failed and waiting for the retry. A
+	// handover carries these as dirty, since they are lost with the process.
+	unwritten map[uint64]int
 }
 
 func newExportedHandles(owner uint32, put func(key, value []byte) error, get func(ctx context.Context, key []byte) ([]byte, error), lock func(inode uint64) (unlock func(), err error)) *exportedHandles {
@@ -73,6 +77,7 @@ func newExportedHandles(owner uint32, put func(key, value []byte) error, get fun
 		get:      get,
 		lock:     lock,
 	}
+	h.unwritten = make(map[uint64]int)
 	go h.loop()
 	return h
 }
@@ -100,6 +105,7 @@ func (h *exportedHandles) loop() {
 				break
 			}
 			delete(h.dirty, inode)
+			h.unwritten[inode]++
 			path := h.paths[inode]
 			h.mu.Unlock()
 			if err := h.write(inode, path); err != nil {
@@ -107,12 +113,25 @@ func (h *exportedHandles) loop() {
 				time.AfterFunc(exportedHandleRetryDelay, func() {
 					h.mu.Lock()
 					defer h.mu.Unlock()
+					h.written(inode)
 					if h.paths[inode] == path {
 						h.markDirty(inode)
 					}
 				})
+				continue
 			}
+			h.mu.Lock()
+			h.written(inode)
+			h.mu.Unlock()
 		}
+	}
+}
+
+// written ends one count of unwritten: the write is done, or the wait for its
+// retry is over. The caller holds mu.
+func (h *exportedHandles) written(inode uint64) {
+	if h.unwritten[inode]--; h.unwritten[inode] <= 0 {
+		delete(h.unwritten, inode)
 	}
 }
 

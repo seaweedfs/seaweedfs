@@ -21,7 +21,9 @@ import (
 //	                           an inode, until its forget; see handoverContentErrors.
 //	exportedHandles            crosses its in-memory half (path, open count, pending removal,
 //	                           unwritten record) with -nfsExport; the records themselves
-//	                           are on the filer already.
+//	                           are on the filer already. Unwritten covers what the writer has
+//	                           queued and what it has taken but not finished, a removal too,
+//	                           which has neither path nor open count left.
 //	openMtimeCache             dropped: only decides FOPEN_KEEP_CACHE, the next open refills it.
 //	refreshingDirs             dropped: background directory refreshes, redone on demand.
 //	pendingAsyncFlush, asyncFlushWg, asyncCreates
@@ -89,29 +91,42 @@ func (wfs *WFS) importOverlays(imp *handoverImport) {
 
 // capture lists the in-memory records of the nfs export registrations. A nil
 // receiver (nfs export off) has none.
+//
+// A record is dirty when the filer does not hold its latest state for sure:
+// the writer has it queued, has its write in flight, or waits to retry one that
+// failed. Writes in flight are not waited for: the successor writes the record
+// again, which gives the same result, as it registers under the same owner. An
+// inode whose removal timer has fired is only in the writer's hands, with no
+// path and no open left, and its record says just that: dirty, and no path.
 func (h *exportedHandles) capture() []*hpb.NfsRecord {
 	if h == nil {
 		return nil
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	inodes := make(map[uint64]struct{}, len(h.paths)+len(h.opens))
+	inodes := make(map[uint64]struct{}, len(h.paths)+len(h.opens)+len(h.dirty)+len(h.unwritten))
 	for inode := range h.paths {
 		inodes[inode] = struct{}{}
 	}
 	for inode := range h.opens {
 		inodes[inode] = struct{}{}
 	}
+	for inode := range h.dirty {
+		inodes[inode] = struct{}{}
+	}
+	for inode := range h.unwritten {
+		inodes[inode] = struct{}{}
+	}
 	records := make([]*hpb.NfsRecord, 0, len(inodes))
 	for inode := range inodes {
 		_, pendingRemoval := h.removals[inode]
-		_, dirty := h.dirty[inode]
+		_, queued := h.dirty[inode]
 		records = append(records, &hpb.NfsRecord{
 			Inode:          inode,
 			Path:           string(h.paths[inode]),
 			Opens:          int64(h.opens[inode]),
 			PendingRemoval: pendingRemoval,
-			Dirty:          dirty,
+			Dirty:          queued || h.unwritten[inode] > 0,
 		})
 	}
 	return records
@@ -119,7 +134,8 @@ func (h *exportedHandles) capture() []*hpb.NfsRecord {
 
 // restore installs records captured by another process. A record whose file
 // was closed starts its removal timer again; one whose write had not reached
-// the filer is written by the background loop, as it would have been.
+// the filer is written by the background loop, as it would have been: with no
+// path, that write removes this mount's registration.
 func (h *exportedHandles) restore(records []*hpb.NfsRecord) {
 	if h == nil {
 		return

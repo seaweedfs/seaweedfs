@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -950,5 +951,110 @@ func TestHandoverCarriesPartlyClosedHandle(t *testing.T) {
 				t.Fatal("handle survived its last release")
 			}
 		})
+	}
+}
+
+// With -nfsExport the mount registers the path of every open file on the filer,
+// through one background writer. What that writer has not written crosses as
+// dirty, so the successor writes it: a record it has queued, one whose write is
+// in flight or waits for its retry (both are lost with the process), and the
+// removal of a closed file's record, which has neither a path nor an open count
+// left to be found by.
+func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
+	const stays, renamed, failing, closed, closing = 11, 12, 13, 14, 15
+	kv := &fakeKv{values: map[string][]byte{}}
+
+	// The exporter's writer: it fails every write of one inode, and can be
+	// held in the write of another for as long as the test runs, as when its
+	// process exits with the write in flight. Once the test is over it writes
+	// what it has left and goes idle.
+	var failed atomic.Int32
+	var heldOnce sync.Once
+	hold, held, over := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	src := newHandoverWFS(t)
+	src.exportedHandles = newExportedHandles(1, kv.put, kv.get, func(inode uint64) (func(), error) {
+		select {
+		case <-over:
+			return func() {}, nil
+		default:
+		}
+		select {
+		case <-hold:
+			if inode == renamed {
+				heldOnce.Do(func() { close(held) })
+				<-over
+			}
+		default:
+		}
+		if inode == failing {
+			failed.Add(1)
+			return nil, errors.New("no lock server")
+		}
+		return func() {}, nil
+	})
+	h := src.exportedHandles
+	h.delay = time.Millisecond
+
+	h.AcquireHandle(stays, "/stays")
+	h.AcquireHandle(renamed, "/old")
+	h.AcquireHandle(closed, "/closed")
+	h.AcquireHandle(closing, "/closing")
+	for inode, path := range map[uint64]util.FullPath{stays: "/stays", renamed: "/old", closed: "/closed", closing: "/closing"} {
+		kv.waitFor(t, inode, path)
+	}
+	h.AcquireHandle(failing, "/failing") // its write fails, and waits a second for the retry
+	waitUntil := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			h.mu.Lock()
+			ok := done()
+			h.mu.Unlock()
+			if ok {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("never happened: %s", what)
+			}
+		}
+	}
+	waitUntil("the failed write", func() bool { return failed.Load() > 0 && len(h.dirty) == 0 })
+
+	close(hold)
+	h.RememberPath(renamed, "/new") // the writer takes it and stays in its write
+	<-held
+	h.ReleaseHandle(closed) // the timer fires: no path, no open, queued behind the held writer
+	waitUntil("the removal timer of the closed file", func() bool {
+		_, recorded := h.paths[closed]
+		_, queued := h.dirty[closed]
+		return !recorded && queued
+	})
+	h.mu.Lock()
+	h.delay = time.Minute
+	h.mu.Unlock()
+	h.ReleaseHandle(closing) // closed, its removal timer still pending
+
+	state := exportToBytes(t, src)
+
+	// The successor registers under the same owner, as the same host and mount
+	// directory give it, and finds on the filer what the exporter last wrote.
+	dst := newHandoverWFS(t)
+	dst.exportedHandles = newExportedHandlesForTest(kv, 1, 20*time.Millisecond)
+	if err := dst.ImportHandoverState(bytes.NewReader(state)); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	kv.waitFor(t, renamed, "/new")     // the write that was in flight
+	kv.waitFor(t, failing, "/failing") // the write that waited for its retry
+	kv.waitFor(t, closed, "")          // the queued removal
+	kv.waitFor(t, closing, "")         // the removal whose timer started again
+	kv.waitFor(t, stays, "/stays")     // untouched
+	d := dst.exportedHandles
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.paths[stays] != "/stays" || d.opens[stays] != 1 || d.paths[renamed] != "/new" || d.opens[failing] != 1 {
+		t.Fatalf("records of the open files: paths %v, opens %v", d.paths, d.opens)
+	}
+	if _, recorded := d.paths[closed]; recorded || d.opens[closed] != 0 || d.opens[closing] != 0 {
+		t.Fatalf("records of the closed files: paths %v, opens %v", d.paths, d.opens)
 	}
 }
