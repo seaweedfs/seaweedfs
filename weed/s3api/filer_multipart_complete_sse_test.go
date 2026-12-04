@@ -128,10 +128,15 @@ func TestCompleteMultipartUploadReturnsSSEHeaders(t *testing.T) {
 					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 					require.Len(t, w.Header()["ETag"], 1)
 
+					// SSE-KMS headers on Complete say nothing about the object and are not echoed.
+					stray := map[string]string{
+						s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      "not-the-object-key",
+						s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
+					}
 					body := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + w.Header()["ETag"][0] + `</ETag></Part></CompleteMultipartUpload>`
 					complete := func() *httptest.ResponseRecorder {
 						w := httptest.NewRecorder()
-						s3a.CompleteMultipartUploadHandler(w, withHeaders(objectRequest(http.MethodPost, "mp", "uploadId="+*out.UploadId, body), tc.perRequest))
+						s3a.CompleteMultipartUploadHandler(w, withHeaders(objectRequest(http.MethodPost, "mp", "uploadId="+*out.UploadId, body), tc.perRequest, stray))
 						require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 						return w
 					}
