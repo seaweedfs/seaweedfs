@@ -23,7 +23,7 @@ func TestEphemeralStateIsAnOptInThatSaysItLosesData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"stateHostPath: /var/lib/sw-block/k8s", "mode: hostpath", "acknowledgeEphemeralDataLoss: false", sentence} {
+	for _, want := range []string{"stateHostPath: /var/lib/sw-block/k8s/master", "mode: hostpath", "acknowledgeEphemeralDataLoss: false", sentence} {
 		if !strings.Contains(string(values), want) {
 			t.Fatalf("chart values lack %q", want)
 		}
@@ -61,10 +61,10 @@ func TestEphemeralStateIsAnOptInThatSaysItLosesData(t *testing.T) {
 		return stdout.String(), string(v)
 	}
 	out, vals := gen()
-	if !strings.Contains(out, "restart_persistence_mode=hostpath") || !strings.Contains(out, "state_hostpath=/var/lib/sw-block/k8s") || strings.Contains(out, sentence) {
+	if !strings.Contains(out, "restart_persistence_mode=hostpath") || !strings.Contains(out, "master_state_hostpath=/var/lib/sw-block/k8s/master") || !strings.Contains(out, "volume_state_hostpath=/var/lib/sw-block/k8s/volumes") || strings.Contains(out, sentence) {
 		t.Fatalf("default generate output:\n%s", out)
 	}
-	if !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s") || !strings.Contains(vals, "kubernetes.io/hostname: m02") {
+	if !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s/master") || !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s/volumes") || !strings.Contains(vals, "kubernetes.io/hostname: m02") {
 		t.Fatalf("default values do not pin blockmaster with its state path:\n%s", vals)
 	}
 	out, vals = gen("--restart-persistence", "ephemeral")

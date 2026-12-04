@@ -46,13 +46,13 @@ blockmaster:
   durableImpl: walstore
   durableWALMultiBlockRecords: false
   durableWALRecoveryTestDisableFlusher: false
-  # Generated blockvolume state (and blockmaster's stores) on this node path,
-  # one directory per volume replica; the holder pod is pinned to its node.
-  # blockmaster keeps its stores here too: set blockmaster.nodeSelector's
+  # blockmaster's stores on this node path: set blockmaster.nodeSelector's
   # kubernetes.io/hostname to the node that holds them (rendering fails
-  # without it; generate-helm-values sets it).
+  # without it; generate-helm-values sets it). Generated blockvolume state
+  # goes to restartPersistence.stateHostPath, a separate path, so a holder
+  # pod never mounts blockmaster's stores.
   # "" is ephemeral: an emptyDir, and ephemeral restart persistence loses all data whenever a holder pod restarts.
-  stateHostPath: /var/lib/sw-block/k8s
+  stateHostPath: /var/lib/sw-block/k8s/master
   stateHostPathType: DirectoryOrCreate
   statePermissionsImage:
     repository: busybox
@@ -65,7 +65,13 @@ restartPersistence:
   # across Kubernetes pod restarts. ephemeral is an explicit opt-in (with
   # blockmaster.stateHostPath ""): ephemeral restart persistence loses all data whenever a holder pod restarts.
   mode: hostpath
-  stateHostPath: /var/lib/sw-block/k8s
+  # Generated blockvolume state on each node, one directory per volume
+  # replica (<stateHostPath>/<replica>/<volume>-<id>); the holder pod is
+  # pinned to its node. Empty (the default): the volumes directory beside
+  # blockmaster's when blockmaster.stateHostPath ends in /master
+  # (/var/lib/sw-block/k8s/volumes by default); otherwise
+  # blockmaster.stateHostPath itself, the shared layout of a v1.1.0 install.
+  stateHostPath: ""
   # Upgrading a release that runs with ephemeral state to a stateHostPath
   # stops at render unless this is true: the switch discards its volumes'
   # data (still live in their pods until they restart).

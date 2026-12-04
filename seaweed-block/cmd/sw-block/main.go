@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1933,8 +1934,11 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	values.Restart = &helmValuesRestart{Mode: restartPersistence}
 	if restartPersistence == "hostpath" {
 		// blockmaster's stores live on one node: pin it to the first selected one.
-		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &stateHostPath, NodeSelector: map[string]string{"kubernetes.io/hostname": selected[0].Name}}
-		values.Restart.StateHostPath = stateHostPath
+		// Its stores and the volumes' state get separate paths under the base,
+		// so a holder pod never mounts blockmaster's stores.
+		masterPath := path.Join(stateHostPath, "master")
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &masterPath, NodeSelector: map[string]string{"kubernetes.io/hostname": selected[0].Name}}
+		values.Restart.StateHostPath = path.Join(stateHostPath, "volumes")
 	} else {
 		ephemeral := ""
 		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &ephemeral}
@@ -2006,6 +2010,8 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "restart_persistence_mode=%s\n", restartPersistence)
 	if restartPersistence == "hostpath" {
 		fmt.Fprintf(stdout, "state_hostpath=%s\n", stateHostPath)
+		fmt.Fprintf(stdout, "master_state_hostpath=%s\n", path.Join(stateHostPath, "master"))
+		fmt.Fprintf(stdout, "volume_state_hostpath=%s\n", path.Join(stateHostPath, "volumes"))
 	} else {
 		fmt.Fprintln(stdout, "warning=ephemeral restart persistence loses all data whenever a holder pod restarts")
 	}

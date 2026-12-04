@@ -8,7 +8,11 @@ Next checks:
 Create volumes through Kubernetes PVCs using StorageClass {{ .Values.storageClass.name }}.
 {{- if .Values.blockmaster.stateHostPath }}
 
-Volume state is kept on each node under {{ .Values.blockmaster.stateHostPath }}.
+Volume state is kept on each node under {{ include "seaweed-block.volumeStatePath" . }}; blockmaster's stores under {{ .Values.blockmaster.stateHostPath }}.
+{{- if eq (include "seaweed-block.volumeStatePath" .) (clean .Values.blockmaster.stateHostPath) }}
+
+WARNING: the generated blockvolume pods share blockmaster's state path (a v1.1.0 layout), so every one of them on blockmaster's node mounts blockmaster's authority and lifecycle stores read-write. To separate them without moving volume data, see "Kubernetes: volume state persists by default" in the v1.1.1 release notes.
+{{- end }}
 {{- else }}
 
 WARNING: ephemeral restart persistence loses all data whenever a holder pod restarts (blockmaster.stateHostPath is empty).
