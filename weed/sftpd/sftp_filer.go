@@ -322,7 +322,7 @@ func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *f
 		}
 		return writeZeros(dst, size)
 	}
-	if size == 0 {
+	if size <= 0 {
 		return nil
 	}
 	if len(entry.Content) > 0 {

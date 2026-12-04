@@ -180,6 +180,17 @@ func TestFileHashStopsWhenCanceled(t *testing.T) {
 	}
 }
 
+// A stored size past the largest file offset does not crash the hash.
+func TestFileHashOutOfRangeSize(t *testing.T) {
+	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
+		"/home/huge.txt": {Name: "huge.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 63}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	if _, err := fs.fileHash(context.Background(), "sha1", "/home/huge.txt"); err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+}
+
 // A size change through SFTP drops the stored MD5, which md5sum would report;
 // other attribute changes keep it.
 func TestSetstatSizeClearsMd5(t *testing.T) {
