@@ -39,6 +39,7 @@ func newHandoverWFS(t *testing.T) *WFS {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.WritebackCache = true
 	wfs.option.FilerMountRootPath = "/"
+	wfs.option.KernelMountFlags = []string{"nodev", "nosuid"}
 	wfs.dhMap = NewDirectoryHandleToInode()
 	wfs.posixLocks = NewPosixLockTable()
 	wfs.posixHint = newPosixLockHint()

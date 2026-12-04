@@ -8,9 +8,11 @@ import (
 	"net"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -92,11 +94,6 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		return false
 	}
 
-	if err := unmount.Unmount(dir); err != nil {
-		glog.V(1).Infof("pre-mount cleanup unmount %s: %v", dir, err)
-	}
-
-	// start on local unix socket
 	if *option.localSocket == "" {
 		mountDirHash := util.HashToInt32([]byte(dir))
 		if mountDirHash < 0 {
@@ -104,16 +101,80 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		}
 		*option.localSocket = fmt.Sprintf("/tmp/seaweedfs-mount-%d.sock", mountDirHash)
 	}
-	if err := os.Remove(*option.localSocket); err != nil && !os.IsNotExist(err) {
-		glog.Fatalf("Failed to remove %s, error: %s", *option.localSocket, err.Error())
+
+	// A mount on a directory that is mounted already, whose weed mount answers
+	// on the handover socket, takes that mount over instead of replacing it:
+	// open files, locks and working directories inside it carry on. When no
+	// process answers (none, a crashed one, an older weed), the mount proceeds
+	// as it always did.
+	skipAutofs := option.hasAutofs != nil && *option.hasAutofs
+	handoverSocket := ""
+	if handoverSupported(option) {
+		handoverSocket = handoverSocketPath(*option.localSocket)
 	}
-	montSocketListener, err := net.Listen("unix", *option.localSocket)
-	if err != nil {
-		glog.Fatalf("Failed to listen on %s: %v", *option.localSocket, err)
+	// The mount table and the hello name the directory by its absolute path;
+	// the local socket keeps the name it always had.
+	handoverDir := dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		handoverDir = abs
 	}
-	removeMountSocket := mountSocketCleanup(*option.localSocket)
+	takeover := handoverSocket != "" && liveMount(handoverDir, skipAutofs) && mount.HandoverAnswers(handoverSocket)
+	if takeover {
+		glog.V(0).Infof("%s is mounted and its weed mount answers on %s: taking the mount over", dir, handoverSocket)
+	}
+
+	// A takeover works on the live mount: it never unmounts, whatever happens.
+	if !takeover {
+		if err := unmount.Unmount(dir); err != nil {
+			glog.V(1).Infof("pre-mount cleanup unmount %s: %v", dir, err)
+		}
+	}
+
+	// Once this process has told its successor to go, what it leaves behind is
+	// the successor's: the sockets it re-binds, and the mount itself.
+	var handoverSvc atomic.Pointer[mount.HandoverService]
+	handedOver := func() bool {
+		svc := handoverSvc.Load()
+		return svc != nil && svc.Committed()
+	}
+	unlessHandedOver := func(f func()) func() {
+		return func() {
+			if !handedOver() {
+				f()
+			}
+		}
+	}
+
+	// start on local unix socket. In a takeover the running process still owns
+	// it and the handover socket: they are bound after it said go.
+	var montSocketListener net.Listener
+	var removeLocalSocket func()
+	if !takeover {
+		listener, cleanup, err := listenMountSocket(*option.localSocket, handoverSocket != "")
+		if err != nil {
+			glog.Fatalf("local socket: %v", err)
+		}
+		montSocketListener = listener
+		removeLocalSocket = cleanup
+	}
+	removeMountSocket := unlessHandedOver(func() {
+		if removeLocalSocket != nil {
+			removeLocalSocket()
+		}
+	})
 	defer removeMountSocket()
 	grace.OnInterrupt(removeMountSocket)
+	var handoverListener *net.UnixListener
+	if handoverSocket != "" && !takeover {
+		if listener, err := mount.ListenHandover(handoverSocket, false); err != nil {
+			glog.Warningf("handover socket: %v; a new weed mount on %s will replace this mount instead of taking it over", err, dir)
+		} else {
+			handoverListener = listener
+			removeHandoverSocket := unlessHandedOver(mountSocketCleanup(handoverSocket))
+			defer removeHandoverSocket()
+			grace.OnInterrupt(removeHandoverSocket)
+		}
+	}
 
 	// detect mount folder mode
 	if *option.dirAutoCreate {
@@ -157,8 +218,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	}
 
 	// Ensure target mount point availability
-	skipAutofs := option.hasAutofs != nil && *option.hasAutofs
-	if isValid := checkMountPointAvailable(dir, skipAutofs); !isValid {
+	if isValid := takeover || checkMountPointAvailable(dir, skipAutofs); !isValid {
 		removeMountSocket()
 		glog.Fatalf("Target mount point is not available: %s, please check!", dir)
 		return true
@@ -206,6 +266,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		IDMappedMount:            *option.idmap,
 		//SyncRead:                 false, // set to false to enable the FUSE_CAP_ASYNC_READ capability
 		EnableAcl: true,
+		// A mount that may be handed over reads its device in a way the
+		// server can be stopped in.
+		Stoppable: handoverSocket != "",
 	}
 	if *option.defaultPermissions {
 		fuseMountOptions.Options = append(fuseMountOptions.Options, "default_permissions")
@@ -274,27 +337,53 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		cacheDirForRead:  cacheDirForRead,
 		cacheDirForWrite: cacheDirForWrite,
 		cacheMinFree:     cacheMinFree,
+		takeover:         takeover,
+		kernelMountFlags: kernelMountFlags(fuseMountOptions.Options),
 	})
 
-	if !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
+	// A takeover finds the mount root there: the running mount serves it, and
+	// refuses a successor of another root before anything is created.
+	if !takeover && !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
 		return false
 	}
 
-	server, err := fuse.NewServer(seaweedFileSystem, dir, fuseMountOptions)
-	if err != nil {
-		// A failed mount is an environment problem (no /dev/fuse, fusermount not
-		// setuid, stale mount point); the goroutine dump Fatalf adds buries it.
-		removeMountSocket()
-		glog.Exitf("Mount fail: %v", err)
+	var server *fuse.Server
+	if takeover {
+		server = takeOverMount(seaweedFileSystem, dir, handoverDir, handoverSocket, fuseMountOptions)
+		// This process serves the mount now, and the old one is gone. A
+		// socket that cannot be bound costs what is reached through it
+		// (quota updates, the next handover); exiting would cost the mount.
+		if listener, cleanup, err := listenMountSocket(*option.localSocket, true); err != nil {
+			glog.Errorf("take over %s: local socket, mount.configure will not reach this mount: %v", dir, err)
+		} else {
+			montSocketListener = listener
+			removeLocalSocket = cleanup
+		}
+		if ln, err := mount.ListenHandover(handoverSocket, true); err != nil {
+			glog.Errorf("take over %s: handover socket, this mount cannot be handed over again: %v", dir, err)
+		} else {
+			handoverListener = ln
+			removeHandoverSocket := unlessHandedOver(mountSocketCleanup(handoverSocket))
+			defer removeHandoverSocket()
+			grace.OnInterrupt(removeHandoverSocket)
+		}
+	} else {
+		server, err = fuse.NewServer(seaweedFileSystem, dir, fuseMountOptions)
+		if err != nil {
+			// A failed mount is an environment problem (no /dev/fuse, fusermount not
+			// setuid, stale mount point); the goroutine dump Fatalf adds buries it.
+			removeMountSocket()
+			glog.Exitf("Mount fail: %v", err)
+		}
 	}
 	if *option.idmap && server.KernelSettings().Flags64()&fuse.CAP_ALLOW_IDMAP == 0 {
 		glog.Warningf("-idmap: this kernel does not support ID-mapped FUSE mounts (Linux 6.12 or later), so ID-mapped bind mounts of %s will fail", dir)
 	}
-	grace.OnInterrupt(func() {
+	grace.OnInterrupt(unlessHandedOver(func() {
 		if err := unmount.Unmount(dir); err != nil {
 			glog.Errorf("failed to unmount %s: %v", dir, err)
 		}
-	})
+	}))
 
 	if mountOptions.fuseCommandPid != 0 {
 		// send a signal to the parent process to notify that the mount is ready
@@ -305,7 +394,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		}
 	}
 
-	serveMountGrpc(seaweedFileSystem, montSocketListener)
+	if montSocketListener != nil {
+		serveMountGrpc(seaweedFileSystem, montSocketListener)
+	}
 
 	err = seaweedFileSystem.StartBackgroundTasks()
 	if err != nil {
@@ -315,6 +406,15 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 
 	glog.V(0).Infof("mounted %s%s to %v", *option.filer, mountRoot, dir)
 	glog.V(0).Infof("This is SeaweedFS version %s %s %s", version.Version(), runtime.GOOS, runtime.GOARCH)
+
+	if handoverListener != nil {
+		service := seaweedFileSystem.NewHandoverService(server, handoverListener, mount.HandoverOptions{
+			MountDir: handoverDir,
+		})
+		handoverSvc.Store(service)
+		go service.Serve()
+		glog.V(0).Infof("handover: listening on %s", handoverSocket)
+	}
 
 	server.Serve()
 

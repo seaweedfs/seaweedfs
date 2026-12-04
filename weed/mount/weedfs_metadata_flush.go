@@ -40,7 +40,11 @@ func (wfs *WFS) loopFlushDirtyMetadata() {
 	defer ticker.Stop()
 
 	for range ticker.C {
+		if !wfs.beginBackgroundWork() {
+			continue
+		}
 		wfs.flushAllDirtyMetadata()
+		wfs.endBackgroundWork()
 	}
 }
 

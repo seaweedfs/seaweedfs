@@ -22,7 +22,11 @@ func (wfs *WFS) loopProactiveFlush() {
 	glog.V(0).Infof("proactive chunk flusher started (idle=%v maxHold=%v)", proactiveIdleThreshold, proactiveMaxHoldTime)
 
 	for range ticker.C {
+		if !wfs.beginBackgroundWork() {
+			continue
+		}
 		wfs.proactiveFlushOnce()
+		wfs.endBackgroundWork()
 	}
 }
 
