@@ -5,8 +5,10 @@ import (
 	"crypto/fips140"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -582,6 +584,58 @@ func TestRemoveExpiredLeftoverLeavesTheListOfALiveEntryAlone(t *testing.T) {
 	}
 	if score, err := store.Client.ZScore(ctx, dirListKey, "live").Result(); err != nil || score != 7 {
 		t.Fatalf("member score = %v, %v, want the list of a live entry left alone", score, err)
+	}
+}
+
+// failingCommands fails the next commands of one name before they reach redis.
+type failingCommands struct {
+	name string
+	left atomic.Int32
+}
+
+func (h *failingCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *failingCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == h.name && h.left.Add(-1) >= 0 {
+			err := errors.New("connection reset by peer")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// The repair takes the member of an entry that is live again and has to put it
+// back, since nothing else does. A restore that fails once is retried, and one
+// that keeps failing is reported instead of passing for a finished repair.
+func TestRemoveOrphanedDirectoryListMemberRetriesAFailedRestore(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	insertTestEntry(t, store, dir.Child("recreated"), 0)
+	failing := &failingCommands{name: "zadd"}
+	store.Client.AddHook(failing)
+
+	failing.left.Store(1)
+	if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "recreated"); err != nil || removed {
+		t.Fatalf("repair = %v, %v, want the member put back", removed, err)
+	}
+	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "recreated" {
+		t.Fatalf("directory index holds %v, want [recreated]", members)
+	}
+
+	failing.left.Store(100)
+	if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "recreated"); err == nil || removed {
+		t.Fatalf("repair = %v, %v, want the failed restore reported", removed, err)
+	}
+	failing.left.Store(0)
+	// the member is out now; put it back for the cleanup that follows
+	if err := store.Client.ZAddNX(ctx, store.getKey(genDirectoryListKey(string(dir))), redis.Z{Score: 0, Member: "recreated"}).Err(); err != nil {
+		t.Fatalf("put the member back: %v", err)
 	}
 }
 
