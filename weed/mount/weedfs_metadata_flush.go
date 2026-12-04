@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -55,13 +56,28 @@ func (wfs *WFS) flushAllDirtyMetadata() {
 
 // flushOpenFiles uploads the buffered data of every open file and commits
 // its metadata, as fsync would, so a terminated mount keeps the writes it
-// already acknowledged.
-func (wfs *WFS) flushOpenFiles() {
+// already acknowledged. Writes are refused from here on, and taking each
+// handle lock once waits out the writes already admitted.
+func (wfs *WFS) flushOpenFiles() bool {
+	wfs.shuttingDown.Store(true)
+	wfs.fhMap.RLock()
+	handles := make([]*FileHandle, 0, len(wfs.fhMap.inode2fh))
+	for _, fh := range wfs.fhMap.inode2fh {
+		handles = append(handles, fh)
+	}
+	wfs.fhMap.RUnlock()
+	for _, fh := range handles {
+		wfs.fhLockTable.ReleaseLock(fh.fh, wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock))
+	}
+
+	var failed atomic.Bool
 	wfs.forEachDirtyHandle(func(fh *FileHandle) {
 		if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); status != fuse.OK {
+			failed.Store(true)
 			glog.Warningf("failed to flush open file %s: %v", fh.FullPath(), status)
 		}
 	})
+	return !failed.Load()
 }
 
 func (wfs *WFS) forEachDirtyHandle(fn func(fh *FileHandle)) {

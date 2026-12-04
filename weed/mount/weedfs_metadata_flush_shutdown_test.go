@@ -3,35 +3,27 @@ package mount
 import (
 	"testing"
 
-	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 )
 
-// Shutdown commits a handle the kernel never closed, so its writes reach the
-// filer instead of dying with the process.
-func TestFlushOpenFilesCommitsOpenHandle(t *testing.T) {
-	wfs := newInvalidateTestWFS(t)
-	observed := flushConditionEntry(1)
-	live := flushConditionEntry(1, 3)
-	live.Chunks[1].Offset = 2
-	wfs.mapPbIdFromFilerToLocal(observed)
-	wfs.mapPbIdFromFilerToLocal(live)
-	fake := &contentFlushConditionFiler{entry: flushConditionEntry(1)}
-	startFakeFiler(t, wfs, fake)
-	fh := newFileHandle(wfs, 1, 42, live)
-	t.Cleanup(func() { fh.dirtyPages.Destroy() })
-	fh.baseEntry.Store(observed)
-	fh.dirtyMetadata = true
-	fh.RememberPath(util.FullPath("/dir/file"))
-	wfs.fhMap.inode2fh[42], wfs.fhMap.fh2inode[1] = fh, 42
+// Shutdown uploads the bytes an open file still buffers and commits them, then
+// refuses further writes instead of acknowledging data it cannot keep.
+func TestFlushOpenFilesUploadsBufferedWrites(t *testing.T) {
+	cluster := newProofCluster()
+	_, addr := newProofFiler(t, cluster, newVolumeStub(t))
+	wfs := newProofMount(t, scopedMountToken(), addr)
+	fh := openDirtyFile(t, wfs, cluster)
 
-	wfs.flushOpenFiles()
-
-	fake.mu.Lock()
-	defer fake.mu.Unlock()
-	if fake.calls != 1 || len(fake.entry.GetChunks()) != 2 {
-		t.Fatalf("filer got %d calls and %d chunks, want 1 call storing 2 chunks", fake.calls, len(fake.entry.GetChunks()))
+	if !wfs.flushOpenFiles() {
+		t.Fatal("shutdown flush failed")
+	}
+	if chunks := cluster.entry("/dir/file").GetChunks(); len(chunks) != 1 {
+		t.Fatalf("stored chunks = %v, want the buffered write uploaded", chunks)
 	}
 	if fh.dirtyMetadata {
 		t.Fatal("handle still dirty after the shutdown flush")
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Size: 1}, []byte("x")); code != fuse.EIO {
+		t.Fatalf("write after the shutdown flush = %v, want EIO", code)
 	}
 }

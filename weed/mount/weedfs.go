@@ -237,6 +237,8 @@ type WFS struct {
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
 	asyncFlushWg sync.WaitGroup
+	// shuttingDown refuses writes once the shutdown flush has begun.
+	shuttingDown atomic.Bool
 
 	// metaFollowWg tracks the metadata subscription goroutine and
 	// metaFollowCancel ends it. Unmount closes the meta cache the follow writes
@@ -397,7 +399,9 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		asyncDrained := true
 		done := make(chan struct{})
 		go func() {
-			wfs.flushOpenFiles()
+			if !wfs.flushOpenFiles() {
+				glog.Warningf("some open files failed to flush before shutdown")
+			}
 			wfs.asyncFlushWg.Wait()
 			close(done)
 		}()
