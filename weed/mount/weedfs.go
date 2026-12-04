@@ -259,6 +259,9 @@ type WFS struct {
 	// metaFollowers counts the subscription goroutines metaFollowWg tracks,
 	// for a caller that must not wait: a handover exports only at zero.
 	metaFollowers atomic.Int32
+	// metaFollowResuming is set while a rolled back handover waits to start
+	// the subscription again (see resumeMetadataFollowLater).
+	metaFollowResuming atomic.Bool
 	// metaFollower is the filer.conf follower the subscription was started
 	// with, kept so ResumeMetadataFollow can start it again.
 	metaFollower *meta_cache.MetadataFollower
@@ -573,13 +576,11 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		wfs.followLockRing()
 	}
 
-	follower, err := wfs.subscribeFilerConfEvents()
-	if err != nil {
+	if err := wfs.PrepareBackgroundTasks(); err != nil {
 		return err
 	}
-
 	wfs.metaFollowMu.Lock()
-	wfs.metaFollower = follower
+	follower := wfs.metaFollower
 	wfs.metaFollowMu.Unlock()
 	wfs.followMetadataUpdates(wfs.metadataFollowStart(), follower)
 	go wfs.loopCheckQuota()
@@ -590,6 +591,28 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		go wfs.loopRenewPosixLeases()
 	}
 
+	return nil
+}
+
+// PrepareBackgroundTasks does what can fail in StartBackgroundTasks: it reads
+// the filer configuration and builds the follower of its changes. A process
+// that takes a mount over calls it before the running mount pauses, since
+// once that mount has handed over there is nothing to give back; afterwards
+// StartBackgroundTasks finds it done.
+func (wfs *WFS) PrepareBackgroundTasks() error {
+	wfs.metaFollowMu.Lock()
+	prepared := wfs.metaFollower != nil
+	wfs.metaFollowMu.Unlock()
+	if prepared {
+		return nil
+	}
+	follower, err := wfs.subscribeFilerConfEvents()
+	if err != nil {
+		return err
+	}
+	wfs.metaFollowMu.Lock()
+	wfs.metaFollower = follower
+	wfs.metaFollowMu.Unlock()
 	return nil
 }
 
@@ -1545,9 +1568,11 @@ func (option *Option) setupUniqueCacheDirectory() {
 	if option.Takeover {
 		// The process handing the mount over is still using the directory of
 		// the same id, and a takeover within one version computes that very
-		// id: this process gets its own. The chunk cache therefore starts cold
-		// after a handover; reusing the predecessor's is a later change.
-		cacheUniqueId = fmt.Sprintf("%s%s%d", cacheUniqueId, takeoverCacheSuffix, os.Getpid())
+		// id: this process gets its own. The pid alone does not tell two
+		// processes apart that each run as pid 1 of a container sharing the
+		// cache base. The chunk cache therefore starts cold after a handover;
+		// reusing the predecessor's is a later change.
+		cacheUniqueId = fmt.Sprintf("%s%s%d-%08x", cacheUniqueId, takeoverCacheSuffix, os.Getpid(), rand.Uint32())
 	} else {
 		// A normal start has unmounted whatever was there: the directories of
 		// takeover generations that crashed are stale.

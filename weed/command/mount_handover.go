@@ -81,7 +81,7 @@ func listenMountSocket(path string, handover bool) (net.Listener, func(), error)
 // waits for go. Until go any failure ends the process and leaves the running
 // mount as it was; the caller binds its sockets after this returns. The
 // returned server already reads requests.
-func takeOverMount(wfs *mount.WFS, dir, socket string, opts *fuse.MountOptions) *fuse.Server {
+func takeOverMount(wfs *mount.WFS, dir, handoverDir, socket string, opts *fuse.MountOptions) *fuse.Server {
 	fail := func(format string, args ...any) {
 		wfs.ClearCacheDir()
 		reason := fmt.Sprintf(format, args...)
@@ -91,7 +91,12 @@ func takeOverMount(wfs *mount.WFS, dir, socket string, opts *fuse.MountOptions) 
 		}
 		glog.Exitf("take over %s failed, the running weed mount keeps serving it: %s. To mount it anew instead, stop that weed mount or unmount %s first", dir, reason, dir)
 	}
-	tk, err := wfs.BeginTakeover(mount.TakeoverOptions{SocketPath: socket, MountDir: dir})
+	// What can fail in starting the background tasks is done before the
+	// running mount pauses: after go there is no mount to give back.
+	if err := wfs.PrepareBackgroundTasks(); err != nil {
+		fail("prepare the background tasks: %v", err)
+	}
+	tk, err := wfs.BeginTakeover(mount.TakeoverOptions{SocketPath: socket, MountDir: handoverDir})
 	if err != nil {
 		fail("%v", err)
 	}

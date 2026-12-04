@@ -81,17 +81,36 @@ func (wfs *WFS) BackgroundQuiesced() bool {
 // if the subscription goroutine did not end in time; the caller must not
 // export state then, as that goroutine may still change the meta cache.
 func (wfs *WFS) PauseMetadataFollow() error {
+	if wfs.metaFollowResuming.Load() {
+		return errMetadataFollowResuming
+	}
 	if !wfs.stopMetadataFollowWait() {
 		return errMetadataFollowBusy
 	}
 	return nil
 }
 
+// resumeMetadataFollowLater runs ResumeMetadataFollow in the background: it
+// waits for a subscription that did not end in time, which can take as long
+// as the read that subscription is in. Until it has run PauseMetadataFollow
+// refuses, as a handover in between would export while the subscription
+// starts again.
+func (wfs *WFS) resumeMetadataFollowLater() {
+	wfs.metaFollowResuming.Store(true)
+	go func() {
+		defer wfs.metaFollowResuming.Store(false)
+		wfs.ResumeMetadataFollow()
+	}()
+}
+
 type handoverError string
 
 func (e handoverError) Error() string { return string(e) }
 
-const errMetadataFollowBusy = handoverError("the metadata subscription did not stop")
+const (
+	errMetadataFollowBusy     = handoverError("the metadata subscription did not stop")
+	errMetadataFollowResuming = handoverError("the metadata subscription is still starting again after a handover was rolled back")
+)
 
 // ResumeMetadataFollow starts the subscription again after PauseMetadataFollow,
 // from the log position of the last event it handled, with the filer.conf

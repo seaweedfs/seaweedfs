@@ -13,6 +13,8 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -94,13 +96,28 @@ type handoverMountOptions struct {
 	Writeback   bool `json:"writeback"`
 	RoutedLocks bool `json:"routedLocks"`
 	NfsExport   bool `json:"nfsExport"`
+	// DefaultPermissions is fixed in the kernel's mount: without it the
+	// kernel leaves the permission checks to the mount, and a successor that
+	// counts on the kernel would make none.
+	DefaultPermissions bool `json:"defaultPermissions"`
+	// Filers are the filer addresses, sorted: the open files and the inode
+	// table name entries and chunks of that filer.
+	Filers []string `json:"filers"`
 }
 
 func (wfs *WFS) handoverMountOptions() *handoverMountOptions {
+	filers := make([]string, 0, len(wfs.option.FilerAddresses))
+	for _, address := range wfs.option.FilerAddresses {
+		filers = append(filers, string(address))
+	}
+	sort.Strings(filers)
 	return &handoverMountOptions{
 		Writeback:   wfs.option.WritebackCache,
 		RoutedLocks: wfs.crossMountLocks(),
 		NfsExport:   wfs.exportedHandles != nil,
+		Filers:      filers,
+
+		DefaultPermissions: wfs.option.DefaultPermissions,
 	}
 }
 
@@ -119,6 +136,10 @@ func (o *handoverMountOptions) mismatch(theirs *handoverMountOptions) string {
 	add("-writebackCache", o.Writeback, theirs.Writeback)
 	add("routed locking (-dlm)", o.RoutedLocks, theirs.RoutedLocks)
 	add("-nfsExport", o.NfsExport, theirs.NfsExport)
+	add("-defaultPermissions", o.DefaultPermissions, theirs.DefaultPermissions)
+	if !slices.Equal(o.Filers, theirs.Filers) {
+		diffs = append(diffs, fmt.Sprintf("the filers are %s here and %s in the new process", strings.Join(o.Filers, ","), strings.Join(theirs.Filers, ",")))
+	}
 	return strings.Join(diffs, "; ")
 }
 
@@ -343,8 +364,13 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 		if err == nil || gone {
 			return
 		}
-		if paused {
-			h.wfs.ResumeMetadataFollow()
+		// The server first: every request to the mount waits until it
+		// reads again, and a subscription that did not end in time may be
+		// waiting for one of them.
+		if stopped {
+			if serr := h.srv.Start(); serr != nil {
+				glog.Errorf("handover rollback: resume FUSE server: %v", serr)
+			}
 		}
 		if quiesced {
 			h.wfs.ResumeBackground()
@@ -353,10 +379,8 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 			// The export stopped the nfs export writer for its successor.
 			h.wfs.exportedHandles.resume()
 		}
-		if stopped {
-			if serr := h.srv.Start(); serr != nil {
-				glog.Errorf("handover rollback: resume FUSE server: %v", serr)
-			}
+		if paused {
+			h.wfs.resumeMetadataFollowLater()
 		}
 		// Tell the peer why, where the protocol has room for it.
 		conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -391,6 +415,9 @@ func (h *HandoverService) run(conn *net.UnixConn, br *bufio.Reader, hello *contr
 	// caught by the drain and the export.
 	if n := h.wfs.blockedLockRequests(); n > 0 {
 		return fmt.Errorf("%d lock requests are blocked in this mount", n)
+	}
+	if h.wfs.metaFollowResuming.Load() {
+		return errMetadataFollowResuming
 	}
 
 	// 1. Flush while still serving, so the bulk of the uploads is not in the pause.

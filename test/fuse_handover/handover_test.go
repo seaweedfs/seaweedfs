@@ -88,12 +88,19 @@ func waitWritable(t *testing.T, mnt string) {
 	deadline := time.Now().Add(90 * time.Second)
 	probe := filepath.Join(mnt, ".probe")
 	for {
-		err := os.WriteFile(probe, []byte("probe"), 0o644)
-		if err == nil {
-			if b, rerr := os.ReadFile(probe); rerr == nil && string(b) == "probe" {
-				os.Remove(probe)
-				return
+		err := withinTimeout(10*time.Second, func() error {
+			if err := os.WriteFile(probe, []byte("probe"), 0o644); err != nil {
+				return err
 			}
+			b, err := os.ReadFile(probe)
+			if err == nil && string(b) != "probe" {
+				err = fmt.Errorf("read back %q", b)
+			}
+			return err
+		})
+		if err == nil {
+			os.Remove(probe)
+			return
 		}
 		require.True(t, time.Now().Before(deadline), "mount not writable: %v", err)
 		time.Sleep(500 * time.Millisecond)
@@ -151,7 +158,7 @@ func TestHandoverEndToEnd(t *testing.T) {
 		names = append(names, e.Name())
 	}
 	require.Len(t, names, 1, "cache directories left: %v", names)
-	require.True(t, strings.HasSuffix(names[0], ".t"+strconv.Itoa(cp.cmd.Process.Pid)), "cache directory %s of process %d", names[0], cp.cmd.Process.Pid)
+	require.True(t, strings.Contains(names[0], ".t"+strconv.Itoa(cp.cmd.Process.Pid)+"-"), "cache directory %s of process %d", names[0], cp.cmd.Process.Pid)
 
 	// The new process's subscription replaced the old one's at once.
 	for _, p := range []*weedProc{b, cp} {
@@ -175,7 +182,7 @@ func TestHandoverEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "locked", line)
 	p2 := startHelper(t, m.mnt, "setlkw", lockFile)
-	time.Sleep(time.Second) // p2 is blocked in the mount now
+	waitBlockedInFuse(t, p2.cmd.Process.Pid)
 
 	stopsBeforeRefusal := strings.Count(cp.log(), "handover: stop begin")
 	d := c.start(m.name(), m.env, m.args()...)
@@ -250,4 +257,25 @@ func lastMatching(log, substr string) string {
 		}
 	}
 	return last
+}
+
+// waitBlockedInFuse waits until a thread of the process sleeps in a FUSE
+// request, so that the lock request it makes has reached the mount, then a
+// little longer for the mount to have read it. Without a readable wchan it
+// waits a second, as a fallback.
+func waitBlockedInFuse(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		threads, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/wchan", pid))
+		for _, path := range threads {
+			if b, err := os.ReadFile(path); err == nil && (strings.Contains(string(b), "fuse") || strings.Contains(string(b), "request_wait_answer")) {
+				time.Sleep(300 * time.Millisecond)
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Logf("no thread of %d was seen waiting in FUSE; going on after a second", pid)
+	time.Sleep(time.Second)
 }

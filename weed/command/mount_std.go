@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -111,7 +112,13 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	if handoverSupported(option) {
 		handoverSocket = handoverSocketPath(*option.localSocket)
 	}
-	takeover := handoverSocket != "" && liveMount(dir, skipAutofs) && mount.HandoverAnswers(handoverSocket)
+	// The mount table and the hello name the directory by its absolute path;
+	// the local socket keeps the name it always had.
+	handoverDir := dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		handoverDir = abs
+	}
+	takeover := handoverSocket != "" && liveMount(handoverDir, skipAutofs) && mount.HandoverAnswers(handoverSocket)
 	if takeover {
 		glog.V(0).Infof("%s is mounted and its weed mount answers on %s: taking the mount over", dir, handoverSocket)
 	}
@@ -333,13 +340,15 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		takeover:         takeover,
 	})
 
-	if !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
+	// A takeover finds the mount root there: the running mount serves it, and
+	// refuses a successor of another root before anything is created.
+	if !takeover && !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
 		return false
 	}
 
 	var server *fuse.Server
 	if takeover {
-		server = takeOverMount(seaweedFileSystem, dir, handoverSocket, fuseMountOptions)
+		server = takeOverMount(seaweedFileSystem, dir, handoverDir, handoverSocket, fuseMountOptions)
 		// This process serves the mount now, and the old one is gone. A
 		// socket that cannot be bound costs what is reached through it
 		// (quota updates, the next handover); exiting would cost the mount.
@@ -399,7 +408,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 
 	if handoverListener != nil {
 		service := seaweedFileSystem.NewHandoverService(server, handoverListener, mount.HandoverOptions{
-			MountDir:    dir,
+			MountDir:    handoverDir,
 			StopTimeout: handoverStopTimeout(),
 		})
 		handoverSvc.Store(service)

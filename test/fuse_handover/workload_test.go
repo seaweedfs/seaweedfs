@@ -111,6 +111,10 @@ func (h *helper) line(timeout time.Duration) (string, error) {
 func (h *helper) finish(timeout time.Duration) (string, error) {
 	h.stdin.Close()
 	s, err := h.line(timeout)
+	if err != nil {
+		// A helper stuck in the mount would keep Wait from returning.
+		h.cmd.Process.Kill()
+	}
 	h.cmd.Wait()
 	return s, err
 }
@@ -317,6 +321,7 @@ func (w *workloads) start() {
 	// A directory listing in progress.
 	w.listing, err = os.Open(w.p("listing"))
 	require.NoError(t, err)
+	t.Cleanup(func() { w.listing.Close() })
 	first, err := w.listing.Readdirnames(100)
 	require.NoError(t, err)
 	require.Len(t, first, 100)
@@ -326,6 +331,7 @@ func (w *workloads) start() {
 	// A file created and written, not yet closed.
 	w.created, err = os.Create(w.p("created-open.txt"))
 	require.NoError(t, err)
+	t.Cleanup(func() { w.created.Close() })
 	_, err = w.created.WriteString("part1-")
 	require.NoError(t, err)
 
@@ -333,6 +339,7 @@ func (w *workloads) start() {
 	w.renamedName = w.p("rename-a.txt")
 	w.renamed, err = os.Create(w.renamedName)
 	require.NoError(t, err)
+	t.Cleanup(func() { w.renamed.Close() })
 	_, err = w.renamed.WriteString("one-")
 	require.NoError(t, err)
 	require.NoError(t, os.Rename(w.renamedName, w.p("rename-b.txt")))
@@ -342,6 +349,7 @@ func (w *workloads) start() {
 	w.unlinkedPath = w.p("unlinked.tmp")
 	w.unlinked, err = os.OpenFile(w.unlinkedPath, os.O_RDWR|os.O_CREATE, 0o644)
 	require.NoError(t, err)
+	t.Cleanup(func() { w.unlinked.Close() })
 	require.NoError(t, os.Remove(w.unlinkedPath))
 
 	w.goRun(w.appender)
@@ -400,7 +408,8 @@ func (w *workloads) streamReader() {
 	defer f.Close()
 	buf := make([]byte, blockSize)
 	for !w.stopped() {
-		for i := 0; i < bigBlocks && !w.stopped(); i++ {
+		i := 0
+		for ; i < bigBlocks && !w.stopped(); i++ {
 			if _, err := io.ReadFull(f, buf); err != nil {
 				w.fails.addf("reader: block %d: %v", i, err)
 				return
@@ -411,6 +420,10 @@ func (w *workloads) streamReader() {
 			}
 			w.readerBytes.Add(blockSize)
 			time.Sleep(15 * time.Millisecond)
+		}
+		if i < bigBlocks {
+			// Stopped in the middle: not a pass.
+			break
 		}
 		w.readerPass.Add(1)
 		if _, err := f.Seek(0, io.SeekStart); err != nil {

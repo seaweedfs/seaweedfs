@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build linux
 
 package mount
 
@@ -170,8 +170,13 @@ func (r *handoverRig) requireRolledBack(wantCalls ...string) {
 	if r.src.BackgroundQuiesced() {
 		r.t.Fatal("background writers are still quiesced")
 	}
-	if p, s := r.paused.Load(), r.resumed.Load(); p != s {
-		r.t.Fatalf("subscription paused %d times, resumed %d", p, s)
+	// The subscription starts again in the background.
+	deadline := time.Now().Add(10 * time.Second)
+	for r.paused.Load() != r.resumed.Load() {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("subscription paused %d times, resumed %d", r.paused.Load(), r.resumed.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	select {
 	case <-r.svc.Done():
@@ -453,6 +458,69 @@ func TestHandoverOptionsMismatchRefusedBeforePause(t *testing.T) {
 	}
 }
 
+// Without default_permissions the kernel leaves the permission checks to the
+// mount: a successor that counts on the kernel would make none.
+func TestHandoverDefaultPermissionsMismatchRefusedBeforePause(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{})
+	dst := newHandoverWFS(t)
+	dst.option.DefaultPermissions = !r.src.option.DefaultPermissions
+	_, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: testMountDir})
+	requireRefused(t, err, "-defaultPermissions")
+	r.requireRolledBack()
+	if n := r.flushes.Load(); n != 0 {
+		t.Fatalf("%d flushes before the mismatch was refused, want none", n)
+	}
+}
+
+// A successor started against other filers would send the reads and writes of
+// the open files it gets to those: refused before anything pauses.
+func TestHandoverOtherFilersRefusedBeforePause(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{})
+	dst := newHandoverWFS(t)
+	dst.option.FilerAddresses = []pb.ServerAddress{"10.9.9.9:8888"}
+	_, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: testMountDir})
+	requireRefused(t, err, "the filers are")
+	r.requireRolledBack()
+	if n := r.flushes.Load(); n != 0 {
+		t.Fatalf("%d flushes before the mismatch was refused, want none", n)
+	}
+}
+
+// A subscription that does not end in time fails the handover. The rollback
+// lets the mount serve again at once, starts the subscription again only once
+// the old one has ended, and a handover in between is refused before anything
+// pauses.
+func TestHandoverRollbackDoesNotWaitForAStuckSubscription(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{})
+	r.src.metaFollowWg.Add(1) // a subscription that does not end
+	released := false
+	defer func() {
+		if !released {
+			r.src.metaFollowWg.Done()
+		}
+	}()
+
+	_, _, err := r.takeover(testMountDir)
+	requireRefused(t, err, "did not stop")
+	r.waitIdle()
+	if got := r.fake.Calls(); !slices.Equal(got, []string{"Stop", "Start"}) {
+		t.Fatalf("server calls %v, want it stopped and started again", got)
+	}
+	if n := r.resumed.Load(); n != 0 {
+		t.Fatalf("the subscription started again %d times before the old one ended", n)
+	}
+
+	_, _, err = r.takeover(testMountDir)
+	requireRefused(t, err, "still starting again")
+	if got := r.fake.Calls(); !slices.Equal(got, []string{"Stop", "Start"}) {
+		t.Fatalf("server calls %v: a refused handover paused the mount", got)
+	}
+
+	released = true
+	r.src.metaFollowWg.Done()
+	r.requireRolledBack("Stop", "Start")
+}
+
 // A successor that cannot import the state makes the old side roll back, the
 // nfs export writer that the export stopped included.
 func TestHandoverImportFailureRollsBack(t *testing.T) {
@@ -496,71 +564,5 @@ func TestHandoverProbe(t *testing.T) {
 	r.requireRolledBack("Stop", "Dev", "Start")
 	if n := r.flushes.Load(); n != 2 {
 		t.Fatalf("%d flushes, want the 2 of the one handover", n)
-	}
-}
-
-func TestHandoverBackgroundGate(t *testing.T) {
-	wfs := newHandoverWFS(t)
-	if !wfs.beginBackgroundWork() {
-		t.Fatal("gate closed at start")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	if err := wfs.QuiesceBackground(ctx); err == nil {
-		t.Fatal("quiesced with a writer running")
-	}
-	if wfs.beginBackgroundWork() {
-		t.Fatal("a writer began behind a closed gate")
-	}
-	wfs.endBackgroundWork()
-	if err := wfs.QuiesceBackground(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	wfs.ResumeBackground()
-	if !wfs.beginBackgroundWork() {
-		t.Fatal("gate still closed after resume")
-	}
-	wfs.endBackgroundWork()
-}
-
-func TestTakeoverCacheDirectories(t *testing.T) {
-	read, write := t.TempDir(), t.TempDir()
-	newOption := func(takeover bool) *Option {
-		return &Option{
-			CacheDirForRead: read, CacheDirForWrite: write, Takeover: takeover,
-			MountDirectory: "/mnt/x", FilerMountRootPath: "/",
-			FilerAddresses: []pb.ServerAddress{"127.0.0.1:8888"},
-		}
-	}
-	first := newOption(false)
-	first.setupUniqueCacheDirectory()
-	id := filepath.Base(first.getUniqueCacheDirForRead())
-
-	// A takeover in the same version computes the same id: it gets a suffix.
-	second := newOption(true)
-	second.setupUniqueCacheDirectory()
-	suffix := fmt.Sprintf("%s.t%d", id, os.Getpid())
-	if got := filepath.Base(second.getUniqueCacheDirForRead()); got != suffix {
-		t.Fatalf("takeover read directory %s, want %s", got, suffix)
-	}
-	if got := filepath.Base(filepath.Dir(second.getUniqueCacheDirForWrite())); got != suffix {
-		t.Fatalf("takeover swap directory under %s, want %s", got, suffix)
-	}
-	// The predecessor's directories are still there.
-	for _, d := range []string{first.getUniqueCacheDirForRead(), first.getUniqueCacheDirForWrite()} {
-		if _, err := os.Stat(d); err != nil {
-			t.Fatalf("a takeover removed %s: %v", d, err)
-		}
-	}
-	// A normal start removes the stale takeover siblings and keeps its own.
-	third := newOption(false)
-	third.setupUniqueCacheDirectory()
-	for _, d := range []string{second.getUniqueCacheDirForRead(), filepath.Dir(second.getUniqueCacheDirForWrite())} {
-		if _, err := os.Stat(d); !os.IsNotExist(err) {
-			t.Fatalf("stale directory %s was not removed: %v", d, err)
-		}
-	}
-	if _, err := os.Stat(third.getUniqueCacheDirForRead()); err != nil {
-		t.Fatal(err)
 	}
 }

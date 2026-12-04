@@ -180,6 +180,9 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 				return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
 			}
 			metadataFollowOption.ClientEpoch++
+			// The filer holds this epoch now: a later subscription with
+			// the same client id has to start above it.
+			mc.subscriptionEpoch.Store(metadataFollowOption.ClientEpoch)
 			err := follow()
 			if credentials == nil || !errors.Is(err, pb.ErrResubscribe) {
 				return err

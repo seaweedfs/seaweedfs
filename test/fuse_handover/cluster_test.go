@@ -63,6 +63,15 @@ func (p *weedProc) waitLog(substr string, timeout time.Duration) (string, error)
 			return last, nil
 		}
 		if exited, err := p.exited(); exited {
+			// It may have logged and exited between the read above and now.
+			for _, line := range strings.Split(p.log(), "\n") {
+				if strings.Contains(line, substr) {
+					last = line
+				}
+			}
+			if last != "" {
+				return last, nil
+			}
 			return "", fmt.Errorf("%s exited (%v) before logging %q", p.name, err, substr)
 		}
 		if time.Now().After(deadline) {
@@ -200,7 +209,9 @@ func (c *cluster) stop() {
 	for _, mp := range mountsUnder(c.base) {
 		exec.Command("fusermount3", "-uz", mp).Run()
 	}
-	terminate(c.mini)
+	if c.mini != nil {
+		terminate(c.mini)
+	}
 	if c.t.Failed() {
 		// /tmp is often memory: keep the logs, not the data.
 		for _, d := range []string{"data", "cache", "mnt"} {
@@ -222,6 +233,20 @@ func terminate(p *weedProc) {
 	case <-time.After(15 * time.Second):
 		p.cmd.Process.Kill()
 		<-p.done
+	}
+}
+
+// withinTimeout runs f and returns its error, or an error once timeout has
+// passed: a call into a FUSE mount that stopped answering would block for
+// good. The goroutine of a call that timed out is left behind.
+func withinTimeout(timeout time.Duration, f func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("no answer within %v", timeout)
 	}
 }
 
@@ -281,7 +306,7 @@ func mountAt(dir string) (mountInfo, bool) {
 func mountsUnder(dir string) []string {
 	var out []string
 	for _, m := range readMountInfo() {
-		if strings.HasPrefix(m.point, dir) {
+		if m.point == dir || strings.HasPrefix(m.point, dir+string(filepath.Separator)) {
 			out = append(out, m.point)
 		}
 	}
@@ -309,7 +334,8 @@ func waitMounted(p *weedProc, dir string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if m, ok := mountAt(dir); ok && strings.HasPrefix(m.fstype, "fuse") {
-			if _, err := os.ReadDir(dir); err == nil {
+			// A mount that does not answer must not hold this loop up.
+			if err := withinTimeout(5*time.Second, func() error { _, err := os.ReadDir(dir); return err }); err == nil {
 				return nil
 			}
 		}
