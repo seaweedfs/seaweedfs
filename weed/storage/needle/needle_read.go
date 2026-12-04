@@ -156,7 +156,7 @@ func (n *Needle) readNeedleDataVersion2NonData(bytes []byte) (index int, err err
 		n.Mime = bytes[index : index+int(n.MimeSize)]
 		index = index + int(n.MimeSize)
 	}
-	if flags&FlagHasLastModifiedDate != 0 {
+	if index < lenBytes && flags&FlagHasLastModifiedDate != 0 {
 		if LastModifiedBytesLength+index > lenBytes {
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorIndexOutOfRange).Inc()
 			return index, fmt.Errorf("index out of range %d: %w", 4, ErrorCorrupted)
