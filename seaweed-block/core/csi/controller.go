@@ -260,11 +260,11 @@ func volumeSpecFromCreateRequest(req *csipb.CreateVolumeRequest) (VolumeSpec, er
 	}
 	rf := 1
 	if raw := req.GetParameters()["replicationFactor"]; raw != "" {
-		v, err := strconv.Atoi(raw)
+		v, err := strconv.ParseInt(raw, 10, 32)
 		if err != nil || v <= 0 {
 			return VolumeSpec{}, status.Errorf(codes.InvalidArgument, "invalid replicationFactor %q", raw)
 		}
-		rf = v
+		rf = int(v)
 	}
 	protocol, err := protocolFromParameters(req.GetParameters())
 	if err != nil {
