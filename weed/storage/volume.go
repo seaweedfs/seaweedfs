@@ -567,6 +567,21 @@ func (v *Volume) holdStatusForCommit() (release func()) {
 	}
 }
 
+// dataFileMissing confirms a missing .dat while holding the compaction claim:
+// a commit on Windows removes the .dat before it renames the compacted one in.
+// settled is false when a compaction holds the claim and the check must wait.
+func (v *Volume) dataFileMissing() (missing, settled bool) {
+	if _, err := os.Stat(v.FileName(".dat")); !os.IsNotExist(err) {
+		return false, true
+	}
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false, false
+	}
+	defer v.isCompactionInProgress.Store(false)
+	_, err := os.Stat(v.FileName(".dat"))
+	return os.IsNotExist(err), true
+}
+
 // ToVolumeInformationMessage fills into with what the master is told about this
 // volume, allocating a message when into is nil. A heartbeat that keeps only
 // the volumes it reports fills the same message for all the rest.
@@ -584,17 +599,19 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	// disk-path operation can ever succeed. Skip remote-tiered volumes, whose .dat
 	// legitimately lives in cloud storage. Only a present .dat is cached for 30s; a
 	// missing one is re-checked every heartbeat so the volume stays suppressed until
-	// the file returns. A commit on Windows removes the .dat before it renames the
-	// compacted one in, so a compacting volume is not checked.
-	if status.fileCount > 0 && !v.HasRemoteFile() && !v.isCompactionInProgress.Load() {
+	// the file returns.
+	if status.fileCount > 0 && !v.HasRemoteFile() {
 		const diskCheckIntervalNs = 30 * int64(time.Second)
 		now := time.Now().UnixNano()
 		if now-v.lastDiskCheckNs.Load() > diskCheckIntervalNs {
-			if _, err := os.Stat(v.FileName(".dat")); os.IsNotExist(err) {
+			missing, settled := v.dataFileMissing()
+			if missing {
 				glog.Warningf("Volume %d: data file %s missing (held open as deleted FD) - not reporting to master", v.Id, v.FileName(".dat"))
 				return 0, nil
 			}
-			v.lastDiskCheckNs.Store(now)
+			if settled {
+				v.lastDiskCheckNs.Store(now)
+			}
 		}
 	}
 
