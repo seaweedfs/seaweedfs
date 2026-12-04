@@ -2220,6 +2220,64 @@ mod tests {
         assert!(loc.find_volume(VolumeId(3)).is_some());
     }
 
+    // A write holds the sync lock across its fsync; a delete waits for it
+    // and refuses only a volume a compaction has claimed.
+    #[test]
+    fn test_delete_collection_waits_for_an_in_flight_write() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        for vid in [1, 2] {
+            loc.create_volume(
+                VolumeId(vid),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    collection: "pics",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let writing = loc.find_volume(VolumeId(1)).unwrap();
+        let (held, holding) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _sync_guard = writing.sync_lock_for_test();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        holding.recv().unwrap();
+        loc.delete_collection("pics").unwrap();
+        writer.join().unwrap();
+        assert_eq!(loc.volumes_len(), 0);
+
+        loc.create_volume(
+            VolumeId(3),
+            NeedleMapKind::InMemory,
+            &VolumeSpec {
+                collection: "pics",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let claim = loc
+            .find_volume(VolumeId(3))
+            .unwrap()
+            .claim_compaction()
+            .unwrap();
+        assert!(loc.delete_volume(VolumeId(3), false, false, false).is_err());
+        drop(claim);
+        assert!(loc.find_volume(VolumeId(3)).is_some());
+    }
+
     /// A 0-byte `.ecx` is the stub a failed EC distribute copy leaves behind.
     /// Go's HasEcxFileOnDisk requires Size() > 0 so the stub cannot pin
     /// placement to a disk that has no usable index.
@@ -2651,63 +2709,5 @@ mod tests {
             !loc.reopen_ec_shard(VolumeId(5), 7).unwrap(),
             "a shard that is not mounted should report false"
         );
-    }
-
-    // A write holds the sync lock across its fsync; a delete waits for it
-    // and refuses only a volume a compaction has claimed.
-    #[test]
-    fn test_delete_collection_waits_for_an_in_flight_write() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().to_str().unwrap();
-        let mut loc = DiskLocation::new(
-            dir,
-            dir,
-            10,
-            DiskType::HardDrive,
-            MinFreeSpace::Percent(1.0),
-            Vec::new(),
-        )
-        .unwrap();
-        for vid in [1, 2] {
-            loc.create_volume(
-                VolumeId(vid),
-                NeedleMapKind::InMemory,
-                &VolumeSpec {
-                    collection: "pics",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-
-        let writing = loc.find_volume(VolumeId(1)).unwrap();
-        let (held, holding) = std::sync::mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            let _sync_guard = writing.sync_lock_for_test();
-            held.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        });
-        holding.recv().unwrap();
-        loc.delete_collection("pics").unwrap();
-        writer.join().unwrap();
-        assert_eq!(loc.volumes_len(), 0);
-
-        loc.create_volume(
-            VolumeId(3),
-            NeedleMapKind::InMemory,
-            &VolumeSpec {
-                collection: "pics",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let claim = loc
-            .find_volume(VolumeId(3))
-            .unwrap()
-            .claim_compaction()
-            .unwrap();
-        assert!(loc.delete_volume(VolumeId(3), false, false, false).is_err());
-        drop(claim);
-        assert!(loc.find_volume(VolumeId(3)).is_some());
     }
 }

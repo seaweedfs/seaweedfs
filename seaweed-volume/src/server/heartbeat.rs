@@ -3267,6 +3267,59 @@ mod tests {
         assert!(store.has_volume(vid), "the volume was deleted mid-commit");
     }
 
+    // The commit-start status keeps the volume reported while a commit runs,
+    // so the missing-.dat check must not drop it in the gap of a Windows swap.
+    #[test]
+    fn test_compacting_volume_is_not_taken_for_phantom() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1368);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        let dat = vol.file_name(".dat");
+        let swapping = format!("{dat}.swapping");
+        std::fs::rename(&dat, &swapping).unwrap();
+
+        let claim = vol.claim_compaction().unwrap();
+        let during = build_heartbeat(&test_config(), &mut store);
+        drop(claim);
+        let after = build_heartbeat(&test_config(), &mut store);
+        std::fs::rename(&swapping, &dat).unwrap();
+        assert_eq!(
+            during.volumes.len(),
+            1,
+            "a compacting volume was dropped from the report"
+        );
+        assert!(
+            after.volumes.is_empty(),
+            "a volume whose .dat is missing was reported"
+        );
+    }
+
     // A shard mounted after the EC phase is held when the volume list is
     // taken; reporting "no EC shards" alongside it would clear it on the master.
     #[tokio::test]
@@ -3777,58 +3830,5 @@ mod tests {
         assert_eq!(heartbeat.ec_shards.len(), 1);
         assert_eq!(heartbeat.ec_shards[0].file_count, 3);
         assert_eq!(heartbeat.ec_shards[0].delete_count, 1);
-    }
-
-    // The commit-start status keeps the volume reported while a commit runs,
-    // so the missing-.dat check must not drop it in the gap of a Windows swap.
-    #[test]
-    fn test_compacting_volume_is_not_taken_for_phantom() {
-        use crate::storage::needle::needle::Needle;
-        use crate::storage::types::{Cookie, NeedleId};
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let dir = temp_dir.path().to_str().unwrap();
-        let vid = VolumeId(1368);
-        let mut store = Store::new(NeedleMapKind::InMemory);
-        store
-            .add_location(
-                dir,
-                dir,
-                8,
-                DiskType::HardDrive,
-                MinFreeSpace::Percent(1.0),
-                Vec::new(),
-            )
-            .unwrap();
-        store
-            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
-            .unwrap();
-        let mut n = Needle {
-            id: NeedleId(1),
-            cookie: Cookie(1),
-            data_size: 4,
-            data: b"live".to_vec(),
-            ..Needle::default()
-        };
-        store.write_volume_needle(vid, &mut n, true).unwrap();
-        let (_, vol) = store.find_volume(vid).unwrap();
-        let dat = vol.file_name(".dat");
-        let swapping = format!("{dat}.swapping");
-        std::fs::rename(&dat, &swapping).unwrap();
-
-        let claim = vol.claim_compaction().unwrap();
-        let during = build_heartbeat(&test_config(), &mut store);
-        drop(claim);
-        let after = build_heartbeat(&test_config(), &mut store);
-        std::fs::rename(&swapping, &dat).unwrap();
-        assert_eq!(
-            during.volumes.len(),
-            1,
-            "a compacting volume was dropped from the report"
-        );
-        assert!(
-            after.volumes.is_empty(),
-            "a volume whose .dat is missing was reported"
-        );
     }
 }
