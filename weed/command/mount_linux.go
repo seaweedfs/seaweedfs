@@ -156,3 +156,13 @@ func checkMountPointAvailable(dir string, skipAutofs bool) bool {
 
 	return true
 }
+
+// liveMount reports whether something is mounted on dir, by the mount table.
+func liveMount(dir string, skipAutofs bool) bool {
+	mountPoint := dir
+	if mountPoint != "/" && strings.HasSuffix(mountPoint, "/") {
+		mountPoint = mountPoint[0 : len(mountPoint)-1]
+	}
+	isMounted, err := mounted(mountPoint, skipAutofs)
+	return err == nil && isMounted
+}

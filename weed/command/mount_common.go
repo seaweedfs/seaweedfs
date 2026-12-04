@@ -224,6 +224,7 @@ type fileSystemParams struct {
 	cacheDirForRead  string
 	cacheDirForWrite string
 	cacheMinFree     *util.MinFreeSpace // the parsed -cacheMinFreeSpace
+	takeover         bool               // taking a live mount over: cache directories of its own
 
 	// eagerFilerCreate persists a created file's entry at create time rather
 	// than at flush. A platform sets it when it cannot run the flush before
@@ -258,6 +259,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		CacheDirForRead:             p.cacheDirForRead,
 		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
 		CacheMinFreeSpace:           p.cacheMinFree,
+		Takeover:                    p.takeover,
 		CacheDirForWrite:            p.cacheDirForWrite,
 		WriteBufferSizeMB:           *option.writeBufferSizeMB,
 		CacheMetaTTlSec:             *option.cacheMetaTtlSec,
