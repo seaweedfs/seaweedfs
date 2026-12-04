@@ -252,6 +252,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 				if e != nil {
 					return e
 				}
+				fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetMetadataEvent(), forwarded.GetLogTsNs()))
 				ownerResp = forwarded
 				return nil
 			})
@@ -1011,6 +1012,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 				if e != nil {
 					return e
 				}
+				fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetMetadataEvent(), forwarded.GetLogTsNs()))
 				ownerResp = forwarded
 				return nil
 			})
