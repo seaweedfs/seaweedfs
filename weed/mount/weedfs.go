@@ -392,20 +392,21 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		// unreachable: writeback flushes retry until it answers.
 		// If the timeout expires, skip the write-cache removal so that
 		// still-running goroutines can finish reading swap files.
+		// Open files are flushed first: their buffered writes would otherwise
+		// die with the process.
 		asyncDrained := true
-		if wfs.option.WritebackCache {
-			done := make(chan struct{})
-			go func() {
-				wfs.asyncFlushWg.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-				glog.V(0).Infof("all async flushes completed before shutdown")
-			case <-time.After(30 * time.Second):
-				glog.Warningf("timed out waiting for async flushes — swap files preserved for in-flight uploads")
-				asyncDrained = false
-			}
+		done := make(chan struct{})
+		go func() {
+			wfs.flushOpenFiles()
+			wfs.asyncFlushWg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			glog.V(0).Infof("all flushes completed before shutdown")
+		case <-time.After(30 * time.Second):
+			glog.Warningf("timed out waiting for flushes — swap files preserved for in-flight uploads")
+			asyncDrained = false
 		}
 		// End the metadata follow before closing the cache it writes into.
 		wfs.stopMetadataFollow()

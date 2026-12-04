@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -45,7 +46,25 @@ func (wfs *WFS) loopFlushDirtyMetadata() {
 // flushAllDirtyMetadata iterates through all open file handles and flushes
 // metadata for files that have dirty metadata (chunks uploaded but not yet persisted).
 func (wfs *WFS) flushAllDirtyMetadata() {
-	// Collect file handles with dirty metadata under a read lock
+	wfs.forEachDirtyHandle(func(fh *FileHandle) {
+		if err := wfs.flushFileMetadata(fh); err != nil {
+			glog.Warningf("failed to flush metadata for %s: %v", fh.FullPath(), err)
+		}
+	})
+}
+
+// flushOpenFiles uploads the buffered data of every open file and commits
+// its metadata, as fsync would, so a terminated mount keeps the writes it
+// already acknowledged.
+func (wfs *WFS) flushOpenFiles() {
+	wfs.forEachDirtyHandle(func(fh *FileHandle) {
+		if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); status != fuse.OK {
+			glog.Warningf("failed to flush open file %s: %v", fh.FullPath(), status)
+		}
+	})
+}
+
+func (wfs *WFS) forEachDirtyHandle(fn func(fh *FileHandle)) {
 	var dirtyHandles []*FileHandle
 	wfs.fhMap.RLock()
 	for _, fh := range wfs.fhMap.inode2fh {
@@ -59,9 +78,8 @@ func (wfs *WFS) flushAllDirtyMetadata() {
 		return
 	}
 
-	glog.V(3).Infof("flushing metadata for %d open files", len(dirtyHandles))
+	glog.V(3).Infof("flushing %d open files", len(dirtyHandles))
 
-	// Process dirty handles in parallel with limited concurrency
 	var wg sync.WaitGroup
 	concurrency := wfs.option.ConcurrentWriters
 	if concurrency <= 0 {
@@ -75,9 +93,7 @@ func (wfs *WFS) flushAllDirtyMetadata() {
 		go func(handle *FileHandle) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := wfs.flushFileMetadata(handle); err != nil {
-				glog.Warningf("failed to flush metadata for %s: %v", handle.FullPath(), err)
-			}
+			fn(handle)
 		}(fh)
 	}
 	wg.Wait()
