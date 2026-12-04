@@ -60,7 +60,7 @@ func newRWTest(t *testing.T, perms ...string) *rwTest {
 	fs.user.Permissions = map[string][]string{"/buckets": perms}
 	rw := &rwTest{fs: fs, fake: fake}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		rw.mu.Lock()
 		rw.bodies = append(rw.bodies, string(body))
 		rw.mu.Unlock()
