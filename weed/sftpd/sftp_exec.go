@@ -166,12 +166,12 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	// the filer keeps the MD5 of files uploaded in one piece, and writers
 	// clear it when they change the content; it is the same MD5 the S3 and
 	// WebDAV ETags report
-	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
-		return hex.EncodeToString(entry.Attributes.Md5), nil
-	}
 	size := filer.FileSize(entry)
 	if size > math.MaxInt64 {
 		return "", fmt.Errorf("size %d is out of range", size)
+	}
+	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
+		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
 	h := newHash(kind)
 	if err := fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h}); err != nil {

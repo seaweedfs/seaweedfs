@@ -184,12 +184,14 @@ func TestFileHashStopsWhenCanceled(t *testing.T) {
 // crashing it or reporting the digest of empty input.
 func TestFileHashOutOfRangeSize(t *testing.T) {
 	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
-		"/home/huge.txt":  {Name: "huge.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 63}},
+		"/home/huge.txt":  {Name: "huge.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 63, Md5: []byte{0xab}}},
 		"/home/empty.txt": {Name: "empty.txt", Attributes: &filer_pb.FuseAttributes{}},
 	})
 	fs.user.Permissions = map[string][]string{"/": {"read"}}
-	if sum, err := fs.fileHash(context.Background(), "sha1", "/home/huge.txt"); err == nil {
-		t.Fatalf("hash of an out-of-range size = %s, want an error", sum)
+	for _, kind := range []string{"md5", "sha1"} {
+		if sum, err := fs.fileHash(context.Background(), kind, "/home/huge.txt"); err == nil {
+			t.Fatalf("%s of an out-of-range size = %s, want an error", kind, sum)
+		}
 	}
 	empty := sha1.Sum(nil)
 	if sum, err := fs.fileHash(context.Background(), "sha1", "/home/empty.txt"); err != nil || sum != hex.EncodeToString(empty[:]) {
