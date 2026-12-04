@@ -72,6 +72,8 @@ func (wfs *WFS) loadFilerConf() error {
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			glog.V(0).Infof("fuse filer conf %s not found", confFullName)
+			// One read earlier, before a takeover, may have found one.
+			wfs.FilerConf = nil
 			return nil
 		}
 		return err

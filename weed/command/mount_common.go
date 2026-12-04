@@ -278,6 +278,8 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		UidGidMapper:                p.uidGidMapper,
 		IncludeSystemEntries:        *option.includeSystemEntries,
 		DefaultPermissions:          *option.defaultPermissions,
+		ReadOnly:                    *option.readOnly,
+		AllowOthers:                 *option.allowOthers,
 		DisableXAttr:                *option.disableXAttr,
 		IsMacOs:                     runtime.GOOS == "darwin",
 		MetadataFlushSeconds:        *option.metadataFlushSeconds,

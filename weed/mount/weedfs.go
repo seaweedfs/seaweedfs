@@ -103,6 +103,11 @@ type Option struct {
 	// skips its own redundant permission checks (and the group lookups behind
 	// them) on those hot paths.
 	DefaultPermissions bool
+	// ReadOnly and AllowOthers are the -readOnly and -allowOthers the kernel
+	// mounted with. The mount does not act on them itself; a handover
+	// compares them, as a successor cannot change them.
+	ReadOnly    bool
+	AllowOthers bool
 
 	// Periodic metadata flush interval in seconds (0 to disable)
 	// This protects chunks from being purged by volume.fsck for long-running writes

@@ -472,6 +472,24 @@ func TestHandoverDefaultPermissionsMismatchRefusedBeforePause(t *testing.T) {
 	}
 }
 
+// -readOnly and -allowOthers are fixed in the kernel's mount: a successor
+// started with others would run with the old ones without knowing.
+func TestHandoverKernelMountOptionsMismatchRefused(t *testing.T) {
+	for name, set := range map[string]func(*WFS){
+		"-readOnly":    func(w *WFS) { w.option.ReadOnly = true },
+		"-allowOthers": func(w *WFS) { w.option.AllowOthers = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newHandoverRig(t, HandoverOptions{})
+			dst := newHandoverWFS(t)
+			set(dst)
+			_, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: testMountDir})
+			requireRefused(t, err, name)
+			r.requireRolledBack()
+		})
+	}
+}
+
 // A successor started against other filers would send the reads and writes of
 // the open files it gets to those: refused before anything pauses.
 func TestHandoverOtherFilersRefusedBeforePause(t *testing.T) {

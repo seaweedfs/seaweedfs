@@ -100,6 +100,10 @@ type handoverMountOptions struct {
 	// kernel leaves the permission checks to the mount, and a successor that
 	// counts on the kernel would make none.
 	DefaultPermissions bool `json:"defaultPermissions"`
+	// ReadOnly and AllowOthers are kernel mount options as well: a successor
+	// started with others would run with the old ones without knowing.
+	ReadOnly    bool `json:"readOnly"`
+	AllowOthers bool `json:"allowOthers"`
 	// Filers are the filer addresses, sorted: the open files and the inode
 	// table name entries and chunks of that filer.
 	Filers []string `json:"filers"`
@@ -118,6 +122,8 @@ func (wfs *WFS) handoverMountOptions() *handoverMountOptions {
 		Filers:      filers,
 
 		DefaultPermissions: wfs.option.DefaultPermissions,
+		ReadOnly:           wfs.option.ReadOnly,
+		AllowOthers:        wfs.option.AllowOthers,
 	}
 }
 
@@ -137,6 +143,8 @@ func (o *handoverMountOptions) mismatch(theirs *handoverMountOptions) string {
 	add("routed locking (-dlm)", o.RoutedLocks, theirs.RoutedLocks)
 	add("-nfsExport", o.NfsExport, theirs.NfsExport)
 	add("-defaultPermissions", o.DefaultPermissions, theirs.DefaultPermissions)
+	add("-readOnly", o.ReadOnly, theirs.ReadOnly)
+	add("-allowOthers", o.AllowOthers, theirs.AllowOthers)
 	if !slices.Equal(o.Filers, theirs.Filers) {
 		diffs = append(diffs, fmt.Sprintf("the filers are %s here and %s in the new process", strings.Join(o.Filers, ","), strings.Join(theirs.Filers, ",")))
 	}
