@@ -846,10 +846,11 @@ func (fs *FilerServer) streamCopyChunk(ctx context.Context, srcChunk *filer_pb.F
 
 		// Success - create chunk metadata
 		newChunk := &filer_pb.FileChunk{
-			FileId: fileId,
-			Offset: srcChunk.Offset,
-			Size:   srcChunk.Size,
-			ETag:   srcChunk.ETag,
+			FileId:       fileId,
+			Offset:       srcChunk.Offset,
+			Size:         srcChunk.Size,
+			ETag:         srcChunk.ETag,
+			ModifiedTsNs: srcChunk.ModifiedTsNs,
 		}
 
 		glog.V(4).InfofCtx(ctx, "FilerServer.streamCopyChunk: successfully streamed %d bytes", srcChunk.Size)
