@@ -51,7 +51,20 @@ Run from a Linux host with access to your Kubernetes cluster:
 - `iscsiadm` available on nodes that will stage volumes.
 - the `sw-block` CLI and a checkout of the release tag (Step 0).
 
-Check the cluster:
+**kubectl access.** On k3s, `/etc/rancher/k3s/k3s.yaml` is readable only by root
+unless k3s was installed with `--write-kubeconfig-mode 0644`. Give your user its
+own copy:
+
+```bash
+mkdir -p ~/.kube && sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
+sudo chown "$(id -u):$(id -g)" ~/.kube/config && chmod 600 ~/.kube/config
+export KUBECONFIG=$HOME/.kube/config
+kubectl get nodes
+```
+
+On other distributions, keep your existing `KUBECONFIG`.
+
+Then check the cluster:
 
 ```bash
 kubectl get nodes -o wide
@@ -80,19 +93,6 @@ the scripts and the images match. Set `TAG` to that release:
 TAG=<the fixed release tag>        # not v1.1.0, see above
 git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
 ```
-
-**kubectl access.** On k3s, `/etc/rancher/k3s/k3s.yaml` is readable only by root
-unless k3s was installed with `--write-kubeconfig-mode 0644`. Give your user its
-own copy:
-
-```bash
-mkdir -p ~/.kube && sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
-sudo chown "$(id -u):$(id -g)" ~/.kube/config && chmod 600 ~/.kube/config
-export KUBECONFIG=$HOME/.kube/config
-kubectl get nodes
-```
-
-On other distributions, keep your existing `KUBECONFIG`.
 
 **The `sw-block` CLI.** Take it from the release tarball (see
 [operations manual, section 1](operations-manual.md#1-install-the-binaries-and-units)
@@ -226,6 +226,11 @@ The helper applies the example StorageClass/PVC, waits for the PVC to bind,
 runs a writer pod, deletes it, runs a reader pod, collects status evidence,
 generates a local report, and cleans the example resources by default.
 
+Its status calls reach blockmaster with mutual TLS, using the `operator-status`
+viewer certificate that Step 2 wrote to `~/.sw-block-alpha-tls`; the helper logs
+`status_tls_cert=` with the file it uses. To use other files, set
+`SW_BLOCK_TLS_DIR`, or `SW_BLOCK_TLS_CERT`, `SW_BLOCK_TLS_KEY` and `SW_BLOCK_TLS_CA`.
+
 Current helper scope: the example app resources use the `default` namespace.
 Use the documented example as-is for the v0.3 alpha gate. Cross-namespace
 helpers are a later usability enhancement; Kubernetes can still consume the
@@ -260,6 +265,12 @@ status_report=status/report/index.html
 operator_snapshot=status/report/operator-snapshot.json
 cleanup_status=ok
 ```
+
+`cleanup_status=ok` means the helper deleted the example pods, PVC and
+StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
+volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
+known limitation; see [Cleanup](#cleanup)). A second run then reports
+`inventory_status=unhealthy` for the first run's volume.
 
 The writer and reader are ordinary app pods. The reader is a replacement pod,
 so this proves the data is on the PVC-backed volume, not only in the writer
@@ -343,12 +354,19 @@ the client verifies the master certificate against the CA.
 ## Use Your Own PVC
 
 The standard volume creation path is Kubernetes PVC creation. Start from the
-example, which is written for the `default` namespace:
+example, which is written for the `default` namespace and uses the StorageClass
+the chart installed (`sw-block-dynamic`, which carries the CHAP Secret that
+nodes need to mount a volume when the install has several nodes):
 
 ```bash
-kubectl apply -f examples/kubernetes/basic-app/storageclass-pvc.yaml
+kubectl apply -f examples/kubernetes/basic-app/pvc.yaml
 kubectl get pvc sw-block-example-pvc
 ```
+
+`storageclass-pvc.yaml` in the same directory is the Step 3 helper's input: the
+helper adds the CHAP Secret to its StorageClass before applying it. Applied
+as-is on an install with several nodes, its volumes cannot be mounted
+(`iSCSI login failed due to authorization failure`).
 
 Then mount the PVC from your own pod, or use the example writer and reader:
 
@@ -439,8 +457,13 @@ before running the helper again or uninstalling:
 ```bash
 kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found
 kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found
-kubectl get pv,deploy -A | grep sw-block-example || echo "example resources gone"   # the PV and Deployment go within seconds
+kubectl get pv,deploy -A | grep sw-block-example || echo "example resources gone"
 ```
+
+The PV and the generated Deployment may stay: in v1.1.x a provisioned volume's
+PVC delete can answer `delete pending` (its generated blockvolume pod has
+claimed the volume, which can happen before any app pod mounts it), and the PV
+then stays `Released`. See [Cleanup](#cleanup).
 
 ## Cleanup
 
@@ -457,6 +480,62 @@ kubectl -n kube-system get secret -o name | grep '^secret/sw-block-node-tls-' | 
 bash scripts/verify-helm-cleanup.sh
 ```
 
+**Volumes that stay (v1.1.x).** A provisioned volume may outlive its PVC: the
+PVC delete answers `delete pending` and the PV stays `Released`. After
+`helm uninstall` its generated blockvolume Deployment keeps running with no
+blockmaster left, and the verifier reports `k8s_residue_count` and
+`process_residue_count` above 0. v1.1.x has no command that removes such a
+volume. Removing one by hand discards its data: do it one volume at a time,
+and only after each check below passes.
+
+1. The release is uninstalled: `kubectl -n kube-system get deploy sw-blockmaster`
+   answers `NotFound`.
+2. The PV is this install's and `Released`:
+   `kubectl get pv <pv> -o jsonpath='{.spec.csi.driver} {.status.phase} {.spec.claimRef.namespace}/{.spec.claimRef.name} {.spec.claimRef.uid}'`
+   shows `block.csi.seaweedfs.com Released`, a PVC you deleted, and that PVC's UID.
+3. Its generated Deployment was made for that PVC:
+   `kubectl -n kube-system get deploy -l sw-block.seaweedfs.com/volume=<pv> -o yaml`
+   shows the annotation `sw-block.seaweedfs.com/pvc-uid` with the same UID.
+   Before deleting it, note its node and its state path, which the node steps
+   below need:
+   `kubectl -n kube-system get deploy -l sw-block.seaweedfs.com/volume=<pv> -o jsonpath='{.items[0].spec.template.spec.nodeSelector.kubernetes\.io/hostname} {.items[0].spec.template.spec.volumes[?(@.name=="state")].hostPath.path}'`
+   (the path is `/var/lib/sw-block/k8s/volumes` with the default values).
+   Delete that Deployment, and wait until
+   `kubectl -n kube-system get pods -l sw-block.seaweedfs.com/volume=<pv>` lists nothing.
+4. Only then delete the PV. No driver is left to finish the delete, so remove its
+   finalizers: `kubectl delete pv <pv> --wait=false`, then
+   `kubectl patch pv <pv> --type merge -p '{"metadata":{"finalizers":null}}'`.
+   Never remove the finalizers of a PV that fails a check above.
+
+**On each node** that ran the volume's generated blockvolume pod or mounted the
+volume, and on blockmaster's node (its `blockmaster.nodeSelector`), as root:
+
+1. No `blockvolume` or `blockmaster` process runs (`pgrep -x blockvolume` and
+   `pgrep -x blockmaster` print nothing), and the volume's lock is not held
+   (`flock -n /run/sw-block/locks/<pv>.lock true` succeeds, or the file does not
+   exist).
+2. Nothing mounts the volume's device. While `iscsiadm -m session` lists the
+   volume's target, find the device: `readlink -f /dev/disk/by-path/*<pv>-lun-*`
+   (for example `/dev/sdc`). `findmnt -S <device>` must print nothing: it lists
+   the staging mount and every published or bind mount of that device. If it
+   lists any, unmount each listed target (`umount <target>`) and check again. If
+   a session exists but its device cannot be found, stop. The mount paths do not
+   contain the PV name, so a name search is no proof.
+3. For each record of the volume's target (`iscsiadm -m node | grep ':<pv>$'`
+   prints `<portal>,<tpgt> <target>`): if `iscsiadm -m session` lists the target,
+   log it out first (`iscsiadm -m node -T <target> -p <portal> --logout`), then
+   delete the record (`iscsiadm -m node -T <target> -p <portal> -o delete`). Both
+   must succeed, and the target must no longer appear in `iscsiadm -m session`
+   or `iscsiadm -m node`. The uninstall script does this only on the host it
+   runs on.
+4. Then remove the volume's own state and lock, on the node you noted:
+   `<state path>/<replica>/<pv>-<id>/`, with the state path read from the
+   Deployment above (not `restartPersistence.stateHostPath`, which is empty by
+   default), and `/run/sw-block/locks/<pv>.lock`. On blockmaster's node, once every volume is
+   removed, remove blockmaster's stores: the `blockmaster.stateHostPath` directory
+   (it holds `authority/` and `lifecycle/`). Use the paths from your values, and
+   never remove a directory another install uses.
+
 Two things stay on purpose:
 
 - **The custom resource definitions.** Helm never deletes CRDs, and the uninstall
@@ -471,10 +550,11 @@ Two things stay on purpose:
   if you want. The verifier's `hostpath_residue_count` does not look at it.
 
 The uninstall script removes Kubernetes resources and scrubs Seaweed Block
-iSCSI sessions and iSCSI node DB records. The verifier checks the same residue
-classes used by release QA.
+iSCSI sessions and iSCSI node DB records on the host it runs on. The verifier
+checks the same residue classes used by release QA, on that host; its
+`hostpath_residue_count` does not look at the state paths.
 
-Manual spot checks:
+Manual spot checks, on every node:
 
 ```bash
 kubectl get sc | grep sw-block || echo "no sw-block StorageClass"
@@ -497,6 +577,8 @@ no sw-block deployments
 iscsiadm: No active sessions.
 no Seaweed Block iSCSI node records
 ```
+
+and on every node, the removed volumes' state directories and lock files are gone.
 
 Do not run broad cluster cleanup commands in a shared cluster unless you know no
 other run owns the resources.

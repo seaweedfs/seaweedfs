@@ -20,6 +20,21 @@ INSTALL_CSI_IMAGE="${SW_BLOCK_CSI_IMAGE:-}"
 BASIC_APP_NODE_SELECTOR="${SW_BLOCK_BASIC_APP_NODE_SELECTOR:-}"
 BASIC_APP_PROTOCOL="${SW_BLOCK_BASIC_APP_PROTOCOL:-iscsi}"
 BASIC_APP_NVME_TRANSPORT="${SW_BLOCK_BASIC_APP_NVME_TRANSPORT:-tcp}"
+TLS_DIR="${SW_BLOCK_TLS_DIR:-$HOME/.sw-block-alpha-tls}"
+
+# blockmaster's control API accepts mutual TLS only. Unless SW_BLOCK_TLS_CERT,
+# SW_BLOCK_TLS_KEY or SW_BLOCK_TLS_CA is set, the read-only status calls use the
+# viewer certificate Step 2 of the quick start issued for operator-status.
+basic_app_tls_defaults() {
+  if [[ -n "${SW_BLOCK_TLS_CERT:-}${SW_BLOCK_TLS_KEY:-}${SW_BLOCK_TLS_CA:-}" ]]; then
+    return 0
+  fi
+  if [[ -f "$TLS_DIR/operator-status.crt" && -f "$TLS_DIR/operator-status.key" && -f "$TLS_DIR/ca.crt" ]]; then
+    export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
+    export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
+    export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
+  fi
+}
 FIRST_VOLUME_STATUS="ok"
 FAILED_PHASE=""
 CLEANUP_STATUS="external_to_script"
@@ -325,6 +340,8 @@ fi
 log "artifact_dir=$ARTIFACT_DIR"
 log "namespace=$NAMESPACE"
 log "master_port=$MASTER_PORT"
+basic_app_tls_defaults
+log "status_tls_cert=${SW_BLOCK_TLS_CERT:-none}"
 render_example_manifest
 WRITER_MANIFEST="$ARTIFACT_DIR/writer-pod.rendered.yaml"
 READER_MANIFEST="$ARTIFACT_DIR/reader-pod.rendered.yaml"
