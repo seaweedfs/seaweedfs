@@ -237,3 +237,135 @@ func TestLevelDbNeedleMapPutTracksMaxNeedleEnd(t *testing.T) {
 		t.Fatalf("MaxNeedleEnd = %d, want %d", m.MaxNeedleEnd(), want)
 	}
 }
+
+func openLevelDbMapForTest(t *testing.T, dir string) *LevelDbNeedleMap {
+	t.Helper()
+	indexFile, err := os.OpenFile(filepath.Join(dir, "snap.idx"), os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		t.Fatalf("open index file: %v", err)
+	}
+	m, err := NewLevelDbNeedleMap(filepath.Join(dir, "snap.ldb"), indexFile, nil, 0, needle.GetCurrentVersion())
+	if err != nil {
+		t.Fatalf("NewLevelDbNeedleMap: %v", err)
+	}
+	return m
+}
+
+func recountForTest(t *testing.T, dir string) mapMetric {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, "snap.idx"))
+	if err != nil {
+		t.Fatalf("open idx: %v", err)
+	}
+	defer f.Close()
+	mm, err := newNeedleMapMetricFromIndexFile(f, needle.GetCurrentVersion())
+	if err != nil {
+		t.Fatalf("recount: %v", err)
+	}
+	return *mm
+}
+
+func writeMixForTest(t *testing.T, m *LevelDbNeedleMap, base uint64) {
+	t.Helper()
+	for i := base; i < base+20; i++ {
+		if err := m.Put(types.Uint64ToNeedleId(i), types.ToOffset(int64(i*1024)), types.Size(100+i)); err != nil {
+			t.Fatalf("put %d: %v", i, err)
+		}
+	}
+	for i := base; i < base+5; i++ {
+		if err := m.Put(types.Uint64ToNeedleId(i), types.ToOffset(int64((i+1000)*1024)), types.Size(300)); err != nil {
+			t.Fatalf("overwrite %d: %v", i, err)
+		}
+	}
+	for i := base + 5; i < base+12; i++ {
+		if err := m.Delete(types.Uint64ToNeedleId(i), types.ToOffset(int64((i+2000)*1024))); err != nil {
+			t.Fatalf("delete %d: %v", i, err)
+		}
+	}
+}
+
+// A clean close leaves the counters behind; the next open must take them as
+// they are instead of walking .idx, and they must equal a full recount.
+func TestLevelDbNeedleMapReopenUsesSavedCounters(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	writeMixForTest(t, m, 1)
+	m.Close()
+
+	db, err := leveldb.OpenFile(filepath.Join(dir, "snap.ldb"), nil)
+	if err != nil {
+		t.Fatalf("open ldb: %v", err)
+	}
+	if _, err := db.Get(metricSnapshotKey, nil); err != nil {
+		t.Fatalf("close saved no counters: %v", err)
+	}
+	db.Close()
+
+	want := recountForTest(t, dir)
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if m.mapMetric != want {
+		t.Fatalf("counters after reopen = %+v, recount = %+v", m.mapMetric, want)
+	}
+	if _, err := m.db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("saved counters still present after open: %v", err)
+	}
+}
+
+// Counters saved on close must not be trusted once .idx has changed since, and
+// a crash (no close) must not leave earlier counters to be picked up.
+func TestLevelDbNeedleMapSavedCountersInvalidated(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	writeMixForTest(t, m, 1)
+	m.Close()
+
+	// an offline tool appends a row after the close
+	f, err := os.OpenFile(filepath.Join(dir, "snap.idx"), os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatalf("open idx: %v", err)
+	}
+	if _, err := f.Write(needle_map.ToBytes(types.Uint64ToNeedleId(500), types.ToOffset(500*1024), types.Size(777))); err != nil {
+		t.Fatalf("append row: %v", err)
+	}
+	f.Close()
+
+	want := recountForTest(t, dir)
+	m = openLevelDbMapForTest(t, dir)
+	if m.mapMetric != want {
+		t.Fatalf("counters after offline append = %+v, recount = %+v", m.mapMetric, want)
+	}
+
+	// crash: writes land in .idx, the map is never closed
+	writeMixForTest(t, m, 100)
+	m.indexFile.Close()
+	m.db.Close()
+
+	want = recountForTest(t, dir)
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if m.mapMetric != want {
+		t.Fatalf("counters after crash = %+v, recount = %+v", m.mapMetric, want)
+	}
+}
+
+// With leveldbTimeout the db can be unloaded before close; the counters must
+// be saved at unload since the close then finds no db to write to.
+func TestLevelDbNeedleMapSavedCountersAcrossUnload(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	m.ldbTimeout = 1
+	m.exitChan = make(chan bool, 1)
+	writeMixForTest(t, m, 1)
+	if err := unloadLdb(m); err != nil {
+		t.Fatalf("unloadLdb: %v", err)
+	}
+	m.Close()
+
+	want := recountForTest(t, dir)
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if m.mapMetric != want {
+		t.Fatalf("counters after unload+close = %+v, recount = %+v", m.mapMetric, want)
+	}
+}
