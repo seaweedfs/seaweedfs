@@ -186,3 +186,32 @@ func TestLevelDbNeedleMap_Concurrency(t *testing.T) {
 		t.Errorf("Error encountered: %v", e)
 	}
 }
+
+// A row that never reached .idx must not be counted, or the counters drift
+// from what a recount of .idx gives.
+func TestLevelDbNeedleMapFailedAppendNotCounted(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.Create(filepath.Join(dir, "fail.idx"))
+	if err != nil {
+		t.Fatalf("create index file: %v", err)
+	}
+	m, err := NewLevelDbNeedleMap(filepath.Join(dir, "fail.ldb"), indexFile, nil, 0, needle.GetCurrentVersion())
+	if err != nil {
+		t.Fatalf("NewLevelDbNeedleMap: %v", err)
+	}
+	defer m.Close()
+	if err := m.Put(types.Uint64ToNeedleId(1), types.ToOffset(1024), types.Size(100)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	indexFile.Close()
+
+	if err := m.Put(types.Uint64ToNeedleId(2), types.ToOffset(2048), types.Size(100)); err == nil {
+		t.Fatalf("put on a closed .idx succeeded")
+	}
+	if err := m.Delete(types.Uint64ToNeedleId(1), types.ToOffset(4096)); err == nil {
+		t.Fatalf("delete on a closed .idx succeeded")
+	}
+	if m.FileCount() != 1 || m.DeletedCount() != 0 {
+		t.Fatalf("files=%d deleted=%d after failed appends, want 1 and 0", m.FileCount(), m.DeletedCount())
+	}
+}

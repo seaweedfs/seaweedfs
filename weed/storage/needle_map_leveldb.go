@@ -174,11 +174,11 @@ func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
 	if oldNeedle, ok := m.getFromDb(key); ok {
 		oldSize = oldNeedle.Size
 	}
-	m.logPut(key, oldSize, size)
 	// write to index file first
 	if err := m.appendToIndexFile(key, offset, size); err != nil {
 		return fmt.Errorf("cannot write to indexfile %s: %v", m.indexFile.Name(), err)
 	}
+	m.logPut(key, oldSize, size)
 	m.recordCount++
 	if m.recordCount%watermarkBatchSize != 0 {
 		watermark = 0
@@ -248,12 +248,11 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 	if !found || oldNeedle.Size.IsDeleted() {
 		return nil
 	}
-	m.logDelete(oldNeedle.Size)
-
 	// write to index file first
 	if err := m.appendToIndexFile(key, offset, TombstoneFileSize); err != nil {
 		return err
 	}
+	m.logDelete(oldNeedle.Size)
 	m.recordCount++
 	if m.recordCount%watermarkBatchSize != 0 {
 		watermark = 0
