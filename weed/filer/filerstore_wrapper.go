@@ -567,6 +567,17 @@ func (fsw *FilerStoreWrapper) overwritesAtOnce(path util.FullPath) bool {
 	return ok && overwriting.OverwritesAtOnce() && fsw.getActualStore(path) == fsw.defaultStore
 }
 
+// expiredLeftoverStore returns the default store when a row of it that expires
+// on its own can leave part of an entry behind (ExpiredLeftoverStore) and it
+// holds the entry at path, and nil otherwise.
+func (fsw *FilerStoreWrapper) expiredLeftoverStore(path util.FullPath) ExpiredLeftoverStore {
+	leaving, ok := fsw.defaultStore.(ExpiredLeftoverStore)
+	if !ok || fsw.getActualStore(path) != fsw.defaultStore {
+		return nil
+	}
+	return leaving
+}
+
 func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Context, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

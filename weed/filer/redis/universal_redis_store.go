@@ -225,15 +225,27 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 	return lastFileName, err
 }
 
-func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) {
+// RemoveExpiredLeftover removes the directory list member of an entry whose
+// value redis expired; a lookup of that entry has nothing else to find it by.
+func (store *UniversalRedisStore) RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error) {
+	dir, name := fullpath.DirAndName()
+	if name == "" {
+		return false, nil
+	}
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name), nil
+}
+
+// removeOrphanedDirectoryListMember reports whether it removed the member for good.
+func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool) {
 	// survive the listing request being canceled mid-repair
 	ctx = context.WithoutCancel(ctx)
 
 	dirListKey := genDirectoryListKey(string(dirPath))
 	path := util.NewFullPath(string(dirPath), fileName)
 
-	if _, err := store.Client.SRem(ctx, dirListKey, fileName).Result(); err != nil {
-		return
+	// nothing removed leaves nothing to put back
+	if n, err := store.Client.SRem(ctx, dirListKey, fileName).Result(); err != nil || n == 0 {
+		return false
 	}
 
 	// a value present again here belongs to a concurrent recreate whose SAdd raced our SRem
@@ -242,13 +254,14 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 		// empty sets self-delete, so a present child index holds children a recursive delete still needs to reach
 		children, childrenErr := store.Client.Exists(ctx, genDirectoryListKey(string(path))).Result()
 		if childrenErr == nil && children == 0 {
-			return
+			return true
 		}
 	}
 
 	if err := store.Client.SAdd(ctx, dirListKey, fileName).Err(); err != nil {
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
 	}
+	return false
 }
 
 func genDirectoryListKey(dir string) (dirList string) {

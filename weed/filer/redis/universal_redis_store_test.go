@@ -140,6 +140,31 @@ func TestListDirectoryEntriesFillsThePagePastOrphanedMembers(t *testing.T) {
 	}
 }
 
+// A lookup finds nothing once a value is gone, and so cannot reach the member
+// it left in the directory list; RemoveExpiredLeftover does.
+func TestRemoveExpiredLeftoverRemovesTheMemberAGoneValueLeft(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+
+	insertTestEntry(t, store, dir.Child("alive"))
+	insertTestEntry(t, store, dir.Child("orphan"))
+	if err := store.Client.Del(ctx, string(dir.Child("orphan"))).Err(); err != nil {
+		t.Fatalf("drop value key: %v", err)
+	}
+
+	for _, name := range []string{"alive", "never-written"} {
+		if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child(name)); err != nil || removed {
+			t.Fatalf("RemoveExpiredLeftover %s = %v, %v, want nothing removed", name, removed, err)
+		}
+	}
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("orphan")); err != nil || !removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v, want the member removed", removed, err)
+	}
+	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "alive" {
+		t.Fatalf("directory index holds %v, want [alive]", members)
+	}
+}
+
 func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	store, dir := newTestStore(t)
 

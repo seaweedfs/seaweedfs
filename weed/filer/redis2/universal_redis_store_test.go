@@ -13,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -219,6 +220,56 @@ func TestListDirectoryEntriesRemovesIndexMembersExpiredByRedis(t *testing.T) {
 
 	if members := indexMembers(t, store, dir); len(members) != 0 {
 		t.Fatalf("directory index holds %v, want none", members)
+	}
+}
+
+// A lookup finds nothing once redis has expired a value, and so cannot reach
+// the member it left in the directory list; RemoveExpiredLeftover does.
+func TestRemoveExpiredLeftoverRemovesTheMemberRedisLeft(t *testing.T) {
+	for _, keyPrefix := range []string{"", "sw:"} {
+		t.Run("keyPrefix="+keyPrefix, func(t *testing.T) {
+			store, dir := newTestStore(t, keyPrefix)
+			ctx := context.Background()
+
+			insertTestEntry(t, store, dir.Child("expired"), 1)
+			insertTestEntry(t, store, dir.Child("live"), 0)
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				exists, err := store.Client.Exists(ctx, store.getKey(string(dir.Child("expired")))).Result()
+				if err != nil {
+					t.Fatalf("check value key: %v", err)
+				}
+				if exists == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("redis did not expire the value key")
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			if _, err := store.FindEntry(ctx, dir.Child("expired")); err != filer_pb.ErrNotFound {
+				t.Fatalf("FindEntry = %v, want not found", err)
+			}
+			if members := indexMembers(t, store, dir); len(members) != 2 {
+				t.Fatalf("directory index holds %v after the lookup, want the expired member left in it", members)
+			}
+
+			for _, name := range []string{"live", "never-written"} {
+				if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child(name)); err != nil || removed {
+					t.Fatalf("RemoveExpiredLeftover %s = %v, %v, want nothing removed", name, removed, err)
+				}
+			}
+			if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("expired")); err != nil || !removed {
+				t.Fatalf("RemoveExpiredLeftover = %v, %v, want the member removed", removed, err)
+			}
+			if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "live" {
+				t.Fatalf("directory index holds %v, want only the live entry", members)
+			}
+			if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("expired")); err != nil || removed {
+				t.Fatalf("second RemoveExpiredLeftover = %v, %v, want nothing left to remove", removed, err)
+			}
+		})
 	}
 }
 

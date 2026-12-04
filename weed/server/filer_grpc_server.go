@@ -57,6 +57,7 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 	entry, logTsNs, err := fs.fencedFindEntry(ctx, util.JoinPath(req.Directory, req.Name))
 
 	if err == filer_pb.ErrNotFound {
+		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
 		return &filer_pb.LookupDirectoryEntryResponse{LogTsNs: logTsNs, LogSignature: fs.filer.Signature}, err
 	}
 	if err != nil {

@@ -280,10 +280,21 @@ func (store *UniversalRedis2Store) getEntries(ctx context.Context, dirPath util.
 	return gets
 }
 
-func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) {
+// RemoveExpiredLeftover removes the directory list member of an entry whose
+// value redis expired; a lookup of that entry has nothing else to find it by.
+func (store *UniversalRedis2Store) RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error) {
+	dir, name := fullpath.DirAndName()
+	if name == "" {
+		return false, nil
+	}
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name), nil
+}
+
+// removeOrphanedDirectoryListMember reports whether it removed the member for good.
+func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool) {
 	// a directory converted to super large after accumulating members still has a legacy index
 	if store.isSuperLargeDirectory(string(dirPath)) {
-		return
+		return false
 	}
 
 	// survive the listing request being canceled mid-repair
@@ -292,8 +303,9 @@ func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context
 	dirListKey := store.getKey(genDirectoryListKey(string(dirPath)))
 	path := util.NewFullPath(string(dirPath), fileName)
 
-	if err := store.Client.ZRem(ctx, dirListKey, fileName).Err(); err != nil {
-		return
+	// nothing removed leaves nothing to put back
+	if n, err := store.Client.ZRem(ctx, dirListKey, fileName).Result(); err != nil || n == 0 {
+		return false
 	}
 
 	// InsertEntry writes the value before adding the member, so a value present
@@ -305,13 +317,14 @@ func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context
 		// so a present index holds children a recursive delete still needs to reach
 		children, childrenErr := store.existsOnMaster(ctx, store.getKey(genDirectoryListKey(string(path))))
 		if childrenErr == nil && children == 0 {
-			return
+			return true
 		}
 	}
 
 	if err := store.Client.ZAddNX(ctx, dirListKey, redis.Z{Score: 0, Member: fileName}).Err(); err != nil {
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
 	}
+	return false
 }
 
 const (

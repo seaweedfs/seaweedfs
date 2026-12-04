@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -80,4 +81,28 @@ func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone b
 		return false, err
 	}
 	return true, nil
+}
+
+// RemoveExpiredLeftover is for a lookup that found nothing at p under a
+// filer.conf TTL rule. On a store whose rows expire on their own it removes
+// what such a row left behind, and then the directories that leaves empty,
+// as a listing that meets an expired entry does.
+func (f *Filer) RemoveExpiredLeftover(ctx context.Context, p util.FullPath) {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return
+	}
+	store := fsw.expiredLeftoverStore(p)
+	if store == nil || f.FilerConf == nil || f.FilerConf.MatchStorageRule(string(p)).GetTtl() == "" {
+		return
+	}
+	removed, err := store.RemoveExpiredLeftover(ctx, p)
+	if err != nil {
+		glog.V(1).InfofCtx(ctx, "remove what expired at %s: %v", p, err)
+		return
+	}
+	if removed {
+		dir, _ := p.DirAndName()
+		f.DeleteEmptyParentDirectories(ctx, util.FullPath(dir), util.FullPath(f.DirBucketsPath))
+	}
 }

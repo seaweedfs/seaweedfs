@@ -215,3 +215,70 @@ func TestFindEntryReportsAFailedExpiryDelete(t *testing.T) {
 		t.Fatalf("lookup hid a failed delete of the expired row: %v", err)
 	}
 }
+
+// leftoverStore stands for a store whose rows expire on their own, leaving
+// something only it can remove.
+type leftoverStore struct {
+	*stubFilerStore
+	leftovers map[util.FullPath]bool
+	asked     []util.FullPath
+}
+
+func (s *leftoverStore) RemoveExpiredLeftover(_ context.Context, p util.FullPath) (bool, error) {
+	s.asked = append(s.asked, p)
+	left := s.leftovers[p]
+	delete(s.leftovers, p)
+	return left, nil
+}
+
+func TestRemoveExpiredLeftoverAlsoRemovesTheDirectoryItLeavesEmpty(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	store := &leftoverStore{stubFilerStore: stub, leftovers: map[util.FullPath]bool{"/buckets/cam/day1/a.mp4": true}}
+	f.Store = NewFilerStoreWrapper(store)
+	f.DirBucketsPath = "/buckets"
+	f.FilerConf = NewFilerConf()
+	if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/day1", "/buckets/cam/day2", "/buckets/other", "/buckets/other/day1"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	ctx := context.Background()
+
+	f.RemoveExpiredLeftover(ctx, "/buckets/other/day1/a.mp4")
+	if len(store.asked) != 0 {
+		t.Fatalf("asked the store about %v, which no TTL rule covers", store.asked)
+	}
+
+	f.RemoveExpiredLeftover(ctx, "/buckets/cam/day2/never-written.mp4")
+	if len(store.asked) != 1 || stub.getEntry("/buckets/cam/day2") == nil {
+		t.Fatalf("asked %v, day2 stored=%v: want the store asked and a directory nothing expired in kept", store.asked, stub.getEntry("/buckets/cam/day2") != nil)
+	}
+
+	f.RemoveExpiredLeftover(ctx, "/buckets/cam/day1/a.mp4")
+	if stub.getEntry("/buckets/cam/day1") != nil {
+		t.Fatal("the directory the expired entry left empty is still stored")
+	}
+	if stub.getEntry("/buckets/cam") == nil {
+		t.Fatal("the bucket was removed with its last directory")
+	}
+}
+
+func TestRemoveExpiredLeftoverNeedsAStoreThatLeavesSome(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	f.DirBucketsPath = "/buckets"
+	f.FilerConf = NewFilerConf()
+	if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/day1"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+
+	f.RemoveExpiredLeftover(context.Background(), "/buckets/cam/day1/a.mp4")
+	if stub.getEntry("/buckets/cam/day1") == nil {
+		t.Fatal("an empty directory was removed on a store that leaves nothing of an expired row")
+	}
+}
