@@ -372,6 +372,10 @@ func TestHandoverReexport(t *testing.T) {
 	}
 	requireSameInodeTables(t, src.inodeToPath, third.inodeToPath)
 	requireSameFileHandles(t, src, third)
+	// dst never started its subscription: it passes on the position it got.
+	if third.handoverMetaTsNs != 98765 {
+		t.Fatalf("subscription position after a second handover %d, want 98765", third.handoverMetaTsNs)
+	}
 }
 
 func TestHandoverExportRefusals(t *testing.T) {

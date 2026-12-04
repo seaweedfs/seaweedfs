@@ -402,6 +402,11 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
 	wfs.handoverMetaTsNs = imp.identity.MetaResumeTsNs
+	if wfs.metaCache != nil {
+		// Also what this process exports, should it hand over before its own
+		// subscription started.
+		wfs.metaCache.NoteSubscribedTsNs(wfs.handoverMetaTsNs)
+	}
 	wfs.inodeToPath.installHandover(imp.inodes)
 	wfs.importContentErrors(imp.contentErrs)
 	wfs.installFileHandles(imp.fileHandles)
