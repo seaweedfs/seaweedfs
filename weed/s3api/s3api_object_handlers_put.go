@@ -2632,11 +2632,7 @@ func (s3a *S3ApiServer) applySSES3DefaultEncryption(dataReader io.Reader) (*Buck
 
 // applySSEKMSDefaultEncryption applies SSE-KMS encryption as bucket default
 func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
-	// Use the KMS key ID from bucket configuration, or default if not specified
-	keyID := encryptionConfig.KmsKeyId
-	if keyID == "" {
-		keyID = s3_constants.SSEKMSDefaultKeyID
-	}
+	keyID := sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 
 	// Check if bucket key is enabled in configuration
 	bucketKeyEnabled := encryptionConfig.BucketKeyEnabled

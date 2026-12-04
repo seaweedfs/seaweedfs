@@ -655,6 +655,16 @@ func IsSSEKMSRequest(r *http.Request) bool {
 	return sseAlgorithm == s3_constants.SSEAlgorithmKMS
 }
 
+// sseKMSKeyIDOrDefault gives the key an SSE-KMS request or bucket default
+// encrypts with: the AWS managed key when it names none, as in AWS. The copy
+// paths read an empty key ID as no SSE-KMS at all.
+func sseKMSKeyIDOrDefault(keyID string) string {
+	if keyID == "" {
+		return s3_constants.SSEKMSDefaultKeyID
+	}
+	return keyID
+}
+
 // IsSSEKMSEncrypted checks if the metadata indicates SSE-KMS encryption
 func IsSSEKMSEncrypted(metadata map[string][]byte) bool {
 	if metadata == nil {
@@ -765,10 +775,9 @@ func ParseSSEKMSCopyHeaders(r *http.Request) (destKeyID string, encryptionContex
 	}
 
 	// Get destination KMS key ID
-	destKeyID = r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
+	destKeyID = sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
 
-	// Validate key ID if provided
-	if destKeyID != "" && !isValidKMSKeyID(destKeyID) {
+	if !isValidKMSKeyID(destKeyID) {
 		return "", nil, false, fmt.Errorf("invalid KMS key ID: %s", destKeyID)
 	}
 
@@ -804,7 +813,7 @@ const (
 	CopyStrategyDecrypt
 	// CopyStrategyReencrypt - Decrypt and re-encrypt (different keys/methods)
 	CopyStrategyReencrypt
-	// CopyStrategyKeyRotation - Same object, different key (metadata-only update)
+	// CopyStrategyKeyRotation - Same object, different key
 	CopyStrategyKeyRotation
 )
 

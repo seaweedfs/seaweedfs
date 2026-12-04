@@ -2047,7 +2047,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 	// Prepare SSE-KMS configuration (explicit request headers)
 	if hasExplicitSSEKMS {
 		config.IsSSEKMS = true
-		config.KMSKeyID = r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
+		config.KMSKeyID = sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
 		config.BucketKeyEnabled = strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
 		config.EncryptionContext = r.Header.Get(s3_constants.AmzServerSideEncryptionContext)
 
@@ -2112,7 +2112,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 			case EncryptionTypeKMS:
 				// Apply SSE-KMS as bucket default
 				config.IsSSEKMS = true
-				config.KMSKeyID = encryptionConfig.KmsKeyId
+				config.KMSKeyID = sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 				config.BucketKeyEnabled = encryptionConfig.BucketKeyEnabled
 				// No encryption context for bucket defaults
 
