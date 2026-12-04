@@ -2032,6 +2032,21 @@ impl Volume {
         self.is_compacting.load(Ordering::Acquire)
     }
 
+    /// Confirms a missing `.dat` while holding the compaction claim: a commit
+    /// on Windows removes the `.dat` before it renames the compacted one in.
+    /// `settled` is false when a compaction holds the claim and the check must
+    /// wait. Mirrors Go's dataFileMissing.
+    pub fn data_file_missing(&self) -> (bool, bool) {
+        let dat = self.file_name(".dat");
+        if Path::new(&dat).exists() {
+            return (false, true);
+        }
+        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
+            return (false, false);
+        };
+        (!Path::new(&dat).exists(), true)
+    }
+
     /// True once `close` ran: this handle is detached and any operation that
     /// would change files must refuse it. A remounted volume is a different
     /// `Volume`, so a stale `Arc` sees this set.

@@ -4,7 +4,6 @@
 //! matching Go's `server/volume_grpc_client_to_master.go`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1391,9 +1390,7 @@ fn build_heartbeat_with_ec_status(
                 // whose .dat legitimately lives in cloud storage. Only a present .dat is
                 // cached for 30s; a missing one is re-checked every heartbeat so the volume
                 // stays suppressed until the file returns. See issues/10004
-                // A commit on Windows removes the .dat before it renames the
-                // compacted one in, so a compacting volume is not checked.
-                if status.file_count > 0 && !vol.has_remote_file() && !vol.is_compacting() {
+                if status.file_count > 0 && !vol.has_remote_file() {
                     const DISK_CHECK_INTERVAL_NS: i64 = 30 * 1_000_000_000;
                     let now_ns = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1402,7 +1399,8 @@ fn build_heartbeat_with_ec_status(
                     if now_ns - vol.last_disk_check_ns.load(Ordering::Relaxed)
                         > DISK_CHECK_INTERVAL_NS
                     {
-                        if !Path::new(&vol.file_name(".dat")).exists() {
+                        let (missing, settled) = vol.data_file_missing();
+                        if missing {
                             warn!(
                                 "Volume {}: data file {} missing (held open as deleted FD) - not reporting to master",
                                 vol.id.0,
@@ -1410,7 +1408,9 @@ fn build_heartbeat_with_ec_status(
                             );
                             continue;
                         }
-                        vol.last_disk_check_ns.store(now_ns, Ordering::Relaxed);
+                        if settled {
+                            vol.last_disk_check_ns.store(now_ns, Ordering::Relaxed);
+                        }
                     }
                 }
 
