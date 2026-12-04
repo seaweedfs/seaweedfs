@@ -1130,7 +1130,11 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 	h.delay = time.Millisecond
 	h.mu.Unlock()
 	h.ReleaseHandle(stays) // its removal timer fires in the exporter
-	time.Sleep(50 * time.Millisecond)
+	waitUntil("the removal timer of the stays record", func() bool {
+		_, recorded := h.paths[stays]
+		_, queued := h.dirty[stays]
+		return !recorded && queued && len(h.wake) == 0
+	})
 	kv.waitFor(t, renamed, "/newest")
 	kv.waitFor(t, stays, "/stays")
 }
