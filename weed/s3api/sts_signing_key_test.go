@@ -127,6 +127,29 @@ func TestLoadOrCreateSTSSigningKeyWaitsForWinnersKey(t *testing.T) {
 	assert.Equal(t, 0, f.hiddenLookups)
 }
 
+func TestLoadOrCreateSTSSigningKeyRefusesUnloadedKEK(t *testing.T) {
+	f := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{
+		defaultKEKPath: {Name: SSES3KEKFileName, Content: []byte("wrapped")},
+	}}
+	address := startSTSKeyTestFiler(t, f)
+
+	_, err := loadOrCreateSTSSigningKey(address)
+	require.Error(t, err)
+	assert.Nil(t, f.stored())
+	assert.Equal(t, 0, f.creates)
+}
+
+func TestLoadOrCreateSTSSigningKeyRefusesConfiguredSSEKey(t *testing.T) {
+	t.Setenv("WEED_S3_SSE_KEY", "unloaded")
+	f := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{}}
+	address := startSTSKeyTestFiler(t, f)
+
+	_, err := loadOrCreateSTSSigningKey(address)
+	require.Error(t, err)
+	assert.Nil(t, f.stored())
+	assert.Equal(t, 0, f.creates)
+}
+
 func TestLoadIAMManagerFromConfig_NoFileKeepsSigningKeyOnFiler(t *testing.T) {
 	if len(GetSSES3KeyManager().GetMasterKey()) > 0 {
 		t.Skip("an SSE-S3 master key takes precedence")

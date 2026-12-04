@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -23,12 +24,24 @@ var stsSigningKeyRetryInterval = time.Second
 
 // loadOrCreateSTSSigningKey returns the STS signing key kept on the filer,
 // creating it on first use, so every gateway sharing the filer signs and
-// validates session tokens with the same key.
+// validates session tokens with the same key. It refuses when an SSE-S3 key
+// is configured or kept on the filer, since gateways that load it sign with it.
 func loadOrCreateSTSSigningKey(filerAddress string) (key []byte, err error) {
-	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
+	v := util.GetViper()
+	if v.GetString(sseS3KEKConfigKey) != "" || v.GetString(sseS3KeyConfigKey) != "" {
+		return nil, fmt.Errorf("the SSE-S3 key set by %s or %s was not loaded", sseS3KEKConfigKey, sseS3KeyConfigKey)
+	}
+	grpcDialOption := security.LoadClientTLS(v, "grpc.client")
 	err = pb.WithGrpcFilerClient(false, 0, pb.ServerAddress(filerAddress), grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		_, kekErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: SSES3KEKDirectory, Name: SSES3KEKFileName})
+		if kekErr == nil {
+			return fmt.Errorf("the SSE-S3 KEK at %s exists on the filer but was not loaded", defaultKEKPath)
+		}
+		if !errors.Is(kekErr, filer_pb.ErrNotFound) {
+			return kekErr
+		}
 		stored, readErr := filer.ReadInsideFiler(ctx, client, stsSigningKeyDir, stsSigningKeyName)
 		if readErr == nil && len(stored) > 0 {
 			key = stored
