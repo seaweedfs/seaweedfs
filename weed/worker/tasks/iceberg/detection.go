@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"strings"
 	"time"
@@ -202,9 +203,13 @@ func (b *bucketRoots) get(ctx context.Context, client filer_pb.SeaweedFilerClien
 		return b.roots, nil
 	}
 	if b.gathered != nil {
-		if err := s3tables.AddStagedRoots(ctx, client, b.bucketName, b.gathered); err != nil {
+		// Read into a map of their own: a read that fails part way must
+		// leave no marker behind for the next try, which reads them afresh.
+		staged := map[string][]string{}
+		if err := s3tables.AddStagedRoots(ctx, client, b.bucketName, staged); err != nil {
 			return nil, err
 		}
+		maps.Copy(b.gathered, staged)
 		b.roots = b.gathered
 		return b.roots, nil
 	}

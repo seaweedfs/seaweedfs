@@ -198,3 +198,47 @@ func TestDetectSkipsBucketWhoseRecordsCannotBeListed(t *testing.T) {
 		t.Fatalf("scheduled %+v while a namespace of the bucket could not be listed", got)
 	}
 }
+
+// stageGoneOnceClient fails the first listing of failDir, and before failing
+// deletes the stage-create marker at markerDir/markerName, as a stage-create
+// committed or expiring between two reads of the roots does.
+type stageGoneOnceClient struct {
+	filer_pb.SeaweedFilerClient
+	failDir, markerDir, markerName string
+	failed                         bool
+}
+
+func (c *stageGoneOnceClient) ListEntries(ctx context.Context, req *filer_pb.ListEntriesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[filer_pb.ListEntriesResponse], error) {
+	if req.Directory == c.failDir && !c.failed {
+		c.failed = true
+		if _, err := c.SeaweedFilerClient.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: c.markerDir, Name: c.markerName}); err != nil {
+			return nil, err
+		}
+		return nil, status.Error(codes.Unavailable, "filer unavailable")
+	}
+	return c.SeaweedFilerClient.ListEntries(ctx, req, opts...)
+}
+
+// A read of the stage-creates that fails part way keeps nothing it read: the
+// next table reads them afresh, so a marker gone in between no longer holds
+// its location.
+func TestDetectRereadsStagesAfterAFailedRead(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	populateMaintainableTable(t, fs, "analytics", "events")
+	populateMaintainableTable(t, fs, "ops", "metrics")
+	putStage(t, fs, "a", "pending", "s3://"+rootsBucket+"/ops/metrics", time.Now().Add(time.Hour))
+	putStage(t, fs, "b", "other", "s3://"+rootsBucket+"/elsewhere", time.Now().Add(time.Hour))
+	stagedDir := path.Join(s3tables.TablesPath, rootsBucket, s3tables.StagedTablesDirName)
+	flaky := &stageGoneOnceClient{
+		SeaweedFilerClient: client,
+		failDir:            path.Join(stagedDir, "b"),
+		markerDir:          path.Join(stagedDir, "a", "pending"),
+		markerName:         "pending.json",
+	}
+	// analytics/events meets the failed read and is skipped; ops/metrics reads
+	// the stages again and finds no marker over its location.
+	got := scanTables(t, flaky, "")
+	if len(got) != 1 || got[0].TablePath != "ops/metrics" {
+		t.Fatalf("scheduled %+v, want only ops/metrics: a marker from the failed read still held its location", got)
+	}
+}
