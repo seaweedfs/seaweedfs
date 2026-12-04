@@ -714,10 +714,8 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 		return err
 	}
 
-	// Initialize KMS if configuration contains KMS settings
-	if err := iam.initializeKMSFromConfig(content); err != nil {
-		glog.Errorf("KMS initialization failed: %v", err)
-	}
+	// The identities still apply when the KMS block fails, so a reload can revoke access.
+	kmsErr := iam.initializeKMSFromConfig(content)
 
 	// fromStaticFile=true: this file is the source of truth for its static
 	// identities, so a reload overwrites them (e.g. a rotated secretKey).
@@ -731,6 +729,9 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	// later dynamic merges.
 	iam.markStaticIdentities(config)
 	iam.updateCredentialManagerStaticIdentities()
+	if kmsErr != nil {
+		return fmt.Errorf("load KMS: %w", kmsErr)
+	}
 	return nil
 }
 
