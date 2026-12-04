@@ -575,6 +575,12 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	if wfs.lockClient != nil {
 		wfs.followLockRing()
 	}
+	// First: a successor holds routed locks the predecessor took, whose
+	// filer leases end unless they are renewed, and what follows may wait
+	// on the filer.
+	if wfs.crossMountLocks() {
+		go wfs.loopRenewPosixLeases()
+	}
 
 	if err := wfs.PrepareBackgroundTasks(); err != nil {
 		return err
@@ -582,8 +588,9 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	if wfs.option.Takeover {
 		// The configuration was read before the predecessor paused. A change
 		// that it applied since does not come again with the subscription,
-		// which starts where the predecessor stopped: read it once more. On
-		// failure the one read before stays.
+		// which starts where the predecessor stopped: read it once more,
+		// before the subscription starts, so that this read cannot land on
+		// top of a newer event. On failure the one read before stays.
 		if err := wfs.loadFilerConf(); err != nil {
 			glog.Warningf("read the filer configuration again after the takeover, keeping the one read before it: %v", err)
 		}
@@ -596,9 +603,6 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	go wfs.loopFlushDirtyMetadata()
 	go wfs.loopEvictIdleDirCache()
 	go wfs.loopProactiveFlush()
-	if wfs.crossMountLocks() {
-		go wfs.loopRenewPosixLeases()
-	}
 
 	return nil
 }
