@@ -296,9 +296,9 @@ func TestForwardedAtomicRenameEntryTargetExistsHere(t *testing.T) {
 	}
 }
 
-// A forwarded create or update is answered only once this filer has replayed
-// the owner's event: the caller's next lookup comes here, and would find the
-// file missing or stale.
+// A forwarded create, update or delete is answered only once this filer has
+// replayed the owner's event: the caller's next lookup comes here, and would
+// find the file missing, stale or still there.
 func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -327,6 +327,19 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 			}, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}})
 			return err
 		}},
+		{"delete", func(c *twoFilers, dir, name string) error {
+			if resp, err := c.fsB.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{
+				Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644},
+			}}); err != nil || resp.GetError() != "" {
+				t.Errorf("create on the owner: resp=%v", resp)
+				return err
+			}
+			resp, err := c.fsA.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: dir, Name: name})
+			if err == nil && resp.GetError() != "" {
+				t.Errorf("delete: %s", resp.GetError())
+			}
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newTwoFilers(t)
@@ -346,8 +359,8 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 				t.Fatalf("answered before A replayed the owner's event: %v", err)
 			case <-time.After(300 * time.Millisecond):
 			}
-			if _, err := storeB.FindEntry(context.Background(), p); err != nil {
-				t.Fatalf("the owner has no entry: %v", err)
+			if _, err := storeB.FindEntry(context.Background(), p); (err == nil) == (tc.name == "delete") {
+				t.Fatalf("the owner did not apply the %s: %v", tc.name, err)
 			}
 
 			ma.ReportPeerWatermarksForTesting(c.addrB, c.fsB.filer.LocalMetaLogBuffer.LastTsNs.Load(), 0)

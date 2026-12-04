@@ -64,6 +64,7 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 			if e != nil {
 				return e
 			}
+			fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetMetadataEvent(), 0))
 			ownerResp = forwarded
 			return nil
 		})
