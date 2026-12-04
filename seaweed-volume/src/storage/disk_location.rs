@@ -786,7 +786,7 @@ impl DiskLocation {
         let vids: Vec<VolumeId> = self
             .volumes
             .iter()
-            .filter(|(_, v)| v.collection == collection && !v.is_compacting())
+            .filter(|(_, v)| v.collection == collection)
             .map(|(vid, _)| *vid)
             .collect();
 
@@ -2274,6 +2274,7 @@ mod tests {
             .claim_compaction()
             .unwrap();
         assert!(loc.delete_volume(VolumeId(3), false, false, false).is_err());
+        assert!(loc.delete_collection("pics").is_err());
         drop(claim);
         assert!(loc.find_volume(VolumeId(3)).is_some());
     }
