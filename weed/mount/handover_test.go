@@ -463,9 +463,9 @@ func TestHandoverOptionsMismatchRefusedBeforePause(t *testing.T) {
 func TestHandoverDefaultPermissionsMismatchRefusedBeforePause(t *testing.T) {
 	r := newHandoverRig(t, HandoverOptions{})
 	dst := newHandoverWFS(t)
-	dst.option.DefaultPermissions = !r.src.option.DefaultPermissions
+	dst.option.KernelDefaultPermissions = !r.src.option.KernelDefaultPermissions
 	_, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: testMountDir})
-	requireRefused(t, err, "-defaultPermissions")
+	requireRefused(t, err, "default_permissions")
 	r.requireRolledBack()
 	if n := r.flushes.Load(); n != 0 {
 		t.Fatalf("%d flushes before the mismatch was refused, want none", n)
@@ -476,8 +476,9 @@ func TestHandoverDefaultPermissionsMismatchRefusedBeforePause(t *testing.T) {
 // started with others would run with the old ones without knowing.
 func TestHandoverKernelMountOptionsMismatchRefused(t *testing.T) {
 	for name, set := range map[string]func(*WFS){
-		"-readOnly":    func(w *WFS) { w.option.ReadOnly = true },
-		"-allowOthers": func(w *WFS) { w.option.AllowOthers = true },
+		"ro (":                  func(w *WFS) { w.option.KernelReadOnly = true },
+		"allow_other (":         func(w *WFS) { w.option.KernelAllowOther = true },
+		"default_permissions (": func(w *WFS) { w.option.KernelDefaultPermissions = !w.option.KernelDefaultPermissions },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newHandoverRig(t, HandoverOptions{})

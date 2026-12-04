@@ -19,3 +19,13 @@ func TestUnescapeMountInfoPath(t *testing.T) {
 		}
 	}
 }
+
+// A kernel mount option counts whether it comes from its flag or from -o.
+func TestHasExtraMountOption(t *testing.T) {
+	option := &MountOptions{extraOptions: []string{"noatime,allow_other", " ro "}}
+	for name, want := range map[string]bool{"allow_other": true, "ro": true, "default_permissions": false, "noatime": true} {
+		if got := hasExtraMountOption(option, name); got != want {
+			t.Errorf("hasExtraMountOption(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

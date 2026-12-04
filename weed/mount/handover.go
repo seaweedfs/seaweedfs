@@ -96,14 +96,14 @@ type handoverMountOptions struct {
 	Writeback   bool `json:"writeback"`
 	RoutedLocks bool `json:"routedLocks"`
 	NfsExport   bool `json:"nfsExport"`
-	// DefaultPermissions is fixed in the kernel's mount: without it the
-	// kernel leaves the permission checks to the mount, and a successor that
-	// counts on the kernel would make none.
+	// The kernel's mount options, from the flags and -o, which a successor
+	// cannot change. Without default_permissions the kernel leaves the
+	// permission checks to the mount, and a successor that counts on the
+	// kernel would make none; a successor started with another ro or
+	// allow_other would run with the old ones without knowing.
 	DefaultPermissions bool `json:"defaultPermissions"`
-	// ReadOnly and AllowOthers are kernel mount options as well: a successor
-	// started with others would run with the old ones without knowing.
-	ReadOnly    bool `json:"readOnly"`
-	AllowOthers bool `json:"allowOthers"`
+	ReadOnly           bool `json:"readOnly"`
+	AllowOthers        bool `json:"allowOthers"`
 	// Filers are the filer addresses, sorted: the open files and the inode
 	// table name entries and chunks of that filer.
 	Filers []string `json:"filers"`
@@ -121,9 +121,9 @@ func (wfs *WFS) handoverMountOptions() *handoverMountOptions {
 		NfsExport:   wfs.exportedHandles != nil,
 		Filers:      filers,
 
-		DefaultPermissions: wfs.option.DefaultPermissions,
-		ReadOnly:           wfs.option.ReadOnly,
-		AllowOthers:        wfs.option.AllowOthers,
+		DefaultPermissions: wfs.option.KernelDefaultPermissions,
+		ReadOnly:           wfs.option.KernelReadOnly,
+		AllowOthers:        wfs.option.KernelAllowOther,
 	}
 }
 
@@ -142,9 +142,9 @@ func (o *handoverMountOptions) mismatch(theirs *handoverMountOptions) string {
 	add("-writebackCache", o.Writeback, theirs.Writeback)
 	add("routed locking (-dlm)", o.RoutedLocks, theirs.RoutedLocks)
 	add("-nfsExport", o.NfsExport, theirs.NfsExport)
-	add("-defaultPermissions", o.DefaultPermissions, theirs.DefaultPermissions)
-	add("-readOnly", o.ReadOnly, theirs.ReadOnly)
-	add("-allowOthers", o.AllowOthers, theirs.AllowOthers)
+	add("default_permissions (-defaultPermissions or -o)", o.DefaultPermissions, theirs.DefaultPermissions)
+	add("ro (-readOnly or -o)", o.ReadOnly, theirs.ReadOnly)
+	add("allow_other (-allowOthers or -o)", o.AllowOthers, theirs.AllowOthers)
 	if !slices.Equal(o.Filers, theirs.Filers) {
 		diffs = append(diffs, fmt.Sprintf("the filers are %s here and %s in the new process", strings.Join(o.Filers, ","), strings.Join(theirs.Filers, ",")))
 	}

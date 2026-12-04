@@ -103,11 +103,13 @@ type Option struct {
 	// skips its own redundant permission checks (and the group lookups behind
 	// them) on those hot paths.
 	DefaultPermissions bool
-	// ReadOnly and AllowOthers are the -readOnly and -allowOthers the kernel
-	// mounted with. The mount does not act on them itself; a handover
-	// compares them, as a successor cannot change them.
-	ReadOnly    bool
-	AllowOthers bool
+	// KernelReadOnly, KernelAllowOther and KernelDefaultPermissions are the
+	// kernel's mount options as the command line sets them, by flag or by
+	// -o. The mount does not act on them; a handover compares them, as a
+	// successor cannot change them.
+	KernelReadOnly           bool
+	KernelAllowOther         bool
+	KernelDefaultPermissions bool
 
 	// Periodic metadata flush interval in seconds (0 to disable)
 	// This protects chunks from being purged by volume.fsck for long-running writes
@@ -596,8 +598,17 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		// which starts where the predecessor stopped: read it once more,
 		// before the subscription starts, so that this read cannot land on
 		// top of a newer event. On failure the one read before stays.
-		if err := wfs.loadFilerConf(); err != nil {
-			glog.Warningf("read the filer configuration again after the takeover, keeping the one read before it: %v", err)
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			if err = wfs.loadFilerConf(); err == nil {
+				break
+			}
+			if attempt < 3 {
+				time.Sleep(time.Duration(attempt) * time.Second)
+			}
+		}
+		if err != nil {
+			glog.Warningf("read the filer configuration again after the takeover, keeping the one read before it until its next change: %v", err)
 		}
 	}
 	wfs.metaFollowMu.Lock()

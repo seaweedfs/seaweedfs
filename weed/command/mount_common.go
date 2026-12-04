@@ -189,6 +189,18 @@ func mountFilerTokenSource(option *MountOptions) security.FilerTokenSource {
 	return security.FilerTokenFile(util.ResolvePath(*option.filerTokenFile))
 }
 
+// hasExtraMountOption reports whether the -o options name the mount option.
+func hasExtraMountOption(option *MountOptions, name string) bool {
+	for _, opt := range option.extraOptions {
+		for _, token := range strings.Split(opt, ",") {
+			if strings.TrimSpace(token) == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // checkFilerTokenFile refuses options a filer token cannot serve. A filer
 // refuses MountRegister, MountList and distributed locks to a scoped token,
 // so peer chunk sharing and -dlm would fail at run time instead of at start.
@@ -278,8 +290,9 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		UidGidMapper:                p.uidGidMapper,
 		IncludeSystemEntries:        *option.includeSystemEntries,
 		DefaultPermissions:          *option.defaultPermissions,
-		ReadOnly:                    *option.readOnly,
-		AllowOthers:                 *option.allowOthers,
+		KernelReadOnly:              *option.readOnly || hasExtraMountOption(option, "ro"),
+		KernelAllowOther:            *option.allowOthers || hasExtraMountOption(option, "allow_other"),
+		KernelDefaultPermissions:    *option.defaultPermissions || hasExtraMountOption(option, "default_permissions"),
 		DisableXAttr:                *option.disableXAttr,
 		IsMacOs:                     runtime.GOOS == "darwin",
 		MetadataFlushSeconds:        *option.metadataFlushSeconds,
