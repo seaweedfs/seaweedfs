@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -545,6 +546,9 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
 	if err := fs.checkFilePermission(absPath, "write"); err != nil {
 		return err
+	}
+	if flags.Size && attrs.Size > math.MaxInt64 {
+		return fmt.Errorf("size %d is out of range", attrs.Size)
 	}
 	entry, err := fs.getEntry(absPath)
 	if err != nil {

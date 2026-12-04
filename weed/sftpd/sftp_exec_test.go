@@ -213,6 +213,19 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 	}
 }
 
+func TestSetstatRejectsOutOfRangeSize(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1}},
+	})
+	if err := fs.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 1 << 63}); err == nil {
+		t.Fatal("setstat of a size past the largest file offset succeeded")
+	}
+	if fake.lastUpdate != nil {
+		t.Fatalf("stored %v", fake.lastUpdate.Entry)
+	}
+}
+
 func openTestSession(t *testing.T, fs *SftpServer) ssh.Channel {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
