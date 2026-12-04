@@ -505,6 +505,36 @@ func TestHandoverOtherFilersRefusedBeforePause(t *testing.T) {
 	}
 }
 
+// A successor that names a filer of the running mount, however it writes the
+// address and whatever other filers it lists, serves the same filer store:
+// the handover goes through.
+func TestHandoverFilerInCommonAccepted(t *testing.T) {
+	r := newHandoverRig(t, HandoverOptions{})
+	dst := newHandoverWFS(t)
+	// The running mount names its filer with the gRPC port, 127.0.0.1:1.1.
+	dst.option.FilerAddresses = []pb.ServerAddress{"10.9.9.9:8888", "127.0.0.1:1"}
+	tk, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: testMountDir, OfferTimeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tk.Close()
+	defer tk.Dev().Close()
+	if err := tk.Ready(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tk.WaitGo(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.svc.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("old side did not finish")
+	}
+	if !r.svc.Committed() {
+		t.Fatal("the handover did not commit")
+	}
+}
+
 // A subscription that does not end in time fails the handover. The rollback
 // lets the mount serve again at once, starts the subscription again only once
 // the old one has ended, and a handover in between is refused before anything

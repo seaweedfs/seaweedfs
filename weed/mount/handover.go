@@ -104,15 +104,18 @@ type handoverMountOptions struct {
 	DefaultPermissions bool `json:"defaultPermissions"`
 	ReadOnly           bool `json:"readOnly"`
 	AllowOthers        bool `json:"allowOthers"`
-	// Filers are the filer addresses, sorted: the open files and the inode
-	// table name entries and chunks of that filer.
+	// Filers are the filer addresses as host:port, sorted. A successor must
+	// name one of them: a filer serves one filer store, so a filer in common
+	// means the store that the open files, the inode table's names and the
+	// chunks belong to. The lists may differ otherwise, as filers are added to
+	// the cluster or taken out of it.
 	Filers []string `json:"filers"`
 }
 
 func (wfs *WFS) handoverMountOptions() *handoverMountOptions {
 	filers := make([]string, 0, len(wfs.option.FilerAddresses))
 	for _, address := range wfs.option.FilerAddresses {
-		filers = append(filers, string(address))
+		filers = append(filers, address.ToHttpAddress())
 	}
 	sort.Strings(filers)
 	return &handoverMountOptions{
@@ -145,8 +148,8 @@ func (o *handoverMountOptions) mismatch(theirs *handoverMountOptions) string {
 	add("default_permissions (-defaultPermissions or -o)", o.DefaultPermissions, theirs.DefaultPermissions)
 	add("ro (-readOnly or -o)", o.ReadOnly, theirs.ReadOnly)
 	add("allow_other (-allowOthers or -o)", o.AllowOthers, theirs.AllowOthers)
-	if !slices.Equal(o.Filers, theirs.Filers) {
-		diffs = append(diffs, fmt.Sprintf("the filers are %s here and %s in the new process", strings.Join(o.Filers, ","), strings.Join(theirs.Filers, ",")))
+	if !slices.ContainsFunc(o.Filers, func(f string) bool { return slices.Contains(theirs.Filers, f) }) {
+		diffs = append(diffs, fmt.Sprintf("the filers are %s here and %s in the new process, none in common", strings.Join(o.Filers, ","), strings.Join(theirs.Filers, ",")))
 	}
 	return strings.Join(diffs, "; ")
 }
