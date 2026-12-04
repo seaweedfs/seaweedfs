@@ -319,10 +319,35 @@ func TestReportedFileKeyPastTheCeilingStartsAMarginOn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			topo := newFileIdTestTopology()
 			topo.RaiseFileIdCeiling(tc.ceiling, "")
-			topo.ReportMaxFileKey(tc.reported)
+			topo.ReportMaxFileKey("volume:8080", tc.reported)
 			if id := handOut(t, topo); id <= tc.wantPast || id >= tc.wantBelow {
 				t.Fatalf("file id %d handed out first, want one past %d and below %d", id, tc.wantPast, tc.wantBelow)
 			}
 		})
+	}
+}
+
+// A volume server that reports only after the master that took over handed out
+// ids holds none of them: its ids are past what the masters before recorded,
+// even when under the ceiling this master recorded since.
+func TestLateReportedFileKeyPastTheCeilingStartsAMarginOn(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("a:8080", 1000)
+	first := handOut(t, topo)
+
+	late := first + 10
+	if late >= topo.FileIdCeiling() {
+		t.Fatalf("the late report %d is not under the ceiling %d", late, topo.FileIdCeiling())
+	}
+	topo.ReportMaxFileKey("b:8080", late)
+	if id := handOut(t, topo); id <= late+unrecordedFileIdMargin {
+		t.Fatalf("file id %d handed out after a late report of %d, want one past %d", id, late, late+unrecordedFileIdMargin)
+	}
+
+	// a server that reported before holds the ids this master handed out
+	own := handOut(t, topo)
+	topo.ReportMaxFileKey("a:8080", own)
+	if id := handOut(t, topo); id != own+1 {
+		t.Fatalf("file id %d handed out after a known server reported %d, want %d", id, own, own+1)
 	}
 }

@@ -166,10 +166,14 @@ type Topology struct {
 	// fileIdCeiling is the end of the file ids recorded through raft as
 	// handed out, and ownFileIdCeiling the one this master recorded last,
 	// under fileIdCeilingBy: another master can record the same value.
-	fileIdCeiling     atomic.Uint64
-	ownFileIdCeiling  atomic.Uint64
-	fileIdCeilingBy   string
-	fileIdCeilingLock sync.Mutex
+	// othersFileIdCeiling is the highest one recorded by other masters.
+	fileIdCeiling       atomic.Uint64
+	ownFileIdCeiling    atomic.Uint64
+	othersFileIdCeiling atomic.Uint64
+	fileIdCeilingBy     string
+	fileIdCeilingLock   sync.Mutex
+	// fileKeyReporters are the volume servers that reported to this master
+	fileKeyReporters sync.Map
 }
 
 type quarantinedVolume struct {
@@ -838,14 +842,22 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	if ceiling == 0 {
 		return
 	}
+	others := by == "" || by != t.fileIdCeilingBy
 	// before the ceiling is published, so no draw under it comes from below
-	if by == "" || by != t.fileIdCeilingBy || t.ownFileIdCeiling.Load() != ceiling {
+	if others || t.ownFileIdCeiling.Load() != ceiling {
 		t.Sequence.SetMax(ceiling - 1)
 	}
+	if others {
+		raiseFileIdCeiling(&t.othersFileIdCeiling, ceiling)
+	}
+	raiseFileIdCeiling(&t.fileIdCeiling, ceiling)
+}
+
+func raiseFileIdCeiling(v *atomic.Uint64, ceiling uint64) {
 	for {
-		recorded := t.fileIdCeiling.Load()
-		if ceiling <= recorded || t.fileIdCeiling.CompareAndSwap(recorded, ceiling) {
-			break
+		recorded := v.Load()
+		if ceiling <= recorded || v.CompareAndSwap(recorded, ceiling) {
+			return
 		}
 	}
 }
@@ -857,9 +869,15 @@ const unrecordedFileIdMargin = 1 << 24
 // ReportMaxFileKey takes the largest needle id a volume server holds. One at
 // or past the recorded ceiling was handed out by a master that kept no record,
 // as the masters did before the ceiling existed, and so may others above it
-// that have not landed: the sequence goes on a margin past it.
-func (t *Topology) ReportMaxFileKey(key uint64) {
-	if key > 0 && key >= t.fileIdCeiling.Load() && key < math.MaxUint64-unrecordedFileIdMargin {
+// that have not landed: the sequence goes on a margin past it. A server new to
+// this master holds none of its ids, so only the ceilings other masters
+// recorded count: this master's own may already have passed the server's ids.
+func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
+	ceiling := t.fileIdCeiling.Load()
+	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {
+		ceiling = t.othersFileIdCeiling.Load()
+	}
+	if key > 0 && key >= ceiling && key < math.MaxUint64-unrecordedFileIdMargin {
 		key += unrecordedFileIdMargin
 	}
 	t.Sequence.SetMax(key)
