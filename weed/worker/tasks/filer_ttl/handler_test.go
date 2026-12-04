@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -71,8 +72,8 @@ func (f *ttlFiler) keepLogsFrom(start time.Time) {
 // gone reports whether the filer, whose clock trails by clockLag, treats the
 // entry as expired.
 func (f *ttlFiler) gone(entry *filer_pb.Entry) bool {
-	attr := entry.GetAttributes()
-	return !entry.IsDirectory && attr.GetTtlSec() > 0 && time.Unix(attr.Crtime, 0).Add(time.Duration(attr.TtlSec)*time.Second).Before(time.Now().Add(-f.clockLag))
+	expiresAt, ok := filer.FromPbEntry("/", entry).ExpiresAt()
+	return ok && expiresAt.Before(time.Now().Add(-f.clockLag))
 }
 
 func (f *ttlFiler) put(fullPath string, entry *filer_pb.Entry) {
@@ -119,6 +120,28 @@ func (f *ttlFiler) writeAt(tsNs int64, fullPath string, crtime time.Time, ttlSec
 	f.events = append(f.events, event)
 	f.lastTsNs = tsNs
 	return event
+}
+
+// asS3Object turns the file an event wrote into an S3 object last modified
+// at mtime, with the expiry flag the filer puts on one it gives a TTL.
+func (f *ttlFiler) asS3Object(event *filer_pb.SubscribeMetadataResponse, mtime time.Time) *filer_pb.SubscribeMetadataResponse {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	written := event.EventNotification.NewEntry
+	for _, entry := range []*filer_pb.Entry{written, f.dirs[event.Directory][written.Name]} {
+		entry.Attributes.Mtime = mtime.Unix()
+		entry.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	}
+	return event
+}
+
+// addLifecycleRules gives a bucket an S3 lifecycle configuration.
+func (f *ttlFiler) addLifecycleRules(bucket string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.put("/buckets/"+bucket, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+		scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>365</Days></Expiration></Rule></LifecycleConfiguration>`),
+	}})
 }
 
 func (f *ttlFiler) remove(fullPath string) *filer_pb.SubscribeMetadataResponse {
@@ -173,7 +196,7 @@ func (f *ttlFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReque
 }
 
 func (f *ttlFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Signature: f.signature}, nil
+	return &filer_pb.GetFilerConfigurationResponse{Signature: f.signature, DirBuckets: "/buckets"}, nil
 }
 
 func (f *ttlFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -219,7 +242,8 @@ func (f *ttlFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb
 		dir = "/"
 	}
 	f.mu.Lock()
-	if req.StartFromFileName == "" && !strings.HasPrefix(dir, filer.SystemLogDir) {
+	// reading the log start and the buckets' lifecycle rules lists no TTL path
+	if req.StartFromFileName == "" && !strings.HasPrefix(dir, filer.SystemLogDir) && dir != "/buckets" {
 		f.lists[dir]++
 	}
 	var names []string
@@ -563,17 +587,9 @@ func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
 	f := newTTLFiler(1)
 	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
 	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
-	lifecycle := func(fullPath string, mtime time.Time, ttlSec int32) {
-		event := f.write(fullPath, mtime, ttlSec)
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		for _, entry := range []*filer_pb.Entry{event.EventNotification.NewEntry, f.dirs[event.Directory][event.EventNotification.NewEntry.Name]} {
-			entry.Attributes.Mtime = mtime.Unix()
-			entry.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
-		}
-	}
-	lifecycle("/buckets/cam/kept-a-year.mp4", now, 365*24*3600)
-	lifecycle("/buckets/cam/lifecycle-expired.mp4", now.Add(-2*time.Hour), 3600)
+	f.addLifecycleRules("cam")
+	f.asS3Object(f.write("/buckets/cam/kept-a-year.mp4", now, 365*24*3600), now)
+	f.asS3Object(f.write("/buckets/cam/lifecycle-expired.mp4", now.Add(-2*time.Hour), 3600), now.Add(-2*time.Hour))
 	last := f.write("/buckets/cam/path-ttl.mp4", now.Add(-2*time.Hour), 3600)
 	address := serveFiler(t, f)
 
@@ -588,6 +604,53 @@ func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
 	}
 	if got := f.cursors()["/buckets/cam/"].TsNs; got != last.TsNs {
 		t.Fatalf("cursor = %d, want the last event %d: an S3 lifecycle expiry held it", got, last.TsNs)
+	}
+}
+
+// The filer flags every S3 object it gives a TTL, so in a bucket without
+// lifecycle rules the path TTL is all that expires one, counted from its mtime.
+func TestExecuteExpiresS3ObjectsOfABucketWithoutLifecycleRules(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	f.asS3Object(f.write("/buckets/cam/day1/expired.mp4", now.Add(-2*time.Hour), 3600), now.Add(-2*time.Hour))
+	rewritten := f.asS3Object(f.write("/buckets/cam/day1/rewritten.mp4", now.Add(-2*time.Hour), 3600), now.Add(-time.Minute))
+	address := serveFiler(t, f)
+
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("run: %s", c.ErrorMessage)
+	}
+	if f.row("/buckets/cam/day1/expired.mp4") != nil {
+		t.Fatal("an S3 object past its path TTL is still stored")
+	}
+	if f.lookups["/buckets/cam/day1/rewritten.mp4"] != 0 || f.row("/buckets/cam/day1/rewritten.mp4") == nil {
+		t.Fatal("an S3 object was looked up before its TTL, which counts from its mtime")
+	}
+	if got := f.cursors()["/buckets/cam/"].TsNs; got >= rewritten.TsNs {
+		t.Fatalf("cursor = %d, want it held below the waiting S3 object's event %d", got, rewritten.TsNs)
+	}
+}
+
+// A listing also schedules the next one for an S3 object the replay does not
+// reach, here one an enclosing rule stamped before the nested rule existed.
+func TestExecuteListsARuleAgainAtAnOlderS3ObjectsDeadline(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "7d"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/debug/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 7 * 86400, TsNs: now.Add(-7 * 24 * time.Hour).UnixNano()}})
+	written := now.Add(-3 * 24 * time.Hour)
+	f.asS3Object(f.writeAt(written.UnixNano(), "/buckets/cam/debug/trace.log", written, 7*86400), written)
+	address := serveFiler(t, f)
+
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("run: %s", c.ErrorMessage)
+	}
+	deadline := time.Unix(written.Unix(), 0).Add(7 * 24 * time.Hour)
+	if got := f.cursors()["/buckets/cam/debug/"].WalkAtNs; got != deadline.UnixNano() {
+		t.Fatalf("nested rule lists again at %d, want the S3 object's deadline %d", got, deadline.UnixNano())
 	}
 }
 
