@@ -28,6 +28,9 @@ type IntervalList[T IntervalValue] struct {
 	head *Interval[T]
 	tail *Interval[T]
 	Lock sync.RWMutex
+	// changes counts edits, so a reader holding Lock.RLock can tell whether
+	// an interval it kept from an earlier walk is still in the list.
+	changes uint64
 }
 
 func NewIntervalList[T IntervalValue]() *IntervalList[T] {
@@ -51,6 +54,7 @@ func (list *IntervalList[T]) Front() (interval *Interval[T]) {
 func (list *IntervalList[T]) AppendInterval(interval *Interval[T]) {
 	list.Lock.Lock()
 	defer list.Lock.Unlock()
+	list.changes++
 
 	if list.head.Next == nil {
 		list.head.Next = interval
@@ -75,6 +79,7 @@ func (list *IntervalList[T]) Overlay(startOffset, stopOffset, tsNs int64, value 
 
 	list.Lock.Lock()
 	defer list.Lock.Unlock()
+	list.changes++
 
 	list.overlayInterval(interval)
 }
@@ -89,6 +94,7 @@ func (list *IntervalList[T]) InsertInterval(startOffset, stopOffset, tsNs int64,
 
 	list.Lock.Lock()
 	defer list.Lock.Unlock()
+	list.changes++
 
 	value.SetStartStop(startOffset, stopOffset)
 	list.insertInterval(interval)
