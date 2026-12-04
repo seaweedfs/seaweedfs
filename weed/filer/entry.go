@@ -160,6 +160,13 @@ func maxUint64(x, y uint64) uint64 {
 	return y
 }
 
+// IsDirectoryKeyObject mirrors filer_pb.Entry.IsDirectoryKeyObject, so a
+// promoted file's data is kept.
+func (entry *Entry) IsDirectoryKeyObject() bool {
+	_, isPrefixObject := entry.Extended[s3_constants.SeaweedFSPrefixObject]
+	return entry.IsDirectory() && (entry.Mime != "" || len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.IsInRemoteOnly() || isPrefixObject)
+}
+
 func (entry *Entry) IsExpireS3Enabled() (exist bool) {
 	if entry.Extended != nil {
 		_, exist = entry.Extended[s3_constants.SeaweedFSExpiresS3]

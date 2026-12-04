@@ -2,9 +2,11 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,6 +142,31 @@ func TestListDirectoryEntriesFillsThePagePastOrphanedMembers(t *testing.T) {
 	}
 }
 
+// A lookup finds nothing once a value is gone, and so cannot reach the member
+// it left in the directory list; RemoveExpiredLeftover does.
+func TestRemoveExpiredLeftoverRemovesTheMemberAGoneValueLeft(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+
+	insertTestEntry(t, store, dir.Child("alive"))
+	insertTestEntry(t, store, dir.Child("orphan"))
+	if err := store.Client.Del(ctx, string(dir.Child("orphan"))).Err(); err != nil {
+		t.Fatalf("drop value key: %v", err)
+	}
+
+	for _, name := range []string{"alive", "never-written"} {
+		if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child(name)); err != nil || removed {
+			t.Fatalf("RemoveExpiredLeftover %s = %v, %v, want nothing removed", name, removed, err)
+		}
+	}
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("orphan")); err != nil || !removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v, want the member removed", removed, err)
+	}
+	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "alive" {
+		t.Fatalf("directory index holds %v, want [alive]", members)
+	}
+}
+
 func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	store, dir := newTestStore(t)
 
@@ -153,6 +180,57 @@ func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 
 	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "recreated" {
 		t.Fatalf("listed %v, want [recreated]", names)
+	}
+}
+
+// failingCommands fails the next commands of one name before they reach redis.
+type failingCommands struct {
+	name string
+	left atomic.Int32
+}
+
+func (h *failingCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *failingCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == h.name && h.left.Add(-1) >= 0 {
+			err := errors.New("connection reset by peer")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// The repair takes the member of an entry that is live again and has to put it
+// back, since nothing else does. A restore that fails is reported and goes on
+// until redis takes it.
+func TestRemoveOrphanedDirectoryListMemberRestoresOnceRedisRecovers(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	insertTestEntry(t, store, dir.Child("recreated"))
+	failing := &failingCommands{name: "sadd"}
+	store.Client.AddHook(failing)
+
+	failing.left.Store(1 << 20)
+	if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "recreated"); err == nil || removed {
+		t.Fatalf("repair = %v, %v, want the failed restore reported", removed, err)
+	}
+	if members := indexMembers(t, store, dir); len(members) != 0 {
+		t.Fatalf("directory index holds %v while redis refuses the restore", members)
+	}
+
+	failing.left.Store(0)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if members := indexMembers(t, store, dir); len(members) == 1 && members[0] == "recreated" {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("directory index holds %v, want [recreated] once redis recovers", members)
+		}
 	}
 }
 

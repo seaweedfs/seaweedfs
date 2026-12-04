@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -225,30 +226,64 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 	return lastFileName, err
 }
 
-func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) {
+// RemoveExpiredLeftover removes the directory list member of an entry whose
+// value redis expired; a lookup of that entry has nothing else to find it by.
+func (store *UniversalRedisStore) RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error) {
+	dir, name := fullpath.DirAndName()
+	if name == "" {
+		return false, nil
+	}
+	// Most misses are of a name that was never written: no member, nothing to do.
+	if member, err := store.Client.SIsMember(ctx, genDirectoryListKey(dir), name).Result(); err != nil || !member {
+		return false, err
+	}
+	// The lookup may have missed on a lagging replica. The list of an entry the
+	// master still holds is not touched, not even to be put back afterwards.
+	if exists, err := store.existsOnMaster(ctx, string(fullpath)); err != nil || exists != 0 {
+		return false, err
+	}
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
+}
+
+// removeOrphanedDirectoryListMember reports whether it removed the member for good.
+func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool, err error) {
 	// survive the listing request being canceled mid-repair
 	ctx = context.WithoutCancel(ctx)
 
 	dirListKey := genDirectoryListKey(string(dirPath))
 	path := util.NewFullPath(string(dirPath), fileName)
 
-	if _, err := store.Client.SRem(ctx, dirListKey, fileName).Result(); err != nil {
-		return
+	// nothing removed leaves nothing to put back
+	if n, err := store.Client.SRem(ctx, dirListKey, fileName).Result(); err != nil || n == 0 {
+		return false, err
 	}
 
 	// a value present again here belongs to a concurrent recreate whose SAdd raced our SRem
-	exists, err := store.Client.Exists(ctx, string(path)).Result()
+	exists, err := store.existsOnMaster(ctx, string(path))
 	if err == nil && exists == 0 {
 		// empty sets self-delete, so a present child index holds children a recursive delete still needs to reach
-		children, childrenErr := store.Client.Exists(ctx, genDirectoryListKey(string(path))).Result()
+		children, childrenErr := store.existsOnMaster(ctx, genDirectoryListKey(string(path)))
 		if childrenErr == nil && children == 0 {
-			return
+			return true, nil
 		}
 	}
 
-	if err := store.Client.SAdd(ctx, dirListKey, fileName).Err(); err != nil {
+	// Nothing else puts the member of a live entry back, so a failed restore
+	// goes on in the background until redis takes it or the store closes.
+	restore := func() error { return store.Client.SAdd(ctx, dirListKey, fileName).Err() }
+	if err = restore(); err != nil {
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
+		go util.RetryUntil("restore "+string(path), restore, func(err error) bool { return !errors.Is(err, redis.ErrClosed) })
+		return false, fmt.Errorf("restore %s in %s: %w", fileName, dirPath, err)
 	}
+	return false, nil
+}
+
+// existsOnMaster runs EXISTS as a script, which always runs on the key's master:
+// with replica reads (useReadOnly, routeByLatency) a plain EXISTS can hit a lagging
+// replica and misread a live value as absent.
+func (store *UniversalRedisStore) existsOnMaster(ctx context.Context, key string) (int64, error) {
+	return store.Client.Eval(ctx, "return redis.call('EXISTS', KEYS[1])", []string{key}).Int64()
 }
 
 func genDirectoryListKey(dir string) (dirList string) {
