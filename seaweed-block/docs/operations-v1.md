@@ -459,7 +459,7 @@ Verify the PVC and generated workload are gone:
 
 ```bash
 kubectl -n default get pvc sw-block-demo-pvc
-kubectl -n default get deploy -l app=sw-blockvolume
+kubectl -n kube-system get deploy -l app=sw-blockvolume
 sudo iscsiadm -m session
 ```
 
@@ -467,9 +467,24 @@ Expected output:
 
 ```text
 Error from server (NotFound): persistentvolumeclaims "sw-block-demo-pvc" not found
-No resources found in default namespace.
+No resources found in kube-system namespace.
 iscsiadm: No active sessions.
 ```
+
+In this release a volume whose holder served it is not removed by the PVC delete. blockmaster refuses
+the delete while the holder has not released the volume (a Kubernetes holder has no lease to release),
+and the CSI delete answers `delete pending: blockmaster keeps the volume (the volume's holder has not released
+it; ...): <blockmaster's reason>` (FailedPrecondition; `kubectl describe pv` shows it). The PV stays.
+Where the volume's data is decides how long it stays:
+
+- With the default restart persistence (`hostpath`, from v1.1.1), it is
+  `<restartPersistence.stateHostPath>/<replica>/<volume>-<id>/` on the node (by default under
+  `/var/lib/sw-block/k8s/volumes`) and stays there.
+- With the opt-in `ephemeral` restart persistence (`blockmaster.stateHostPath: ""`), the generated pod's state
+  directory is an emptyDir: the data lives only as long as that pod. Deleting the generated Deployment
+  (`helm uninstall`), a node drain or a reschedule removes it.
+
+Removing such a volume comes with v1.2.
 
 Run inventory again. Empty cluster is a valid result:
 
@@ -814,7 +829,7 @@ Then verify the retry boundary:
 
 ```bash
 kubectl -n default get pvc sw-block-demo-pvc
-kubectl -n default get deploy -l app=sw-blockvolume
+kubectl -n kube-system get deploy -l app=sw-blockvolume
 sudo iscsiadm -m session
 ```
 
@@ -822,7 +837,7 @@ Expected:
 
 ```text
 Error from server (NotFound): persistentvolumeclaims "sw-block-demo-pvc" not found
-No resources found in default namespace.
+No resources found in kube-system namespace.
 iscsiadm: No active sessions.
 ```
 

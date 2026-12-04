@@ -99,7 +99,7 @@ func TestChunkControlUsesTheBoundLayoutIdentity(t *testing.T) {
 func TestChunkControlPassesRetentionFactsToTheNamedCommit(t *testing.T) {
 	fp, ctl := adapterFixture(t)
 	labels := map[string]string{"a": "1", "b": "2", "c": "3", "d": "4"}
-	info, err := ctl.Snapshot(context.Background(), "v1", ChunkSnapshotRequest{Name: "daily", Class: layout.ClassPinned, ExpiresAtNs: 123, Labels: labels})
+	info, err := snapshotNow(ctl, context.Background(), "v1", ChunkSnapshotRequest{Name: "daily", Class: layout.ClassPinned, ExpiresAtNs: 123, Labels: labels})
 	if err != nil || fp.snapshotName != "daily" || fp.snapshotMeta.CreatedNs <= 0 || fp.snapshotMeta.Class != layout.ClassPinned || fp.snapshotMeta.ExpiresNs != 123 || len(fp.snapshotMeta.Labels) != 4 {
 		t.Fatalf("capture lost retention facts: %+v %v", fp.snapshotMeta, err)
 	}
@@ -112,7 +112,7 @@ func TestChunkControlPassesRetentionFactsToTheNamedCommit(t *testing.T) {
 	}
 	labels["e"] = "5"
 	before := fp.cuts
-	if _, err := ctl.Snapshot(context.Background(), "v1", ChunkSnapshotRequest{Name: "five", Labels: labels}); chunkstore.CodeOf(err) != chunkstore.CodeInvalidLabel || fp.cuts != before {
+	if _, err := snapshotNow(ctl, context.Background(), "v1", ChunkSnapshotRequest{Name: "five", Labels: labels}); chunkstore.CodeOf(err) != chunkstore.CodeInvalidLabel || fp.cuts != before {
 		t.Fatalf("five labels admitted a capture: %v cuts=%d", err, fp.cuts)
 	}
 }

@@ -786,6 +786,14 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 // setStateLocked records the state of key k and indexes it under its
 // volume. It is the only writer of p.state. p.mu held.
 func (p *Publisher) setStateLocked(k subKey, st assignmentState) {
+	if !st.present {
+		delete(p.state, k)
+		delete(p.replicas[k.volumeID], k.replicaID)
+		if len(p.replicas[k.volumeID]) == 0 {
+			delete(p.replicas, k.volumeID)
+		}
+		return
+	}
 	p.state[k] = st
 	r := p.replicas[k.volumeID]
 	if r == nil {

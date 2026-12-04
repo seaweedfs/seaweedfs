@@ -1,7 +1,7 @@
 # Troubleshooting
 
 `cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
-one line per check: `ok`, `FAIL`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
+one line per check: `ok`, `FAIL`, `stopped`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
 begins with the same one-sentence cure the command prints, then says what you see and how to fix it.
 
 - Checks of blockmaster and the filer run on any machine that reaches them.
@@ -10,6 +10,13 @@ begins with the same one-sentence cure the command prints, then says what you se
   host for them. They never print `ok` off the host.
 - On a volume host whose `blockvolume` runs with `--status-addr` empty (the default), the holder's checks fail with
   the cure: start `blockvolume` with `--status-addr 127.0.0.1:<port>`.
+- On the volume host, give `sw-block shell` the host's `-server-id` and one `-status-addr` per volume it serves,
+  for example `-server-id s1 -status-addr 127.0.0.1:9203 -status-addr 127.0.0.1:9213`. A volume whose holder's
+  status address is not given prints `not checked here: no given -status-addr serves <volume>`, never `FAIL`.
+- A volume whose lease was released (revoked, and the holder's acknowledgement recorded) prints `stopped` in every
+  volume check, never `FAIL`, and does not count against the cluster status. `sw-block volume stop` of a
+  walstore-chunk volume releases its lease this way and prints `released`. A lease that ran out or was taken by a
+  forced move is not a release: its checks still fail.
 
 This page and the command come from one list; a test keeps them equal.
 
@@ -26,14 +33,19 @@ blockmaster requires mutual TLS: see [authenticate the control API](operator-gui
 
 ## master.lifecycle
 
-blockmaster runs without `--lifecycle-store`: walstore-chunk volumes need it, so start blockmaster with it and
-restart.
+blockmaster answers no workspace query: start it with `--workspace-rpc=true` and a writable `--lifecycle-store`
+(with the shipped unit, under /var/lib/sw-block-master), then restart.
 
 **What you see:** `FAIL master.lifecycle: lifecycle store unavailable`. The same check reports
 `workspace RPC disabled` when blockmaster runs without `--workspace-rpc`, which walstore-chunk volumes also need.
+In v1.1.0 this check also fails with `workspace move requires an existing RF1 volume` on a correct cluster-spec
+setup. That is not a fault, and the cure above does not apply: check the setup with `sw-block ops workspace show`
+(exit 0).
 
 **Fix:** set `--lifecycle-store` and `--workspace-rpc` on blockmaster (see
-[standalone deployment](standalone-deployment.md#blockmaster-settings)) and restart it.
+[standalone deployment](standalone-deployment.md#blockmaster-settings)) and restart it. The shipped unit makes only
+/var/lib/sw-block-master writable, so a lifecycle store elsewhere (for example under /var/lib/sw-block) stops
+blockmaster with `read-only file system`.
 
 ## master.version
 

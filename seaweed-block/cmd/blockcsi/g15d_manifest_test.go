@@ -135,7 +135,6 @@ func TestG15d_K8sRunner_AppliesLauncherGeneratedManifest(t *testing.T) {
 		"kubectl -n \"$NAMESPACE\" delete pvc sw-block-dynamic-v1",
 		"wait for launcher manifest cleanup after DeleteVolume",
 		"delete generated blockvolume Deployment after manifest cleanup",
-		"wait for Kubernetes GC to delete PVC-owned blockvolume Deployment",
 		"iscsi-sessions.after-delete.txt",
 		"nvme-list-subsys.after-delete.json",
 		"PASS: dynamic PVC create/delete completed checksum write/read and cleanup",
@@ -445,7 +444,7 @@ func TestAlphaScripts_OwnerRefModeInjectsBothLauncherAndCSILookupFlags(t *testin
 				"SW_BLOCK_LAUNCHER_PVC_OWNER_REF",
 				"--launcher-pvc-owner-ref",
 				"--kubernetes-pvc-uid-lookup",
-				"BLOCKVOLUME_NAMESPACE=\"$NAMESPACE\"",
+				"Generated blockvolume Deployments live in the launcher namespace, PVC owner or not.",
 			} {
 				if !strings.Contains(body, want) {
 					t.Fatalf("%s missing %q", script, want)

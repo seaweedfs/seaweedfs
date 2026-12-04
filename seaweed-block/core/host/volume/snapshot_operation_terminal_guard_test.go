@@ -107,7 +107,7 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 						}
 					case "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused":
 						code, ok := call.Args[4].(*ast.BasicLit)
-						if !ok || code.Value != `"snapshot_exists"` || execution == token.NoPos || call.Pos() >= execution {
+						if !ok || (code.Value != `"snapshot_exists"` && code.Value != `"snapshot_limit"`) || execution == token.NoPos || call.Pos() >= execution {
 							t.Errorf("%s: refusal must precede provider execution and name the observed HEAD conflict", fset.Position(call.Pos()))
 						}
 					default:
@@ -128,8 +128,11 @@ func TestSnapshotOperationTerminalWriterEnumeration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, key := range []string{"core/frontend/chunkstore/catalog_snapshot_delete_intent.go:snapshotDeleteLogicalStep:succeeded", "core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded", "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused", "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused"} {
-		if seen[key] != 1 {
+	// The attempt refuses two HEAD-observed conflicts before execution: the
+	// name taken by another operation, and a HEAD already at the limit.
+	want := map[string]int{"core/frontend/chunkstore/catalog_snapshot_delete_intent.go:snapshotDeleteLogicalStep:succeeded": 1, "core/frontend/chunkstore/snapshot_operation_guard.go:SettleSnapshotOperationFromHead:succeeded": 1, "core/host/volume/chunk_control.go:snapshotOperationAttempt:refused": 2, "core/frontend/chunkstore/snapshot_delete_operation.go:refuseInitiallyAbsentDelete:refused": 1}
+	for key, n := range want {
+		if seen[key] != n {
 			t.Fatalf("terminal writer census changed: %s count=%d", key, seen[key])
 		}
 	}

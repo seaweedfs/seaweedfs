@@ -37,7 +37,7 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			if err != nil {
 				return err
 			}
-			guard.observe, guard.barrierAt = h.mw.renewal, h.mw.barrierTime
+			guard.observe, guard.barrierAt, guard.adoptLevel = h.mw.renewal, h.mw.barrierTime, h.adoptFormatLevel
 			if beforeInstall != nil {
 				beforeInstall()
 			}

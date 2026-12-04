@@ -45,13 +45,14 @@ type clusterImportProcess struct {
 	stop      func()
 }
 
-func startClusterImportCLI(t *testing.T, root, spec string) *clusterImportProcess {
+func startClusterImportCLI(t *testing.T, root, spec string, extra ...string) *clusterImportProcess {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("native daemon signal control")
 	}
 	tmp := t.TempDir()
 	args := []string{"--authority-store", filepath.Join(root, "authority"), "--lifecycle-store", filepath.Join(root, "lifecycle"), "--cluster-spec", spec, "--listen", "127.0.0.1:0", "--expected-slots-per-volume", "1", "--lifecycle-product-loop-interval", "5ms", "--t0-print-ready"}
+	args = append(args, extra...)
 	argsPath := filepath.Join(tmp, "args.json")
 	data, _ := json.Marshal(args)
 	if e := os.WriteFile(argsPath, data, 0600); e != nil {

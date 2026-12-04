@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -25,7 +26,7 @@ func TestPrecopyRoundLoopRetriesOnlyNamedErrors(t *testing.T) {
 			// Every round fails at capture admission: the first with the error
 			// under test, any later one with an error that is never retried.
 			calls := 0
-			l.cfg.CaptureAllowed = func() error {
+			l.cfg.CaptureAllowed = func(context.Context) error {
 				calls++
 				if calls == 1 {
 					return tc.first

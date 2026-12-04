@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 func TestMaintenanceCloseCancelsAndJoinsWithoutGuestLock(t *testing.T) {
@@ -126,7 +127,7 @@ func TestMaintenanceAuthorityLossCancelsHeldPass(t *testing.T) {
 	}
 }
 
-func TestMaintenancePassHasOneDeadline(t *testing.T) {
+func TestMaintenancePassHasOneNoProgressWindow(t *testing.T) {
 	entered := make(chan error, 1)
 	three := make(chan struct{})
 	var completed atomic.Int32
@@ -136,7 +137,7 @@ func TestMaintenancePassHasOneDeadline(t *testing.T) {
 		ChunkMaintenance: func(ctx context.Context, _ string) error {
 			<-ctx.Done()
 			select {
-			case entered <- ctx.Err():
+			case entered <- context.Cause(ctx):
 			default:
 			}
 			if completed.Add(1) == 3 {
@@ -175,7 +176,7 @@ func TestMaintenancePassHasOneDeadline(t *testing.T) {
 	}
 	select {
 	case err := <-entered:
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, durable.ErrMaintenanceNoProgress) {
 			t.Fatal(err)
 		}
 	default:
@@ -183,7 +184,7 @@ func TestMaintenancePassHasOneDeadline(t *testing.T) {
 	}
 }
 
-func TestCutDeadlineIncludesUploadWithBackgroundCaller(t *testing.T) {
+func TestCutSilenceWindowIncludesUploadWithBackgroundCaller(t *testing.T) {
 	fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
 	fixture.Blobs.PutHook = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	cfg := durable.ProviderConfig{
@@ -205,8 +206,8 @@ func TestCutDeadlineIncludesUploadWithBackgroundCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = p.CaptureVolume(context.Background(), "v1")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("whole cut did not expire: %v", err)
+	if !errors.Is(err, storage.ErrCutStalled) {
+		t.Fatalf("silent cut did not report its stalled window: %v", err)
 	}
 	h, found, err := fixture.Catalog.ReadHead(context.Background(), fixture.Ref)
 	// BeginSnap may advance HEAD's generation before the upload. The

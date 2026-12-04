@@ -40,8 +40,11 @@ jobs:
     # it is the merge gate, and the organization's shared GitHub-hosted queue held
     # it 30-55 minutes before it started. A PR from a fork never runs there.
     runs-on: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository)) && 'tp04-seaweed-block' || 'ubuntu-latest' }}
+    # unit: a PR touching core/storage and core/frontend/durable adds both packages to the
+    # default step (measured 32 min on the self-hosted runner) before the v3-tagged step
+    # (measured 7-8 min), so 40 min cancelled the job; 60 min is about 1.5x that sum.
     # process: 44 tests in 4 parallel shards of about 13 min each (55 min in sequence).
-    timeout-minutes: ${{ matrix.suite == 'unit' && 40 || 90 }}
+    timeout-minutes: ${{ matrix.suite == 'unit' && 60 || 90 }}
     env:
       # Pure-Go build: no package in the default build needs cgo, and the
       # hosted runner should not depend on a C toolchain being present.
@@ -140,6 +143,8 @@ jobs:
           set -euo pipefail
           bash .github/scripts/lab-tag-check.sh .
           bash .github/scripts/lab-tag-check-test.sh
+          python3 -I .github/scripts/release-binary-assets-test.py
+          python3 -I .github/scripts/pr-gate-base-test.py
           for tags in swblock_lab_bigvol swblock_v11_format swblock_lab_bigvol,swblock_v11_format; do
             go vet -tags "$tags" ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/ ./core/storage/
             bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -tags "$tags" -run 'Lab|Headroom|Revision|LegacyBound' ./core/geometry/ ./core/frontend/durable/ ./internal/buildinfo/
@@ -148,29 +153,30 @@ jobs:
 
       - name: Test default configuration
         if: matrix.suite == 'unit'
-        # The runner disk is shared, so the long, disk-heavy, timing-sensitive
-        # packages do not run here on main or on train PRs: every train runs the
-        # whole suite (both configurations) on a separate test VM before it
-        # merges, and main moves only by those trains. A PR runs the light set
-        # plus every heavy package its own diff touches.
+        # Preserve the existing scope: main/train omit the four heavy packages;
+        # ordinary PRs add each only when its direct package files are touched.
+        # Three subprocesses share this ONE runner: storage, durable plus touched
+        # master/authority, and the remaining selected packages at -p=4.
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
-          pkgs=$(go list ./... | grep -vE '/core/(storage|frontend/durable|host/master|authority)$')
+          python3 -I .github/scripts/unit-test-shards-test.py
+          python3 -I .github/scripts/run-unit-groups-test.py
+          plan="$RUNNER_TEMP/unit-groups"
+          mkdir -p "$plan"
+          go list ./... >"$plan/all.txt"
+          mod=$(go list -m)
+          # Main pushes need no changed-path list; a shallow initial push may
+          # have no parent. Ordinary PRs use the merge commit's base parent.
+          : >"$plan/changed.txt"
           if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
-            mod=$(go list -m)
-            changed=$(git diff --name-only HEAD^1 HEAD)
-            for p in core/storage core/frontend/durable core/host/master core/authority; do
-              if printf '%s\n' "$changed" | grep -qE "^$p/[^/]+$"; then
-                pkgs="$pkgs $mod/$p"
-              fi
-            done
+            git diff --name-only HEAD^1 HEAD >"$plan/changed.txt"
           fi
-          # 20m per package: core/storage alone took 602 s on tp04 on main
-          # (2026-11-22), past the old 10m, so any PR touching it failed.
-          bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -p=1 -short -count=1 -timeout 20m $pkgs
+          python3 -I .github/scripts/unit-test-shards.py "$mod" "$plan" "$EVENT" "$HEAD_REF" "$plan/changed.txt" <"$plan/all.txt"
+          python3 -I .github/scripts/run-unit-groups.py "$plan" "$CI_EVIDENCE_DIR" "$RUNNER_TEMP/unit-group-tmp" \
+            bash .github/scripts/record-go-test.sh
 
       - name: Format v3 tagged tests
         if: matrix.suite == 'unit'

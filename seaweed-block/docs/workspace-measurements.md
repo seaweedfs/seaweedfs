@@ -12,6 +12,16 @@ microVMs (4 vCPU, 4 GiB, guest kernel 6.1). The snapshot, fork and cut numbers
 come from a host-side proxy, described with their table. Each number is the
 median of 3 runs. They are measurements, not SLOs.
 
+**The README chart** draws from two of the runs below, both of pre-release
+builds:
+- **Its first four rows** (`npm ci`, `git clone`, untar 100,000 files, cold
+  `find` + `stat`) come from run `swbd0a-r5` (commit `f7a6305`, `walstore`), and
+  time the operation itself. With the guest's final `syncfs` included on both
+  sides, the first three are 11-23% slower than the local disk, and untar of
+  5,000 small files takes about 2.2 times as long.
+- **Its last two rows** (2,000 × create + write + `fsync`, and the guest `fsync`
+  median) come from the `walstore-chunk` run after the group-commit fix.
+
 **Workspace workloads, Seaweed Block disk vs a local file-backed disk** (run
 `swbd0a-r5`, 2026-11-15; a pre-release build, commit `f7a6305`, with
 `--durable-impl walstore`, the local engine that the released `walstore-chunk`
@@ -59,7 +69,10 @@ seconds, median of 3; its times change by less than 0.01 s with `syncfs`):
 
 **`fsync` after the group-commit fix** ([#173](https://github.com/seaweedfs/seaweed-block/pull/173);
 one bare-metal lab host; Firecracker guest; fio 4 KiB random write, one request
-at a time, `fsync` after every write, 60 s; median of 3 boots per setup):
+at a time, `fsync` after every write, 60 s; median of 3 boots per setup; a
+pre-release run of the `walstore-chunk` path, on the same host as the run above,
+whose build commit is not recorded, so these are not measurements of a tagged
+release):
 
 | Setup | `fsync` p50 | `fsync` p99 | Write IOPS | 2,000 × create + write + `fsync` |
 |---|---|---|---|---|

@@ -1,5 +1,7 @@
 package durable
 
+// CI qualification: run this package alongside the storage package tests.
+
 import (
 	"bytes"
 	"context"

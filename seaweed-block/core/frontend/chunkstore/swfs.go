@@ -111,93 +111,101 @@ func (c *SWFS) Close() error {
 
 // LookupEntry implements Filer.
 func (c *SWFS) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
-	resp, err := c.fc.LookupDirectoryEntry(ctx, &filerpb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-	if err != nil {
-		if st, ok := status.FromError(err); ok {
-			if st.Code() == codes.NotFound ||
-				(st.Code() == codes.Unknown && strings.Contains(st.Message(), filerNotFoundText)) {
-				return nil, ErrNotFound
+	return maintenanceCall(ctx, func(ctx context.Context) (*filerpb.Entry, error) {
+		resp, err := c.fc.LookupDirectoryEntry(ctx, &filerpb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if err != nil {
+			if st, ok := status.FromError(err); ok {
+				if st.Code() == codes.NotFound ||
+					(st.Code() == codes.Unknown && strings.Contains(st.Message(), filerNotFoundText)) {
+					return nil, ErrNotFound
+				}
 			}
+			return nil, fmt.Errorf("chunkstore: lookup %s/%s: %w", dir, name, err)
 		}
-		return nil, fmt.Errorf("chunkstore: lookup %s/%s: %w", dir, name, err)
-	}
-	if resp.GetEntry() == nil {
-		return nil, ErrNotFound
-	}
-	return resp.Entry, nil
+		if resp.GetEntry() == nil {
+			return nil, ErrNotFound
+		}
+		return resp.Entry, nil
+	})
 }
 
 // CreateEntry implements Filer. A failed o_excl or condition is reported by
 // the filer in CreateEntryResponse.ErrorCode with a nil gRPC error.
 func (c *SWFS) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oExcl bool) error {
-	resp, err := c.fc.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: dir, Entry: e, OExcl: oExcl})
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return fmt.Errorf("%w: create %s/%s: %v", ErrPrecondition, dir, e.GetName(), err)
+	return maintenanceError(ctx, func(ctx context.Context) error {
+		resp, err := c.fc.CreateEntry(ctx, &filerpb.CreateEntryRequest{Directory: dir, Entry: e, OExcl: oExcl})
+		if err != nil {
+			if status.Code(err) == codes.FailedPrecondition {
+				return fmt.Errorf("%w: create %s/%s: %v", ErrPrecondition, dir, e.GetName(), err)
+			}
+			return fmt.Errorf("chunkstore: create %s/%s: %w", dir, e.GetName(), err)
 		}
-		return fmt.Errorf("chunkstore: create %s/%s: %w", dir, e.GetName(), err)
-	}
-	switch resp.GetErrorCode() {
-	case filerpb.FilerError_OK:
-		if resp.GetError() != "" {
-			return fmt.Errorf("chunkstore: create %s/%s: %s", dir, e.GetName(), resp.GetError())
+		switch resp.GetErrorCode() {
+		case filerpb.FilerError_OK:
+			if resp.GetError() != "" {
+				return fmt.Errorf("chunkstore: create %s/%s: %s", dir, e.GetName(), resp.GetError())
+			}
+			return nil
+		case filerpb.FilerError_ENTRY_ALREADY_EXISTS:
+			return fmt.Errorf("%w: %s/%s", ErrExists, dir, e.GetName())
+		case filerpb.FilerError_PRECONDITION_FAILED:
+			return fmt.Errorf("%w: create %s/%s", ErrPrecondition, dir, e.GetName())
+		default:
+			return fmt.Errorf("chunkstore: create %s/%s: %s (%s)", dir, e.GetName(), resp.GetError(), resp.GetErrorCode())
 		}
-		return nil
-	case filerpb.FilerError_ENTRY_ALREADY_EXISTS:
-		return fmt.Errorf("%w: %s/%s", ErrExists, dir, e.GetName())
-	case filerpb.FilerError_PRECONDITION_FAILED:
-		return fmt.Errorf("%w: create %s/%s", ErrPrecondition, dir, e.GetName())
-	default:
-		return fmt.Errorf("chunkstore: create %s/%s: %s (%s)", dir, e.GetName(), resp.GetError(), resp.GetErrorCode())
-	}
+	})
 }
 
 // UpdateEntry implements Filer. A failed expected_extended comes back as gRPC
 // FailedPrecondition. Any other error is ambiguous (the write may or may not
 // have applied) and is returned unwrapped from the sentinels.
 func (c *SWFS) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
-	_, err := c.fc.UpdateEntry(ctx, &filerpb.UpdateEntryRequest{Directory: dir, Entry: e, ExpectedExtended: expected})
-	if err == nil {
-		return nil
-	}
-	switch status.Code(err) {
-	case codes.FailedPrecondition:
-		return fmt.Errorf("%w: update %s/%s: %v", ErrPrecondition, dir, e.GetName(), err)
-	case codes.NotFound:
-		return fmt.Errorf("%w: update %s/%s", ErrNotFound, dir, e.GetName())
-	}
-	return fmt.Errorf("chunkstore: update %s/%s: %w", dir, e.GetName(), err)
+	return maintenanceError(ctx, func(ctx context.Context) error {
+		_, err := c.fc.UpdateEntry(ctx, &filerpb.UpdateEntryRequest{Directory: dir, Entry: e, ExpectedExtended: expected})
+		if err == nil {
+			return nil
+		}
+		switch status.Code(err) {
+		case codes.FailedPrecondition:
+			return fmt.Errorf("%w: update %s/%s: %v", ErrPrecondition, dir, e.GetName(), err)
+		case codes.NotFound:
+			return fmt.Errorf("%w: update %s/%s", ErrNotFound, dir, e.GetName())
+		}
+		return fmt.Errorf("chunkstore: update %s/%s: %w", dir, e.GetName(), err)
+	})
 }
 
 // ListEntries implements Filer: one ListEntries stream of at most limit
 // entries. The filer's not-found styles (gRPC NotFound, or its raw sentinel
 // crossing as Unknown) mean an empty listing; any other error fails it.
 func (c *SWFS) ListEntries(ctx context.Context, dir, prefix, startAfter string, limit uint32) ([]*filerpb.Entry, error) {
-	stream, err := c.fc.ListEntries(ctx, &filerpb.ListEntriesRequest{
-		Directory: dir, Prefix: prefix, StartFromFileName: startAfter, InclusiveStartFrom: false, Limit: limit,
-	})
-	if err != nil {
-		if isFilerNotFound(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("chunkstore: list %s: %w", dir, err)
-	}
-	var out []*filerpb.Entry
-	for {
-		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return out, nil
-		}
+	return maintenanceCall(ctx, func(ctx context.Context) ([]*filerpb.Entry, error) {
+		stream, err := c.fc.ListEntries(ctx, &filerpb.ListEntriesRequest{
+			Directory: dir, Prefix: prefix, StartFromFileName: startAfter, InclusiveStartFrom: false, Limit: limit,
+		})
 		if err != nil {
-			if isFilerNotFound(err) && len(out) == 0 {
+			if isFilerNotFound(err) {
 				return nil, nil
 			}
 			return nil, fmt.Errorf("chunkstore: list %s: %w", dir, err)
 		}
-		if resp.GetEntry() != nil {
-			out = append(out, resp.Entry)
+		var out []*filerpb.Entry
+		for {
+			resp, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				return out, nil
+			}
+			if err != nil {
+				if isFilerNotFound(err) && len(out) == 0 {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("chunkstore: list %s: %w", dir, err)
+			}
+			if resp.GetEntry() != nil {
+				out = append(out, resp.Entry)
+			}
 		}
-	}
+	})
 }
 
 // DeleteEntry implements Filer. The filer reclaims the file's chunks; the
@@ -206,19 +214,21 @@ func (c *SWFS) ListEntries(ctx context.Context, dir, prefix, startAfter string, 
 // FailedPrecondition; other failures are a gRPC error or the response's
 // Error string, and are returned unwrapped from the sentinels.
 func (c *SWFS) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
-	resp, err := c.fc.DeleteEntry(ctx, &filerpb.DeleteEntryRequest{
-		Directory: dir, Name: name, IsDeleteData: true, IsRecursive: false, ExpectedExtended: expected,
-	})
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return fmt.Errorf("%w: delete %s/%s: %v", ErrPrecondition, dir, name, err)
+	return maintenanceError(ctx, func(ctx context.Context) error {
+		resp, err := c.fc.DeleteEntry(ctx, &filerpb.DeleteEntryRequest{
+			Directory: dir, Name: name, IsDeleteData: true, IsRecursive: false, ExpectedExtended: expected,
+		})
+		if err != nil {
+			if status.Code(err) == codes.FailedPrecondition {
+				return fmt.Errorf("%w: delete %s/%s: %v", ErrPrecondition, dir, name, err)
+			}
+			return fmt.Errorf("chunkstore: delete %s/%s: %w", dir, name, err)
 		}
-		return fmt.Errorf("chunkstore: delete %s/%s: %w", dir, name, err)
-	}
-	if resp.GetError() != "" {
-		return fmt.Errorf("chunkstore: delete %s/%s: %s", dir, name, resp.GetError())
-	}
-	return nil
+		if resp.GetError() != "" {
+			return fmt.Errorf("chunkstore: delete %s/%s: %s", dir, name, resp.GetError())
+		}
+		return nil
+	})
 }
 
 func isFilerNotFound(err error) bool {
@@ -246,26 +256,28 @@ func assignErr(prefix string, err error) error {
 // auto-compress only fires for types it is sure about; octet-stream is
 // cleared to "" first, storage/needle/needle_parse_upload.go:116-119).
 func (c *SWFS) Put(ctx context.Context, data []byte) (string, error) {
-	ar, err := c.fc.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
-		Count:            1,
-		Collection:       c.cfg.Collection,
-		Replication:      c.cfg.Replication,
-		Path:             c.cfg.AssignPath,
-		ExpectedDataSize: uint64(len(data)),
+	return maintenanceMutation(ctx, func(ctx context.Context) (string, error) {
+		ar, err := c.fc.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
+			Count:            1,
+			Collection:       c.cfg.Collection,
+			Replication:      c.cfg.Replication,
+			Path:             c.cfg.AssignPath,
+			ExpectedDataSize: uint64(len(data)),
+		})
+		if err != nil {
+			return "", assignErr("chunkstore: assign", err)
+		}
+		if ar.GetError() != "" {
+			return "", assignErr("chunkstore: assign", errors.New(ar.GetError()))
+		}
+		if ar.GetFileId() == "" || ar.GetLocation().GetUrl() == "" {
+			return "", fmt.Errorf("chunkstore: assign returned no fid/location")
+		}
+		if err := c.upload(ctx, ar.Location.Url, ar.FileId, ar.GetAuth(), ar.GetFsync(), data); err != nil {
+			return "", err
+		}
+		return ar.FileId, nil
 	})
-	if err != nil {
-		return "", assignErr("chunkstore: assign", err)
-	}
-	if ar.GetError() != "" {
-		return "", assignErr("chunkstore: assign", errors.New(ar.GetError()))
-	}
-	if ar.GetFileId() == "" || ar.GetLocation().GetUrl() == "" {
-		return "", fmt.Errorf("chunkstore: assign returned no fid/location")
-	}
-	if err := c.upload(ctx, ar.Location.Url, ar.FileId, ar.GetAuth(), ar.GetFsync(), data); err != nil {
-		return "", err
-	}
-	return ar.FileId, nil
 }
 
 // Get implements Blobs: resolve the fid's volume through the filer, then GET
@@ -274,36 +286,38 @@ func (c *SWFS) Put(ctx context.Context, data []byte) (string, error) {
 // answers 404: cached locations can be stale after a volume moves, so their
 // 404s are followed by one fresh lookup.
 func (c *SWFS) Get(ctx context.Context, fid string) ([]byte, error) {
-	vid, _, ok := strings.Cut(fid, ",")
-	if !ok {
-		return nil, fmt.Errorf("chunkstore: bad fid %q", fid)
-	}
-	urls, cached, err := c.lookupVolume(ctx, vid)
-	if err != nil {
-		return nil, err
-	}
-	b, allNotFound, lastErr := c.getFromAll(ctx, urls, fid)
-	if lastErr == nil {
-		return b, nil
-	}
-	c.mu.Lock()
-	delete(c.vidCache, vid)
-	c.mu.Unlock()
-	if allNotFound && cached {
-		if urls, _, err = c.lookupVolume(ctx, vid); err != nil {
+	return maintenanceCall(ctx, func(ctx context.Context) ([]byte, error) {
+		vid, _, ok := strings.Cut(fid, ",")
+		if !ok {
+			return nil, fmt.Errorf("chunkstore: bad fid %q", fid)
+		}
+		urls, cached, err := c.lookupVolume(ctx, vid)
+		if err != nil {
 			return nil, err
 		}
-		if b, allNotFound, lastErr = c.getFromAll(ctx, urls, fid); lastErr == nil {
+		b, allNotFound, lastErr := c.getFromAll(ctx, urls, fid)
+		if lastErr == nil {
 			return b, nil
 		}
 		c.mu.Lock()
 		delete(c.vidCache, vid)
 		c.mu.Unlock()
-	}
-	if allNotFound {
-		lastErr = &blobNotFoundError{lastErr}
-	}
-	return nil, fmt.Errorf("chunkstore: read %s: %w", fid, lastErr)
+		if allNotFound && cached {
+			if urls, _, err = c.lookupVolume(ctx, vid); err != nil {
+				return nil, err
+			}
+			if b, allNotFound, lastErr = c.getFromAll(ctx, urls, fid); lastErr == nil {
+				return b, nil
+			}
+			c.mu.Lock()
+			delete(c.vidCache, vid)
+			c.mu.Unlock()
+		}
+		if allNotFound {
+			lastErr = &blobNotFoundError{lastErr}
+		}
+		return nil, fmt.Errorf("chunkstore: read %s: %w", fid, lastErr)
+	})
 }
 
 // getFromAll tries each location in turn. On failure lastErr is the last
@@ -400,32 +414,34 @@ var ErrBlobDeleteRejected = errors.New("chunkstore: blob DELETE rejected")
 // and retries later; no response body is used to infer success.
 // SeaweedFS writeDeleteResult returns 202 after ReplicatedDelete completes.
 func (c *SWFS) DeleteBlob(ctx context.Context, fid string) error {
-	vid, needle, ok := strings.Cut(fid, ",")
-	if !ok || vid == "" || needle == "" || strings.ContainsAny(fid, "/\\?#% \r\n") {
-		return fmt.Errorf("chunkstore: bad deletion fid %q", fid)
-	}
-	urls, _, err := c.lookupVolume(ctx, vid)
-	if err != nil {
-		return err
-	}
-	for _, host := range urls {
-		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+host+"/"+fid, nil)
+	return maintenanceError(ctx, func(ctx context.Context) error {
+		vid, needle, ok := strings.Cut(fid, ",")
+		if !ok || vid == "" || needle == "" || strings.ContainsAny(fid, "/\\?#% \r\n") {
+			return fmt.Errorf("chunkstore: bad deletion fid %q", fid)
+		}
+		urls, _, err := c.lookupVolume(ctx, vid)
 		if err != nil {
 			return err
 		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return err
+		for _, host := range urls {
+			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+host+"/"+fid, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := c.http.Do(req)
+			if err != nil {
+				return err
+			}
+			// Drain before close so the connection is reused.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusBadRequest {
+				return fmt.Errorf("%w: delete %s: http %d", ErrBlobDeleteRejected, fid, resp.StatusCode)
+			}
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+				return fmt.Errorf("chunkstore: delete %s: http %d", fid, resp.StatusCode)
+			}
 		}
-		// Drain before close so the connection is reused.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusBadRequest {
-			return fmt.Errorf("%w: delete %s: http %d", ErrBlobDeleteRejected, fid, resp.StatusCode)
-		}
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-			return fmt.Errorf("chunkstore: delete %s: http %d", fid, resp.StatusCode)
-		}
-	}
-	return nil
+		return nil
+	})
 }

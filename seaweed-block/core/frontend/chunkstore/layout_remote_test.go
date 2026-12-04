@@ -429,8 +429,12 @@ func TestLayoutRemote_AnAbandonedNamedCutDropsItsName(t *testing.T) {
 	r.st = fail
 	writeSync(t, s, map[uint32][]byte{5: block(5)})
 	r.SetSnapshot("weekly", layout.SnapshotMeta{CreatedNs: 1}, 0)
-	if _, err := l.Capture(ctx); err == nil {
-		t.Fatal("a cut whose upload failed committed")
+	// A persistent upload failure now retries until the silence window.
+	// Exercise that path without spending the production five-minute window.
+	failed, cancel := storage.WithCutProgressWindow(ctx, time.Second)
+	defer cancel()
+	if _, err := l.Capture(failed); !errors.Is(err, storage.ErrCutStalled) || !strings.Contains(err.Error(), "volume server unreachable") {
+		t.Fatalf("failed upload: %v; want its cause and cut_stalled", err)
 	}
 	// The failed cut keeps its session for the retry; the snapshot request
 	// that failed withdraws its name (SnapshotVolume does), so the retry

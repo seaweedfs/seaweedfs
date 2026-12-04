@@ -77,19 +77,29 @@ func (env *handoffEnv) deletePastPrintedHorizon(t *testing.T, volume, request st
 
 // deleteLeaseHorizon accepts only the documented typed CLI refusal, never
 // a matching stderr fragment or a successful exit with an error-shaped body.
+// A signal stop does not retire the master lease: step 4 still returns the
+// Reserve refusal still requires keeping the holder stopped (exit 1); after
+// reservation commits, the final horizon refusal is temporary (exit 75).
 func deleteLeaseHorizon(out string, code int) (time.Time, error) {
 	var body struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		Retryable bool   `json:"retryable"`
 	}
-	if code != 1 {
-		return time.Time{}, fmt.Errorf("exit %d is not refusal", code)
+	if code != 75 && code != 1 {
+		return time.Time{}, fmt.Errorf("exit %d is not temporary refusal", code)
 	}
 	if err := json.Unmarshal([]byte(out), &body); err != nil {
 		return time.Time{}, err
 	}
 	if body.Code != "not_admitted" {
 		return time.Time{}, fmt.Errorf("code %q is not not_admitted", body.Code)
+	}
+	if code == 75 && !body.Retryable {
+		return time.Time{}, fmt.Errorf("final lease refusal is not retryable")
+	}
+	if code == 1 && (body.Retryable || !strings.HasPrefix(body.Message, "stop the volume first: ")) {
+		return time.Time{}, fmt.Errorf("Reserve refusal must require stopping the volume first")
 	}
 	_, rest, ok := strings.Cut(body.Message, "live until ")
 	if !ok {
@@ -105,20 +115,26 @@ func deleteLeaseHorizon(out string, code int) (time.Time, error) {
 // The CLI error body, rather than a substring in combined output, is the
 // authority for retry timing. Every refusal class stays distinguishable.
 func TestDeleteLeaseHorizonRequiresTypedRefusal(t *testing.T) {
-	const valid = `{"code":"not_admitted","message":"workspace delete: live until 2026-11-26T13:00:00.125Z: lease expiry plus clock-skew margin has not elapsed"}`
+	const valid = `{"code":"not_admitted","retryable":true,"message":"workspace delete: live until 2026-11-26T13:00:00.125Z: lease expiry plus clock-skew margin has not elapsed"}`
 	for _, tc := range []struct {
 		name, out string
 		code      int
 		ok        bool
 	}{
-		{"typed horizon", valid, 1, true},
+		{"typed retryable horizon", valid, 75, true},
+		{"Reserve horizon after holder already stopped", strings.Replace(strings.Replace(valid, `"retryable":true`, `"retryable":false`, 1), `"message":"`, `"message":"stop the volume first: `, 1), 1, true},
+		{"Reserve without stop cure", strings.Replace(valid, `"retryable":true`, `"retryable":false`, 1), 1, false},
+		{"old refusal exit", valid, 1, false},
+		{"non-retryable refusal", strings.Replace(valid, `"retryable":true`, `"retryable":false`, 1), 75, false},
+		{"missing retryable", strings.Replace(valid, `"retryable":true,`, "", 1), 75, false},
+		{"wrong typed code", strings.Replace(valid, "not_admitted", "remote_unavailable", 1), 75, false},
 		{"successful exit cannot refuse", valid, 0, false},
 		{"usage failure", valid, 2, false},
-		{"plain stderr is not evidence", "not_admitted: live until 2026-11-26T13:00:00.125Z", 1, false},
+		{"plain stderr is not evidence", "not_admitted: live until 2026-11-26T13:00:00.125Z", 75, false},
 		{"dependent refusal", `{"code":"snapshot_has_dependents","message":"snapshot s1"}`, 1, false},
-		{"uncertain lease", `{"code":"not_admitted","message":"restart required"}`, 1, false},
-		{"missing time", `{"code":"not_admitted","message":"live until "}`, 1, false},
-		{"invalid time", `{"code":"not_admitted","message":"live until tomorrow: refused"}`, 1, false},
+		{"uncertain lease", `{"code":"not_admitted","retryable":true,"message":"restart required"}`, 75, false},
+		{"missing time", `{"code":"not_admitted","retryable":true,"message":"live until "}`, 75, false},
+		{"invalid time", `{"code":"not_admitted","retryable":true,"message":"live until tomorrow: refused"}`, 75, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			until, err := deleteLeaseHorizon(tc.out, tc.code)
@@ -195,10 +211,11 @@ func TestProcedureDeleteAVolume(t *testing.T) {
 	state0, n0 := env.headShown(t)
 	out, errOut, code := env.deletePastPrintedHorizon(t, "v1", "del-v1", true)
 	var refusal struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		Retryable bool   `json:"retryable"`
 	}
-	if err := json.Unmarshal([]byte(out), &refusal); err != nil || code != 1 || refusal.Code != "snapshot_has_dependents" || !strings.Contains(refusal.Message, `snapshot "s1"`) {
+	if err := json.Unmarshal([]byte(out), &refusal); err != nil || code != 1 || refusal.Retryable || refusal.Code != "snapshot_has_dependents" || !strings.Contains(refusal.Message, `snapshot "s1"`) {
 		t.Fatalf("volume-delete with a dependent: exit %d %s %s; want typed snapshot_has_dependents naming s1", code, out, errOut)
 	}
 	if state, n := env.headShown(t); state != "detached" || state != state0 || n != n0 || n == 0 {

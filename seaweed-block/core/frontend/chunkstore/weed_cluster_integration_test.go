@@ -8,58 +8,16 @@ package chunkstore
 
 import (
 	"context"
-	"fmt"
-	"math/rand"
-	"net"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 )
 
 type weedCluster struct {
-	master, filerHTTP, filerGRPC string
-	dir                          string
-	weed                         string
-}
-
-func freePortPair(t *testing.T, used map[int]bool) int {
-	t.Helper()
-	for i := 0; i < 200; i++ {
-		p := 20000 + rand.Intn(20000)
-		if used[p] || used[p+10000] {
-			continue
-		}
-		ok := true
-		for _, q := range []int{p, p + 10000} {
-			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", q))
-			if err != nil {
-				ok = false
-				break
-			}
-			l.Close()
-		}
-		if ok {
-			used[p], used[p+10000] = true, true
-			return p
-		}
-	}
-	t.Fatal("no free port pair")
-	return 0
-}
-
-func waitTCP(t *testing.T, addr string, d time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
-			c.Close()
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatalf("%s not listening after %v", addr, d)
+	*weedtest.Cluster
+	filerGRPC string
 }
 
 func startWeed(t *testing.T) *weedCluster {
@@ -76,79 +34,30 @@ func startWeedWith(t *testing.T, security string) *weedCluster {
 
 // startWeedSized starts the cluster with the master's volume size limit
 // (MB) and the volume server's volume count (-max): the store holds at most
-// max x sizeMB.
+// max x sizeMB. A start that fails (a server cannot bind a port another
+// process took) is started again on fresh ports.
 func startWeedSized(t *testing.T, security string, sizeMB, max int) *weedCluster {
 	t.Helper()
 	weed := os.Getenv("CHUNKSTORE_WEED")
 	if weed == "" {
 		t.Skip("CHUNKSTORE_WEED not set")
 	}
-	dir := t.TempDir()
-	used := map[int]bool{}
-	mp, vp, fp := freePortPair(t, used), freePortPair(t, used), freePortPair(t, used)
-	c := &weedCluster{
-		master:    fmt.Sprintf("127.0.0.1:%d", mp),
-		filerHTTP: fmt.Sprintf("127.0.0.1:%d", fp),
-		filerGRPC: fmt.Sprintf("127.0.0.1:%d", fp+10000),
-		dir:       dir,
-		weed:      weed,
-	}
-	run := func(name string, args ...string) {
-		logf, err := os.Create(filepath.Join(dir, name+".log"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(weed, args...)
-		cmd.Stdout, cmd.Stderr = logf, logf
-		cmd.Dir = dir
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start %s: %v", name, err)
-		}
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-			logf.Close()
-			if t.Failed() {
-				b, _ := os.ReadFile(logf.Name())
-				if len(b) > 4000 {
-					b = b[len(b)-4000:]
-				}
-				t.Logf("---- %s log tail ----\n%s", name, b)
+	c := weedtest.Start(t, weed, t.TempDir(), weedtest.Options{
+		SizeMB: sizeMB, Max: max, Security: security,
+		// Ready once an assign succeeds (volume registered, volumes growable).
+		Ready: func(filerGRPC string) error {
+			cl, err := DialSWFS(SWFSConfig{FilerGRPC: filerGRPC, Collection: "swblock", AssignPath: "/swblock/vols/probe"})
+			if err != nil {
+				return err
 			}
-		})
-	}
-	for _, d := range []string{"m", "v", "f"} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if security != "" {
-		if err := os.WriteFile(filepath.Join(dir, "security.toml"), []byte(security), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	run("master", "master", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), fmt.Sprintf("-volumeSizeLimitMB=%d", sizeMB), "-defaultReplication=000")
-	waitTCP(t, c.master, 20*time.Second)
-	run("volume", "volume", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, fmt.Sprintf("-max=%d", max))
-	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+c.master, "-defaultStoreDir="+filepath.Join(dir, "f"))
-	waitTCP(t, c.filerGRPC, 30*time.Second)
-
-	// Wait until an assign succeeds (volume registered, volumes growable).
-	cl := c.client(t, "/swblock/vols/probe")
-	deadline := time.Now().Add(60 * time.Second)
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := cl.Put(ctx, []byte("probe"))
-		cancel()
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("cluster never accepted a write: %v", err)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	return c
+			defer cl.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = cl.Put(ctx, []byte("probe"))
+			return err
+		},
+	})
+	return &weedCluster{Cluster: c, filerGRPC: c.FilerGRPC}
 }
 
 func (c *weedCluster) client(t *testing.T, assignPath string) *SWFS {

@@ -35,6 +35,19 @@ class ModelTraceTests(unittest.TestCase):
     def test_unmapped_files_keep_existing_policy(self):
         self.assertEqual(checker.check("existing prose", ["docs/a.md", "core/a.go.bak"], self.mapping), [])
 
+    def test_line_only_rebase_keeps_committed_mapping_and_obligations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "a.go"
+            mapping = Path(tmp) / "model-code-trace.tsv"
+            mapping.write_text("core/a.go\tEngineAdapter.Begin\n", encoding="utf-8")
+            committed = mapping.read_bytes()
+            for padding in ("", "// unrelated rebase\n\n\n"):
+                source.write_text(padding + "package a\nfunc begin() {}\n", encoding="utf-8")
+                actual = checker.read_mapping(mapping)
+                self.assertEqual(checker.check("EngineAdapter.Begin", ["core/a.go"], actual), [])
+                self.assertEqual(len(checker.check("Other.Begin", ["core/a.go"], actual)), 1)
+                self.assertEqual(mapping.read_bytes(), committed)
+
     def test_repository_map_covers_claimed_head_create(self):
         mapping = checker.read_mapping(SCRIPT.parent.parent / "model-code-trace.tsv")
         paths = ["core/frontend/chunkstore/layout/create.go"]
@@ -71,6 +84,58 @@ class ModelTraceTests(unittest.TestCase):
                     mapping.write_text(content, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         checker.read_mapping(mapping)
+
+    def test_mapping_requires_sorted_unique_rows_after_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "map.tsv"
+            a = "core/a.go\tEngineAdapter.Begin\n"
+            b = "core/b.go\tMoveAdmission.Revoke\n"
+            for content in (b + a, a + a):
+                with self.subTest(content=content):
+                    mapping.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "sorted and unique"):
+                        checker.read_mapping(mapping)
+            mapping.write_text(a + b, encoding="utf-8")
+            self.assertEqual(set(checker.read_mapping(mapping)), {"core/a.go", "core/b.go"})
+
+    def test_model_trace_deletion_and_adjacent_addition_require_resolution(self):
+        attributes = (SCRIPT.parent.parent.parent / ".gitattributes").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args, check=True):
+                return subprocess.run(["git", *args], cwd=root, capture_output=True,
+                                      check=check, text=True, timeout=15)
+            git("init", "-b", "base")
+            git("config", "user.name", "Example")
+            git("config", "user.email", "example@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            (root / ".gitattributes").write_text(attributes, encoding="utf-8")
+            mapping = root / ".github" / "model-code-trace.tsv"
+            mapping.parent.mkdir()
+            a = "core/a.go\tEngineAdapter.Begin\n"
+            removed = "core/b.go\tMoveAdmission.Revoke\n"
+            added = "core/b.go\tVolumeCreate.Claim\n"
+            c = "core/c.go\tVolumeCreate.Claim\n"
+            mapping.write_text(a + removed + c, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "base")
+            git("switch", "-c", "remove")
+            mapping.write_text(a + c, encoding="utf-8")
+            git("commit", "-am", "remove obsolete binding")
+            git("switch", "-c", "add", "base")
+            mapping.write_text(a + removed + added + c, encoding="utf-8")
+            git("commit", "-am", "add adjacent binding")
+            git("switch", "remove")
+            merged = git("merge", "--no-edit", "add", check=False)
+            self.assertEqual(merged.returncode, 1, merged.stdout + merged.stderr)
+            self.assertIn("<<<<<<<", mapping.read_text(encoding="utf-8"))
+            # Resolve deliberately: keep the new binding, preserve the deletion.
+            mapping.write_text(a + added + c, encoding="utf-8")
+            self.assertNotIn(removed, mapping.read_text(encoding="utf-8"))
+            self.assertEqual(checker.read_mapping(mapping)["core/b.go"], {"VolumeCreate.Claim"})
+        attr = subprocess.run(["git", "check-attr", "merge", "--", ".github/model-code-trace.tsv"],
+                              cwd=SCRIPT.parent.parent.parent, capture_output=True, check=True, text=True, timeout=15)
+        self.assertEqual(attr.stdout.strip(), ".github/model-code-trace.tsv: merge: unspecified")
 
 
 if __name__ == "__main__":

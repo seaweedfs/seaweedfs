@@ -107,7 +107,7 @@ func TestOpsChunkRestoreUsesOnlyMasterCreate(t *testing.T) {
 		return nil, status.Error(codes.Unavailable, "filer unreachable")
 	}
 	var out, errs bytes.Buffer
-	if code := run(args, &out, &errs); code != chunkExitFailed || !strings.Contains(out.String(), `"retryable":true`) || !strings.Contains(out.String(), codeUnavailableCLI) {
+	if code := run(args, &out, &errs); code != 75 || !strings.Contains(out.String(), `"retryable":true`) || !strings.Contains(out.String(), codeUnavailableCLI) {
 		t.Fatalf("uncertain restore must be retryable: code=%d out=%q err=%q", code, out.String(), errs.String())
 	}
 }
@@ -138,8 +138,9 @@ func TestOpsChunk_StartCheckIsBoundedByTheTimeout(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("%s: a stalled start check held the command past its 200ms --timeout", name)
 		}
-		if code == 0 || !strings.Contains(out.String(), "remote_unavailable") || !strings.Contains(out.String(), `"retryable":true`) {
-			t.Errorf("%s: exit %d, out %q; want a retryable remote_unavailable refusal", name, code, out.String())
+		answer := chunkErrorOut(t, out.String())
+		if code != chunkExitFailed || answer.Code != chunkstore.CodeDeadlineExceeded || !answer.Retryable {
+			t.Errorf("%s: exit %d, out %q; want a retryable deadline_exceeded refusal for the caller's timeout", name, code, out.String())
 		}
 	}
 }

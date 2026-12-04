@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -191,6 +192,9 @@ func renderChartErr(t *testing.T, root, tpl string, vals map[string]any) (string
 		},
 		"trimSuffix": func(suf, s string) string { return strings.TrimSuffix(s, suf) },
 		"replace":    func(old, new, s string) string { return strings.ReplaceAll(s, old, new) },
+		"clean":      path.Clean,
+		"base":       path.Base,
+		"dir":        path.Dir,
 		"int":        func(v any) int { i, _ := strconv.Atoi(helmString(v)); return i },
 		"fail":       func(msg string) (string, error) { return "", errors.New(msg) },
 		"toYaml": func(v any) string {

@@ -175,7 +175,7 @@ func TestLayoutRemote_AdmissionRefusalKeepsTheSessionSoTheRetryConverges(t *test
 	r := &countingRemote{LayoutRemote: lr}
 	refuse := true
 	l, err := storage.AttachChunkLayer(s, r, storage.ChunkLayerConfig{ChunkBlocks: lrChunkBlocks, Epoch: lh.me.Epoch, Holder: lh.me.Holder, FreshFromHead: true,
-		CaptureAllowed: func() error {
+		CaptureAllowed: func(context.Context) error {
 			if refuse && r.uploads() > 0 { // refused after the uploads, before the commit
 				return errors.New("demoted")
 			}

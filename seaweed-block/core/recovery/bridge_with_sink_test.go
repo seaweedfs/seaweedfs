@@ -290,6 +290,14 @@ func TestPrimaryBridge_StartRebuildSession_StillUsesBridgingSink(t *testing.T) {
 	primary := storage.NewBlockStore(4, 4096)
 	coord := NewPeerShipCoordinator()
 	bridge := NewPrimaryBridge(primary, coord, nil, nil)
+	t.Cleanup(func() {
+		bridge.Stop()
+		select {
+		case <-bridge.stopDone:
+		case <-time.After(5 * time.Second):
+			t.Error("bridging sender did not exit before fixture teardown")
+		}
+	})
 
 	prim, replicaEnd := net.Pipe()
 	defer prim.Close()

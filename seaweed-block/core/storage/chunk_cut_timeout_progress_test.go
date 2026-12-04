@@ -14,6 +14,27 @@ import (
 // oneTiBChunks is the chunk count of a 1 TiB volume with 4 MiB chunks.
 const oneTiBChunks = 262144
 
+func TestCutWindowErrorPreservesCallerDeadlineAfterWorkerCancellation(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	// A COW abort can cancel and join an upload before the parent's abort
+	// callback records its deadline. The parent's completed cause is decisive.
+	workerErr := errors.Join(errChunkRemoteUnavailable, context.Canceled)
+	err := CutWindowError(ctx, workerErr)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errChunkRemoteUnavailable) {
+		t.Fatalf("joined upload lost caller deadline: %v", err)
+	}
+	for _, terminal := range []error{errChunkCASOutcomeUnknown, errChunkLayerFenced} {
+		original := errors.Join(terminal, context.Canceled)
+		if got := CutWindowError(ctx, original); got != original {
+			t.Fatalf("terminal publication outcome changed: %v", got)
+		}
+	}
+	if CutWindowError(ctx, nil) != nil {
+		t.Fatal("completed work became a deadline failure")
+	}
+}
+
 // expiringRemote counts every PUT. Once a given number of PUTs completed it
 // ends the attempt: with expire set it cancels the attempt's context; in any
 // case every later PUT waits for the attempt's context to end (its deadline

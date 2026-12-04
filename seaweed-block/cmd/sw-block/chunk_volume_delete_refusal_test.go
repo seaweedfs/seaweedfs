@@ -48,7 +48,8 @@ func TestOpsChunkVolumeDeleteRefusalSaysNothingWasPersisted(t *testing.T) {
 	code, out, stderr := runChunk(cliArgs("volume-delete", volArgs("volume", v), []string{"--master", h.Addr(), "--request-id", "live-lease"})...)
 	body := chunkErrorOut(t, out)
 	t.Logf("exit %d answer %+v", code, body)
-	if code != chunkExitFailed || body.Code != "not_admitted" ||
+	if code != 1 || body.Code != "not_admitted" || body.Retryable ||
+		!strings.Contains(body.Message, "stop the volume first") ||
 		!strings.Contains(body.Message, "deletion refused before persistence") {
 		t.Fatalf("volume-delete with a live lease: exit %d answer %+v stderr %s; want not_admitted saying it was refused before persistence", code, body, stderr)
 	}

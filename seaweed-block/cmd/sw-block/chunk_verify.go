@@ -114,6 +114,9 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
+		if chunkCanceled(err) || chunkTransportFailure(err) {
+			return verifyIncomplete(layout.VerifyResult{}, err, stdout, stderr)
+		}
 		return usage(err.Error())
 	}
 	defer closeFn()
@@ -156,7 +159,18 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 
 // errVerifyStalled is the cause of a verify pass ended by its no-progress
 // window: a transient failure, answered like a deadline.
-var errVerifyStalled = errors.New("verify: no object read completed within the --timeout no-progress window")
+type verifyStallError struct{}
+
+func (verifyStallError) Error() string {
+	return "verify: no object read completed within the --timeout no-progress window"
+}
+
+// During startup this is an internal window, not a caller deadline.
+func (verifyStallError) Is(target error) bool {
+	return target == chunkstore.ErrSingleFilerWindowExpired
+}
+
+var errVerifyStalled error = verifyStallError{}
 
 // verifyWatch is a pass's no-progress window. Renewal and expiry are decided
 // under one lock on the clock's (monotonic) time: whichever of a read's
@@ -277,10 +291,16 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 		Verify layout.VerifyResult `json:"verify"`
 	}{Verify: res}
 	body.Code, body.Message = codeInternalCLI, err.Error()
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) {
+	if chunkCanceled(err) {
+		body.Code, body.Message = codeCanceledCLI, "operation interrupted by its caller"
+	} else if chunkTransportFailure(err) {
+		body.Code, body.Retryable = codeUnavailableCLI, true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (errors.Is(err, errVerifyStalled) && !chunkTransportFailure(err)) {
 		body.Code, body.Retryable = chunkstore.CodeDeadlineExceeded, true
 	}
+	body.Message = chunkErrorAdvice(body.Code, body.Retryable, body.Message)
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
 	chunkResult("verify", body, nil, stdout, stderr)
-	return chunkExitFailed
+	return chunkErrorExit(chunkExitFailed, body.Code, body.Retryable)
 }

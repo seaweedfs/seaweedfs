@@ -112,6 +112,12 @@ func (c *BCatalog) ReadHeadObserved(ctx context.Context, v VolumeRef) (layout.He
 // DeleteSnapshot removes the named snapshot; refused while it has
 // dependents.
 func (c *BCatalog) DeleteSnapshot(ctx context.Context, v VolumeRef, name string) (layout.Head, error) {
+	done, err := c.acquirePublishers(ctx, v)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	defer done()
+
 	s, err := c.Store(v)
 	if err != nil {
 		return layout.Head{}, err
@@ -160,7 +166,7 @@ func (c *BCatalog) Restore(ctx context.Context, src VolumeRef, snapshot string, 
 	if !found {
 		return layout.Head{}, layout.ErrMissing
 	}
-	return layout.CreateTarget(ctx, ss, sr, snapshot, ts, layout.Volume{ID: target.ID, Name: target.Name, Format: layout.VolumeFormat, Geometry: source.Geometry}, copyRoot)
+	return layout.CreateTarget(ctx, c.publishingStore(src, ss), sr, snapshot, c.publishingStore(target, ts), layout.Volume{ID: target.ID, Name: target.Name, Format: layout.VolumeFormat, Geometry: source.Geometry}, copyRoot)
 }
 
 func (c *BCatalog) fetchVerified(ctx context.Context, s *LayoutStore, v VolumeRef, rel string, want layout.Hash) ([]byte, error) {
@@ -190,7 +196,7 @@ func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (la
 	if err != nil {
 		return layout.Head{}, err
 	}
-	return layout.OperatorReleaseDependent(ctx, ss, ts, tr, target.ID)
+	return layout.OperatorReleaseDependent(ctx, c.publishingStore(src, ss), c.publishingStore(target, ts), tr, target.ID)
 }
 
 // DeleteVolume deletes the volume in the kernel's order. The sources it is
@@ -223,10 +229,10 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 		if err != nil {
 			return nil, err
 		}
-		sources = append(sources, ss)
+		sources = append(sources, c.publishingStore(o, ss))
 	}
 	list := func(ctx context.Context) ([]string, error) { return c.listObjects(ctx, v) }
-	if err := layout.DeleteVolume(ctx, s, auth, v.ID, sources, s, list, progress...); err != nil {
+	if err := layout.DeleteVolume(ctx, c.publishingStore(v, s), auth, v.ID, sources, s, list, progress...); err != nil {
 		return skipped, err
 	}
 	return skipped, s.deleteSnapshotOperations(ctx)
@@ -283,7 +289,7 @@ func rootRefs(ctx context.Context, r *layout.Reader, rn layout.RootName) ([]layo
 	return out, err
 }
 
-// listObjects lists the volume's pool, segment and root entries.
+// listObjects lists the volume's pool, segment, root and immutable list entries.
 func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, error) {
 	dir := path.Join(c.base, v.Dir())
 	var out []string
@@ -300,7 +306,7 @@ func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, erro
 			out = append(out, path.Join(layout.PoolDir, b, n))
 		}
 	}
-	for _, sub := range []string{layout.SegDir, layout.RootDir} {
+	for _, sub := range []string{layout.SegDir, layout.RootDir, layout.ListDir} {
 		names, err := c.listAll(ctx, path.Join(dir, sub))
 		if err != nil {
 			return nil, err

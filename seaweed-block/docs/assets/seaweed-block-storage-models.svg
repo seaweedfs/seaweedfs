@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="640" viewBox="0 0 1080 640" role="img" aria-labelledby="title description">
+  <title id="title">Seaweed Block: local-speed execution, portable workspace state</title>
+  <desc id="description">Three ways to give an agent VM a disk. Local disk: all I/O stays on the host, so it is fast, but the state is tied to that host. Network block storage: I/O typically crosses the network to a remote volume, so the state outlives the host, but the network is in the I/O path. Seaweed Block: normal I/O to locally available data stays on the host's local disk, and changed chunks go to your SeaweedFS in the background, so it runs at near-local speed and the state outlives the host up to its last checkpoint. In SeaweedFS: incremental checkpoints of changed 4 MiB chunks, named snapshots with lazy restore, and planned moves fenced by epochs and leases.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#75928e"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#187b67"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2676a3"/>
+    </marker>
+    <!-- a disk: 56 wide, 48 tall, drawn at its top-left -->
+    <g id="disk" stroke-width="2">
+      <path d="M0 8v32c0 4.4 12.5 8 28 8s28-3.6 28-8V8"/>
+      <path d="M0 24c0 4.4 12.5 8 28 8s28-3.6 28-8" fill="none"/>
+      <ellipse cx="28" cy="8" rx="28" ry="8"/>
+    </g>
+    <path id="check" d="M0 7l5 5 10-11" fill="none" stroke="#187b67" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path id="cross" d="M1 1l11 11M12 1L1 12" fill="none" stroke="#b45309" stroke-width="2.6" stroke-linecap="round"/>
+  </defs>
+
+  <rect width="1080" height="640" rx="20" fill="#f5f9f8"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="40" y="43" fill="#0f766e" font-size="15" font-weight="700" letter-spacing="2">SEAWEED BLOCK</text>
+    <text x="40" y="86" fill="#163832" font-size="32" font-weight="700">Local-speed execution. Portable workspace state.</text>
+    <text x="40" y="118" fill="#48635e" font-size="18">Three ways to give an agent VM its disk</text>
+
+    <!-- 1. Local disk: fast, but the state stays on one host -->
+    <g>
+      <rect x="40" y="140" width="320" height="300" rx="14" fill="#fff" stroke="#cbded8"/>
+      <text x="62" y="176" fill="#163832" font-size="22" font-weight="700">Local disk</text>
+      <rect x="60" y="192" width="280" height="92" rx="10" fill="#f5f9f8" stroke="#cbded8" stroke-dasharray="5 4"/>
+      <text x="72" y="208" fill="#75928e" font-size="11" font-weight="700" letter-spacing="1.5">HOST</text>
+      <rect x="78" y="216" width="84" height="54" rx="8" fill="#eef6f3" stroke="#187b67" stroke-width="1.8"/>
+      <text x="120" y="238" text-anchor="middle" fill="#48635e" font-size="12">agent</text>
+      <text x="120" y="257" text-anchor="middle" fill="#163832" font-size="17" font-weight="700">VM</text>
+      <path d="M168 243H246" stroke="#75928e" stroke-width="2.2" marker-end="url(#arrow)"/>
+      <text x="207" y="236" text-anchor="middle" fill="#48635e" font-size="13">all I/O</text>
+      <use href="#disk" x="262" y="219" fill="#fff" stroke="#48635e"/>
+      <rect x="80" y="318" width="240" height="36" rx="18" fill="#fff" stroke="#cbded8" stroke-dasharray="5 4"/>
+      <text x="200" y="341" text-anchor="middle" fill="#75928e" font-size="15">nothing leaves the host</text>
+      <use href="#check" x="62" y="381"/>
+      <text x="88" y="393" fill="#305c50" font-size="17">Local speed</text>
+      <use href="#cross" x="63" y="410"/>
+      <text x="88" y="421" fill="#305c50" font-size="17">State tied to one host</text>
+    </g>
+
+    <!-- 2. Network block storage: state off the host, network on every I/O -->
+    <g>
+      <rect x="380" y="140" width="320" height="300" rx="14" fill="#fff" stroke="#cbded8"/>
+      <text x="402" y="176" fill="#163832" font-size="22" font-weight="700">Network block storage</text>
+      <rect x="400" y="192" width="280" height="92" rx="10" fill="#f5f9f8" stroke="#cbded8" stroke-dasharray="5 4"/>
+      <text x="412" y="208" fill="#75928e" font-size="11" font-weight="700" letter-spacing="1.5">HOST</text>
+      <rect x="498" y="216" width="84" height="54" rx="8" fill="#eef6f3" stroke="#187b67" stroke-width="1.8"/>
+      <text x="540" y="238" text-anchor="middle" fill="#48635e" font-size="12">agent</text>
+      <text x="540" y="257" text-anchor="middle" fill="#163832" font-size="17" font-weight="700">VM</text>
+      <path d="M540 272V312" stroke="#2676a3" stroke-width="2.6" marker-end="url(#arrowBlue)"/>
+      <text x="552" y="295" fill="#2676a3" font-size="13">I/O, typically</text>
+      <text x="552" y="310" fill="#2676a3" font-size="13">over the network</text>
+      <rect x="440" y="318" width="200" height="36" rx="18" fill="#fff" stroke="#2676a3" stroke-width="1.5"/>
+      <text x="540" y="341" text-anchor="middle" fill="#163832" font-size="15" font-weight="700">remote volume</text>
+      <use href="#cross" x="403" y="382"/>
+      <text x="428" y="393" fill="#305c50" font-size="17">Network in the I/O path</text>
+      <use href="#check" x="402" y="409"/>
+      <text x="428" y="421" fill="#305c50" font-size="17">State lives off the host</text>
+    </g>
+
+    <!-- 3. Seaweed Block: local execution, background persistence -->
+    <g>
+      <rect x="720" y="140" width="320" height="300" rx="14" fill="#e4f5ee" stroke="#187b67" stroke-width="1.5"/>
+      <text x="742" y="176" fill="#163832" font-size="22" font-weight="700">Seaweed Block</text>
+      <rect x="740" y="192" width="280" height="92" rx="10" fill="#fff" stroke="#9cc8b9" stroke-dasharray="5 4"/>
+      <text x="752" y="208" fill="#75928e" font-size="11" font-weight="700" letter-spacing="1.5">HOST</text>
+      <rect x="758" y="216" width="84" height="54" rx="8" fill="#eef6f3" stroke="#187b67" stroke-width="1.8"/>
+      <text x="800" y="238" text-anchor="middle" fill="#48635e" font-size="12">agent</text>
+      <text x="800" y="257" text-anchor="middle" fill="#163832" font-size="17" font-weight="700">VM</text>
+      <path d="M848 243H926" stroke="#187b67" stroke-width="2.2" marker-end="url(#arrowTeal)"/>
+      <text x="887" y="236" text-anchor="middle" fill="#266354" font-size="13">local I/O</text>
+      <use href="#disk" x="942" y="219" fill="#fff" stroke="#187b67"/>
+      <path d="M970 270V312" stroke="#187b67" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowTeal)"/>
+      <text x="960" y="303" text-anchor="end" fill="#266354" font-size="13">changed chunks, in the background</text>
+      <rect x="780" y="318" width="236" height="36" rx="18" fill="#163e35"/>
+      <text x="898" y="341" text-anchor="middle" fill="#fff" font-size="15" font-weight="700">your SeaweedFS</text>
+      <use href="#check" x="742" y="372"/>
+      <text x="768" y="384" fill="#163832" font-size="17" font-weight="700">Near-local speed</text>
+      <use href="#check" x="742" y="398"/>
+      <text x="768" y="410" fill="#163832" font-size="17" font-weight="700">State outlives the host,</text>
+      <text x="768" y="430" fill="#163832" font-size="15">to its last checkpoint</text>
+    </g>
+
+    <!-- what lands in SeaweedFS -->
+    <path d="M880 440v26" stroke="#75928e" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="40" y="470" width="1000" height="140" rx="16" fill="#163e35"/>
+    <text x="540" y="504" text-anchor="middle" fill="#fff" font-size="22" font-weight="700">In your SeaweedFS</text>
+    <g fill="#fff" font-size="19" font-weight="700" text-anchor="middle">
+      <text x="213" y="542">Incremental checkpoints</text>
+      <text x="540" y="542">Named snapshots</text>
+      <text x="867" y="542">Planned moves</text>
+    </g>
+    <path d="M376 523v34 M704 523v34" stroke="#497266"/>
+    <g fill="#cfe4dc" font-size="16" text-anchor="middle">
+      <text x="213" y="566">only the changed 4 MiB chunks</text>
+      <text x="540" y="566">lazy restore into a new volume</text>
+      <text x="867" y="566">fenced by epochs and leases</text>
+    </g>
+    <text x="540" y="595" text-anchor="middle" fill="#9cc8b9" font-size="14">A lost host loses only the writes since its last checkpoint.</text>
+  </g>
+</svg>

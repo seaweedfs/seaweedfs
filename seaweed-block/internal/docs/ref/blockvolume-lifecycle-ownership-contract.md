@@ -67,21 +67,25 @@ metadata.labels.sw-block.seaweedfs.com/volume = <volume-id>
 metadata.labels.sw-block.seaweedfs.com/replica = <replica-id>
 ```
 
+Every generated Deployment lives in the launcher namespace (`--launcher-namespace`,
+the release namespace), whatever the PVC's namespace: the node TLS Secret it
+mounts lives there, node private keys never go into an application namespace,
+and a hostNetwork/hostPath pod is not placed under application pod security.
+
 When PVC metadata is available and `--launcher-pvc-owner-ref` is enabled, the
 Deployment must also carry:
 
 ```text
-ownerReferences[0].apiVersion = v1
-ownerReferences[0].kind = PersistentVolumeClaim
-ownerReferences[0].name = <pvc-name>
-ownerReferences[0].uid = <pvc-uid>
-ownerReferences[0].controller = true
-metadata.namespace = <pvc-namespace>
+metadata.namespace = <launcher-namespace>
+metadata.annotations.sw-block.seaweedfs.com/pvc-namespace = <pvc-namespace>
+metadata.annotations.sw-block.seaweedfs.com/pvc-name = <pvc-name>
+metadata.annotations.sw-block.seaweedfs.com/pvc-uid = <pvc-uid>
 ```
 
-If PVC metadata is missing, the reconciler must not invent an owner reference.
-It may still render a workload in the configured launcher namespace, but
-inventory must be able to report the missing ownership metadata.
+It carries no ownerReference: one cannot cross namespaces. The launcher's
+reconcile of its namespace removes a Deployment whose volume is no longer
+desired (its PVC was deleted). If PVC metadata is missing, the reconciler must
+not invent it; inventory must be able to report the missing ownership metadata.
 
 ## Runtime Arguments
 

@@ -171,6 +171,15 @@ func (v *AdapterProjectionView) replicaStoresAwaited() string {
 // ackProfileRefusal: a primary of a replicated line assigned under another
 // ack profile than its own serves nothing (Host.AckProfileRefusal); "" when
 // it may serve.
+// FormatLevelNow is the host's format level without building the
+// projection: it takes no adapter or lease lock, so a chunk layer can read
+// it inside a capture (the projection's FormatLevel is the same value).
+func (v *AdapterProjectionView) FormatLevelNow() uint32 { return v.formatLevel() }
+
+// The durable provider reads the live level through this method (a rename
+// would fall back to the projection and its lock).
+var _ interface{ FormatLevelNow() uint32 } = (*AdapterProjectionView)(nil)
+
 // formatLevel is the latest self assignment's format level, from the host
 // (0 without one).
 func (v *AdapterProjectionView) formatLevel() uint32 {

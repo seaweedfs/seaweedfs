@@ -163,7 +163,7 @@ func (h *Host) reconcileWorkspaceCall(volume string) error {
 }
 
 // reconcileWorkspaceBinding retires the bindings one volume's moves and ACK
-// left behind.
+// left behind. ACKs retain the restart reservation.
 func (h *Host) reconcileWorkspaceBinding(volume string) error {
 	state := h.Publisher().WorkspaceState(volume)
 	if state == nil {
@@ -171,21 +171,17 @@ func (h *Host) reconcileWorkspaceBinding(volume string) error {
 	}
 	for _, m := range state.Moves {
 		// A move must not retire its own target reservation. A same-host
-		// successor reuses it; a later ACK still retires that epoch below.
+		// successor reuses it, including across a later clean-release ACK.
 		if m.Issued && m.OldHost != m.NewHost {
 			if err := h.lifecycle.WorkspaceBindings.Retire(volume, m.OldHost, m.OldEpoch); err != nil {
 				return err
 			}
 		}
 	}
-	if a := state.Ack; a != nil {
-		host := h.workspaceSourceHost(volume, a.ReplicaID, a.Epoch)
-		if host != "" {
-			if err := h.lifecycle.WorkspaceBindings.Retire(volume, host, a.Epoch); err != nil {
-				return err
-			}
-		}
-	}
+	// A clean release retains this host's binding for a same-host epoch+1
+	// restart. Only an issued cross-host move (above) relinquishes it; an ACK
+	// alone seals the old epoch without changing placement or reservation.
+
 	return nil
 }
 

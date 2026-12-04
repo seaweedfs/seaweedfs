@@ -923,6 +923,26 @@ func runVolume(f flags, exits *processExit) int {
 		// an existing volume is never mistaken for a fresh one. A crash
 		// between the two keeps the record; the volume is created next time.
 		exists, xErr := dp.VolumeExists(f.volumeID)
+		if xErr == nil && f.durableImpl != "walstore-chunk" {
+			// A plain walstore store is the volume's only copy: ask the master
+			// before anything is created or written (GetReplicaStore).
+			qctx, qcancel := context.WithTimeout(context.Background(), replicaStoreQueryTimeout)
+			rec, qerr := h.ReplicaStoreRecord(qctx)
+			qcancel()
+			admission, refuse := decideStoreAdmission(rec, qerr, exists)
+			if refuse != nil {
+				fmt.Fprintln(os.Stderr, "blockvolume: durable storage open refused:", refuse.reason, refuse.detail)
+				_ = closeProviderAfterSnapshotOperations(status, dp.Close)
+				if status != nil {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = status.Close(shutCtx)
+					shutCancel()
+				}
+				_ = h.Close()
+				return reportWorkspaceExit(*refuse)
+			}
+			dp.ExpectStore(admission.mustExist, admission.id)
+		}
 		if xErr == nil && !exists {
 			xErr = transport.InitReplicaFloor(replicaFloorPath(f), f.volumeID)
 		}
@@ -953,6 +973,9 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			_ = h.Close()
 			code, reason := durableOpenFatalExit(sErr)
+			if reason == "store_lost" {
+				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
+			}
 			if reason != "" {
 				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
 			}

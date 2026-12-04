@@ -1,5 +1,7 @@
 package storage
 
+// CI qualification: run this package alongside the durable frontend package tests.
+
 import (
 	"context"
 	"errors"

@@ -34,13 +34,47 @@ type snapHolder struct {
 	mu    sync.Mutex
 	snaps map[string]string // name -> its backup label ("" for a snapshot without one)
 	posts int
-	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>"
+	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async" (runs two reads), "async-stalled", "async-gone" (handle lost), "async-silent" (reads fail), "async-foreign" (another operation answers), "sync" (no operations)
 	srv   *httptest.Server
+	op    map[string]any // the asynchronous operation's result
+	opID  string         // its request id
+	reads int            // operation status reads
 }
 
 func newSnapHolder(t *testing.T) *snapHolder {
 	h := &snapHolder{snaps: map[string]string{}}
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chunk/operations" && r.Method == http.MethodGet {
+			// The operation runs for two reads (modes async*), then ends.
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.reads++
+			id := h.opID
+			answer := func(m map[string]any) {
+				m["operation_id"], m["target"], m["handle"] = id, "t1", "/chunk/operations?volume=vol-a&request_id="+id+"&verb=create"
+				if h.mode == "async-incarnation" { // the same request id, another incarnation
+					m["handle"] = m["handle"].(string) + "&sequence=2"
+				}
+				_ = json.NewEncoder(w).Encode(m)
+			}
+			switch {
+			case h.op == nil || r.URL.Query().Get("request_id") != id || h.mode == "async-gone":
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "operation_not_found", "message": "no such operation"})
+			case h.mode == "async-silent":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case h.mode == "async-foreign":
+				id = "another-request"
+				answer(map[string]any{"state": "refused", "code": "snapshot_exists", "message": "not this one"})
+			case h.reads <= 2 && strings.HasPrefix(h.mode, "async"):
+				answer(map[string]any{"state": "running"})
+			case h.mode == "async-stalled":
+				answer(map[string]any{"state": "stalled"})
+			default:
+				answer(map[string]any{"state": "succeeded", "result": h.op})
+			}
+			return
+		}
 		if r.URL.Path != "/chunk/snapshot" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
@@ -86,6 +120,21 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			}
 			return
 		}
+		if r.Header.Get("Prefer") == "respond-async" && h.mode != "sync" {
+			h.op, h.opID, h.reads = answer, q.RequestID, 0
+			location := "/chunk/operations?volume=vol-a&request_id=" + q.RequestID + "&verb=create"
+			w.Header().Set("Location", location)
+			body := map[string]any{"operation_id": q.RequestID, "target": "t1", "handle": location, "state": "accepted"}
+			switch h.mode {
+			case "async-no-target":
+				delete(body, "target")
+			case "async-contradictory":
+				body["handle"] = location + "&sequence=9"
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(body)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(answer)
 	}))
 	t.Cleanup(h.srv.Close)
@@ -112,6 +161,8 @@ func (h *snapHolder) postCount() int {
 
 func (h *snapHolder) put(name, label string) { h.mu.Lock(); h.snaps[name] = label; h.mu.Unlock() }
 
+func (h *snapHolder) readCount() int { h.mu.Lock(); defer h.mu.Unlock(); return h.reads }
+
 // restoreMaster is a running master's restore create (journaled: the same
 // request id completes it, another id is refused), GetVolume, and the
 // workspace binding and placement, behind real loopback gRPC.
@@ -128,20 +179,21 @@ type restoreMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	control.UnimplementedWorkspaceServiceServer
 	control.UnimplementedEvidenceServiceServer
-	mu        sync.Mutex
-	vols      map[string]*restoreRec
-	ids       map[string]layout.VolumeID // layout ids the master minted
-	src       chunkstore.VolumeRef       // vol-a in the catalog, with snapshot s1
-	cat       *chunkstore.BCatalog
-	creates   int
-	binds     int
-	places    int
-	reserves  int
-	bound     map[string]*control.WorkspaceBinding
-	placed    map[string]string // volume -> replica
-	published map[string]bool   // the authority line exists (the holder started)
-	failNext  string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse", "publish-race[-other|-reread-fails]"
-	statusErr bool              // the next QueryVolumeStatus fails (Unavailable)
+	mu         sync.Mutex
+	vols       map[string]*restoreRec
+	ids        map[string]layout.VolumeID // layout ids the master minted
+	src        chunkstore.VolumeRef       // vol-a in the catalog, with snapshot s1
+	cat        *chunkstore.BCatalog
+	creates    int
+	binds      int
+	places     int
+	reserves   int
+	bound      map[string]*control.WorkspaceBinding
+	placed     map[string]string // volume -> replica
+	placedHost map[string]string // committed placement host, independent of prepared bindings
+	published  map[string]bool   // the authority line exists (the holder started)
+	failNext   string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse", "publish-race[-other|-reread-fails]"
+	statusErr  bool              // the next QueryVolumeStatus fails (Unavailable)
 }
 
 type restoreRec struct {
@@ -283,7 +335,7 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 		}
 		m.statusErr = m.failNext == "publish-race-reread-fails"
 		m.failNext = ""
-		m.placed[q.VolumeId], m.published[q.VolumeId] = rep, true
+		m.placed[q.VolumeId], m.placedHost[q.VolumeId], m.published[q.VolumeId] = rep, q.ServerId, true
 	}
 	if m.published[q.VolumeId] { // RecordWorkspacePlacement once a line exists
 		return nil, status.Error(codes.FailedPrecondition, "workspace placement: volume already assigned; use move")
@@ -291,7 +343,7 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 	if rep, ok := m.placed[q.VolumeId]; ok && rep != q.ReplicaId {
 		return nil, status.Error(codes.FailedPrecondition, "placement differs from the recorded one")
 	}
-	m.placed[q.VolumeId] = q.ReplicaId
+	m.placed[q.VolumeId], m.placedHost[q.VolumeId] = q.ReplicaId, q.ServerId
 	if m.failNext == "place-lost" {
 		m.failNext = ""
 		return nil, status.Error(codes.Unavailable, "reply lost")
@@ -302,9 +354,16 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 func (m *restoreMaster) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Bindings only: no holder ever renews here, so no lease is granted,
-	// the interval a published line spends before its first lease.
-	out := &control.WorkspaceStatus{}
+	// No holder renews here, so no lease is granted. The modern owner
+	// observation distinguishes pre-publication from the committed target.
+	out := &control.WorkspaceStatus{NeverPublished: !m.published[q.GetVolumeId()]}
+	if m.published[q.GetVolumeId()] {
+		if host := m.placedHost[q.GetVolumeId()]; host != "" {
+			out.CurrentHolder = &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ServerId: host, ReplicaId: m.placed[q.GetVolumeId()], Epoch: 1}
+		} else {
+			out.OwnerUnreadable = true
+		}
+	}
 	if b, ok := m.bound[q.GetVolumeId()]; ok {
 		out.Bindings = append(out.Bindings, b)
 	}
@@ -342,7 +401,7 @@ func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
 	t.Cleanup(func() { dialChunkFiler = prev })
 	m := &restoreMaster{vols: map[string]*restoreRec{}, ids: map[string]layout.VolumeID{}, cat: cat, src: cliVolume(t, store, "vol-a", "s1"),
-		bound: map[string]*control.WorkspaceBinding{}, placed: map[string]string{}, published: map[string]bool{}}
+		bound: map[string]*control.WorkspaceBinding{}, placed: map[string]string{}, placedHost: map[string]string{}, published: map[string]bool{}}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -442,7 +501,7 @@ func restoreArgs(h *fakeHost) []string {
 		"--ctrl-addr", "10.0.0.7:9302", "--status-addr", h.addr(), "--nvme-listen", "10.0.0.7:4430", "--wait", "1s", "--timeout", "5s"}
 }
 
-const abortCmd = "sudo sw-block volume restore vol-a --snapshot s1 --as vol-r --abort"
+const abortCmd = "sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r --abort"
 
 func restoreSetup(t *testing.T) (*fakeHost, verbEnv, *restoreMaster, *[]string) {
 	h := newFakeHost(t)
@@ -450,6 +509,11 @@ func restoreSetup(t *testing.T) (*fakeHost, verbEnv, *restoreMaster, *[]string) 
 	env := h.env(t)
 	base := env.Systemctl
 	m, master := serveRestoreMaster(t)
+	// Restore owns a separate RPC master; the source lease fixture is r3,
+	// while the restore target is r9. Start must query the target master.
+	oldQuery := releaseQuery
+	releaseQuery = workspaceQuery
+	t.Cleanup(func() { releaseQuery = oldQuery })
 	// The holder starting publishes the volume's authority line; its stop
 	// ends it (the test stands the lease's expiry in for the real wait).
 	line := func(on bool) {
@@ -492,7 +556,7 @@ func TestVolumeBackupTakesOneSnapshotAndRerunReplays(t *testing.T) {
 		t.Fatalf("no --name: %d %s (posts %d)", code, errs, sh.postCount())
 	}
 	code, out, errs := runBackup(env, "vol-a", "--name", "backup-20261128T230000Z")
-	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || !strings.Contains(out, "sudo sw-block volume restore vol-a --snapshot backup-20261128T230000Z --as <new>") {
+	if code != 0 || !strings.Contains(out, "snapshot backup-20261128T230000Z of vol-a") || !strings.Contains(out, "sudo /usr/local/bin/sw-block volume restore vol-a --snapshot backup-20261128T230000Z --as <new>") {
 		t.Fatalf("backup: %d\n%s\n%s", code, out, errs)
 	}
 	if got := sh.label("backup-20261128T230000Z"); got != backupTag(derivedID("backup", "vol-a", "backup-20261128T230000Z")) {
@@ -529,7 +593,7 @@ func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
 			if c == "refuse" {
 				wantCode = 2
 			}
-			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "keeps what it uploaded") {
+			if code != wantCode || !strings.Contains(errs, "run the same command") || !strings.Contains(errs, "sudo /usr/local/bin/sw-block volume backup vol-a --name nightly") || !strings.Contains(errs, "keeps what it uploaded") {
 				t.Fatalf("interrupted backup: %d %s", code, errs)
 			}
 			env.Step = nil
@@ -604,8 +668,11 @@ func TestVolumeBackupRefusals(t *testing.T) {
 // all done (no second target, the same request).
 func TestVolumeRestoreCreatesPlacesAndStarts(t *testing.T) {
 	h, env, m, _ := restoreSetup(t)
+	h.lease.set(func(source *fakeLeaseMaster) {
+		source.queryErr = errors.New("source lease fixture must not answer for the restore target")
+	})
 	code, out, errs := runRestore(env, restoreArgs(h)...)
-	if code != 0 || !strings.Contains(out, "vol-r holds vol-a's snapshot s1") || !strings.Contains(out, "nvme connect") {
+	if code != 0 || !strings.Contains(out, "vol-r holds vol-a's snapshot s1") || !strings.Contains(out, "nvme connect") || !strings.Contains(out, "first start: no published authority line") {
 		t.Fatalf("restore: %d\n%s\n%s", code, out, errs)
 	}
 	r := m.vols["vol-r"]
@@ -653,7 +720,7 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 				}
 				m.failNext = r.fail
 				code, _, errs := runRestore(env, restoreArgs(h)...)
-				if code != 1 || !strings.Contains(errs, "to finish, run the same command: sudo sw-block volume restore vol-a --snapshot s1 --as vol-r") ||
+				if code != 1 || !strings.Contains(errs, "to finish, run the same command: sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r") ||
 					!strings.Contains(errs, "to undo it: "+abortCmd) {
 					t.Fatalf("interrupted restore: %d\n%s", code, errs)
 				}
@@ -1014,5 +1081,82 @@ func TestVolumeRestoreAbortOfANeverCreatedTarget(t *testing.T) {
 	code, out, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort")
 	if code != 0 || !strings.Contains(out, "nothing to undo") || len(*order) != 0 {
 		t.Fatalf("abort of nothing: %d %s %s %v", code, out, errs, *order)
+	}
+}
+
+// The backup asks for the asynchronous snapshot operation (F05) and waits
+// on its handle while it runs: one POST, the handle read until it ends, and
+// the snapshot reported as on the synchronous path.
+func TestVolumeBackupWaitsOnTheSnapshotOperation(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	env.Poll = 10 * time.Millisecond
+	sh := newSnapHolder(t)
+	sh.setMode("async")
+	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+	code, out, errs := runBackup(env, "vol-a", "--name", "backup-async")
+	if code != 0 || !strings.Contains(out, "snapshot backup-async of vol-a") || sh.postCount() != 1 || sh.readCount() != 3 {
+		t.Fatalf("async backup: %d\n%s\n%s (posts %d, reads %d)", code, out, errs, sh.postCount(), sh.readCount())
+	}
+}
+
+// An operation that ends without a snapshot (stalled) is an unknown outcome
+// that names the same command; nothing is reported as taken.
+func TestVolumeBackupStalledOperationIsUnknown(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	env.Poll = 10 * time.Millisecond
+	sh := newSnapHolder(t)
+	sh.setMode("async-stalled")
+	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+	code, out, errs := runBackup(env, "vol-a", "--name", "backup-async")
+	if code == 0 || !strings.Contains(errs, "unknown") || !strings.Contains(errs, "stalled") || strings.Contains(out, "snapshot backup-async of vol-a") {
+		t.Fatalf("stalled operation: %d\n%s\n%s", code, out, errs)
+	}
+}
+
+// A holder that answers synchronously, without a snapshot operation, is
+// older than this release: the backup reports an unknown outcome naming the
+// upgrade, and never reports the snapshot as taken.
+func TestVolumeBackupSynchronousHolderIsUnsupported(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	sh := newSnapHolder(t)
+	sh.setMode("sync")
+	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+	code, out, errs := runBackup(env, "vol-a", "--name", "backup-sync")
+	if code == 0 || !strings.Contains(errs, "upgrade it") || strings.Contains(out, "snapshot backup-sync of vol-a") {
+		t.Fatalf("synchronous holder: %d %s %s", code, out, errs)
+	}
+}
+
+// A backup reads only its admitted operation: a lost handle, reads that stay
+// unreadable past the silence bound, and another operation's status all end
+// the wait with an unknown outcome, after one admission and with nothing
+// reported as taken or refused.
+func TestVolumeBackupOperationHandleLostSilentOrForeignIsUnknown(t *testing.T) {
+	prev := volumeCutSlack
+	volumeCutSlack = 50 * time.Millisecond
+	t.Cleanup(func() { volumeCutSlack = prev })
+	for _, c := range []struct{ mode, want string }{
+		{"async-gone", "no longer knows"},
+		{"async-silent", "could not be read"},
+		{"async-foreign", "another operation"},
+		{"async-incarnation", "another operation"},
+		{"async-no-target", "does not identify"},
+		{"async-contradictory", "does not identify"},
+	} {
+		t.Run(c.mode, func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			env.Poll = 5 * time.Millisecond
+			sh := newSnapHolder(t)
+			sh.setMode(c.mode)
+			sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+			code, out, errs := runBackup(env, "vol-a", "--name", "b1", "--timeout", "100ms")
+			if code == 0 || !strings.Contains(errs, "unknown") || !strings.Contains(errs, c.want) || sh.postCount() != 1 || strings.Contains(out, "snapshot b1 of vol-a") || strings.Contains(errs, "refused") {
+				t.Fatalf("%s: %d %s %s (posts %d)", c.mode, code, out, errs, sh.postCount())
+			}
+		})
 	}
 }

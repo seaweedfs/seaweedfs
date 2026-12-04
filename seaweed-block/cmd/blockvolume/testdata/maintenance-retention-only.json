@@ -4,6 +4,7 @@
   "currentStartNs": 0,
   "lastPass": {
     "atNs": 1,
+    "processed": 0,
     "planned": 0,
     "removed": 0,
     "plannedChunks": 0,

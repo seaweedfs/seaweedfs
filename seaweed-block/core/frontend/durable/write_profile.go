@@ -58,7 +58,7 @@ type WriteProfileStatus struct {
 }
 
 type DurabilityLatencyStatus struct {
-	Frontend    iolatency.RequestStatus          // per-request latency at the frontend, by stage
+	Frontend    iolatency.RequestStatus          // per-request latency at the frontend (NVMe/TCP, iSCSI and ublk), by stage
 	BackendSync iolatency.Distribution           // latency of backend syncs
 	WAL         *storage.DurabilityLatencyStatus `json:",omitempty"` // the WAL's own sync latency, where the store reports it
 }

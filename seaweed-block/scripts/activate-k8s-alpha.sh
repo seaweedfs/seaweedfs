@@ -81,11 +81,11 @@ inject_node_stage_secret_into_storageclass() {
   local output="$2"
   local secret="$3"
   local namespace="$4"
-  awk -v secret="$secret" -v namespace="$namespace" '
+  awk -v secret="$secret" -v ns="$namespace" '
     /^parameters:[[:space:]]*$/ {
       print
       print "  csi.storage.k8s.io/node-stage-secret-name: \"" secret "\""
-      print "  csi.storage.k8s.io/node-stage-secret-namespace: \"" namespace "\""
+      print "  csi.storage.k8s.io/node-stage-secret-namespace: \"" ns "\""
       next
     }
     { print }

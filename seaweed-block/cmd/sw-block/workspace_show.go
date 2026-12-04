@@ -47,6 +47,9 @@ func runWorkspaceShow(args []string, stdout, stderr io.Writer) int {
 
 func printWorkspaceView(out io.Writer, volume string, view *control.WorkspaceStatus) {
 	fmt.Fprintf(out, "volume: %s (query snapshot, not authority to serve)\n", volume)
+	if view.GetOwnerUnreadable() {
+		fmt.Fprintln(out, "owner observation: unreadable (remaining status facts follow)")
+	}
 	lease := view.GetLease()
 	if lease == nil {
 		fmt.Fprintln(out, "replica: none\nepoch: none\nlease state: none\nholder: none")
@@ -66,7 +69,11 @@ func printWorkspaceView(out io.Writer, volume string, view *control.WorkspaceSta
 		id := ack.GetIdentity()
 		fmt.Fprintf(out, "recorded ACK: %s@%d HEAD generation %d\n", id.GetReplicaId(), id.GetEpoch(), ack.GetHeadGen())
 	}
-	fmt.Fprintln(out, "host: unknown (not recorded by the master); issued moves and bindings below are separate facts")
+	if owner := startLineOwner(view, volumeSpec{VolumeID: volume}); owner != "" {
+		fmt.Fprintf(out, "host: %s (master's current authority holder)\n", owner)
+	} else {
+		fmt.Fprintln(out, "host: unknown (not proven by the master's current-holder projection); issued moves and bindings below are separate facts")
+	}
 	for _, g := range view.GetMoves() {
 		fmt.Fprintf(out, "move: request=%s kind=%s issued=%t %s/%s@%d -> %s/%s@%d HEAD generation %d remote LSN %d\n", g.GetRequestId(), g.GetKind(), g.GetIssued(), g.GetOldHost(), g.GetOldReplicaId(), g.GetOldEpoch(), g.GetNewHost(), g.GetNewReplicaId(), g.GetNewEpoch(), g.GetHeadGen(), g.GetRemoteLsn())
 	}

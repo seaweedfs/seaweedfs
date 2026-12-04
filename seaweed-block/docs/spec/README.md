@@ -575,8 +575,8 @@ closed frontend may enter PlainStop; abort does not clear its closed bit.
 empty (TLC 2.19 with the tools hash above). `PlainDetach_no_idle.cfg` violates
 `IdleAtStop` in 8 distinct states. This remains an admission model, not a timing
 model. Caller deadline and cancellation are witnessed natively by
-`TestOfflineSealUsesCallerDeadline`, `TestOfflineSealCallerCancelCanRetry` and
-`TestChunkPlainDetachUsesCallerDeadline`; live-detach bounds retain their tests.
+`TestOfflineSealUsesCallerDeadline` and `TestOfflineSealCallerCancelCanRetry`; over HTTP
+the caller is the plain detach handle; live-detach bounds retain their tests.
 The HTTP plain caller must supply positive timeoutMs; `TestChunkPlainDetachRequiresExplicitBound` witnesses rejection before provider dispatch.
 
 ### Workspace move reply precedence
@@ -714,3 +714,45 @@ separate refinement obligation: full volume identity, hash/context checking,
 read bounds, session exclusion, and the original mark/delete guards remain.
 Producer driver activation and final queue layout are not claimed by this
 integration; its new protocol rows remain dormant.
+
+### Cut progress window
+
+[CutWindow r1](cutwindow/CutWindow.tla) bounds silence by completed uploads,
+with a separate deadline for each call and retained progress across retries.
+The model owner's recorded breadth-first run passed all nine expected
+configurations: safe_cut (533 states), five must-violate mutations and three
+reachability witnesses. [Configurations](cutwindow/cfg) and
+[results](cutwindow/results.txt) are committed; this records the completed
+model run, rather than claiming a second run by this implementation.
+The source model's LF-normalized SHA-256 was `01f748c95ce0f7b6bbe71e1c639600adf5acc4d4c398686550a76b4d88f62b3a`.
+The committed copy removes internal provenance references in comments only.
+
+Projection: CutWindow.Start/CallTimeout -> chunk_upload.go per-call contexts and
+cut_verification_window.go individual object verification/adoption requests;
+Complete/Tick/Fail -> cut_progress_window.go; Retry/Publish -> the existing
+retained-image and conditional-publication paths in chunk_layer.go.
+The CLI's same-request progress observation remains an explicit incomplete
+projection in cut-time-resource-grid.tsv; this core slice is not the complete
+CLI time-contract fix. Remote adapters must honor cancellation and join owned
+workers. Authority, storage durability and conditional HEAD publication are
+separate existing proof obligations.
+
+### Cut CLI observation
+
+[CutTime r6](cuttime/CutTime.tla) adds completed per-object steps, immediate
+manual-cut busy refusal, and one admission POST followed by read-only status
+polls using the holder's in-memory cut ID. A restart loses that ID and answers
+unknown, while stored immutable work remains adoptable. Only the observed
+cut's sequence rises renew the CLI window; a selected deadline stays absolute.
+[Configurations](cuttime/cfg) and the [current verdicts](cuttime/verdicts.txt)
+summarize the model owner's exhaustive results (r6: 30/30; r8c: 46/46), with no
+bound verdict. This is not a new
+implementation-side model run. CLI, server worker ownership and bounded terminal-handle retention have
+focused projection controls; native/race and real CLI qualification remain owed.
+
+The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
+42/42 exhaustive outcomes, including four safe configurations and the
+NoFalseFailure / settlement-sequence mutants. A lost manual publish answer
+is settled inside the same progress window; completed reads renew both the
+worker and its observed sequence. Only unanswered settlement ends unknown.
+The checked-in verdicts are supplied model evidence, not a local rerun.

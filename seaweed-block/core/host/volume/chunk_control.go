@@ -36,7 +36,6 @@ type ChunkControl interface {
 	// Cut takes one quiesced cut; with minLSN > 0 it fails unless the cut
 	// reaches minLSN (MakeRemoteDurable's contract).
 	Cut(ctx context.Context, volumeID string, minLSN uint64) (ChunkCutResponse, error)
-	Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error)
 	ListSnapshots(ctx context.Context, volumeID string, opts chunkstore.ListOptions) ([]chunkstore.SnapshotInfo, string, error)
 	DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error)
 	Detach(ctx context.Context, volumeID string) (ChunkDetachResponse, error)
@@ -47,6 +46,7 @@ type ChunkControl interface {
 
 // ChunkCutResponse is the body of a successful POST /chunk/cut (§3.1).
 type ChunkCutResponse struct {
+	CutID         string                      `json:"cutID,omitempty"`
 	CandidateTail *storage.ChunkCandidateTail `json:"candidateTail,omitempty"`
 	VolumeID      string                      `json:"volumeID"`
 	CutLSN        uint64                      `json:"cutLSN"`
@@ -87,6 +87,7 @@ type ChunkCutStatsBody struct {
 	COWSaveNs          int64  `json:"cowSaveNs"`
 	COWWaitNs          int64  `json:"cowWaitNs"`
 	BarrierPauseNs     int64  `json:"barrierPauseNs"`
+	BarrierReleaseNs   int64  `json:"barrierReleaseNs"`
 	LockWaitNs         int64  `json:"lockWaitNs"`
 	DrainNs            int64  `json:"drainNs"`
 	CASWriteNs         int64  `json:"casWriteNs"`
@@ -141,6 +142,7 @@ func cutStatsBody(s storage.ChunkCutStats) ChunkCutStatsBody {
 		COWWALReadAttempts:    s.COWWALReadAttempts,
 		COWLocalReadNs:        s.COWLocalReadNs,
 		BarrierPauseNs:        s.BarrierPauseNs,
+		BarrierReleaseNs:      s.BarrierReleaseNs,
 		LockWaitNs:            s.LockWaitNs,
 		DrainNs:               s.DrainNs,
 		CASWriteNs:            s.CASWriteNs,
@@ -194,21 +196,6 @@ type ChunkDetachResponse struct {
 	LastWrittenLSN uint64                 `json:"lastWrittenLSN"`
 }
 
-// snapshotBody is POST /chunk/snapshot's success body, exactly §3.2's fields.
-type snapshotBody struct {
-	VolumeID      string            `json:"volumeID"`
-	Name          string            `json:"name"`
-	HeadGen       uint64            `json:"headGen"`
-	HeadEpoch     uint64            `json:"headEpoch"`
-	CutLSN        uint64            `json:"cutLSN"`
-	CreatedNs     int64             `json:"createdNs"`
-	ChunkCount    int               `json:"chunkCount"`
-	ManifestBytes *uint64           `json:"manifestBytes"` // null: unknown
-	Consistency   string            `json:"consistency"`
-	Labels        map[string]string `json:"labels"`
-	Replayed      bool              `json:"replayed"`
-}
-
 type chunkFrozenRefusalBody struct {
 	storage.FrozenBudget
 	RemainingFreeze    time.Duration `json:"remainingFreezeNs"`
@@ -216,6 +203,8 @@ type chunkFrozenRefusalBody struct {
 }
 
 type chunkErrorBody struct {
+	CutID  string `json:"cutID,omitempty"`
+	Reason string `json:"reason,omitempty"`
 	*chunkFrozenRefusalBody
 	Code      string `json:"code"`
 	Message   string `json:"message"`
@@ -303,7 +292,40 @@ const codeHostSlotBusy = "host_slot_busy"
 // progress; status reports it as Chunk.Stats.UpgradePass).
 const codeInProgress = "in_progress"
 
+// Marks the cut route, including its shared admission/decoding errors, so
+// every JSON answer identifies the same protocol without an opt-in field.
+type cutAPIResponseWriter struct{ http.ResponseWriter }
+
+func cutAPIAnswer(v any) (map[string]json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("cut answer must be an object")
+	}
+	version, err := json.Marshal(chunkstore.CutAPIVersion)
+	if err != nil {
+		return nil, err
+	}
+	fields["apiVersion"] = version
+	return fields, nil
+}
+
 func writeChunkJSON(w http.ResponseWriter, status int, v any) {
+	if _, cut := w.(cutAPIResponseWriter); cut {
+		answer, err := cutAPIAnswer(v)
+		if err != nil {
+			status = http.StatusInternalServerError
+			v = map[string]any{"apiVersion": chunkstore.CutAPIVersion, "code": codeInternal, "message": "encode cut answer", "retryable": false}
+		} else {
+			v = answer
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -322,6 +344,11 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 		msg = ce.Detail() // the code is in its own field
 	}
 	body := chunkErrorBody{Code: code, Message: msg, Retryable: retryable}
+	var busy *storage.CutBusyError
+	if errors.As(err, &busy) {
+		body.CutID = busy.CutID
+		body.Reason = busy.Reason
+	}
 	var refusal *storage.FrozenRefusal
 	// INV-WS-FREEZE-ACCOUNTING-001: transport observation, never a second forecast.
 	if code == "frozen_tail_too_large" && errors.As(err, &refusal) {
@@ -336,6 +363,10 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // attempt was also refused or the re-read failed on the remote; otherwise
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
+	var busy *storage.CutBusyError
+	if errors.As(err, &busy) {
+		return http.StatusConflict, "cut_busy", true
+	}
 	if errors.Is(err, chunkstore.ErrSnapshotOperationRetired) {
 		return http.StatusGone, "operation_retired", false
 	}
@@ -355,6 +386,14 @@ func chunkErrorCode(err error) (int, string, bool) {
 	var ce *chunkstore.CatalogError
 	var pass *storage.ErrUpgradePassInProgress
 	switch {
+	case errors.Is(err, storage.ErrChunkCASOutcomeUnknown):
+		// A possibly landed publication cannot be reported as a failed cut,
+		// even when its settlement also exhausted the progress window.
+		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
+	case errors.Is(err, storage.ErrChunkLayerFenced):
+		return http.StatusConflict, codeFenced, false
+	case errors.Is(err, storage.ErrCutStalled):
+		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
 		return http.StatusConflict, codeInProgress, true
 	case errors.Is(err, durable.ErrPlainDetachBusy):
@@ -384,12 +423,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusConflict, "layout_refused", false
 	case errors.As(err, &ce):
 		return catalogStatus(ce.Code), ce.Code, ce.Retryable
-	case errors.Is(err, storage.ErrChunkLayerFenced):
-		return http.StatusConflict, codeFenced, false
-	case errors.Is(err, storage.ErrChunkCASOutcomeUnknown):
-		// An earlier CAS may still land: report that even when this
-		// attempt was also refused (the re-proposal re-checks admission).
-		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
+	case errors.Is(err, layout.ErrFormatLevelBelowHeadVersion):
+		return http.StatusConflict, "format_level_below_head_version", false
 	case errors.Is(err, storage.ErrChunkLSNBehind):
 		return http.StatusConflict, codeLSNBehind, false
 	case errors.Is(err, durable.ErrChunkAwaitingAuthority):
@@ -425,6 +460,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, chunkstore.CodeRemoteFull, true
 	case errors.Is(err, layout.ErrQueueFull):
 		return http.StatusConflict, chunkstore.CodeQueueFull, true
+	case errors.Is(err, layout.ErrBusy):
+		return http.StatusConflict, "layout_busy", true
 	case errors.Is(err, storage.ErrChunkRemoteUnavailable):
 		return http.StatusServiceUnavailable, chunkstore.CodeRemoteUnavailable, true
 	case errors.Is(err, durable.ErrNotChunkVolume), errors.Is(err, durable.ErrVolumeNotOpen):
@@ -521,13 +558,19 @@ func chunkContext(r *http.Request, timeoutMs int64) (context.Context, context.Ca
 }
 
 func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
+	w = cutAPIResponseWriter{w}
+	if r.Method == http.MethodGet {
+		s.handleManualCutStatus(w, r)
+		return
+	}
 	if !s.chunkAdmit(w, r, http.MethodPost) {
 		return
 	}
 	var req struct {
-		VolumeID  string `json:"volumeID"`
-		MinLSN    uint64 `json:"minLSN"`
-		TimeoutMs int64  `json:"timeoutMs"`
+		VolumeID   string `json:"volumeID"`
+		MinLSN     uint64 `json:"minLSN"`
+		TimeoutMs  int64  `json:"timeoutMs"`
+		DeadlineNs *int64 `json:"deadlineNs"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -536,14 +579,46 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 	if ctl == nil {
 		return
 	}
-	ctx, cancel := chunkContext(r, req.TimeoutMs)
-	defer cancel()
-	res, err := ctl.Cut(ctx, req.VolumeID, req.MinLSN)
+	window := chunkstore.DefaultOpDeadline
+	if req.TimeoutMs > 0 {
+		if req.TimeoutMs > int64(((1<<63-1)-int64(manualCutObservationSlack))/int64(time.Millisecond)) {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window is too large")
+			return
+		}
+		window = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	if req.TimeoutMs < 0 {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window must be positive")
+		return
+	}
+	executor, ok := ctl.(manualCutExecutor)
+	if !ok {
+		writeChunkErr(w, http.StatusConflict, chunkstore.CodeNotChunkVolume, false, "volume control does not support manual cut handles")
+		return
+	}
+	var deadline time.Time
+	if req.DeadlineNs != nil {
+		deadline = time.Unix(0, *req.DeadlineNs)
+		if !time.Now().Before(deadline) {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut deadline has expired")
+			return
+		}
+	}
+	h, err := executor.startManualCut(r.Context(), req.VolumeID, req.MinLSN, window, deadline)
 	if err != nil {
 		writeChunkFailure(w, err)
 		return
 	}
-	writeChunkJSON(w, http.StatusOK, res)
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	select {
+	case <-h.done:
+	case <-storage.CutProgressSignal(h.ctx):
+	case <-timer.C:
+	case <-r.Context().Done():
+		return
+	}
+	executor.writeManualCut(w, h)
 }
 
 func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -563,33 +638,35 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 	if !decodeChunkBody(w, r, &req) {
 		return
 	}
+	if err := chunkstore.ValidateNewSnapshotName(req.Name); err != nil {
+		writeChunkFailure(w, err)
+		return
+	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
 		return
 	}
+	// A snapshot is an operation: the client asks for it with Prefer:
+	// respond-async and reads its handle. The synchronous snapshot answer
+	// and its in-flight replay are gone.
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "a snapshot is an operation: send Prefer: respond-async and read its handle")
+		return
+	}
+	async, ok := ctl.(snapshotOperationExecutor)
+	if !ok {
+		writeChunkErr(w, http.StatusConflict, "snapshot_operations_unsupported", false, "snapshot operations unsupported")
+		return
+	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
-		if async, ok := ctl.(snapshotOperationExecutor); ok {
-			op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
-			if err != nil {
-				writeChunkFailure(w, err)
-				return
-			}
-			w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
-			writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
-			return
-		}
-	}
-	info, err := ctl.Snapshot(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID,
-		Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
+	op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
 	if err != nil {
 		writeChunkFailure(w, err)
 		return
 	}
-	writeChunkJSON(w, http.StatusOK, snapshotBody{VolumeID: info.VolumeID, Name: info.Name, HeadGen: info.HeadGen,
-		HeadEpoch: info.HeadEpoch, CutLSN: info.CutLSN, CreatedNs: info.CreatedNs, ChunkCount: info.ChunkCount,
-		ManifestBytes: info.ManifestBytes, Consistency: info.Consistency, Labels: info.Labels, Replayed: info.Replayed})
+	w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
+	writeChunkJSON(w, http.StatusAccepted, snapshotOperationAdmissionAnswer(req.VolumeID, op))
 }
 
 func (s *StatusServer) handleChunkSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -685,6 +762,9 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		Frozen            bool   `json:"frozen,omitempty"`
 		FreezeStartedAtNs int64  `json:"freezeStartedAtNs,omitempty"`
 		AllowOverBudget   bool   `json:"allowOverBudget,omitempty"`
+		// A plain detach answers within timeoutMs, else in_progress with its
+		// handle's id to poll at /chunk/cut?cutID= (CutTime r7).
+		DeadlineNs *int64 `json:"deadlineNs,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -698,16 +778,52 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach requires positive timeoutMs")
 		return
 	}
+	if req.Plain && req.TimeoutMs > int64(((1<<63-1)-int64(manualCutObservationSlack))/int64(time.Millisecond)) {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach window is too large")
+		return
+	}
+	if req.Plain {
+		// A plain detach runs on a cut handle: its answers speak the
+		// versioned cut API, as its polls on /chunk/cut do.
+		w = cutAPIResponseWriter{w}
+	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
 		return
 	}
-	ctx, cancel := chunkContext(r, req.TimeoutMs)
-	if req.Plain { // M5 PlainStop -> Quiesce: offline work is bounded by its caller.
-		cancel()
-		const maxTimeoutMs = int64((1<<63 - 1) / time.Millisecond)
-		ctx, cancel = context.WithTimeout(r.Context(), time.Duration(min(req.TimeoutMs, maxTimeoutMs))*time.Millisecond)
+	if executor, ok := ctl.(*chunkControl); ok && req.Plain {
+		var deadline time.Time
+		if req.DeadlineNs != nil {
+			deadline = time.Unix(0, *req.DeadlineNs)
+			if !time.Now().Before(deadline) {
+				writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "detach deadline has expired")
+				return
+			}
+		}
+		window := time.Duration(req.TimeoutMs) * time.Millisecond
+		h, err := executor.startPlainDetach(req.VolumeID, window, deadline)
+		if err != nil {
+			writeChunkFailure(w, err)
+			return
+		}
+		timer := time.NewTimer(window)
+		defer timer.Stop()
+		select {
+		case <-h.done:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+		executor.writeManualCut(w, h)
+		return
 	}
+	if req.Plain {
+		// The plain detach handle (startPlainDetach) replaced the one-request
+		// plain detach; a control without handles cannot run it.
+		writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
+		return
+	}
+	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
 	var res ChunkDetachResponse
 	var err error
@@ -717,15 +833,6 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		// answering this typed refusal rather than an unknown-field 400.
 		writeChunkErr(w, http.StatusConflict, "frozen_detach_unsupported", false, "frozen detach is not supported in this release; stop the guest and send a plain detach")
 		return
-	} else if req.Plain {
-		plain, ok := ctl.(interface {
-			DetachPlain(context.Context, string) (ChunkDetachResponse, error)
-		})
-		if !ok {
-			writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
-			return
-		}
-		res, err = plain.DetachPlain(ctx, req.VolumeID)
 	} else {
 		res, err = ctl.Detach(ctx, req.VolumeID)
 	}
@@ -766,6 +873,7 @@ type chunkControl struct {
 	opCtx                    context.Context
 	opCancel                 context.CancelFunc
 	opJobs                   map[string]struct{}
+	cuts                     map[string]*manualCutHandle
 	opClosed, opJoinedClosed bool
 	opJoined                 chan struct{}
 }
@@ -794,42 +902,10 @@ func (c *chunkControl) Cut(ctx context.Context, volumeID string, minLSN uint64) 
 
 // Snapshot belongs to the data path: its commit names the snapshot in HEAD.
 // The control never records a second catalog entry after an ordinary cut.
-func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
-	c.opMu.Lock()
-	if c.opClosed {
-		c.opMu.Unlock()
-		return chunkstore.SnapshotInfo{}, storage.ErrChunkLayerClosed
-	}
-	_, duplicate := c.opJobs[req.RequestID]
-	duplicate = duplicate && req.RequestID != ""
-	if !duplicate && req.RequestID != "" {
-		if len(c.opJobs)+c.opAdmissions >= snapshotOperationQueueLimit {
-			c.opMu.Unlock()
-			return chunkstore.SnapshotInfo{}, &chunkstore.CatalogError{Code: "operation_capacity", Message: "snapshot operation queue is full; retry the same request ID", Retryable: true}
-		}
-		c.opJobs[req.RequestID] = struct{}{}
-	}
-	c.opAdmissions++
-	c.opMu.Unlock()
-	ctx, cancel := context.WithCancel(ctx)
-	stopRoot := context.AfterFunc(c.opCtx, cancel)
-	defer func() {
-		stopRoot()
-		cancel()
-		c.opMu.Lock()
-		if !duplicate && req.RequestID != "" {
-			delete(c.opJobs, req.RequestID)
-		}
-		c.opAdmissions--
-		c.maybeJoinSnapshotOperationsLocked()
-		c.opMu.Unlock()
-	}()
-	if duplicate {
-		return c.snapshotOperationInFlight(ctx, volumeID, req)
-	}
-	return c.snapshotOperationAttempt(ctx, volumeID, req, nil)
-}
 func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID string, req ChunkSnapshotRequest, expected *chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error) {
+	if err := chunkstore.ValidateNewSnapshotName(req.Name); err != nil {
+		return chunkstore.SnapshotInfo{}, err
+	}
 	if _, err := c.catalogVolume(volumeID); err != nil {
 		return chunkstore.SnapshotInfo{}, err
 	}
@@ -911,6 +987,14 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 				if err != nil {
 					return chunkstore.SnapshotInfo{}, err
 				}
+			} else if !named && len(h.Snapshots) >= layout.MaxSnapshots {
+				// A HEAD already at the limit refuses a new name before any
+				// provider work; a provider error after execution stays
+				// resumable (stalled), never terminal.
+				op, err = store.AdvanceSnapshotOperation(ctx, op, "refused", nil, "snapshot_limit", chunkstore.SnapshotOperationFailure{Status: http.StatusConflict, Message: fmt.Sprintf("at most %d snapshots per volume; delete a snapshot, or let retention prune", layout.MaxSnapshots)})
+				if err != nil {
+					return chunkstore.SnapshotInfo{}, err
+				}
 			}
 		}
 		if op.State == "succeeded" {
@@ -918,6 +1002,7 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 			if err := json.Unmarshal(op.Result, &result); err != nil {
 				return result, err
 			}
+			result.Replayed = true
 			return result, nil
 		}
 		if op.State == "refused" {
@@ -952,9 +1037,10 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 				stop()
 				return result, terminalErr
 			}
-			_, code, _ := chunkErrorCode(err)
-			if code == codeFenced || code == codeEpochStale || code == codeNotPrimary {
-				// A displaced worker may observe a receipt, but cannot mutate it.
+			if errors.Is(err, storage.ErrChunkLayerFenced) || errors.Is(err, durable.ErrChunkEpochStale) || errors.Is(err, durable.ErrChunkNotPrimary) {
+				// Authority comes from the typed cause, independently of the wire
+				// outcome_unknown precedence. A displaced worker may observe a
+				// receipt, but cannot mutate it.
 				stop()
 				return chunkstore.SnapshotInfo{}, err
 			}

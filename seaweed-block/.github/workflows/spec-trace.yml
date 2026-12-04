@@ -3,12 +3,11 @@ name: spec trace
 # Every PR description carries the spec trace (see the PR template); this
 # check fails a PR whose description does not.
 #
-# pull_request_target: the workflow and the script come from the base branch,
-# so a PR cannot change its own check. The PR's code is never checked out or
-# run: only its commit is fetched, for the file list. The description is read
-# from the event through an environment variable, never interpolated.
+# A read-only pull_request run checks out the event's base commit into its
+# own directory. Validators and data come from that checkout; the PR head
+# is fetched only as Git objects. The body is passed as data, not shell code.
 on:
-  pull_request_target:
+  pull_request:
     # edited: the check reads the description and the base.
     types: [opened, synchronize, reopened, edited]
 
@@ -22,33 +21,27 @@ concurrency:
 jobs:
   trace:
     name: spec trace
-    # A PR from a branch of this repository runs on the team's self-hosted
-    # runners: the GitHub-hosted queue is shared with the whole organization,
-    # where this five-minute check waited behind other repositories' jobs.
-    # pull_request_target starts for any PR without approval, so a PR from a
-    # fork keeps a throw-away GitHub-hosted machine. No PR code is checked
-    # out or run on either.
-    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'tp04-seaweed-block' || 'ubuntu-latest' }}
+    # Both same-repository and fork PRs use disposable hosted runners.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout base
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          # github.sha is the tip of the base branch when the event fires; the
-          # PR's base.sha can predate this workflow's own scripts.
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-base
           fetch-depth: 0
           persist-credentials: false
 
-      # spec-trace-check.sh builds the trusted sametokens.go; a self-hosted
-      # runner has no Go on its PATH unless the job sets it up.
+      # The token-comparison helper is built from the base checkout too.
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version-file: go.mod
+          go-version-file: trusted-base/go.mod
           cache: false
 
       - name: Check spec trace
+        working-directory: trusted-base
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -78,6 +71,7 @@ jobs:
           bash .github/scripts/public-text-check.sh "$mb" "$HEAD" title.txt body.txt
 
       - name: Invariants ledger anchors (report only)
+        working-directory: trusted-base
         # Every code and test anchor of docs/design/invariants.md must exist at
         # the PR's commit (git objects only; nothing from the PR is run). It
         # reports and does not fail the check while the known imprecise

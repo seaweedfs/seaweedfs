@@ -11,8 +11,10 @@ StartLimitIntervalSec=600
 StartLimitBurst=10
 Description=Seaweed Block volume (one replica)
 Documentation=https://github.com/seaweedfs/seaweed-block
+# Ordered after blockmaster when both run on this host, never pulling it in:
+# a master the operator stopped stays stopped when a volume starts.
 After=network-online.target sw-blockmaster.service
-Wants=network-online.target sw-blockmaster.service
+Wants=network-online.target
 
 [Service]
 Type=simple

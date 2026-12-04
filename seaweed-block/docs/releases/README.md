@@ -4,7 +4,10 @@ Seaweed Block release notes use narrow product claims. Each alpha version names
 what a user or reviewer can actually run, what QA evidence backs it, and what
 is still outside the supported boundary.
 
-- [v1.1 (unreleased)](v1.1.md)
+What each release line supports, in one table: [Capabilities by release](capabilities.md).
+
+- [v1.1.1](v1.1.1.md) (released 2026-12-04)
+- [v1.1](v1.1.md) (v1.1.0 released 2026-12-03)
 - [v1.0.1](v1.0.1.md)
 - [v1.0.0](v1.0.0.md)
 - [Cleaning changes in v1.0.1](cleaning-convergence.md)
@@ -14,7 +17,7 @@ is still outside the supported boundary.
 - [One live process per volume per host](one-process-per-volume.md)
 - [Local disk headroom at volume create](local-disk-headroom.md)
 - [Volume backup and restore (v1.0.1)](volume-backup-restore.md)
-- [Replicated volumes in v1.0: a preview](replicated-volumes-preview.md)
+- [Replicated volumes in v1.x: a preview](replicated-volumes-preview.md)
 - [v0.1 Alpha — Kubernetes Block Foundation](v0.1-alpha.md)
 - [v0.2 Alpha — Day-1 Activation And First Volume](v0.2-alpha.md)
 - [v0.3 Alpha — Helm Install And Observable First Volume](v0.3-alpha.md)
@@ -31,8 +34,8 @@ is still outside the supported boundary.
 - [NVMe/RDMA Capability Boundary](nvme-rdma-capability-boundary.md)
 - [WAL Multi-Block Record Opt-In Boundary](wal-multiblock-opt-in.md)
 
-Agent workspace disks (`walstore-chunk`) are not part of any release yet; they
-are a proof of concept. Their measurements are in
+Agent workspace disks (`walstore-chunk`, single replica) are supported from
+v1.0.0 ([capabilities by release](capabilities.md)). Their measurements are in
 [workspace measurements](../workspace-measurements.md) and their design in the
 [agent workspace design](../design/agent-workspace-design.md).
 

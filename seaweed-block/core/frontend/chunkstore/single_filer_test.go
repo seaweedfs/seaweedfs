@@ -8,11 +8,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -45,6 +48,7 @@ type nodesMaster struct {
 	// early, with stall: answers DeadlineExceeded this long BEFORE its own
 	// deadline, as a gRPC server whose deadline (from the client's
 	// grpc-timeout) runs out ahead of the client's context does.
+	leaderCalls  int
 	early        time.Duration
 	calls        int
 	got          *masterpb.ListClusterNodesRequest
@@ -54,6 +58,7 @@ type nodesMaster struct {
 
 func (m *nodesMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
 	m.mu.Lock()
+	m.leaderCalls++
 	leader, stall, early := m.leader, m.stall, m.early
 	m.mu.Unlock()
 	if stall {
@@ -488,4 +493,330 @@ func TestSingleFilerCensusUsesTheAgreedLeader(t *testing.T) {
 		c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true} })
 		refusedAtBound(t, "master never answers", c)
 	})
+}
+
+func TestCheckSingleFilerKeepsTransportCause(t *testing.T) {
+	shortBounds(t)
+	t.Run("configuration", func(t *testing.T) {
+		c, _ := startConfigFiler(t, &configFiler{err: status.Error(codes.Unavailable, "filer unavailable")})
+		err := c.CheckSingleFiler(context.Background())
+		if !errors.Is(err, ErrNotSingleFiler) || status.Code(err) != codes.Unavailable {
+			t.Fatalf("lost configuration failure provenance: %v", err)
+		}
+	})
+	t.Run("master-round", func(t *testing.T) {
+		c, _ := startConfigFiler(t, &configFiler{masters: []string{deadAddress(t)}})
+		err := c.CheckSingleFiler(context.Background())
+		code := status.Code(err)
+		if !errors.Is(err, ErrNotSingleFiler) || (code != codes.Unavailable && code != codes.DeadlineExceeded) {
+			t.Fatalf("lost master failure provenance: %v", err)
+		}
+	})
+}
+
+// Use a real failed connection, not a health RPC returning a status code.
+func TestCheckSingleFilerTransientFailureKeepsCallerCause(t *testing.T) {
+	for _, mode := range []string{"cancel", "deadline", "marked progress window", "internal window"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := DialSWFS(SWFSConfig{FilerGRPC: deadAddress(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			wait, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			c.conn.Connect()
+			for {
+				state := c.conn.GetState()
+				if state == connectivity.TransientFailure {
+					break
+				}
+				if !c.conn.WaitForStateChange(wait, state) {
+					t.Fatalf("connection never failed: %v", wait.Err())
+				}
+			}
+			ctx := context.Background()
+			var want error
+			switch mode {
+			case "cancel":
+				next, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = next
+				want = context.Canceled
+			case "deadline":
+				next, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				ctx = next
+				want = context.DeadlineExceeded
+			case "marked progress window":
+				next, cancel := context.WithCancelCause(ctx)
+				cancel(ErrSingleFilerWindowExpired)
+				ctx = next
+			case "internal window":
+				old := singleFilerWait
+				singleFilerWait = time.Millisecond
+				defer func() { singleFilerWait = old }()
+			}
+			err = c.CheckSingleFiler(ctx)
+			if !errors.Is(err, ErrNotSingleFiler) {
+				t.Fatalf("lost census refusal: %v", err)
+			}
+			if want != nil {
+				if !errors.Is(err, want) {
+					t.Fatalf("lost caller cause %v: %v", want, err)
+				}
+			} else if status.Code(err) != codes.Unavailable {
+				t.Fatalf("lost transport: %v", err)
+			}
+		})
+	}
+}
+
+func TestDialBCatalogKeepsCallerCause(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		want := context.Canceled
+		if deadline {
+			cancel()
+			ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			want = context.DeadlineExceeded
+		} else {
+			cancel()
+		}
+		cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: deadAddress(t)})
+		cancel()
+		if cat != nil || client != nil || !errors.Is(err, want) {
+			t.Fatalf("deadline=%v cat=%v client=%v cause=%v want=%v", deadline, cat, client, err, want)
+		}
+	}
+}
+
+// Hold the actual gRPC dial in Connecting until after the configuration RPC
+// ends. No TransientFailure transition can rescue the classification.
+func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
+	old := singleFilerWait
+	singleFilerWait = 40 * time.Millisecond
+	defer func() { singleFilerWait = old }()
+	for _, mode := range []string{"internal window", "progress window", "caller cancel", "caller deadline", "caller custom deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			conn, err := grpc.NewClient("passthrough:///held-dial:1", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			c := &SWFS{cfg: SWFSConfig{FilerGRPC: "held-dial:1"}, conn: conn, fc: filerpb.NewSeaweedFilerClient(conn)}
+			bound, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			conn.Connect()
+			select {
+			case <-started:
+			case <-bound.Done():
+				t.Fatal("dial did not start")
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			var want error
+			customDeadline := errors.New("caller-chosen absolute expiry")
+			if mode == "caller deadline" || mode == "caller custom deadline" {
+				cause := error(context.DeadlineExceeded)
+				if mode == "caller custom deadline" {
+					cause = customDeadline
+				}
+				next, stop := context.WithTimeoutCause(ctx, 20*time.Millisecond, cause)
+				defer stop()
+				ctx = next
+				want = context.DeadlineExceeded
+			}
+			result := make(chan error, 1)
+			go func() { result <- c.CheckSingleFiler(ctx) }()
+			switch mode {
+			case "progress window":
+				cancel(ErrSingleFilerWindowExpired)
+			case "caller cancel":
+				cancel(context.Canceled)
+				want = context.Canceled
+			}
+			select {
+			case err = <-result:
+			case <-bound.Done():
+				t.Fatal("configuration call did not end")
+			}
+			if state := conn.GetState(); state != connectivity.Connecting {
+				t.Fatalf("dial state=%v, want Connecting", state)
+			}
+			if !errors.Is(err, ErrNotSingleFiler) {
+				t.Fatalf("lost census refusal: %v", err)
+			}
+			if want != nil {
+				if !errors.Is(err, want) {
+					t.Fatalf("lost caller cause %v: %v", want, err)
+				}
+			} else if status.Code(err) != codes.Unavailable {
+				t.Fatalf("internal expiry lost remote provenance: %v", err)
+			}
+			if mode == "caller custom deadline" && !errors.Is(err, customDeadline) {
+				t.Fatalf("lost custom deadline cause: %v", err)
+			}
+		})
+	}
+}
+
+// Advancing the deadline at Err reproduces Cause=nil followed by Err=deadline
+// without sleeps or a production hook. Both observations must not be mixed.
+type deadlineAtErr struct {
+	context.Context
+	finish context.CancelCauseFunc
+	cause  error
+	reads  *int
+}
+
+func (c deadlineAtErr) Err() error {
+	if c.reads != nil {
+		*c.reads = *c.reads + 1
+	}
+	c.finish(c.cause)
+	return context.DeadlineExceeded
+}
+func TestSingleFilerConfigurationErrorDeadlineBetweenReads(t *testing.T) {
+	for _, phase := range []string{"configuration", "master observation"} {
+		t.Run(phase, func(t *testing.T) {
+			custom := errors.New("caller absolute deadline")
+			base, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			reads := 0
+			ctx := deadlineAtErr{Context: base, finish: cancel, cause: custom, reads: &reads}
+			observation := status.Error(codes.Unavailable, phase+" failed before expiry")
+			err := singleFilerContextError(ctx, observation)
+			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, custom) || !strings.Contains(err.Error(), observation.Error()) {
+				t.Fatalf("lost caller deadline/cause or %s diagnostics: %v", phase, err)
+			}
+			if reads != 1 {
+				t.Fatalf("completion read %d times, want one", reads)
+			}
+		})
+	}
+}
+
+func TestSingleFilerWindowWinsBeforeLaterCallerDeadline(t *testing.T) {
+	parent, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	ctx, cancel := context.WithTimeoutCause(parent, time.Millisecond, ErrSingleFilerWindowExpired)
+	defer cancel()
+	<-ctx.Done()
+	stop(context.DeadlineExceeded)
+	err := singleFilerContextError(ctx, status.Error(codes.DeadlineExceeded, "RPC ended"))
+	if status.Code(err) != codes.Unavailable || !errors.Is(err, ErrSingleFilerWindowExpired) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late caller expiry overwrote internal winner: %v", err)
+	}
+}
+
+func TestDialBCatalogKeepsCustomCallerDeadline(t *testing.T) {
+	custom := errors.New("caller-chosen catalog deadline")
+	ctx, stop := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), custom)
+	defer stop()
+	cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: deadAddress(t)})
+	if cat != nil || client != nil || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, custom) {
+		t.Fatalf("lost direct caller deadline: cat=%v client=%v err=%v", cat, client, err)
+	}
+}
+
+type failedCensusMaster struct {
+	masterpb.UnimplementedSeaweedServer
+	stall bool
+	calls atomic.Int32
+}
+
+func (m *failedCensusMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
+	m.calls.Add(1)
+	if m.stall {
+		<-ctx.Done()
+		return nil, status.Error(codes.Canceled, "master census call canceled")
+	}
+	return nil, status.Error(codes.Unavailable, "master census offline")
+}
+
+// Configuration succeeds. The caller then expires after a master observation,
+// either in the retry pause or inside the master RPC, through both public APIs.
+func TestMasterCensusKeepsCustomCallerDeadline(t *testing.T) {
+	old := singleFilerRetry
+	singleFilerRetry = time.Hour
+	defer func() { singleFilerRetry = old }()
+	for _, direct := range []bool{false, true} {
+		for _, stall := range []bool{false, true} {
+			t.Run(fmt.Sprintf("catalog=%v/inflight=%v", direct, stall), func(t *testing.T) {
+				m := &failedCensusMaster{stall: stall}
+				lis, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				server := grpc.NewServer()
+				masterpb.RegisterSeaweedServer(server, m)
+				go func() { _ = server.Serve(lis) }()
+				t.Cleanup(server.Stop)
+				_, port, _ := net.SplitHostPort(lis.Addr().String())
+				c, _ := startConfigFiler(t, &configFiler{masters: []string{"127.0.0.1:9333." + port}})
+				warm, stopWarm := context.WithTimeout(context.Background(), 5*time.Second)
+				_, err = c.fc.GetFilerConfiguration(warm, &filerpb.GetFilerConfigurationRequest{})
+				stopWarm()
+				if err != nil {
+					t.Fatal(err)
+				}
+				custom := errors.New("caller-chosen master census deadline")
+				ctx, stop := context.WithTimeoutCause(context.Background(), 500*time.Millisecond, custom)
+				defer stop()
+				if direct {
+					cat, client, e := DialBCatalog(ctx, c.cfg)
+					err = e
+					if cat != nil || client != nil {
+						t.Fatal("incomplete census admitted a catalog")
+					}
+				} else {
+					err = c.CheckSingleFiler(ctx)
+				}
+				if m.calls.Load() != 1 || !errors.Is(err, ErrNotSingleFiler) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, custom) || !strings.Contains(err.Error(), "leader report") {
+					t.Fatalf("calls=%d caller deadline/cause or master diagnostics lost: %v", m.calls.Load(), err)
+				}
+				if !stall && !strings.Contains(err.Error(), "master census offline") {
+					t.Fatalf("lost stored Unavailable observation: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A malformed configured address is known before any census request. An
+// earlier unavailable master must not hide it behind the startup window.
+func TestCheckSingleFilerValidatesAllMasterAddressesBeforeCensus(t *testing.T) {
+	m := &nodesMaster{stall: true}
+	valid := startMaster(t, m)
+	f := &configFiler{masters: []string{valid, "m1:9333.notaport"}}
+	c, _ := startConfigFiler(t, f)
+	// Keep the cold gRPC handshake outside the check's short window.
+	setup, cancelSetup := context.WithTimeout(context.Background(), 5*time.Second)
+	_, setupErr := c.fc.GetFilerConfiguration(setup, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
+	cancelSetup()
+	if setupErr != nil {
+		t.Fatalf("warm filer configuration: %v", setupErr)
+	}
+	oldWait, oldAttempt := singleFilerWait, singleFilerAttempt
+	singleFilerWait, singleFilerAttempt = 100*time.Millisecond, 50*time.Millisecond
+	defer func() { singleFilerWait, singleFilerAttempt = oldWait, oldAttempt }()
+	err := c.CheckSingleFiler(context.Background())
+	m.mu.Lock()
+	calls := m.leaderCalls
+	m.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("invalid configured master reached census: %d master requests", calls)
+	}
+	if !errors.Is(err, ErrNotSingleFiler) || errors.Is(err, ErrSingleFilerWindowExpired) || status.Code(err) == codes.Unavailable || !strings.Contains(err.Error(), "m1:9333.notaport") || !strings.Contains(err.Error(), "rerun when they answer") {
+		t.Fatalf("invalid configured master must refuse before census: %v", err)
+	}
 }

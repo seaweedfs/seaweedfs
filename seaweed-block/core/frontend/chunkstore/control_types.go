@@ -15,6 +15,10 @@ import (
 // its final write (spec §2.3).
 const DefaultOpDeadline = 5 * time.Minute
 
+// CutAPIVersion is the integer response protocol of the manual cut endpoints.
+// Clients accept this version and its predecessor; requests carry no version.
+const CutAPIVersion = 1
+
 // ErrNotAdmitted marks a delete admission error that is a definite refusal
 // (nothing was recorded). Any other admission error leaves the outcome
 // unknown.
@@ -50,7 +54,7 @@ const (
 	CodeDeadlineExceeded  = "deadline_exceeded"
 	CodeRemoteUnavailable = "remote_unavailable"
 	CodeRemoteFull        = "remote_full" // the chunk store has no space; retry after adding capacity
-	CodeQueueFull         = "queue_full" // pending reclamation work must drain before another producer publishes
+	CodeQueueFull         = "queue_full"  // pending reclamation work must drain before another producer publishes
 	CodeOutcomeUnknown    = "outcome_unknown"
 	CodeInvalidLabel      = "invalid_label"
 )
@@ -118,7 +122,6 @@ type SnapshotInfo struct {
 	CutLSN     uint64             `json:"cutLSN"`
 	CreatedNs  int64              `json:"createdNs"`
 	State      string             `json:"state"`
-	ChunkCount int                `json:"chunkCount"`
 	// ManifestBytes is the snapshot's manifest size (its root and every
 	// segment), written once by the commit that named it; null when unknown
 	// (a snapshot named before v1.1 recorded it), never 0.
@@ -153,4 +156,18 @@ func ValidateSnapshotClass(class string) error {
 		return nil
 	}
 	return catErr(CodeInvalidClass, false, nil, "snapshot class %q: want %q, %q or %q", class, layout.ClassSemantic, layout.ClassPinned, layout.ClassScheduled)
+}
+
+// ValidateNewSnapshotName checks admission of a new name only. Existing HEAD
+// names remain readable and usable by delete and restore after an upgrade.
+func ValidateNewSnapshotName(name string) error {
+	valid := len(name) >= 1 && len(name) <= layout.MaxSnapshotNameBytes && name != "." && name != ".."
+	for i := 0; valid && i < len(name); i++ {
+		c := name[i]
+		valid = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+	}
+	if !valid {
+		return catErr(CodeInvalidName, false, nil, "snapshot name must be 1..64 ASCII letters, digits, '.', '_' or '-', excluding '.' and '..'")
+	}
+	return nil
 }
