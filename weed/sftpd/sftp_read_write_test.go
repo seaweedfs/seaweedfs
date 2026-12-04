@@ -320,3 +320,30 @@ func TestReadWriteOpenFileRemovedDuringCopyNeedsRead(t *testing.T) {
 		t.Fatalf("read of a write-only file removed during the copy = %q (err=%v), want refused", b[:n], err)
 	}
 }
+
+// Bytes a truncate cut off stay gone when the file grows again: the grown
+// range reads as zeros, not as the old content.
+func TestTruncateThenGrowReadsZeros(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	for _, size := range []int64{2, 6} {
+		if err := rw.client.Truncate("/b/rw.txt", size); err != nil {
+			t.Fatalf("truncate to %d: %v", size, err)
+		}
+		// the fake filer records an update without storing it
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
+		rw.fake.mu.Unlock()
+	}
+	f, err := rw.client.Open("/b/rw.txt")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if want := "ab\x00\x00\x00\x00"; string(got) != want {
+		t.Fatalf("read %q, want %q", got, want)
+	}
+}

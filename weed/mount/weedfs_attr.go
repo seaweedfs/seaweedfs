@@ -178,26 +178,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 					fh.noteRewrite()
 				}
 			}
-			// fmt.Printf("truncate %v \n", fullPath)
-			var chunks []*filer_pb.FileChunk
-			var truncatedChunks []*filer_pb.FileChunk
-			for _, chunk := range cut {
-				int64Size := int64(chunk.Size)
-				if chunk.Offset+int64Size > int64(size) {
-					// this chunk is truncated
-					int64Size = int64(size) - chunk.Offset
-					if int64Size > 0 {
-						chunks = append(chunks, chunk)
-						glog.V(4).Infof("truncated chunk %+v from %d to %d\n", chunk.GetFileIdString(), chunk.Size, int64Size)
-						chunk.Size = uint64(int64Size)
-					} else {
-						glog.V(4).Infof("truncated whole chunk %+v\n", chunk.GetFileIdString())
-						truncatedChunks = append(truncatedChunks, chunk)
-					}
-				} else {
-					chunks = append(chunks, chunk)
-				}
-			}
+			chunks := filer.CutChunksAt(cut, int64(size))
 			// set the new chunks and reset entry cache
 			entry.Chunks = chunks
 			if fh != nil {
@@ -213,7 +194,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		entry.Attributes.FileSize = size
 		if size == 0 {
-			clearS3Encryption(entry)
+			filer.ClearS3Encryption(entry)
 			if fh != nil {
 				fh.entry.sseCheck = sync.Once{}
 			}

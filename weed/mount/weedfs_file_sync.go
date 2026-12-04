@@ -628,7 +628,7 @@ func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, s
 			chunks = append(chunks, c)
 			continue
 		}
-		held, err := expandManifestAt(c, -1, resolve, 1)
+		held, err := filer.ExpandManifestAt(c, -1, resolve)
 		if err != nil {
 			glog.V(1).Infof("content flush %s: %v", path, err)
 			return nil
