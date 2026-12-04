@@ -184,7 +184,7 @@ func TestCompleteMultipartResultChecksumFromEntry(t *testing.T) {
 		s3_constants.ExtChecksumType:      []byte(s3_constants.ChecksumTypeComposite),
 	}}
 
-	result := completeMultipartResult(httptest.NewRequest(http.MethodPost, "/bucket/key", nil), input, "\"etag-1\"", entry)
+	result := (&S3ApiServer{}).completeMultipartResult(httptest.NewRequest(http.MethodPost, "/bucket/key", nil), input, "\"etag-1\"", entry)
 	if result.ChecksumCRC32C != "fx4FQw==-1" {
 		t.Fatalf("ChecksumCRC32C = %q, want %q", result.ChecksumCRC32C, "fx4FQw==-1")
 	}
