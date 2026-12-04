@@ -287,14 +287,14 @@ func (store *UniversalRedis2Store) RemoveExpiredLeftover(ctx context.Context, fu
 	if name == "" {
 		return false, nil
 	}
-	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name), nil
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
 }
 
 // removeOrphanedDirectoryListMember reports whether it removed the member for good.
-func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool) {
+func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool, err error) {
 	// a directory converted to super large after accumulating members still has a legacy index
 	if store.isSuperLargeDirectory(string(dirPath)) {
-		return false
+		return false, nil
 	}
 
 	// survive the listing request being canceled mid-repair
@@ -305,7 +305,7 @@ func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context
 
 	// nothing removed leaves nothing to put back
 	if n, err := store.Client.ZRem(ctx, dirListKey, fileName).Result(); err != nil || n == 0 {
-		return false
+		return false, err
 	}
 
 	// InsertEntry writes the value before adding the member, so a value present
@@ -317,14 +317,14 @@ func (store *UniversalRedis2Store) removeOrphanedDirectoryListMember(ctx context
 		// so a present index holds children a recursive delete still needs to reach
 		children, childrenErr := store.existsOnMaster(ctx, store.getKey(genDirectoryListKey(string(path))))
 		if childrenErr == nil && children == 0 {
-			return true
+			return true, nil
 		}
 	}
 
 	if err := store.Client.ZAddNX(ctx, dirListKey, redis.Z{Score: 0, Member: fileName}).Err(); err != nil {
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
 	}
-	return false
+	return false, nil
 }
 
 const (

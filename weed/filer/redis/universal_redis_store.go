@@ -232,11 +232,11 @@ func (store *UniversalRedisStore) RemoveExpiredLeftover(ctx context.Context, ful
 	if name == "" {
 		return false, nil
 	}
-	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name), nil
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
 }
 
 // removeOrphanedDirectoryListMember reports whether it removed the member for good.
-func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool) {
+func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) (removed bool, err error) {
 	// survive the listing request being canceled mid-repair
 	ctx = context.WithoutCancel(ctx)
 
@@ -245,7 +245,7 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 
 	// nothing removed leaves nothing to put back
 	if n, err := store.Client.SRem(ctx, dirListKey, fileName).Result(); err != nil || n == 0 {
-		return false
+		return false, err
 	}
 
 	// a value present again here belongs to a concurrent recreate whose SAdd raced our SRem
@@ -254,14 +254,14 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 		// empty sets self-delete, so a present child index holds children a recursive delete still needs to reach
 		children, childrenErr := store.Client.Exists(ctx, genDirectoryListKey(string(path))).Result()
 		if childrenErr == nil && children == 0 {
-			return true
+			return true, nil
 		}
 	}
 
 	if err := store.Client.SAdd(ctx, dirListKey, fileName).Err(); err != nil {
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
 	}
-	return false
+	return false, nil
 }
 
 func genDirectoryListKey(dir string) (dirList string) {

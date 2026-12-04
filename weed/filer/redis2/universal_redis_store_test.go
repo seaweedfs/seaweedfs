@@ -563,3 +563,17 @@ func TestInsertEntryOverAnExistingEntryReplacesIt(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveExpiredLeftoverReportsAFailedRemoval(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	dirListKey := store.getKey(genDirectoryListKey(string(dir)))
+	if err := store.Client.Set(ctx, dirListKey, "not a sorted set", 0).Err(); err != nil {
+		t.Fatalf("set %s: %v", dirListKey, err)
+	}
+	t.Cleanup(func() { store.Client.Del(ctx, dirListKey) })
+
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("expired")); err == nil || removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v, want the failed removal reported", removed, err)
+	}
+}
