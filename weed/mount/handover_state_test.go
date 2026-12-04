@@ -1132,8 +1132,12 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 	h.ReleaseHandle(stays) // its removal timer fires in the exporter
 	waitUntil("the removal timer of the stays record", func() bool {
 		_, recorded := h.paths[stays]
+		return !recorded && len(h.wake) == 0
+	})
+	h.wake <- struct{}{} // the writer takes it only once done with the removal's wake
+	waitUntil("the stopped writer to leave the removal queued", func() bool {
 		_, queued := h.dirty[stays]
-		return !recorded && queued && len(h.wake) == 0
+		return queued && len(h.wake) == 0
 	})
 	kv.waitFor(t, renamed, "/newest")
 	kv.waitFor(t, stays, "/stays")
