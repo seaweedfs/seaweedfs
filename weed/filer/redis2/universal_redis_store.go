@@ -339,8 +339,13 @@ func (store *UniversalRedis2Store) existsOnMaster(ctx context.Context, key strin
 	return runScript(ctx, store.Client, existsScript, existsScriptSHA1, []string{key}).Int64()
 }
 
+// isLogicallyExpired judges an entry as the filer does (Entry.ExpiresAt), since
+// a listing here removes what it finds expired. An S3 object's TTL counts from
+// its mtime, which an overwrite moves while Crtime stays; a directory never
+// expires.
 func isLogicallyExpired(entry *filer.Entry) bool {
-	return entry.TtlSec > 0 && entry.Attr.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // deletes the value only when it still holds exactly the bytes the expiry decision was made on;
