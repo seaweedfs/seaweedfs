@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // FlushForHandover publishes everything a handover would otherwise refuse to
@@ -24,7 +25,8 @@ import (
 // another thread: run it once then, so the bulk of the uploads is not part of
 // the pause, and again after the FUSE server stopped reading requests, for
 // what became dirty in between. ExportHandoverState still refuses whatever is
-// left (a failed flush leaves its handle dirty).
+// left (a failed flush leaves its handle dirty, and a file closed during the
+// first run may still drain in the background).
 func (wfs *WFS) FlushForHandover(ctx context.Context) error {
 	done := make(chan error, 1)
 	go func() { done <- wfs.flushForHandover(ctx) }()
@@ -53,12 +55,21 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 		}
 	}
 
-	var dirty []*FileHandle
+	// Requests are still served during the first run, so each handle's state
+	// is read under the lock its writers hold. The map's lock is only held to
+	// list the handles: a handle's flush lock is never taken under it.
+	type openHandle struct {
+		fh *FileHandle
+		// deferred is asyncFlushPending, read under the map's lock as RELEASE
+		// reads it. A close sets it with no lock, so a flag missed here waits
+		// for the run after the FUSE server stopped; the export refuses the
+		// handle until then.
+		deferred bool
+	}
 	wfs.fhMap.RLock()
+	handles := make([]openHandle, 0, len(wfs.fhMap.inode2fh))
 	for _, fh := range wfs.fhMap.inode2fh {
-		if fh.dirtyMetadata || fh.dirtyContent || fh.asyncFlushPending || fh.dirtyPages.HasPendingUploads() {
-			dirty = append(dirty, fh)
-		}
+		handles = append(handles, openHandle{fh, fh.asyncFlushPending})
 	}
 	wfs.fhMap.RUnlock()
 
@@ -72,21 +83,29 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 		concurrency = 16
 	}
 	sem := make(chan struct{}, concurrency)
-	for _, fh := range dirty {
+	for _, h := range handles {
 		if ctx.Err() != nil {
 			break
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(fh *FileHandle) {
+		go func(h openHandle) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); !status.Ok() {
+			if !h.deferred && !wfs.hasUnflushedState(h.fh) {
+				return
+			}
+			// Closed since it was listed: its release, or the background
+			// drain waited for above on the next run, deals with it.
+			if !wfs.fhMap.isOpen(h.fh) {
+				return
+			}
+			if status := wfs.doFlush(context.Background(), h.fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); !status.Ok() {
 				mu.Lock()
-				errs = append(errs, fmt.Errorf("flush %s: status %v", fh.FullPath(), status))
+				errs = append(errs, fmt.Errorf("flush %s: status %v", h.fh.FullPath(), status))
 				mu.Unlock()
 			}
-		}(fh)
+		}(h)
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
@@ -105,4 +124,20 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 		glog.Warningf("flush before handover: %d handles failed to flush", len(errs))
 	}
 	return errors.Join(errs...)
+}
+
+// hasUnflushedState reports whether fh has anything a flush would publish. It
+// waits for the handle's flush lock: writes, truncates and flushes change this
+// state under it.
+func (wfs *WFS) hasUnflushedState(fh *FileHandle) bool {
+	lock := wfs.fhLockTable.AcquireLock("FlushForHandover", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	return fh.dirtyMetadata || fh.dirtyContent || fh.dirtyPages.HasPendingUploads()
+}
+
+// isOpen reports whether fh is still the handle of its inode with an open left.
+func (i *FileHandleToInode) isOpen(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	return i.inode2fh[fh.inode] == fh && fh.counter > 0
 }

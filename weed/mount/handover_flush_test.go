@@ -5,9 +5,12 @@ package mount
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -72,5 +75,72 @@ func TestFlushForHandoverHonoursDeadline(t *testing.T) {
 	defer cancel()
 	if err := wfs.FlushForHandover(ctx); err == nil {
 		t.Fatal("expected the deadline to end the wait")
+	}
+}
+
+// The first run happens while requests are served: writes and flushes change
+// a handle's dirty state under its flush lock, and opens and closes change the
+// handle map, while the flush looks for what to publish. Meant for -race.
+func TestFlushForHandoverAlongsideWritesAndCloses(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	plain := func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}}
+	}
+	now := time.Now().Unix()
+	var written []*FileHandle
+	for i := 0; i < 8; i++ {
+		path := util.FullPath(fmt.Sprintf("/w%d", i))
+		inode := wfs.inodeToPath.Lookup(path, now, false, false, 0, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, plain(path.Name()), 1, 1, false)
+		fh.RememberPath(path)
+		written = append(written, fh)
+	}
+	churned := wfs.inodeToPath.Lookup("/churn", now, false, false, 0, true)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { // a write, and the flush that publishes it, on every handle
+		defer wg.Done()
+		for {
+			for _, fh := range written {
+				lock := wfs.fhLockTable.AcquireLock("write", fh.fh, util.ExclusiveLock)
+				fh.dirtyMetadata, fh.dirtyContent = true, true
+				fh.dirtyMetadata, fh.dirtyContent = false, false
+				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	go func() { // another file opened and closed over and over
+		defer wg.Done()
+		for {
+			_, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, churned, plain("churn"), 1, 1, false)
+			wfs.ReleaseHandle(id)
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := 0; i < 300; i++ {
+		if err := wfs.FlushForHandover(ctx); err != nil {
+			t.Fatalf("flush %d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	for _, fh := range written {
+		if fh.counter != 1 || fh.dirtyMetadata {
+			t.Fatalf("%s: counter %d, dirty %v", fh.FullPath(), fh.counter, fh.dirtyMetadata)
+		}
 	}
 }
