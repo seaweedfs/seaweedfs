@@ -99,11 +99,12 @@ type handoverMountOptions struct {
 	// The kernel's mount options, from the flags and -o, which a successor
 	// cannot change. Without default_permissions the kernel leaves the
 	// permission checks to the mount, and a successor that counts on the
-	// kernel would make none; a successor started with another ro or
-	// allow_other would run with the old ones without knowing.
-	DefaultPermissions bool `json:"defaultPermissions"`
-	ReadOnly           bool `json:"readOnly"`
-	AllowOthers        bool `json:"allowOthers"`
+	// kernel would make none; a successor started with other mount flags
+	// (ro, noexec, nosuid, ...) or allow_other would run with the old ones
+	// without knowing. MountFlags are sorted.
+	DefaultPermissions bool     `json:"defaultPermissions"`
+	AllowOthers        bool     `json:"allowOthers"`
+	MountFlags         []string `json:"mountFlags"`
 	// Filers are the filer addresses as host:port, sorted. A successor must
 	// name one of them: a filer serves one filer store, so a filer in common
 	// means the store that the open files, the inode table's names and the
@@ -125,8 +126,8 @@ func (wfs *WFS) handoverMountOptions() *handoverMountOptions {
 		Filers:      filers,
 
 		DefaultPermissions: wfs.option.KernelDefaultPermissions,
-		ReadOnly:           wfs.option.KernelReadOnly,
 		AllowOthers:        wfs.option.KernelAllowOther,
+		MountFlags:         wfs.option.KernelMountFlags,
 	}
 }
 
@@ -146,8 +147,10 @@ func (o *handoverMountOptions) mismatch(theirs *handoverMountOptions) string {
 	add("routed locking (-dlm)", o.RoutedLocks, theirs.RoutedLocks)
 	add("-nfsExport", o.NfsExport, theirs.NfsExport)
 	add("default_permissions (-defaultPermissions or -o)", o.DefaultPermissions, theirs.DefaultPermissions)
-	add("ro (-readOnly or -o)", o.ReadOnly, theirs.ReadOnly)
 	add("allow_other (-allowOthers or -o)", o.AllowOthers, theirs.AllowOthers)
+	if !slices.Equal(o.MountFlags, theirs.MountFlags) {
+		diffs = append(diffs, fmt.Sprintf("the mount flags (-readOnly and -o) are %s here and %s in the new process", strings.Join(o.MountFlags, ","), strings.Join(theirs.MountFlags, ",")))
+	}
 	if !slices.ContainsFunc(o.Filers, func(f string) bool { return slices.Contains(theirs.Filers, f) }) {
 		diffs = append(diffs, fmt.Sprintf("the filers are %s here and %s in the new process, none in common", strings.Join(o.Filers, ","), strings.Join(theirs.Filers, ",")))
 	}

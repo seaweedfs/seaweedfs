@@ -13,6 +13,7 @@ import (
 	"path"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,6 +202,48 @@ func hasExtraMountOption(option *MountOptions, name string) bool {
 	return false
 }
 
+// mountFlagOptions are the generic mount options, by the flag of the kernel's
+// mount each one sets or clears. relatime is left out: the kernel uses it
+// unless noatime or strictatime is set, so the option changes nothing.
+var mountFlagOptions = map[string]struct {
+	flag string
+	set  bool
+}{
+	"ro": {"ro", true}, "rw": {"ro", false},
+	"nosuid": {"nosuid", true}, "suid": {"nosuid", false},
+	"nodev": {"nodev", true}, "dev": {"nodev", false},
+	"noexec": {"noexec", true}, "exec": {"noexec", false},
+	"sync": {"sync", true}, "async": {"sync", false},
+	"dirsync": {"dirsync", true},
+	"noatime": {"noatime", true}, "atime": {"noatime", false},
+	"nodiratime": {"nodiratime", true}, "diratime": {"nodiratime", false},
+	"strictatime": {"strictatime", true}, "nostrictatime": {"strictatime", false},
+	"lazytime": {"lazytime", true}, "nolazytime": {"lazytime", false},
+	"nosymfollow": {"nosymfollow", true}, "symfollow": {"nosymfollow", false},
+}
+
+// kernelMountFlags returns the generic flags, sorted, that the kernel's mount
+// gets from the options go-fuse mounts with. fusermount3 and go-fuse's direct
+// mount both start from nosuid and nodev and apply the options in order, so a
+// later option wins: -readOnly adds "ro" before the -o options, and with
+// -o rw the mount is read-write.
+func kernelMountFlags(options []string) []string {
+	set := map[string]bool{"nosuid": true, "nodev": true}
+	for _, option := range options {
+		if o, ok := mountFlagOptions[option]; ok {
+			set[o.flag] = o.set
+		}
+	}
+	flags := make([]string, 0, len(set))
+	for flag, on := range set {
+		if on {
+			flags = append(flags, flag)
+		}
+	}
+	sort.Strings(flags)
+	return flags
+}
+
 // checkFilerTokenFile refuses options a filer token cannot serve. A filer
 // refuses MountRegister, MountList and distributed locks to a scoped token,
 // so peer chunk sharing and -dlm would fail at run time instead of at start.
@@ -237,6 +280,7 @@ type fileSystemParams struct {
 	cacheDirForWrite string
 	cacheMinFree     *util.MinFreeSpace // the parsed -cacheMinFreeSpace
 	takeover         bool               // taking a live mount over: cache directories of its own
+	kernelMountFlags []string           // the generic flags of the kernel's mount (kernelMountFlags)
 
 	// eagerFilerCreate persists a created file's entry at create time rather
 	// than at flush. A platform sets it when it cannot run the flush before
@@ -290,7 +334,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		UidGidMapper:                p.uidGidMapper,
 		IncludeSystemEntries:        *option.includeSystemEntries,
 		DefaultPermissions:          *option.defaultPermissions,
-		KernelReadOnly:              *option.readOnly || hasExtraMountOption(option, "ro"),
+		KernelMountFlags:            p.kernelMountFlags,
 		KernelAllowOther:            *option.allowOthers || hasExtraMountOption(option, "allow_other"),
 		KernelDefaultPermissions:    *option.defaultPermissions || hasExtraMountOption(option, "default_permissions"),
 		DisableXAttr:                *option.disableXAttr,

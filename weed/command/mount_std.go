@@ -338,6 +338,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		cacheDirForWrite: cacheDirForWrite,
 		cacheMinFree:     cacheMinFree,
 		takeover:         takeover,
+		kernelMountFlags: kernelMountFlags(fuseMountOptions.Options),
 	})
 
 	// A takeover finds the mount root there: the running mount serves it, and

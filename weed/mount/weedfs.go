@@ -103,11 +103,12 @@ type Option struct {
 	// skips its own redundant permission checks (and the group lookups behind
 	// them) on those hot paths.
 	DefaultPermissions bool
-	// KernelReadOnly, KernelAllowOther and KernelDefaultPermissions are the
-	// kernel's mount options as the command line sets them, by flag or by
-	// -o. The mount does not act on them; a handover compares them, as a
-	// successor cannot change them.
-	KernelReadOnly           bool
+	// KernelMountFlags (the generic flags: ro, nosuid, nodev, noexec, ...,
+	// sorted), KernelAllowOther and KernelDefaultPermissions are the kernel's
+	// mount options as the command line sets them, by flag or by -o. The
+	// mount does not act on them; a handover compares them, as a successor
+	// cannot change them.
+	KernelMountFlags         []string
 	KernelAllowOther         bool
 	KernelDefaultPermissions bool
 

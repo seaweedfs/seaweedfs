@@ -472,20 +472,27 @@ func TestHandoverDefaultPermissionsMismatchRefusedBeforePause(t *testing.T) {
 	}
 }
 
-// -readOnly and -allowOthers are fixed in the kernel's mount: a successor
-// started with others would run with the old ones without knowing.
+// The kernel's mount options are fixed in the mount: a successor started with
+// others, -readOnly or -o noexec say, would run with the old ones without
+// knowing.
 func TestHandoverKernelMountOptionsMismatchRefused(t *testing.T) {
-	for name, set := range map[string]func(*WFS){
-		"ro (":                  func(w *WFS) { w.option.KernelReadOnly = true },
-		"allow_other (":         func(w *WFS) { w.option.KernelAllowOther = true },
-		"default_permissions (": func(w *WFS) { w.option.KernelDefaultPermissions = !w.option.KernelDefaultPermissions },
+	for _, c := range []struct {
+		name, reason string
+		set          func(*WFS)
+	}{
+		{"ro", "the mount flags (-readOnly and -o) are nodev,nosuid here and nodev,nosuid,ro in the new process",
+			func(w *WFS) { w.option.KernelMountFlags = []string{"nodev", "nosuid", "ro"} }},
+		{"noexec", "are nodev,nosuid here and nodev,noexec,nosuid in the new process",
+			func(w *WFS) { w.option.KernelMountFlags = []string{"nodev", "noexec", "nosuid"} }},
+		{"allow_other", "allow_other (", func(w *WFS) { w.option.KernelAllowOther = true }},
+		{"default_permissions", "default_permissions (", func(w *WFS) { w.option.KernelDefaultPermissions = !w.option.KernelDefaultPermissions }},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(c.name, func(t *testing.T) {
 			r := newHandoverRig(t, HandoverOptions{})
 			dst := newHandoverWFS(t)
-			set(dst)
+			c.set(dst)
 			_, err := dst.BeginTakeover(TakeoverOptions{SocketPath: r.path, MountDir: testMountDir})
-			requireRefused(t, err, name)
+			requireRefused(t, err, c.reason)
 			r.requireRolledBack()
 		})
 	}
