@@ -238,7 +238,7 @@ func TestMultipartPartsUseInitiateEncryptionContext(t *testing.T) {
 	rr := initiateMultipartWithHeaders(s3a, map[string]string{
 		s3_constants.AmzServerSideEncryption:            "aws:kms",
 		s3_constants.AmzServerSideEncryptionAwsKmsKeyId: kmsKey.KeyID,
-		s3_constants.AmzServerSideEncryptionContext:     base64.StdEncoding.EncodeToString([]byte(`{"department":"finance"}`)),
+		s3_constants.AmzServerSideEncryptionContext:     base64.StdEncoding.EncodeToString([]byte(`{"department":"finance","aws:s3:arn":"arn:aws:s3:::other/o"}`)),
 	})
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	var initiated InitiateMultipartUploadResult
@@ -263,7 +263,7 @@ func TestMultipartPartsUseInitiateEncryptionContext(t *testing.T) {
 	sseKey, err := DeserializeSSEKMSMetadata(part.Extended[s3_constants.SeaweedFSSSEKMSKey])
 	require.NoError(t, err)
 	require.Equal(t, "finance", sseKey.EncryptionContext["department"])
-	require.Contains(t, sseKey.EncryptionContext, "aws:s3:arn")
+	require.Equal(t, "arn:aws:s3:::b/o", sseKey.EncryptionContext["aws:s3:arn"])
 }
 
 func TestUploadPartCopyUsesInitiateEncryptionContext(t *testing.T) {
@@ -290,4 +290,14 @@ func TestHandleSSEKMSEncryptionRejectsContextTheKeyServiceRefuses(t *testing.T) 
 	req.Header.Set(s3_constants.AmzServerSideEncryptionContext, base64.StdEncoding.EncodeToString([]byte(`{"department":"finance\tops"}`)))
 	_, _, _, errCode := (&S3ApiServer{}).handleSSEKMSEncryption(req, strings.NewReader("data"), 0)
 	require.Equal(t, s3err.ErrInvalidRequest, errCode)
+}
+
+func TestBuildRequestEncryptionContextKeepsDerivedARN(t *testing.T) {
+	header := base64.StdEncoding.EncodeToString([]byte(`{"aws:s3:arn":"arn:aws:s3:::other","team":"a"}`))
+	encryptionContext, err := buildRequestEncryptionContext("b", "o", false, header)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"aws:s3:arn": "arn:aws:s3:::b/o", "team": "a"}, encryptionContext)
+	encryptionContext, err = buildRequestEncryptionContext("b", "o", true, header)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"aws:s3:arn": "arn:aws:s3:::b", "team": "a"}, encryptionContext)
 }
