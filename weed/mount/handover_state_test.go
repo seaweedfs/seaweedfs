@@ -1022,7 +1022,11 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 
 	close(hold)
 	h.RememberPath(renamed, "/new") // the writer takes it and stays in its write
-	<-held
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer never took the write of the renamed file")
+	}
 	h.ReleaseHandle(closed) // the timer fires: no path, no open, queued behind the held writer
 	waitUntil("the removal timer of the closed file", func() bool {
 		_, recorded := h.paths[closed]
