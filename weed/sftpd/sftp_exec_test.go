@@ -180,14 +180,20 @@ func TestFileHashStopsWhenCanceled(t *testing.T) {
 	}
 }
 
-// A stored size past the largest file offset does not crash the hash.
+// A stored size past the largest file offset fails the hash instead of
+// crashing it or reporting the digest of empty input.
 func TestFileHashOutOfRangeSize(t *testing.T) {
 	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
-		"/home/huge.txt": {Name: "huge.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 63}},
+		"/home/huge.txt":  {Name: "huge.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 63}},
+		"/home/empty.txt": {Name: "empty.txt", Attributes: &filer_pb.FuseAttributes{}},
 	})
 	fs.user.Permissions = map[string][]string{"/": {"read"}}
-	if _, err := fs.fileHash(context.Background(), "sha1", "/home/huge.txt"); err != nil {
-		t.Fatalf("hash: %v", err)
+	if sum, err := fs.fileHash(context.Background(), "sha1", "/home/huge.txt"); err == nil {
+		t.Fatalf("hash of an out-of-range size = %s, want an error", sum)
+	}
+	empty := sha1.Sum(nil)
+	if sum, err := fs.fileHash(context.Background(), "sha1", "/home/empty.txt"); err != nil || sum != hex.EncodeToString(empty[:]) {
+		t.Fatalf("hash of an empty file = %s, %v", sum, err)
 	}
 }
 

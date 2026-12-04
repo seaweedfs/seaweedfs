@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"path"
 	"regexp"
 	"strings"
@@ -168,8 +169,12 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
+	size := filer.FileSize(entry)
+	if size > math.MaxInt64 {
+		return "", fmt.Errorf("size %d is out of range", size)
+	}
 	h := newHash(kind)
-	if err := fs.writeContent(ctx, absPath, entry, int64(filer.FileSize(entry)), ctxWriter{ctx, h}); err != nil {
+	if err := fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
