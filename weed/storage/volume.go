@@ -584,8 +584,9 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	// disk-path operation can ever succeed. Skip remote-tiered volumes, whose .dat
 	// legitimately lives in cloud storage. Only a present .dat is cached for 30s; a
 	// missing one is re-checked every heartbeat so the volume stays suppressed until
-	// the file returns.
-	if status.fileCount > 0 && !v.HasRemoteFile() {
+	// the file returns. A commit on Windows removes the .dat before it renames the
+	// compacted one in, so a compacting volume is not checked.
+	if status.fileCount > 0 && !v.HasRemoteFile() && !v.isCompactionInProgress.Load() {
 		const diskCheckIntervalNs = 30 * int64(time.Second)
 		now := time.Now().UnixNano()
 		if now-v.lastDiskCheckNs.Load() > diskCheckIntervalNs {

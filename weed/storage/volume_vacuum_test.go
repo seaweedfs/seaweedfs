@@ -1504,3 +1504,33 @@ func TestDeleteVolumeDoesNotWaitForCommit(t *testing.T) {
 		t.Fatal("the refused delete dropped the volume")
 	}
 }
+
+// The status a commit pins keeps the volume reported while the commit runs,
+// so the missing-.dat check must not drop it in the gap of a Windows swap.
+func TestCompactingVolumeIsNotTakenForPhantom(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	dat := v.FileName(".dat")
+	if err := os.Rename(dat, dat+".swapping"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	defer os.Rename(dat+".swapping", dat)
+
+	v.isCompactionInProgress.Store(true)
+	_, during := v.ToVolumeInformationMessage(nil)
+	v.isCompactionInProgress.Store(false)
+	if during == nil {
+		t.Fatal("a compacting volume was dropped from the report")
+	}
+	if _, m := v.ToVolumeInformationMessage(nil); m != nil {
+		t.Fatal("a volume whose .dat is missing was reported")
+	}
+}
