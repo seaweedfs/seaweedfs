@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // A mid-commit crash can leave an old .ldb (with a high watermark) beside a
@@ -296,16 +297,23 @@ func TestLevelDbNeedleMapReopenUsesSavedCounters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open ldb: %v", err)
 	}
-	if _, err := db.Get(metricSnapshotKey, nil); err != nil {
+	saved, err := db.Get(metricSnapshotKey, nil)
+	if err != nil {
 		t.Fatalf("close saved no counters: %v", err)
+	}
+	want := recountForTest(t, dir)
+	// skew the saved file count so a reopen that recounts instead shows
+	want.FileCounter += 1000
+	util.Uint64toBytes(saved[16:], uint64(want.FileCounter))
+	if err := db.Put(metricSnapshotKey, saved, nil); err != nil {
+		t.Fatalf("rewrite saved counters: %v", err)
 	}
 	db.Close()
 
-	want := recountForTest(t, dir)
 	m = openLevelDbMapForTest(t, dir)
 	defer m.Close()
 	if m.mapMetric != want {
-		t.Fatalf("counters after reopen = %+v, recount = %+v", m.mapMetric, want)
+		t.Fatalf("counters after reopen = %+v, saved = %+v", m.mapMetric, want)
 	}
 	if _, err := m.db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
 		t.Fatalf("saved counters still present after open: %v", err)

@@ -2770,15 +2770,37 @@ mod tests {
     #[test]
     fn test_redb_close_saves_counters_and_load_consumes_them() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut nm, _, idx_path) = open_writable_redb(dir.path());
+        let (mut nm, db_path, idx_path) = open_writable_redb(dir.path());
         write_mix(&mut nm, 1);
         nm.close();
         drop(nm);
 
-        let want = recount(&idx_path);
+        // skew the saved file count so a load that recounts instead shows
+        let idx_size = std::fs::metadata(&idx_path).unwrap().len();
+        let mut want = recount(&idx_path);
+        want.0 += 1000;
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(METRIC_TABLE).unwrap();
+                let saved = table
+                    .get(METRIC_AT_CLOSE)
+                    .unwrap()
+                    .expect("close saved no counters")
+                    .value()
+                    .to_vec();
+                let metric = NeedleMapMetric::from_snapshot(&saved, idx_size).unwrap();
+                metric.file_count.fetch_add(1000, Ordering::Relaxed);
+                table
+                    .insert(METRIC_AT_CLOSE, metric.to_snapshot(idx_size).as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
         let (mut nm, _, _) = open_writable_redb(dir.path());
         assert_eq!(counters(&nm.metric), want);
-        let idx_size = std::fs::metadata(&idx_path).unwrap().len();
         assert!(
             nm.take_metric_snapshot(idx_size).unwrap().is_none(),
             "load must consume the saved counters"
