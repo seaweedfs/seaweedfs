@@ -460,7 +460,8 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 
 			var encryptionContext map[string]string
 			if contextBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSEncryptionContext]; exists {
-				if err := json.Unmarshal(contextBytes, &encryptionContext); err != nil {
+				var err error
+				if encryptionContext, err = parseEncryptionContext(string(contextBytes)); err != nil {
 					glog.Errorf("Failed to parse encryption context for upload %s: %v", uploadID, err)
 					encryptionContext = BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 				}

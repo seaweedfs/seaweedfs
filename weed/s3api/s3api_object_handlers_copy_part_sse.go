@@ -286,7 +286,8 @@ func (s3a *S3ApiServer) applyDestSSEHeadersToCopyRequest(
 
 		var encryptionContext map[string]string
 		if cb, ok := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSEncryptionContext]; ok {
-			if err := json.Unmarshal(cb, &encryptionContext); err != nil {
+			var err error
+			if encryptionContext, err = parseEncryptionContext(string(cb)); err != nil {
 				glog.Errorf("UploadPartCopy: failed to parse SSE-KMS context for upload %s: %v", uploadID, err)
 				encryptionContext = nil
 			}

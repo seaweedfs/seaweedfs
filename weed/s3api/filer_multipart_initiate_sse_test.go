@@ -3,6 +3,7 @@ package s3api
 import (
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -202,4 +203,54 @@ func TestNewMultipartUploadRejectsInvalidSSEHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultipartPartsUseInitiateEncryptionContext(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	s3a, f := newMultipartInitiateSSETestServer(t, nil)
+
+	rr := initiateMultipartWithHeaders(s3a, map[string]string{
+		s3_constants.AmzServerSideEncryption:            "aws:kms",
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId: kmsKey.KeyID,
+		s3_constants.AmzServerSideEncryptionContext:     base64.StdEncoding.EncodeToString([]byte(`{"department":"finance"}`)),
+	})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var initiated InitiateMultipartUploadResult
+	require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &initiated))
+	uploadID := *initiated.UploadId
+
+	req := httptest.NewRequest(http.MethodPut, "http://s3/b/o?partNumber=1&uploadId="+uploadID, strings.NewReader("multipart part data"))
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	rr = httptest.NewRecorder()
+	s3a.PutObjectPartHandler(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var part *filer_pb.Entry
+	for path, entry := range f.entries {
+		if strings.HasPrefix(path, "/buckets/b/"+s3_constants.MultipartUploadsFolder+"/"+uploadID+"/") && !entry.IsDirectory {
+			part = entry
+		}
+	}
+	require.NotNil(t, part)
+	sseKey, err := DeserializeSSEKMSMetadata(part.Extended[s3_constants.SeaweedFSSSEKMSKey])
+	require.NoError(t, err)
+	require.Equal(t, "finance", sseKey.EncryptionContext["department"])
+	require.Contains(t, sseKey.EncryptionContext, "aws:s3:arn")
+}
+
+func TestUploadPartCopyUsesInitiateEncryptionContext(t *testing.T) {
+	uploadEntry := &filer_pb.Entry{Extended: map[string][]byte{
+		s3_constants.SeaweedFSSSEKMSKeyID:             []byte("mpu-key"),
+		s3_constants.SeaweedFSSSEKMSEncryptionContext: []byte(base64.StdEncoding.EncodeToString([]byte(`{"department":"finance"}`))),
+		s3_constants.SeaweedFSSSEKMSBaseIV:            []byte(base64.StdEncoding.EncodeToString(make([]byte, s3_constants.AESBlockSize))),
+	}}
+	req := httptest.NewRequest(http.MethodPut, "http://s3/b/o?partNumber=1&uploadId=u", nil)
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	require.NoError(t, (&S3ApiServer{}).applyDestSSEHeadersToCopyRequest(req, uploadEntry, "u"))
+	encryptionContext, err := parseEncryptionContext(req.Header.Get(s3_constants.AmzServerSideEncryptionContext))
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"department": "finance"}, encryptionContext)
 }
