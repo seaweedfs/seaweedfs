@@ -143,8 +143,8 @@ func (nl *ItemList) WriteName(name string) error {
 				return err
 			}
 
-			// point skip list to current Y
-			if err := nl.ItemAdd(lookupKey, prevNodeReference.ElementPointer); err != nil {
+			// point skip list to current Y, keyed by its smallest name now that name went to X
+			if err := nl.ItemAdd([]byte(nl.NodeMin(prevNodeReference)), prevNodeReference.ElementPointer); err != nil {
 				return err
 			}
 			return nil
