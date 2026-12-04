@@ -356,8 +356,9 @@ Running the stop again on a stopped volume answers `not running (inactive): noth
 you know no guest uses the volume (for example, a killed VM), add `--force`.
 
 **blockmaster and the holders on one host.** A holder that loses blockmaster for about 20 s loses its lease. It
-exits 75 and systemd restarts it 5 s later. Its unit `Wants=` blockmaster, so that restart starts a stopped
-blockmaster again. To keep blockmaster down for maintenance, stop the volumes on that host first.
+exits 75 and systemd restarts it 5 s later. From v1.1.1 the volume unit orders after blockmaster without starting it,
+so a blockmaster stopped on purpose stays stopped. A v1.1.0 unit `Wants=` blockmaster, so that restart starts a
+stopped blockmaster again: on v1.1.0, to keep blockmaster down for maintenance, stop the volumes on that host first.
 
 ## 5. Snapshots, restore and verification
 
