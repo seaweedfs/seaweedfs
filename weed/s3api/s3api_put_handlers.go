@@ -59,7 +59,7 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 	glog.V(3).Infof("handleSSEKMSEncryption: SSE-KMS request detected, processing encryption")
 
 	// Parse SSE-KMS headers
-	keyID := r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
+	keyID := sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
 	bucketKeyEnabled := strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
 
 	// Build encryption context

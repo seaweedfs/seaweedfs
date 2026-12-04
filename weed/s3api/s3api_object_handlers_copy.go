@@ -3372,7 +3372,7 @@ func (s3a *S3ApiServer) copyChunksWithSSEKMS(entry *filer_pb.Entry, r *http.Requ
 		if err != nil {
 			glog.V(2).Infof("Could not get bucket metadata for default encryption: %v", err)
 		} else if bucketMetadata != nil && bucketMetadata.Encryption != nil && bucketMetadata.Encryption.SseAlgorithm == "aws:kms" {
-			destKeyID = bucketMetadata.Encryption.KmsKeyId
+			destKeyID = sseKMSKeyIDOrDefault(bucketMetadata.Encryption.KmsKeyId)
 			bucketKeyEnabled = bucketMetadata.Encryption.BucketKeyEnabled
 		}
 	}
