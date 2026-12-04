@@ -72,6 +72,9 @@ type SeaweedSftpFileWriter struct {
 	// pkg/sftp may run pipelined writes in any order.
 	append     bool
 	appendFrom int64
+	// dataEnd is where the copied and written bytes end. Past it, up to the
+	// temp file's size, the file is a hole that Close does not upload.
+	dataEnd int64
 }
 
 type fileStat struct {
@@ -124,6 +127,7 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 			return true, err
 		}
 		w.appendFrom = min(w.appendFrom, int64(attrs.Size))
+		w.dataEnd = min(w.dataEnd, int64(attrs.Size))
 		flags.Size = false
 	}
 	w.changed = true // the upload on close applies it
@@ -137,6 +141,9 @@ func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
 	w.changed = true
 	n, err := w.tmpFile.WriteAt(p, w.offset)
 	w.offset += int64(n)
+	if n > 0 {
+		w.dataEnd = max(w.dataEnd, w.offset)
+	}
 	return n, err
 }
 
@@ -147,7 +154,11 @@ func (w *SeaweedSftpFileWriter) WriteAt(p []byte, off int64) (int, error) {
 		return 0, fmt.Errorf("append to %s: write at offset %d is below the end of the file", w.req.Filepath, off)
 	}
 	w.changed = true
-	return w.tmpFile.WriteAt(p, off)
+	n, err := w.tmpFile.WriteAt(p, off)
+	if n > 0 {
+		w.dataEnd = max(w.dataEnd, off+int64(n))
+	}
+	return n, err
 }
 
 // ReadAt reads the file as written so far. Unless the open truncated it, that
@@ -174,6 +185,10 @@ func (w *SeaweedSftpFileWriter) Close() error {
 		return nil
 	}
 
+	info, err := w.tmpFile.Stat()
+	if err != nil {
+		return err
+	}
 	if _, err := w.tmpFile.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -198,6 +213,10 @@ func (w *SeaweedSftpFileWriter) Close() error {
 		}
 	}
 
+	stats := w.setStats
+	if info.Size() > w.dataEnd {
+		stats = append(stats, fileStat{flags: sftp.FileAttrFlags{Size: true}, attrs: &sftp.FileStat{Size: uint64(info.Size())}})
+	}
 	// Stream the file to the absolute path (after HomeDir translation)
-	return w.fs.putFile(w.absPath, w.tmpFile, w.fs.user, mode, w.setStats)
+	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, w.dataEnd), w.fs.user, mode, stats)
 }

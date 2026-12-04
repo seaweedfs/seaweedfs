@@ -60,7 +60,7 @@ func newRWTest(t *testing.T, perms ...string) *rwTest {
 	fs.user.Permissions = map[string][]string{"/buckets": perms}
 	rw := &rwTest{fs: fs, fake: fake}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		rw.mu.Lock()
 		rw.bodies = append(rw.bodies, string(body))
 		rw.mu.Unlock()
@@ -159,6 +159,88 @@ func TestReadWriteOpenUploadsOnlyChanges(t *testing.T) {
 			}
 			if mode := os.FileMode(rw.fake.lastUpdate.GetEntry().GetAttributes().GetFileMode()).Perm(); c.mode != 0 && mode != c.mode {
 				t.Errorf("stored mode %o, want %o", mode, c.mode)
+			}
+		})
+	}
+}
+
+// A truncate can grow a file to any size without storing anything. Opening it
+// for writing must not turn that size into zeros on the server's disk.
+func TestReadWriteOpenGrownFile(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	const size = 1 << 40
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/grown.txt"] = &filer_pb.Entry{Name: "grown.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: size, FileMode: 0o644}}
+	rw.fake.mu.Unlock()
+
+	f, err := rw.client.OpenFile("/b/grown.txt", os.O_RDWR)
+	if err != nil {
+		t.Fatalf("open read-write: %v", err)
+	}
+	buf := make([]byte, 2)
+	if n, err := f.ReadAt(buf, 0); n != 2 || string(buf) != "x\x00" {
+		t.Fatalf("read at 0 = %q (err=%v), want %q", buf[:n], err, "x\x00")
+	}
+	if n, err := f.ReadAt(buf, size-2); n != 2 || string(buf) != "\x00\x00" {
+		t.Fatalf("read at the end = %q (err=%v), want two zeros", buf[:n], err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 0 {
+		t.Fatalf("uploaded %d times on close, want none", len(got))
+	}
+}
+
+// Close uploads the bytes up to the last one copied or written, and keeps a
+// hole after them, however it was made, as the file's size.
+func TestCloseKeepsTrailingHoleAsSize(t *testing.T) {
+	const size = 1 << 40
+	for _, c := range []struct {
+		name  string
+		flags int
+		do    func(*sftp.File) error
+		want  string
+	}{
+		{name: "write in grown file", flags: os.O_RDWR, do: func(f *sftp.File) error {
+			_, err := f.WriteAt([]byte("y"), 1)
+			return err
+		}, want: "xy"},
+		{name: "empty write past the data", flags: os.O_RDWR, do: func(f *sftp.File) error {
+			if _, err := f.WriteAt([]byte("y"), 1); err != nil {
+				return err
+			}
+			_, err := f.WriteAt(nil, size-1)
+			return err
+		}, want: "xy"},
+		{name: "ftruncate up", flags: os.O_RDWR | os.O_TRUNC, do: func(f *sftp.File) error {
+			if _, err := f.Write([]byte("abc")); err != nil {
+				return err
+			}
+			return f.Truncate(size)
+		}, want: "abc"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rw := newRWTest(t, PermAll)
+			rw.fake.mu.Lock()
+			rw.fake.entries["/buckets/b/grown.txt"] = &filer_pb.Entry{Name: "grown.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: size, FileMode: 0o644}}
+			rw.fake.mu.Unlock()
+
+			f, err := rw.client.OpenFile("/b/grown.txt", c.flags)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if err := c.do(f); err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if got := rw.uploads(); len(got) != 1 || got[0] != c.want {
+				t.Fatalf("uploaded on close = %q, want one upload of %q", got, c.want)
+			}
+			if got := rw.fake.lastUpdate.GetEntry().GetAttributes().GetFileSize(); got != size {
+				t.Fatalf("stored size %d, want %d", got, uint64(size))
 			}
 		})
 	}
