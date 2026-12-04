@@ -665,28 +665,13 @@ func (s *seeding) records(atNs int64) map[util.FullPath]*dirusage.Record {
 		rootUsage := record.Dirs[""]
 		for rel, usage := range record.Dirs {
 			if rel != "" && !holdsShare(usage, rootUsage) {
-				untrack(record, rel)
+				// its entries stay counted above, and none below holds its share
+				dropTracked(record, rel, parentRelative(rel), true)
 			}
 		}
 		records[root] = record
 	}
 	return records
-}
-
-// untrack drops the record of the directory at rel, whose entries then count
-// toward the directory with a record nearest above it, and so does what they
-// have still to expire.
-func untrack(record *dirusage.Record, rel string) {
-	delete(record.Dirs, rel)
-	above := nearestTracked(record, parentRelative(rel))
-	for _, totals := range record.Expiring {
-		if usage, found := totals[rel]; found {
-			delete(totals, rel)
-			waiting := totals[above]
-			waiting.Add(usage)
-			totals[above] = waiting
-		}
-	}
 }
 
 // holdsShare reports whether a directory with usage holds its share of a
