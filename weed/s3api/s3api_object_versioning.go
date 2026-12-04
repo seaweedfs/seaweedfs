@@ -2026,6 +2026,10 @@ func (s3a *S3ApiServer) ListObjectVersionsHandler(w http.ResponseWriter, r *http
 	keyMarker := decodeListContinuationToken(query.Get("key-marker"))
 	versionIdMarker := query.Get("version-id-marker")
 	delimiter := query.Get("delimiter")
+	if !validListParams(prefix, keyMarker) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidArgument)
+		return
+	}
 
 	encodingTypeUrl, errCode := parseEncodingType(query)
 	if errCode != s3err.ErrNone {
@@ -2587,8 +2591,11 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 // - Before: N×1 to N×12 find operations per list
 // - After: 0 extra find operations (all metadata cached in .versions directory)
 //
+// Without useCached it reads the version file even when the cached metadata is
+// complete, since that keeps no type or user metadata.
+//
 // Returns ErrDeleteMarker if the latest version is a delete marker (expected condition, not an error).
-func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry) (*filer_pb.Entry, error) {
+func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry, useCached bool) (*filer_pb.Entry, error) {
 	// Defensive nil check
 	if versionsDirEntry == nil {
 		return nil, fmt.Errorf("nil .versions directory entry")
@@ -2619,7 +2626,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	mtimeBytes, hasMtime := versionsDirEntry.Extended[s3_constants.ExtLatestVersionMtimeKey]
 	etagBytes, hasEtag := versionsDirEntry.Extended[s3_constants.ExtLatestVersionETagKey]
 
-	if hasSize && hasMtime && hasEtag {
+	if useCached && hasSize && hasMtime && hasEtag {
 		size, sizeErr := strconv.ParseUint(string(sizeBytes), 10, 64)
 		mtime, mtimeErr := strconv.ParseInt(string(mtimeBytes), 10, 64)
 		if sizeErr == nil && mtimeErr == nil {
@@ -2677,11 +2684,16 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	glog.V(3).Infof("getLatestVersionEntryFromDirectoryEntry: fetching version file for %s/%s (no cached metadata)", bucket, normalizedObject)
 
 	bucketDir := s3a.bucketDir(bucket)
-	versionsObjectPath := path.Join(normalizedObject, s3_constants.VersionsFolder)
+	versionsObjectPath := normalizedObject + s3_constants.VersionsFolder
 	latestVersionPath := path.Join(versionsObjectPath, latestVersionFile)
 	latestVersionEntry, err := s3a.getEntry(bucketDir, latestVersionPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get latest version file %s: %v", latestVersionPath, err)
+		// The pointer names a version file that is gone: find the current
+		// version by rescanning .versions/, as GET does for a stale pointer.
+		if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+			return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
+		}
+		return nil, fmt.Errorf("failed to get latest version file %s: %w", latestVersionPath, err)
 	}
 
 	// Check if this is a delete marker (should not be shown in regular list)
@@ -2743,7 +2755,11 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 	// nullIsLatest signal), or that the pointer has not replicated to this
 	// filer while the version files have.
 	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-	if regularErr == nil && nullIsLatest {
+	if regularErr != nil && !isFilerNotFound(regularErr) {
+		return nil, fmt.Errorf("read %s/%s: %w", bucket, normalizedObject, regularErr)
+	}
+	hasNull := regularErr == nil && isNullVersionObject(regularEntry, normalizedObject)
+	if hasNull && nullIsLatest {
 		return regularEntry, nil
 	}
 
@@ -2751,7 +2767,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 	if err != nil {
 		return nil, err
 	}
-	if regularErr == nil && nullObjectWins(regularEntry, latestEntry) {
+	if hasNull && nullObjectWins(regularEntry, latestEntry) {
 		return regularEntry, nil
 	}
 	if latestEntry == nil {

@@ -178,12 +178,12 @@ func TestRefreshSurvivesAConfigurationReload(t *testing.T) {
 	server := httptest.NewServer(bao)
 	t.Cleanup(server.Close)
 	manager := seaweedkms.InitializeKMSManager()
-	t.Cleanup(func() { manager.RemoveKMSProvider("reload-test") })
+	t.Cleanup(func() { manager.Close() })
 	config := &seaweedkms.KMSConfig{Provider: "openbao", Config: map[string]interface{}{
 		"address": server.URL, "role_id": "role", "secret_id": "secret",
 	}}
 
-	// A reload closes the provider it replaces; the one that stays must keep refreshing.
+	// The provider a reload leaves in place must keep refreshing.
 	for i := 0; i < 2; i++ {
 		if err := manager.AddKMSProvider("reload-test", config); err != nil {
 			t.Fatalf("AddKMSProvider: %v", err)

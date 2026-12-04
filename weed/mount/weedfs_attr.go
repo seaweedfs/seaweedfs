@@ -121,6 +121,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		active := wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
+		if wfs.shuttingDown.Load() {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
 		// entry is the handle's shared LockedEntry.Entry. Async upload workers

@@ -282,6 +282,9 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		return 0, errUploadRemoved
 	}
 	if resp.Error != "" {
+		if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+			return 0, fmt.Errorf("routed mkfile %s/%s: %w", parentDir, name, sentinel)
+		}
 		return 0, fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
 	}
 	return resp.LogTsNs, nil

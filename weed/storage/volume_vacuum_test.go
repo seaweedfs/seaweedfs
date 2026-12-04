@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -330,7 +331,7 @@ func TestCommitCompactWithoutTempFilesKeepsVolumeLoaded(t *testing.T) {
 	if err := v.CommitCompact(); err == nil {
 		t.Fatal("second commit succeeded without .cpd/.cpx")
 	}
-	if _, _, _, _, _, _, ok := v.collectStatus(); !ok {
+	if _, ok := v.collectStatus(); !ok {
 		t.Fatal("volume dropped out of the heartbeat after the refused commit")
 	}
 	if _, err := os.Stat(v.FileName(".cpc")); !os.IsNotExist(err) {
@@ -372,7 +373,7 @@ func TestCommitCompactMakeupDiffFailureKeepsVolumeLoaded(t *testing.T) {
 	if err := v.CommitCompact(); err == nil {
 		t.Fatal("commit succeeded with a mismatched compaction revision")
 	}
-	if _, _, _, _, _, _, ok := v.collectStatus(); !ok {
+	if _, ok := v.collectStatus(); !ok {
 		t.Fatal("volume dropped out of the heartbeat after a failed makeupDiff")
 	}
 	for i, want := range written {
@@ -1375,5 +1376,161 @@ func TestVacuumKeepsLargestNeedleId(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The heartbeat reads every volume of the server in turn, so one that waits
+// out a long commit stalls the whole heartbeat until the master drops the
+// server.
+func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	for i := uint64(1); i <= 3; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	footprint := v.diskFootprint()
+
+	// A reader the commit has to wait out keeps its exclusive lock pending,
+	// which queues every later RLock behind it.
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	type status struct {
+		message   *master_pb.VolumeInformationMessage
+		footprint uint64
+	}
+	reported := make(chan status, 1)
+	go func() {
+		// MaybeAdjustVolumeMax reads the footprint just before each heartbeat.
+		f := v.diskFootprint()
+		_, m := v.ToVolumeInformationMessage(nil)
+		reported <- status{m, f}
+	}()
+	var during status
+	select {
+	case during = <-reported:
+	case <-time.After(5 * time.Second):
+		v.dataFileAccessLock.RUnlock()
+		<-committed
+		t.Fatal("status read waited for the commit")
+	}
+	v.dataFileAccessLock.RUnlock()
+	if err := <-committed; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if m := during.message; m == nil || m.FileCount != 3 || m.DeleteCount != 1 || m.CompactRevision != 0 {
+		t.Fatalf("status during the commit = %+v, want the volume as the commit started", m)
+	}
+	if during.footprint != footprint {
+		t.Fatalf("footprint during the commit = %d, want %d", during.footprint, footprint)
+	}
+	_, m := v.ToVolumeInformationMessage(nil)
+	if m == nil || m.FileCount != 2 || m.DeleteCount != 0 || m.CompactRevision != 1 {
+		t.Fatalf("status after the commit = %+v, want the compacted volume", m)
+	}
+}
+
+// The heartbeat deletes an expired TTL volume under the location's volumes
+// lock, so a delete that waits out a commit stalls the heartbeat with it.
+func TestDeleteVolumeDoesNotWaitForCommit(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{v.Id: v}}
+	v.location = loc
+	for i := uint64(1); i <= 2; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := loc.deleteVolumeById(v.Id, false, false, false)
+		deleted <- err
+	}()
+	var deleteErr error
+	select {
+	case deleteErr = <-deleted:
+	case <-time.After(5 * time.Second):
+		v.dataFileAccessLock.RUnlock()
+		<-committed
+		t.Fatal("delete waited for the commit")
+	}
+	v.dataFileAccessLock.RUnlock()
+	if err := <-committed; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if deleteErr == nil {
+		t.Fatal("deleted a volume mid-commit")
+	}
+	if _, ok := loc.volumes[v.Id]; !ok {
+		t.Fatal("the refused delete dropped the volume")
+	}
+}
+
+// The status a commit pins keeps the volume reported while the commit runs,
+// so the missing-.dat check must not drop it in the gap of a Windows swap.
+func TestCompactingVolumeIsNotTakenForPhantom(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	dat := v.FileName(".dat")
+	if err := os.Rename(dat, dat+".swapping"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	defer os.Rename(dat+".swapping", dat)
+
+	v.isCompactionInProgress.Store(true)
+	_, during := v.ToVolumeInformationMessage(nil)
+	v.isCompactionInProgress.Store(false)
+	if during == nil {
+		t.Fatal("a compacting volume was dropped from the report")
+	}
+	if _, m := v.ToVolumeInformationMessage(nil); m != nil {
+		t.Fatal("a volume whose .dat is missing was reported")
 	}
 }

@@ -1,0 +1,1 @@
+{"v":1,"body":{"VolumeID":"wl","ReplicaID":"r","Epoch":1,"EndpointVersion":1,"DataAddr":"d","CtrlAddr":"c","WriteSeq":2,"Workspace":{"Lease":{"ReplicaID":"r","Epoch":1,"ExpiresAtNS":1795800001500000000,"MaxClockSkewNS":250000000,"Revoking":false}}},"checksum":"ee2776728d7abf288463dfe8bed47faf177966eecf0225d979643d440bb7fbc0"}

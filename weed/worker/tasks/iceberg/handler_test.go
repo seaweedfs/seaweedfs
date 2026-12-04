@@ -1549,7 +1549,7 @@ func TestExecuteNilRequest(t *testing.T) {
 // are genuinely past a retention window - iceberg-go refuses to add a snapshot
 // stamped more than a minute before the metadata's last-updated time, so the
 // shift has to happen after the build.
-func buildTestMetadata(t *testing.T, snapshots []table.Snapshot, refs map[string]table.SnapshotRef, age time.Duration, properties iceberg.Properties, schema *iceberg.Schema, spec *iceberg.PartitionSpec) table.Metadata {
+func buildTestMetadata(t testing.TB, snapshots []table.Snapshot, refs map[string]table.SnapshotRef, age time.Duration, properties iceberg.Properties, schema *iceberg.Schema, spec *iceberg.PartitionSpec) table.Metadata {
 	t.Helper()
 
 	if schema == nil {

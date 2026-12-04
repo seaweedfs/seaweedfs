@@ -44,6 +44,8 @@ type MetaCache struct {
 	isCachedFn           func(fullpath util.FullPath) bool
 	invalidateFunc       func(EntryInvalidation)
 	onDirectoryUpdate    func(dir util.FullPath)
+	subscriptionEpoch    atomic.Int32            // first client epoch of the subscription, 0 for 1; see SetSubscriptionEpoch
+	subscribedTsNs       atomic.Int64            // log position of the last subscribed event handled; see SubscribedTsNs
 	pinnedChildFn        func(*filer.Entry) bool // a child a rebuild must not drop (local-only, not yet on the filer); nil disables
 	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
@@ -417,16 +419,20 @@ func (mc *MetaCache) DiscardDirectoryBuilds(resetFn func()) {
 // UpdateEntry stores a local write against the entry. versionTsNs is the
 // filer log position the write restates — a section refresh listed before it
 // must not roll the content back — or zero when no position describes it,
-// which marks the content unversioned.
+// which marks the content unversioned. When the store refuses the write, the
+// listing of the entry's directory is dropped (see dropListingOfRefusedUpdate).
 func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
-	defer mc.Unlock()
-	if err := mc.localStore.UpdateEntry(ctx, entry); err != nil {
-		return err
+	err := mc.localStore.UpdateEntry(ctx, entry)
+	if err == nil {
+		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 	}
-	mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(entry.FullPath)
+	}
+	return err
 }
 
 // UpdateEntryChecked is UpdateEntry gated under the cache lock: when the
@@ -435,17 +441,33 @@ func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versio
 // write is skipped instead of restoring old contents or a removed name.
 func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
-	defer mc.Unlock()
 	if mc.entryVersionBlocksLocked(ctx, entry.FullPath, versionTsNs, false) ||
 		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
+		mc.Unlock()
 		return nil
 	}
-	if err := mc.localStore.UpdateEntry(ctx, entry); err != nil {
-		return err
+	err := mc.localStore.UpdateEntry(ctx, entry)
+	if err == nil {
+		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 	}
-	mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(entry.FullPath)
+	}
+	return err
+}
+
+// dropListingOfRefusedUpdate answers an update the local store could not
+// take, as when the cache disk is full: the store still holds the entry as it
+// was, so the listing of its directory is dropped and read from the filer
+// again, as dropListingsOf does for an event. It runs after the cache lock is
+// released, like dropListingsOf.
+func (mc *MetaCache) dropListingOfRefusedUpdate(path util.FullPath) {
+	if mc.dropListingFn != nil {
+		dir, _ := path.DirAndName()
+		mc.dropListingFn(util.FullPath(dir))
+	}
 }
 
 // TouchDirMtimeCtime updates the mtime and ctime of a directory entry
@@ -1325,6 +1347,26 @@ func (mc *MetaCache) WaitForEntryInvalidations() {
 	mc.invalidateWorker.Drain()
 }
 
+// WaitForEntryInvalidationsWithin is WaitForEntryInvalidations with a bound:
+// it reports whether every invalidation enqueued before the call was
+// processed in time. One can wait long, for a handle lock or for the kernel to
+// take a notification.
+func (mc *MetaCache) WaitForEntryInvalidationsWithin(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		mc.invalidateWorker.Drain()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (metadataResponseSideEffects, error) {
 	message := resp.GetEventNotification()
 	if message == nil {
@@ -1771,4 +1813,32 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	}
 
 	return invalidations
+}
+
+// SetSubscriptionEpoch sets the client epoch the metadata subscription starts
+// at (default 1; each reconnect adds one). The filer refuses a second
+// subscription of the same client id and epoch while it still knows the first,
+// and replaces one of a lower epoch. A mount that took another over keeps its
+// client id, so it starts above the epoch its predecessor reached.
+func (mc *MetaCache) SetSubscriptionEpoch(epoch int32) {
+	mc.subscriptionEpoch.Store(epoch)
+}
+
+// SubscribedTsNs is the log position of the last event the metadata
+// subscription handled, applied or skipped as the mount's own. A successor
+// process resumes the subscription from it. 0 before the first event. The
+// event is in the cache by then, but its entry invalidations may still be
+// queued: see WaitForEntryInvalidationsWithin.
+func (mc *MetaCache) SubscribedTsNs() int64 {
+	return mc.subscribedTsNs.Load()
+}
+
+// NoteSubscribedTsNs records the log position of a handled subscribed event.
+func (mc *MetaCache) NoteSubscribedTsNs(tsNs int64) {
+	for {
+		current := mc.subscribedTsNs.Load()
+		if tsNs <= current || mc.subscribedTsNs.CompareAndSwap(current, tsNs) {
+			return
+		}
+	}
 }

@@ -58,7 +58,20 @@ type exportedHandles struct {
 	// currentPath, when set, gives the inode's path as the mount knows it now,
 	// which a rename moves before it updates the open handles.
 	currentPath func(inode uint64) util.FullPath
+	// unwritten counts, per inode, the writes the writer took from dirty and
+	// has not finished: in flight, or failed and waiting for the retry. A
+	// handover carries these as dirty, since they are lost with the process.
+	unwritten map[uint64]int
+	// handedOver stops the writer once an export is under way: the successor
+	// owns the same registrations, and a write of this process landing after
+	// one of its own would take the record back.
+	handedOver bool
+	// putting is closed when the put the writer has sent returns; nil when it
+	// has none.
+	putting chan struct{}
 }
+
+var errHandedOver = errors.New("handed over")
 
 func newExportedHandles(owner uint32, put func(key, value []byte) error, get func(ctx context.Context, key []byte) ([]byte, error), lock func(inode uint64) (unlock func(), err error)) *exportedHandles {
 	h := &exportedHandles{
@@ -73,6 +86,7 @@ func newExportedHandles(owner uint32, put func(key, value []byte) error, get fun
 		get:      get,
 		lock:     lock,
 	}
+	h.unwritten = make(map[uint64]int)
 	go h.loop()
 	return h
 }
@@ -89,6 +103,10 @@ func (h *exportedHandles) loop() {
 	for range h.wake {
 		for {
 			h.mu.Lock()
+			if h.handedOver {
+				h.mu.Unlock()
+				break
+			}
 			var inode uint64
 			found := false
 			for inode = range h.dirty {
@@ -100,19 +118,39 @@ func (h *exportedHandles) loop() {
 				break
 			}
 			delete(h.dirty, inode)
+			h.unwritten[inode]++
 			path := h.paths[inode]
 			h.mu.Unlock()
-			if err := h.write(inode, path); err != nil {
+			if err := h.write(inode, path); errors.Is(err, errHandedOver) {
+				h.mu.Lock()
+				h.written(inode)
+				h.markDirty(inode)
+				h.mu.Unlock()
+				continue
+			} else if err != nil {
 				glog.Warningf("record nfs export handle %d %q: %v", inode, path, err)
 				time.AfterFunc(exportedHandleRetryDelay, func() {
 					h.mu.Lock()
 					defer h.mu.Unlock()
+					h.written(inode)
 					if h.paths[inode] == path {
 						h.markDirty(inode)
 					}
 				})
+				continue
 			}
+			h.mu.Lock()
+			h.written(inode)
+			h.mu.Unlock()
 		}
+	}
+}
+
+// written ends one count of unwritten: the write is done, or the wait for its
+// retry is over. The caller holds mu.
+func (h *exportedHandles) written(inode uint64) {
+	if h.unwritten[inode]--; h.unwritten[inode] <= 0 {
+		delete(h.unwritten, inode)
 	}
 }
 
@@ -149,7 +187,57 @@ func (h *exportedHandles) write(inode uint64, path util.FullPath) error {
 			kept = kept[len(kept)-maxExportedHandleRegistrations:]
 		}
 	}
+	h.mu.Lock()
+	if h.handedOver {
+		h.mu.Unlock()
+		return errHandedOver
+	}
+	putting := make(chan struct{})
+	h.putting = putting
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.putting = nil
+		h.mu.Unlock()
+		close(putting)
+	}()
 	return h.put(key, formatExportedHandle(kept))
+}
+
+// handOver stops the writer for an export, and waits up to wait for a put it
+// has already sent: no write of this process may land after the successor's.
+// A write not yet at its put drops it and stays dirty.
+func (h *exportedHandles) handOver(wait time.Duration) error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	h.handedOver = true
+	putting := h.putting
+	h.mu.Unlock()
+	if putting == nil {
+		return nil
+	}
+	select {
+	case <-putting:
+		return nil
+	case <-time.After(wait):
+		return errors.New("an nfs export record is still being written to the filer")
+	}
+}
+
+// resume restarts the writer after an export that did not go through.
+func (h *exportedHandles) resume() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.handedOver = false
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
 }
 
 type exportedHandleRegistration struct {

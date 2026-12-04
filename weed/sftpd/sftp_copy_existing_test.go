@@ -103,7 +103,7 @@ func TestCopyExistingContentFillsSparseGaps(t *testing.T) {
 	fs := newCopyTestServer(t, volume.Listener.Addr().String(), entries)
 
 	var dst bytes.Buffer
-	if err := fs.copyExistingContent("/home/sparse.bin", &dst); err != nil {
+	if _, err := fs.copyExistingContent("/home/sparse.bin", &dst); err != nil {
 		t.Fatalf("copyExistingContent: %v", err)
 	}
 	want := append(append(append([]byte{}, chunkA...), make([]byte, 80)...), chunkB...)
@@ -123,7 +123,7 @@ func TestCopyExistingContentRejectsUnreadableEntry(t *testing.T) {
 	fs := newCopyTestServer(t, "", entries)
 
 	var dst bytes.Buffer
-	if err := fs.copyExistingContent("/home/remote.bin", &dst); err == nil {
+	if _, err := fs.copyExistingContent("/home/remote.bin", &dst); err == nil {
 		t.Fatal("expected refusal when no local bytes exist")
 	}
 }
@@ -152,7 +152,7 @@ func TestCopyExistingContentIgnoresStaleRemoteSize(t *testing.T) {
 	fs := newCopyTestServer(t, volume.Listener.Addr().String(), entries)
 
 	var dst bytes.Buffer
-	if err := fs.copyExistingContent("/home/short.bin", &dst); err != nil {
+	if _, err := fs.copyExistingContent("/home/short.bin", &dst); err != nil {
 		t.Fatalf("copyExistingContent: %v", err)
 	}
 	if !bytes.Equal(dst.Bytes(), chunkA) {
@@ -160,19 +160,21 @@ func TestCopyExistingContentIgnoresStaleRemoteSize(t *testing.T) {
 	}
 }
 
-// A file whose size is all holes still keeps its zeros.
+// A size set past the stored bytes stores nothing, so there is nothing to
+// copy: the caller keeps that hole sparse.
 func TestCopyExistingContentAllHoles(t *testing.T) {
 	entries := map[string]*filer_pb.Entry{
-		"/home/holes.bin": chunkedEntry(10),
+		"/home/holes.bin": chunkedEntry(1 << 40),
+		"/home/grown.txt": {Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 40}, Content: []byte("x")},
 	}
 	fs := newCopyTestServer(t, "", entries)
 
 	var dst bytes.Buffer
-	if err := fs.copyExistingContent("/home/holes.bin", &dst); err != nil {
-		t.Fatalf("all-holes file: %v", err)
+	if _, err := fs.copyExistingContent("/home/holes.bin", &dst); err != nil || dst.Len() != 0 {
+		t.Fatalf("all-holes file: err=%v written=%d, want nothing", err, dst.Len())
 	}
-	if dst.Len() != 10 || !bytes.Equal(dst.Bytes(), make([]byte, 10)) {
-		t.Fatalf("wrote %d bytes, want 10 zeros", dst.Len())
+	if _, err := fs.copyExistingContent("/home/grown.txt", &dst); err != nil || dst.String() != "x" {
+		t.Fatalf("grown inline file: err=%v written=%d, want only %q", err, dst.Len(), "x")
 	}
 }
 
@@ -183,7 +185,7 @@ func TestCopyExistingContentInlineAndMissing(t *testing.T) {
 	fs := newCopyTestServer(t, "", entries)
 
 	var dst bytes.Buffer
-	if err := fs.copyExistingContent("/home/inline.txt", &dst); err != nil {
+	if _, err := fs.copyExistingContent("/home/inline.txt", &dst); err != nil {
 		t.Fatalf("inline content: %v", err)
 	}
 	if got := dst.String(); got != "hello" {
@@ -191,7 +193,7 @@ func TestCopyExistingContentInlineAndMissing(t *testing.T) {
 	}
 
 	dst.Reset()
-	if err := fs.copyExistingContent("/home/missing.txt", &dst); err != nil || dst.Len() != 0 {
+	if _, err := fs.copyExistingContent("/home/missing.txt", &dst); err != nil || dst.Len() != 0 {
 		t.Fatalf("missing file: err=%v written=%d", err, dst.Len())
 	}
 }
@@ -213,12 +215,11 @@ func TestCopyExistingContentTrailingGap(t *testing.T) {
 	fs := newCopyTestServer(t, volume.Listener.Addr().String(), entries)
 
 	var dst bytes.Buffer
-	if err := fs.copyExistingContent("/home/trailing.bin", &dst); err != nil {
+	if _, err := fs.copyExistingContent("/home/trailing.bin", &dst); err != nil {
 		t.Fatalf("copyExistingContent: %v", err)
 	}
-	want := append(append([]byte{}, chunkA...), make([]byte, 40)...)
-	if !bytes.Equal(dst.Bytes(), want) {
-		t.Fatalf("copied %d bytes, want %d with a zero-filled tail", dst.Len(), len(want))
+	if !bytes.Equal(dst.Bytes(), chunkA) {
+		t.Fatalf("copied %d bytes, want the %d stored ones", dst.Len(), len(chunkA))
 	}
 }
 

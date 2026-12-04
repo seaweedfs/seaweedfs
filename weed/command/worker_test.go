@@ -17,6 +17,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 	}
 	want := []string{
 		"admin_script",
+		"dir_usage",
 		"ec_balance",
 		"erasure_coding",
 		"filer_ttl",

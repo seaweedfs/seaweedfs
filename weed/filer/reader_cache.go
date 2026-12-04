@@ -161,9 +161,8 @@ func (rc *ReaderCache) fetchChunkRange(ctx context.Context, buffer []byte, chunk
 // chunkStream is one sequential reader's position in a shared ReaderCache.
 // The chunk it is reading stays pinned until the stream reads it to the end or
 // moves elsewhere, so another stream finishing or leaving the same chunk does
-// not drop the buffer from under it.
+// not drop the buffer from under it. One read at a time moves a stream.
 type chunkStream struct {
-	mu     sync.Mutex // guards cacher; concurrent ReadAt calls on one ChunkReadAt share the stream
 	cacher *SingleChunkCacher
 }
 
@@ -204,7 +203,7 @@ retry:
 	// be cached (uploads on peer-sharing and read-auth mounts cache every chunk).
 	if n, err := rc.chunkCache.ReadChunkAt(buffer, fileId, uint64(offset)); n > 0 {
 		// Served from the chunk cache: the stream has left its pinned chunk.
-		rc.unpin(stream.detach(nil))
+		rc.unpin(stream.detach())
 		return n, err
 	}
 
@@ -284,19 +283,14 @@ retry:
 func (rc *ReaderCache) readFromCacher(ctx context.Context, stream *chunkStream, cacher *SingleChunkCacher, previous *SingleChunkCacher, buffer []byte, offset int64, chunkSize int) (n int, err error) {
 	rc.unpin(previous)
 	n, err = cacher.readChunkAt(ctx, buffer, offset)
-	rc.releaseIfFinished(stream, cacher, offset, n, err, chunkSize)
+	rc.releaseIfFinished(stream, offset, n, err, chunkSize)
 	return
 }
 
 // pin makes cacher the stream's current chunk and returns the chunk it was
 // pinned to before, which the caller unpins.
 func (stream *chunkStream) pin(cacher *SingleChunkCacher) (previous *SingleChunkCacher) {
-	if stream == nil {
-		return nil
-	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if stream.cacher == cacher {
+	if stream == nil || stream.cacher == cacher {
 		return nil
 	}
 	if atomic.AddInt32(&cacher.pins, 1) == 1 {
@@ -310,36 +304,16 @@ func (stream *chunkStream) pin(cacher *SingleChunkCacher) (previous *SingleChunk
 // leave detaches the stream from its chunk if that isn't fileId and returns
 // the chunk for the caller to unpin.
 func (stream *chunkStream) leave(fileId string) (previous *SingleChunkCacher) {
-	if stream == nil {
+	if stream == nil || stream.cacher == nil || stream.cacher.chunkFileId == fileId {
 		return nil
 	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if stream.cacher == nil || stream.cacher.chunkFileId == fileId {
-		return nil
-	}
-	previous = stream.cacher
-	stream.cacher = nil
-	return previous
-}
-
-// current returns the chunk the stream is positioned in.
-func (stream *chunkStream) current() *SingleChunkCacher {
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	return stream.cacher
+	return stream.detach()
 }
 
 // detach unpins the stream from its chunk and returns that chunk for the
-// caller to unpin. A non-nil expected cacher makes the detach conditional on
-// the stream still being positioned in it.
-func (stream *chunkStream) detach(expected *SingleChunkCacher) (previous *SingleChunkCacher) {
+// caller to unpin.
+func (stream *chunkStream) detach() (previous *SingleChunkCacher) {
 	if stream == nil {
-		return nil
-	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if expected != nil && stream.cacher != expected {
 		return nil
 	}
 	previous = stream.cacher
@@ -349,11 +323,11 @@ func (stream *chunkStream) detach(expected *SingleChunkCacher) (previous *Single
 
 // releaseIfFinished unpins the stream's chunk once the stream has read it to
 // the end, since the stream will not come back to it.
-func (rc *ReaderCache) releaseIfFinished(stream *chunkStream, cacher *SingleChunkCacher, offset int64, n int, err error, chunkSize int) {
+func (rc *ReaderCache) releaseIfFinished(stream *chunkStream, offset int64, n int, err error, chunkSize int) {
 	if stream == nil || err != nil || offset+int64(n) < int64(chunkSize) {
 		return
 	}
-	rc.unpin(stream.detach(cacher))
+	rc.unpin(stream.detach())
 }
 
 // hold registers a read on the download a stream is positioned in, as
@@ -373,7 +347,7 @@ func (rc *ReaderCache) hold(downloader *SingleChunkCacher) bool {
 
 // releaseStream unpins whatever chunk the stream is positioned in.
 func (rc *ReaderCache) releaseStream(stream *chunkStream) {
-	rc.unpin(stream.detach(nil))
+	rc.unpin(stream.detach())
 }
 
 // unpin drops one stream's pin. Once no stream is positioned in the chunk it

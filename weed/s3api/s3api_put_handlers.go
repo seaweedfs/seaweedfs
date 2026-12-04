@@ -62,20 +62,10 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 	keyID := r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
 	bucketKeyEnabled := strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
 
-	// Build encryption context
 	bucket, object := s3_constants.GetBucketAndObject(r)
-	encryptionContext := BuildEncryptionContext(bucket, object, bucketKeyEnabled)
-
-	// Add any user-provided encryption context
-	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
-		userContext, err := parseEncryptionContext(contextHeader)
-		if err != nil {
-			return nil, nil, nil, s3err.ErrInvalidRequest
-		}
-		// Merge user context with default context
-		for k, v := range userContext {
-			encryptionContext[k] = v
-		}
+	encryptionContext, err := buildRequestEncryptionContext(bucket, object, bucketKeyEnabled, r.Header.Get(s3_constants.AmzServerSideEncryptionContext))
+	if err != nil {
+		return nil, nil, nil, s3err.ErrInvalidRequest
 	}
 
 	// Check if a base IV is provided (for multipart uploads)
@@ -106,7 +96,7 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 
 	if encErr != nil {
 		glog.Errorf("handleSSEKMSEncryption: encryption failed: %v", encErr)
-		return nil, nil, nil, s3err.ErrInternalError
+		return nil, nil, nil, MapKMSErrorToS3Error(encErr)
 	}
 	glog.V(3).Infof("handleSSEKMSEncryption: encryption successful, keyID=%s", keyID)
 

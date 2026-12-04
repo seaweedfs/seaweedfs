@@ -3,12 +3,14 @@ package s3api
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
@@ -437,4 +439,135 @@ func TestUpsertIdentityKeepsServiceAccountKeys(t *testing.T) {
 	assert.False(t, found, "a disabled service account must stop authenticating")
 	_, _, found = s3a.iam.LookupByAccessKey("AKPACS")
 	assert.True(t, found)
+}
+
+func TestServiceAccountActionsLimitParent(t *testing.T) {
+	parent := &iam_pb.Identity{
+		Name:        "parent",
+		Credentials: []*iam_pb.Credential{{AccessKey: "AKPARENT", SecretKey: "parent-secret"}},
+		Actions:     []string{"Admin"},
+	}
+	serviceAccount := &iam_pb.ServiceAccount{
+		Id:         "sa:parent:restricted",
+		ParentUser: "parent",
+		Actions:    []string{"Read"},
+		Credential: &iam_pb.Credential{AccessKey: "AKSERVICE", SecretKey: "service-secret", Status: "Active"},
+	}
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{parent})
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities:      []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{serviceAccount},
+	}))
+
+	writeRequest, err := http.NewRequest(http.MethodPut, "http://s3/bucket/object", nil)
+	require.NoError(t, err)
+	readRequest, err := http.NewRequest(http.MethodGet, "http://s3/bucket/object", nil)
+	require.NoError(t, err)
+	iamRequest, err := http.NewRequest(http.MethodPost, "http://iam/", nil)
+	require.NoError(t, err)
+
+	assertPermissions := func() {
+		resolved, _, found := s3a.iam.LookupByAccessKey("AKSERVICE")
+		require.True(t, found)
+		assert.Equal(t, "parent", resolved.Name)
+		assert.Equal(t, s3err.ErrAccessDenied,
+			s3a.iam.VerifyActionPermission(writeRequest, resolved, s3_constants.ACTION_WRITE, "bucket", "object"))
+		assert.Equal(t, s3err.ErrNone,
+			s3a.iam.VerifyActionPermission(readRequest, resolved, s3_constants.ACTION_READ, "bucket", "object"))
+		assert.Equal(t, s3err.ErrAccessDenied,
+			s3a.iam.AuthorizeIamAction(iamRequest, resolved, "CreateAccessKey", "parent"))
+	}
+
+	assertPermissions()
+
+	withPolicy := &iam_pb.Identity{
+		Name:        parent.Name,
+		Credentials: parent.Credentials,
+		Actions:     parent.Actions,
+		PolicyNames: []string{"ListBucketsOnly"},
+	}
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities:      []*iam_pb.Identity{withPolicy},
+		ServiceAccounts: []*iam_pb.ServiceAccount{serviceAccount},
+		Policies: []*iam_pb.Policy{{
+			Name:    "ListBucketsOnly",
+			Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListAllMyBuckets","Resource":"*"}]}`,
+		}},
+	}))
+	assertPermissions()
+	s3a.iam.SetIAMIntegration(NewS3IAMIntegration(newTestIAMManager(t), ""))
+	assertPermissions()
+
+	ctx := context.Background()
+	require.NoError(t, s3a.iam.credentialManager.CreateServiceAccount(ctx, serviceAccount))
+	pushed, err := s3a.iam.credentialManager.GetUser(ctx, "parent")
+	require.NoError(t, err)
+	require.NoError(t, s3a.iam.UpsertIdentity(pushed))
+	assertPermissions()
+
+	inherited := &iam_pb.ServiceAccount{
+		Id:         serviceAccount.Id,
+		ParentUser: serviceAccount.ParentUser,
+		Credential: serviceAccount.Credential,
+	}
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities:      []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{inherited},
+	}))
+	resolved, _, found := s3a.iam.LookupByAccessKey("AKSERVICE")
+	require.True(t, found)
+	assert.Equal(t, s3err.ErrNone,
+		s3a.iam.VerifyActionPermission(writeRequest, resolved, s3_constants.ACTION_WRITE, "bucket", "object"))
+
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities:      []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{serviceAccount},
+	}))
+	require.NoError(t, s3a.iam.MergeS3ApiConfiguration(&iam_pb.S3ApiConfiguration{}, false, true))
+	_, _, found = s3a.iam.LookupByAccessKey("AKSERVICE")
+	assert.False(t, found)
+
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities:      []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{serviceAccount},
+	}))
+	s3a.iam.RemoveIdentity("parent")
+	_, _, found = s3a.iam.LookupByAccessKey("AKSERVICE")
+	assert.False(t, found)
+}
+
+func TestServiceAccountActionsAllowScopedUploadListing(t *testing.T) {
+	for _, parentAction := range []string{"Admin", "Read"} {
+		t.Run(parentAction, func(t *testing.T) {
+			testServiceAccountScopedUploadListing(t, parentAction)
+		})
+	}
+}
+
+func testServiceAccountScopedUploadListing(t *testing.T, parentAction string) {
+	parent := &iam_pb.Identity{
+		Name:        "parent",
+		Credentials: []*iam_pb.Credential{{AccessKey: "AKPARENT", SecretKey: "parent-secret"}},
+		Actions:     []string{parentAction},
+	}
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{parent})
+	require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{parent},
+		ServiceAccounts: []*iam_pb.ServiceAccount{{
+			Id:         "sa:parent:uploads",
+			ParentUser: "parent",
+			Actions:    []string{"ListBucketMultipartUploads:demo"},
+			Credential: &iam_pb.Credential{AccessKey: "AKSERVICE", SecretKey: "service-secret"},
+		}},
+	}))
+	resolved, _, found := s3a.iam.LookupByAccessKey("AKSERVICE")
+	require.True(t, found)
+
+	uploads := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/demo?uploads", nil), map[string]string{"bucket": "demo"})
+	assert.Equal(t, s3err.ErrNone, s3a.iam.VerifyActionPermission(uploads, resolved, s3_constants.ACTION_READ, "demo", ""))
+	assert.Equal(t, s3err.ErrNone, s3a.iam.authorizeRequest(uploads, resolved, s3_constants.ACTION_READ))
+
+	get := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/demo/key", nil), map[string]string{"bucket": "demo", "object": "key"})
+	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.VerifyActionPermission(get, resolved, s3_constants.ACTION_READ, "demo", "key"))
+	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.authorizeRequest(get, resolved, s3_constants.ACTION_READ))
 }

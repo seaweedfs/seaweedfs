@@ -15,11 +15,13 @@ import (
 
 // KMSManager manages KMS provider instances and configurations
 type KMSManager struct {
+	// writeMu serializes the changes to providers, which can wait on a provider being created,
+	// so a load can't swap back in an instance another change has already closed.
+	writeMu    sync.Mutex
 	mu         sync.RWMutex
 	providers  map[string]KMSProvider // provider name -> provider instance
-	configs    map[string]*KMSConfig  // provider name -> configuration
 	bucketKMS  map[string]string      // bucket name -> provider name
-	defaultKMS string                 // default KMS provider name
+	defaultKMS string                 // default KMS provider name, the one S3 uses
 }
 
 // KMSConfig represents a complete KMS provider configuration
@@ -152,8 +154,13 @@ var (
 	globalKMSManager *KMSManager
 	globalKMSMutex   sync.RWMutex
 
-	// Global KMS provider for legacy compatibility
+	// Global KMS provider for legacy compatibility. Without it the global provider is the
+	// manager's default one, looked up on each use as a reload replaces the instance.
 	globalKMSProvider KMSProvider
+
+	// replacedProviderGrace is how long a provider that's replaced or removed stays open, for
+	// the requests that fetched it just before.
+	replacedProviderGrace = time.Minute
 )
 
 // InitializeGlobalKMS initializes the global KMS provider
@@ -174,17 +181,7 @@ func InitializeGlobalKMS(config *KMSConfig) error {
 	if err != nil {
 		return err
 	}
-	provider = wrapWithCacheIfEnabled(provider, config)
-
-	globalKMSMutex.Lock()
-	defer globalKMSMutex.Unlock()
-
-	// Close existing provider if any
-	if globalKMSProvider != nil {
-		globalKMSProvider.Close()
-	}
-
-	globalKMSProvider = provider
+	setGlobalKMSProvider(wrapWithCacheIfEnabled(provider, config), true)
 	return nil
 }
 
@@ -192,7 +189,16 @@ func InitializeGlobalKMS(config *KMSConfig) error {
 func GetGlobalKMS() KMSProvider {
 	globalKMSMutex.RLock()
 	defer globalKMSMutex.RUnlock()
-	return globalKMSProvider
+	if globalKMSProvider != nil || globalKMSManager == nil {
+		return globalKMSProvider
+	}
+	return globalKMSManager.defaultProvider()
+}
+
+func (km *KMSManager) defaultProvider() KMSProvider {
+	km.mu.RLock()
+	defer km.mu.RUnlock()
+	return km.providers[km.defaultKMS]
 }
 
 // IsKMSEnabled returns true if KMS is enabled globally
@@ -201,17 +207,107 @@ func IsKMSEnabled() bool {
 }
 
 // SetGlobalKMSProvider sets the global KMS provider.
-// This is mainly for backward compatibility.
+// This is mainly for backward compatibility. The caller keeps ownership of provider. Passing nil
+// hands the global provider back to the KMS manager's default provider.
 func SetGlobalKMSProvider(provider KMSProvider) {
+	setGlobalKMSProvider(provider, false)
+}
+
+// setGlobalKMSProvider closes only a provider whose retirement it held: one retired while it
+// was global, or one InitializeGlobalKMS created. A caller can pass one its owner has already
+// closed, so taking ownership of what it's given would close that one twice.
+func setGlobalKMSProvider(provider KMSProvider, owned bool) {
 	globalKMSMutex.Lock()
 	defer globalKMSMutex.Unlock()
-
-	// Close existing provider if any
-	if globalKMSProvider != nil {
-		globalKMSProvider.Close()
+	previous := globalKMSProvider
+	if provider == previous {
+		return
 	}
-
 	globalKMSProvider = provider
+
+	retiring.Lock()
+	defer retiring.Unlock()
+	if owned {
+		retiring.providers[provider] = &retirement{name: "global"}
+	} else {
+		holdRetirement(provider)
+	}
+	releaseRetirement(previous)
+}
+
+func containsProvider(providers map[string]KMSProvider, provider KMSProvider) bool {
+	for _, p := range providers {
+		if p == provider {
+			return true
+		}
+	}
+	return false
+}
+
+// retiring holds the providers that are replaced or removed until their grace period ends, so
+// each is closed once however often it's retired. One that's global is held, with no timer,
+// until it isn't anymore.
+var retiring = struct {
+	sync.Mutex
+	providers map[KMSProvider]*retirement
+}{providers: make(map[KMSProvider]*retirement)}
+
+type retirement struct {
+	owner *KMSManager
+	name  string
+	timer *time.Timer // nil while held
+}
+
+func retireProvider(owner *KMSManager, name string, provider KMSProvider) {
+	globalKMSMutex.RLock()
+	defer globalKMSMutex.RUnlock()
+	retiring.Lock()
+	defer retiring.Unlock()
+	if _, pending := retiring.providers[provider]; pending {
+		return
+	}
+	r := &retirement{owner: owner, name: name}
+	retiring.providers[provider] = r
+	if provider != globalKMSProvider {
+		r.start(provider)
+	}
+}
+
+// start runs with retiring locked.
+func (r *retirement) start(provider KMSProvider) {
+	r.timer = time.AfterFunc(replacedProviderGrace, func() { r.expire(provider) })
+}
+
+// expire closes provider only if r is still its retirement, as a timer that fired can run after
+// the retirement was held, canceled or closed.
+func (r *retirement) expire(provider KMSProvider) {
+	retiring.Lock()
+	due := retiring.providers[provider] == r
+	if due {
+		delete(retiring.providers, provider)
+	}
+	retiring.Unlock()
+	if due {
+		if err := provider.Close(); err != nil {
+			glog.Errorf("Failed to close KMS provider %s: %v", r.name, err)
+		}
+	}
+}
+
+// holdRetirement runs with globalKMSMutex and retiring locked. It replaces the retirement, so
+// a timer that has fired already doesn't find it due.
+func holdRetirement(provider KMSProvider) {
+	if r, pending := retiring.providers[provider]; pending && r.timer != nil {
+		r.timer.Stop()
+		retiring.providers[provider] = &retirement{owner: r.owner, name: r.name}
+	}
+}
+
+// releaseRetirement runs with globalKMSMutex and retiring locked.
+func releaseRetirement(provider KMSProvider) {
+	if r, pending := retiring.providers[provider]; pending && r.timer == nil {
+		r.start(provider)
+	}
 }
 
 // InitializeKMSManager initializes the global KMS manager
@@ -222,7 +318,6 @@ func InitializeKMSManager() *KMSManager {
 	if globalKMSManager == nil {
 		globalKMSManager = &KMSManager{
 			providers: make(map[string]KMSProvider),
-			configs:   make(map[string]*KMSConfig),
 			bucketKMS: make(map[string]string),
 		}
 		glog.V(1).Infof("KMS Manager initialized")
@@ -254,35 +349,122 @@ func (km *KMSManager) AddKMSProvider(name string, config *KMSConfig) error {
 		return fmt.Errorf("KMS configuration cannot be nil")
 	}
 
-	// Create a new provider instance of its own: a cached registry instance would be the
-	// one closed below and then handed back still in use. It is created before the lock is
-	// taken and the current provider closed, so a slow configuration does not hold up other
-	// lookups and one that fails leaves the current provider working.
-	settings := &configAdapter{config: config.Config}
-	provider, err := settings.checked(NewProvider(config.Provider, settings))
+	km.writeMu.Lock()
+	defer km.writeMu.Unlock()
+
+	provider, err := newManagedProvider(config)
 	if err != nil {
 		return fmt.Errorf("failed to create KMS provider %s: %w", name, err)
 	}
 
-	// Wrap with a decrypted-data-key cache when enabled so repeated reads of
-	// the same SSE-KMS object avoid a KMS round-trip per read.
-	provider = wrapWithCacheIfEnabled(provider, config)
-
-	// Store provider and configuration
 	km.mu.Lock()
 	existingProvider, exists := km.providers[name]
 	km.providers[name] = provider
-	km.configs[name] = config
 	km.mu.Unlock()
 
-	// Close the provider it replaces
 	if exists {
-		if err := existingProvider.Close(); err != nil {
-			glog.Errorf("Failed to close existing KMS provider %s: %v", name, err)
-		}
+		retireProvider(km, name, existingProvider)
 	}
 
 	glog.V(1).Infof("Added KMS provider %s (type: %s)", name, config.Provider)
+	return nil
+}
+
+// newManagedProvider builds an instance of its own, as a cached registry instance would be the
+// one a reload closes and then hands back. It runs without the manager's lock, so a slow
+// provider doesn't hold up lookups.
+func newManagedProvider(config *KMSConfig) (KMSProvider, error) {
+	settings := &configAdapter{config: config.Config}
+	provider, err := settings.checked(NewProvider(config.Provider, settings))
+	if err != nil {
+		return nil, err
+	}
+
+	// Wrap with a decrypted-data-key cache when enabled so repeated reads of
+	// the same SSE-KMS object avoid a KMS round-trip per read.
+	return wrapWithCacheIfEnabled(provider, config), nil
+}
+
+// load builds a new instance of every provider, so a configuration change always takes
+// effect. Only the default provider, which S3 uses, failing fails the load; any other provider
+// that fails keeps its previous instance.
+func (km *KMSManager) load(s *kmsSettings) error {
+	km.writeMu.Lock()
+	defer km.writeMu.Unlock()
+
+	km.mu.RLock()
+	current, previousDefault := km.providers, km.defaultKMS
+	km.mu.RUnlock()
+
+	build := func(name string) (KMSProvider, error) {
+		config, err := kmsProviderConfig(name, s.providers[name])
+		if err != nil {
+			return nil, err
+		}
+		provider, err := newManagedProvider(config)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create KMS provider %s: %w", name, err)
+		}
+		return provider, nil
+	}
+	providers := make(map[string]KMSProvider, len(s.providers))
+	if s.defaultProvider != "" {
+		provider, err := build(s.defaultProvider)
+		if err != nil {
+			return err
+		}
+		providers[s.defaultProvider] = provider
+	}
+	for _, name := range s.names {
+		if name == s.defaultProvider {
+			continue
+		}
+		provider, err := build(name)
+		if err != nil {
+			glog.Errorf("%v, keeping its previous instance if any", err)
+			if previous, ok := current[name]; ok {
+				providers[name] = previous
+			}
+			continue
+		}
+		providers[name] = provider
+	}
+
+	buckets := make(map[string]string, len(s.buckets))
+	for bucket, name := range s.buckets {
+		if _, ok := providers[name]; !ok {
+			glog.Errorf("KMS provider %s for bucket %s isn't loaded, skipping the mapping", name, bucket)
+			continue
+		}
+		buckets[bucket] = name
+	}
+
+	// The explicit global provider is cleared in the same step, so it can't be set in between
+	// to a provider this load then retires or releases.
+	globalKMSMutex.Lock()
+	km.mu.Lock()
+	km.providers, km.bucketKMS, km.defaultKMS = providers, buckets, s.defaultProvider
+	km.mu.Unlock()
+	if km == globalKMSManager && globalKMSProvider != nil {
+		retiring.Lock()
+		releaseRetirement(globalKMSProvider)
+		retiring.Unlock()
+		globalKMSProvider = nil
+	}
+	globalKMSMutex.Unlock()
+
+	switch {
+	case previousDefault == "" || previousDefault == s.defaultProvider:
+	case s.defaultProvider == "":
+		glog.Warningf("The KMS configuration lists no providers anymore, so SSE-KMS requests fail")
+	default:
+		glog.Warningf("The default KMS provider changes from %s to %s", previousDefault, s.defaultProvider)
+	}
+	for name, provider := range current {
+		if providers[name] != provider {
+			retireProvider(km, name, provider)
+		}
+	}
 	return nil
 }
 
@@ -390,22 +572,18 @@ func (km *KMSManager) GetBucketKMSProvider(bucket string) string {
 
 // RemoveKMSProvider removes a KMS provider
 func (km *KMSManager) RemoveKMSProvider(name string) error {
-	km.mu.Lock()
-	defer km.mu.Unlock()
+	km.writeMu.Lock()
+	defer km.writeMu.Unlock()
 
+	km.mu.Lock()
 	provider, exists := km.providers[name]
 	if !exists {
+		km.mu.Unlock()
 		return fmt.Errorf("KMS provider %s does not exist", name)
-	}
-
-	// Close the provider
-	if err := provider.Close(); err != nil {
-		glog.Errorf("Failed to close KMS provider %s: %v", name, err)
 	}
 
 	// Remove from maps
 	delete(km.providers, name)
-	delete(km.configs, name)
 
 	// Remove from bucket associations
 	for bucket, providerName := range km.bucketKMS {
@@ -418,28 +596,56 @@ func (km *KMSManager) RemoveKMSProvider(name string) error {
 	if km.defaultKMS == name {
 		km.defaultKMS = ""
 	}
+	km.mu.Unlock()
 
+	retireProvider(km, name, provider)
 	glog.V(1).Infof("Removed KMS provider %s", name)
 	return nil
 }
 
-// Close closes all KMS providers and cleans up resources
+// Close closes all KMS providers, including the ones it replaced or removed that are still
+// in their grace period, and cleans up resources
 func (km *KMSManager) Close() error {
+	km.writeMu.Lock()
+	defer km.writeMu.Unlock()
+
+	// An explicit global provider that's one of these is cleared, so it isn't used closed.
+	globalKMSMutex.Lock()
 	km.mu.Lock()
-	defer km.mu.Unlock()
+	providers := km.providers
+	km.providers = make(map[string]KMSProvider)
+	km.bucketKMS = make(map[string]string)
+	km.defaultKMS = ""
+	km.mu.Unlock()
+	retiring.Lock()
+	retired := make(map[KMSProvider]string)
+	for provider, r := range retiring.providers {
+		if r.owner == km {
+			if r.timer != nil {
+				r.timer.Stop()
+			}
+			delete(retiring.providers, provider)
+			retired[provider] = r.name
+		}
+	}
+	retiring.Unlock()
+	if _, closing := retired[globalKMSProvider]; closing || containsProvider(providers, globalKMSProvider) {
+		globalKMSProvider = nil
+	}
+	globalKMSMutex.Unlock()
 
 	var allErrors []error
-	for name, provider := range km.providers {
+	closeProvider := func(name string, provider KMSProvider) {
 		if err := provider.Close(); err != nil {
 			allErrors = append(allErrors, fmt.Errorf("failed to close KMS provider %s: %w", name, err))
 		}
 	}
-
-	// Clear all maps
-	km.providers = make(map[string]KMSProvider)
-	km.configs = make(map[string]*KMSConfig)
-	km.bucketKMS = make(map[string]string)
-	km.defaultKMS = ""
+	for name, provider := range providers {
+		closeProvider(name, provider)
+	}
+	for provider, name := range retired {
+		closeProvider(name, provider)
+	}
 
 	if len(allErrors) > 0 {
 		return fmt.Errorf("errors closing KMS providers: %v", allErrors)

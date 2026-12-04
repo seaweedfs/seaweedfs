@@ -255,8 +255,10 @@ func (v *Volume) CommitCompact() error {
 
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
+	releaseStatus := v.holdStatusForCommit()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
+	defer releaseStatus()
 
 	glog.V(3).Infof("Got volume %d committing lock...", v.Id)
 	if v.HasRemoteFile() {

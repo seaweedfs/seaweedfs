@@ -23,13 +23,20 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
-// leaderRaftServer answers only State(); the embedded nil interface panics if any
-// other method is called.
+// leaderRaftServer answers State() and takes the file id ceiling an assignment
+// records; the embedded nil interface panics if any other method is called.
 type leaderRaftServer struct {
 	raft.Server
 }
 
 func (leaderRaftServer) State() string { return raft.Leader }
+
+func (leaderRaftServer) Do(command raft.Command) (interface{}, error) {
+	if c, ok := command.(*topology.MaxVolumeIdCommand); !ok || c.FileIdCeiling == 0 {
+		panic("an assignment submitted a raft command other than its file id ceiling")
+	}
+	return nil, nil
+}
 
 func newLeaderMaster() *MasterServer {
 	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 1<<20, 5, false)

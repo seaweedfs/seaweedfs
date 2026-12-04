@@ -520,6 +520,11 @@ func (fs *FilerServer) checkWithMaster() {
 	}
 }
 
+// FlushMetadataLog persists the metadata events logged so far.
+func (fs *FilerServer) FlushMetadataLog() {
+	fs.filer.LocalMetaLogBuffer.ForceFlush()
+}
+
 // Shutdown gracefully shuts down the filer server by waiting for in-flight uploads to complete.
 // This prevents data corruption when the process receives SIGTERM during active uploads.
 func (fs *FilerServer) Shutdown() {

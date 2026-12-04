@@ -31,6 +31,8 @@ type SftpServer struct {
 	filerSigningExpiresAfter int
 	bucketsDir               string
 
+	downloads *downloads // shared by all sessions
+
 	uploadsMu sync.Mutex
 	uploads   map[string][]*SeaweedSftpFileWriter
 }
@@ -84,6 +86,17 @@ func (fs *SftpServer) Fileread(req *sftp.Request) (io.ReaderAt, error) {
 // Filewrite is invoked for “put” requests.
 func (fs *SftpServer) Filewrite(req *sftp.Request) (io.WriterAt, error) {
 	return fs.newFileWriter(req)
+}
+
+// OpenFile is invoked for opens that ask to read and write. Without it
+// pkg/sftp gives such an open a write-only handle and serves each read on it
+// as a write of the empty read buffer, which overwrites the file with zeros.
+func (fs *SftpServer) OpenFile(req *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	w, err := fs.newFileWriter(req)
+	if err != nil {
+		return nil, err
+	}
+	return w.(*SeaweedSftpFileWriter), nil
 }
 
 // Filecmd handles Remove, Rename, Mkdir, Rmdir, etc.

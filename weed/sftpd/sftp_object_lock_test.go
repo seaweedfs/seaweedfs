@@ -35,6 +35,8 @@ type lockTestFiler struct {
 	renames []*filer_pb.AtomicRenameEntryRequest
 	updates int
 	volume  string
+	// remote holds what CacheRemoteObjectToLocalCluster stores for a path
+	remote map[string]*filer_pb.Entry
 
 	lastUpdate *filer_pb.UpdateEntryRequest
 	updateErr  error
@@ -319,9 +321,12 @@ func TestUploadRechecksTargetAtClose(t *testing.T) {
 		t.Fatalf("upload onto a directory was accepted")
 	}
 
-	w, err := fs.newFileWriter(sftp.NewRequest("Put", "/b/f"))
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
 	}
 	fake.mu.Lock()
 	fake.entries["/buckets/b/f"] = lockedEntry("f", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn})
@@ -449,6 +454,30 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 			if err != nil || sec < tt.retainUntil.Unix()-5 || sec > tt.retainUntil.Unix()+5 {
 				t.Errorf("%s: retain-until %s, want about %d", tt.path, until[0], tt.retainUntil.Unix())
 			}
+		}
+	}
+}
+
+// chmod sends only permission bits: the stored type must stay, or the filer
+// refuses to turn a folder into a file.
+func TestChmodKeepsEntryType(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/d": {Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o700)}},
+		"/buckets/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}},
+	})
+	for _, c := range []struct {
+		path string
+		sent uint32
+		want os.FileMode
+	}{
+		{"/buckets/d", 0o1750, os.ModeDir | os.ModeSticky | 0o750},
+		{"/buckets/f", 0o600, 0o600},
+	} {
+		if err := fs.setFileStat(c.path, sftp.FileAttrFlags{Permissions: true}, &sftp.FileStat{Mode: c.sent}); err != nil {
+			t.Fatalf("chmod %s: %v", c.path, err)
+		}
+		if got := os.FileMode(fake.lastUpdate.GetEntry().GetAttributes().GetFileMode()); got != c.want {
+			t.Errorf("chmod %s stored mode %v, want %v", c.path, got, c.want)
 		}
 	}
 }

@@ -114,7 +114,7 @@ func TestNewFileWriterChecksTargetFile(t *testing.T) {
 	}
 
 	write := func(path string) error {
-		w, err := fs.newFileWriter(&sftp.Request{Filepath: path})
+		w, err := fs.newFileWriter(uploadRequest(path))
 		if writer, ok := w.(*SeaweedSftpFileWriter); ok {
 			_ = os.Remove(writer.tmpFile.Name())
 			_ = writer.tmpFile.Close()
@@ -200,7 +200,7 @@ func TestRequireParentDirEnforced(t *testing.T) {
 		t.Error("mkdir under an existing parent did not create the entry")
 	}
 
-	w, err := fs.newFileWriter(&sftp.Request{Filepath: "/d/f.txt"})
+	w, err := fs.newFileWriter(uploadRequest("/d/f.txt"))
 	if err != nil {
 		t.Fatalf("open upload under an existing parent: %v", err)
 	}
@@ -795,5 +795,30 @@ func TestCheckFilePermissionFollowsOnlySymlinks(t *testing.T) {
 	}
 	if err := fs.CheckFilePermission("/data/dangles", PermRead); err == nil {
 		t.Error("dangling symlink allowed")
+	}
+}
+
+// Reading a folder must fail, not look like an empty file: clients that don't
+// stat first would otherwise save an empty download.
+func TestReadFolderFails(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	if _, err := fs.readFile(sftp.NewRequest("Get", "/home/dir")); err == nil {
+		t.Fatal("reading a folder succeeded, want an error")
+	}
+}
+
+// A symlink stores no content, and the read does not follow it, so it would
+// download as an empty file too.
+func TestReadSymlinkFails(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/link": {Name: "link", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/home/file"}},
+		"/home/file": {Name: "file", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	if _, err := fs.readFile(sftp.NewRequest("Get", "/home/link")); !errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		t.Fatalf("reading a symlink: got %v, want OP_UNSUPPORTED", err)
 	}
 }

@@ -46,6 +46,17 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if _, err := ParseSSECHeaders(r); err != nil {
+		s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+		return
+	}
+	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
+		bucketKeyEnabled := strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
+		if _, err := buildRequestEncryptionContext(bucket, object, bucketKeyEnabled, contextHeader); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+	}
 
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
 	if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
@@ -150,6 +161,7 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 			w.Header().Set(s3_constants.AmzChecksumType, response.ChecksumType)
 		}
 	}
+	s3a.setSSEResponseHeaders(w, r, response.SSE)
 
 	writeSuccessResponseXML(w, r, response)
 
@@ -215,6 +227,8 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	if response.VersionId != nil {
 		w.Header().Set("x-amz-version-id", *response.VersionId)
 	}
+	// The object's encryption comes from its entry, never from this request's headers.
+	s3a.setSSEResponseHeaders(w, &http.Request{Header: http.Header{}}, response.SSE)
 	// A retry answered from the completion that already committed has its
 	// event behind it, as AWS sends one per completion that created the object.
 	if commit.committed() {
@@ -451,7 +465,8 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 
 			var encryptionContext map[string]string
 			if contextBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSEncryptionContext]; exists {
-				if err := json.Unmarshal(contextBytes, &encryptionContext); err != nil {
+				var err error
+				if encryptionContext, err = parseEncryptionContext(string(contextBytes)); err != nil {
 					glog.Errorf("Failed to parse encryption context for upload %s: %v", uploadID, err)
 					encryptionContext = BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 				}

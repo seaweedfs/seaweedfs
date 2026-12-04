@@ -1,0 +1,2 @@
+*.sh text eol=lf
+core/chunkkernel/chunk-kernel-2.tsv text eol=lf
