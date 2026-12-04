@@ -485,7 +485,8 @@ A deleted name is never created again. To delete the restored volume `v2`:
      - **`retryable: false`, exit 1, "stop the volume first":** blockmaster refused to admit the delete because a
        serving holder still holds the lease. Do steps 1 and 2 first, then run the same command again.
    - The delete removes the volume's data and snapshots. A small tombstone stays (`HEAD`, `VOLUME` and empty
-     directories under `/swblock/chunks/v2-<id8>/`): it keeps the name from being created again. Do not remove it.
+     directories under `/swblock/chunks/v2-<id8>/`). Do not remove it. In v1.1.x a deleted volume's id is not
+     reusable: create the replacement under a new name. Name reuse is planned for v1.2.
    - In v1.1.0, blockmaster keeps the deleted volume's authority record. After step 4, cluster status stays
      `degraded` for it (`observed_replicas_below_desired`), and `ops workspace show --volume v2` answers
      `workspace: volume is being deleted`, and `cluster.check` keeps failing the deleted volume's holder checks
@@ -494,7 +495,10 @@ A deleted name is never created again. To delete the restored volume `v2`:
    - From v1.1.1, the deleted volume reads `deleting` (reason `deletion_reserved`, `delete committed; awaiting
      metadata retirement`), the cluster stays `ok`, and `cluster.check` exits 0 (its holder checks print `deleting
      ... no serving checks apply`). `ops workspace show --volume v2` still answers `workspace: volume is being
-     deleted`. blockmaster retires the volume's records at its next start after step 4.
+     deleted`. After step 4, blockmaster retries metadata retirement once its restart lease floor has passed,
+     even with the lifecycle product loop disabled. With the default lease settings this is about 50 seconds after
+     restart; the volume disappears from status after retirement and no longer blocks `cluster retire-host`.
+     Skipped retirement work is logged with its reason.
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on every host that ran the volume. If it was the last volume, leave the `volumes:` key with no

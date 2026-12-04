@@ -187,6 +187,9 @@ type Host struct {
 	retirementMu    sync.Mutex
 	retirementNext  map[string]time.Time
 	retirementAfter string
+	// One startup retry, after the latest lease barrier seen by that sweep.
+	// This is a scheduling hint; the retry rechecks every retirement guard.
+	retirementRetryAt time.Time
 	// bindingRetry: volumes whose binding reconcile failed, retried with the
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool
@@ -629,6 +632,7 @@ func (h *Host) Start() context.Context {
 	}()
 
 	h.obs.Start(ctx)
+	h.startPostFloorRetirement(ctx)
 
 	h.wg.Add(1)
 	go func() {
