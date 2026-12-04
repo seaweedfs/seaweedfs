@@ -107,7 +107,9 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
 		return 0, fuse.EISDIR
 	}
-	if fhIn.entry.sseType() != filer_pb.SSEType_NONE {
+	// Neither decrypt the source nor mix plain bytes into the target's
+	// ciphertext.
+	if fhIn.entry.sseType() != filer_pb.SSEType_NONE || fhOut.entry.sseType() != filer_pb.SSEType_NONE {
 		return 0, fuse.ENOTSUP
 	}
 
