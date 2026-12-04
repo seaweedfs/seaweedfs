@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -71,7 +72,7 @@ func parseVolumeBackup(args []string, stderr io.Writer) (backupOpts, error) {
 		// No generated default: a name chosen by the command is lost with
 		// its terminal, and the same command could not find that snapshot
 		// again. The operator's name is what a re-run resumes.
-		fmt.Fprintln(stderr, "sw-block volume backup: --name is required (the same command with the same --name resumes the backup)")
+		fmt.Fprintln(stderr, "sw-block volume backup: invalid_name: --name is required (the same command with the same --name resumes the backup)")
 		return o, errors.New("--name is required")
 	}
 	return o, nil
@@ -99,6 +100,10 @@ func backupTag(requestID string) string { return strings.TrimPrefix(requestID, "
 
 // volumeBackup takes a named snapshot of a running walstore-chunk volume.
 func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr io.Writer) int {
+	if err := chunkstore.ValidateNewSnapshotName(o.Name); err != nil {
+		fmt.Fprintf(stderr, "sw-block volume backup: invalid_name: %v\n", err)
+		return ops.VolumeStatusExitInvalid
+	}
 	refuse := func(step, msg string) int {
 		fmt.Fprintf(stderr, "sw-block volume backup: %s: %s\n", step, msg)
 		return ops.VolumeStatusExitInvalid
@@ -146,6 +151,9 @@ type snapshotRefusal struct{ Code, Message string }
 // that the same request resolves (a snapshot is one conditional HEAD write:
 // it exists or it does not, and a replay finds it).
 func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requestID string, timeout time.Duration, deadline time.Time) (snapshotAnswer, *snapshotRefusal, error) {
+	if err := chunkstore.ValidateNewSnapshotName(name); err != nil {
+		return snapshotAnswer{}, &snapshotRefusal{Code: chunkstore.CodeInvalidName, Message: err.Error()}, nil
+	}
 	if !deadline.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)

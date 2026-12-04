@@ -157,3 +157,17 @@ func ValidateSnapshotClass(class string) error {
 	}
 	return catErr(CodeInvalidClass, false, nil, "snapshot class %q: want %q, %q or %q", class, layout.ClassSemantic, layout.ClassPinned, layout.ClassScheduled)
 }
+
+// ValidateNewSnapshotName checks admission of a new name only. Existing HEAD
+// names remain readable and usable by delete and restore after an upgrade.
+func ValidateNewSnapshotName(name string) error {
+	valid := len(name) >= 1 && len(name) <= layout.MaxSnapshotNameBytes && name != "." && name != ".."
+	for i := 0; valid && i < len(name); i++ {
+		c := name[i]
+		valid = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+	}
+	if !valid {
+		return catErr(CodeInvalidName, false, nil, "snapshot name must be 1..64 ASCII letters, digits, '.', '_' or '-', excluding '.' and '..'")
+	}
+	return nil
+}

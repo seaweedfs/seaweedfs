@@ -83,6 +83,9 @@ func snapshotOperationLocation(volume string, op chunkstore.SnapshotOperation) s
 // Admission persists intent before registering work. The request context only
 // bounds admission; the actual attempt belongs to this control's process root.
 func (c *chunkControl) startSnapshotOperation(ctx context.Context, volume string, req ChunkSnapshotRequest) (chunkstore.SnapshotOperation, error) {
+	if err := chunkstore.ValidateNewSnapshotName(req.Name); err != nil {
+		return chunkstore.SnapshotOperation{}, err
+	}
 	c.opMu.Lock()
 	closed := c.opClosed
 	c.opMu.Unlock()

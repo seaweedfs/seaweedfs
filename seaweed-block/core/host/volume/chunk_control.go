@@ -638,6 +638,10 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 	if !decodeChunkBody(w, r, &req) {
 		return
 	}
+	if err := chunkstore.ValidateNewSnapshotName(req.Name); err != nil {
+		writeChunkFailure(w, err)
+		return
+	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
 		return
@@ -899,6 +903,9 @@ func (c *chunkControl) Cut(ctx context.Context, volumeID string, minLSN uint64) 
 // Snapshot belongs to the data path: its commit names the snapshot in HEAD.
 // The control never records a second catalog entry after an ordinary cut.
 func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID string, req ChunkSnapshotRequest, expected *chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error) {
+	if err := chunkstore.ValidateNewSnapshotName(req.Name); err != nil {
+		return chunkstore.SnapshotInfo{}, err
+	}
 	if _, err := c.catalogVolume(volumeID); err != nil {
 		return chunkstore.SnapshotInfo{}, err
 	}

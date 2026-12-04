@@ -88,8 +88,9 @@ func TestLayoutProviderSnapshotVolume(t *testing.T) {
 	if s2, ok := h2.Snapshots["same"]; !ok || s2.Root != h2.Snapshots["daily"].Root || h2.Activity.Kind != layout.ActIdle {
 		t.Fatalf("unchanged image snapshot: %+v", h2)
 	}
-	if _, err := p.SnapshotVolume(ctx, "v1", strings.Repeat("n", layout.MaxSnapshotNameBytes+1), layout.SnapshotMeta{}); !errors.Is(err, layout.ErrMalformed) {
-		t.Fatalf("too-long name: %v; want ErrMalformed", err)
+	var invalidName *chunkstore.CatalogError
+	if _, err := p.SnapshotVolume(ctx, "v1", strings.Repeat("n", layout.MaxSnapshotNameBytes+1), layout.SnapshotMeta{}); !errors.As(err, &invalidName) || invalidName.Code != chunkstore.CodeInvalidName {
+		t.Fatalf("too-long name: %v; want invalid_name", err)
 	}
 	// The cap: snapshots up to it are named; past it the request gets the
 	// typed error before its cut opens a session, so HEAD is unchanged (same

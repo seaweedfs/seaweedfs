@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -34,6 +35,9 @@ var snapshotLocks sync.Map // volume -> *sync.Mutex
 // unnamed. It returns HEAD with the name recorded
 // (chunkstore.SnapshotInfoFromHead makes the request's answer).
 func (p *DurableProvider) SnapshotVolume(ctx context.Context, volumeID, name string, meta layout.SnapshotMeta) (layout.Head, error) {
+	if err := chunkstore.ValidateNewSnapshotName(name); err != nil {
+		return layout.Head{}, err
+	}
 	if err := layout.CheckSnapshot(name, meta); err != nil {
 		return layout.Head{}, err
 	}

@@ -281,8 +281,11 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
-	if volumeID == "" || statusAddr == "" || name == "" {
-		return chunkFail("snapshot", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume, --status-addr and --name are required", false)
+	if volumeID == "" || statusAddr == "" {
+		return chunkFail("snapshot", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
+	}
+	if err := chunkstore.ValidateNewSnapshotName(name); err != nil {
+		return chunkFail("snapshot", stdout, stderr, ops.VolumeStatusExitInvalid, chunkstore.CodeInvalidName, err.Error(), false)
 	}
 	if pin {
 		if class != "" && class != layout.ClassPinned {
