@@ -18,7 +18,7 @@ import (
 
 // These tests pin which catalog records keep a table out of maintenance: any
 // other record, in any namespace, whose files overlap the table's - including
-// a record mid-rename and a live Iceberg stage-create.
+// a record an update is moving and a live Iceberg stage-create.
 
 const rootsBucket = "test-bucket"
 
@@ -122,8 +122,8 @@ func TestDetectSkipsLocationSharedAcrossNamespaces(t *testing.T) {
 	}
 }
 
-// Any catalog record counts, whatever its format, and a record mid-rename
-// holds the location it is leaving as well as its own.
+// Any catalog record counts, whatever its format, and a record an update is
+// moving holds the location it moves to as well as its own.
 func TestDetectSkipsLocationAnyRecordHolds(t *testing.T) {
 	location := "s3://" + rootsBucket + "/analytics/events/metadata/v9.metadata.json"
 	for _, tc := range []struct {
@@ -133,7 +133,7 @@ func TestDetectSkipsLocationAnyRecordHolds(t *testing.T) {
 		{"lance table", func(t *testing.T) map[string][]byte {
 			return map[string][]byte{s3tables.ExtendedKeyMetadata: recordXattr(t, "s3://"+rootsBucket+"/analytics/events")}
 		}},
-		{"record mid-rename", func(t *testing.T) map[string][]byte {
+		{"record being moved", func(t *testing.T) map[string][]byte {
 			return map[string][]byte{
 				s3tables.ExtendedKeyMetadata: recordXattr(t, "s3://"+rootsBucket+"/sales/moving/metadata/v1.metadata.json"),
 				s3tables.ExtendedKeyMoving:   recordXattr(t, location),

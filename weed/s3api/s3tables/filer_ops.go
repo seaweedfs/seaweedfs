@@ -1105,12 +1105,9 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	return roots, nil
 }
 
-// AppendCatalogRecordRoots adds to roots what the entry listed under
-// namespacePath holds, if it is a catalog record: the root its metadata names,
-// and for a record mid-rename the root it is leaving too. CatalogRecordRoots
-// is this over every namespace of the bucket plus AddStagedRoots, so a caller
-// that lists the namespaces itself can build the same map without listing
-// them again.
+// AppendCatalogRecordRoots adds the roots of entry, listed under namespacePath,
+// to roots if it is a catalog record: the one its metadata gives it and, while
+// an update moves it, the one it moves to.
 func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePath string, entry *filer_pb.Entry) {
 	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
 		return
