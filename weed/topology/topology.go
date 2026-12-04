@@ -173,6 +173,7 @@ type Topology struct {
 	fileIdCeilingBy     string
 	fileIdCeilingLock   sync.Mutex
 	// fileKeyReporters are the volume servers that reported to this master
+	// since the leader last changed
 	fileKeyReporters sync.Map
 }
 
@@ -494,14 +495,15 @@ func (t *Topology) SetLastLeaderChangeTime(ts time.Time) {
 
 // dropOwnFileIdCeiling gives up the ceiling this master recorded last: a master
 // that records nothing may have led since and handed ids out below it. The next
-// assignment records a new ceiling, past every one recorded so far. It runs in
-// the raft leader change callback, so it takes no lock a raft command is held
-// under.
+// assignment records a new ceiling, past every one recorded so far, and the
+// servers' next reports count as their first. It runs in the raft leader change
+// callback, so it takes no lock a raft command is held under.
 func (t *Topology) dropOwnFileIdCeiling() {
 	if ceiling := t.fileIdCeiling.Load(); ceiling > 0 {
 		t.Sequence.SetMax(ceiling - 1)
 	}
 	t.ownFileIdCeiling.Store(0)
+	t.fileKeyReporters.Clear()
 }
 
 // GetLastLeaderChangeTime returns the time of the most recent leader transition.
@@ -883,9 +885,10 @@ const unrecordedFileIdMargin = 1 << 24
 // ReportMaxFileKey takes the largest needle id a volume server holds. One at
 // or past the recorded ceiling was handed out by a master that kept no record,
 // as the masters did before the ceiling existed, and so may others above it
-// that have not landed: the sequence goes on a margin past it. A server new to
-// this master holds none of its ids, so only the ceilings other masters
-// recorded count: this master's own may already have passed the server's ids.
+// that have not landed: the sequence goes on a margin past it. On a server's
+// first report since the leader changed, only the ceilings other masters
+// recorded count: the one this master recorded since may already have passed
+// ids that a master in between, or before it took over, handed out.
 func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
 	ceiling := t.fileIdCeiling.Load()
 	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {

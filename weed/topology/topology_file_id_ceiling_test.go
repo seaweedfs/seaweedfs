@@ -375,3 +375,23 @@ func TestMasterLeadingAgainStartsPastItsOwnCeiling(t *testing.T) {
 		t.Fatalf("file id ceiling %d on leading again, want one recorded past %d", ceiling, recorded)
 	}
 }
+
+// A server that reported before a master that records nothing led in between
+// reports late, after this master leads again and records a ceiling past the
+// ids the master in between handed out. The report is its first since the
+// leader changed, so it still starts the margin.
+func TestKnownServerReportingLateAfterLeadingAgainStartsAMarginOn(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("a:8080", 1000)
+	handOut(t, topo)
+	recorded := topo.FileIdCeiling()
+
+	topo.SetLastLeaderChangeTime(time.Now()) // the other master leads
+	// it hands out ids past recorded, of which recorded+100 lands
+	topo.SetLastLeaderChangeTime(time.Now()) // this master leads again
+	handOut(t, topo)
+	topo.ReportMaxFileKey("a:8080", recorded+100)
+	if id := handOut(t, topo); id <= recorded+100+unrecordedFileIdMargin {
+		t.Fatalf("file id %d handed out after a late report of %d, want one past %d", id, recorded+100, recorded+100+unrecordedFileIdMargin)
+	}
+}
