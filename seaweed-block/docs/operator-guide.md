@@ -326,6 +326,21 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   answer in `Chunk.Stats.LastCutFailure`, and the holder logs one `cuts failing` WARN. A full store behind a follower
   master, or a master with volume growth disabled, still answers `remote_unavailable`. v1.0.1 answers a full store as
   `remote_unavailable` in every case. Alert on SeaweedFS capacity rather than waiting for this.
+- **SeaweedFS vacuum:** keep the SeaweedFS master's automatic vacuum on, or run an equivalent managed compaction
+  schedule. A snapshot delete and the holder's cleaning delete the unreachable chunks, but their disk space returns
+  only as the vacuum compacts each SeaweedFS volume file. Until then the deleted data stays on disk.
+  - Reserve free space and I/O for compaction, and room for garbage that is not yet compacted between passes.
+    Budget for the data that the current image, every retained snapshot, restore targets and staging still use,
+    plus that garbage. The snapshot count alone does not bound it.
+  - Monitor the volume servers' deleted bytes and completed vacuum commits during sustained snapshot churn. Keep the
+    write and delete rate below the reclaim rate you measure; if the garbage backlog keeps growing, lower the load
+    before the disk fills.
+  - The vacuum interval is not a reclaim deadline. weed's defaults are `-garbageThreshold=0.3` (a volume is compacted
+    once 30% of it is garbage), a pause of `-vacuumIntervalSeconds=840` plus up to 120 s of jitter *after* each sweep
+    over all volumes completes, and one volume compacted per volume server at a time
+    (`-maxParallelVacuumPerServer=1`; `master.vacuum.max_parallel_per_server` in `master.toml` overrides it). These
+    are weed's defaults, not measured bounds: a sweep over many volumes can take much longer than the interval. Do
+    not raise the parallelism on a nearly full store without measuring it first.
 
 Each volume process reports its own heartbeat slot (server, volume and replica).
 The master orders each slot against that slot's previous report. In version 1.0,
