@@ -315,6 +315,11 @@ func (nl *ItemList) ListNames(startFrom string, visitNamesFn func(name string) b
 	}
 	if found && bytes.Compare(nextNode.Key, lookupKey) == 0 {
 		prevNode = nil
+	} else if found {
+		// the names from startFrom up to the next node's key are in the node before it
+		if prevNode, err = nl.skipList.LoadElement(nextNode.Prev); err != nil {
+			return err
+		}
 	}
 	if !found {
 		prevNode, err = nl.skipList.GetLargestNode()

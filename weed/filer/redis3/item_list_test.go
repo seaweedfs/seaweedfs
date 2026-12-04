@@ -53,3 +53,20 @@ func TestItemListSplitKeysTheUpperNodeByItsSmallestName(t *testing.T) {
 		t.Fatalf("after deleting b: %s, want [a c]", got)
 	}
 }
+
+// With nodes [a b] and [c], a listing from b starts inside the first node. A
+// paged listing resumes from the last name it returned, so it skipped what
+// that node held after it.
+func TestItemListListsFromInsideAnEarlierNode(t *testing.T) {
+	store, dir := newTestStore(t)
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	for _, name := range []string{"a", "b", "c"} {
+		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+	}
+	if got := itemListNames(t, store, key, "b"); got != "[b c]" {
+		t.Fatalf("list from b: %s, want [b c]", got)
+	}
+	if got := itemListNames(t, store, key, "a0"); got != "[b c]" {
+		t.Fatalf("list from a0: %s, want [b c]", got)
+	}
+}
