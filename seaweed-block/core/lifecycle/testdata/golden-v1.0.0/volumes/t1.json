@@ -1,0 +1,19 @@
+{
+  "spec": {
+    "volume_id": "t1",
+    "layout_id": "9292513c52dc3869a745d15610c970d0",
+    "size_bytes": 1073741824,
+    "block_size": 4096,
+    "chunk_bytes": 4194304,
+    "source_volume": "v1",
+    "source_layout_id": "8ba950d8dcd72d13ff1cf6d6731644b2",
+    "source_snapshot": "daily",
+    "create_request_id": "restore-1",
+    "replication_factor": 1,
+    "protocol": "iscsi",
+    "pvc_name": "data",
+    "pvc_namespace": "ns",
+    "pvc_uid": "uid-1",
+    "pv_name": "pv-1"
+  }
+}
