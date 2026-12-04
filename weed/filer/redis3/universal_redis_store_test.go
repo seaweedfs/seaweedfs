@@ -231,3 +231,52 @@ func TestInsertEntryOverAnExistingEntryReplacesIt(t *testing.T) {
 		t.Fatalf("listed %v, want [replaced]", names)
 	}
 }
+
+func insertTestEntry(t *testing.T, store *UniversalRedis3Store, path util.FullPath, crtime time.Time, ttlSec int32) {
+	t.Helper()
+	if err := store.InsertEntry(context.Background(), &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: crtime, Mtime: crtime, Mode: 0644, TtlSec: ttlSec},
+	}); err != nil {
+		t.Fatalf("InsertEntry %s: %v", path, err)
+	}
+}
+
+func listingKeyExists(t *testing.T, store *UniversalRedis3Store, dir util.FullPath) bool {
+	t.Helper()
+	n, err := store.Client.Exists(context.Background(), store.getKey(genDirectoryListKey(string(dir)))).Result()
+	if err != nil {
+		t.Fatalf("exists %s: %v", dir, err)
+	}
+	return n != 0
+}
+
+// A listing that meets the name of an entry redis expired, or of one past its
+// TTL, takes the name out of the directory's list.
+func TestListingRemovesExpiredNames(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	insertTestEntry(t, store, dir.Child("evicted"), now, 3600)
+	insertTestEntry(t, store, dir.Child("expired"), now.Add(-2*time.Hour), 3600)
+	insertTestEntry(t, store, dir.Child("live"), now, 0)
+	// what redis does once the TTL passes
+	if err := store.Client.Del(ctx, store.getKey(string(dir.Child("evicted")))).Err(); err != nil {
+		t.Fatalf("del: %v", err)
+	}
+
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "live" {
+		t.Fatalf("listed %v, want [live]", names)
+	}
+	if n, err := store.Client.Exists(ctx, store.getKey(string(dir.Child("expired")))).Result(); err != nil || n != 0 {
+		t.Fatalf("expired value still stored: n=%d err=%v", n, err)
+	}
+
+	if err := store.DeleteEntry(ctx, dir.Child("live")); err != nil {
+		t.Fatalf("DeleteEntry: %v", err)
+	}
+	if listingKeyExists(t, store, dir) {
+		t.Fatalf("listing key left behind by the expired names")
+	}
+}
