@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 
@@ -396,5 +397,46 @@ func TestLevelDbNeedleMapTornIdxSavesNoCounters(t *testing.T) {
 	defer db.Close()
 	if _, err := db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
 		t.Fatalf("counters saved over a torn .idx: %v", err)
+	}
+}
+
+// An in-place rewrite keeps the .idx size, so only its mtime shows the saved
+// counters no longer describe it.
+func TestLevelDbNeedleMapSavedCountersMtimeChanged(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	writeMixForTest(t, m, 1)
+	m.Close()
+
+	db, err := leveldb.OpenFile(filepath.Join(dir, "snap.ldb"), nil)
+	if err != nil {
+		t.Fatalf("open ldb: %v", err)
+	}
+	saved, err := db.Get(metricSnapshotKey, nil)
+	if err != nil {
+		t.Fatalf("close saved no counters: %v", err)
+	}
+	skewed := util.BytesToUint64(saved[16:24]) + 1000
+	util.Uint64toBytes(saved[16:], skewed)
+	if err := db.Put(metricSnapshotKey, saved, nil); err != nil {
+		t.Fatalf("rewrite saved counters: %v", err)
+	}
+	db.Close()
+
+	idxPath := filepath.Join(dir, "snap.idx")
+	st, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatalf("stat idx: %v", err)
+	}
+	later := st.ModTime().Add(time.Second)
+	if err := os.Chtimes(idxPath, later, later); err != nil {
+		t.Fatalf("touch idx: %v", err)
+	}
+
+	want := recountForTest(t, dir)
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if m.mapMetric != want {
+		t.Fatalf("counters after mtime change = %+v, recount = %+v", m.mapMetric, want)
 	}
 }
