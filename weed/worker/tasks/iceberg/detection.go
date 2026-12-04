@@ -100,10 +100,10 @@ func (h *Handler) scanTablesForMaintenance(
 		// A namespace filter leaves the others unread, and they may hold a
 		// record over a table's files, so that scan lists them when needed.
 		var namespaces []namespaceTables
-		gathered := false
+		gathered, rest := false, nsEntries
 		if nsMatchers == nil {
 			var ok bool
-			if namespaces, gathered, ok = scan.listNamespaces(ctx, nsEntries); !ok {
+			if namespaces, rest, gathered, ok = scan.listNamespaces(ctx, nsEntries); !ok {
 				// A listing the caller cut short is no bucket to skip: report
 				// it, as the next namespace's context check would.
 				if err := ctx.Err(); err != nil {
@@ -112,26 +112,26 @@ func (h *Handler) scanTablesForMaintenance(
 				continue
 			}
 		}
-		if gathered {
-			for _, ns := range namespaces {
-				select {
-				case <-ctx.Done():
-					return tables, ctx.Err()
-				default:
-				}
-				for _, tableEntry := range ns.entries {
-					if info := scan.evaluate(ctx, ns.name, tableEntry); info != nil {
-						tables = append(tables, *info)
-						if limit > 0 && len(tables) > limit {
-							return tables, nil
-						}
+		for _, ns := range namespaces {
+			select {
+			case <-ctx.Done():
+				return tables, ctx.Err()
+			default:
+			}
+			for _, tableEntry := range ns.entries {
+				if info := scan.evaluate(ctx, ns.name, tableEntry); info != nil {
+					tables = append(tables, *info)
+					if limit > 0 && len(tables) > limit {
+						return tables, nil
 					}
 				}
 			}
+		}
+		if gathered {
 			continue
 		}
 
-		for _, nsEntry := range nsEntries {
+		for _, nsEntry := range rest {
 			select {
 			case <-ctx.Done():
 				return tables, ctx.Err()
@@ -173,9 +173,10 @@ func (h *Handler) scanTablesForMaintenance(
 }
 
 // maxGatheredTableEntries bounds how many table entries an unfiltered scan
-// holds for one bucket while it gathers the bucket's catalog roots. A bucket
-// with more is scanned a namespace at a time, as a filtered scan is, and its
-// roots are listed separately, so memory stays at one namespace's entries.
+// holds for one bucket while it gathers the bucket's catalog roots. Past it,
+// the namespaces already listed are scanned from the entries read, the rest a
+// namespace at a time, as a filtered scan is, and the roots are listed
+// separately, so memory stays at the entries held when the cap was crossed.
 var maxGatheredTableEntries = 10000
 
 // namespaceTables is one namespace's entries as the scan listed them.
@@ -230,13 +231,15 @@ type bucketScan struct {
 
 // listNamespaces lists every namespace of the bucket and gathers its catalog
 // roots. gathered is false when the bucket holds more entries than
-// maxGatheredTableEntries; the caller then scans it a namespace at a time. ok
-// is false when a namespace cannot be listed: it may hold a record over any
-// table's files, so none of the bucket's tables is maintained on this pass.
-func (s *bucketScan) listNamespaces(ctx context.Context, nsEntries []*filer_pb.Entry) (namespaces []namespaceTables, gathered, ok bool) {
+// maxGatheredTableEntries: namespaces then holds those listed so far, which
+// the caller scans without listing them again, and rest the entries not yet
+// listed, which it scans a namespace at a time. ok is false when a namespace
+// cannot be listed: it may hold a record over any table's files, so none of
+// the bucket's tables is maintained on this pass.
+func (s *bucketScan) listNamespaces(ctx context.Context, nsEntries []*filer_pb.Entry) (namespaces []namespaceTables, rest []*filer_pb.Entry, gathered, ok bool) {
 	roots := map[string][]string{}
 	held := 0
-	for _, nsEntry := range nsEntries {
+	for i, nsEntry := range nsEntries {
 		if !nsEntry.IsDirectory || strings.HasPrefix(nsEntry.Name, ".") {
 			continue
 		}
@@ -244,19 +247,19 @@ func (s *bucketScan) listNamespaces(ctx context.Context, nsEntries []*filer_pb.E
 		tableEntries, err := listFilerEntries(ctx, s.client, nsPath, "")
 		if err != nil {
 			glog.Warningf("iceberg maintenance: skipping bucket %s: failed to list tables in %s/%s: %v", s.bucketName, s.bucketName, nsEntry.Name, err)
-			return nil, false, false
+			return nil, nil, false, false
 		}
+		namespaces = append(namespaces, namespaceTables{name: nsEntry.Name, entries: tableEntries})
 		if held += len(tableEntries); held > maxGatheredTableEntries {
-			glog.V(1).Infof("iceberg maintenance: bucket %s holds over %d table entries; scanning it a namespace at a time", s.bucketName, maxGatheredTableEntries)
-			return nil, false, true
+			glog.V(1).Infof("iceberg maintenance: bucket %s holds over %d table entries; scanning the rest a namespace at a time", s.bucketName, maxGatheredTableEntries)
+			return namespaces, nsEntries[i+1:], false, true
 		}
 		for _, entry := range tableEntries {
 			s3tables.AppendCatalogRecordRoots(roots, s.bucketName, nsPath, entry)
 		}
-		namespaces = append(namespaces, namespaceTables{name: nsEntry.Name, entries: tableEntries})
 	}
 	s.roots.gathered = roots
-	return namespaces, true, true
+	return namespaces, nil, true, true
 }
 
 // evaluate returns the table to maintain, or nil when tableEntry is not an

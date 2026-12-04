@@ -177,3 +177,48 @@ func TestScanReportsACancelDuringNamespaceListing(t *testing.T) {
 		t.Fatalf("scan cancelled while listing a namespace returned %v, want context.Canceled", err)
 	}
 }
+
+// A bucket over the gather cap is scanned with the entries already read, not
+// listed again: a Lance-only namespace is listed once, as on master, and an
+// Iceberg one once by the scan and only by CatalogRecordRoots after that (two
+// calls, its paging ending on an empty page), also as on master.
+func TestScanOfALargeBucketListsItsNamespacesOnce(t *testing.T) {
+	limit := maxGatheredTableEntries
+	maxGatheredTableEntries = 1
+	t.Cleanup(func() { maxGatheredTableEntries = limit })
+
+	for _, tc := range []struct {
+		name string
+		seed func(t *testing.T, fs *fakeFilerServer)
+		ns   string
+		want int
+	}{
+		{"lance only", func(t *testing.T, fs *fakeFilerServer) {
+			fs.putEntry(s3tables.TablesPath, rootsBucket, &filer_pb.Entry{
+				Name: rootsBucket, IsDirectory: true,
+				Extended: map[string][]byte{s3tables.ExtendedKeyTableBucket: []byte("true")},
+			})
+			putNamespace(fs, "vectors")
+			for _, name := range []string{"a", "b"} {
+				fs.putEntry(path.Join(s3tables.TablesPath, rootsBucket, "vectors"), name, &filer_pb.Entry{
+					Name: name, IsDirectory: true,
+					Extended: map[string][]byte{s3tables.ExtendedKeyMetadata: []byte(`{"format":"LANCE","metadataLocation":"s3://` + rootsBucket + `/vectors/` + name + `"}`)},
+				})
+			}
+		}, "vectors", 1},
+		{"iceberg", func(t *testing.T, fs *fakeFilerServer) {
+			populateMaintainableTable(t, fs, "analytics", "events")
+			populateMaintainableTable(t, fs, "analytics", "clicks")
+		}, "analytics", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			tc.seed(t, fs)
+			counting := newListCountingClient(client)
+			scanTables(t, counting, "")
+			if n := counting.count(path.Join(s3tables.TablesPath, rootsBucket, tc.ns)); n != tc.want {
+				t.Errorf("namespace %s listed %d times, want %d as on master", tc.ns, n, tc.want)
+			}
+		})
+	}
+}
