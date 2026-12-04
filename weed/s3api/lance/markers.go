@@ -84,12 +84,8 @@ func (s *Server) removeMarker(r *http.Request, location, name string) error {
 // datasetState reports the two things the spec asks about a table's storage:
 // whether it has been deregistered, and whether it holds data yet. A dataset
 // holds data once it has a version manifest, which is how a directory catalog
-// decides the same question.
-//
-// The marker is read first. _versions/ is read only when checkData asks for it
-// and the table is not deregistered, since a deregistered table is reported
-// absent whatever it holds; hasData is false when it was not read. Each probe
-// is its own lookup, so each keeps the filer client's per-call failover.
+// decides the same question. _versions/ is read only when checkData is set
+// and the table is not deregistered; otherwise hasData is false.
 func (s *Server) datasetState(r *http.Request, location string, checkData bool) (deregistered, hasData bool, err error) {
 	dir := datasetDir(location)
 	if dir == "" {

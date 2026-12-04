@@ -87,7 +87,6 @@ func (s *Server) lanceTableIDs(r *http.Request, bucket string, summaries []s3tab
 		if location == "" {
 			location = tableLocation(bucket, summary.Namespace, summary.Name)
 		}
-		// only include_declared=false needs to know whether the table holds data
 		deregistered, hasData, err := s.datasetState(r, location, !includeDeclared)
 		if err != nil {
 			glog.V(2).Infof("lance: cannot read dataset state for %s: %v", location, err)
