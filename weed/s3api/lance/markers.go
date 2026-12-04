@@ -81,15 +81,6 @@ func (s *Server) removeMarker(r *http.Request, location, name string) error {
 	})
 }
 
-// isDeregistered reports whether the table at location has been deregistered.
-func (s *Server) isDeregistered(r *http.Request, location string) (bool, error) {
-	dir := datasetDir(location)
-	if dir == "" {
-		return false, nil
-	}
-	return s.entryExists(r, dir, deregisteredMarker)
-}
-
 // datasetState reports the two things the spec asks about a table's storage:
 // whether it has been deregistered, and whether it holds data yet. A dataset
 // holds data once it has a version manifest, which is how a directory catalog
