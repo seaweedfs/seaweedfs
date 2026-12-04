@@ -192,6 +192,53 @@ func TestReadWriteOpenGrownFile(t *testing.T) {
 	}
 }
 
+// Close uploads the bytes up to the last one copied or written, and keeps a
+// hole after them, however it was made, as the file's size.
+func TestCloseKeepsTrailingHoleAsSize(t *testing.T) {
+	const size = 1 << 40
+	for _, c := range []struct {
+		name  string
+		flags int
+		do    func(*sftp.File) error
+		want  string
+	}{
+		{name: "write in grown file", flags: os.O_RDWR, do: func(f *sftp.File) error {
+			_, err := f.WriteAt([]byte("y"), 1)
+			return err
+		}, want: "xy"},
+		{name: "ftruncate up", flags: os.O_RDWR | os.O_TRUNC, do: func(f *sftp.File) error {
+			if _, err := f.Write([]byte("abc")); err != nil {
+				return err
+			}
+			return f.Truncate(size)
+		}, want: "abc"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rw := newRWTest(t, PermAll)
+			rw.fake.mu.Lock()
+			rw.fake.entries["/buckets/b/grown.txt"] = &filer_pb.Entry{Name: "grown.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: size, FileMode: 0o644}}
+			rw.fake.mu.Unlock()
+
+			f, err := rw.client.OpenFile("/b/grown.txt", c.flags)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if err := c.do(f); err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if got := rw.uploads(); len(got) != 1 || got[0] != c.want {
+				t.Fatalf("uploaded on close = %q, want one upload of %q", got, c.want)
+			}
+			if got := rw.fake.lastUpdate.GetEntry().GetAttributes().GetFileSize(); got != size {
+				t.Fatalf("stored size %d, want %d", got, uint64(size))
+			}
+		})
+	}
+}
+
 // Without read permission a read-write open still writes, as a write-only
 // open would, but reads only what the handle itself wrote.
 func TestReadWriteOpenWithoutReadPermission(t *testing.T) {

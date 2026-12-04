@@ -233,6 +233,7 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	// read-write open reads them, so whether it may read is decided on the
 	// entry they came from. Without read permission it still writes.
 	if existing != nil {
+		w.dataEnd = storedSize(existing)
 		w.skipUploadIfUnchanged = true
 		if flags.Read {
 			w.readErr = fs.checkEntryPermission(absPath, existing, "read")
