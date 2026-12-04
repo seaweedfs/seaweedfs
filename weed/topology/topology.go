@@ -484,11 +484,24 @@ func (t *Topology) IsChildLocked() (bool, error) {
 // does not retroactively flip into "warming up" state — there is no prior
 // topology to wait for on a bootstrap.
 func (t *Topology) SetLastLeaderChangeTime(ts time.Time) {
+	t.dropOwnFileIdCeiling()
 	hadVolumes := t.GetMaxVolumeId() > 0
 	t.lastLeaderChangeTimeLock.Lock()
 	defer t.lastLeaderChangeTimeLock.Unlock()
 	t.lastLeaderChangeTime = ts
 	t.hadVolumesAtLeaderChange = hadVolumes
+}
+
+// dropOwnFileIdCeiling gives up the ceiling this master recorded last: a master
+// that records nothing may have led since and handed ids out below it. The next
+// assignment records a new ceiling, past every one recorded so far. It runs in
+// the raft leader change callback, so it takes no lock a raft command is held
+// under.
+func (t *Topology) dropOwnFileIdCeiling() {
+	if ceiling := t.fileIdCeiling.Load(); ceiling > 0 {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	t.ownFileIdCeiling.Store(0)
 }
 
 // GetLastLeaderChangeTime returns the time of the most recent leader transition.

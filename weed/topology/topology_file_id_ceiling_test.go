@@ -4,6 +4,7 @@ import (
 	"math"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/raft"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
@@ -349,5 +350,24 @@ func TestLateReportedFileKeyPastTheCeilingStartsAMarginOn(t *testing.T) {
 	topo.ReportMaxFileKey("a:8080", own)
 	if id := handOut(t, topo); id != own+1 {
 		t.Fatalf("file id %d handed out after a known server reported %d, want %d", id, own, own+1)
+	}
+}
+
+// A master that leads again, having stayed up, after one that records nothing
+// led in between, as one of the previous version can during a rolling upgrade:
+// that one went on from the servers' reports, below the ceiling this master
+// recorded, and the ids it handed out may not have landed. This master must
+// not count on from where it stopped.
+func TestMasterLeadingAgainStartsPastItsOwnCeiling(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("a:8080", 1000)
+	stopped := handOut(t, topo)
+
+	topo.SetLastLeaderChangeTime(time.Now()) // the other master leads
+	// it hands out ids up to stopped+100, of which stopped+50 lands
+	topo.SetLastLeaderChangeTime(time.Now()) // this master leads again
+	topo.ReportMaxFileKey("a:8080", stopped+50)
+	if id := handOut(t, topo); id <= stopped+100 {
+		t.Fatalf("file id %d handed out on leading again, the master in between may have handed out up to %d", id, stopped+100)
 	}
 }
