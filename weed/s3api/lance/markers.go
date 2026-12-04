@@ -81,18 +81,32 @@ func (s *Server) removeMarker(r *http.Request, location, name string) error {
 	})
 }
 
+// isDeregistered reports whether the table at location has been deregistered.
+func (s *Server) isDeregistered(r *http.Request, location string) (bool, error) {
+	dir := datasetDir(location)
+	if dir == "" {
+		return false, nil
+	}
+	return s.entryExists(r, dir, deregisteredMarker)
+}
+
 // datasetState reports the two things the spec asks about a table's storage:
 // whether it has been deregistered, and whether it holds data yet. A dataset
 // holds data once it has a version manifest, which is how a directory catalog
 // decides the same question.
-func (s *Server) datasetState(r *http.Request, location string) (deregistered, hasData bool, err error) {
+//
+// The marker is read first. _versions/ is read only when checkData asks for it
+// and the table is not deregistered, since a deregistered table is reported
+// absent whatever it holds; hasData is false when it was not read. Each probe
+// is its own lookup, so each keeps the filer client's per-call failover.
+func (s *Server) datasetState(r *http.Request, location string, checkData bool) (deregistered, hasData bool, err error) {
 	dir := datasetDir(location)
 	if dir == "" {
 		return false, false, nil
 	}
-	if deregistered, err = s.entryExists(r, dir, deregisteredMarker); err != nil {
-		return false, false, err
+	if deregistered, err = s.entryExists(r, dir, deregisteredMarker); err != nil || deregistered || !checkData {
+		return deregistered, false, err
 	}
 	hasData, err = s.entryExists(r, dir, versionsDir)
-	return deregistered, hasData, err
+	return false, hasData, err
 }
