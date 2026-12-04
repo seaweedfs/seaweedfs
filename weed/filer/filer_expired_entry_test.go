@@ -231,9 +231,15 @@ func (s *leftoverStore) RemoveExpiredLeftover(_ context.Context, p util.FullPath
 	return left, nil
 }
 
-func TestRemoveExpiredLeftoverAlsoRemovesTheDirectoryItLeavesEmpty(t *testing.T) {
+// A lookup has the store remove what expiry left of a name under a TTL rule,
+// and nothing else: a directory this leaves empty is not removed from here.
+func TestRemoveExpiredLeftoverAsksTheStoreAndLeavesDirectories(t *testing.T) {
 	f, stub := newTestFilerWithStubStore(t)
-	store := &leftoverStore{stubFilerStore: stub, leftovers: map[util.FullPath]bool{"/buckets/cam/day1/a.mp4": true}}
+	store := &leftoverStore{stubFilerStore: stub, leftovers: map[util.FullPath]bool{
+		"/buckets/cam/day1/a.mp4":             true,
+		"/buckets/cam/.uploads/abc/0001.part": true,
+		"/buckets/other/day1/a.mp4":           true,
+	}}
 	f.Store = NewFilerStoreWrapper(store)
 	f.DirBucketsPath = "/buckets"
 	f.FilerConf = NewFilerConf()
@@ -241,7 +247,8 @@ func TestRemoveExpiredLeftoverAlsoRemovesTheDirectoryItLeavesEmpty(t *testing.T)
 		t.Fatal(err)
 	}
 	now := time.Now()
-	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/day1", "/buckets/cam/day2", "/buckets/other", "/buckets/other/day1"} {
+	dirs := []string{"/buckets", "/buckets/cam", "/buckets/cam/day1", "/buckets/cam/.uploads", "/buckets/cam/.uploads/abc", "/buckets/other", "/buckets/other/day1"}
+	for _, dir := range dirs {
 		putSweepTestEntry(t, stub, dir, true, 0, now)
 	}
 	ctx := context.Background()
@@ -251,49 +258,25 @@ func TestRemoveExpiredLeftoverAlsoRemovesTheDirectoryItLeavesEmpty(t *testing.T)
 		t.Fatalf("asked the store about %v, which no TTL rule covers", store.asked)
 	}
 
-	f.RemoveExpiredLeftover(ctx, "/buckets/cam/day2/never-written.mp4")
-	if len(store.asked) != 1 || stub.getEntry("/buckets/cam/day2") == nil {
-		t.Fatalf("asked %v, day2 stored=%v: want the store asked and a directory nothing expired in kept", store.asked, stub.getEntry("/buckets/cam/day2") != nil)
-	}
-
 	f.RemoveExpiredLeftover(ctx, "/buckets/cam/day1/a.mp4")
-	if stub.getEntry("/buckets/cam/day1") != nil {
-		t.Fatal("the directory the expired entry left empty is still stored")
+	f.RemoveExpiredLeftover(ctx, "/buckets/cam/.uploads/abc/0001.part")
+	if len(store.asked) != 2 || len(store.leftovers) != 1 {
+		t.Fatalf("asked %v, left %v: want both names under the TTL rule removed", store.asked, store.leftovers)
 	}
-	if stub.getEntry("/buckets/cam") == nil {
-		t.Fatal("the bucket was removed with its last directory")
-	}
-}
-
-func TestRemoveExpiredLeftoverNeedsAStoreThatLeavesSome(t *testing.T) {
-	f, stub := newTestFilerWithStubStore(t)
-	f.DirBucketsPath = "/buckets"
-	f.FilerConf = NewFilerConf()
-	if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"}); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/day1"} {
-		putSweepTestEntry(t, stub, dir, true, 0, now)
-	}
-
-	f.RemoveExpiredLeftover(context.Background(), "/buckets/cam/day1/a.mp4")
-	if stub.getEntry("/buckets/cam/day1") == nil {
-		t.Fatal("an empty directory was removed on a store that leaves nothing of an expired row")
+	for _, dir := range dirs {
+		if stub.getEntry(dir) == nil {
+			t.Fatalf("%s was removed by a lookup's cleanup", dir)
+		}
 	}
 }
 
-func TestRemoveExpiredLeftoverKeepsADirectoryHoldingAnObject(t *testing.T) {
+// A file promoted to a directory by a child write keeps its own object data,
+// so it is not an empty parent to remove once its last child is gone.
+func TestDeleteEmptyParentDirectoriesKeepsADirectoryHoldingAnObject(t *testing.T) {
 	f, stub := newTestFilerWithStubStore(t)
-	store := &leftoverStore{stubFilerStore: stub, leftovers: map[util.FullPath]bool{"/buckets/cam/day1/tmp": true}}
-	f.Store = NewFilerStoreWrapper(store)
 	f.DirBucketsPath = "/buckets"
-	f.FilerConf = NewFilerConf()
-	if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/day1/", Ttl: "1h"}); err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	for _, dir := range []string{"/buckets", "/buckets/cam"} {
+	for _, dir := range []string{"/buckets", "/buckets/cam", "/buckets/cam/day2"} {
 		putSweepTestEntry(t, stub, dir, true, 0, now)
 	}
 	promoted := &Entry{FullPath: "/buckets/cam/day1", Attr: Attr{Mode: os.ModeDir | 0o755, Crtime: now, Mtime: now}, Content: []byte("day1 object")}
@@ -301,8 +284,12 @@ func TestRemoveExpiredLeftoverKeepsADirectoryHoldingAnObject(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f.RemoveExpiredLeftover(context.Background(), "/buckets/cam/day1/tmp")
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day1", "/buckets")
 	if stub.getEntry("/buckets/cam/day1") == nil {
 		t.Fatal("removed the directory that still holds the day1 object")
+	}
+	f.DeleteEmptyParentDirectories(context.Background(), "/buckets/cam/day2", "/buckets")
+	if stub.getEntry("/buckets/cam/day2") != nil {
+		t.Fatal("an empty directory holding no object is still stored")
 	}
 }

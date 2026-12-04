@@ -85,8 +85,9 @@ func (f *Filer) deleteRowIfExpired(ctx context.Context, p util.FullPath) (gone b
 
 // RemoveExpiredLeftover is for a lookup that found nothing at p under a
 // filer.conf TTL rule. On a store whose rows expire on their own it removes
-// what such a row left behind, and then the directories that leaves empty,
-// as a listing that meets an expired entry does.
+// what such a row left behind. The directory this may leave empty stays:
+// removing one safely takes the empty folder cleaner's checks, which
+// DeleteEmptyParentDirectories does not make.
 func (f *Filer) RemoveExpiredLeftover(ctx context.Context, p util.FullPath) {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
 	if !ok {
@@ -96,13 +97,7 @@ func (f *Filer) RemoveExpiredLeftover(ctx context.Context, p util.FullPath) {
 	if store == nil || f.FilerConf == nil || f.FilerConf.MatchStorageRule(string(p)).GetTtl() == "" {
 		return
 	}
-	removed, err := store.RemoveExpiredLeftover(ctx, p)
-	if err != nil {
+	if _, err := store.RemoveExpiredLeftover(ctx, p); err != nil {
 		glog.V(1).InfofCtx(ctx, "remove what expired at %s: %v", p, err)
-		return
-	}
-	if removed {
-		dir, _ := p.DirAndName()
-		f.DeleteEmptyParentDirectories(ctx, util.FullPath(dir), util.FullPath(f.DirBucketsPath))
 	}
 }
