@@ -156,7 +156,7 @@ const ownerEventsPollInterval = 10 * time.Millisecond
 // unlink of a name it owns, would otherwise find the entry missing or stale.
 func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddress, tsNs int64) {
 	ma := fs.filer.MetaAggregator
-	if ma == nil || tsNs <= 0 {
+	if ma == nil || tsNs <= 0 || ma.SharesStore(owner) {
 		return
 	}
 	deadline := time.NewTimer(ownerEventsCatchUpCap)

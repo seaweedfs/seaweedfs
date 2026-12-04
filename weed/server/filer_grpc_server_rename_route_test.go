@@ -375,3 +375,30 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 		})
 	}
 }
+
+// An owner on this filer's store wrote there already: nothing to wait for.
+func TestForwardedWriteOnSharedStoreDoesNotWait(t *testing.T) {
+	c := newTwoFilers(t)
+	sharedWriteRing(c)
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	ma.NotePeerStoreForTesting(c.addrB, true)
+
+	p := c.keyOwnedBy(t, c.addrB, c.addrB)
+	dir, name := p.DirAndName()
+	start := time.Now()
+	resp, err := c.fsA.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: dir, OExcl: true, Entry: &filer_pb.Entry{
+		Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644},
+	}})
+	if err != nil || resp.GetError() != "" {
+		t.Fatalf("create via A: resp=%v err=%v", resp, err)
+	}
+	if elapsed := time.Since(start); elapsed > ownerEventsCatchUpCap/2 {
+		t.Fatalf("create waited %v for events already in this filer's store", elapsed)
+	}
+	if _, err := c.store.FindEntry(context.Background(), p); err != nil {
+		t.Fatalf("the shared store has no entry: %v", err)
+	}
+}
