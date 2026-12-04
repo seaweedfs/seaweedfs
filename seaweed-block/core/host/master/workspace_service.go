@@ -510,6 +510,12 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 		return nil, err
 	}
 	out := &control.WorkspaceStatus{}
+	line, hasLine := s.host.Publisher().PublishedAuthorityLine(q.GetVolumeId())
+	if hasLine {
+		if owner := s.host.workspaceLineOwner(line, q.GetVolumeId(), line.ReplicaID, line.Epoch); owner != "" {
+			out.CurrentHolder = &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: line.ReplicaID, Epoch: line.Epoch, ServerId: owner}
+		}
+	}
 	bindings, _, err := s.host.lifecycle.WorkspaceBindings.Get(q.GetVolumeId())
 	if err != nil {
 		return nil, workspaceError(err)
@@ -519,18 +525,38 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 	}
 	state := s.host.Publisher().WorkspaceState(q.GetVolumeId())
 	if state == nil {
-		return out, nil
+		out.NeverPublished = !hasLine
+		return readableWorkspaceStatus(out)
 	}
 	if lease, ok := s.host.Publisher().WorkspaceLeaseReply(q.GetVolumeId()); ok {
 		out.Lease = leaseFact(s.host.Publisher(), q.GetVolumeId(), lease) // granted expiry, not the durable horizon
 	}
 	if state.Ack != nil {
-		out.RevocationAck = &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: state.Ack.ReplicaID, Epoch: state.Ack.Epoch}, HeadGen: state.Ack.HeadGen}
+		out.RevocationAck = RevocationAckFact(q.GetVolumeId(), state.Ack)
 	}
 	for _, r := range state.Moves {
 		out.Moves = append(out.Moves, s.grantWithLostRange(r))
 	}
+	out.NeverPublished = !hasLine && state.Lease == nil && state.Ack == nil && len(state.Moves) == 0
+	return readableWorkspaceStatus(out)
+}
+
+// An unreadable owner is a positive observation; do not hide the remaining
+// status facts used by repair and read-only clients.
+func readableWorkspaceStatus(out *control.WorkspaceStatus) (*control.WorkspaceStatus, error) {
+	out.OwnerUnreadable = out.GetCurrentHolder() == nil && !out.GetNeverPublished()
 	return out, nil
+}
+
+// RevocationAckFact is the recorded clean release as QueryWorkspace answers
+// it: the holder's identity at its epoch, including its server (the ACK was
+// accepted only from that server: Holder is "<server>/<replica>").
+func RevocationAckFact(volume string, a *authority.WorkspaceRevokeAck) *control.WorkspaceRevocationAck {
+	server, ok := strings.CutSuffix(a.Holder, "/"+a.ReplicaID)
+	if !ok {
+		server = "" // not this replica's holder form: no server is claimed
+	}
+	return &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: volume, ReplicaId: a.ReplicaID, Epoch: a.Epoch, ServerId: server}, HeadGen: a.HeadGen}
 }
 
 // QueryWorkspaceLostRange returns the stored lost ranges of the volume's

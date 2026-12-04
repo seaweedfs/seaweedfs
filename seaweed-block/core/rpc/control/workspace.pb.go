@@ -1086,8 +1086,17 @@ type WorkspaceStatus struct {
 	RevocationAck *WorkspaceRevocationAck `protobuf:"bytes,2,opt,name=revocation_ack,json=revocationAck,proto3" json:"revocation_ack,omitempty"`
 	Moves         []*WorkspaceGrant       `protobuf:"bytes,3,rep,name=moves,proto3" json:"moves,omitempty"`
 	Bindings      []*WorkspaceBinding     `protobuf:"bytes,4,rep,name=bindings,proto3" json:"bindings,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Read-only owner of the current authority line, resolved from its issued
+	// move or committed placement. A prepared binding never selects this owner.
+	// Absent when the master cannot prove the current holder.
+	CurrentHolder *WorkspaceIdentity `protobuf:"bytes,5,opt,name=current_holder,json=currentHolder,proto3" json:"current_holder,omitempty"`
+	// Positive first-launch proof: no published line or workspace history.
+	// Missing on older masters, which cannot prove this exception.
+	NeverPublished bool `protobuf:"varint,6,opt,name=never_published,json=neverPublished,proto3" json:"never_published,omitempty"`
+	// Owner proof is unavailable; lease/move/ACK/binding facts remain readable.
+	OwnerUnreadable bool `protobuf:"varint,7,opt,name=owner_unreadable,json=ownerUnreadable,proto3" json:"owner_unreadable,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *WorkspaceStatus) Reset() {
@@ -1146,6 +1155,27 @@ func (x *WorkspaceStatus) GetBindings() []*WorkspaceBinding {
 		return x.Bindings
 	}
 	return nil
+}
+
+func (x *WorkspaceStatus) GetCurrentHolder() *WorkspaceIdentity {
+	if x != nil {
+		return x.CurrentHolder
+	}
+	return nil
+}
+
+func (x *WorkspaceStatus) GetNeverPublished() bool {
+	if x != nil {
+		return x.NeverPublished
+	}
+	return false
+}
+
+func (x *WorkspaceStatus) GetOwnerUnreadable() bool {
+	if x != nil {
+		return x.OwnerUnreadable
+	}
+	return false
 }
 
 type WorkspaceBinding struct {
@@ -1394,12 +1424,15 @@ const file_workspace_proto_rawDesc = "" +
 	"\x0fhead_time_known\x18\f \x01(\bR\rheadTimeKnown\x12\x12\n" +
 	"\x04code\x18\r \x01(\tR\x04code\x12\x1f\n" +
 	"\vreason_code\x18\x0e \x01(\tR\n" +
-	"reasonCode\"\xb2\x02\n" +
+	"reasonCode\"\xd9\x03\n" +
 	"\x0fWorkspaceStatus\x12A\n" +
 	"\x05lease\x18\x01 \x01(\v2+.seaweedfs.block.control.WorkspaceLeaseFactR\x05lease\x12V\n" +
 	"\x0erevocation_ack\x18\x02 \x01(\v2/.seaweedfs.block.control.WorkspaceRevocationAckR\rrevocationAck\x12=\n" +
 	"\x05moves\x18\x03 \x03(\v2'.seaweedfs.block.control.WorkspaceGrantR\x05moves\x12E\n" +
-	"\bbindings\x18\x04 \x03(\v2).seaweedfs.block.control.WorkspaceBindingR\bbindings\"\xa0\x01\n" +
+	"\bbindings\x18\x04 \x03(\v2).seaweedfs.block.control.WorkspaceBindingR\bbindings\x12Q\n" +
+	"\x0ecurrent_holder\x18\x05 \x01(\v2*.seaweedfs.block.control.WorkspaceIdentityR\rcurrentHolder\x12'\n" +
+	"\x0fnever_published\x18\x06 \x01(\bR\x0eneverPublished\x12)\n" +
+	"\x10owner_unreadable\x18\a \x01(\bR\x0fownerUnreadable\"\xa0\x01\n" +
 	"\x10WorkspaceBinding\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1b\n" +
 	"\tserver_id\x18\x02 \x01(\tR\bserverId\x12\x1b\n" +
@@ -1463,29 +1496,30 @@ var file_workspace_proto_depIdxs = []int32{
 	6,  // 5: seaweedfs.block.control.WorkspaceStatus.revocation_ack:type_name -> seaweedfs.block.control.WorkspaceRevocationAck
 	8,  // 6: seaweedfs.block.control.WorkspaceStatus.moves:type_name -> seaweedfs.block.control.WorkspaceGrant
 	14, // 7: seaweedfs.block.control.WorkspaceStatus.bindings:type_name -> seaweedfs.block.control.WorkspaceBinding
-	14, // 8: seaweedfs.block.control.WorkspaceService.RegisterWorkspaceBinding:input_type -> seaweedfs.block.control.WorkspaceBinding
-	15, // 9: seaweedfs.block.control.WorkspaceService.PlaceWorkspace:input_type -> seaweedfs.block.control.WorkspacePlacement
-	1,  // 10: seaweedfs.block.control.WorkspaceService.RenewWorkspaceLease:input_type -> seaweedfs.block.control.WorkspaceIdentity
-	1,  // 11: seaweedfs.block.control.WorkspaceService.RevokeWorkspace:input_type -> seaweedfs.block.control.WorkspaceIdentity
-	6,  // 12: seaweedfs.block.control.WorkspaceService.AckWorkspaceRevoked:input_type -> seaweedfs.block.control.WorkspaceRevocationAck
-	7,  // 13: seaweedfs.block.control.WorkspaceService.MoveWorkspace:input_type -> seaweedfs.block.control.WorkspaceMove
-	2,  // 14: seaweedfs.block.control.WorkspaceService.QueryWorkspace:input_type -> seaweedfs.block.control.WorkspaceVolume
-	10, // 15: seaweedfs.block.control.WorkspaceService.QueryWorkspaceLostRange:input_type -> seaweedfs.block.control.WorkspaceLostRangeQuery
-	7,  // 16: seaweedfs.block.control.WorkspaceService.PreviewWorkspaceMove:input_type -> seaweedfs.block.control.WorkspaceMove
-	14, // 17: seaweedfs.block.control.WorkspaceService.RegisterWorkspaceBinding:output_type -> seaweedfs.block.control.WorkspaceBinding
-	3,  // 18: seaweedfs.block.control.WorkspaceService.PlaceWorkspace:output_type -> seaweedfs.block.control.WorkspaceEmpty
-	4,  // 19: seaweedfs.block.control.WorkspaceService.RenewWorkspaceLease:output_type -> seaweedfs.block.control.WorkspaceLeaseFact
-	4,  // 20: seaweedfs.block.control.WorkspaceService.RevokeWorkspace:output_type -> seaweedfs.block.control.WorkspaceLeaseFact
-	3,  // 21: seaweedfs.block.control.WorkspaceService.AckWorkspaceRevoked:output_type -> seaweedfs.block.control.WorkspaceEmpty
-	8,  // 22: seaweedfs.block.control.WorkspaceService.MoveWorkspace:output_type -> seaweedfs.block.control.WorkspaceGrant
-	13, // 23: seaweedfs.block.control.WorkspaceService.QueryWorkspace:output_type -> seaweedfs.block.control.WorkspaceStatus
-	11, // 24: seaweedfs.block.control.WorkspaceService.QueryWorkspaceLostRange:output_type -> seaweedfs.block.control.WorkspaceLostRanges
-	12, // 25: seaweedfs.block.control.WorkspaceService.PreviewWorkspaceMove:output_type -> seaweedfs.block.control.WorkspaceMovePreview
-	17, // [17:26] is the sub-list for method output_type
-	8,  // [8:17] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	1,  // 8: seaweedfs.block.control.WorkspaceStatus.current_holder:type_name -> seaweedfs.block.control.WorkspaceIdentity
+	14, // 9: seaweedfs.block.control.WorkspaceService.RegisterWorkspaceBinding:input_type -> seaweedfs.block.control.WorkspaceBinding
+	15, // 10: seaweedfs.block.control.WorkspaceService.PlaceWorkspace:input_type -> seaweedfs.block.control.WorkspacePlacement
+	1,  // 11: seaweedfs.block.control.WorkspaceService.RenewWorkspaceLease:input_type -> seaweedfs.block.control.WorkspaceIdentity
+	1,  // 12: seaweedfs.block.control.WorkspaceService.RevokeWorkspace:input_type -> seaweedfs.block.control.WorkspaceIdentity
+	6,  // 13: seaweedfs.block.control.WorkspaceService.AckWorkspaceRevoked:input_type -> seaweedfs.block.control.WorkspaceRevocationAck
+	7,  // 14: seaweedfs.block.control.WorkspaceService.MoveWorkspace:input_type -> seaweedfs.block.control.WorkspaceMove
+	2,  // 15: seaweedfs.block.control.WorkspaceService.QueryWorkspace:input_type -> seaweedfs.block.control.WorkspaceVolume
+	10, // 16: seaweedfs.block.control.WorkspaceService.QueryWorkspaceLostRange:input_type -> seaweedfs.block.control.WorkspaceLostRangeQuery
+	7,  // 17: seaweedfs.block.control.WorkspaceService.PreviewWorkspaceMove:input_type -> seaweedfs.block.control.WorkspaceMove
+	14, // 18: seaweedfs.block.control.WorkspaceService.RegisterWorkspaceBinding:output_type -> seaweedfs.block.control.WorkspaceBinding
+	3,  // 19: seaweedfs.block.control.WorkspaceService.PlaceWorkspace:output_type -> seaweedfs.block.control.WorkspaceEmpty
+	4,  // 20: seaweedfs.block.control.WorkspaceService.RenewWorkspaceLease:output_type -> seaweedfs.block.control.WorkspaceLeaseFact
+	4,  // 21: seaweedfs.block.control.WorkspaceService.RevokeWorkspace:output_type -> seaweedfs.block.control.WorkspaceLeaseFact
+	3,  // 22: seaweedfs.block.control.WorkspaceService.AckWorkspaceRevoked:output_type -> seaweedfs.block.control.WorkspaceEmpty
+	8,  // 23: seaweedfs.block.control.WorkspaceService.MoveWorkspace:output_type -> seaweedfs.block.control.WorkspaceGrant
+	13, // 24: seaweedfs.block.control.WorkspaceService.QueryWorkspace:output_type -> seaweedfs.block.control.WorkspaceStatus
+	11, // 25: seaweedfs.block.control.WorkspaceService.QueryWorkspaceLostRange:output_type -> seaweedfs.block.control.WorkspaceLostRanges
+	12, // 26: seaweedfs.block.control.WorkspaceService.PreviewWorkspaceMove:output_type -> seaweedfs.block.control.WorkspaceMovePreview
+	18, // [18:27] is the sub-list for method output_type
+	9,  // [9:18] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_workspace_proto_init() }

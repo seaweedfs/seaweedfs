@@ -14,7 +14,8 @@ begins with the same one-sentence cure the command prints, then says what you se
   for example `-server-id s1 -status-addr 127.0.0.1:9203 -status-addr 127.0.0.1:9213`. A volume whose holder's
   status address is not given prints `not checked here: no given -status-addr serves <volume>`, never `FAIL`.
 - A volume whose lease was released (revoked, and the holder's acknowledgement recorded) prints `stopped` in every
-  volume check, never `FAIL`, and does not count against the cluster status. A lease that ran out or was taken by a
+  volume check, never `FAIL`, and does not count against the cluster status. `sw-block volume stop` of a
+  walstore-chunk volume releases its lease this way and prints `released`. A lease that ran out or was taken by a
   forced move is not a release: its checks still fail.
 
 This page and the command come from one list; a test keeps them equal.

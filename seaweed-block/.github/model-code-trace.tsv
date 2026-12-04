@@ -11,8 +11,12 @@ cmd/sw-block/volume_backup.go	RestoreCommand.Abort
 cmd/sw-block/volume_backup.go	RestoreCommand.AbortVerify
 cmd/sw-block/volume_backup.go	RestoreCommand.Run
 cmd/sw-block/volume_backup.go	RestoreCommand.Start
+cmd/sw-block/volume_start_release.go	StopAndRestart.IssueClean
+cmd/sw-block/volume_start_release.go	StopAndRestart.ReadClean
+cmd/sw-block/volume_start_release.go	StopAndRestart.SameEpochReopen
 cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
 cmd/sw-block/volume_verbs.go	CutTime.Poll
+cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
 core/authority/authority.go	DeleteRetire.Retire
 core/authority/authority_store_file.go	DeleteRetire.Retire
 core/authority/workspace.go	HolderInterface.ForcedMove
@@ -204,6 +208,7 @@ core/host/master/services.go	FormatGate.Report
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
 core/host/master/store_attestation.go	ReplicationPeer.Attest
 core/host/master/workspace_binding.go	FormatGate.Grant
+core/host/master/workspace_binding.go	MoveAdmission.Ack
 core/host/master/workspace_service.go	FormatGate.Place
 core/host/master/workspace_service.go	FormatGate.Renew
 core/host/master/workspace_service.go	MoveAdmission.ReadForMove

@@ -155,7 +155,7 @@ func workspaceBindingsMove(t *testing.T, forced bool) {
 			t.Fatal(e)
 		}
 		for _, b := range before.Bindings {
-			if b.ServerId == "node-a" && b.Retired == forced {
+			if b.ServerId == "node-a" && b.Retired {
 				t.Fatal("source retirement occurred at wrong boundary", b)
 			}
 		}

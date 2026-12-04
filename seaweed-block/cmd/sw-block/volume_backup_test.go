@@ -179,20 +179,21 @@ type restoreMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	control.UnimplementedWorkspaceServiceServer
 	control.UnimplementedEvidenceServiceServer
-	mu        sync.Mutex
-	vols      map[string]*restoreRec
-	ids       map[string]layout.VolumeID // layout ids the master minted
-	src       chunkstore.VolumeRef       // vol-a in the catalog, with snapshot s1
-	cat       *chunkstore.BCatalog
-	creates   int
-	binds     int
-	places    int
-	reserves  int
-	bound     map[string]*control.WorkspaceBinding
-	placed    map[string]string // volume -> replica
-	published map[string]bool   // the authority line exists (the holder started)
-	failNext  string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse", "publish-race[-other|-reread-fails]"
-	statusErr bool              // the next QueryVolumeStatus fails (Unavailable)
+	mu         sync.Mutex
+	vols       map[string]*restoreRec
+	ids        map[string]layout.VolumeID // layout ids the master minted
+	src        chunkstore.VolumeRef       // vol-a in the catalog, with snapshot s1
+	cat        *chunkstore.BCatalog
+	creates    int
+	binds      int
+	places     int
+	reserves   int
+	bound      map[string]*control.WorkspaceBinding
+	placed     map[string]string // volume -> replica
+	placedHost map[string]string // committed placement host, independent of prepared bindings
+	published  map[string]bool   // the authority line exists (the holder started)
+	failNext   string            // "create-lost", "create-half", "create-notready", "place-lost", "bind-refuse", "publish-race[-other|-reread-fails]"
+	statusErr  bool              // the next QueryVolumeStatus fails (Unavailable)
 }
 
 type restoreRec struct {
@@ -334,7 +335,7 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 		}
 		m.statusErr = m.failNext == "publish-race-reread-fails"
 		m.failNext = ""
-		m.placed[q.VolumeId], m.published[q.VolumeId] = rep, true
+		m.placed[q.VolumeId], m.placedHost[q.VolumeId], m.published[q.VolumeId] = rep, q.ServerId, true
 	}
 	if m.published[q.VolumeId] { // RecordWorkspacePlacement once a line exists
 		return nil, status.Error(codes.FailedPrecondition, "workspace placement: volume already assigned; use move")
@@ -342,7 +343,7 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 	if rep, ok := m.placed[q.VolumeId]; ok && rep != q.ReplicaId {
 		return nil, status.Error(codes.FailedPrecondition, "placement differs from the recorded one")
 	}
-	m.placed[q.VolumeId] = q.ReplicaId
+	m.placed[q.VolumeId], m.placedHost[q.VolumeId] = q.ReplicaId, q.ServerId
 	if m.failNext == "place-lost" {
 		m.failNext = ""
 		return nil, status.Error(codes.Unavailable, "reply lost")
@@ -353,9 +354,16 @@ func (m *restoreMaster) PlaceWorkspace(_ context.Context, q *control.WorkspacePl
 func (m *restoreMaster) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Bindings only: no holder ever renews here, so no lease is granted,
-	// the interval a published line spends before its first lease.
-	out := &control.WorkspaceStatus{}
+	// No holder renews here, so no lease is granted. The modern owner
+	// observation distinguishes pre-publication from the committed target.
+	out := &control.WorkspaceStatus{NeverPublished: !m.published[q.GetVolumeId()]}
+	if m.published[q.GetVolumeId()] {
+		if host := m.placedHost[q.GetVolumeId()]; host != "" {
+			out.CurrentHolder = &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ServerId: host, ReplicaId: m.placed[q.GetVolumeId()], Epoch: 1}
+		} else {
+			out.OwnerUnreadable = true
+		}
+	}
 	if b, ok := m.bound[q.GetVolumeId()]; ok {
 		out.Bindings = append(out.Bindings, b)
 	}
@@ -393,7 +401,7 @@ func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
 	t.Cleanup(func() { dialChunkFiler = prev })
 	m := &restoreMaster{vols: map[string]*restoreRec{}, ids: map[string]layout.VolumeID{}, cat: cat, src: cliVolume(t, store, "vol-a", "s1"),
-		bound: map[string]*control.WorkspaceBinding{}, placed: map[string]string{}, published: map[string]bool{}}
+		bound: map[string]*control.WorkspaceBinding{}, placed: map[string]string{}, placedHost: map[string]string{}, published: map[string]bool{}}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -501,6 +509,11 @@ func restoreSetup(t *testing.T) (*fakeHost, verbEnv, *restoreMaster, *[]string) 
 	env := h.env(t)
 	base := env.Systemctl
 	m, master := serveRestoreMaster(t)
+	// Restore owns a separate RPC master; the source lease fixture is r3,
+	// while the restore target is r9. Start must query the target master.
+	oldQuery := releaseQuery
+	releaseQuery = workspaceQuery
+	t.Cleanup(func() { releaseQuery = oldQuery })
 	// The holder starting publishes the volume's authority line; its stop
 	// ends it (the test stands the lease's expiry in for the real wait).
 	line := func(on bool) {
@@ -655,8 +668,11 @@ func TestVolumeBackupRefusals(t *testing.T) {
 // all done (no second target, the same request).
 func TestVolumeRestoreCreatesPlacesAndStarts(t *testing.T) {
 	h, env, m, _ := restoreSetup(t)
+	h.lease.set(func(source *fakeLeaseMaster) {
+		source.queryErr = errors.New("source lease fixture must not answer for the restore target")
+	})
 	code, out, errs := runRestore(env, restoreArgs(h)...)
-	if code != 0 || !strings.Contains(out, "vol-r holds vol-a's snapshot s1") || !strings.Contains(out, "nvme connect") {
+	if code != 0 || !strings.Contains(out, "vol-r holds vol-a's snapshot s1") || !strings.Contains(out, "nvme connect") || !strings.Contains(out, "first start: no published authority line") {
 		t.Fatalf("restore: %d\n%s\n%s", code, out, errs)
 	}
 	r := m.vols["vol-r"]

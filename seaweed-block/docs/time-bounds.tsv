@@ -99,7 +99,11 @@ cmd/sw-block/volume_backup.go	observeSnapshotOperation	time.After	1	control-time
 cmd/sw-block/volume_backup.go	volumeRestore	context.WithTimeout	1	ruled-total	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	docs/releases/v1.1.md: "it took 0.42 s at the 1 TiB cap"
 cmd/sw-block/volume_backup.go	volumeRestoreAbort	context.WithTimeout	1	per-call	RestoreCommand.Abort; RestoreCommand.AbortVerify; RestoreCommand.Run; RestoreCommand.Start	one CLI request (operator --timeout)
 cmd/sw-block/volume_create.go	runOpsVolumeCreate	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/volume_release.go	releaseLease	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	the release's holder status read, lease record read and revoke before its wait (setup bound, 10 s)
+cmd/sw-block/volume_release.go	releaseLease	context.WithTimeout	2	availability-contract	NONE: no model row maps this file yet	the wait for the recorded release: one lease validity plus slack, since the holder acknowledges at its next renewal within the lease
+cmd/sw-block/volume_release.go	releaseLease	time.After	1	control-timer	NONE: no model row maps this file yet	lease record poll during the release wait
 cmd/sw-block/volume_resolve.go	runOpsVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/volume_start_release.go	prepareVolumeStart	context.WithTimeout	1	availability-contract	StopAndRestart.IssueClean; StopAndRestart.ReadClean; StopAndRestart.SameEpochReopen	lease-query/clean-move setup (10 s), before enabling the unit; no volume data is processed
 cmd/sw-block/volume_verbs.go	runVolume	http.Client.Timeout	1	per-call	CutTime.Poll	one HTTP request
 cmd/sw-block/volume_verbs.go	volumeStart	time.Now().Add	1	per-call	CutTime.Poll	volume start: the operator's --wait for it to serve
 cmd/sw-block/volume_verbs.go	volumeStart	time.After	1	control-timer	CutTime.Poll	volume start poll
@@ -109,7 +113,7 @@ cmd/sw-block/workspace.go	runWorkspaceForceMove	context.WithTimeout	1	per-call	N
 cmd/sw-block/workspace.go	runWorkspaceLostRange	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/workspace_clean.go	runWorkspaceCleanMove	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/workspace_revoke.go	runWorkspaceRevoke	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/workspace_show.go	runWorkspaceShow	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/workspace_show.go	runWorkspaceShow	context.WithTimeout	1	per-call	MoveAdmission.ReadForMove	one CLI request (operator --timeout)
 core/adapter/adapter.go	VolumeReplicaAdapter.armFenceWatchdog	time.AfterFunc	1	availability-contract	NONE: no model row maps this file yet	fence watchdog: a fence that never answers fails typed
 core/adapter/adapter.go	VolumeReplicaAdapter.armStartWatchdog	time.AfterFunc	1	availability-contract	NONE: no model row maps this file yet	start watchdog: a start that never answers fails typed
 core/auth/audit.go	AuditLog.attempt	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one audit record write
