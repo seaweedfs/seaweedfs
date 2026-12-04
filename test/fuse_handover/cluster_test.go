@@ -334,8 +334,10 @@ func waitMounted(p *weedProc, dir string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if m, ok := mountAt(dir); ok && strings.HasPrefix(m.fstype, "fuse") {
-			// A mount that does not answer must not hold this loop up.
-			if err := withinTimeout(5*time.Second, func() error { _, err := os.ReadDir(dir); return err }); err == nil {
+			// A mount that does not answer must not hold this loop up, nor
+			// keep it past its deadline.
+			probe := min(5*time.Second, time.Until(deadline))
+			if err := withinTimeout(probe, func() error { _, err := os.ReadDir(dir); return err }); err == nil {
 				return nil
 			}
 		}
