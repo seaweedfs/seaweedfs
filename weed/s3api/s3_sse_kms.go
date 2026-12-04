@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,7 +200,7 @@ func getBucketDataKey(bucketName, keyID string, encryptionContext map[string]str
 	ctx := context.Background()
 	dataKeyResp, err := kmsProvider.GenerateDataKey(ctx, dataKeyReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate bucket data key: %v", err)
+		return nil, fmt.Errorf("failed to generate bucket data key: %w", err)
 	}
 
 	// Cache the data key for future use if cache is available
@@ -251,7 +252,7 @@ func (s3a *S3ApiServer) CreateSSEKMSEncryptedReaderForBucket(r io.Reader, bucket
 		ctx := context.Background()
 		dataKeyResp, err = kmsProvider.GenerateDataKey(ctx, dataKeyReq)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to generate data key: %v", err)
+			return nil, nil, fmt.Errorf("failed to generate data key: %w", err)
 		}
 	}
 
@@ -360,7 +361,7 @@ func CreateSSEKMSDecryptedReader(r io.Reader, sseKey *SSEKMSKey) (io.Reader, err
 	ctx := context.Background()
 	decryptResp, err := kmsProvider.Decrypt(ctx, decryptReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt data key: %v", err)
+		return nil, fmt.Errorf("failed to decrypt data key: %w", err)
 	}
 
 	// Ensure we clear the plaintext data key from memory when done
@@ -653,9 +654,8 @@ func MapKMSErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrNone
 	}
 
-	// Check if it's a KMS error
-	kmsErr, ok := err.(*kms.KMSError)
-	if !ok {
+	var kmsErr *kms.KMSError
+	if !errors.As(err, &kmsErr) {
 		return s3err.ErrInternalError
 	}
 

@@ -62,7 +62,7 @@ func generateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMS
 	// Generate the data key
 	dataKeyResp, err := kmsProvider.GenerateDataKey(context.Background(), generateDataKeyReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate KMS data key: %v", err)
+		return nil, fmt.Errorf("failed to generate KMS data key: %w", err)
 	}
 
 	// Create AES cipher with the plaintext data key

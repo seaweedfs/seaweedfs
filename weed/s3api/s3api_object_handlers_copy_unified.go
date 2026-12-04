@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
@@ -93,9 +94,9 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrTooManyRequest
 	}
 
-	// Check for KMS errors first
-	if kmsErr := MapKMSErrorToS3Error(err); kmsErr != s3err.ErrInvalidRequest {
-		return kmsErr
+	var kmsErr *kms.KMSError
+	if errors.As(err, &kmsErr) {
+		return MapKMSErrorToS3Error(err)
 	}
 
 	// Check for SSE-C errors

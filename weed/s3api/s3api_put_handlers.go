@@ -106,7 +106,7 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 
 	if encErr != nil {
 		glog.Errorf("handleSSEKMSEncryption: encryption failed: %v", encErr)
-		return nil, nil, nil, s3err.ErrInternalError
+		return nil, nil, nil, MapKMSErrorToS3Error(encErr)
 	}
 	glog.V(3).Infof("handleSSEKMSEncryption: encryption successful, keyID=%s", keyID)
 
