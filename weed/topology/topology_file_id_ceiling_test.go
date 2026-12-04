@@ -362,12 +362,16 @@ func TestMasterLeadingAgainStartsPastItsOwnCeiling(t *testing.T) {
 	topo := newFileIdTestTopology()
 	topo.ReportMaxFileKey("a:8080", 1000)
 	stopped := handOut(t, topo)
+	recorded := topo.FileIdCeiling()
 
 	topo.SetLastLeaderChangeTime(time.Now()) // the other master leads
-	// it hands out ids up to stopped+100, of which stopped+50 lands
+	// it hands out ids up to recorded-1, of which stopped+50 lands
 	topo.SetLastLeaderChangeTime(time.Now()) // this master leads again
 	topo.ReportMaxFileKey("a:8080", stopped+50)
-	if id := handOut(t, topo); id <= stopped+100 {
-		t.Fatalf("file id %d handed out on leading again, the master in between may have handed out up to %d", id, stopped+100)
+	if id := handOut(t, topo); id < recorded {
+		t.Fatalf("file id %d handed out on leading again, the master in between may have handed out up to %d", id, recorded-1)
+	}
+	if ceiling := topo.FileIdCeiling(); ceiling <= recorded {
+		t.Fatalf("file id ceiling %d on leading again, want one recorded past %d", ceiling, recorded)
 	}
 }
