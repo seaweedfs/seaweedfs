@@ -215,6 +215,10 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 // events already received to reach the open files. A variable for tests.
 var handoverEventSettleWait = 5 * time.Second
 
+// handoverEventSettleStarted is called when an export starts that wait, with
+// the subscription's position already taken. A hook for tests.
+var handoverEventSettleStarted = func() {}
+
 // settleMetadataEvents returns the log position the successor resumes the
 // metadata subscription from, once every event up to it has had its effect on
 // the state exported next. The subscription moves its position on as soon as an
@@ -235,6 +239,7 @@ func (wfs *WFS) settleMetadataEvents() (resumeTsNs int64, blockers handoverBlock
 		return 0, blockers
 	}
 	resumeTsNs = wfs.metaCache.SubscribedTsNs()
+	handoverEventSettleStarted()
 	if !wfs.metaCache.WaitForEntryInvalidationsWithin(handoverEventSettleWait) {
 		blockers.add("metadata events are still being applied to the open files")
 	}

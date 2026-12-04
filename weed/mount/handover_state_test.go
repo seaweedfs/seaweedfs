@@ -585,6 +585,14 @@ func TestHandoverExportWaitsForEventsToReachTheState(t *testing.T) {
 	}
 	release := holdEntryInvalidations(t, src, updateEventFor("file", 4096, 5000), rename)
 
+	// The events are let through only once the export waits for them, so the
+	// test cannot pass by an export that starts after they have landed.
+	waiting := make(chan struct{})
+	var waitingOnce sync.Once
+	settleStarted := handoverEventSettleStarted
+	handoverEventSettleStarted = func() { waitingOnce.Do(func() { close(waiting) }) }
+	t.Cleanup(func() { handoverEventSettleStarted = settleStarted })
+
 	exported := make(chan []byte, 1)
 	go func() {
 		var buf bytes.Buffer
@@ -593,6 +601,13 @@ func TestHandoverExportWaitsForEventsToReachTheState(t *testing.T) {
 		}
 		exported <- buf.Bytes()
 	}()
+	select {
+	case <-waiting:
+	case <-exported:
+		t.Fatal("exported while events were still on their way to the open file and the inode table")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the export never started waiting for the events")
+	}
 	select {
 	case <-exported:
 		t.Fatal("exported while events were still on their way to the open file and the inode table")
