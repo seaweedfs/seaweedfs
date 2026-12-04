@@ -782,6 +782,7 @@ impl DiskLocation {
 
     /// Delete all volumes in a collection.
     pub fn delete_collection(&mut self, collection: &str) -> Result<(), VolumeError> {
+        let mut first_error = None;
         let vids: Vec<VolumeId> = self
             .volumes
             .iter()
@@ -793,6 +794,7 @@ impl DiskLocation {
             if let Some(v) = self.volumes.remove(&vid) {
                 if let Err(e) = v.destroy(false, false, false) {
                     warn!(volume_id = vid.0, error = %e, "delete collection: failed to destroy volume");
+                    first_error.get_or_insert(e);
                     self.volumes.insert(vid, v);
                 } else {
                     crate::metrics::VOLUME_GAUGE
@@ -819,7 +821,7 @@ impl DiskLocation {
                 ec_vol.destroy();
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     // ---- Metrics ----
