@@ -206,6 +206,13 @@ func TestCloseKeepsTrailingHoleAsSize(t *testing.T) {
 			_, err := f.WriteAt([]byte("y"), 1)
 			return err
 		}, want: "xy"},
+		{name: "empty write past the data", flags: os.O_RDWR, do: func(f *sftp.File) error {
+			if _, err := f.WriteAt([]byte("y"), 1); err != nil {
+				return err
+			}
+			_, err := f.WriteAt(nil, size-1)
+			return err
+		}, want: "xy"},
 		{name: "ftruncate up", flags: os.O_RDWR | os.O_TRUNC, do: func(f *sftp.File) error {
 			if _, err := f.Write([]byte("abc")); err != nil {
 				return err

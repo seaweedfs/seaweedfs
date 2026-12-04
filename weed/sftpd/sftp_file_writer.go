@@ -141,7 +141,9 @@ func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
 	w.changed = true
 	n, err := w.tmpFile.WriteAt(p, w.offset)
 	w.offset += int64(n)
-	w.dataEnd = max(w.dataEnd, w.offset)
+	if n > 0 {
+		w.dataEnd = max(w.dataEnd, w.offset)
+	}
 	return n, err
 }
 
@@ -153,7 +155,9 @@ func (w *SeaweedSftpFileWriter) WriteAt(p []byte, off int64) (int, error) {
 	}
 	w.changed = true
 	n, err := w.tmpFile.WriteAt(p, off)
-	w.dataEnd = max(w.dataEnd, off+int64(n))
+	if n > 0 {
+		w.dataEnd = max(w.dataEnd, off+int64(n))
+	}
 	return n, err
 }
 
