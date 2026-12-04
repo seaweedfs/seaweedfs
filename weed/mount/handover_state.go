@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -105,8 +106,9 @@ func (e *handoverEncoder) write(frame *hpb.HandoverFrame) error {
 
 // ExportHandoverState writes the state a successor process needs to serve the
 // kernel's existing node and handle ids. The caller must have stopped reading
-// FUSE requests and drained those in flight (go-fuse Server.Stop), and should
-// have run FlushForHandover; nothing here talks to the filer.
+// FUSE requests and drained those in flight (go-fuse Server.Stop), must have
+// ended the metadata subscription (stopMetadataFollow), and should have run
+// FlushForHandover; nothing here talks to the filer.
 //
 // It refuses, naming every cause, when something cannot be carried safely: a
 // file handle with dirty pages, uploads in flight or a deferred close flush; a
@@ -115,13 +117,18 @@ func (e *handoverEncoder) write(frame *hpb.HandoverFrame) error {
 // does not cross); a lock waiter still blocked, in the local table or polling
 // a routed lock (it is never answered with EINTR, which the kernel turns into
 // a restart only for a caller with a signal pending); a background create or
-// close flush; a filer token. The caller then resumes serving. The inode table
-// is read under its lock while it is encoded, so w must not block for long.
+// close flush; a metadata subscription still running, or events of it that
+// did not reach the open files in time; a filer token. The caller then resumes
+// serving. The inode table is read under its lock while it is encoded, so w
+// must not block for long.
 func (wfs *WFS) ExportHandoverState(w io.Writer) error {
 	var blockers handoverBlockers
 	if wfs.option.FilerTokenSource != nil || wfs.chunkProofs != nil {
 		blockers.add("a filer token is configured: read tokens and chunk proofs do not cross")
 	}
+	// Before the handle locks: the invalidation worker takes them.
+	metaResumeTsNs, eventBlockers := wfs.settleMetadataEvents()
+	blockers = append(blockers, eventBlockers...)
 	handles, release, handleBlockers := wfs.lockHandlesForHandover()
 	defer release()
 	blockers = append(blockers, handleBlockers...)
@@ -161,9 +168,8 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) error {
 		NfsExport: wfs.exportedHandles != nil,
 		Signature: wfs.signature,
 		PosixSid:  wfs.posixSid,
-	}
-	if wfs.metaCache != nil {
-		identity.MetaResumeTsNs = wfs.metaCache.SubscribedTsNs()
+
+		MetaResumeTsNs: metaResumeTsNs,
 	}
 	if err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_Identity{Identity: identity}}); err != nil {
 		return err
@@ -191,6 +197,36 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) error {
 		return err
 	}
 	return bw.Flush()
+}
+
+// handoverEventSettleWait bounds how long an export waits for the metadata
+// events already received to reach the open files. A variable for tests.
+var handoverEventSettleWait = 5 * time.Second
+
+// settleMetadataEvents returns the log position the successor resumes the
+// metadata subscription from, once every event up to it has had its effect on
+// the state exported next. The subscription moves its position on as soon as an
+// event is in the meta cache, while what the event does to the inode table and
+// to the open handles (a rename by another mount, a newer entry) is queued for
+// the invalidation worker. An export between the two would carry the position
+// without the change, and the successor, resuming behind the event, would
+// never apply it. So the subscription has to be over, or it would keep feeding
+// the worker, and the worker has to be through what it holds. The wait is
+// bounded: the worker may sit in a kernel notification that needs a request
+// served, which no one does while the FUSE server is stopped.
+func (wfs *WFS) settleMetadataEvents() (resumeTsNs int64, blockers handoverBlockers) {
+	if wfs.metaCache == nil {
+		return 0, nil
+	}
+	if wfs.metaFollowers.Load() > 0 {
+		blockers.add("the metadata subscription is still running")
+		return 0, blockers
+	}
+	resumeTsNs = wfs.metaCache.SubscribedTsNs()
+	if !wfs.metaCache.WaitForEntryInvalidationsWithin(handoverEventSettleWait) {
+		blockers.add("metadata events are still being applied to the open files")
+	}
+	return resumeTsNs, blockers
 }
 
 // handoverImport is a decoded stream, held apart from the WFS until it has

@@ -252,6 +252,9 @@ type WFS struct {
 	metaFollowMu     sync.Mutex
 	metaFollowCancel context.CancelFunc
 	metaFollowWg     sync.WaitGroup
+	// metaFollowers counts the subscription goroutines metaFollowWg tracks,
+	// for a caller that must not wait: a handover exports only at zero.
+	metaFollowers atomic.Int32
 
 	// entryChanged is notified of every applied metadata event, for a front
 	// end that has to push invalidations to its own client.
@@ -600,10 +603,12 @@ func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.
 	wfs.metaFollowMu.Lock()
 	wfs.metaFollowCancel = cancel
 	wfs.metaFollowWg.Add(1)
+	wfs.metaFollowers.Add(1)
 	wfs.metaFollowMu.Unlock()
 
 	go func() {
 		defer wfs.metaFollowWg.Done()
+		defer wfs.metaFollowers.Add(-1)
 		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, wfs.subscriptionCredentials(), func(lastTsNs int64, err error) {
 			glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
 			// A subscription gap may have dropped events.

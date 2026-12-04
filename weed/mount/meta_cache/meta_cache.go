@@ -1346,6 +1346,26 @@ func (mc *MetaCache) WaitForEntryInvalidations() {
 	mc.invalidateWorker.Drain()
 }
 
+// WaitForEntryInvalidationsWithin is WaitForEntryInvalidations with a bound:
+// it reports whether every invalidation enqueued before the call was
+// processed in time. One can wait long, for a handle lock or for the kernel to
+// take a notification.
+func (mc *MetaCache) WaitForEntryInvalidationsWithin(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		mc.invalidateWorker.Drain()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (metadataResponseSideEffects, error) {
 	message := resp.GetEventNotification()
 	if message == nil {
@@ -1796,7 +1816,9 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 
 // SubscribedTsNs is the log position of the last event the metadata
 // subscription handled, applied or skipped as the mount's own. A successor
-// process resumes the subscription from it. 0 before the first event.
+// process resumes the subscription from it. 0 before the first event. The
+// event is in the cache by then, but its entry invalidations may still be
+// queued: see WaitForEntryInvalidationsWithin.
 func (mc *MetaCache) SubscribedTsNs() int64 {
 	return mc.subscribedTsNs.Load()
 }

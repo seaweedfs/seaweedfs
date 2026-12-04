@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -461,11 +463,21 @@ func TestHandoverExportRefusals(t *testing.T) {
 			dh.Lock()
 			return dh.Unlock
 		}, "a read is in flight"},
+		{"metadata subscription running", func(t *testing.T, wfs *WFS) func() {
+			wfs.metaFollowers.Add(1)
+			return func() { wfs.metaFollowers.Add(-1) }
+		}, "metadata subscription is still running"},
+		{"metadata event not yet applied", func(t *testing.T, wfs *WFS) func() {
+			wait := handoverEventSettleWait
+			handoverEventSettleWait = 20 * time.Millisecond
+			t.Cleanup(func() { handoverEventSettleWait = wait })
+			return holdEntryInvalidations(t, wfs, updateEventFor("file", 1, 1000))
+		}, "still being applied"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newHandoverWFS(t)
-			undo := tc.arm(t, wfs)
+			defer tc.arm(t, wfs)()
 			var buf bytes.Buffer
 			err := wfs.ExportHandoverState(&buf)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -474,8 +486,95 @@ func TestHandoverExportRefusals(t *testing.T) {
 			if buf.Len() != 0 {
 				t.Fatalf("a refused export wrote %d bytes", buf.Len())
 			}
-			undo()
 		})
+	}
+}
+
+// holdEntryInvalidations applies events as the metadata subscription does and
+// returns with the invalidation worker held at the first of them, as a busy
+// handle lock or a slow kernel notification holds it. release lets it go on;
+// the test's cleanup calls it too, before the meta cache is shut down.
+func holdEntryInvalidations(t *testing.T, wfs *WFS, events ...*filer_pb.SubscribeMetadataResponse) (release func()) {
+	t.Helper()
+	reached, gate := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	release = func() { releaseOnce.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	wfs.SetEntryChangeListener(func(meta_cache.EntryInvalidation) {
+		once.Do(func() { close(reached) })
+		<-gate
+	})
+	for _, event := range events {
+		if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("apply event: %v", err)
+		}
+		// The subscription moves its position on once the event is applied.
+		wfs.metaCache.NoteSubscribedTsNs(event.TsNs)
+	}
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the invalidation worker never got the event")
+	}
+	return release
+}
+
+// The subscription's position moves on when an event is in the meta cache,
+// while what the event does to an open handle or to the inode table is still
+// queued. An export in between would hand the successor the position without
+// the change, and it would never see the event again.
+func TestHandoverExportWaitsForEventsToReachTheState(t *testing.T) {
+	src := newHandoverWFS(t)
+	now := time.Now().Unix()
+	opened := src.inodeToPath.Lookup("/dir/file", now, false, false, 0, true)
+	fh, _, _, _ := src.fhMap.AcquireFileHandle(src, opened, &filer_pb.Entry{
+		Name:       "file",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 88},
+	}, 0, 0)
+	fh.RememberPath("/dir/file")
+	moved := src.inodeToPath.Lookup("/dir/old", now, false, false, 0, true)
+
+	// Another mount writes the open file and renames the other one.
+	rename := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      6000,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "old"},
+			NewEntry:      &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{FileSize: 1}},
+			NewParentPath: "/dir",
+		},
+	}
+	release := holdEntryInvalidations(t, src, updateEventFor("file", 4096, 5000), rename)
+
+	exported := make(chan []byte, 1)
+	go func() {
+		var buf bytes.Buffer
+		if err := src.ExportHandoverState(&buf); err != nil {
+			t.Errorf("export: %v", err)
+		}
+		exported <- buf.Bytes()
+	}()
+	select {
+	case <-exported:
+		t.Fatal("exported while events were still on their way to the open file and the inode table")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	data := <-exported
+
+	dst := newHandoverWFS(t)
+	if err := dst.ImportHandoverState(bytes.NewReader(data)); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if dst.handoverMetaTsNs != 6000 {
+		t.Fatalf("subscription position %d, want that of the last event, 6000", dst.handoverMetaTsNs)
+	}
+	got := dst.fhMap.inode2fh[opened]
+	if got == nil || got.GetEntry().GetEntry().Attributes.FileSize != 4096 {
+		t.Fatalf("the open file crossed without the event at or below the position: %+v", got)
+	}
+	if path, status := dst.inodeToPath.GetPath(moved); status != fuse.OK || path != "/dir/new" {
+		t.Fatalf("the renamed inode crossed at %q (%v), want /dir/new", path, status)
 	}
 }
 
