@@ -132,6 +132,42 @@ impl NeedleMapMetric {
         }
     }
 
+    fn to_snapshot(&self, idx_size: u64) -> [u8; METRIC_SNAPSHOT_LEN] {
+        let mut buf = [0u8; METRIC_SNAPSHOT_LEN];
+        let fields = [
+            idx_size,
+            self.file_count.load(Ordering::Relaxed) as u64,
+            self.deletion_count.load(Ordering::Relaxed) as u64,
+            self.file_byte_count.load(Ordering::Relaxed),
+            self.deletion_byte_count.load(Ordering::Relaxed),
+            self.max_file_key.load(Ordering::Relaxed),
+            self.max_needle_end.load(Ordering::Relaxed) as u64,
+        ];
+        for (chunk, v) in buf.chunks_exact_mut(8).zip(fields) {
+            chunk.copy_from_slice(&v.to_be_bytes());
+        }
+        buf
+    }
+
+    /// None unless the snapshot describes an .idx of exactly `idx_size` bytes.
+    fn from_snapshot(bytes: &[u8], idx_size: u64) -> Option<Self> {
+        if bytes.len() != METRIC_SNAPSHOT_LEN {
+            return None;
+        }
+        let field = |i: usize| u64::from_be_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        if field(0) != idx_size {
+            return None;
+        }
+        Some(NeedleMapMetric {
+            file_count: AtomicI64::new(field(1) as i64),
+            deletion_count: AtomicI64::new(field(2) as i64),
+            file_byte_count: AtomicU64::new(field(3)),
+            deletion_byte_count: AtomicU64::new(field(4)),
+            max_file_key: AtomicU64::new(field(5)),
+            max_needle_end: AtomicI64::new(field(6) as i64),
+        })
+    }
+
     /// Update `max_needle_end` if this entry's (offset + actual size) exceeds
     /// the running maximum. Skips deleted/zero-offset entries because they
     /// don't reserve space in .dat.
@@ -484,6 +520,12 @@ const NEEDLE_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("needles"
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const META_IDX_SIZE: &str = "idx_size";
 
+/// Counters as of a clean close, tagged with the .idx size they describe;
+/// a load consumes them so a crash later leaves nothing to trust.
+const METRIC_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("metric_snapshot");
+const METRIC_AT_CLOSE: &str = "close";
+const METRIC_SNAPSHOT_LEN: usize = 7 * 8;
+
 /// redb 4.6 starts a new file at 72 KiB: 64 KiB of pages plus the header
 /// and the region tracker.
 const REDB_SMALL_FILE_BYTES: u64 = 72 * 1024;
@@ -587,7 +629,7 @@ impl RedbNeedleMap {
     /// the volume's `flush_idx` on the fsync=true write path) may pass false
     /// to avoid a redundant fsync.
     pub fn checkpoint(&mut self, sync_idx: bool) -> io::Result<()> {
-        let txn = self.begin_checkpoint(sync_idx)?;
+        let txn = self.begin_checkpoint(sync_idx, false)?;
         txn.commit()
             .map_err(|e| io::Error::other(format!("redb commit: {}", e)))?;
         self.writes_since_checkpoint = 0;
@@ -599,8 +641,13 @@ impl RedbNeedleMap {
     /// tail appended after it. When `sync_idx` is true the .idx is fsynced
     /// first (see [`checkpoint`](Self::checkpoint)).
     /// Durable commit uses `set_quick_repair(true)` so the next open after a
-    /// crash does not scan the whole file.
-    fn begin_checkpoint(&self, sync_idx: bool) -> io::Result<redb::WriteTransaction> {
+    /// crash does not scan the whole file. `save_metric` is for close only:
+    /// a later write would leave the saved counters behind the .idx.
+    fn begin_checkpoint(
+        &self,
+        sync_idx: bool,
+        save_metric: bool,
+    ) -> io::Result<redb::WriteTransaction> {
         if sync_idx {
             self.sync()?;
         }
@@ -615,6 +662,18 @@ impl RedbNeedleMap {
                 .map_err(|e| io::Error::other(format!("redb open meta: {}", e)))?;
             meta.insert(META_IDX_SIZE, self.idx_file_offset)
                 .map_err(|e| io::Error::other(format!("redb insert meta: {}", e)))?;
+            drop(meta);
+            if save_metric && !self.idx_torn {
+                let mut saved = txn
+                    .open_table(METRIC_TABLE)
+                    .map_err(|e| io::Error::other(format!("redb open metric: {}", e)))?;
+                saved
+                    .insert(
+                        METRIC_AT_CLOSE,
+                        self.metric.to_snapshot(self.idx_file_offset).as_slice(),
+                    )
+                    .map_err(|e| io::Error::other(format!("redb insert metric: {}", e)))?;
+            }
         }
         Ok(txn)
     }
@@ -684,6 +743,23 @@ impl RedbNeedleMap {
             Ok(None) => Ok(None),
             Err(e) => Err(io::Error::other(format!("redb get meta: {}", e))),
         }
+    }
+
+    /// Remove and return the counters saved by the last clean close.
+    fn take_metric_snapshot(&self, idx_size: u64) -> io::Result<Option<NeedleMapMetric>> {
+        let txn = Self::begin_write_no_fsync(self.db_or_err()?)?;
+        let saved = {
+            let mut table = txn
+                .open_table(METRIC_TABLE)
+                .map_err(|e| io::Error::other(format!("redb open metric: {}", e)))?;
+            table
+                .remove(METRIC_AT_CLOSE)
+                .map_err(|e| io::Error::other(format!("redb remove metric: {}", e)))?
+                .and_then(|g| NeedleMapMetric::from_snapshot(g.value(), idx_size))
+        };
+        txn.commit()
+            .map_err(|e| io::Error::other(format!("redb commit metric: {}", e)))?;
+        Ok(saved)
     }
 
     fn rdb_file_len(&self) -> io::Result<u64> {
@@ -877,7 +953,14 @@ impl RedbNeedleMap {
         // Counters come from the whole .idx history, never from the table,
         // so the replay below is free to re-apply rows the table already
         // holds (redb flushes on drop even without a checkpoint).
-        nm.metric = metrics_from_idx(reader, version)?;
+        let saved = nm.take_metric_snapshot(idx_size).unwrap_or_else(|e| {
+            tracing::warn!("{}: dropping saved counters: {}", db_path, e);
+            None
+        });
+        nm.metric = match saved {
+            Some(metric) if stored_idx_size == idx_size => metric,
+            _ => metrics_from_idx(reader, version)?,
+        };
 
         if stored_idx_size < idx_size {
             // .idx grew — replay new entries incrementally
@@ -1122,6 +1205,8 @@ impl RedbNeedleMap {
         }
         self.writes_since_checkpoint = self.writes_since_checkpoint.saturating_add(1);
         self.metric.on_put(key, old.as_ref(), size);
+        self.metric
+            .maybe_set_max_needle_end(offset, size, self.version);
         Ok(())
     }
 
@@ -1359,9 +1444,13 @@ impl RedbNeedleMap {
 
     /// Close the index file, checkpointing first so a reload starts from
     /// the recorded .idx size instead of replaying entries the table
-    /// already holds.
+    /// already holds, and saves the counters so it skips recounting them.
     pub fn close(&mut self) {
-        if let Err(e) = self.checkpoint(true) {
+        let saved = self.begin_checkpoint(true, true).and_then(|txn| {
+            txn.commit()
+                .map_err(|e| io::Error::other(format!("redb commit: {}", e)))
+        });
+        if let Err(e) = saved {
             tracing::warn!("redb checkpoint on close failed: {}", e);
         }
         self.idx_file = None;
@@ -2634,6 +2723,140 @@ mod tests {
                     .is_none_or(|v| v.size.is_deleted())
             );
         }
+    }
+
+    fn counters(m: &NeedleMapMetric) -> (i64, u64, i64, u64, u64, i64) {
+        (
+            m.file_count.load(Ordering::Relaxed),
+            m.file_byte_count.load(Ordering::Relaxed),
+            m.deletion_count.load(Ordering::Relaxed),
+            m.deletion_byte_count.load(Ordering::Relaxed),
+            m.max_file_key.load(Ordering::Relaxed),
+            m.max_needle_end.load(Ordering::Relaxed),
+        )
+    }
+
+    fn recount(idx_path: &std::path::Path) -> (i64, u64, i64, u64, u64, i64) {
+        let mut idx = std::fs::File::open(idx_path).unwrap();
+        counters(&metrics_from_idx(&mut idx, Version::current()).unwrap())
+    }
+
+    fn write_mix(nm: &mut RedbNeedleMap, base: u64) {
+        for i in base..base + 20 {
+            nm.put(
+                NeedleId(i),
+                Offset::from_actual_offset((i * 1024) as i64),
+                Size(100 + i as i32),
+            )
+            .unwrap();
+        }
+        for i in base..base + 5 {
+            nm.put(
+                NeedleId(i),
+                Offset::from_actual_offset(((i + 1000) * 1024) as i64),
+                Size(300),
+            )
+            .unwrap();
+        }
+        for i in base + 5..base + 12 {
+            nm.delete(
+                NeedleId(i),
+                Offset::from_actual_offset(((i + 2000) * 1024) as i64),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_redb_close_saves_counters_and_load_consumes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut nm, db_path, idx_path) = open_writable_redb(dir.path());
+        write_mix(&mut nm, 1);
+        nm.close();
+        drop(nm);
+
+        // skew the saved file count so a load that recounts instead shows
+        let idx_size = std::fs::metadata(&idx_path).unwrap().len();
+        let mut want = recount(&idx_path);
+        want.0 += 1000;
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(METRIC_TABLE).unwrap();
+                let saved = table
+                    .get(METRIC_AT_CLOSE)
+                    .unwrap()
+                    .expect("close saved no counters")
+                    .value()
+                    .to_vec();
+                let metric = NeedleMapMetric::from_snapshot(&saved, idx_size).unwrap();
+                metric.file_count.fetch_add(1000, Ordering::Relaxed);
+                table
+                    .insert(METRIC_AT_CLOSE, metric.to_snapshot(idx_size).as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let (mut nm, _, _) = open_writable_redb(dir.path());
+        assert_eq!(counters(&nm.metric), want);
+        assert!(
+            nm.take_metric_snapshot(idx_size).unwrap().is_none(),
+            "load must consume the saved counters"
+        );
+
+        // crash: rows land in .idx but the map is never closed
+        write_mix(&mut nm, 100);
+        drop(nm);
+        let want = recount(&idx_path);
+        let (nm, _, _) = open_writable_redb(dir.path());
+        assert_eq!(counters(&nm.metric), want);
+    }
+
+    #[test]
+    fn test_redb_saved_counters_ignored_once_idx_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut nm, _, idx_path) = open_writable_redb(dir.path());
+        write_mix(&mut nm, 1);
+        nm.close();
+        drop(nm);
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&idx_path)
+            .unwrap();
+        let mut entry = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+        idx_entry_to_bytes(
+            &mut entry,
+            NeedleId(500),
+            Offset::from_actual_offset(500 * 1024),
+            Size(777),
+        );
+        f.write_all(&entry).unwrap();
+        drop(f);
+
+        let want = recount(&idx_path);
+        let (nm, _, _) = open_writable_redb(dir.path());
+        assert_eq!(counters(&nm.metric), want);
+    }
+
+    #[test]
+    fn test_redb_put_tracks_max_needle_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut nm, _, _) = open_writable_redb(dir.path());
+        for off in [8 * 1024i64, 64 * 1024, 16 * 1024] {
+            nm.put(
+                NeedleId(off as u64),
+                Offset::from_actual_offset(off),
+                Size(100),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            nm.max_needle_end(),
+            64 * 1024 + get_actual_size(Size(100), Version::current())
+        );
     }
 
     #[test]
