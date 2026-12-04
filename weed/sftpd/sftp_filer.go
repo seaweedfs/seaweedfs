@@ -184,9 +184,10 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	}
 	flags := r.Pflags()
 	exclusive := flags.Creat && flags.Excl
-	if existing, err := fs.checkWritable(absPath); err != nil {
+	before, err := fs.checkWritable(absPath)
+	if err != nil {
 		return nil, err
-	} else if existing == nil && !flags.Creat {
+	} else if before == nil && !flags.Creat {
 		return nil, &os.PathError{Op: "open", Path: r.Filepath, Err: os.ErrNotExist}
 	}
 	// Create a temporary file to buffer writes
@@ -227,8 +228,13 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		gid:         fs.user.Gid,
 		offset:      0,
 	}
+	w.keepFrom = int64(filer.FileSize(existing))
+	w.prefixEnd = w.keepFrom
+	// Truncating a file with content changes it before any write does.
+	w.dropUnsafe = flags.Trunc && filer.FileSize(before) > 0
+	w.opened, w.exclusive = before, exclusive
 	if flags.Append {
-		w.append, w.appendFrom = true, int64(filer.FileSize(existing))
+		w.append, w.appendFrom = true, w.keepFrom
 	}
 	// Copied bytes are uploaded again only once the handle changes them. A
 	// read-write open reads them, so whether it may read is decided on the
