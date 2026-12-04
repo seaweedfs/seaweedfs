@@ -38,10 +38,11 @@ type LevelDbNeedleMap struct {
 	accessFlag  int64
 	ldbTimeout  int64
 	recordCount uint64
+	version     needle.Version
 }
 
 func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Options, ldbTimeout int64, version needle.Version) (m *LevelDbNeedleMap, err error) {
-	m = &LevelDbNeedleMap{dbFileName: dbFileName}
+	m = &LevelDbNeedleMap{dbFileName: dbFileName, version: version}
 	m.indexFile = indexFile
 	if !isLevelDbFresh(dbFileName, indexFile) {
 		glog.V(1).Infof("Start to Generate %s from %s", dbFileName, indexFile.Name())
@@ -179,6 +180,7 @@ func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
 		return fmt.Errorf("cannot write to indexfile %s: %v", m.indexFile.Name(), err)
 	}
 	m.logPut(key, oldSize, size)
+	m.MaybeSetMaxNeedleEnd(offset, size, m.version)
 	m.recordCount++
 	if m.recordCount%watermarkBatchSize != 0 {
 		watermark = 0
@@ -354,6 +356,7 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 	if v != nil {
 		version = v.Version()
 	}
+	m.version = version
 	dbFileName := v.FileName(".cpldb")
 	db, dbErr := leveldb.OpenFile(dbFileName, nil)
 	defer func() {

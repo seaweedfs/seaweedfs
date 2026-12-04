@@ -215,3 +215,25 @@ func TestLevelDbNeedleMapFailedAppendNotCounted(t *testing.T) {
 		t.Fatalf("files=%d deleted=%d after failed appends, want 1 and 0", m.FileCount(), m.DeletedCount())
 	}
 }
+
+func TestLevelDbNeedleMapPutTracksMaxNeedleEnd(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.Create(filepath.Join(dir, "end.idx"))
+	if err != nil {
+		t.Fatalf("create index file: %v", err)
+	}
+	version := needle.GetCurrentVersion()
+	m, err := NewLevelDbNeedleMap(filepath.Join(dir, "end.ldb"), indexFile, nil, 0, version)
+	if err != nil {
+		t.Fatalf("NewLevelDbNeedleMap: %v", err)
+	}
+	defer m.Close()
+	for _, off := range []int64{8 * 1024, 64 * 1024, 16 * 1024} {
+		if err := m.Put(types.Uint64ToNeedleId(uint64(off)), types.ToOffset(off), types.Size(100)); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+	}
+	if want := 64*1024 + needle.GetActualSize(100, version); m.MaxNeedleEnd() != want {
+		t.Fatalf("MaxNeedleEnd = %d, want %d", m.MaxNeedleEnd(), want)
+	}
+}

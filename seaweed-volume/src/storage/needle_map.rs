@@ -1122,6 +1122,8 @@ impl RedbNeedleMap {
         }
         self.writes_since_checkpoint = self.writes_since_checkpoint.saturating_add(1);
         self.metric.on_put(key, old.as_ref(), size);
+        self.metric
+            .maybe_set_max_needle_end(offset, size, self.version);
         Ok(())
     }
 
@@ -2634,6 +2636,24 @@ mod tests {
                     .is_none_or(|v| v.size.is_deleted())
             );
         }
+    }
+
+    #[test]
+    fn test_redb_put_tracks_max_needle_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut nm, _, _) = open_writable_redb(dir.path());
+        for off in [8 * 1024i64, 64 * 1024, 16 * 1024] {
+            nm.put(
+                NeedleId(off as u64),
+                Offset::from_actual_offset(off),
+                Size(100),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            nm.max_needle_end(),
+            64 * 1024 + get_actual_size(Size(100), Version::current())
+        );
     }
 
     #[test]
