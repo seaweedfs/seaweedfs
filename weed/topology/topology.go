@@ -785,9 +785,10 @@ const fileIdCeilingStep = 1 << 20
 // master moves its sequence past what another one recorded.
 //
 // An id is handed out only when it was drawn under a ceiling this master
-// recorded itself. Recording one applies whatever the masters before it
-// recorded first, so an id drawn after that is past all of theirs; one drawn
-// before is not, and is dropped.
+// recorded itself and still holds after the draw. Recording one applies
+// whatever the masters before it recorded first, so an id drawn after that is
+// past all of theirs; one drawn before is not, nor one drawn before a leader
+// change gave the ceiling up, and is dropped.
 func (t *Topology) nextFileId(count uint64) (uint64, error) {
 	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
 		// ids made from the clock are not handed out twice
@@ -802,7 +803,7 @@ func (t *Topology) nextFileId(count uint64) (uint64, error) {
 		if id > math.MaxUint64-2*count-fileIdCeilingStep {
 			return 0, fmt.Errorf("file ids are used up at %d", id)
 		}
-		if own != 0 && own == ceiling && id+count <= ceiling {
+		if own != 0 && own == ceiling && id+count <= ceiling && t.ownFileIdCeiling.Load() == own {
 			return id, nil
 		}
 		// past the dropped draw and the next one, however large count is
