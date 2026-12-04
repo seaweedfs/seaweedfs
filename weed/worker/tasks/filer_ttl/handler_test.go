@@ -634,9 +634,9 @@ func TestExecuteExpiresS3ObjectsOfABucketWithoutLifecycleRules(t *testing.T) {
 	}
 }
 
-// A bucket's lifecycle rules stamp no TTL without the fast path, or with no
-// rule that expires after days, so a flagged object there got its TTL from
-// the path rule, which expires it.
+// A bucket's lifecycle rules stamp no TTL without the fast path, or on an
+// object no rule that expires after days matches, so a flagged object there
+// got its TTL from the path rule, which expires it.
 func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testing.T) {
 	for name, bucket := range map[string]map[string][]byte{
 		"no fast path": {
@@ -645,6 +645,10 @@ func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testin
 		"no rules": {
 			s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),
 			scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration></LifecycleConfiguration>`),
+		},
+		"a rule for another prefix": {
+			s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),
+			scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration><Rule><ID>logs</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>365</Days></Expiration></Rule></LifecycleConfiguration>`),
 		},
 		"abort multipart uploads only": {
 			s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),

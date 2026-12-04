@@ -98,15 +98,15 @@ func owner(rules []ttlRule, path string) string {
 	return found
 }
 
-// lifecycleBuckets are the buckets whose lifecycle rules stamp object TTLs
-// at write time, the opt-in fast path. Elsewhere only a path rule does.
+// lifecycleBuckets holds each bucket's lifecycle rules that stamp object TTLs
+// at write time, the opt-in fast path. Any other TTL came from a path rule.
 type lifecycleBuckets struct {
 	dir   string // the buckets directory, ending in a slash
-	names map[string]bool
+	rules map[string][]*s3lifecycle.Rule
 }
 
 func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClient, dirBuckets string) (*lifecycleBuckets, error) {
-	found := &lifecycleBuckets{dir: strings.TrimSuffix(dirBuckets, "/") + "/", names: map[string]bool{}}
+	found := &lifecycleBuckets{dir: strings.TrimSuffix(dirBuckets, "/") + "/", rules: map[string][]*s3lifecycle.Rule{}}
 	if dirBuckets == "" {
 		return found, nil
 	}
@@ -116,9 +116,10 @@ func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClien
 		err := filer_pb.SeaweedList(ctx, client, dirBuckets, "", func(entry *filer_pb.Entry, isLast bool) error {
 			count++
 			startFrom = entry.Name
-			if entry.IsDirectory && string(entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey]) == "true" &&
-				stampsTTL(entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]) {
-				found.names[entry.Name] = true
+			if entry.IsDirectory && string(entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey]) == "true" {
+				if rules := stampingRules(entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]); len(rules) > 0 {
+					found.rules[entry.Name] = rules
+				}
 			}
 			return nil
 		}, startFrom, false, pageSize)
@@ -131,19 +132,19 @@ func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClien
 	}
 }
 
-// stampsTTL reports whether a lifecycle configuration has a rule the fast
-// path stamps on writes: enabled, expiring after days, with no tag filter.
-func stampsTTL(lifecycleXML []byte) bool {
+// stampingRules are the rules of a lifecycle configuration the fast path
+// stamps on writes: enabled, expiring after days, with no tag filter.
+func stampingRules(lifecycleXML []byte) (stamping []*s3lifecycle.Rule) {
 	rules, err := lifecycle_xml.ParseCanonical(lifecycleXML)
 	if err != nil {
-		return false
+		return nil
 	}
 	for _, r := range rules {
 		if r != nil && r.Status == s3lifecycle.StatusEnabled && r.ExpirationDays > 0 && len(r.FilterTags) == 0 {
-			return true
+			stamping = append(stamping, r)
 		}
 	}
-	return false
+	return stamping
 }
 
 // expires reports whether entry is left to the s3_lifecycle job. The filer
@@ -154,8 +155,19 @@ func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
 		return false
 	}
 	rest, under := strings.CutPrefix(string(entry.FullPath), l.dir)
-	bucket, _, _ := strings.Cut(rest, "/")
-	return under && l.names[bucket]
+	if !under {
+		return false
+	}
+	bucket, key, _ := strings.Cut(rest, "/")
+	size := int64(entry.Size())
+	for _, r := range l.rules[bucket] {
+		if strings.HasPrefix(key, r.Prefix) &&
+			(r.FilterSizeGreaterThan <= 0 || size > r.FilterSizeGreaterThan) &&
+			(r.FilterSizeLessThan <= 0 || size < r.FilterSizeLessThan) {
+			return true
+		}
+	}
+	return false
 }
 
 // expiresAt is when the filer's lookups and listings start treating entry as
