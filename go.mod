@@ -512,3 +512,4 @@ require (
 // through rclone's internxt backend, which calls IsMnemonicValid and NewSeed.
 // cosmos/go-bip39 is a maintained, API-compatible fork.
 replace github.com/tyler-smith/go-bip39 => github.com/cosmos/go-bip39 v1.0.0
+replace github.com/seaweedfs/go-fuse/v2 => github.com/whitebear009/go-fuse/v2 v2.9.6-0.20261204044426-1eec9a832924
