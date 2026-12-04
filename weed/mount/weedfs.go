@@ -237,7 +237,8 @@ type WFS struct {
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
 	asyncFlushWg sync.WaitGroup
-	// shuttingDown refuses writes once the shutdown flush has begun.
+	// shuttingDown refuses changes an open handle would hold in memory once
+	// the shutdown flush has begun.
 	shuttingDown atomic.Bool
 
 	// metaFollowWg tracks the metadata subscription goroutine and
