@@ -257,7 +257,7 @@ pvc=sw-block-example-pvc
 pvc_phase=Bound
 writer_verified=true
 reader_verified=true
-inventory_status=ok
+inventory_status=unhealthy
 status_evidence=status/cluster-evidence.json,status/inventory
 cluster_evidence=status/cluster-evidence.json
 inventory_bundle=status/inventory
@@ -269,8 +269,18 @@ cleanup_status=ok
 `cleanup_status=ok` means the helper deleted the example pods, PVC and
 StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
 volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
-known limitation; see [Cleanup](#cleanup)). A second run then reports
-`inventory_status=unhealthy` for the first run's volume.
+known limitation; see [Cleanup](#cleanup)).
+
+`inventory_status=unhealthy` is expected in Helm mode, also on the first run:
+the helper runs `sw-block ops inventory --namespace default` (the app's
+namespace), while a Helm install runs the generated blockvolume Deployments in
+the release namespace (`kube-system`). The inventory then lists, for a volume
+that is serving, `generated_deployment_missing` and `observed_replicas=0` in
+`$APP_DIR/status/inventory/volume-inventory-summary.txt`. The inventory takes
+one namespace, so no flag shows both today. The proof of this step is
+`writer_verified=true` and `reader_verified=true`, and
+`kubectl -n kube-system get pods -o wide | grep sw-blockvolume`
+shows the volume's generated pod `Running`.
 
 The writer and reader are ordinary app pods. The reader is a replacement pod,
 so this proves the data is on the PVC-backed volume, not only in the writer
@@ -406,6 +416,14 @@ not shown; use the single-node path below.
 The reader then runs on the writer's node. The helper in Step 3 does not choose
 nodes either.
 
+When you are done with the example, delete its pods and its PVC before you
+uninstall (see [Cleanup](#cleanup); in v1.1.x the volume itself may stay):
+
+```bash
+kubectl delete -f examples/kubernetes/basic-app/writer-pod.yaml -f examples/kubernetes/basic-app/reader-pod.yaml --ignore-not-found
+kubectl delete -f examples/kubernetes/basic-app/pvc.yaml --ignore-not-found
+```
+
 The generated `blockvolume` workload is reconciled by blockmaster. You should
 not manually apply generated blockvolume YAML on the supported alpha path.
 
@@ -467,7 +485,10 @@ then stays `Released`. See [Cleanup](#cleanup).
 
 ## Cleanup
 
-The first-volume helper cleans the example resources by default (after a failed
+Delete your own PVCs first, for example the [own-PVC example](#use-your-own-pvc)'s
+`kubectl delete -f examples/kubernetes/basic-app/pvc.yaml`: a PV whose PVC still
+exists stays `Bound` and cannot be removed below. The first-volume helper cleans
+the example resources by default (after a failed
 run, see Troubleshooting first). To uninstall the alpha stack:
 
 ```bash
