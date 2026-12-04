@@ -140,16 +140,26 @@ func TestReadWithVolumeServerDown(t *testing.T) {
 
 	const fileSize = 8 << 20
 	payloads := make(map[string][]byte)
-	for i := 0; i < 3; i++ {
-		name := fmt.Sprintf("readfile-%d", i)
-		data := make([]byte, fileSize)
-		_, err := rand.Read(data)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(c.MountDir(0), name), data, 0644))
-		payloads[name] = data
+	var names []string
+	// Placement decides which two of the three servers hold each volume, and
+	// early writes can all land on the volumes one server lacks, so write
+	// more files until every server backs one of them.
+	for len(names) < 12 {
+		for i := 0; i < 3; i++ {
+			name := fmt.Sprintf("readfile-%d", len(names))
+			data := make([]byte, fileSize)
+			_, err := rand.Read(data)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(c.MountDir(0), name), data, 0644))
+			payloads[name] = data
+			names = append(names, name)
+		}
+		// Let the filer commit the last chunks before anything is torn down.
+		time.Sleep(2 * time.Second)
+		if c.everyVolumeServerBacksOneOf(t, names) {
+			break
+		}
 	}
-	// Let the filer commit the last chunks before anything is torn down.
-	time.Sleep(2 * time.Second)
 
 	t.Logf("topology before chaos:\n%s", c.MasterGet("/dir/status?pretty=y"))
 
@@ -161,8 +171,10 @@ func TestReadWithVolumeServerDown(t *testing.T) {
 		// earlier iteration has read, whose chunks the reader has not cached.
 		name := ""
 		for _, allowRead := range []bool{false, true} {
-			for i := 0; i < 3 && name == ""; i++ {
-				candidate := fmt.Sprintf("readfile-%d", i)
+			for _, candidate := range names {
+				if name != "" {
+					break
+				}
 				if alreadyRead[candidate] && !allowRead {
 					continue
 				}
