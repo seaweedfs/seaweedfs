@@ -720,17 +720,17 @@ var errorCodeResponse = map[ErrorCode]APIError{
 
 	// SSE-KMS error responses
 	ErrKMSKeyNotFound: {
-		Code:           "KMSKeyNotFoundException",
+		Code:           "KMS.NotFoundException",
 		Description:    "The specified KMS key does not exist.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrKMSAccessDenied: {
-		Code:           "KMSAccessDeniedException",
+		Code:           "AccessDenied",
 		Description:    "Access denied to the specified KMS key.",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrKMSDisabled: {
-		Code:           "KMSKeyDisabledException",
+		Code:           "KMS.DisabledException",
 		Description:    "The specified KMS key is disabled.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},

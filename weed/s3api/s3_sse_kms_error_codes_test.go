@@ -81,7 +81,7 @@ func TestSSEKMSCopyWithAnUnknownKeyIsKMSKeyNotFound(t *testing.T) {
 			rr := httptest.NewRecorder()
 			s3a.CopyObjectHandler(rr, req)
 
-			require.Contains(t, rr.Body.String(), "<Code>KMSKeyNotFoundException</Code>")
+			require.Contains(t, rr.Body.String(), "<Code>KMS.NotFoundException</Code>")
 			filer.mu.Lock()
 			defer filer.mu.Unlock()
 			require.Nil(t, filer.entries["/buckets/b/destination"])
