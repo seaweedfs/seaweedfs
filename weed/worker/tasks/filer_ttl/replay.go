@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -132,24 +133,30 @@ func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClien
 	}
 }
 
+const secondsPerDay = 24 * 60 * 60
+
 // stampingRules are the rules of a lifecycle configuration the fast path
-// stamps on writes: enabled, expiring after days, with no tag filter.
+// stamps on writes: enabled, expiring after days that fit a TTL, with no tag
+// filter.
 func stampingRules(lifecycleXML []byte) (stamping []*s3lifecycle.Rule) {
 	rules, err := lifecycle_xml.ParseCanonical(lifecycleXML)
 	if err != nil {
 		return nil
 	}
 	for _, r := range rules {
-		if r != nil && r.Status == s3lifecycle.StatusEnabled && r.ExpirationDays > 0 && len(r.FilterTags) == 0 {
+		if r != nil && r.Status == s3lifecycle.StatusEnabled && r.ExpirationDays > 0 &&
+			int64(r.ExpirationDays)*secondsPerDay <= math.MaxInt32 && len(r.FilterTags) == 0 {
 			stamping = append(stamping, r)
 		}
 	}
 	return stamping
 }
 
-// expires reports whether entry is left to the s3_lifecycle job. The filer
-// puts the S3 expiry flag on every S3 object it gives a TTL, a path rule's
-// TTL as well, and that job expires by its rules, not by the stamped TTL.
+// expires reports whether entry is left to the s3_lifecycle job: its TTL is
+// the one the fast path stamps on its key and size, the shortest of the
+// matching rules. The filer puts the S3 expiry flag on every S3 object it
+// gives a TTL, and a path rule's TTL is also on the objects the fast path
+// leaves alone, multipart uploads and those written before the rule.
 func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
 	if !entry.IsExpireS3Enabled() {
 		return false
@@ -160,14 +167,16 @@ func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
 	}
 	bucket, key, _ := strings.Cut(rest, "/")
 	size := int64(entry.Size())
+	var days int64
 	for _, r := range l.rules[bucket] {
 		if strings.HasPrefix(key, r.Prefix) &&
 			(r.FilterSizeGreaterThan <= 0 || size > r.FilterSizeGreaterThan) &&
-			(r.FilterSizeLessThan <= 0 || size < r.FilterSizeLessThan) {
-			return true
+			(r.FilterSizeLessThan <= 0 || size < r.FilterSizeLessThan) &&
+			(days == 0 || int64(r.ExpirationDays) < days) {
+			days = int64(r.ExpirationDays)
 		}
 	}
-	return false
+	return days > 0 && int64(entry.TtlSec) == days*secondsPerDay
 }
 
 // expiresAt is when the filer's lookups and listings start treating entry as

@@ -591,7 +591,8 @@ func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
 	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
 	f.addLifecycleRules("cam")
 	f.asS3Object(f.write("/buckets/cam/kept-a-year.mp4", now, 365*24*3600), now)
-	f.asS3Object(f.write("/buckets/cam/lifecycle-expired.mp4", now.Add(-2*time.Hour), 3600), now.Add(-2*time.Hour))
+	yearAgo := now.Add(-366 * 24 * time.Hour)
+	f.asS3Object(f.write("/buckets/cam/lifecycle-expired.mp4", yearAgo, 365*24*3600), yearAgo)
 	last := f.write("/buckets/cam/path-ttl.mp4", now.Add(-2*time.Hour), 3600)
 	address := serveFiler(t, f)
 
@@ -635,8 +636,9 @@ func TestExecuteExpiresS3ObjectsOfABucketWithoutLifecycleRules(t *testing.T) {
 }
 
 // A bucket's lifecycle rules stamp no TTL without the fast path, or on an
-// object no rule that expires after days matches, so a flagged object there
-// got its TTL from the path rule, which expires it.
+// object no rule that expires after days matches, and a TTL other than the
+// matching rule's, on a multipart upload or an object written before the
+// rule, is the path rule's, so the path rule expires the flagged object.
 func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testing.T) {
 	for name, bucket := range map[string]map[string][]byte{
 		"no fast path": {
@@ -649,6 +651,10 @@ func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testin
 		"a rule for another prefix": {
 			s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),
 			scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration><Rule><ID>logs</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>365</Days></Expiration></Rule></LifecycleConfiguration>`),
+		},
+		"a rule stamping another TTL": {
+			s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),
+			scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>365</Days></Expiration></Rule></LifecycleConfiguration>`),
 		},
 		"abort multipart uploads only": {
 			s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),
@@ -670,7 +676,7 @@ func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testin
 				t.Fatalf("run: %s", c.ErrorMessage)
 			}
 			if f.row("/buckets/cam/day1/expired.mp4") != nil {
-				t.Fatal("an S3 object past its path TTL is still stored in a bucket whose lifecycle rules stamp no TTL")
+				t.Fatal("an S3 object past the path TTL no lifecycle rule stamped is still stored")
 			}
 		})
 	}
