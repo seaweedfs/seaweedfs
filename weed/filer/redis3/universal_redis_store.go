@@ -63,40 +63,58 @@ func (store *UniversalRedis3Store) RollbackTransaction(ctx context.Context) erro
 
 func (store *UniversalRedis3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	if err = store.doInsertEntry(ctx, entry); err != nil {
+	if _, err = store.doInsertEntry(ctx, entry); err != nil {
 		return err
 	}
+	return store.insertIntoParent(ctx, entry.FullPath)
+}
 
-	dir, name := entry.FullPath.DirAndName()
-
+func (store *UniversalRedis3Store) insertIntoParent(ctx context.Context, fullpath util.FullPath) error {
+	dir, name := fullpath.DirAndName()
 	if name != "" {
-		if err = insertChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name); err != nil {
-			return fmt.Errorf("persisting %s in parent dir: %v", entry.FullPath, err)
+		if err := insertChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name); err != nil {
+			return fmt.Errorf("persisting %s in parent dir: %v", fullpath, err)
 		}
 	}
-
 	return nil
 }
 
-func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *filer.Entry) error {
+// setEntryScript stores an entry's value and reports whether one was stored before.
+const setEntryScript = `
+local existed = redis.call('EXISTS', KEYS[1])
+if tonumber(ARGV[2]) > 0 then
+	redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+else
+	redis.call('SET', KEYS[1], ARGV[1])
+end
+return existed`
+
+func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *filer.Entry) (existed bool, err error) {
 	value, err := entry.EncodeAttributesAndChunks()
 	if err != nil {
-		return fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
+		return false, fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
 	}
 
 	if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
 		value = util.MaybeGzipData(value)
 	}
 
-	if err = store.Client.Set(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
-		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+	n, err := store.Client.Eval(ctx, setEntryScript, []string{store.getKey(string(entry.FullPath))}, value, entry.TtlSec).Int()
+	if err != nil {
+		return false, fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
-	return nil
+	return n != 0, nil
 }
 
 func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	return store.doInsertEntry(ctx, entry)
+	existed, err := store.doInsertEntry(ctx, entry)
+	if err != nil || existed {
+		return err
+	}
+	// The value expired since the caller read it, and a lookup or listing may
+	// have taken its name out of the directory since.
+	return store.insertIntoParent(ctx, entry.FullPath)
 }
 
 func (store *UniversalRedis3Store) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {

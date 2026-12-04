@@ -326,3 +326,32 @@ func TestRemoveExpiredLeftover(t *testing.T) {
 		t.Fatalf("DeleteFolderChildren: %v", err)
 	}
 }
+
+// An update that finds the value expired writes it again, and has to list the
+// name again too: the cleanup of the expired value may have taken it out.
+func TestUpdateEntryOfAnExpiredValueListsItAgain(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	path := dir.Child("updated")
+	insertTestEntry(t, store, path, now, 3600)
+	if err := store.Client.Del(ctx, store.getKey(string(path))).Err(); err != nil {
+		t.Fatalf("del: %v", err)
+	}
+	if removed, err := store.RemoveExpiredLeftover(ctx, path); err != nil || !removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v", removed, err)
+	}
+
+	if err := store.UpdateEntry(ctx, &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 7200},
+	}); err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "updated" {
+		t.Fatalf("listed %v, want [updated]", names)
+	}
+	if ttl, err := store.Client.TTL(ctx, store.getKey(string(path))).Result(); err != nil || ttl <= time.Hour || ttl > 2*time.Hour {
+		t.Fatalf("TTL = %v, %v; want the update's 2h", ttl, err)
+	}
+}
