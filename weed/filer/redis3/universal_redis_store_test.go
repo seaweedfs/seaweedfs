@@ -280,3 +280,49 @@ func TestListingRemovesExpiredNames(t *testing.T) {
 		t.Fatalf("listing key left behind by the expired names")
 	}
 }
+
+func TestRemoveExpiredLeftover(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("never")); err != nil || removed {
+		t.Fatalf("never written: removed=%v err=%v", removed, err)
+	}
+
+	insertTestEntry(t, store, dir.Child("live"), now, 0)
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("live")); err != nil || removed {
+		t.Fatalf("live: removed=%v err=%v", removed, err)
+	}
+
+	// an expired directory whose children are still listed keeps its name
+	insertTestEntry(t, store, dir.Child("subdir"), now, 3600)
+	insertTestEntry(t, store, dir.Child("subdir").Child("child"), now, 0)
+	insertTestEntry(t, store, dir.Child("evicted"), now, 3600)
+	for _, p := range []util.FullPath{dir.Child("subdir"), dir.Child("evicted")} {
+		if err := store.Client.Del(ctx, store.getKey(string(p))).Err(); err != nil {
+			t.Fatalf("del: %v", err)
+		}
+	}
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("subdir")); err != nil || removed {
+		t.Fatalf("subdir with children: removed=%v err=%v", removed, err)
+	}
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("evicted")); err != nil || !removed {
+		t.Fatalf("evicted: removed=%v err=%v", removed, err)
+	}
+
+	var names []string
+	if err := listChildren(ctx, store, store.getKey(genDirectoryListKey(string(dir))), "", func(name string) bool {
+		names = append(names, name)
+		return true
+	}); err != nil {
+		t.Fatalf("listChildren: %v", err)
+	}
+	if fmt.Sprint(names) != "[live subdir]" {
+		t.Fatalf("directory list holds %v, want [live subdir]", names)
+	}
+
+	if err := store.DeleteFolderChildren(ctx, dir.Child("subdir")); err != nil {
+		t.Fatalf("DeleteFolderChildren: %v", err)
+	}
+}

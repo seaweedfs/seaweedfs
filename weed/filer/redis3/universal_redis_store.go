@@ -49,6 +49,7 @@ func (store *UniversalRedis3Store) OverwritesAtOnce() bool {
 }
 
 var _ filer.OverwritingStore = (*UniversalRedis3Store)(nil)
+var _ filer.ExpiredLeftoverStore = (*UniversalRedis3Store)(nil)
 
 func (store *UniversalRedis3Store) BeginTransaction(ctx context.Context) (context.Context, error) {
 	return ctx, nil
@@ -235,6 +236,24 @@ func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dir
 	}
 
 	return lastFileName, err
+}
+
+// RemoveExpiredLeftover removes the directory list member of an entry whose
+// value redis expired; a lookup of that entry has nothing else to find it by.
+func (store *UniversalRedis3Store) RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error) {
+	dir, name := fullpath.DirAndName()
+	if name == "" {
+		return false, nil
+	}
+	// Most misses are of a name that was never written: no member, nothing to do.
+	listed := false
+	if err := listChildren(ctx, store, store.getKey(genDirectoryListKey(dir)), name, func(fileName string) bool {
+		listed = fileName == name
+		return false
+	}); err != nil || !listed {
+		return false, err
+	}
+	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)
 }
 
 // removeOrphanedDirectoryListMember reports whether it removed the member.
