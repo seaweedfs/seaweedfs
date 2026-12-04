@@ -3964,7 +3964,7 @@ mod tests {
         assert!(store.begin_compact_volume(vid, 0).unwrap().is_none());
         assert!(store.unmount_volume(vid).is_err());
         assert!(store.delete_volume(vid, false, false, false).is_err());
-        store.delete_collection("").unwrap();
+        assert!(store.delete_collection("").is_err());
         assert!(store.cleanup_compact_volume(vid).is_err());
         let (_, v) = store.find_volume(vid).unwrap();
         assert!(v.relocate_index_to(other.path().to_str().unwrap()).is_err());
