@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -40,6 +41,12 @@ type ChunkReadAt struct {
 	streamEnd     int64           // file offset that read stopped at
 	prefetchCount int             // Number of chunks to prefetch ahead during sequential reads
 	ctx           context.Context // Context used for cancellation during chunk read operations
+	// resumeAt is the chunk view the last read ended in, valid while
+	// chunkViews.changes equals resumeChanges. Both are accessed under
+	// chunkViews.Lock.RLock; resumeAt is stored before resumeChanges and
+	// loaded after it.
+	resumeAt      atomic.Pointer[Interval[*ChunkView]]
+	resumeChanges atomic.Uint64
 }
 
 var _ = io.ReaderAt(&ChunkReadAt{})
@@ -251,14 +258,25 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 	var gaps []struct{ start, length int64 } // gaps that need zero-filling
 
 	startOffset, remaining := offset, int64(len(p))
-	var lastChunk *Interval[*ChunkView]
+	var lastChunk, resume *Interval[*ChunkView]
 
-	for x := c.chunkViews.Front(); x != nil; x = x.Next {
+	front := c.chunkViews.Front()
+	first := front
+	changes := c.chunkViews.changes
+	keptChanges := c.resumeChanges.Load()
+	kept := c.resumeAt.Load()
+	if kept != nil && keptChanges == changes && kept.Value.ViewOffset <= offset {
+		first = kept
+	}
+	for x := first; x != nil; x = x.Next {
 		chunk := x.Value
 		if remaining <= 0 {
 			break
 		}
 		lastChunk = x
+		if chunk.ViewOffset <= offset+int64(len(p)) {
+			resume = x
+		}
 
 		// Handle gap before this chunk
 		if startOffset < chunk.ViewOffset {
@@ -284,6 +302,11 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 		})
 
 		startOffset, remaining = chunkStop, remaining-(chunkStop-chunkStart)
+	}
+	// a read that ends in the first view has nothing to skip next time
+	if resume != nil && resume != front && (kept != resume || keptChanges != changes) {
+		c.resumeAt.Store(resume)
+		c.resumeChanges.Store(changes)
 	}
 
 	// Zero-fill gaps
