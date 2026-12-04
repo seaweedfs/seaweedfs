@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -60,6 +61,8 @@ func (m *chunkCopyMaster) LookupVolume(_ context.Context, req *master_pb.LookupV
 }
 
 func TestCopyChunkManifestPreservesOverwrites(t *testing.T) {
+	operation.InvalidateVolumeIdLocationCache("1")
+	t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache("1") })
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	old := &filer_pb.FileChunk{FileId: "1,0100000001", Size: 7, ModifiedTsNs: 1}
