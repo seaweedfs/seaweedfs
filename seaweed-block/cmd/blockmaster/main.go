@@ -363,12 +363,36 @@ func run(f flags) int {
 			return 1
 		}
 	}
+	var seedPlacements []lifecycle.PlacementIntent
 	if f.lifecyclePlacementSeed != "" {
-		if err := importLifecyclePlacementSeed(h, f.lifecyclePlacementSeed); err != nil {
+		var err error
+		seedPlacements, err = importLifecyclePlacementSeed(h, f.lifecyclePlacementSeed)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "blockmaster:", err)
 			_ = h.Close(context.Background())
 			return 1
 		}
+	}
+
+	if f.clusterSpec != "" {
+		var desired []string
+		for _, p := range clusterImport.Placements {
+			desired = append(desired, p.VolumeID)
+		}
+		for _, p := range seedPlacements {
+			desired = append(desired, p.VolumeID)
+		}
+		if err := h.PruneUnusedSpecPlacements(context.Background(), desired); err != nil {
+			fmt.Fprintln(os.Stderr, "blockmaster:", err)
+			_ = h.Close(context.Background())
+			return 1
+		}
+	}
+
+	if err := h.ReconcileDeletedSpecVolumes(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, "blockmaster:", err)
+		_ = h.Close(context.Background())
+		return 1
 	}
 
 	if f.printReadyLine {
@@ -462,20 +486,23 @@ func importLifecycleNodeInventory(h *master.Host, nodes []lifecycle.NodeRegistra
 	return nil
 }
 
-func importLifecyclePlacementSeed(h *master.Host, path string) error {
+func importLifecyclePlacementSeed(h *master.Host, path string) ([]lifecycle.PlacementIntent, error) {
 	stores := h.Lifecycle()
 	if stores == nil {
-		return fmt.Errorf("--lifecycle-placement-seed requires --lifecycle-store")
+		return nil, fmt.Errorf("--lifecycle-placement-seed requires --lifecycle-store")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read lifecycle placement seed %q: %w", path, err)
+		return nil, fmt.Errorf("read lifecycle placement seed %q: %w", path, err)
 	}
 	var intents []lifecycle.PlacementIntent
 	if err := json.Unmarshal(raw, &intents); err != nil {
-		return fmt.Errorf("parse lifecycle placement seed %q: %w", path, err)
+		return nil, fmt.Errorf("parse lifecycle placement seed %q: %w", path, err)
 	}
-	return importLifecyclePlacementIntents(h, intents)
+	if err := importLifecyclePlacementIntents(h, intents); err != nil {
+		return nil, err
+	}
+	return intents, nil
 }
 
 func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.PlacementIntent) error {

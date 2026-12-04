@@ -125,6 +125,9 @@ func (h *Host) volumesServedBy(server string) []string {
 	}
 	out := make([]string, 0, len(seen))
 	for v := range seen {
+		if _, noWork := h.noWork.Load(v); noWork {
+			continue
+		}
 		out = append(out, v)
 	}
 	sort.Strings(out)

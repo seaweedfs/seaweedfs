@@ -157,6 +157,10 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 					continue
 				}
 				iv := inspectedVolume{evidence: v}
+				if v.Status == ops.ObservationStatusDeleting || v.Status == ops.ObservationStatusDeleted {
+					o.volumes = append(o.volumes, iv)
+					continue // no lease/status RPC of a deleted holder can delay another volume's checks
+				}
 				iv.lease, iv.leaseErr = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v.VolumeID})
 				iv.local = primaryInspectionHost(v) != "" && primaryInspectionHost(v) == s.serverID
 				if iv.local && v.Status != ops.ObservationStatusStopped {
@@ -331,12 +335,15 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 	}
 	state := "ok"
 	allNotApplicable, allStopped := true, true
+	allDeleting, allDeleted := true, true
 	cure, plain := "", false // the failing volumes' cause-specific cure; plain: one failed for the check's own reason
 	parts := []string{}
 	for _, v := range o.volumes {
 		var f checkFinding
 		if v.evidence.Status == ops.ObservationStatusStopped {
 			f = stoppedFinding
+		} else if v.evidence.Status == ops.ObservationStatusDeleting || v.evidence.Status == ops.ObservationStatusDeleted {
+			f = checkFinding{Status: v.evidence.Status, Finding: "volume deletion admitted; no serving checks apply"}
 		} else if local && !v.local {
 			host := primaryInspectionHost(v.evidence)
 			if host == "" {
@@ -354,6 +361,12 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		if f.Status != "stopped" {
 			allStopped = false
 		}
+		if f.Status != ops.ObservationStatusDeleting {
+			allDeleting = false
+		}
+		if f.Status != ops.ObservationStatusDeleted {
+			allDeleted = false
+		}
 		if f.Status == "FAIL" {
 			state = "FAIL"
 			if f.Cure != "" && cure == "" {
@@ -370,6 +383,10 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		state = "not applicable"
 	} else if state == "ok" && allStopped {
 		state = "stopped"
+	} else if state == "ok" && allDeleting {
+		state = ops.ObservationStatusDeleting
+	} else if state == "ok" && allDeleted {
+		state = ops.ObservationStatusDeleted
 	}
 	if plain {
 		cure = "" // a volume failed for the check's own reason: its own cure applies

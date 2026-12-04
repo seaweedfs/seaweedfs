@@ -152,6 +152,9 @@ func (h *Host) observationVolumes(snapshot LifecycleSnapshot) []ops.VolumeEviden
 }
 
 func (h *Host) observationVolume(volumeID string, rec lifecycle.VolumeRecord, placement lifecycle.PlacementIntent) ops.VolumeEvidence {
+	if state, ok := h.noWork.Load(volumeID); ok {
+		return ops.VolumeEvidence{VolumeID: volumeID, Status: state.(string), Reason: "deletion_reserved", Conditions: []ops.ObservationCondition{{Type: "Deleting", Status: "true", Severity: "info", Reason: "deletion_reserved", Message: "delete admitted; no live lease or serving work remains"}}}
+	}
 	rf := rec.Spec.ReplicationFactor
 	if rf == 0 {
 		rf = placement.DesiredRF

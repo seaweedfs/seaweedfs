@@ -199,6 +199,7 @@ core/host/master/host.go	New	http.Server.WriteTimeout	1	per-call	NONE: no model 
 core/host/master/host.go	New	http.Server.IdleTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
 core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	per-call	FormatGate.Report	one RPC or request
+core/host/master/spec_retirement.go	Host.reconcileDeletedSpecVolumes	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one fresh HEAD read after the no-live-lease barrier
 core/host/master/workspace_service.go	services.AckWorkspaceRevoked	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.PreviewWorkspaceMove	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
