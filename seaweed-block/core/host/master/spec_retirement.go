@@ -169,3 +169,45 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 	}
 	return nil
 }
+
+// refreshHostDeletionProofs rebuilds only the requested host's missing NoWork
+// proofs. The permanent reservation makes a post-lease deleting/deleted/absent
+// HEAD monotone. A read failure retains work; this never retires volume data
+// or metadata. Run before taking workspaceMu, then use the normal retire guard.
+func (h *Host) refreshHostDeletionProofs(ctx context.Context, server string) error {
+	if h.lifecycle == nil || h.cfg.LayoutReadHead == nil {
+		return nil
+	}
+	for _, id := range h.volumesServedBy(server) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !h.lifecycle.Deletions.CommittedSnapshot(id) {
+			continue
+		}
+		if err := h.Publisher().NoLiveWorkspaceLease(ctx, id); err != nil {
+			continue
+		}
+		rec, ok := h.lifecycle.Volumes.GetVolumeSnapshot(id)
+		if !ok {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		head, err := h.cfg.LayoutReadHead(readCtx, rec.Spec)
+		ended := readCtx.Err()
+		cancel()
+		if ended != nil {
+			continue
+		}
+		state := head.State
+		if errors.Is(err, layout.ErrHeadAbsent) {
+			state = layout.StateDeleted
+		} else if err != nil {
+			continue
+		}
+		if state == layout.StateDeleting || state == layout.StateDeleted {
+			h.noWork.Store(id, state)
+		}
+	}
+	return ctx.Err()
+}

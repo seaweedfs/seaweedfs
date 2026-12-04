@@ -443,7 +443,13 @@ func (o *inspectionObservation) known() checkFinding {
 	if len(o.volumes) == 0 {
 		return checkElsewhere("no volumes registered")
 	}
-	return checkOK(fmt.Sprintf("%d volume records", len(o.volumes)))
+	count := 0
+	for _, v := range o.volumes {
+		if v.evidence.Status != ops.ObservationStatusDeleting && v.evidence.Status != ops.ObservationStatusDeleted {
+			count++
+		}
+	}
+	return checkOK(fmt.Sprintf("%d volume records", count))
 }
 func (o *inspectionObservation) assigned() checkFinding {
 	return o.each(false, func(v inspectedVolume) checkFinding {

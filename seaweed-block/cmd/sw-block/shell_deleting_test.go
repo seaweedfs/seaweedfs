@@ -114,3 +114,20 @@ func TestClusterCheckCollectionSkipsDeletedRPCsAndKeepsLiveFailures(t *testing.T
 		t.Fatalf("live collection missing: lease=%v HTTP=%v", backend.leases, requests)
 	}
 }
+
+func TestClusterCheckKnownExcludesDeletingRecords(t *testing.T) {
+	for _, state := range []string{ops.ObservationStatusDeleting, ops.ObservationStatusDeleted} {
+		for _, requested := range []string{"", "gone"} {
+			o := &inspectionObservation{requested: requested, volumes: []inspectedVolume{{evidence: ops.VolumeEvidence{VolumeID: "gone", Status: state}}}}
+			if f := o.known(); f.Status == "FAIL" || f.Finding != "0 volume records" {
+				t.Fatalf("%s requested=%s: %+v", state, requested, f)
+			}
+			if requested == "" {
+				o.volumes = append(o.volumes, inspectedVolume{evidence: ops.VolumeEvidence{VolumeID: "live", Status: ops.ObservationStatusStopped}})
+				if f := o.known(); f.Finding != "1 volume records" {
+					t.Fatalf("stopped live record lost: %+v", f)
+				}
+			}
+		}
+	}
+}

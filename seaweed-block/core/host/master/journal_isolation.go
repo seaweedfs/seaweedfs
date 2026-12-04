@@ -81,6 +81,19 @@ func (h *Host) nodeServesVolumes(server string) bool { return len(h.volumesServe
 // line it sources), a live line a move issued to it, a static topology volume whose line a move minted on
 // it, or a static topology home slot whose line no move minted.
 func (h *Host) volumesServedBy(server string) []string {
+	candidates := h.candidateVolumesServedBy(server)
+	out := candidates[:0]
+	for _, v := range candidates {
+		if _, noWork := h.noWork.Load(v); !noWork {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// Keep the raw membership separate so the retire guard can recheck cached
+// proof premises without adding publisher locks to heartbeat census reads.
+func (h *Host) candidateVolumesServedBy(server string) []string {
 	seen := map[string]bool{}
 	lines := h.Publisher().PublishedAuthorityLines()
 	if h.lifecycle != nil {
@@ -125,9 +138,6 @@ func (h *Host) volumesServedBy(server string) []string {
 	}
 	out := make([]string, 0, len(seen))
 	for v := range seen {
-		if _, noWork := h.noWork.Load(v); noWork {
-			continue
-		}
 		out = append(out, v)
 	}
 	sort.Strings(out)

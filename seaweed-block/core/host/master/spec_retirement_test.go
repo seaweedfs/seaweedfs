@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -484,5 +485,155 @@ func TestSpecRetirementLocalFailureDoesNotStopOtherVolumesOrProductTick(t *testi
 	}
 	if reads["a"] != 2 {
 		t.Fatalf("retirement retry must take a new post-lease HEAD proof: %v", reads)
+	}
+}
+
+// Retiring a host must refresh a missing disposable proof on demand, without
+// waiting for a product tick or retiring unrelated volume metadata.
+func TestRetireHostRefreshesDeletedWorkProof(t *testing.T) {
+	for _, state := range []string{"deleting", "deleted", "absent", "live", "unread", "timeout", "partial"} {
+		t.Run(state, func(t *testing.T) {
+			h, _ := retirementScanHost(t, "gone", "other")
+			if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a", Addr: "127.0.0.1:9200"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "gone", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "gone", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+				t.Fatal(err)
+			}
+			var reads atomic.Int32
+			h.cfg.LayoutReadHead = func(readCtx context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
+				if spec.VolumeID != "gone" {
+					t.Errorf("read unrelated volume %s", spec.VolumeID)
+				}
+				reads.Add(1)
+				if !h.workspaceMu.TryLock() {
+					t.Error("HEAD read held workspaceMu")
+				} else {
+					h.workspaceMu.Unlock()
+				}
+				switch state {
+				case "absent":
+					return layout.Head{}, layout.ErrHeadAbsent
+				case "unread":
+					return layout.Head{}, errors.New("unavailable")
+				case "timeout":
+					<-readCtx.Done()
+					return layout.Head{State: layout.StateDeleted}, nil
+				}
+				return layout.Head{State: state}, nil
+			}
+
+			if state == "partial" {
+				cfg := h.cfg
+				closeTestMaster(t, h)
+				if err := os.WriteFile(filepath.Join(cfg.AuthorityStoreDir, "broken.v3auth.json"), []byte("not JSON"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h = fresh
+				h.Start()
+				t.Cleanup(func() { closeTestMaster(t, fresh) })
+				if len(h.Publisher().LoadErrors()) == 0 {
+					t.Fatal("partial-load fixture skipped no record")
+				}
+			}
+			conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_, err = control.NewLifecycleServiceClient(conn).RetireHost(t.Context(), &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"})
+			wantRetired := state == "deleting" || state == "deleted" || state == "absent"
+			if (err == nil) != wantRetired {
+				t.Fatalf("retire state %s: %v", state, err)
+			}
+			wantReads := int32(1)
+			if state == "partial" {
+				wantReads = 0
+			}
+			if reads.Load() != wantReads {
+				t.Fatalf("HEAD reads=%d want%d", reads.Load(), wantReads)
+			}
+			if _, ok := h.Lifecycle().Volumes.GetVolume("gone"); !ok {
+				t.Fatal("retire-host removed volume metadata")
+			}
+			if _, ok := h.Lifecycle().Volumes.GetVolume("other"); !ok {
+				t.Fatal("retire-host removed unrelated work")
+			}
+			if !h.Lifecycle().Deletions.CommittedSnapshot("gone") {
+				t.Fatal("retire-host removed tombstone")
+			}
+		})
+	}
+}
+
+func TestRetireHostDoesNotReadHeadBeforeCreatingLeaseEnds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux lifecycle directory fsync")
+	}
+	h, lc, _, _, now := neverCreatedVolume(t, false)
+	if err := h.VolumeDeleteAuthority("v", "retire-live").Reserve(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	h.cfg.LayoutReadHead = func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) {
+		reads.Add(1)
+		return layout.Head{State: layout.StateDeleted}, nil
+	}
+	req := &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}
+	// A cached entry alone cannot override the locked live-lease guard.
+	h.noWork.Store("v", layout.StateDeleted)
+	if _, err := lc.RetireHost(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("retire with live creating lease: %v", err)
+	}
+	if reads.Load() != 0 {
+		t.Fatal("read HEAD before no-live-lease proof")
+	}
+	h.noWork.Delete("v")
+	now.Add(int64(2 * time.Minute))
+	if _, err := lc.RetireHost(t.Context(), req); err != nil {
+		t.Fatalf("retire after lease and deleted proof: %v", err)
+	}
+	if reads.Load() != 1 {
+		t.Fatalf("HEAD reads=%d want1", reads.Load())
+	}
+}
+
+func TestRetireHostDeletionProofKeepsSecondLiveVolume(t *testing.T) {
+	h, _ := retirementScanHost(t, "gone")
+	if _, err := h.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "live", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a", Addr: "127.0.0.1:9200"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"gone", "live"} {
+		if _, err := h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: id, DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: id, ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.cfg.LayoutReadHead = func(_ context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
+		if spec.VolumeID != "gone" {
+			t.Errorf("read unreserved volume %s", spec.VolumeID)
+		}
+		return layout.Head{State: layout.StateDeleted}, nil
+	}
+	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, err = control.NewLifecycleServiceClient(conn).RetireHost(t.Context(), &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "volumes live;") || strings.Contains(err.Error(), "gone") {
+		t.Fatalf("retire with second live volume: %v", err)
+	}
+	// Even a stale/invalid cache entry cannot hide an unreserved volume.
+	h.noWork.Store("live", layout.StateDeleted)
+	_, err = control.NewLifecycleServiceClient(conn).RetireHost(t.Context(), &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "volumes live;") {
+		t.Fatalf("cache bypassed reservation recheck: %v", err)
 	}
 }
