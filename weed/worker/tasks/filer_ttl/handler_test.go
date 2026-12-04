@@ -435,6 +435,21 @@ func TestTTLRulesOwnerAndOutermost(t *testing.T) {
 	}
 }
 
+func TestLifecycleSignatureTellsRuleListsApart(t *testing.T) {
+	signature := func(rules ...*s3lifecycle.Rule) int64 {
+		l := &lifecycleBuckets{dir: "/buckets/", rules: map[string][]*s3lifecycle.Rule{"cam": rules}}
+		return l.signature("/buckets/")
+	}
+	two := signature(&s3lifecycle.Rule{Prefix: "x", ExpirationDays: 1}, &s3lifecycle.Rule{Prefix: "y", ExpirationDays: 2})
+	one := signature(&s3lifecycle.Rule{Prefix: "x\t1\t0\t0\ny", ExpirationDays: 2})
+	if two == one || two == 0 || one == 0 {
+		t.Fatalf("signatures %d and %d, want two different nonzero ones", two, one)
+	}
+	if got := (&lifecycleBuckets{dir: "/buckets/", rules: map[string][]*s3lifecycle.Rule{"cam": {{Prefix: "x", ExpirationDays: 1}}}}).signature("/data/"); got != 0 {
+		t.Fatalf("signature of a prefix covering no bucket = %d, want 0", got)
+	}
+}
+
 func TestDetectProposesOneJobPerStore(t *testing.T) {
 	conf := filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "11d"})
 	shared1, shared2, own := newTTLFiler(7), newTTLFiler(7), newTTLFiler(9)

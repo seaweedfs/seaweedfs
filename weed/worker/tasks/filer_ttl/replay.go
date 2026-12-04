@@ -198,9 +198,9 @@ func (l *lifecycleBuckets) signature(prefix string) int64 {
 	sort.Strings(buckets)
 	var b strings.Builder
 	for _, bucket := range buckets {
-		fmt.Fprintf(&b, "%s\n", bucket)
+		fmt.Fprintf(&b, "%q\n", bucket)
 		for _, r := range l.rules[bucket] {
-			fmt.Fprintf(&b, "%s\t%d\t%d\t%d\n", r.Prefix, r.ExpirationDays, r.FilterSizeGreaterThan, r.FilterSizeLessThan)
+			fmt.Fprintf(&b, "%q %d %d %d\n", r.Prefix, r.ExpirationDays, r.FilterSizeGreaterThan, r.FilterSizeLessThan)
 		}
 	}
 	return util.HashStringToLong(b.String())
