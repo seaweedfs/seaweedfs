@@ -118,6 +118,10 @@ docker compose -f seaweedfs-compose.yml -p seaweedfs up
 
 [Docker Compose for S3][DockerComposeS3] adds credentials, and the [docker/compose](docker/compose) folder has variants for replication, mounts, message queues, and more.
 
+To deploy SeaweedFS on your own server with [Appdonia](https://appdonia.com):
+
+[![Deploy on Appdonia](https://appdonia.com/images/badges/deploy-on-appdonia.svg)](https://appdonia.com/self-host/seaweedfs)
+
 ## Kubernetes with Helm ##
 
 ```bash
