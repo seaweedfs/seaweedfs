@@ -34,7 +34,7 @@ func keepAliveCopyServer(t *testing.T, delay time.Duration, dstVersioning string
 	copyKeepAliveDelay, copyKeepAliveInterval = delay, 10*time.Millisecond
 	calls := &atomic.Int32{}
 	copied := []*filer_pb.FileChunk{{FileId: "3,0200000000000002", Offset: 0, Size: 4}}
-	copyObjectData = func(*S3ApiServer, *filer_pb.Entry, *http.Request, string, string, string, string, bool) ([]*filer_pb.FileChunk, map[string][]byte, error) {
+	copyObjectData = func(*S3ApiServer, *filer_pb.Entry, *http.Request, string, string, string, string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 		calls.Add(1)
 		if err := work(); err != nil {
 			return nil, nil, err

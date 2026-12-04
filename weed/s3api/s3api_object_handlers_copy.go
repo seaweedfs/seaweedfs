@@ -664,7 +664,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	} else {
 		// Use unified copy strategy approach
-		dstChunks, dstMetadata, copyErr := copyObjectData(s3a, entry, r, srcBucket, dstBucket, srcObject, dstObject, replacesSource)
+		dstChunks, dstMetadata, copyErr := copyObjectData(s3a, entry, r, srcBucket, dstBucket, srcObject, dstObject)
 		if copyErr != nil {
 			glog.Errorf("CopyObjectHandler unified copy error: %v", copyErr)
 			// Map errors to appropriate S3 errors

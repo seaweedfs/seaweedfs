@@ -792,7 +792,7 @@ const (
 	CopyStrategyDecrypt
 	// CopyStrategyReencrypt - Decrypt and re-encrypt (different keys/methods)
 	CopyStrategyReencrypt
-	// CopyStrategyKeyRotation - Same object, different key (metadata-only update)
+	// CopyStrategyKeyRotation - Same object, different key
 	CopyStrategyKeyRotation
 )
 

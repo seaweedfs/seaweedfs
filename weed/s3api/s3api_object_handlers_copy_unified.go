@@ -16,9 +16,7 @@ import (
 
 // executeUnifiedCopyStrategy executes the appropriate copy strategy based on encryption state
 // Returns chunks and destination metadata that should be applied to the destination entry.
-// replacesSource says the destination entry is the source entry, which is what lets the
-// key-rotation strategy hand back the source chunks instead of copying them.
-func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *http.Request, srcBucket, dstBucket, srcObject, dstObject string, replacesSource bool) ([]*filer_pb.FileChunk, map[string][]byte, error) {
+func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *http.Request, srcBucket, dstBucket, srcObject, dstObject string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 	// Per-chunk copy must see data chunks: a manifest chunk copied raw becomes
 	// object data. Resolved manifests stay with the source.
 	if _, err := s3a.flattenManifestChunks(r.Context(), entry); err != nil {
@@ -55,17 +53,14 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 		chunks, err := s3a.copyChunks(entry, dstPath)
 		return chunks, nil, err
 
-	case CopyStrategyKeyRotation:
-		return s3a.executeKeyRotation(entry, r, state, dstBucket, dstPath, replacesSource)
+	case CopyStrategyKeyRotation, CopyStrategyReencrypt:
+		return s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
 
 	case CopyStrategyEncrypt:
 		return s3a.executeEncryptCopy(entry, r, state, dstBucket, dstPath)
 
 	case CopyStrategyDecrypt:
 		return s3a.executeDecryptCopy(entry, r, state, dstPath)
-
-	case CopyStrategyReencrypt:
-		return s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
 
 	default:
 		return nil, nil, fmt.Errorf("unknown unified copy strategy: %v", strategy)
@@ -105,28 +100,6 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 
 	// Default to internal error for unknown errors
 	return s3err.ErrInternalError
-}
-
-// executeKeyRotation handles key rotation for same-object copies
-func (s3a *S3ApiServer) executeKeyRotation(entry *filer_pb.Entry, r *http.Request, state *EncryptionState, dstBucket, dstPath string, replacesSource bool) ([]*filer_pb.FileChunk, map[string][]byte, error) {
-	// For key rotation, we only need to update metadata, not re-copy chunks
-	// This is a significant optimization for same-object key changes
-
-	if state.SrcSSEC && state.DstSSEC {
-		// SSE-C key rotation - need to handle new key/IV, use reencrypt logic
-		return s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
-	}
-
-	// Handing back the source chunks leaves the destination sharing needles nothing
-	// refcounts, so it is only safe when the destination overwrites the source entry.
-	// A versioned rotation writes a new version beside the source and has to reencrypt.
-	if state.SrcSSEKMS && state.DstSSEKMS && replacesSource {
-		// SSE-KMS key rotation - return existing chunks, metadata will be updated by caller
-		return entry.GetChunks(), nil, nil
-	}
-
-	// Fallback to reencrypt if we can't do metadata-only rotation
-	return s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
 }
 
 // executeEncryptCopy handles plain → encrypted copies

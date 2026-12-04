@@ -89,21 +89,21 @@ func TestSSEKMSCopyWithoutAKeyIDEncryptsWithTheAWSManagedKey(t *testing.T) {
 	require.NoError(t, err)
 
 	sourceFid := fmt.Sprintf("3,%016x%08x", 100, 100)
+	underOtherKey := map[string][]byte{
+		s3_constants.SeaweedFSSSEKMSKey:                 otherKeyMetadata,
+		s3_constants.AmzServerSideEncryption:            []byte(s3_constants.SSEAlgorithmKMS),
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId: []byte(otherKey.KeyID),
+	}
+	otherKeyChunk := &filer_pb.FileChunk{FileId: sourceFid, Size: 4, SseType: filer_pb.SSEType_SSE_KMS, SseMetadata: otherKeyMetadata}
 	for name, source := range map[string]struct {
-		data     []byte
-		chunk    *filer_pb.FileChunk
-		extended map[string][]byte
+		data        []byte
+		chunk       *filer_pb.FileChunk
+		extended    map[string][]byte
+		destination string
 	}{
-		"plain source": {data: []byte("data"), chunk: &filer_pb.FileChunk{FileId: sourceFid, Size: 4}},
-		"source under another key": {
-			data:  ciphertext,
-			chunk: &filer_pb.FileChunk{FileId: sourceFid, Size: 4, SseType: filer_pb.SSEType_SSE_KMS, SseMetadata: otherKeyMetadata},
-			extended: map[string][]byte{
-				s3_constants.SeaweedFSSSEKMSKey:                 otherKeyMetadata,
-				s3_constants.AmzServerSideEncryption:            []byte(s3_constants.SSEAlgorithmKMS),
-				s3_constants.AmzServerSideEncryptionAwsKmsKeyId: []byte(otherKey.KeyID),
-			},
-		},
+		"plain source":                       {data: []byte("data"), chunk: &filer_pb.FileChunk{FileId: sourceFid, Size: 4}, destination: "destination"},
+		"source under another key":           {data: ciphertext, chunk: otherKeyChunk, extended: underOtherKey, destination: "destination"},
+		"source under another key, in place": {data: ciphertext, chunk: otherKeyChunk, extended: underOtherKey, destination: "source"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			volume := startFakeVolumeServer(t)
@@ -116,16 +116,19 @@ func TestSSEKMSCopyWithoutAKeyIDEncryptsWithTheAWSManagedKey(t *testing.T) {
 			filer.entries["/buckets/b/source"] = &filer_pb.Entry{Name: "source", Chunks: []*filer_pb.FileChunk{source.chunk}, Extended: source.extended,
 				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4, Mime: "text/plain"}}
 
-			req := httptest.NewRequest(http.MethodPut, "http://s3/b/destination", nil)
-			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "destination"})
+			req := httptest.NewRequest(http.MethodPut, "http://s3/b/"+source.destination, nil)
+			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": source.destination})
 			req.Header.Set("X-Amz-Copy-Source", "/b/source")
 			req.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
+			if source.destination == "source" {
+				req.Header.Set(s3_constants.AmzUserMetaDirective, DirectiveReplace)
+			}
 			rr := httptest.NewRecorder()
 			s3a.CopyObjectHandler(rr, req)
 
 			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 			filer.mu.Lock()
-			stored := filer.entries["/buckets/b/destination"]
+			stored := filer.entries["/buckets/b/"+source.destination]
 			filer.mu.Unlock()
 			require.NotNil(t, stored)
 			require.Len(t, stored.GetChunks(), 1)
