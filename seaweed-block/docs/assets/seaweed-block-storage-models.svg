@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="640" viewBox="0 0 1080 640" role="img" aria-labelledby="title description">
   <title id="title">Seaweed Block: local-speed execution, portable workspace state</title>
-  <desc id="description">Three ways to give an agent VM a disk. Local disk: every I/O stays on the host, so it is fast, but the state is tied to that host. Network block storage: every I/O crosses the network to a remote volume, so the state outlives the host, but the network is on every I/O. Seaweed Block: every I/O stays on the host's local disk, and changed chunks go to your SeaweedFS in the background, so it runs at local speed and the state outlives the host. In SeaweedFS: incremental checkpoints of changed 4 MiB chunks, named snapshots with lazy restore, and planned moves fenced by epochs and leases.</desc>
+  <desc id="description">Three ways to give an agent VM a disk. Local disk: all I/O stays on the host, so it is fast, but the state is tied to that host. Network block storage: I/O typically crosses the network to a remote volume, so the state outlives the host, but the network is in the I/O path. Seaweed Block: normal I/O to locally available data stays on the host's local disk, and changed chunks go to your SeaweedFS in the background, so it runs at near-local speed and the state outlives the host up to its last checkpoint. In SeaweedFS: incremental checkpoints of changed 4 MiB chunks, named snapshots with lazy restore, and planned moves fenced by epochs and leases.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#75928e"/>
@@ -37,7 +37,7 @@
       <text x="120" y="238" text-anchor="middle" fill="#48635e" font-size="12">agent</text>
       <text x="120" y="257" text-anchor="middle" fill="#163832" font-size="17" font-weight="700">VM</text>
       <path d="M168 243H246" stroke="#75928e" stroke-width="2.2" marker-end="url(#arrow)"/>
-      <text x="207" y="236" text-anchor="middle" fill="#48635e" font-size="13">every I/O</text>
+      <text x="207" y="236" text-anchor="middle" fill="#48635e" font-size="13">all I/O</text>
       <use href="#disk" x="262" y="219" fill="#fff" stroke="#48635e"/>
       <rect x="80" y="318" width="240" height="36" rx="18" fill="#fff" stroke="#cbded8" stroke-dasharray="5 4"/>
       <text x="200" y="341" text-anchor="middle" fill="#75928e" font-size="15">nothing leaves the host</text>
@@ -57,14 +57,14 @@
       <text x="540" y="238" text-anchor="middle" fill="#48635e" font-size="12">agent</text>
       <text x="540" y="257" text-anchor="middle" fill="#163832" font-size="17" font-weight="700">VM</text>
       <path d="M540 272V312" stroke="#2676a3" stroke-width="2.6" marker-end="url(#arrowBlue)"/>
-      <text x="552" y="295" fill="#2676a3" font-size="13">every I/O,</text>
+      <text x="552" y="295" fill="#2676a3" font-size="13">I/O, typically</text>
       <text x="552" y="310" fill="#2676a3" font-size="13">over the network</text>
       <rect x="440" y="318" width="200" height="36" rx="18" fill="#fff" stroke="#2676a3" stroke-width="1.5"/>
       <text x="540" y="341" text-anchor="middle" fill="#163832" font-size="15" font-weight="700">remote volume</text>
       <use href="#cross" x="403" y="382"/>
-      <text x="428" y="393" fill="#305c50" font-size="17">Network on every I/O</text>
+      <text x="428" y="393" fill="#305c50" font-size="17">Network in the I/O path</text>
       <use href="#check" x="402" y="409"/>
-      <text x="428" y="421" fill="#305c50" font-size="17">State outlives the host</text>
+      <text x="428" y="421" fill="#305c50" font-size="17">State lives off the host</text>
     </g>
 
     <!-- 3. Seaweed Block: local execution, background persistence -->
@@ -77,16 +77,17 @@
       <text x="800" y="238" text-anchor="middle" fill="#48635e" font-size="12">agent</text>
       <text x="800" y="257" text-anchor="middle" fill="#163832" font-size="17" font-weight="700">VM</text>
       <path d="M848 243H926" stroke="#187b67" stroke-width="2.2" marker-end="url(#arrowTeal)"/>
-      <text x="887" y="236" text-anchor="middle" fill="#266354" font-size="13">every I/O</text>
+      <text x="887" y="236" text-anchor="middle" fill="#266354" font-size="13">local I/O</text>
       <use href="#disk" x="942" y="219" fill="#fff" stroke="#187b67"/>
       <path d="M970 270V312" stroke="#187b67" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrowTeal)"/>
       <text x="960" y="303" text-anchor="end" fill="#266354" font-size="13">changed chunks, in the background</text>
       <rect x="780" y="318" width="236" height="36" rx="18" fill="#163e35"/>
       <text x="898" y="341" text-anchor="middle" fill="#fff" font-size="15" font-weight="700">your SeaweedFS</text>
-      <use href="#check" x="742" y="381"/>
-      <text x="768" y="393" fill="#163832" font-size="17" font-weight="700">Local speed</text>
-      <use href="#check" x="742" y="409"/>
-      <text x="768" y="421" fill="#163832" font-size="17" font-weight="700">State outlives the host</text>
+      <use href="#check" x="742" y="372"/>
+      <text x="768" y="384" fill="#163832" font-size="17" font-weight="700">Near-local speed</text>
+      <use href="#check" x="742" y="398"/>
+      <text x="768" y="410" fill="#163832" font-size="17" font-weight="700">State outlives the host,</text>
+      <text x="768" y="430" fill="#163832" font-size="15">to its last checkpoint</text>
     </g>
 
     <!-- what lands in SeaweedFS -->

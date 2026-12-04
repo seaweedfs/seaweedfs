@@ -481,14 +481,14 @@ so such a rerun did not finish either.
 
 ## Replicated volumes (preview)
 
-Replicated volumes (`replication_factor` above 1) are a preview in v1.0. In the acknowledging modes (`sync-quorum`,
+Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
 `sync-all`) they keep acknowledged data. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, and only the operator's forced failover
 (`sw-block ops failover`) moves it, which may lose the writes acknowledged last.
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
-- **No snapshots, restore, moves or object-store copy.** v1.0 has two designs: the single-replica volume with the
+- **No snapshots, restore, moves or object-store copy.** v1.x has two designs: the single-replica volume with the
   object store (`--durable-impl walstore-chunk`: snapshots, restore, moves) and replicated volumes on local stores
   without any of those. `walstore-chunk` refuses replication at start
   (`--durable-impl=walstore-chunk is single-replica: --replication-ack="sync-quorum" needs replica peers (...)`) and
@@ -521,16 +521,17 @@ acts. The limits, as they show on a running system:
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
   while it misses writes. Use `sync-quorum` when the replicas must hold the data.
 - **No path failover in the guest.** A guest connects to one target, and a target that is no longer the primary
-  answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. There is
-  no multipath for replicated volumes in v1.0; after a failover the guest is started on the new primary's host (see
-  [host connect settings](#host-connect-settings)).
+  answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. No path
+  failover in a standalone setup or the default Kubernetes install; Kubernetes iSCSI ALUA/dm-multipath mounted failover
+  is gated, supported in the lab only ([capabilities](releases/capabilities.md)). After a failover the guest is started
+  on the new primary's host (see [host connect settings](#host-connect-settings)).
 - **The same holds on Kubernetes** for RF3 volumes. This preview has no remedy for a pod-backed replica that is
   left out: it stays out, and the volume serves while the remaining replicas meet the ack mode.
 
 In the acknowledging modes, acknowledged writes were read back intact in every run that found these limits. What the
 release supports without these limits is the single-replica volume.
 
-**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
 by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
 cannot lose.

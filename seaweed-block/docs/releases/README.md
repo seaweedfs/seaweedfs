@@ -17,7 +17,7 @@ What each release line supports, in one table: [Capabilities by release](capabil
 - [One live process per volume per host](one-process-per-volume.md)
 - [Local disk headroom at volume create](local-disk-headroom.md)
 - [Volume backup and restore (v1.0.1)](volume-backup-restore.md)
-- [Replicated volumes in v1.0: a preview](replicated-volumes-preview.md)
+- [Replicated volumes in v1.x: a preview](replicated-volumes-preview.md)
 - [v0.1 Alpha — Kubernetes Block Foundation](v0.1-alpha.md)
 - [v0.2 Alpha — Day-1 Activation And First Volume](v0.2-alpha.md)
 - [v0.3 Alpha — Helm Install And Observable First Volume](v0.3-alpha.md)
