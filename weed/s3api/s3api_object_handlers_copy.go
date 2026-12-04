@@ -642,7 +642,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				dstWantsSSEC, dstWantsSSEKMS, dstWantsSSES3)
 			if inlineErr != nil {
 				glog.Errorf("CopyObjectHandler inline content error: %v", inlineErr)
-				keepAlive.writeError(s3err.ErrInternalError)
+				keepAlive.writeError(s3a.mapCopyErrorToS3Error(inlineErr))
 				return
 			}
 			dstEntry.Content = inlineContent
