@@ -44,6 +44,7 @@ type MetaCache struct {
 	isCachedFn           func(fullpath util.FullPath) bool
 	invalidateFunc       func(EntryInvalidation)
 	onDirectoryUpdate    func(dir util.FullPath)
+	subscribedTsNs       atomic.Int64            // log position of the last subscribed event handled; see SubscribedTsNs
 	pinnedChildFn        func(*filer.Entry) bool // a child a rebuild must not drop (local-only, not yet on the filer); nil disables
 	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
@@ -1345,6 +1346,26 @@ func (mc *MetaCache) WaitForEntryInvalidations() {
 	mc.invalidateWorker.Drain()
 }
 
+// WaitForEntryInvalidationsWithin is WaitForEntryInvalidations with a bound:
+// it reports whether every invalidation enqueued before the call was
+// processed in time. One can wait long, for a handle lock or for the kernel to
+// take a notification.
+func (mc *MetaCache) WaitForEntryInvalidationsWithin(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		mc.invalidateWorker.Drain()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (metadataResponseSideEffects, error) {
 	message := resp.GetEventNotification()
 	if message == nil {
@@ -1791,4 +1812,23 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	}
 
 	return invalidations
+}
+
+// SubscribedTsNs is the log position of the last event the metadata
+// subscription handled, applied or skipped as the mount's own. A successor
+// process resumes the subscription from it. 0 before the first event. The
+// event is in the cache by then, but its entry invalidations may still be
+// queued: see WaitForEntryInvalidationsWithin.
+func (mc *MetaCache) SubscribedTsNs() int64 {
+	return mc.subscribedTsNs.Load()
+}
+
+// NoteSubscribedTsNs records the log position of a handled subscribed event.
+func (mc *MetaCache) NoteSubscribedTsNs(tsNs int64) {
+	for {
+		current := mc.subscribedTsNs.Load()
+		if tsNs <= current || mc.subscribedTsNs.CompareAndSwap(current, tsNs) {
+			return
+		}
+	}
 }

@@ -117,11 +117,16 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 			for _, sig := range resp.EventNotification.Signatures {
 				if sig == selfSignature {
 					glog.V(4).Infof("skip self-originated event %s", resp.Directory)
+					mc.NoteSubscribedTsNs(resp.TsNs)
 					return nil
 				}
 			}
 		}
-		return applySubscribedEvent(mc, resp)
+		if err := applySubscribedEvent(mc, resp); err != nil {
+			return err
+		}
+		mc.NoteSubscribedTsNs(resp.TsNs)
+		return nil
 	}
 
 	prefix := dir
