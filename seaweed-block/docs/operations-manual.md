@@ -441,10 +441,12 @@ sw-block ops chunk snapshot-delete --master 127.0.0.1:9180 --volume v1 --chunk-f
   --name snapA --request-id delete-snapA-1
 ```
 
-A snapshot that a restored volume depends on cannot be deleted until that volume is deleted (section 6).
+A snapshot that a restored volume depends on cannot be deleted until that volume is deleted (section 6): the delete
+answers `snapshot_has_dependents` (exit 1, not retryable). Delete the dependent volume, then run the same command,
+with the same request id, again.
 
-One snapshot delete per volume at a time: a second delete answers `no_progress ... another transaction is open` until
-the first one's cleaning pass (up to `--chunk-maintenance-interval`, 1 h). Keep retrying it with the same request id.
+One snapshot delete per volume at a time: a second delete answers `layout_busy` (`layout: another transaction is
+open`, retryable, exit 1) until the first one's cleaning pass (up to `--chunk-maintenance-interval`, 1 h). Keep retrying it with the same request id.
 
 ## 6. Delete a volume
 
@@ -731,7 +733,9 @@ says otherwise.
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
-| `no_progress` (retryable) | snapshot, snapshot-delete | Either (a) a snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 7); or (b) a snapshot delete is blocked by a restored volume that depends on the snapshot, and retrying does not help until that volume is deleted; or (c) `another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | (a) Keep retrying with the same id. (b) Delete the dependent volume first (section 6), or keep the snapshot. (c) Keep retrying with the same id; it settles after that pass. |
+| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying with the same request id settles it, which can take several minutes. | Keep retrying with the same id. |
+| `snapshot_has_dependents` (exit 1) | snapshot-delete | A restored volume depends on the snapshot. Not retryable: retrying does not help until that volume is deleted. | Delete the dependent volume first (section 6), then run the same command with the same request id; or keep the snapshot. |
+| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | Keep retrying with the same id; it settles after that pass. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
