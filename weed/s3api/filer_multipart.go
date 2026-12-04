@@ -50,6 +50,8 @@ type InitiateMultipartUploadResult struct {
 	// Checksum fields — returned as HTTP response headers, not in the XML body
 	ChecksumAlgorithm string `xml:"-"`
 	ChecksumType      string `xml:"-"`
+
+	SSE SSEResponseMetadata `xml:"-"`
 }
 
 // getRequestScheme determines the URL scheme (http or https) from the request
@@ -96,6 +98,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 	// Prepare error handling outside callback scope
 	var encryptionError error
+	var encryptionConfig *MultipartEncryptionConfig
 
 	if err := s3a.uploadFiler(*input.Bucket, *input.Key).mkdir(s3a.genUploadsFolder(*input.Bucket), uploadIdString, func(entry *filer_pb.Entry) {
 		if entry.Extended == nil {
@@ -118,7 +121,8 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 		// Prepare and apply encryption configuration within directory creation
 		// This ensures encryption resources are only allocated if directory creation succeeds
-		encryptionConfig, prepErr := s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
+		var prepErr error
+		encryptionConfig, prepErr = s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
 		if prepErr != nil {
 			encryptionError = prepErr
 			return // Exit callback, letting mkdir handle the error
@@ -159,9 +163,31 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 		},
 		ChecksumAlgorithm: checksumAlgorithmNameFromHeaderName(checksumHeaderName),
 		ChecksumType:      checksumType,
+		SSE:               multipartSSEResponseMetadata(r, encryptionConfig),
 	}
 
 	return
+}
+
+// multipartSSEResponseMetadata reports the encryption an upload was initiated
+// with; SSE-C wins over a bucket default, as it does for the parts.
+func multipartSSEResponseMetadata(r *http.Request, config *MultipartEncryptionConfig) SSEResponseMetadata {
+	switch {
+	case hasSSECHeaders(r.Header):
+		return SSEResponseMetadata{SSEType: s3_constants.SSETypeC}
+	case config == nil:
+		return SSEResponseMetadata{}
+	case config.IsSSEKMS:
+		return SSEResponseMetadata{
+			SSEType:           s3_constants.SSETypeKMS,
+			KMSKeyID:          config.KMSKeyID,
+			BucketKeyEnabled:  config.BucketKeyEnabled,
+			EncryptionContext: config.EncryptionContext,
+		}
+	case config.IsSSES3:
+		return SSEResponseMetadata{SSEType: s3_constants.SSETypeS3}
+	}
+	return SSEResponseMetadata{}
 }
 
 type CompleteMultipartUploadResult struct {
