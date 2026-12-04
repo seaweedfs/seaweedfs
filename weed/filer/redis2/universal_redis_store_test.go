@@ -565,22 +565,23 @@ func TestInsertEntryOverAnExistingEntryReplacesIt(t *testing.T) {
 }
 
 // A lookup can miss an entry the master holds, on a lagging replica. Its list
-// is then not touched at all: here every command on the list would fail.
+// is then not touched at all: removing the member and putting it back would
+// reset the score given to it here.
 func TestRemoveExpiredLeftoverLeavesTheListOfALiveEntryAlone(t *testing.T) {
 	store, dir := newTestStore(t, "")
 	ctx := context.Background()
 	insertTestEntry(t, store, dir.Child("live"), 0)
 	dirListKey := store.getKey(genDirectoryListKey(string(dir)))
-	if err := store.Client.Del(ctx, dirListKey).Err(); err != nil {
-		t.Fatalf("del %s: %v", dirListKey, err)
+	if err := store.Client.ZAdd(ctx, dirListKey, redis.Z{Score: 7, Member: "live"}).Err(); err != nil {
+		t.Fatalf("mark the member: %v", err)
 	}
-	if err := store.Client.Set(ctx, dirListKey, "not a sorted set", 0).Err(); err != nil {
-		t.Fatalf("set %s: %v", dirListKey, err)
-	}
-	t.Cleanup(func() { store.Client.Del(ctx, dirListKey, store.getKey(string(dir.Child("live")))) })
+	t.Cleanup(func() { store.Client.ZAdd(ctx, dirListKey, redis.Z{Score: 0, Member: "live"}) })
 
 	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("live")); err != nil || removed {
-		t.Fatalf("RemoveExpiredLeftover = %v, %v, want the list of a live entry left alone", removed, err)
+		t.Fatalf("RemoveExpiredLeftover = %v, %v, want nothing removed", removed, err)
+	}
+	if score, err := store.Client.ZScore(ctx, dirListKey, "live").Result(); err != nil || score != 7 {
+		t.Fatalf("member score = %v, %v, want the list of a live entry left alone", score, err)
 	}
 }
 

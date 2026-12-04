@@ -232,6 +232,10 @@ func (store *UniversalRedisStore) RemoveExpiredLeftover(ctx context.Context, ful
 	if name == "" {
 		return false, nil
 	}
+	// Most misses are of a name that was never written: no member, nothing to do.
+	if member, err := store.Client.SIsMember(ctx, genDirectoryListKey(dir), name).Result(); err != nil || !member {
+		return false, err
+	}
 	// The lookup may have missed on a lagging replica. The list of an entry the
 	// master still holds is not touched, not even to be put back afterwards.
 	if exists, err := store.existsOnMaster(ctx, string(fullpath)); err != nil || exists != 0 {
