@@ -3149,9 +3149,10 @@ mod tests {
         });
         let committing = vol.clone();
         let commit = std::thread::spawn(move || {
+            let claim = committing.claim_compaction()?;
             let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
             let _lease = committing.instance().write_lock();
-            committing.commit_compact_held()
+            committing.commit_compact_held(&claim)
         });
         in_window
             .recv_timeout(Duration::from_secs(10))
@@ -3235,9 +3236,10 @@ mod tests {
         let reader = vol.instance().read_lock();
         let committing = vol.clone();
         let commit = std::thread::spawn(move || {
+            let claim = committing.claim_compaction()?;
             let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
             let _lease = committing.instance().write_lock();
-            committing.commit_compact_held()
+            committing.commit_compact_held(&claim)
         });
         while vol.data_file_sync_lock().try_lock().is_ok() {
             std::thread::sleep(Duration::from_millis(1));

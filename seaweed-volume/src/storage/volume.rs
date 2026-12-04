@@ -1075,7 +1075,7 @@ impl Drop for CommitStatusHold<'_> {
 }
 
 /// Holds `Volume::is_compacting` set; dropping it clears the flag.
-struct CompactionClaim(Arc<AtomicBool>);
+pub(crate) struct CompactionClaim(Arc<AtomicBool>);
 
 impl CompactionClaim {
     fn try_claim(flag: &Arc<AtomicBool>) -> Option<Self> {
@@ -6252,6 +6252,7 @@ impl Volume {
     /// Commit a previously completed compaction: swap .cpd/.cpx to .dat/.idx and reload.
     /// Matches Go's isCompactionInProgress CompareAndSwap guard.
     pub fn commit_compact(&self) -> Result<(), VolumeError> {
+        let claim = self.claim_compaction()?;
         // Go parity: CommitCompact holds dataFileAccessLock, so the swap waits
         // out leased readers (a fast-read stream leases for its whole body).
         // Try-lock for callers that hold the store write lock; blocking there
@@ -6274,21 +6275,24 @@ impl Volume {
                 COMMIT_WAITS_FOR_READS,
             )));
         };
-        self.commit_compact_held()
+        self.commit_compact_held(&claim)
     }
 
-    /// `commit_compact` for callers already holding `data_file_sync_lock`
-    /// and the write lease — the swap must not land between a durable
-    /// write's append and its publish.
-    pub(crate) fn commit_compact_held(&self) -> Result<(), VolumeError> {
+    /// Claims the volume for a commit before its locks are taken, as Go's
+    /// CommitCompact does, so a delete refuses it instead of waiting it out.
+    pub(crate) fn claim_compaction(&self) -> Result<CompactionClaim, VolumeError> {
+        CompactionClaim::try_claim(&self.is_compacting).ok_or_else(|| self.compacting_error())
+    }
+
+    /// `commit_compact` for callers already holding the claim,
+    /// `data_file_sync_lock` and the write lease — the swap must not land
+    /// between a durable write's append and its publish.
+    pub(crate) fn commit_compact_held(&self, _claim: &CompactionClaim) -> Result<(), VolumeError> {
         // A handle detached between lookup and lease must not swap compacted
         // files over the ones its remounted replacement now owns.
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
-        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
-            return Err(self.compacting_error());
-        };
         // The reload would read the remote object through the compacted .idx.
         if self.has_remote_file() {
             let _ = fs::remove_file(self.file_name(".cpd"));
@@ -6830,16 +6834,12 @@ impl Volume {
     ) -> Result<(), VolumeError> {
         // Go's Destroy holds dataFileAccessLock: file unlinking must exclude
         // in-flight I/O from a shared handle, not just borrow exclusivity.
-        // Callers hold the store write guard, and the vacuum-commit RPC holds
-        // the sync lock while it waits out leased readers, before it marks the
-        // volume compacting: refuse rather than stall the store behind it.
-        let Ok(_sync_guard) = self.data_file_sync_lock.try_lock() else {
-            return Err(VolumeError::Io(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("volume {} is busy", self.id),
-            )));
-        };
+        // Callers hold the store write guard and a commit claims the volume
+        // before it waits out leased readers, so claim first and refuse it.
+        let claim = self.claim_compaction()?;
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        drop(claim);
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:
         // index rows and live tallies drift apart on reload.

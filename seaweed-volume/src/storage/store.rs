@@ -3708,9 +3708,10 @@ mod tests {
         let (committed, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+            let claim = vol.claim_compaction();
             let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
             let _lease = vol.instance().write_lock();
-            let _ = committed.send(vol.commit_compact_held());
+            let _ = committed.send(claim.and_then(|claim| vol.commit_compact_held(&claim)));
         });
         result
     }
