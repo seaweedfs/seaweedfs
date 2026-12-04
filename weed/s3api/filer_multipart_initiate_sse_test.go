@@ -153,3 +153,53 @@ func TestNewMultipartUploadSSEHeadersMatchUploadEntry(t *testing.T) {
 	require.Equal(t, string(uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSKeyID]), rr.Header().Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
 	require.Empty(t, rr.Header().Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled))
 }
+
+func TestNewMultipartUploadRejectsInvalidSSEHeaders(t *testing.T) {
+	customerKey := make([]byte, 32)
+	otherSum := md5.Sum([]byte("a different key"))
+
+	tests := []struct {
+		name    string
+		request map[string]string
+		code    string
+	}{
+		{
+			name: "SSE-C key MD5 mismatch",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryptionCustomerAlgorithm: "AES256",
+				s3_constants.AmzServerSideEncryptionCustomerKey:       base64.StdEncoding.EncodeToString(customerKey),
+				s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    base64.StdEncoding.EncodeToString(otherSum[:]),
+			},
+			code: "InvalidArgument",
+		},
+		{
+			name: "SSE-C key missing",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryptionCustomerAlgorithm: "AES256",
+			},
+			code: "InvalidRequest",
+		},
+		{
+			name: "KMS context not base64 JSON",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryption:        "aws:kms",
+				s3_constants.AmzServerSideEncryptionContext: "not-json",
+			},
+			code: "InvalidRequest",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, f := newMultipartInitiateSSETestServer(t, nil)
+			rr := initiateMultipartWithHeaders(s3a, tc.request)
+			require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+			require.Contains(t, rr.Body.String(), "<Code>"+tc.code+"</Code>")
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for path := range f.entries {
+				require.False(t, strings.HasPrefix(path, "/buckets/b/"+s3_constants.MultipartUploadsFolder+"/"), path)
+			}
+		})
+	}
+}

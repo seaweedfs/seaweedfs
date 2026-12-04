@@ -46,6 +46,14 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if _, err := ParseSSECHeaders(r); err != nil {
+		s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+		return
+	}
+	if _, err := parseEncryptionContext(r.Header.Get(s3_constants.AmzServerSideEncryptionContext)); err != nil {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
 
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
 	if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
