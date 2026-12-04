@@ -85,7 +85,14 @@ func initCopyTestOptions(t *testing.T) {
 }
 
 func TestFilerCopyBatchExitStatus(t *testing.T) {
+	var attemptsMu sync.Mutex
+	var attempts []string
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, header, err := r.FormFile("file"); err == nil {
+			attemptsMu.Lock()
+			attempts = append(attempts, header.Filename)
+			attemptsMu.Unlock()
+		}
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]string{"error": "wrong jwt"})
 	}))
@@ -107,19 +114,23 @@ func TestFilerCopyBatchExitStatus(t *testing.T) {
 	// volume refuses every upload. One worker makes the task order deterministic.
 	good := writeSource("good", 0)
 	for _, tc := range []struct {
-		name       string
-		sources    []string
-		wantStatus int
+		name          string
+		sources       []string
+		wantStatus    int
+		attemptPrefix string
 	}{
-		{"success", []string{good}, 0},
-		{"missing source", []string{filepath.Join(dir, "missing"), good}, 1},
-		{"upload refused", []string{writeSource("small", 1), good}, 1},
-		{"chunk uploads refused", []string{writeSource("large", 1024*1024+1), good}, 1},
+		{"success", []string{good}, 0, ""},
+		{"missing source", []string{filepath.Join(dir, "missing"), good}, 1, ""},
+		{"upload refused", []string{writeSource("small", 1), good}, 1, "small"},
+		{"chunk uploads refused", []string{writeSource("large", 1024*1024+1), good}, 1, "large-"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake.mu.Lock()
 			fake.created = nil
 			fake.mu.Unlock()
+			attemptsMu.Lock()
+			attempts = nil
+			attemptsMu.Unlock()
 			commandExitStatus = 0
 			if !runCopy(cmdFilerCopy, append(tc.sources, "http://"+string(filerAddress)+"/dest/")) {
 				t.Fatal("valid copy invocation failed argument validation")
@@ -127,6 +138,12 @@ func TestFilerCopyBatchExitStatus(t *testing.T) {
 			if got := CommandExitStatus(); got != tc.wantStatus {
 				t.Errorf("exit status = %d, want %d", got, tc.wantStatus)
 			}
+			attemptsMu.Lock()
+			reached := slices.ContainsFunc(attempts, func(name string) bool { return strings.HasPrefix(name, tc.attemptPrefix) })
+			if tc.attemptPrefix == "" && len(attempts) > 0 || tc.attemptPrefix != "" && !reached {
+				t.Errorf("volume upload attempts = %v, want %q", attempts, tc.attemptPrefix)
+			}
+			attemptsMu.Unlock()
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 			if len(fake.created) != 1 || fake.created[0].GetName() != "good" {
