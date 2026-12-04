@@ -215,7 +215,8 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	if response.VersionId != nil {
 		w.Header().Set("x-amz-version-id", *response.VersionId)
 	}
-	s3a.setSSEResponseHeaders(w, r, response.SSE)
+	// The object's encryption comes from its entry, never from this request's headers.
+	s3a.setSSEResponseHeaders(w, &http.Request{Header: http.Header{}}, response.SSE)
 	// A retry answered from the completion that already committed has its
 	// event behind it, as AWS sends one per completion that created the object.
 	if commit.committed() {
