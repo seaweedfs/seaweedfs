@@ -201,10 +201,15 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 			return nil, err
 		}
 	}
-	// Without O_TRUNC the client writes into the existing file, so start from its current bytes.
+	// Without O_TRUNC the client writes into the existing file, so start from
+	// its current bytes. Past the stored ones it is a hole, kept sparse.
 	var existing *filer_pb.Entry
 	if !flags.Trunc && !exclusive {
-		if existing, err = fs.copyExistingContent(absPath, tmpFile); err != nil {
+		existing, err = fs.copyExistingContent(absPath, tmpFile)
+		if err == nil && existing != nil {
+			err = tmpFile.Truncate(int64(filer.FileSize(existing)))
+		}
+		if err != nil {
 			tmpFile.Close()
 			os.Remove(tmpFile.Name())
 			return nil, err
@@ -280,8 +285,8 @@ func (fs *SftpServer) checkWritable(absPath string) (*filer_pb.Entry, error) {
 	return entry, fs.checkEntryProtected(absPath, entry)
 }
 
-// copyExistingContent writes the file's content to dst and returns the entry
-// it copied, or nil when there is no file.
+// copyExistingContent writes the file's content up to its last stored byte
+// to dst and returns the entry it copied, or nil when there is no file.
 func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(absPath)
 	if err == os.ErrNotExist {
@@ -293,20 +298,26 @@ func (fs *SftpServer) copyExistingContent(absPath string, dst io.Writer) (*filer
 	if entry.IsDirectory {
 		return nil, nil
 	}
-	return entry, fs.writeContent(context.Background(), absPath, entry, dst)
+	return entry, fs.writeContent(context.Background(), absPath, entry, storedSize(entry), dst)
 }
 
-// writeContent writes the file's whole logical content to dst: inline bytes,
-// then chunks, with zeros for the gaps and tail no chunk stores.
-func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, dst io.Writer) error {
-	size := int64(filer.FileSize(entry))
+// storedSize is where the file's last stored byte ends. A size set past it,
+// as a truncate that grows the file does, stores nothing.
+func storedSize(entry *filer_pb.Entry) int64 {
+	stored := filer.TotalSize(entry.GetChunks())
+	if len(entry.Content) > 0 {
+		stored = uint64(len(entry.Content))
+	}
+	return int64(min(stored, filer.FileSize(entry)))
+}
+
+// writeContent writes the first size bytes of the file's logical content to
+// dst: inline bytes, then chunks, with zeros for the gaps no chunk stores.
+func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
 	remote := entry.GetRemoteEntry()
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
 		if remote != nil && remote.RemoteSize > 0 {
 			return fmt.Errorf("existing content of %s is not readable", absPath)
-		}
-		if size == 0 {
-			return nil
 		}
 		return writeZeros(dst, size)
 	}
@@ -314,13 +325,11 @@ func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *f
 		return nil
 	}
 	if len(entry.Content) > 0 {
-		if _, err := dst.Write(entry.Content); err != nil {
+		content := entry.Content[:min(int64(len(entry.Content)), size)]
+		if _, err := dst.Write(content); err != nil {
 			return err
 		}
-		if remaining := size - int64(len(entry.Content)); remaining > 0 {
-			return writeZeros(dst, remaining)
-		}
-		return nil
+		return writeZeros(dst, size-int64(len(content)))
 	}
 	streamFn, err := filer.PrepareStreamContentWithThrottler(ctx, lookupFileIdFn(filer.LookupFn(fs)), filer.JwtForVolumeServer, entry.GetChunks(), 0, size, 0)
 	if err != nil {

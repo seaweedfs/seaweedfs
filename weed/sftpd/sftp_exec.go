@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"golang.org/x/crypto/ssh"
@@ -168,7 +169,7 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
 	h := newHash(kind)
-	if err := fs.writeContent(ctx, absPath, entry, ctxWriter{ctx, h}); err != nil {
+	if err := fs.writeContent(ctx, absPath, entry, int64(filer.FileSize(entry)), ctxWriter{ctx, h}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

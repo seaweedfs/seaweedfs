@@ -164,6 +164,34 @@ func TestReadWriteOpenUploadsOnlyChanges(t *testing.T) {
 	}
 }
 
+// A truncate can grow a file to any size without storing anything. Opening it
+// for writing must not turn that size into zeros on the server's disk.
+func TestReadWriteOpenGrownFile(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	const size = 1 << 40
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/grown.txt"] = &filer_pb.Entry{Name: "grown.txt", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileSize: size, FileMode: 0o644}}
+	rw.fake.mu.Unlock()
+
+	f, err := rw.client.OpenFile("/b/grown.txt", os.O_RDWR)
+	if err != nil {
+		t.Fatalf("open read-write: %v", err)
+	}
+	buf := make([]byte, 2)
+	if n, err := f.ReadAt(buf, 0); n != 2 || string(buf) != "x\x00" {
+		t.Fatalf("read at 0 = %q (err=%v), want %q", buf[:n], err, "x\x00")
+	}
+	if n, err := f.ReadAt(buf, size-2); n != 2 || string(buf) != "\x00\x00" {
+		t.Fatalf("read at the end = %q (err=%v), want two zeros", buf[:n], err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 0 {
+		t.Fatalf("uploaded %d times on close, want none", len(got))
+	}
+}
+
 // Without read permission a read-write open still writes, as a write-only
 // open would, but reads only what the handle itself wrote.
 func TestReadWriteOpenWithoutReadPermission(t *testing.T) {
