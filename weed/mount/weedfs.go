@@ -578,8 +578,6 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	return nil
 }
 
-// followMetadataUpdates starts the subscription that keeps the meta cache
-// current, tracked so unmount can end it. See stopMetadataFollow.
 // metadataFollowStart is where the metadata subscription starts: now, or the
 // position a predecessor process handed over. It is also recorded as the
 // subscription's position, so a mount that hands over before its first event
@@ -594,6 +592,8 @@ func (wfs *WFS) metadataFollowStart() time.Time {
 	return startTime
 }
 
+// followMetadataUpdates starts the subscription that keeps the meta cache
+// current, tracked so unmount can end it. See stopMetadataFollow.
 func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.MetadataFollower) {
 	ctx, cancel := context.WithCancel(context.Background())
 
