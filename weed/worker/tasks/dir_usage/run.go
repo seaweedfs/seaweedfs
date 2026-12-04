@@ -488,7 +488,8 @@ func depthOf(rel string) int {
 // seeding adds up a walk of the buckets folder or of / into the totals of
 // the roots in it: of each directory being walked, kept once it is done while
 // it holds its share of what the walk counted of its root so far. A directory
-// holding its share of the whole root holds it of any part.
+// holding its share of the whole root holds it of any part, unless entries
+// went or expired since it was done.
 type seeding struct {
 	roots dirusage.Roots
 	dirs  map[util.FullPath]map[string]*seedDir // by root, then by path relative to it
@@ -639,21 +640,21 @@ func (s *seeding) done(dir util.FullPath, depth int) {
 	}
 }
 
+// records are the totals of each root at atNs. What expired by then comes off
+// first, so a directory the walk kept keeps its record if it holds its share
+// of its root at atNs.
 func (s *seeding) records(atNs int64) map[util.FullPath]*dirusage.Record {
 	records := make(map[util.FullPath]*dirusage.Record, len(s.dirs))
 	for root, dirs := range s.dirs {
-		rootUsage := dirs[""].usage
 		record := &dirusage.Record{
 			Version:  dirusage.Version,
 			Root:     string(root),
 			TsNs:     atNs,
 			SeededNs: atNs,
-			Dirs:     map[string]dirusage.Usage{"": rootUsage},
+			Dirs:     make(map[string]dirusage.Usage, len(dirs)),
 		}
 		for rel, d := range dirs {
-			if rel != "" && holdsShare(d.usage, rootUsage) {
-				record.Dirs[rel] = d.usage
-			}
+			record.Dirs[rel] = d.usage
 		}
 		for rel, d := range dirs {
 			for expires, usage := range d.expiring {
@@ -661,9 +662,31 @@ func (s *seeding) records(atNs int64) map[util.FullPath]*dirusage.Record {
 			}
 		}
 		takeOffExpired(record, atNs)
+		rootUsage := record.Dirs[""]
+		for rel, usage := range record.Dirs {
+			if rel != "" && !holdsShare(usage, rootUsage) {
+				untrack(record, rel)
+			}
+		}
 		records[root] = record
 	}
 	return records
+}
+
+// untrack drops the record of the directory at rel, whose entries then count
+// toward the directory with a record nearest above it, and so does what they
+// have still to expire.
+func untrack(record *dirusage.Record, rel string) {
+	delete(record.Dirs, rel)
+	above := nearestTracked(record, parentRelative(rel))
+	for _, totals := range record.Expiring {
+		if usage, found := totals[rel]; found {
+			delete(totals, rel)
+			waiting := totals[above]
+			waiting.Add(usage)
+			totals[above] = waiting
+		}
+	}
 }
 
 // holdsShare reports whether a directory with usage holds its share of a

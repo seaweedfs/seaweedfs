@@ -416,6 +416,57 @@ func TestRunTakesOffWhatATTLExpires(t *testing.T) {
 	expectCurrent(t, f, records, cursor)
 }
 
+func TestSeedingSharesAreThoseAfterWhatExpired(t *testing.T) {
+	start := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	s := &seeding{roots: dirusage.NewRoots("/buckets"), dirs: make(map[util.FullPath]map[string]*seedDir)}
+	add := func(dir util.FullPath, entry *filer_pb.Entry) {
+		value := dirusage.EntryValue(entry)
+		s.change(dir, entry.Name, nil, &value)
+	}
+	s.started("/buckets/b", 0)
+	add("/buckets/b", testDir("keep"))
+	add("/buckets/b", testDir("tmp"))
+	// keep is walked first and holds all the walk counted then; what tmp
+	// holds expires before the walk ends
+	s.started("/buckets/b/keep", 1)
+	add("/buckets/b/keep", testFile("k", 5))
+	s.done("/buckets/b/keep", 1)
+	s.started("/buckets/b/tmp", 1)
+	add("/buckets/b/tmp", testTTLFile("t", 1000, start.Add(30*time.Minute)))
+	s.done("/buckets/b/tmp", 1)
+	s.done("/buckets/b", 0)
+	record := s.records(hourAfter(start.Add(30*time.Minute)) * int64(time.Second))["/buckets/b"]
+	expectDirs(t, record, map[string]dirusage.Usage{
+		"":     {Bytes: 5, Chunks: 1, Files: 1, Dirs: 2},
+		"keep": {Bytes: 5, Chunks: 1, Files: 1},
+	})
+	if len(record.Expiring) != 0 {
+		t.Errorf("still waiting: %+v", record.Expiring)
+	}
+
+	// a directory dropped for its share hands what it has still to expire
+	// to the directory above
+	s = &seeding{roots: dirusage.NewRoots("/buckets"), dirs: make(map[util.FullPath]map[string]*seedDir)}
+	s.started("/buckets/b", 0)
+	add("/buckets/b", testDir("big"))
+	add("/buckets/b", testDir("small"))
+	s.started("/buckets/b/small", 1)
+	add("/buckets/b/small", testTTLFile("s", 5, start.Add(5*time.Hour)))
+	s.done("/buckets/b/small", 1)
+	s.started("/buckets/b/big", 1)
+	add("/buckets/b/big", testFile("g", 1000))
+	s.done("/buckets/b/big", 1)
+	s.done("/buckets/b", 0)
+	record = s.records(start.UnixNano())["/buckets/b"]
+	expectDirs(t, record, map[string]dirusage.Usage{
+		"":    {Bytes: 1005, Chunks: 2, Files: 2, Dirs: 2},
+		"big": {Bytes: 1000, Chunks: 1, Files: 1},
+	})
+	if got := record.Expiring[hourAfter(start.Add(5*time.Hour))]; len(got) != 1 || got[""] != (dirusage.Usage{Bytes: 5, Chunks: 1, Files: 1}) {
+		t.Errorf("waiting to expire: %+v", record.Expiring)
+	}
+}
+
 func TestRunSeedsAgainARecordOfAnotherVersion(t *testing.T) {
 	shortLogMargin(t)
 	f, client := newTestFiler(t, time.Hour)
