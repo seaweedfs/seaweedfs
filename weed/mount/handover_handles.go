@@ -17,7 +17,9 @@ import (
 // importer starts it empty). TestHandoverClassifiesEveryHandleField fails when
 // a field is added without a line here.
 //
-//	fh, fhs, counter            crosses: the kernel holds the fh ids, counter is the open count.
+//	fh, fhs, counter            crosses: fhs are the ids the kernel holds, one per open, and counter
+//	                            their number. fh is the id of the first open and keys the handle's
+//	                            lock for as long as the handle lives, also once that open is closed.
 //	inode                       crosses.
 //	entry                       crosses (filer_pb.Entry); the chunk group over it is rebuilt without
 //	                            any RPC, a manifest chunk is resolved lazily (chunkViewStale).
@@ -247,25 +249,27 @@ func (wfs *WFS) exportContentErrors() []*hpb.ContentError {
 // inconsistent, before any state is replaced.
 func checkHandoverHandles(imp *handoverImport) error {
 	byInode := make(map[uint64]bool, len(imp.fileHandles))
+	lockKeys := make(map[uint64]bool, len(imp.fileHandles))
 	ids := make(map[uint64]bool)
 	for _, rec := range imp.fileHandles {
 		if byInode[rec.Inode] {
 			return fmt.Errorf("two file handles for inode %d", rec.Inode)
 		}
 		byInode[rec.Inode] = true
+		// The handle's own id need not be among its opens: it is the first
+		// open's, which may have been closed while later ones stay.
+		if lockKeys[rec.Fh] {
+			return fmt.Errorf("two file handles with the id %d", rec.Fh)
+		}
+		lockKeys[rec.Fh] = true
 		if len(rec.Opens) == 0 || int64(len(rec.Opens)) != rec.Counter {
 			return fmt.Errorf("file handle %d of inode %d: %d opens, counter %d", rec.Fh, rec.Inode, len(rec.Opens), rec.Counter)
 		}
-		own := false
 		for _, o := range rec.Opens {
 			if ids[o.Fh] {
 				return fmt.Errorf("file handle id %d appears twice", o.Fh)
 			}
 			ids[o.Fh] = true
-			own = own || o.Fh == rec.Fh
-		}
-		if !own {
-			return fmt.Errorf("file handle %d of inode %d is not among its opens", rec.Fh, rec.Inode)
 		}
 	}
 	return nil

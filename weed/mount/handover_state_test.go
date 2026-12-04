@@ -772,3 +772,49 @@ func TestHandoverImportStopsAtTheEndFrame(t *testing.T) {
 		t.Fatalf("after the state the reader holds %q, want %q", rest, next)
 	}
 }
+
+// Each open of a file has its own fh id over one shared handle, whose own id is
+// that of the first open and stays so after that open is closed: it keys the
+// handle's lock. A handle crosses with whichever of its opens are left.
+func TestHandoverCarriesPartlyClosedHandle(t *testing.T) {
+	for _, closeFirst := range []bool{true, false} {
+		name := "second open closed"
+		if closeFirst {
+			name = "first open closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			src := newHandoverWFS(t)
+			inode := src.inodeToPath.Lookup("/f", time.Now().Unix(), false, false, 0, true)
+			fh, first, _, _ := src.fhMap.AcquireFileHandle(src, inode, testEntry("f", inode), 111, 5, false)
+			fh.RememberPath("/f")
+			_, second, _, _ := src.fhMap.AcquireFileHandle(src, inode, nil, 0, 0, true)
+			closed, left := second, first
+			if closeFirst {
+				closed, left = first, second
+			}
+			src.ReleaseHandle(closed)
+			if fh.fh != first || fh.counter != 1 || len(fh.fhs) != 1 {
+				t.Fatalf("after the release: fh %d (first open %d), counter %d, opens %v", fh.fh, first, fh.counter, fh.fhs)
+			}
+
+			dst := newHandoverWFS(t)
+			if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+				t.Fatalf("import: %v", err)
+			}
+			requireSameFileHandles(t, src, dst)
+			if got := dst.GetHandle(left); got == nil || got.inode != inode || got.fh != first {
+				t.Fatalf("the open that is left resolves to %+v", got)
+			}
+			if got := dst.GetHandle(closed); got != nil {
+				t.Fatalf("the closed open resolves to inode %d", got.inode)
+			}
+			// The handle's lock is keyed by its own id on both sides.
+			lock := dst.fhLockTable.AcquireLock("test", first, util.ExclusiveLock)
+			dst.fhLockTable.ReleaseLock(first, lock)
+			dst.ReleaseHandle(left)
+			if _, found := dst.fhMap.FindFileHandle(inode); found {
+				t.Fatal("handle survived its last release")
+			}
+		})
+	}
+}
