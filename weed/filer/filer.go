@@ -1256,13 +1256,8 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 
 // listingExpired reports whether a listing leaves the entry out and deletes it.
 func listingExpired(entry *Entry) bool {
-	if entry.TtlSec <= 0 || entry.IsDirectory() {
-		return false
-	}
-	if entry.IsExpireS3Enabled() {
-		return entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning()
-	}
-	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // DeleteEmptyParentDirectories recursively checks and deletes parent directories if they become empty.

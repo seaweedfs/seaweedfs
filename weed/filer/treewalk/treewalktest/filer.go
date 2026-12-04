@@ -155,6 +155,19 @@ func (f *Filer) Put(path util.FullPath, size uint64, chunks int) {
 	f.putEntry(parentOf(path), entry)
 }
 
+// PutTTL writes a file of size at path, created at crtime with a plain TTL.
+func (f *Filer) PutTTL(path util.FullPath, size uint64, crtime time.Time, ttl time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := &filer_pb.Entry{Name: path.Name(), Attributes: &filer_pb.FuseAttributes{
+		FileSize: size,
+		Crtime:   crtime.Unix(),
+		Mtime:    crtime.Unix(),
+		TtlSec:   int32(ttl / time.Second),
+	}}
+	f.putEntry(parentOf(path), entry)
+}
+
 // Mkdir creates a directory at path, and the missing ones above it.
 func (f *Filer) Mkdir(path util.FullPath) {
 	f.mu.Lock()

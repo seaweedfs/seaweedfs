@@ -39,11 +39,14 @@ func addLogStart(f *treewalktest.Filer, start time.Time) {
 }
 
 // totals adds up tree below root by directory, relative to root, leaving out
-// what the counts leave out.
-func totals(tree map[util.FullPath]*filer_pb.Entry, root util.FullPath) map[string]dirusage.Usage {
+// what the counts leave out and what a record at atNs took off for a TTL.
+func totals(tree map[util.FullPath]*filer_pb.Entry, root util.FullPath, atNs int64) map[string]dirusage.Usage {
 	sums := map[string]dirusage.Usage{"": {}}
 	for path, entry := range tree {
 		if !path.IsUnder(root) {
+			continue
+		}
+		if dirusage.TakenOff(dirusage.Expires(entry), atNs) {
 			continue
 		}
 		dir, _ := path.DirAndName()
@@ -72,7 +75,7 @@ func totals(tree map[util.FullPath]*filer_pb.Entry, root util.FullPath) map[stri
 // directory up to MaxDepth below it holding its share, and nothing else.
 func expectSeeded(t *testing.T, record *dirusage.Record, tree map[util.FullPath]*filer_pb.Entry) {
 	t.Helper()
-	sums := totals(tree, util.FullPath(record.Root))
+	sums := totals(tree, util.FullPath(record.Root), record.TsNs)
 	want := map[string]dirusage.Usage{}
 	for rel, usage := range sums {
 		if rel == "" || depthOf(rel) <= dirusage.MaxDepth && holdsShare(usage, sums[""]) {
@@ -82,10 +85,10 @@ func expectSeeded(t *testing.T, record *dirusage.Record, tree map[util.FullPath]
 	expectDirs(t, record, want)
 }
 
-// expectTracked checks each total a record keeps against the tree.
-func expectTracked(t *testing.T, record *dirusage.Record, tree map[util.FullPath]*filer_pb.Entry) {
+// expectTracked checks each total a record keeps against the tree at atNs.
+func expectTracked(t *testing.T, record *dirusage.Record, tree map[util.FullPath]*filer_pb.Entry, atNs int64) {
 	t.Helper()
-	sums := totals(tree, util.FullPath(record.Root))
+	sums := totals(tree, util.FullPath(record.Root), atNs)
 	for rel, usage := range record.Dirs {
 		if want, found := sums[rel]; !found || usage != want {
 			t.Errorf("%s %q: %+v, the tree has %+v", record.Root, rel, usage, want)
@@ -125,7 +128,8 @@ func runAt(t *testing.T, client filer_pb.FilerClient, now time.Time) *runStats {
 func expectCurrent(t *testing.T, f *treewalktest.Filer, records map[util.FullPath]*dirusage.Record, cursor int64) {
 	t.Helper()
 	for _, record := range records {
-		expectTracked(t, record, f.At(max(record.TsNs, cursor)))
+		at := max(record.TsNs, cursor)
+		expectTracked(t, record, f.At(at), at)
 	}
 }
 
@@ -254,7 +258,7 @@ func TestRunSeedsWhileTheTreeChanges(t *testing.T) {
 	}
 	records, _ := loadRecords(t, client)
 	for _, record := range records {
-		expectTracked(t, record, f.At(record.TsNs))
+		expectTracked(t, record, f.At(record.TsNs), record.TsNs)
 	}
 
 	// and the next run picks up from there
@@ -377,4 +381,60 @@ func TestRunSavesTheOtherSeededRecordsWhenOneSaveFails(t *testing.T) {
 		t.Fatalf("b1 has no record after the next run")
 	}
 	expectCurrent(t, f, records, cursor)
+}
+
+func TestRunTakesOffWhatATTLExpires(t *testing.T) {
+	shortLogMargin(t)
+	f, client := newTestFiler(t, time.Hour)
+	now := time.Now()
+	f.Put("/buckets/b1/a/keep", 1000, 1)
+	f.PutTTL("/buckets/b1/a/soon", 500, now, 30*time.Minute)
+	f.PutTTL("/buckets/b1/b/later", 300, now, 240*time.Hour)
+	// below 1%: what expires there comes off b1 itself
+	f.PutTTL("/buckets/b1/c/tiny", 5, now, 30*time.Minute)
+	runOnce(t, client)
+	records, _ := loadRecords(t, client)
+	b1 := records["/buckets/b1"]
+	if b1 == nil || b1.Dirs[""].Bytes != 1805 || len(b1.Expiring) != 2 {
+		t.Fatalf("seeded b1: %+v", b1)
+	}
+	if _, kept := b1.Dirs["c"]; kept {
+		t.Fatalf("b1 keeps c, below its share")
+	}
+	expectSeeded(t, b1, f.At(b1.TsNs))
+
+	// three hours on, on the filer's clock
+	f.Skew = 3 * time.Hour
+	if stats := runOnce(t, client); stats.written != 1 {
+		t.Errorf("wrote %d records, want b1", stats.written)
+	}
+	records, cursor := loadRecords(t, client)
+	b1 = records["/buckets/b1"]
+	if b1.Dirs[""].Bytes != 1300 || b1.Dirs["a"].Bytes != 1000 || len(b1.Expiring) != 1 {
+		t.Errorf("b1 after the first TTL: %+v, expiring %+v", b1.Dirs, b1.Expiring)
+	}
+	expectCurrent(t, f, records, cursor)
+}
+
+func TestRunSeedsAgainARecordOfAnotherVersion(t *testing.T) {
+	shortLogMargin(t)
+	f, client := newTestFiler(t, time.Hour)
+	buildBuckets(f)
+	runOnce(t, client)
+	store := &dirusage.Store{Client: client, Signature: 1, Roots: dirusage.Roots{Buckets: "/buckets"}}
+	old, err := store.Load(context.Background(), "/buckets/b2")
+	if err != nil || old == nil {
+		t.Fatalf("load b2: %v, %v", old, err)
+	}
+	old.Version = 1
+	if err := store.Save(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+	if stats := runOnce(t, client); stats.seeded != 1 {
+		t.Errorf("seeded %d roots, want b2 again", stats.seeded)
+	}
+	records, _ := loadRecords(t, client)
+	if b2 := records["/buckets/b2"]; b2 == nil || b2.Version != dirusage.Version {
+		t.Errorf("b2 record %+v", b2)
+	}
 }

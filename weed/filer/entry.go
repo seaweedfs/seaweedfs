@@ -229,6 +229,22 @@ func (entry *Entry) IsS3Versioning() (exist bool) {
 	return exist
 }
 
+// ExpiresAt is when listings start leaving entry out; ok is false for an
+// entry they never leave out: a directory, one with no TTL, and a version of
+// a versioned S3 object.
+func (entry *Entry) ExpiresAt() (expiresAt time.Time, ok bool) {
+	if entry.TtlSec <= 0 || entry.IsDirectory() {
+		return time.Time{}, false
+	}
+	if entry.IsExpireS3Enabled() {
+		if entry.IsS3Versioning() {
+			return time.Time{}, false
+		}
+		return entry.GetS3ExpireTime(), true
+	}
+	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
+}
+
 func (entry *Entry) GetS3ExpireTime() (expireTime time.Time) {
 	if entry.Mtime.IsZero() {
 		expireTime = entry.Crtime

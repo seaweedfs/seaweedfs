@@ -103,9 +103,14 @@ func run(ctx context.Context, client filer_pb.FilerClient, now time.Time, stats 
 			}
 			stats.removed++
 		}
+		for root, record := range t.records {
+			if takeOffExpired(record, untilNs) {
+				t.changed[root] = true
+			}
+		}
 		for root := range t.changed {
 			record := t.records[root]
-			record.TsNs = untilNs
+			record.TsNs = max(record.TsNs, untilNs)
 			if err := store.Save(ctx, record); err != nil {
 				return err
 			}
@@ -247,6 +252,8 @@ func (t *tracker) recordOf(path util.FullPath, tsNs int64) (*dirusage.Record, st
 
 // side applies what an event did at path: from and to are the entry before
 // and after, nil where there was none. moved is set when from went elsewhere.
+// An entry the record has taken off for its TTL is no longer counted, so an
+// event about it changes nothing again.
 func (t *tracker) side(path util.FullPath, tsNs int64, from, to *filer_pb.Entry, moved bool) {
 	if t.roots.IsRoot(path) {
 		t.rootChanged(path, tsNs, to)
@@ -256,13 +263,90 @@ func (t *tracker) side(path util.FullPath, tsNs int64, from, to *filer_pb.Entry,
 	if record == nil {
 		return
 	}
-	delta := dirusage.EntryUsage(to)
-	delta.Sub(dirusage.EntryUsage(from))
+	var delta dirusage.Usage
+	if from != nil {
+		if value := dirusage.EntryValue(from); counted(value, record.TsNs) {
+			delta.Sub(value.Usage)
+			expireAt(record, rel, value, -1)
+		}
+	}
+	if to != nil {
+		if value := dirusage.EntryValue(to); counted(value, record.TsNs) {
+			delta.Add(value.Usage)
+			expireAt(record, rel, value, 1)
+		}
+	}
 	addUp(record, rel, delta)
 	if from != nil && from.IsDirectory && (to == nil || !to.IsDirectory) {
 		dropTracked(record, joinRelative(rel, path.Name()), rel, moved && to == nil)
 	}
 	t.changed[util.FullPath(record.Root)] = true
+}
+
+// counted reports whether a record at tsNs counts an entry with value.
+func counted(value dirusage.Value, tsNs int64) bool {
+	return !dirusage.TakenOff(value.Expires, tsNs)
+}
+
+// expireAt adds (sign 1) or withdraws (sign -1) an entry in the directory
+// at rel to what comes off when it expires, under the directory with a
+// record nearest above it.
+func expireAt(record *dirusage.Record, rel string, value dirusage.Value, sign int) {
+	if value.Expires == 0 {
+		return
+	}
+	if record.Expiring == nil {
+		record.Expiring = make(map[int64]map[string]dirusage.Usage)
+	}
+	totals := record.Expiring[value.Expires]
+	if totals == nil {
+		totals = make(map[string]dirusage.Usage)
+		record.Expiring[value.Expires] = totals
+	}
+	at := nearestTracked(record, rel)
+	usage := totals[at]
+	if sign > 0 {
+		usage.Add(value.Usage)
+	} else {
+		usage.Sub(value.Usage)
+	}
+	if usage.IsZero() {
+		delete(totals, at)
+	} else {
+		totals[at] = usage
+	}
+	if len(totals) == 0 {
+		delete(record.Expiring, value.Expires)
+	}
+}
+
+// takeOffExpired takes off what expired by tsNs and reports whether
+// anything did.
+func takeOffExpired(record *dirusage.Record, tsNs int64) bool {
+	took := false
+	for expires, totals := range record.Expiring {
+		if !dirusage.TakenOff(expires, tsNs) {
+			continue
+		}
+		for at, usage := range totals {
+			var expired dirusage.Usage
+			expired.Sub(usage)
+			addUp(record, at, expired)
+		}
+		delete(record.Expiring, expires)
+		took = true
+	}
+	return took
+}
+
+// nearestTracked is rel, or the directory with a record nearest above it.
+func nearestTracked(record *dirusage.Record, rel string) string {
+	for {
+		if _, tracked := record.Dirs[rel]; tracked || rel == "" {
+			return rel
+		}
+		rel = parentRelative(rel)
+	}
 }
 
 // trackedBelow are the directories at or below path with a record, relative
@@ -338,7 +422,9 @@ func addUp(record *dirusage.Record, rel string, delta dirusage.Usage) {
 // dropTracked drops the record of a removed directory and of what was below
 // it. A directory deleted with totals left had entries that went without
 // events, as when a store drops a whole bucket: the rest comes off the
-// directories above it. A moved directory's entries each log their own move.
+// directories above it, and so does what was still to expire there. A moved
+// directory's entries each log their own move, and what they had still to
+// expire waits for that under the directory above.
 func dropTracked(record *dirusage.Record, rel, parentRel string, moved bool) {
 	usage, tracked := record.Dirs[rel]
 	if !tracked {
@@ -349,10 +435,27 @@ func dropTracked(record *dirusage.Record, rel, parentRel string, moved bool) {
 		rest.Sub(usage)
 		addUp(record, parentRel, rest)
 	}
-	delete(record.Dirs, rel)
-	for below := range record.Dirs {
-		if strings.HasPrefix(below, rel+"/") {
-			delete(record.Dirs, below)
+	below := func(at string) bool { return at == rel || strings.HasPrefix(at, rel+"/") }
+	for at := range record.Dirs {
+		if below(at) {
+			delete(record.Dirs, at)
+		}
+	}
+	above := nearestTracked(record, parentRel)
+	for expires, totals := range record.Expiring {
+		for at, usage := range totals {
+			if !below(at) {
+				continue
+			}
+			delete(totals, at)
+			if moved {
+				waiting := totals[above]
+				waiting.Add(usage)
+				totals[above] = waiting
+			}
+		}
+		if len(totals) == 0 {
+			delete(record.Expiring, expires)
 		}
 	}
 }
@@ -387,20 +490,45 @@ func depthOf(rel string) int {
 // it holds its share of what the walk counted of its root so far. A directory
 // holding its share of the whole root holds it of any part.
 type seeding struct {
-	roots  dirusage.Roots
-	totals map[util.FullPath]map[string]*dirusage.Usage // by root, then by path relative to it
+	roots dirusage.Roots
+	dirs  map[util.FullPath]map[string]*seedDir // by root, then by path relative to it
+}
+
+// seedDir is what a walk keeps of a directory: its totals, and what of them
+// a TTL takes out, by when, for the entries it is the nearest kept directory
+// above.
+type seedDir struct {
+	usage    dirusage.Usage
+	expiring map[int64]dirusage.Usage
+}
+
+func (d *seedDir) expire(expires int64, usage dirusage.Usage, sign int) {
+	if d.expiring == nil {
+		d.expiring = make(map[int64]dirusage.Usage)
+	}
+	total := d.expiring[expires]
+	if sign > 0 {
+		total.Add(usage)
+	} else {
+		total.Sub(usage)
+	}
+	if total.IsZero() {
+		delete(d.expiring, expires)
+	} else {
+		d.expiring[expires] = total
+	}
 }
 
 // seedRoots walks container, the buckets folder or /, into the roots in it
 // that toSeed holds, and returns their records.
 func seedRoots(ctx context.Context, client filer_pb.FilerClient, roots dirusage.Roots, container util.FullPath, toSeed map[util.FullPath]bool) (map[util.FullPath]*dirusage.Record, error) {
-	s := &seeding{roots: roots, totals: make(map[util.FullPath]map[string]*dirusage.Usage)}
-	seed := &treewalk.Seed[dirusage.Usage]{
+	s := &seeding{roots: roots, dirs: make(map[util.FullPath]map[string]*seedDir)}
+	seed := &treewalk.Seed[dirusage.Value]{
 		Client:      client,
 		ClientName:  clientName,
 		Concurrency: seedConcurrency,
 		PageSize:    seedPageSize,
-		Value:       dirusage.EntryUsage,
+		Value:       dirusage.EntryValue,
 		Change:      s.change,
 		Started:     s.started,
 		Done:        s.done,
@@ -424,81 +552,116 @@ func seedRoots(ctx context.Context, client filer_pb.FilerClient, roots dirusage.
 	return s.records(atNs), nil
 }
 
-// of is the totals of the root dir is in, and dir relative to it; nil for
-// the container.
-func (s *seeding) of(dir util.FullPath) (root util.FullPath, totals map[string]*dirusage.Usage, rel string) {
+// of is the directories kept of the root dir is in, and dir relative to it;
+// nil for the container.
+func (s *seeding) of(dir util.FullPath) (root util.FullPath, dirs map[string]*seedDir, rel string) {
 	root, ok := s.roots.RootOf(dir)
 	if !ok {
 		return "", nil, ""
 	}
-	return root, s.totals[root], dirusage.Relative(root, dir)
+	return root, s.dirs[root], dirusage.Relative(root, dir)
 }
 
 func (s *seeding) started(dir util.FullPath, depth int) {
-	root, totals, rel := s.of(dir)
+	root, dirs, rel := s.of(dir)
 	switch {
 	case root == "":
 	case rel == "":
-		s.totals[root] = map[string]*dirusage.Usage{"": {}}
-	case totals != nil && depthOf(rel) <= dirusage.MaxDepth:
-		totals[rel] = &dirusage.Usage{}
+		s.dirs[root] = map[string]*seedDir{"": {}}
+	case dirs != nil && depthOf(rel) <= dirusage.MaxDepth:
+		dirs[rel] = &seedDir{}
 	}
 }
 
 // change adds what changed in dir to each directory being walked or kept
-// above it. An entry of the container is a root: one that goes away during
-// the walk gets no record, since a store that drops a whole bucket logs no
-// event for what was in it; the next run seeds it if it comes back.
-func (s *seeding) change(dir util.FullPath, name string, from, to *dirusage.Usage) {
+// above it, and what of it expires to the nearest. An entry of the container
+// is a root: one that goes away during the walk gets no record, since a
+// store that drops a whole bucket logs no event for what was in it; the next
+// run seeds it if it comes back.
+func (s *seeding) change(dir util.FullPath, name string, from, to *dirusage.Value) {
 	if path := dir.Child(name); s.roots.IsRoot(path) {
 		if to == nil {
-			delete(s.totals, path)
+			delete(s.dirs, path)
 		}
 		return
 	}
-	_, totals, rel := s.of(dir)
-	if totals == nil {
+	_, dirs, rel := s.of(dir)
+	if dirs == nil {
 		return
 	}
 	var delta dirusage.Usage
 	if to != nil {
-		delta.Add(*to)
+		delta.Add(to.Usage)
 	}
 	if from != nil {
-		delta.Sub(*from)
+		delta.Sub(from.Usage)
 	}
+	var nearest *seedDir
 	for {
-		if usage := totals[rel]; usage != nil {
-			usage.Add(delta)
+		if d := dirs[rel]; d != nil {
+			d.usage.Add(delta)
+			if nearest == nil {
+				nearest = d
+			}
 		}
 		if rel == "" {
-			return
+			break
 		}
 		rel = parentRelative(rel)
 	}
+	if from != nil && from.Expires != 0 {
+		nearest.expire(from.Expires, from.Usage, -1)
+	}
+	if to != nil && to.Expires != 0 {
+		nearest.expire(to.Expires, to.Usage, 1)
+	}
 }
 
+// done drops a directory below its share, and hands what of it expires to
+// the nearest directory kept above.
 func (s *seeding) done(dir util.FullPath, depth int) {
-	_, totals, rel := s.of(dir)
-	if totals == nil || rel == "" {
+	_, dirs, rel := s.of(dir)
+	if dirs == nil || rel == "" {
 		return
 	}
-	if usage := totals[rel]; usage != nil && !holdsShare(*usage, *totals[""]) {
-		delete(totals, rel)
+	d := dirs[rel]
+	if d == nil || holdsShare(d.usage, dirs[""].usage) {
+		return
+	}
+	delete(dirs, rel)
+	for above := parentRelative(rel); ; above = parentRelative(above) {
+		if kept := dirs[above]; kept != nil {
+			for expires, usage := range d.expiring {
+				kept.expire(expires, usage, 1)
+			}
+			return
+		}
 	}
 }
 
 func (s *seeding) records(atNs int64) map[util.FullPath]*dirusage.Record {
-	records := make(map[util.FullPath]*dirusage.Record, len(s.totals))
-	for root, totals := range s.totals {
-		rootUsage := *totals[""]
-		dirs := map[string]dirusage.Usage{"": rootUsage}
-		for rel, usage := range totals {
-			if rel != "" && holdsShare(*usage, rootUsage) {
-				dirs[rel] = *usage
+	records := make(map[util.FullPath]*dirusage.Record, len(s.dirs))
+	for root, dirs := range s.dirs {
+		rootUsage := dirs[""].usage
+		record := &dirusage.Record{
+			Version:  dirusage.Version,
+			Root:     string(root),
+			TsNs:     atNs,
+			SeededNs: atNs,
+			Dirs:     map[string]dirusage.Usage{"": rootUsage},
+		}
+		for rel, d := range dirs {
+			if rel != "" && holdsShare(d.usage, rootUsage) {
+				record.Dirs[rel] = d.usage
 			}
 		}
-		records[root] = &dirusage.Record{Version: dirusage.Version, Root: string(root), TsNs: atNs, SeededNs: atNs, Dirs: dirs}
+		for rel, d := range dirs {
+			for expires, usage := range d.expiring {
+				expireAt(record, rel, dirusage.Value{Usage: usage, Expires: expires}, 1)
+			}
+		}
+		takeOffExpired(record, atNs)
+		records[root] = record
 	}
 	return records
 }

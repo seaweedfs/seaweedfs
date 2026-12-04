@@ -2,9 +2,11 @@ package dir_usage
 
 import (
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer/dirusage"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -187,5 +189,149 @@ func TestHoldsShare(t *testing.T) {
 	}
 	if !holdsShare(dirusage.Usage{Bytes: 1}, dirusage.Usage{Bytes: 1}) || holdsShare(dirusage.Usage{}, dirusage.Usage{}) {
 		t.Errorf("a non-empty directory of a tiny bucket holds its share; an empty one never does")
+	}
+}
+
+// testTTLFile is a file of size that a plain TTL takes out at expiresAt.
+func testTTLFile(name string, size uint64, expiresAt time.Time) *filer_pb.Entry {
+	entry := testFile(name, size)
+	entry.Attributes.Crtime = expiresAt.Add(-time.Hour).Unix()
+	entry.Attributes.TtlSec = int32(time.Hour / time.Second)
+	return entry
+}
+
+func hourAfter(t time.Time) int64 {
+	return (t.Unix() + 3599) / 3600 * 3600
+}
+
+func TestTrackerTakesOffWhatATTLExpiresAtTheEndOfItsStep(t *testing.T) {
+	start := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	expires := start.Add(90 * time.Minute)
+	record := testRecord("/buckets/b", start.UnixNano(), map[string]dirusage.Usage{"": {}, "a": {}})
+	tr := newTestTracker(record)
+	applyAll(t, tr,
+		testEvent(start.UnixNano()+1, "/buckets/b/a/deep", nil, testTTLFile("f", 10, expires), ""),
+		testEvent(start.UnixNano()+2, "/buckets/b/a", nil, testFile("g", 5), ""),
+	)
+	expectDirs(t, record, map[string]dirusage.Usage{
+		"":  {Bytes: 15, Chunks: 2, Files: 2},
+		"a": {Bytes: 15, Chunks: 2, Files: 2},
+	})
+	end := hourAfter(expires)
+	if got := record.Expiring[end]["a"]; got != (dirusage.Usage{Bytes: 10, Chunks: 1, Files: 1}) {
+		t.Errorf("waiting to expire at %d under a: %+v, all %+v", end, got, record.Expiring)
+	}
+	if takeOffExpired(record, end*int64(time.Second)-1) {
+		t.Errorf("took off before the end of its step")
+	}
+	if !takeOffExpired(record, end*int64(time.Second)) {
+		t.Errorf("took nothing off at the end of its step")
+	}
+	expectDirs(t, record, map[string]dirusage.Usage{
+		"":  {Bytes: 5, Chunks: 1, Files: 1},
+		"a": {Bytes: 5, Chunks: 1, Files: 1},
+	})
+	if len(record.Expiring) != 0 {
+		t.Errorf("still waiting: %+v", record.Expiring)
+	}
+}
+
+func TestTrackerWithdrawsAnEntryGoneBeforeItExpires(t *testing.T) {
+	start := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	file := testTTLFile("f", 10, start.Add(time.Hour))
+	longer := testTTLFile("f", 30, start.Add(5*time.Hour))
+	record := testRecord("/buckets/b", start.UnixNano(), map[string]dirusage.Usage{"": {}})
+	tr := newTestTracker(record)
+	applyAll(t, tr,
+		testEvent(start.UnixNano()+1, "/buckets/b", nil, file, ""),
+		// written again with a later expiry, then deleted
+		testEvent(start.UnixNano()+2, "/buckets/b", file, longer, ""),
+		testEvent(start.UnixNano()+3, "/buckets/b", longer, nil, ""),
+	)
+	expectDirs(t, record, map[string]dirusage.Usage{"": {}})
+	if len(record.Expiring) != 0 {
+		t.Errorf("still waiting: %+v", record.Expiring)
+	}
+}
+
+func TestTrackerTakesOffAnExpiredEntryOnce(t *testing.T) {
+	// the step f expired in ended before the record's position, so f was
+	// taken off then
+	start := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
+	expired := testTTLFile("f", 10, start.Add(-2*time.Hour))
+	record := testRecord("/buckets/b", start.UnixNano(), map[string]dirusage.Usage{"": {Bytes: 1, Files: 1, Chunks: 1}})
+	tr := newTestTracker(record)
+	applyAll(t, tr,
+		// an S3 delete or a listing removes the expired entry, with an event
+		testEvent(start.UnixNano()+1, "/buckets/b", expired, nil, ""),
+		// a write whose TTL had passed before it lands never shows
+		testEvent(start.UnixNano()+2, "/buckets/b", nil, testTTLFile("g", 7, start.Add(-time.Hour)), ""),
+	)
+	expectDirs(t, record, map[string]dirusage.Usage{"": {Bytes: 1, Files: 1, Chunks: 1}})
+}
+
+func TestTrackerExpiresS3ObjectsUnlessVersioned(t *testing.T) {
+	start := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	s3Object := func(name string, versioned bool) *filer_pb.Entry {
+		entry := testFile(name, 10)
+		entry.Attributes.Mtime = start.Unix()
+		entry.Attributes.TtlSec = int32(time.Hour / time.Second)
+		entry.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+		if versioned {
+			entry.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
+		}
+		return entry
+	}
+	if got, want := dirusage.Expires(s3Object("o", false)), hourAfter(start.Add(time.Hour)); got != want {
+		t.Errorf("S3 object comes off at %d, want %d", got, want)
+	}
+	if got := dirusage.Expires(s3Object("v", true)); got != 0 {
+		t.Errorf("a version of a versioned object comes off at %d", got)
+	}
+	if got := dirusage.Expires(testDir("d")); got != 0 {
+		t.Errorf("a directory comes off at %d", got)
+	}
+}
+
+func TestTrackerMovesWhatExpiresWithAMovedDirectory(t *testing.T) {
+	start := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	file := testTTLFile("f", 10, start.Add(time.Hour))
+	hour := hourAfter(start.Add(time.Hour))
+	record := testRecord("/buckets/b", start.UnixNano(), map[string]dirusage.Usage{
+		"":  {Bytes: 10, Files: 1, Chunks: 1, Dirs: 1},
+		"x": {Bytes: 10, Files: 1, Chunks: 1},
+	})
+	record.Expiring = map[int64]map[string]dirusage.Usage{hour: {"x": {Bytes: 10, Files: 1, Chunks: 1}}}
+	tr := newTestTracker(record)
+	applyAll(t, tr,
+		testEvent(start.UnixNano()+1, "/buckets/b", testDir("x"), testDir("y"), ""),
+		testEvent(start.UnixNano()+2, "/buckets/b/x", file, file, "/buckets/b/y"),
+	)
+	expectDirs(t, record, map[string]dirusage.Usage{
+		"":  {Bytes: 10, Files: 1, Chunks: 1, Dirs: 1},
+		"y": {Bytes: 10, Files: 1, Chunks: 1},
+	})
+	if got := record.Expiring[hour]; len(got) != 1 || got["y"] != (dirusage.Usage{Bytes: 10, Files: 1, Chunks: 1}) {
+		t.Errorf("waiting to expire: %+v", record.Expiring)
+	}
+}
+
+func TestTrackerDropsWhatExpiresUnderADeletedDirectory(t *testing.T) {
+	start := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	hour := hourAfter(start.Add(time.Hour))
+	record := testRecord("/buckets/b", start.UnixNano(), map[string]dirusage.Usage{
+		"":  {Bytes: 15, Files: 2, Chunks: 2, Dirs: 1},
+		"x": {Bytes: 10, Files: 1, Chunks: 1},
+	})
+	record.Expiring = map[int64]map[string]dirusage.Usage{hour: {
+		"x": {Bytes: 10, Files: 1, Chunks: 1},
+		"":  {Bytes: 5, Files: 1, Chunks: 1},
+	}}
+	tr := newTestTracker(record)
+	// deleted with nothing logged for what was in it
+	applyAll(t, tr, testEvent(start.UnixNano()+1, "/buckets/b", testDir("x"), nil, ""))
+	expectDirs(t, record, map[string]dirusage.Usage{"": {Bytes: 5, Files: 1, Chunks: 1}})
+	if got := record.Expiring[hour]; len(got) != 1 || got[""] != (dirusage.Usage{Bytes: 5, Files: 1, Chunks: 1}) {
+		t.Errorf("waiting to expire: %+v", record.Expiring)
 	}
 }
