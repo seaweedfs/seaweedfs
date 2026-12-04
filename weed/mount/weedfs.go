@@ -579,6 +579,15 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	if err := wfs.PrepareBackgroundTasks(); err != nil {
 		return err
 	}
+	if wfs.option.Takeover {
+		// The configuration was read before the predecessor paused. A change
+		// that it applied since does not come again with the subscription,
+		// which starts where the predecessor stopped: read it once more. On
+		// failure the one read before stays.
+		if err := wfs.loadFilerConf(); err != nil {
+			glog.Warningf("read the filer configuration again after the takeover, keeping the one read before it: %v", err)
+		}
+	}
 	wfs.metaFollowMu.Lock()
 	follower := wfs.metaFollower
 	wfs.metaFollowMu.Unlock()
