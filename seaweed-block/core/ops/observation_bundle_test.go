@@ -30,7 +30,7 @@ func TestObservationBundle_RendersNodeLossRecoveryStory(t *testing.T) {
 				{
 					ReplicaID:       "r1",
 					ServerID:        "node-loss-r1",
-					NodeName:        "m01",
+					NodeName:        "node-a",
 					Observed:        true,
 					Protocol:        "iscsi",
 					FrontendAddress: "192.168.1.181:3260",
@@ -42,7 +42,7 @@ func TestObservationBundle_RendersNodeLossRecoveryStory(t *testing.T) {
 				{
 					ReplicaID:              "r2",
 					ServerID:               "node-loss-r2",
-					NodeName:               "m02",
+					NodeName:               "node-b",
 					Observed:               true,
 					Protocol:               "iscsi",
 					FrontendAddress:        "192.168.1.184:3260",
@@ -64,7 +64,7 @@ func TestObservationBundle_RendersNodeLossRecoveryStory(t *testing.T) {
 				{
 					ReplicaID:              "r3",
 					ServerID:               "node-loss-r3",
-					NodeName:               "tp01",
+					NodeName:               "node-c",
 					Observed:               true,
 					Protocol:               "iscsi",
 					FrontendAddress:        "192.168.1.188:3260",
@@ -87,9 +87,9 @@ func TestObservationBundle_RendersNodeLossRecoveryStory(t *testing.T) {
 		"node_loss_recovery_summary_version=1",
 		"result=promoted",
 		"ack_profile=sync-quorum",
-		"before_primary=r1@m01",
-		"failed=r1@m01",
-		"promoted=r2@m02",
+		"before_primary=r1@node-a",
+		"failed=r1@node-a",
+		"promoted=r2@node-b",
 		"before_frontend=192.168.1.181:3260",
 		"after_frontend=192.168.1.184:3260",
 		"pod_recreate_used=true",
@@ -111,7 +111,7 @@ func TestObservationBundle_RendersNodeLossRecoveryStory(t *testing.T) {
 	text := RenderObservationExplainText(cluster)
 	for _, want := range []string{
 		"volume pvc-node-loss status=ok rf=3 ack=sync-quorum",
-		"primary r2 on m02 frontend=192.168.1.184:3260",
+		"primary r2 on node-b frontend=192.168.1.184:3260",
 		"CSI target changed 192.168.1.181:3260 -> 192.168.1.184:3260",
 		"old primary stale I/O success count is 0",
 		"timeline:",
@@ -133,7 +133,7 @@ func TestObservationBundle_RendersNodeLossRecoveryStory(t *testing.T) {
 func TestObservationBundle_RendersImagePullBlockedStoryWithoutInventory(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "demo", KubeSystemPodsDeploysArtifact), `NAME READY STATUS RESTARTS AGE IP NODE
-pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 m02
+pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 node-b
 deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:local`)
 
 	cluster, err := BuildObservationFromBundle(ObservationBundleOptions{Dir: dir, VolumeID: "pvc-blocked"})
@@ -144,7 +144,7 @@ deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:loca
 	for _, want := range []string{
 		"cluster status=blocked volumes=1 nodes=0",
 		"volume pvc-blocked status=blocked rf=3 reason=csi_node_image_pull_failed",
-		"waiting=ImagePullBackOff on node m02 image sw-block-csi:local",
+		"waiting=ImagePullBackOff on node node-b image sw-block-csi:local",
 		"next action: import sw-block-csi:local to the blocked node",
 	} {
 		if !strings.Contains(text, want) {
@@ -211,7 +211,7 @@ func TestObservationBundle_ReplaysReturnedReplicaProjection(t *testing.T) {
 		RequiredFrontierLSN:   52,
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:            "r1",
-			KubernetesNode:       "m01",
+			KubernetesNode:       "node-a",
 			Observed:             true,
 			Role:                 "replica",
 			ReplicationRole:      "ready",
@@ -222,7 +222,7 @@ func TestObservationBundle_ReplaysReturnedReplicaProjection(t *testing.T) {
 			SupportBundlePath:    "returned-replica-summary.txt",
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Observed:             true,
 			Role:                 "primary",
 			DurableFrontierKnown: true,
@@ -280,7 +280,7 @@ func TestObservationBundle_ReturnedReplicaProjectionIsVolumeScoped(t *testing.T)
 		RequiredFrontierLSN:   42,
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:            "a-r1",
-			KubernetesNode:       "m01",
+			KubernetesNode:       "node-a",
 			Observed:             true,
 			Role:                 "previous_primary",
 			ReplicationRole:      "replica_ready",
@@ -290,7 +290,7 @@ func TestObservationBundle_ReturnedReplicaProjectionIsVolumeScoped(t *testing.T)
 			StalePrimaryFenced:   true,
 		}, {
 			ReplicaID:            "a-r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Observed:             true,
 			Role:                 "primary",
 			Healthy:              true,
@@ -312,7 +312,7 @@ func TestObservationBundle_ReturnedReplicaProjectionIsVolumeScoped(t *testing.T)
 		EndpointVersion:   1,
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:            "b-r1",
-			KubernetesNode:       "tp01",
+			KubernetesNode:       "node-c",
 			Observed:             true,
 			Role:                 "primary",
 			Healthy:              true,
@@ -376,7 +376,7 @@ func TestObservationBundle_ManagedVolumeUsesPrimaryFailureArtifactHints(t *testi
 		PublishTarget:     "192.168.1.184:3261",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r2",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Role:           "primary",
 			Observed:       true,
 			FrontendAddr:   "192.168.1.184:3261",
@@ -421,7 +421,7 @@ func TestObservationBundle_D7PrefersNewestRestartClusterEvidence(t *testing.T) {
 		AckProfile:        "sync-quorum",
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "192.168.1.181:3260",
 		Epoch:             1,
 	}}
@@ -434,7 +434,7 @@ func TestObservationBundle_D7PrefersNewestRestartClusterEvidence(t *testing.T) {
 		AckProfile:        "sync-quorum",
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r2",
-		PrimaryNode:       "m02",
+		PrimaryNode:       "node-b",
 		PublishTarget:     "192.168.1.184:3260",
 		Epoch:             2,
 	}}
@@ -449,11 +449,11 @@ func TestObservationBundle_D7PrefersNewestRestartClusterEvidence(t *testing.T) {
 		t.Fatalf("volumes=%+v", out.Volumes)
 	}
 	volume := out.Volumes[0]
-	if volume.PrimaryReplica != "r2" || volume.PrimaryNode != "m02" || volume.PublishTarget != "192.168.1.184:3260" || volume.Epoch != 2 {
+	if volume.PrimaryReplica != "r2" || volume.PrimaryNode != "node-b" || volume.PublishTarget != "192.168.1.184:3260" || volume.Epoch != 2 {
 		t.Fatalf("expected post-restart evidence, got %+v", volume)
 	}
 	summary := RenderObservationReportSummary(out)
-	if !strings.Contains(summary, "primary=r2@m02 frontend=192.168.1.184:3260") {
+	if !strings.Contains(summary, "primary=r2@node-b frontend=192.168.1.184:3260") {
 		t.Fatalf("summary used stale primary:\n%s", summary)
 	}
 }
@@ -533,20 +533,20 @@ func TestObservationBundle_CarriesHostPrereqEvidenceIntoNodeStatus(t *testing.T)
 	dir := t.TempDir()
 	cluster := NewClusterEvidence(time.Date(2026, 6, 8, 13, 0, 0, 0, time.UTC))
 	cluster.Nodes = []NodeEvidence{{
-		NodeName:       "m02",
-		KubernetesNode: "m02",
+		NodeName:       "node-b",
+		KubernetesNode: "node-b",
 		Ready:          true,
 		Schedulable:    true,
 	}, {
-		NodeName:       "tp01",
-		KubernetesNode: "tp01",
+		NodeName:       "node-c",
+		KubernetesNode: "node-c",
 		Ready:          true,
 		Schedulable:    true,
 	}}
 	writeClusterEvidenceArtifact(t, filepath.Join(dir, "status", ClusterEvidenceArtifact), cluster)
 	mustWrite(t, filepath.Join(dir, "host", ObservationHostPrereqArtifact), strings.Join([]string{
-		"node=m02 iscsi_prereq=missing multipath_prereq=ok command_iscsiadm=missing",
-		"node=tp01 iscsi_prereq=ok multipath_prereq=missing command_multipath=missing",
+		"node=node-b iscsi_prereq=missing multipath_prereq=ok command_iscsiadm=missing",
+		"node=node-c iscsi_prereq=ok multipath_prereq=missing command_multipath=missing",
 	}, "\n"))
 
 	out, err := BuildObservationFromBundle(ObservationBundleOptions{Dir: dir})
@@ -559,16 +559,16 @@ func TestObservationBundle_CarriesHostPrereqEvidenceIntoNodeStatus(t *testing.T)
 	}
 	if snapshot.Cluster.Nodes[0].Status != ManagedVolumeStatusBlocked ||
 		snapshot.Cluster.Nodes[0].ReasonCode != ReasonISCSIPrereqMissing {
-		t.Fatalf("m02 node=%+v", snapshot.Cluster.Nodes[0])
+		t.Fatalf("node-b node=%+v", snapshot.Cluster.Nodes[0])
 	}
 	if snapshot.Cluster.Nodes[1].Status != ManagedVolumeStatusBlocked ||
 		snapshot.Cluster.Nodes[1].ReasonCode != ReasonMultipathPrereqMissing {
-		t.Fatalf("tp01 node=%+v", snapshot.Cluster.Nodes[1])
+		t.Fatalf("node-c node=%+v", snapshot.Cluster.Nodes[1])
 	}
 	summary := RenderObservationReportSummary(out)
 	for _, want := range []string{
-		"node=m02 k8s=m02 status=blocked reason=iscsi_prereq_missing",
-		"node=tp01 k8s=tp01 status=blocked reason=multipath_prereq_missing",
+		"node=node-b k8s=node-b status=blocked reason=iscsi_prereq_missing",
+		"node=node-c k8s=node-c status=blocked reason=multipath_prereq_missing",
 	} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("summary missing %q:\n%s", want, summary)
@@ -585,11 +585,11 @@ func TestObservationBundle_CarriesUnsupportedLoopbackAttachIntoManagedStatus(t *
 		ReplicationFactor: 1,
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "127.0.0.1:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "127.0.0.1:3260",
@@ -597,8 +597,8 @@ func TestObservationBundle_CarriesUnsupportedLoopbackAttachIntoManagedStatus(t *
 	}})
 	mustWrite(t, filepath.Join(dir, "demo", ObservationLoopbackAttachArtifact), strings.Join([]string{
 		"issue=unsupported_cross_node_loopback_attach",
-		"app_node=m02",
-		"blockvolume_node=m01",
+		"app_node=node-b",
+		"blockvolume_node=node-a",
 		"frontend=127.0.0.1:3260",
 		"volume_id=pvc-loopback",
 		"replica_id=r1",
@@ -655,7 +655,7 @@ func TestObservationBundle_CarriesUnsupportedLoopbackAttachIntoManagedStatus(t *
 
 	summary := RenderObservationReportSummary(cluster)
 	for _, want := range []string{
-		"volume=pvc-loopback status=blocked pvc=default/demo-pvc primary=r1@m01 frontend=127.0.0.1:3260",
+		"volume=pvc-loopback status=blocked pvc=default/demo-pvc primary=r1@node-a frontend=127.0.0.1:3260",
 		"managed_volume=pvc-loopback status=blocked reason=publish_target_loopback_cross_node",
 		"managed_volume_condition=Ready status=False reason=publish_target_loopback_cross_node severity=warning",
 		"managed_volume_action=safe_k8s.reinstall_external_iscsi mode=dry_run side_effect=safe_k8s executor=installer_or_operator decision=allowed",
@@ -695,11 +695,11 @@ func TestObservationBundle_DeleteSafetyBlocksWithResidue(t *testing.T) {
 		ReplicationFactor: 1,
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "192.168.1.181:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "192.168.1.181:3260",
@@ -780,11 +780,11 @@ func TestObservationBundle_DeleteSafetyUnknownWithoutCleanupEvidence(t *testing.
 		ReplicationFactor: 1,
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "192.168.1.181:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "192.168.1.181:3260",
@@ -843,11 +843,11 @@ func TestObservationBundle_DeleteSafetyUnknownWithStaleCleanupEvidence(t *testin
 		ReplicationFactor: 1,
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "192.168.1.181:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "192.168.1.181:3260",
@@ -912,11 +912,11 @@ func TestObservationBundle_DeleteSafetyReleasableWithCleanCleanupEvidence(t *tes
 		ReplicationFactor: 1,
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "192.168.1.181:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "192.168.1.181:3260",
@@ -973,7 +973,7 @@ func TestObservationBundle_LoopbackAttachTargetsNamedVolume(t *testing.T) {
 			PVCName:        "pvc-a",
 			Status:         ObservationStatusOK,
 			PrimaryReplica: "r1",
-			PrimaryNode:    "m01",
+			PrimaryNode:    "node-a",
 			PublishTarget:  "192.168.1.181:3260",
 		},
 		{
@@ -982,14 +982,14 @@ func TestObservationBundle_LoopbackAttachTargetsNamedVolume(t *testing.T) {
 			PVCName:        "pvc-b",
 			Status:         ObservationStatusOK,
 			PrimaryReplica: "r1",
-			PrimaryNode:    "m01",
+			PrimaryNode:    "node-a",
 			PublishTarget:  "127.0.0.1:3260",
 		},
 	})
 	mustWrite(t, filepath.Join(dir, "demo", ObservationLoopbackAttachArtifact), strings.Join([]string{
 		"issue=unsupported_cross_node_loopback_attach",
-		"app_node=m02",
-		"blockvolume_node=m01",
+		"app_node=node-b",
+		"blockvolume_node=node-a",
 		"frontend=127.0.0.1:3260",
 		"volume_id=pvc-b",
 		"replica_id=r1",
@@ -1023,11 +1023,11 @@ func TestManagedVolumeFactsFromEvidence_AllowsSameNodeLoopback(t *testing.T) {
 		PVCName:        "demo-pvc",
 		Status:         ObservationStatusOK,
 		PrimaryReplica: "r1",
-		PrimaryNode:    "m02",
+		PrimaryNode:    "node-b",
 		PublishTarget:  "127.0.0.1:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "127.0.0.1:3260",
@@ -1060,7 +1060,7 @@ func TestObservationBundle_D6ReplayGate_FirstVolumeBlockedAndRecovery(t *testing
 			name: "blocked-image-pull",
 			build: func(t *testing.T, dir string) {
 				mustWrite(t, filepath.Join(dir, "demo", KubeSystemPodsDeploysArtifact), `NAME READY STATUS RESTARTS AGE IP NODE
-pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 m02
+pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 node-b
 deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:local`)
 			},
 			wantStatus: ManagedVolumeStatusBlocked,
@@ -1088,7 +1088,7 @@ deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:loca
 					PublishTarget:     "192.168.1.184:3261",
 					Replicas: []ReplicaEvidence{{
 						ReplicaID:      "r2",
-						KubernetesNode: "m02",
+						KubernetesNode: "node-b",
 						Role:           "primary",
 						Observed:       true,
 						FrontendAddr:   "192.168.1.184:3261",
@@ -1182,7 +1182,7 @@ func TestObservationBundle_DashboardReplayGate_FirstVolumeBlockedAndRecovery(t *
 			name: "blocked-image-pull",
 			build: func(t *testing.T, dir string) {
 				mustWrite(t, filepath.Join(dir, "demo", KubeSystemPodsDeploysArtifact), `NAME READY STATUS RESTARTS AGE IP NODE
-pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 m02
+pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 node-b
 deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:local`)
 			},
 			wantHTML:   ReasonCSINodeImagePullFailed,
@@ -1212,7 +1212,7 @@ deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:loca
 					PublishTarget:     "192.168.1.184:3261",
 					Replicas: []ReplicaEvidence{{
 						ReplicaID:      "r2",
-						KubernetesNode: "m02",
+						KubernetesNode: "node-b",
 						Role:           "primary",
 						Observed:       true,
 						FrontendAddr:   "192.168.1.184:3261",
@@ -1347,7 +1347,7 @@ func writeStatusEndpointUnreachableInventory(t *testing.T, dir string) {
 			Replicas: []VolumeInventoryReplicaInput{{
 				ReplicaID:            "r1",
 				ServerID:             "node-r1",
-				NodeName:             "m01",
+				NodeName:             "node-a",
 				Protocol:             "iscsi",
 				FrontendAddress:      "192.168.1.181:3260",
 				StatusAddress:        "192.168.1.181:23260",

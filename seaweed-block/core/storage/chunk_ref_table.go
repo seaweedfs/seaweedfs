@@ -12,7 +12,7 @@ import (
 var errRefBeyondVolume = errors.New("storage: chunk reference beyond the volume")
 
 // refTable is the holder's copy of the references HEAD names, one entry a
-// chunk, in fixed width (r2.777): what the flat chunk map held, without a
+// chunk, in fixed width: what the flat chunk map held, without a
 // per-entry key string or map overhead. It sits behind a narrow interface
 // (Get, Set, Delete, FillSegment, Len) so that a paged form can replace it
 // without touching its readers.
@@ -37,7 +37,7 @@ type refTable struct {
 const prefixOther = ^uint16(0)
 
 // chunkRefs is the narrow interface the layer reads HEAD's references
-// through (r2.777): a paged form can replace refTable behind it without
+// through: a paged form can replace refTable behind it without
 // touching a reader. Get, Set and Delete are O(1); FillSegment is O(its
 // range); Len is O(1).
 type chunkRefs interface {

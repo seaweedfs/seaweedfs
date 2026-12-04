@@ -21,7 +21,7 @@ func TestMasterTimeline_RecordsPlacementVerified(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -42,7 +42,7 @@ func TestMasterTimeline_RecordsPromotionCandidateEvaluation(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("initial product tick: %v", err)
@@ -65,7 +65,7 @@ func TestMasterTimeline_RecordsPromotionCandidateEvaluation(t *testing.T) {
 			},
 		},
 	})
-	ingestRF3ObservationForServersWithReady(t, h, "pvc-a", "m01", "m02", "tp01",
+	ingestRF3ObservationForServersWithReady(t, h, "pvc-a", "node-a", "node-b", "node-c",
 		false, false,
 		true, true,
 		true, true)
@@ -91,7 +91,7 @@ func TestMasterTimeline_RecordsAuthorityPublishedAfterMint(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -114,7 +114,7 @@ func TestClusterEvidenceService_WatchClusterEventsCursor(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -164,7 +164,7 @@ func TestClusterEvidenceService_WatchClusterEventsStreamsNewEvents(t *testing.T)
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -198,7 +198,7 @@ func TestClusterEvidenceService_WatchClusterEventsStreamsNewEvents(t *testing.T)
 		EventType: "csi_reattach_observed",
 		Severity:  "info",
 		VolumeId:  "pvc-a",
-		NodeName:  "m02",
+		NodeName:  "node-b",
 		NewValue:  "10.0.0.2:3260",
 	}); err != nil {
 		t.Fatalf("report event: %v", err)

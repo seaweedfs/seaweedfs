@@ -174,7 +174,7 @@ func (h *Host) formatLevel() uint32 { return h.format.v.Load() }
 // formatEligible reports whether server may be GRANTED work (an authority
 // line published to it, and with it its lease) at the cluster's format
 // level: its own report says its binary reads that level; no report means
-// no grant (r2.875: NoStrand holds at grant). At level 0 every server is.
+// no grant (NoStrand holds at the grant). At level 0 every server is.
 func (h *Host) formatEligible(server string) bool {
 	level := h.formatLevel()
 	if level == 0 {
@@ -277,7 +277,7 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 
 // placementTooOld names why server may not be chosen as a placement target
 // (create, move, restore target, a failover candidate), or "" when it may:
-// only a KNOWN-old report refuses (r2.875). An unknown server is placeable,
+// only a KNOWN-old report refuses. An unknown server is placeable,
 // since with one process per volume and create-then-start a placement target
 // cannot have reported yet; the grant (formatTooOld) still needs its report.
 func (h *Host) placementTooOld(server string) string {

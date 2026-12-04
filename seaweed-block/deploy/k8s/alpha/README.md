@@ -13,7 +13,7 @@ It is intentionally small:
 - iSCSI mount into a pod
 - CSI `DeleteVolume` cleanup path exercised by the alpha smoke harness
 
-The verified lab path is M02 single-node k3s. Treat this as an alpha MVP for
+The verified lab path is a single-node k3s cluster. Treat this as an alpha MVP for
 evaluation and contributor onboarding, not production storage.
 
 ## Current Storage Path

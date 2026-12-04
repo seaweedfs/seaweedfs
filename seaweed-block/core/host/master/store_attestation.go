@@ -108,7 +108,7 @@ func loadStoreAttestations(dir string) (*storeAttestations, error) {
 // newClusterAtStart says a starting master holds no prior state in any of
 // its stores: no authority record reloaded or skipped, no attestation file,
 // and empty lifecycle stores. Only then does it start at the current format
-// level (r2.869, FormatGate Init); any existing state reads its own level
+// level (FormatGate Init); any existing state reads its own level
 // (an upgrade starts at 0; an empty authority store over an existing
 // inventory is not new).
 func newClusterAtStart(reloaded, skipped int, attestationAbsent, lifecycleEmpty bool) bool {
