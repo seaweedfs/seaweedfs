@@ -14,7 +14,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -115,7 +117,7 @@ func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClien
 			count++
 			startFrom = entry.Name
 			if entry.IsDirectory && string(entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey]) == "true" &&
-				len(entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]) > 0 {
+				stampsTTL(entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]) {
 				found.names[entry.Name] = true
 			}
 			return nil
@@ -127,6 +129,21 @@ func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClien
 			return found, nil
 		}
 	}
+}
+
+// stampsTTL reports whether a lifecycle configuration has a rule the fast
+// path stamps on writes: enabled, expiring after days, with no tag filter.
+func stampsTTL(lifecycleXML []byte) bool {
+	rules, err := lifecycle_xml.ParseCanonical(lifecycleXML)
+	if err != nil {
+		return false
+	}
+	for _, r := range rules {
+		if r != nil && r.Status == s3lifecycle.StatusEnabled && r.ExpirationDays > 0 && len(r.FilterTags) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // expires reports whether entry is left to the s3_lifecycle job. The filer
