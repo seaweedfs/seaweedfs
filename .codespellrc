@@ -22,6 +22,8 @@ ignore-regex = \b[a-z]+[A-Z]\w*\b|\b[A-Z][a-z]+[A-Z]\w*\b
 # sme: local variable for a *streamMutateError in mount tests
 # nin: AWS S3 Vectors "$nin" filter operator literal (API-defined, cannot rename)
 # aer: NVMe Asynchronous Event Request (spec term, seaweed-block NVMe/TCP target)
-ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer
+# aas: iSCSI ALUA Access State; dout: iSCSI Data-Out PDU (seaweed-block iSCSI target)
+# nd, readds, wonce, abd, delet, re-declare: identifiers and test fixture literals in seaweed-block
+ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer,aas,dout,nd,readds,wonce,abd,delet,re-declare
 # poligon: Yandex Disk API sandbox URL path (https://yandex.ru/dev/disk/poligon/)
 uri-ignore-words-list = poligon
