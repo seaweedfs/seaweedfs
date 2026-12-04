@@ -249,10 +249,10 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 	}
 
 	// a value present again here belongs to a concurrent recreate whose SAdd raced our SRem
-	exists, err := store.Client.Exists(ctx, string(path)).Result()
+	exists, err := store.existsOnMaster(ctx, string(path))
 	if err == nil && exists == 0 {
 		// empty sets self-delete, so a present child index holds children a recursive delete still needs to reach
-		children, childrenErr := store.Client.Exists(ctx, genDirectoryListKey(string(path))).Result()
+		children, childrenErr := store.existsOnMaster(ctx, genDirectoryListKey(string(path)))
 		if childrenErr == nil && children == 0 {
 			return true, nil
 		}
@@ -262,6 +262,13 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
 	}
 	return false, nil
+}
+
+// existsOnMaster runs EXISTS as a script, which always runs on the key's master:
+// with replica reads (useReadOnly, routeByLatency) a plain EXISTS can hit a lagging
+// replica and misread a live value as absent.
+func (store *UniversalRedisStore) existsOnMaster(ctx context.Context, key string) (int64, error) {
+	return store.Client.Eval(ctx, "return redis.call('EXISTS', KEYS[1])", []string{key}).Int64()
 }
 
 func genDirectoryListKey(dir string) (dirList string) {
