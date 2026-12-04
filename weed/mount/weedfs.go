@@ -244,6 +244,9 @@ type WFS struct {
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
 	asyncFlushWg sync.WaitGroup
+	// shuttingDown refuses changes an open handle would hold in memory once
+	// the shutdown flush has begun.
+	shuttingDown atomic.Bool
 
 	// metaFollowWg tracks the metadata subscription goroutine and
 	// metaFollowCancel ends it. Unmount closes the meta cache the follow writes
@@ -400,30 +403,35 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		//
 		// Use a timeout to avoid hanging on Ctrl-C if the filer is
 		// unreachable: writeback flushes retry until it answers.
-		// If the timeout expires, skip the write-cache removal so that
-		// still-running goroutines can finish reading swap files.
+		// If the timeout expires, keep the cache dirs, which by default
+		// hold the write cache, so that still-running goroutines can finish
+		// reading swap files, and leave the meta cache open: its
+		// invalidations wait for the handle locks those flushes hold.
+		// Open files are flushed first: their buffered writes would otherwise
+		// die with the process.
 		asyncDrained := true
-		if wfs.option.WritebackCache {
-			done := make(chan struct{})
-			go func() {
-				wfs.asyncFlushWg.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-				glog.V(0).Infof("all async flushes completed before shutdown")
-			case <-time.After(30 * time.Second):
-				glog.Warningf("timed out waiting for async flushes — swap files preserved for in-flight uploads")
-				asyncDrained = false
+		done := make(chan struct{})
+		go func() {
+			if !wfs.flushOpenFiles() {
+				glog.Warningf("some open files failed to flush before shutdown")
 			}
+			wfs.asyncFlushWg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			glog.V(0).Infof("all flushes completed before shutdown")
+		case <-time.After(30 * time.Second):
+			glog.Warningf("timed out waiting for flushes — swap files preserved for in-flight uploads")
+			asyncDrained = false
 		}
 		// End the metadata follow before closing the cache it writes into.
 		wfs.stopMetadataFollow()
-		wfs.metaCache.Shutdown()
 		if asyncDrained {
+			wfs.metaCache.Shutdown()
 			os.RemoveAll(option.getUniqueCacheDirForWrite())
+			os.RemoveAll(option.getUniqueCacheDirForRead())
 		}
-		os.RemoveAll(option.getUniqueCacheDirForRead())
 		if wfs.accessReporter != nil {
 			wfs.accessReporter.stop()
 		}

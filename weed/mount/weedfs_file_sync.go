@@ -190,8 +190,12 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		return fuse.OK
 	}
 
-	// Synchronous flush path (normal mode, fsync, or no dirty data)
-	fh.asyncFlushPending = false
+	// Synchronous flush path (normal mode, fsync, or no dirty data). Once the
+	// shutdown flush starts, a close's deferral stays, so the last release
+	// waits for the drain instead of tearing down pages still uploading.
+	if !wfs.shuttingDown.Load() {
+		fh.asyncFlushPending = false
+	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
 
 	// Check quota including uncommitted writes for real-time enforcement
