@@ -99,6 +99,7 @@ func TestMapCopyErrorMapsKMSAndSSECErrors(t *testing.T) {
 		{fmt.Errorf("copy chunk: %w", &kms.KMSError{Code: kms.ErrCodeKeyUnavailable}), s3err.ErrKMSDisabled},
 		{fmt.Errorf("copy chunk: %w", &kms.KMSError{Code: kms.ErrCodeKMSInternalFailure}), s3err.ErrInternalError},
 		{ErrSSECustomerKeyMissing, s3err.ErrSSECustomerKeyMissing},
+		{fmt.Errorf("failed to parse destination SSE-C headers: %w", ErrInvalidEncryptionKey), s3err.ErrInvalidEncryptionKey},
 		{fmt.Errorf("copy chunk: failed"), s3err.ErrInternalError},
 	} {
 		require.Equal(t, tt.want, s3a.mapCopyErrorToS3Error(tt.err), tt.err.Error())
