@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 	"math"
-	"math/rand"
 	"net"
 	"os"
 	"os/exec"
@@ -42,54 +42,13 @@ func testListenHost() string {
 	return "127.0.0.1"
 }
 
-// ephemeralPorts is the host's range for outgoing connections' source ports
-// (Linux ip_local_port_range; the Linux default when unreadable). A port in it
-// can be taken by any outgoing connection between the free check and weed's
-// bind, so a port pair never uses it.
-func ephemeralPorts() (int, int) {
-	lo, hi := 32768, 60999
-	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
-		var a, z int
-		if n, _ := fmt.Sscan(string(b), &a, &z); n == 2 && a > 0 && z >= a {
-			lo, hi = a, z
-		}
-	}
-	return lo, hi
-}
-
 func w4FreePortPair(t *testing.T, used map[int]bool) int {
 	t.Helper()
-	lo, hi := ephemeralPorts()
-	// A CI shard draws its HTTP ports from its own slice of weedPairRange;
-	// their gRPC ports (+10000) then never meet another shard's.
-	sLo, sHi := testPortSpan(weedPairRange(lo))
-	for i := 0; i < 200; i++ {
-		p := sLo + rand.Intn(sHi-sLo)
-		if used[p] || used[p+10000] {
-			continue
-		}
-		if (p >= lo && p <= hi) || (p+10000 >= lo && p+10000 <= hi) {
-			continue
-		}
-		if !claimHostPort(p) || !claimHostPort(p+10000) {
-			continue
-		}
-		ok := true
-		for _, q := range []int{p, p + 10000} {
-			l, err := net.Listen("tcp", fmt.Sprintf("%s:%d", testListenHost(), q))
-			if err != nil {
-				ok = false
-				break
-			}
-			l.Close()
-		}
-		if ok {
-			used[p], used[p+10000] = true, true
-			return p
-		}
+	p, ok := weedtest.FreeWeedPair(testListenHost(), used)
+	if !ok {
+		t.Fatal("no free port pair")
 	}
-	t.Fatal("no free port pair")
-	return 0
+	return p
 }
 
 func w4WaitTCP(t *testing.T, addr string, d time.Duration) {

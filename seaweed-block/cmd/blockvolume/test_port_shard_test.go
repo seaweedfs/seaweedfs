@@ -1,38 +1,9 @@
 package main_test
 
 import (
-	"os"
 	"strconv"
 	"testing"
 )
-
-// testPortSpan narrows a port range [lo, hi) to this test process's share
-// when several process-level test binaries run in parallel on one host
-// (CI shards): SWBLOCK_TEST_PORT_SHARD=k of SWBLOCK_TEST_PORT_SHARDS=n
-// (1 <= k <= n) gets the k-th of n equal slices, so two shards never draw
-// the same port. Unset or invalid, the whole range.
-func testPortSpan(lo, hi int) (int, int) {
-	n, errN := strconv.Atoi(os.Getenv("SWBLOCK_TEST_PORT_SHARDS"))
-	k, errK := strconv.Atoi(os.Getenv("SWBLOCK_TEST_PORT_SHARD"))
-	if errN != nil || errK != nil || n < 2 || k < 1 || k > n || hi-lo < n {
-		return lo, hi
-	}
-	w := (hi - lo) / n
-	return lo + (k-1)*w, lo + k*w
-}
-
-// weedPairRange is the range [20000, hi) of a weed server's HTTP port p,
-// whose gRPC port is p+10000, given the host's ephemeral range starting at
-// ephemeralLo: every gRPC port stays below the ephemeral range when that
-// leaves room, and every HTTP port stays below every gRPC port (hi <= 30000),
-// so slicing the HTTP range per shard keeps both kinds of port apart.
-func weedPairRange(ephemeralLo int) (int, int) {
-	hi := 30000
-	if ephemeralLo-10000 > 20000 && ephemeralLo-10000 < hi {
-		hi = ephemeralLo - 10000
-	}
-	return 20000, hi
-}
 
 func TestWeedPairSlicesNeverMeetAcrossShards(t *testing.T) {
 	t.Setenv("SWBLOCK_TEST_PORT_SHARDS", "4")
