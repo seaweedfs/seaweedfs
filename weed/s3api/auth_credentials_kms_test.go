@@ -73,6 +73,19 @@ func TestIdentitiesThatDontParseLeaveKMSAlone(t *testing.T) {
 	}
 }
 
+func TestKMSThatDoesntLoadFailsTheFileAfterItsIdentities(t *testing.T) {
+	resetKMS(t)
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{})
+
+	err := s3a.iam.loadS3ApiConfigurationFromFile(writeTempIamConfig(t, `{"kms": {"default_provider": "missing"}, "identities": [{"name": "a", "credentials": [{"accessKey": "AKIAKMSFAILED", "secretKey": "c2VjcmV0"}]}]}`))
+	if err == nil {
+		t.Fatal("a kms section that doesn't load was reported as loaded")
+	}
+	if _, _, found := s3a.iam.lookupByAccessKey("AKIAKMSFAILED"); !found {
+		t.Fatal("a kms section that doesn't load held back the identities")
+	}
+}
+
 func TestKMSConfigWithANumberOutOfRangeKeepsItOutOfTheError(t *testing.T) {
 	resetKMS(t)
 	iam := &IdentityAccessManagement{}
