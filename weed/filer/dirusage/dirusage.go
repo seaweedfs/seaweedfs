@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -23,7 +24,8 @@ const (
 	Dir = filer.DirectoryEtcSeaweedFS + "/dir_usage"
 	// Version is the version of the record format and of the rules that
 	// pick the directories; a record of another version is made again.
-	Version = 1
+	// Version 2 takes off what a TTL expires.
+	Version = 2
 	// MinSharePercent is the share of its bucket's bytes a directory holds
 	// at least to get a record of its own. Directories at one depth do not
 	// overlap, so a bucket has at most 100/MinSharePercent records per level.
@@ -71,6 +73,59 @@ func (u Usage) IsZero() bool {
 	return u == Usage{}
 }
 
+// Value is what an entry adds to the directories above it, and when a record
+// takes that off for its TTL.
+type Value struct {
+	Usage
+	// Expires is when a record takes the entry off, in unix seconds, 0 if
+	// never: see Expires.
+	Expires int64
+}
+
+// EntryValue is what entry adds to the directories above it, and until when.
+func EntryValue(entry *filer_pb.Entry) Value {
+	return Value{Usage: EntryUsage(entry), Expires: Expires(entry)}
+}
+
+// Expires is when a record takes entry off, in unix seconds: the end of the
+// step in which listings start leaving it out, or 0 if they never do. The
+// plain TTL removes the row without an event, so a record takes off by the
+// step what expired in it, and counts an expired entry for at most a step.
+func Expires(entry *filer_pb.Entry) int64 {
+	ttlSec := int64(entry.GetAttributes().GetTtlSec())
+	if entry == nil || entry.IsDirectory || ttlSec <= 0 {
+		return 0
+	}
+	expiresAt, ok := filer.FromPbEntry("/", entry).ExpiresAt()
+	if !ok {
+		return 0
+	}
+	step := expiryStep(ttlSec)
+	if t := expiresAt.Unix(); t > 0 {
+		return (t + step - 1) / step * step
+	}
+	// expired long ago
+	return step
+}
+
+// expiryStep is an hour, or for a TTL of 200 hours or more the largest power
+// of two hours up to 1% of it: a record counts an expired entry for at most
+// an hour or 1% of its TTL, and fewer than 200 steps fit in any TTL, so a
+// directory has about that many pending for each TTL in it at most.
+func expiryStep(ttlSec int64) int64 {
+	step := int64(time.Hour / time.Second)
+	for step*2 <= ttlSec/100 {
+		step *= 2
+	}
+	return step
+}
+
+// TakenOff reports whether a record at tsNs has taken off what comes off at
+// expires.
+func TakenOff(expires, tsNs int64) bool {
+	return expires != 0 && expires <= tsNs/int64(time.Second)
+}
+
 // Record is what the job keeps of one bucket, or of one directory directly
 // under / outside the buckets folder.
 type Record struct {
@@ -83,6 +138,10 @@ type Record struct {
 	// Dirs are the totals of Root, at "", and of each directory below it
 	// with a record of its own, by its path relative to Root.
 	Dirs map[string]Usage `json:"dirs"`
+	// Expiring is what Dirs count that a TTL takes out later, by when it
+	// comes off (unix seconds, see Expires) and then by the directory in Dirs
+	// nearest above it. What comes off by TsNs is taken off.
+	Expiring map[int64]map[string]Usage `json:"expiring,omitempty"`
 }
 
 // Relative is path relative to root, "" for root itself.
