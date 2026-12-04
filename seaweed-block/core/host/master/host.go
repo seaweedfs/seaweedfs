@@ -149,6 +149,7 @@ type Host struct {
 	log                 *log.Logger
 	gateNoteMu          sync.Mutex        // guards gateNoteLast
 	gateNoteLast        map[string]string // per kind, the last skip or drop a product-loop tick logged (noteGate)
+	gateReplaces        []gateReplace     // this tick's replace decisions, reported after the submit (reportReplaces)
 	primaryLossMu       sync.Mutex        // guards primaryLoss
 	primaryLoss         primaryLosses     // per volume, the recorded loss of the current primary (primary_loss.go)
 	boot                *bootstrap.DurableAuthorityBootstrap

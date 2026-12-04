@@ -32,6 +32,7 @@ type TopologyController struct {
 	unsupported      map[string]UnsupportedEvidence
 	convergenceStuck map[string]*ConvergenceStuckEvidence
 	bootGrace        map[string]*primaryBootGrace // volume/replica -> current incarnation's grace
+	outcome          map[string]string            // volume -> what the last intake did with it (LastOutcome); kept like bootGrace
 	now              func() time.Time
 }
 
@@ -44,8 +45,19 @@ func NewTopologyController(config TopologyControllerConfig, reader AuthorityBasi
 		unsupported:      make(map[string]UnsupportedEvidence),
 		convergenceStuck: make(map[string]*ConvergenceStuckEvidence),
 		bootGrace:        make(map[string]*primaryBootGrace),
+		outcome:          make(map[string]string),
 		now:              time.Now,
 	}
+}
+
+// LastOutcome says what the last snapshot intake that carried the volume
+// as supported did with it: the ask it enqueued, or why it enqueued none
+// ("" before any). The master logs it beside a promotion gate's replace
+// decision, so a decision the controller did not act on says why.
+func (c *TopologyController) LastOutcome(volumeID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.outcome[volumeID]
 }
 
 // SetNowForTest overrides the controller's clock source. Tests
@@ -163,6 +175,7 @@ func (c *TopologyController) SubmitObservedState(snap ClusterSnapshot, report Su
 		// stale unsupported record from a prior build is cleared,
 		// because pending is a transitional state, not a fault.
 		delete(c.unsupported, vid)
+		c.outcome[vid] = "no ask: supportability pending"
 	}
 	for vid, ev := range report.Unsupported {
 		c.clearDesiredLocked(vid)
@@ -180,6 +193,7 @@ func (c *TopologyController) SubmitObservedState(snap ClusterSnapshot, report Su
 			Basis:            AuthorityBasis{},
 			Reason:           joinReasons(ev.Reasons),
 		}
+		c.outcome[vid] = "no ask: unsupported: " + joinReasons(ev.Reasons)
 	}
 
 	// Process supported volumes via the existing decision path.
@@ -252,11 +266,13 @@ func (c *TopologyController) processSupportedVolumeLocked(
 	if vol.Authority.Assigned && !volumeIncludesReplica(vol, vol.Authority.ReplicaID) {
 		c.recordUnsupportedLocked(vol.VolumeID, snap, vol.Authority, "snapshot authority outside accepted topology: "+vol.Authority.ReplicaID)
 		c.clearDesiredLocked(vol.VolumeID)
+		c.outcome[vol.VolumeID] = "no ask: snapshot authority outside accepted topology"
 		return
 	}
 	if hasLine && !volumeIncludesReplica(vol, currentLine.ReplicaID) {
 		c.recordUnsupportedLocked(vol.VolumeID, snap, currentLine, "publisher authority on replica outside accepted topology: "+currentLine.ReplicaID)
 		c.clearDesiredLocked(vol.VolumeID)
+		c.outcome[vol.VolumeID] = "no ask: publisher authority outside accepted topology"
 		return
 	}
 
@@ -269,17 +285,20 @@ func (c *TopologyController) processSupportedVolumeLocked(
 	// Stale snapshot: do not emit from a stale basis, but keep any
 	// existing desired (publish-until-observed convergence record).
 	if !basisMatchesLine(vol.Authority, currentLine, hasLine) {
+		c.outcome[vol.VolumeID] = fmt.Sprintf("no ask: stale snapshot basis %s@%d, line %s@%d", vol.Authority.ReplicaID, vol.Authority.Epoch, currentLine.ReplicaID, currentLine.Epoch)
 		return
 	}
 	// Stale slot facts: likewise keep any existing desired and emit
 	// nothing from this snapshot.
 	if staleFacts {
+		c.outcome[vol.VolumeID] = "no ask: superseded slot facts"
 		return
 	}
 
 	ask, reason, emit := c.decideVolume(vol, serverIndex, currentLine, hasLine, currentLoad, projectedLoad)
 	if !emit {
 		c.clearDesiredLocked(vol.VolumeID)
+		c.outcome[vol.VolumeID] = "no ask: " + reason
 		return
 	}
 	// Same-ask dedupe: if the identical ask is already the current
@@ -287,6 +306,7 @@ func (c *TopologyController) processSupportedVolumeLocked(
 	// identical supported feeds would mint a new Reassign epoch
 	// each iteration — authority churn.
 	if prev, ok := c.desired[vol.VolumeID]; ok && sameAsk(prev.Ask, ask) {
+		c.outcome[vol.VolumeID] = fmt.Sprintf("already desired since %s: %s %s (%s)", prev.DesiredAt.UTC().Format(time.RFC3339Nano), ask.Intent, ask.ReplicaID, prev.Reason)
 		return
 	}
 
@@ -308,6 +328,7 @@ func (c *TopologyController) processSupportedVolumeLocked(
 	}
 	c.desired[vol.VolumeID] = desired
 	c.queue.enqueue(ask)
+	c.outcome[vol.VolumeID] = fmt.Sprintf("enqueued %s %s (%s)", ask.Intent, ask.ReplicaID, reason)
 	applyProjectedMove(projectedLoad, vol, currentLine, hasLine, ask)
 }
 
@@ -472,7 +493,7 @@ func (c *TopologyController) decideVolume(
 	if !hasLine {
 		cands := placeableCandidates(vol, serverIndex)
 		if len(cands) == 0 {
-			return AssignmentAsk{}, "", false
+			return AssignmentAsk{}, "no placeable candidate for the first line", false
 		}
 		best := choosePlacementCandidate(cands, projectedLoad)
 		return AssignmentAsk{
@@ -487,7 +508,7 @@ func (c *TopologyController) decideVolume(
 
 	current, ok := candidateByReplica(vol, currentLine.ReplicaID)
 	if !ok {
-		return AssignmentAsk{}, "", false
+		return AssignmentAsk{}, "the line's replica is not in the snapshot", false
 	}
 
 	if candidateAcceptable(current, serverIndex) {
@@ -500,7 +521,7 @@ func (c *TopologyController) decideVolume(
 			// current primary is alive, so it is a planned move: the same
 			// guard as a failback (the target in every acknowledgement set).
 			if target.PromotionEvidence.Kind != adapter.PrimaryKindPromotion || !target.PlannedMoveAllowed {
-				return AssignmentAsk{}, "", false
+				return AssignmentAsk{}, "the current primary is acceptable; rebalance target " + target.ReplicaID + " has no planned-move evidence", false
 			}
 			return AssignmentAsk{
 				VolumeID:    vol.VolumeID,
@@ -512,7 +533,7 @@ func (c *TopologyController) decideVolume(
 				Incarnation: target.Incarnation,
 			}, "rebalance", true
 		}
-		return AssignmentAsk{}, "", false
+		return AssignmentAsk{}, "the current primary is acceptable", false
 	}
 
 	// A restarted current primary that is placeable but not ready yet
@@ -522,9 +543,13 @@ func (c *TopologyController) decideVolume(
 		if !superseded && endpointStale(current, currentLine) {
 			return refreshAsk(vol.VolumeID, current, currentLine), "endpoint refresh (primary boot grace)", true
 		}
-		return AssignmentAsk{}, "", false
+		if superseded {
+			return AssignmentAsk{}, "the current primary holds its boot grace (by its newer recorded fact)", false
+		}
+		return AssignmentAsk{}, "the current primary holds its boot grace", false
 	}
 
+	why := "no acceptable candidate besides the current primary"
 	other := acceptableCandidatesExcept(vol, serverIndex, current.ReplicaID)
 	if len(other) > 0 {
 		best := chooseFailoverCandidate(other, projectedLoad)
@@ -541,6 +566,7 @@ func (c *TopologyController) decideVolume(
 				Incarnation: best.Incarnation,
 			}, "failover", true
 		}
+		why = "failover target " + best.ReplicaID + " has no promotion evidence"
 	}
 	// No promotion-ready peer exists. Keep the current authority endpoint fresh
 	// when the current replica is still reachable/eligible; this preserves
@@ -548,7 +574,7 @@ func (c *TopologyController) decideVolume(
 	if candidatePlaceable(current, serverIndex) && endpointStale(current, currentLine) {
 		return refreshAsk(vol.VolumeID, current, currentLine), "endpoint refresh", true
 	}
-	return AssignmentAsk{}, "", false
+	return AssignmentAsk{}, why, false
 }
 
 // endpointStale reports whether the current primary's line needs a new
