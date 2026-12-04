@@ -60,3 +60,12 @@ func failStop(t *testing.T, format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "FAIL-STOP %s: %s\n", t.Name(), fmt.Sprintf(format, args...))
 	os.Exit(3)
 }
+
+// InBoundedChildForTest gives external-package handoff tests the same
+// whole-lifetime bound, including setup, synchronous joins and cleanup.
+func InBoundedChildForTest(t *testing.T) bool { return inChild(t) }
+
+// RunBoundedChildForTest exercises failure controls through that same runner.
+func RunBoundedChildForTest(name string, bound time.Duration, env ...string) (string, error) {
+	return runBoundedChild(name, bound, env...)
+}

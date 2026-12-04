@@ -50,6 +50,10 @@ type LayoutRemote struct {
 
 	mu      sync.Mutex
 	session string
+	// snapshotOnlySession names a session used only to name the unchanged
+	// committed image. Losing its answer does not invalidate engine staging
+	// unless a payload was uploaded in it or the observed image changed.
+	snapshotOnlySession string
 	// visible is the HEAD generation the engine sees: it moves with this
 	// remote's commits and with writes of anyone else, never with this
 	// remote's own Begin, Abort or cleaning; ownGen is HEAD's generation
@@ -851,7 +855,7 @@ func (l *LayoutRemote) casHead(ctx context.Context, expected storage.ChunkHeadVe
 		// which also re-derives this session from HEAD (syncSessionLocked).
 		return 0, layoutRemoteErr(err)
 	}
-	l.session, l.lastCommit, l.uncommitted = "", got, false
+	l.session, l.snapshotOnlySession, l.lastCommit, l.uncommitted = "", "", got, false
 	if req.Snapshot != "" {
 		l.pending = nil // recorded; a name this commit was before stays pending
 	}
@@ -1187,6 +1191,9 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 			l.pending = nil
 			return err
 		}
+		if !l.uncommitted {
+			l.snapshotOnlySession = l.session
+		}
 		return layoutRemoteErr(err)
 	}
 	// The image is the one the engine already holds (same root and
@@ -1194,7 +1201,7 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	// On a volume never cut it is HEAD's first root (the empty image): seen
 	// takes it too, so a later write by anyone else that leaves this image
 	// in place does not move visible under the engine's base.
-	l.session, l.pending, l.lastCommit = "", nil, got
+	l.session, l.snapshotOnlySession, l.pending, l.lastCommit = "", "", nil, got
 	l.ownGen, l.seen = got.Gen, imageOf(got)
 	return nil
 }
@@ -1401,7 +1408,10 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 // actor ended, never leaves a stale session behind.
 func (l *LayoutRemote) syncSessionLocked(h layout.Head) {
 	if l.session != "" && h.Activity != (layout.Activity{Kind: layout.ActSnap, Session: l.session}) {
-		l.session, l.forceView = "", true
+		if l.snapshotOnlySession != l.session || l.uncommitted {
+			l.forceView = true
+		}
+		l.session, l.snapshotOnlySession = "", ""
 	}
 }
 
