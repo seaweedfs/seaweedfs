@@ -28,8 +28,7 @@ type IntervalList[T IntervalValue] struct {
 	head *Interval[T]
 	tail *Interval[T]
 	Lock sync.RWMutex
-	// changes counts edits, so a reader holding Lock.RLock can tell whether
-	// an interval it kept from an earlier walk is still in the list.
+	// changes counts edits, so a reader can tell a kept interval may be gone
 	changes uint64
 }
 

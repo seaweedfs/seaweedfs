@@ -41,13 +41,10 @@ type ChunkReadAt struct {
 	streamEnd     int64           // file offset that read stopped at
 	prefetchCount int             // Number of chunks to prefetch ahead during sequential reads
 	ctx           context.Context // Context used for cancellation during chunk read operations
-	// resumeAt is the chunk view where the last read ended, so a sequential
-	// read does not walk the views from the front again: with that walk,
-	// reading a file of n chunks took time proportional to n squared. It is
-	// valid only while chunkViews.changes equals resumeChanges. Both are set
-	// and read under chunkViews.Lock.RLock, during which changes is fixed;
-	// resumeAt is stored before resumeChanges and loaded after it, so a reader
-	// that sees the current count also sees a view kept under that count.
+	// resumeAt is the chunk view the last read ended in, valid while
+	// chunkViews.changes equals resumeChanges. Both are accessed under
+	// chunkViews.Lock.RLock; resumeAt is stored before resumeChanges and
+	// loaded after it.
 	resumeAt      atomic.Pointer[Interval[*ChunkView]]
 	resumeChanges atomic.Uint64
 }
