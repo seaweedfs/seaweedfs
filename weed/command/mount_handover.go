@@ -43,21 +43,6 @@ func handoverSupported(option *MountOptions) bool {
 // said ready; the running mount answers at once.
 const handoverGoTimeout = 60 * time.Second
 
-// handoverStopTimeoutEnv shortens the time the running mount waits for the
-// requests in flight to drain (default 10 s, a Go duration). It exists for
-// tests that block a request on purpose; it is not a supported setting.
-const handoverStopTimeoutEnv = "WEED_MOUNT_HANDOVER_STOP_TIMEOUT"
-
-func handoverStopTimeout() time.Duration {
-	if v := os.Getenv(handoverStopTimeoutEnv); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return d
-		}
-		glog.Warningf("ignoring %s=%q", handoverStopTimeoutEnv, v)
-	}
-	return 0
-}
-
 // listenMountSocket binds the local gRPC socket. With handover enabled the
 // listener does not unlink the socket file when it is closed: after a handover
 // the successor binds the same path, and only the cleanup func, which the

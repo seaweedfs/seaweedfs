@@ -54,7 +54,6 @@ func newMountSetup(c *cluster) *mountSetup {
 		handoverSock: filepath.Join(c.base, "local.handover.sock"),
 		localSock:    filepath.Join(c.base, "local.sock"),
 		cache:        filepath.Join(c.base, "cache"),
-		env:          []string{stopTimeoutEnv + "=3s"},
 	}
 }
 

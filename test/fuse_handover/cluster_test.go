@@ -21,11 +21,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/testutil"
 )
 
-// stopTimeoutEnv is the test hook of weed mount that shortens how long the
-// running mount waits for requests in flight to drain before it refuses a
-// handover.
-const stopTimeoutEnv = "WEED_MOUNT_HANDOVER_STOP_TIMEOUT"
-
 // weedProc is a weed process of the test, with its output in a log file.
 type weedProc struct {
 	name    string

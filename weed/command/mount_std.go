@@ -408,8 +408,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 
 	if handoverListener != nil {
 		service := seaweedFileSystem.NewHandoverService(server, handoverListener, mount.HandoverOptions{
-			MountDir:    handoverDir,
-			StopTimeout: handoverStopTimeout(),
+			MountDir: handoverDir,
 		})
 		handoverSvc.Store(service)
 		go service.Serve()
