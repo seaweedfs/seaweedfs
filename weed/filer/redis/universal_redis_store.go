@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -267,19 +268,15 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 		}
 	}
 
-	// Nothing else puts the member of a live entry back: retry, and report a
-	// restore that still fails rather than pass for a finished repair.
-	for wait := 10 * time.Millisecond; ; wait *= 4 {
-		err = store.Client.SAdd(ctx, dirListKey, fileName).Err()
-		if err == nil {
-			return false, nil
-		}
-		if wait > 160*time.Millisecond {
-			glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
-			return false, fmt.Errorf("restore %s in %s: %w", fileName, dirPath, err)
-		}
-		time.Sleep(wait)
+	// Nothing else puts the member of a live entry back, so a failed restore
+	// goes on in the background until redis takes it or the store closes.
+	restore := func() error { return store.Client.SAdd(ctx, dirListKey, fileName).Err() }
+	if err = restore(); err != nil {
+		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
+		go util.RetryUntil("restore "+string(path), restore, func(err error) bool { return !errors.Is(err, redis.ErrClosed) })
+		return false, fmt.Errorf("restore %s in %s: %w", fileName, dirPath, err)
 	}
+	return false, nil
 }
 
 // existsOnMaster runs EXISTS as a script, which always runs on the key's master:

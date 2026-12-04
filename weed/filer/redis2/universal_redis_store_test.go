@@ -611,31 +611,30 @@ func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook 
 }
 
 // The repair takes the member of an entry that is live again and has to put it
-// back, since nothing else does. A restore that fails once is retried, and one
-// that keeps failing is reported instead of passing for a finished repair.
-func TestRemoveOrphanedDirectoryListMemberRetriesAFailedRestore(t *testing.T) {
+// back, since nothing else does. A restore that fails is reported and goes on
+// until redis takes it.
+func TestRemoveOrphanedDirectoryListMemberRestoresOnceRedisRecovers(t *testing.T) {
 	store, dir := newTestStore(t, "")
 	ctx := context.Background()
 	insertTestEntry(t, store, dir.Child("recreated"), 0)
 	failing := &failingCommands{name: "zadd"}
 	store.Client.AddHook(failing)
 
-	failing.left.Store(1)
-	if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "recreated"); err != nil || removed {
-		t.Fatalf("repair = %v, %v, want the member put back", removed, err)
-	}
-	if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "recreated" {
-		t.Fatalf("directory index holds %v, want [recreated]", members)
-	}
-
-	failing.left.Store(100)
+	failing.left.Store(1 << 20)
 	if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "recreated"); err == nil || removed {
 		t.Fatalf("repair = %v, %v, want the failed restore reported", removed, err)
 	}
+	if members := indexMembers(t, store, dir); len(members) != 0 {
+		t.Fatalf("directory index holds %v while redis refuses the restore", members)
+	}
+
 	failing.left.Store(0)
-	// the member is out now; put it back for the cleanup that follows
-	if err := store.Client.ZAddNX(ctx, store.getKey(genDirectoryListKey(string(dir))), redis.Z{Score: 0, Member: "recreated"}).Err(); err != nil {
-		t.Fatalf("put the member back: %v", err)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if members := indexMembers(t, store, dir); len(members) == 1 && members[0] == "recreated" {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("directory index holds %v, want [recreated] once redis recovers", members)
+		}
 	}
 }
 
