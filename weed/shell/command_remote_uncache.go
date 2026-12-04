@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -93,7 +94,8 @@ func (c *commandRemoteUncache) Do(args []string, commandEnv *CommandEnv, writer 
 
 func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer io.Writer, dirToCache util.FullPath, fileFilter *FileFilter) error {
 
-	return recursivelyTraverseDirectory(commandEnv, dirToCache, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+	ctx := metadata.AppendToOutgoingContext(context.Background(), filer_pb.ListLocalOnlyHeaderKey, "true")
+	return recursivelyTraverseDirectory(ctx, commandEnv, dirToCache, func(dir util.FullPath, entry *filer_pb.Entry) bool {
 
 		if !mayHaveCachedToLocal(entry) {
 			return true // true means recursive traversal should continue

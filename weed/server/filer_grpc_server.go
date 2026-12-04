@@ -87,6 +87,10 @@ func (fs *FilerServer) listSnapshotTsNs(nowNs int64) int64 {
 func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) (err error) {
 
 	glog.V(4).Infof("ListEntries %v", req)
+	ctx := stream.Context()
+	if slices.Contains(metadata.ValueFromIncomingContext(ctx, filer_pb.ListLocalOnlyHeaderKey), "true") {
+		ctx = filer.WithoutRemoteDiscovery(ctx)
+	}
 
 	limit := int(req.Limit)
 	if limit == 0 {
@@ -109,7 +113,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	for limit > 0 {
 		// entries this page handed over, the hidden ones included
 		var seen int
-		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
+		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(ctx, util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
 			seen++
 			if scopeHideListEntry(stream.Context(), req.Directory, entry.Name()) {
 				return true, nil

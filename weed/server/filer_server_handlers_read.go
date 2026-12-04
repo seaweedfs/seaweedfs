@@ -91,6 +91,11 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 	ctx := r.Context()
 	path := r.URL.Path
 	isForDirectory := strings.HasSuffix(path, "/")
+	localListing := isForDirectory && r.URL.Query().Get("localOnly") == "true"
+	if localListing {
+		ctx = filer.WithoutRemoteDiscovery(ctx)
+		r = r.WithContext(ctx)
+	}
 	if isForDirectory && len(path) > 1 {
 		path = path[:len(path)-1]
 	}
@@ -113,6 +118,10 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if localListing && !entry.IsDirectory() {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
 	query := r.URL.Query()
 
 	if entry.IsDirectory() {

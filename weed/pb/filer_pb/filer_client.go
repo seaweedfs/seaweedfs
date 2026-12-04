@@ -67,6 +67,9 @@ func GetEntry(ctx context.Context, filerClient FilerClient, fullFilePath util.Fu
 // consumers would mistake for an entry.
 const ListSnapshotTsNsTrailerKey = "sw-list-snapshot-ts-ns"
 
+// ListLocalOnlyHeaderKey requests a ListEntries scan of locally known metadata.
+const ListLocalOnlyHeaderKey = "sw-list-local-only"
+
 // TraverseModeHeaderKey is gRPC metadata on a TraverseBfsMetadata stream. As
 // request metadata, TraverseModeSnapshot asks for the entries from one store
 // snapshot (any order, entry_ts_ns left 0) instead of a breadth-first walk; as

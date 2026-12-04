@@ -124,7 +124,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	// Step 2: Collect all local files (only if we need to delete local extra files)
 	localFiles := make(map[string]*filer_pb.Entry)
 	if deleteLocalExtra {
-		err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+		err = recursivelyTraverseDirectory(context.Background(), commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
 			if entry.RemoteEntry != nil { // only consider files that are part of remote mount
 				fullPath := string(dir.Child(entry.Name))
 				localFiles[fullPath] = entry
@@ -375,15 +375,15 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	})
 }
 
-func recursivelyTraverseDirectory(filerClient filer_pb.FilerClient, dirPath util.FullPath, visitEntry func(dir util.FullPath, entry *filer_pb.Entry) bool) (err error) {
+func recursivelyTraverseDirectory(ctx context.Context, filerClient filer_pb.FilerClient, dirPath util.FullPath, visitEntry func(dir util.FullPath, entry *filer_pb.Entry) bool) (err error) {
 
-	err = filer_pb.ReadDirAllEntries(context.Background(), filerClient, dirPath, "", func(entry *filer_pb.Entry, isLast bool) error {
+	err = filer_pb.ReadDirAllEntries(ctx, filerClient, dirPath, "", func(entry *filer_pb.Entry, isLast bool) error {
 		if entry.IsDirectory {
 			if !visitEntry(dirPath, entry) {
 				return nil
 			}
 			subDir := dirPath.Child(entry.Name)
-			if err := recursivelyTraverseDirectory(filerClient, subDir, visitEntry); err != nil {
+			if err := recursivelyTraverseDirectory(ctx, filerClient, subDir, visitEntry); err != nil {
 				return err
 			}
 		} else {

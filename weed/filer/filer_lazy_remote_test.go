@@ -1399,7 +1399,13 @@ func TestMaybeLazyListFromRemote_PopulatesStoreFromRemote(t *testing.T) {
 	store := newStubFilerStore()
 	f := newTestFiler(t, store, rs)
 
-	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	ctx := context.Background()
+	localEntries, _, err := f.ListDirectoryEntries(WithoutRemoteDiscovery(ctx), "/buckets/mybucket", "", false, 50, "", "", "")
+	require.NoError(t, err)
+	assert.Empty(t, localEntries)
+	assert.Zero(t, stub.listDirCalls)
+	_, _, err = f.ListDirectoryEntries(ctx, "/buckets/mybucket", "", false, 50, "", "", "")
+	require.NoError(t, err)
 	assert.Equal(t, 1, stub.listDirCalls)
 
 	// Check that the file was persisted

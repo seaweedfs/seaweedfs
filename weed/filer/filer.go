@@ -1188,10 +1188,15 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 	return entry, fromStore, err
 }
 
+// WithoutRemoteDiscovery limits metadata lookups and listings to entries already in the filer store.
+func WithoutRemoteDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lazyFetchContextKey{}, true)
+}
+
 // FindEntryWithoutRemoteFetch applies the usual expiry checks but leaves a
 // missing filer entry absent, even when its remote object still exists.
 func (f *Filer) FindEntryWithoutRemoteFetch(ctx context.Context, p util.FullPath) (*Entry, error) {
-	return f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), p)
+	return f.FindEntry(WithoutRemoteDiscovery(ctx), p)
 }
 
 // FindEntryForOverwrite also returns an expired S3 entry retained inside a
