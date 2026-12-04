@@ -2,7 +2,9 @@ package redis3
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
@@ -86,5 +88,55 @@ func TestItemListContainsName(t *testing.T) {
 			}
 			return err
 		})
+	}
+}
+
+// failingCommands fails the next commands of one name before they reach redis.
+type failingCommands struct {
+	name string
+	left atomic.Int32
+}
+
+func (h *failingCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *failingCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == h.name && h.left.Add(-1) >= 0 {
+			err := errors.New("connection reset by peer")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// Deleting the name a node is keyed by reads the node's next smallest name to
+// key it by. A failed read must not pass for an emptied node, which is dropped
+// with the names it still holds.
+func TestItemListDeleteKeepsANodeItFailedToRead(t *testing.T) {
+	store, dir := newTestStore(t)
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	for _, name := range []string{"a", "b"} {
+		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+	}
+
+	failing := &failingCommands{name: "zrangebylex"}
+	store.Client.AddHook(failing)
+	failing.left.Store(1)
+	data, err := store.Client.Get(context.Background(), key).Result()
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
+	}
+	nl := LoadItemList([]byte(data), key, store.Client, newSkipListElementStore(key, store.Client), 2)
+	node := nl.skipList.GetLargestNodeReference()
+	if err := nl.DeleteName("a"); err == nil {
+		t.Fatalf("DeleteName succeeded although reading the node failed")
+	}
+	if n, err := store.Client.ZCard(context.Background(), fmt.Sprintf("%s%dm", key, node.ElementPointer)).Result(); err != nil || n != 1 {
+		t.Fatalf("node holds %d names (err %v), want b kept", n, err)
 	}
 }
