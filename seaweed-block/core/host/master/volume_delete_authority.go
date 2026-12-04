@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
@@ -27,6 +29,13 @@ func (a *volumeDeleteAuthority) Reserve(ctx context.Context) error {
 	h := a.host
 	h.workspaceMu.Lock()
 	defer h.workspaceMu.Unlock()
+	return a.reserveLocked(ctx)
+}
+
+// reserveLocked keeps reservation and its answer classification in the same
+// workspace critical section. Callers must hold host.workspaceMu.
+func (a *volumeDeleteAuthority) reserveLocked(ctx context.Context) error {
+	h := a.host
 	if h.lifecycle == nil {
 		return errors.New("workspace delete: lifecycle store unavailable")
 	}
@@ -71,8 +80,16 @@ func (s *services) ReserveVolumeDeletion(ctx context.Context, req *control.MarkV
 	if req.GetVolumeId() == "" || req.GetToken() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and token are required")
 	}
-	if err := s.host.VolumeDeleteAuthority(req.GetVolumeId(), req.GetToken()).Reserve(ctx); err != nil {
+	s.host.workspaceMu.Lock()
+	defer s.host.workspaceMu.Unlock()
+	if err := s.host.VolumeDeleteAuthority(req.GetVolumeId(), req.GetToken()).reserveLocked(ctx); err != nil {
 		if errors.Is(err, authority.ErrWorkspaceDeleteRefused) {
+			line, ok := s.host.Publisher().VolumeAuthorityLine(req.GetVolumeId())
+			if ok && line.Assigned && s.host.stoppedCleanly(req.GetVolumeId(), line) {
+				// A verified clean stop has no serving holder to stop again.
+				// The unchanged reservation guard still waits out the lease.
+				return nil, deleteLeaseBarrierError(err)
+			}
 			return nil, status.Errorf(codes.FailedPrecondition, "reserve volume deletion: %v", err)
 		}
 		return nil, status.Errorf(codes.Unavailable, "reserve volume deletion: %v", err)
@@ -88,8 +105,25 @@ func (s *services) CheckVolumeNoLiveLease(ctx context.Context, req *control.Mark
 		return nil, status.Error(codes.InvalidArgument, "volume_id and token are required")
 	}
 	if err := s.host.VolumeDeleteAuthority(req.GetVolumeId(), req.GetToken()).NoLiveLease(ctx); err != nil {
-		return nil, workspaceError(err)
+		return nil, deleteLeaseBarrierError(err)
 	}
 	_, known := s.host.lifecycle.Volumes.GetVolume(req.GetVolumeId())
 	return &control.MarkVolumeDeletingResponse{Known: known, State: lifecycle.ReservationCommitted}, nil
+}
+
+// Project the deletion's dated lease barrier without forced-move advice. The
+// detail distinguishes a clean-stop Reserve refusal from a serving holder;
+// it changes only the answer, never admission or persistence.
+func deleteLeaseBarrierError(err error) error {
+	text := err.Error()
+	if _, rest, ok := strings.Cut(text, "workspace delete: live until "); ok {
+		if stamp, _, ok := strings.Cut(rest, ": "); ok {
+			if _, parseErr := time.Parse(time.RFC3339Nano, stamp); parseErr != nil {
+				return workspaceError(err)
+			}
+			text = "workspace delete: live until " + stamp + ": lease expiry plus clock-skew margin has not elapsed"
+			return leaseRefusal(text, control.WorkspaceLeaseRefusal_BARRIER, 0)
+		}
+	}
+	return workspaceError(err)
 }

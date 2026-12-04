@@ -90,23 +90,33 @@ func (m *masterAuthority) NoLiveLease(ctx context.Context) error {
 }
 
 // authorityErr projects Reserve refusals before a reservation is committed.
-// A dated live-holder refusal requires stopping the volume, not timed retry.
+// A serving holder requires stop first; only the master's verified clean-stop
+// barrier detail permits a timed retry before the reservation commits.
 // Anything else (unavailable, deadline, a lost response) leaves
 // the outcome unknown and a rerun decides.
 func authorityErr(err error) error {
-	// Reserve has not committed authority to delete. A live holder can renew
-	// its horizon indefinitely, so waiting alone is not the cure.
+	// A serving holder can renew its horizon indefinitely. A clean stop is
+	// distinguished by the master's typed detail, never by a dated message.
 	result := finalLeaseBarrierErr(err)
 	var refusal *chunkstore.CatalogError
-	if errors.As(result, &refusal) && refusal.Code == "not_admitted" && refusal.Retryable {
+	if errors.As(result, &refusal) && refusal.Code == "not_admitted" && refusal.Retryable && !deleteLeaseBarrierDetail(err) {
 		refusal.Retryable = false
 		refusal.Message = "stop the volume first"
 	}
 	return result
 }
 
-// finalLeaseBarrierErr is only for NoLiveLease after Reserve committed.
-// Grants are closed there, so the dated lease horizon can be waited out.
+func deleteLeaseBarrierDetail(err error) bool {
+	for _, detail := range status.Convert(err).Details() {
+		if r, ok := detail.(*control.WorkspaceLeaseRefusal); ok && r.Kind == control.WorkspaceLeaseRefusal_BARRIER {
+			return true
+		}
+	}
+	return false
+}
+
+// finalLeaseBarrierErr projects the dated deletion barrier. Reserve callers
+// additionally require the clean-stop detail before allowing timed retry.
 func finalLeaseBarrierErr(err error) error {
 	switch status.Code(err) {
 	case codes.OK:

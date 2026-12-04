@@ -1,6 +1,9 @@
 package master
 
 import (
+	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,5 +64,64 @@ func TestObservationReportsACleanlyStoppedVolumeStopped(t *testing.T) {
 	}
 	if v := observedVolume(t, h.ObservationSnapshot(time.Now().UTC()), "vs"); v.Status == ops.ObservationStatusStopped {
 		t.Fatalf("a volume moved to a new epoch still reads stopped: %+v", v)
+	}
+}
+
+// A committed deletion outranks the old clean-stop ACK even before the
+// background retirement reader has populated its disposable NoWork cache.
+func TestObservationDeletionOutranksStoppedAndRetiredTopology(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	h, c, ctx := reviewBindingHostBeforeStart(t, func(context.Context, string) (authority.WorkspaceHead, error) {
+		return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", Detached: true}, nil
+	}, func(h *Host) {
+		authority.WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, now.Load()) })(h.Publisher())
+	})
+	reviewLegacyBind(t, h, c, ctx, "vs")
+	p := h.Publisher()
+	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.BeginWorkspaceRevocation(ctx, "vs", "r1", 1); err != nil {
+		t.Fatal(err)
+	}
+	head := authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", Detached: true}
+	if err := p.AckWorkspaceRevocation(ctx, "vs", authority.WorkspaceRevokeAck{ReplicaID: "r1", Epoch: 1, HeadGen: 9, Holder: head.Holder}, head); err != nil {
+		t.Fatal(err)
+	}
+	if v := observedVolume(t, h.ObservationSnapshot(time.Now()), "vs"); v.Status != ops.ObservationStatusStopped {
+		t.Fatalf("fixture not stopped: %+v", v)
+	}
+	now.Add(int64(2 * time.Minute))
+	if err := h.VolumeDeleteAuthority("vs", "delete-vs").Reserve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, cached := range []string{"", "deleting", "deleted"} {
+		if cached != "" {
+			h.noWork.Store("vs", cached)
+		}
+		v := observedVolume(t, h.ObservationSnapshot(time.Now()), "vs")
+		if v.Status != ops.ObservationStatusDeleting || clusterStatus([]ops.VolumeEvidence{v}, nil) != ops.ObservationStatusOK {
+			t.Errorf("cache=%q: %+v; want informational deleting", cached, v)
+		}
+		for _, condition := range v.Conditions {
+			if strings.Contains(condition.Message, "attach") {
+				t.Errorf("delete recommends attach: %+v", condition)
+			}
+		}
+	}
+	// The static topology can outlive retirement; it must not resurrect the row.
+	h.topo.Volumes = append(h.topo.Volumes, authority.VolumeExpected{VolumeID: "vs"})
+	if err := h.Lifecycle().Placements.DeletePlacement("vs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Lifecycle().Volumes.DeleteVolume("vs"); err != nil {
+		t.Fatal(err)
+	}
+	h.noWork.Delete("vs")
+	for _, v := range h.ObservationSnapshot(time.Now()).Volumes {
+		if v.VolumeID == "vs" {
+			t.Fatalf("retired volume resurrected from topology: %+v", v)
+		}
 	}
 }

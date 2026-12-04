@@ -135,6 +135,13 @@ func (h *Host) observationVolumes(snapshot LifecycleSnapshot) []ops.VolumeEviden
 		ids[id] = struct{}{}
 	}
 	for _, v := range h.topo.Volumes {
+		// Retirement removes the volume record last. Static topology must
+		// not resurrect its row while the permanent tombstone remains.
+		_, recorded := records[v.VolumeID]
+		_, placed := placements[v.VolumeID]
+		if !recorded && !placed && h.lifecycle.Deletions.CommittedSnapshot(v.VolumeID) {
+			continue
+		}
 		ids[v.VolumeID] = struct{}{}
 	}
 
@@ -152,8 +159,10 @@ func (h *Host) observationVolumes(snapshot LifecycleSnapshot) []ops.VolumeEviden
 }
 
 func (h *Host) observationVolume(volumeID string, rec lifecycle.VolumeRecord, placement lifecycle.PlacementIntent) ops.VolumeEvidence {
-	if state, ok := h.noWork.Load(volumeID); ok {
-		return ops.VolumeEvidence{VolumeID: volumeID, Status: state.(string), Reason: "deletion_reserved", Conditions: []ops.ObservationCondition{{Type: "Deleting", Status: "true", Severity: "info", Reason: "deletion_reserved", Message: "delete admitted; no live lease or serving work remains"}}}
+	if h.lifecycle.Deletions.CommittedSnapshot(volumeID) {
+		// A committed delete closes grants permanently. Even before the
+		// paced HEAD reader catches up, the old stop ACK is no cure to attach.
+		return ops.VolumeEvidence{VolumeID: volumeID, Status: ops.ObservationStatusDeleting, Reason: "deletion_reserved", Conditions: []ops.ObservationCondition{{Type: "Deleting", Status: "true", Severity: "info", Reason: "deletion_reserved", Message: "delete committed; awaiting metadata retirement"}}}
 	}
 	rf := rec.Spec.ReplicationFactor
 	if rf == 0 {
