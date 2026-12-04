@@ -1520,8 +1520,16 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 			if kek := GetSSES3KeyManager().GetMasterKey(); len(kek) > 0 {
 				iamConfig.STS.SigningKey = kek
 				glog.V(1).Infof("Using SSE-S3 Master Key (KEK) for STS service")
+			} else if persistByDefault {
+				// 3. Zero-config: a key shared through the filer
+				key, err := loadOrCreateSTSSigningKey(filerAddressProvider())
+				if err != nil {
+					return nil, fmt.Errorf("no signing key found for STS service and none could be kept on the filer at %s/%s: %w", stsSigningKeyDir, stsSigningKeyName, err)
+				}
+				iamConfig.STS.SigningKey = key
+				glog.V(0).Infof("Using the STS signing key stored on the filer at %s/%s", stsSigningKeyDir, stsSigningKeyName)
 			} else {
-				// 3. Fail if no signing key is available
+				// 4. Fail if no signing key is available
 				// This ensures consistency across multiple S3 servers and secure operation
 				return nil, fmt.Errorf("no signing key found for STS service; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized")
 			}
