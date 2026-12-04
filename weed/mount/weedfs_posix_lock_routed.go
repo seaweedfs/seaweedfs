@@ -224,6 +224,8 @@ func (wfs *WFS) routedSetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status 
 	}
 	ctx, done := posixLockContext(cancel)
 	defer done()
+	wfs.routedLockWaiters.Add(1)
+	defer wfs.routedLockWaiters.Add(-1)
 	status := posixPollAcquire(cancel, func() (bool, error) {
 		resp, err := wfs.callPosixLock(ctx, key, filer_pb.PosixLockOp_TRY_LOCK, lk)
 		if err != nil {

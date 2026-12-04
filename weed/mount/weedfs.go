@@ -202,7 +202,14 @@ type WFS struct {
 	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
 	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
 	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
-	fhLocks           fhLockOwners       // non-flock lock owners per open fh, drained at release
+	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
+	routedLockWaiters atomic.Int64
+	// asyncCreates counts file creates being sent to the filer in the background.
+	asyncCreates atomic.Int64
+	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
+	// metadata subscription resumes from instead of the start time.
+	handoverMetaTsNs  int64
+	fhLocks           fhLockOwners // non-flock lock owners per open fh, drained at release
 	peerRegistrar     *PeerRegistrar
 	peerDirectory     *PeerDirectory
 	peerGrpcServer    *PeerGrpcServer
@@ -556,8 +563,7 @@ func (wfs *WFS) StartBackgroundTasks() error {
 		return err
 	}
 
-	startTime := time.Now()
-	wfs.followMetadataUpdates(startTime, follower)
+	wfs.followMetadataUpdates(wfs.metadataFollowStart(), follower)
 	go wfs.loopCheckQuota()
 	go wfs.loopFlushDirtyMetadata()
 	go wfs.loopEvictIdleDirCache()
@@ -571,6 +577,20 @@ func (wfs *WFS) StartBackgroundTasks() error {
 
 // followMetadataUpdates starts the subscription that keeps the meta cache
 // current, tracked so unmount can end it. See stopMetadataFollow.
+// metadataFollowStart is where the metadata subscription starts: now, or the
+// position a predecessor process handed over. It is also recorded as the
+// subscription's position, so a mount that hands over before its first event
+// passes on where it started rather than nothing: its successor would
+// otherwise start at its own start time and miss the events in between.
+func (wfs *WFS) metadataFollowStart() time.Time {
+	startTime := time.Now()
+	if wfs.handoverMetaTsNs > 0 {
+		startTime = time.Unix(0, wfs.handoverMetaTsNs)
+	}
+	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
+	return startTime
+}
+
 func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.MetadataFollower) {
 	ctx, cancel := context.WithCancel(context.Background())
 

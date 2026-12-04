@@ -1,0 +1,359 @@
+package mount
+
+import (
+	"fmt"
+	"slices"
+	"sync/atomic"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// How a FileHandle crosses a handover. Every field is one of: crosses
+// (exported, restored as is), rebuilt (derived again on import), or empty
+// (must hold nothing at export; the export is refused otherwise, and the
+// importer starts it empty). TestHandoverClassifiesEveryHandleField fails when
+// a field is added without a line here.
+//
+//	fh, fhs, counter            crosses: the kernel holds the fh ids, counter is the open count.
+//	inode                       crosses.
+//	entry                       crosses (filer_pb.Entry); the chunk group over it is rebuilt without
+//	                            any RPC, a manifest chunk is resolved lazily (chunkViewStale).
+//	baseEntry                   crosses: the filer state last acknowledged, merges judge events by it.
+//	entryVersionTsNs/Signature  crosses: events at or below it must not roll the entry back.
+//	savedDir, savedName         crosses: the path of a handle whose inode was forgotten.
+//	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
+//	isRenamed, nameTaken,
+//	linkRefresh
+//	contentType                 crosses: the mime the next flush stamps.
+//	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
+//	                            current base; empty of failed-flush folds and sent chunks.
+//	dirtyMetadata, dirtyContent, pendingAppend, pendingAppendOffset
+//	                            cross, but only an unlinked file's handle may carry them set: its
+//	                            flushes are skipped, so it stays dirty for good and its entry, with
+//	                            the chunk list its uploads built, exists only in the handle.
+//	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
+//	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
+//	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
+//	entryChunkGroup, chunkViewStale, reader
+//	                            rebuilt: read state.
+//	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
+//	                            which crosses on its own (set flags only).
+//	wfs, entryLock, remoteInstallMu, pageWrites, mirrorFile
+//	                            rebuilt: process-local; pageWrites only compares against itself.
+
+// handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
+// lock.
+func (fh *FileHandle) handoverBlocker() string {
+	name := fh.FullPath()
+	switch {
+	case fh.counter <= 0 || fh.asyncFlushPending:
+		return fmt.Sprintf("%s: close flush still deferred", name)
+	case fh.dlmLock != nil:
+		return fmt.Sprintf("%s: holds a distributed lock", name)
+	case fh.dirtyPages.HasPendingUploads():
+		return fmt.Sprintf("%s: dirty pages or uploads in flight", name)
+	case fh.isDeleted:
+		// Never published again; its dirty flags cross as they are.
+	case fh.unpublishedCreate():
+		return fmt.Sprintf("%s: unpublished create", name)
+	case fh.dirtyMetadata || fh.dirtyContent || fh.pendingAppend:
+		return fmt.Sprintf("%s: unflushed changes", name)
+	}
+	if m := fh.sinceBase.Load(); m != nil && m.base == fh.baseEntry.Load() {
+		if len(m.folds) > 0 || m.sent.size() > 0 {
+			return fmt.Sprintf("%s: a failed flush left state over its base", name)
+		}
+	}
+	return ""
+}
+
+func (s *sentChunks) size() int {
+	if s == nil {
+		return 0
+	}
+	s.Lock()
+	defer s.Unlock()
+	return len(s.ids)
+}
+
+// lockHandlesForHandover takes every open handle's flush lock without waiting
+// and checks each can cross. A lock that is held means an operation on the
+// handle is in flight (a delete, a rename, a flush, a write). The locks stay
+// held until release, so the handles cannot change while they are exported.
+func (wfs *WFS) lockHandlesForHandover() (handles []*FileHandle, release func(), blockers handoverBlockers) {
+	wfs.fhMap.RLock()
+	handles = make([]*FileHandle, 0, len(wfs.fhMap.inode2fh))
+	for _, fh := range wfs.fhMap.inode2fh {
+		handles = append(handles, fh)
+	}
+	openIds := 0
+	for _, fh := range handles {
+		openIds += len(fh.fhs)
+		for id := range fh.fhs {
+			if wfs.fhMap.fh2inode[id] != fh.inode {
+				blockers.add("file handle %d of inode %d is not registered", id, fh.inode)
+			}
+		}
+	}
+	if openIds != len(wfs.fhMap.fh2inode) {
+		blockers.add("%d registered file handle ids, %d open", len(wfs.fhMap.fh2inode), openIds)
+	}
+	wfs.fhMap.RUnlock()
+	slices.SortFunc(handles, func(a, b *FileHandle) int { return compareU64(uint64(a.fh), uint64(b.fh)) })
+
+	type held struct {
+		fh   FileHandleId
+		lock *util.ActiveLock
+	}
+	var locks []held
+	release = func() {
+		for _, h := range locks {
+			wfs.fhLockTable.ReleaseLock(h.fh, h.lock)
+		}
+	}
+	for _, fh := range handles {
+		lock, ok := wfs.fhLockTable.TryAcquireLock("handover", fh.fh, util.ExclusiveLock)
+		if !ok {
+			blockers.add("%s: busy, an operation on it is in flight", fh.FullPath())
+			continue
+		}
+		locks = append(locks, held{fh.fh, lock})
+		if why := fh.handoverBlocker(); why != "" {
+			blockers.add("%s", why)
+		}
+	}
+	return handles, release, blockers
+}
+
+func compareU64(a, b uint64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) error {
+	for _, fh := range handles {
+		rec := &hpb.FileHandle{
+			Fh:                  uint64(fh.fh),
+			Inode:               fh.inode,
+			Counter:             fh.counter,
+			VersionTsNs:         fh.entryVersionTsNs.Load(),
+			VersionSignature:    fh.entryVersionSignature.Load(),
+			SavedDir:            fh.savedDir,
+			SavedName:           fh.savedName,
+			IsDeleted:           fh.isDeleted,
+			DeleteEpoch:         fh.deleteEpoch,
+			IsRenamed:           fh.isRenamed,
+			NameTaken:           fh.nameTaken,
+			LinkRefresh:         fh.linkRefresh,
+			ContentType:         fh.contentType,
+			DirtyMetadata:       fh.dirtyMetadata,
+			DirtyContent:        fh.dirtyContent,
+			PendingAppend:       fh.pendingAppend,
+			PendingAppendOffset: fh.pendingAppendOffset,
+		}
+		for id, appendMode := range fh.fhs {
+			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
+		}
+		slices.SortFunc(rec.Opens, func(a, b *hpb.OpenFh) int { return compareU64(a.Fh, b.Fh) })
+		fh.entry.RLock()
+		if fh.entry.Entry != nil {
+			// The frame is marshalled below, still under the lock.
+			rec.Entry = fh.entry.Entry
+		}
+		base := fh.baseEntry.Load()
+		rec.Base = base
+		if m := fh.sinceBase.Load(); m != nil && m.base == base {
+			rec.Mark = &hpb.BaseMark{TruncatedTo: m.truncatedTo, Rewrote: m.rewrote}
+		}
+		err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_FileHandle{FileHandle: rec}})
+		fh.entry.RUnlock()
+		if err != nil {
+			return fmt.Errorf("export file handle %d (%s): %w", fh.fh, fh.FullPath(), err)
+		}
+	}
+	return nil
+}
+
+// captureDirHandles copies the directory handles, with the window of entries
+// each holds: the kernel's next READDIR continues inside it, and a handle
+// rebuilt empty would list again from the start and skip by position (the
+// fallback for a handle the process has never seen, not a faithful resume).
+// lastListedName is how far the store listing reached, ahead of what the
+// kernel has consumed, so it only makes sense together with the entries.
+func (wfs *WFS) captureDirHandles() (records []*hpb.DirHandle, blockers handoverBlockers) {
+	wfs.dhMap.Lock()
+	defer wfs.dhMap.Unlock()
+	for id, dh := range wfs.dhMap.dir2inode {
+		if !dh.TryLock() {
+			blockers.add("directory handle %d: a read is in flight", id)
+			continue
+		}
+		rec := &hpb.DirHandle{
+			Fh:                uint64(id),
+			EntryStreamOffset: dh.entryStreamOffset,
+			IsFinished:        dh.isFinished,
+			LastListedName:    dh.lastListedName,
+			SnapshotTsNs:      dh.snapshotTsNs,
+		}
+		for _, entry := range dh.entryStream {
+			dir, _ := entry.FullPath.DirAndName()
+			rec.Entries = append(rec.Entries, &hpb.StreamEntry{Dir: dir, Entry: entry.ToProtoEntry()})
+		}
+		dh.Unlock()
+		records = append(records, rec)
+	}
+	return records, blockers
+}
+
+func restoreDirHandles(records []*hpb.DirHandle) map[DirectoryHandleId]*DirectoryHandle {
+	handles := make(map[DirectoryHandleId]*DirectoryHandle, len(records))
+	for _, rec := range records {
+		dh := &DirectoryHandle{
+			isFinished:        rec.IsFinished,
+			entryStreamOffset: rec.EntryStreamOffset,
+			lastListedName:    rec.LastListedName,
+			snapshotTsNs:      rec.SnapshotTsNs,
+		}
+		for _, se := range rec.Entries {
+			dh.entryStream = append(dh.entryStream, filer.FromPbEntry(se.Dir, se.Entry))
+		}
+		handles[DirectoryHandleId(rec.Fh)] = dh
+	}
+	return handles
+}
+
+// exportContentErrors lists the inodes whose writeback refusal flag is set: it
+// outlives the handle, until the kernel forgets the inode.
+func (wfs *WFS) exportContentErrors() []*hpb.ContentError {
+	var records []*hpb.ContentError
+	wfs.writebackContentErrors.Range(func(key, value any) bool {
+		if value.(*atomic.Bool).Load() {
+			records = append(records, &hpb.ContentError{Inode: key.(uint64)})
+		}
+		return true
+	})
+	return records
+}
+
+// checkHandoverHandles refuses records that would leave the handle maps
+// inconsistent, before any state is replaced.
+func checkHandoverHandles(imp *handoverImport) error {
+	byInode := make(map[uint64]bool, len(imp.fileHandles))
+	ids := make(map[uint64]bool)
+	for _, rec := range imp.fileHandles {
+		if byInode[rec.Inode] {
+			return fmt.Errorf("two file handles for inode %d", rec.Inode)
+		}
+		byInode[rec.Inode] = true
+		if len(rec.Opens) == 0 || int64(len(rec.Opens)) != rec.Counter {
+			return fmt.Errorf("file handle %d of inode %d: %d opens, counter %d", rec.Fh, rec.Inode, len(rec.Opens), rec.Counter)
+		}
+		own := false
+		for _, o := range rec.Opens {
+			if ids[o.Fh] {
+				return fmt.Errorf("file handle id %d appears twice", o.Fh)
+			}
+			ids[o.Fh] = true
+			own = own || o.Fh == rec.Fh
+		}
+		if !own {
+			return fmt.Errorf("file handle %d of inode %d is not among its opens", rec.Fh, rec.Inode)
+		}
+	}
+	return nil
+}
+
+func (wfs *WFS) importContentErrors(records []*hpb.ContentError) {
+	if !wfs.option.WritebackCache {
+		return
+	}
+	for _, rec := range records {
+		state, _ := wfs.writebackContentErrors.LoadOrStore(rec.Inode, new(atomic.Bool))
+		state.(*atomic.Bool).Store(true)
+	}
+}
+
+// installFileHandles builds the handles of the records and enters them in the
+// maps. Their entries are bound to the inode table, which must be installed.
+func (wfs *WFS) installFileHandles(records []*hpb.FileHandle) {
+	restored := make([]*FileHandle, 0, len(records))
+	for _, rec := range records {
+		restored = append(restored, wfs.restoreFileHandle(rec))
+	}
+	wfs.fhMap.Lock()
+	defer wfs.fhMap.Unlock()
+	for _, fh := range restored {
+		wfs.fhMap.inode2fh[fh.inode] = fh
+		for id := range fh.fhs {
+			wfs.fhMap.fh2inode[id] = fh.inode
+		}
+	}
+}
+
+// restoreFileHandle builds the handle a record describes, as AcquireFileHandle
+// built it at open. It is not yet in the maps, and makes no RPC.
+func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
+	fh := newFileHandle(wfs, FileHandleId(rec.Fh), rec.Inode, nil)
+	fh.counter = rec.Counter
+	fh.fhs = make(map[FileHandleId]bool, len(rec.Opens))
+	for _, o := range rec.Opens {
+		fh.fhs[FileHandleId(o.Fh)] = o.Append
+	}
+	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
+	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch
+	fh.isRenamed, fh.nameTaken = rec.IsRenamed, rec.NameTaken
+	fh.linkRefresh = rec.LinkRefresh
+	fh.contentType = rec.ContentType
+	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent
+	fh.pendingAppend, fh.pendingAppendOffset = rec.PendingAppend, rec.PendingAppendOffset
+	fh.entryVersionTsNs.Store(rec.VersionTsNs)
+	fh.entryVersionSignature.Store(rec.VersionSignature)
+	if wfs.option.WritebackCache {
+		wfs.inodeToPath.RLock()
+		state, found := wfs.writebackContentErrors.Load(rec.Inode)
+		if !found {
+			state, _ = wfs.writebackContentErrors.LoadOrStore(rec.Inode, new(atomic.Bool))
+		}
+		wfs.inodeToPath.RUnlock()
+		fh.writebackContentError = state.(*atomic.Bool)
+	}
+	if rec.Base != nil {
+		fh.baseEntry.Store(rec.Base)
+	}
+	if rec.Mark != nil {
+		fh.sinceBase.Store(&baseMark{base: rec.Base, truncatedTo: rec.Mark.TruncatedTo, rewrote: rec.Mark.Rewrote})
+	}
+	if rec.Entry != nil {
+		if rec.Entry.Attributes == nil {
+			rec.Entry.Attributes = &filer_pb.FuseAttributes{}
+		}
+		fh.restoreEntry(rec.Entry)
+	}
+	return fh
+}
+
+// restoreEntry installs an entry and the read view over it without a remote
+// call. A manifest chunk is resolved from a volume server, so a handle that
+// has one starts with the view of its plain chunks and marked stale: its first
+// read or lseek resolves the rest (refreshChunkView), as after a failed
+// resolution.
+func (fh *FileHandle) restoreEntry(entry *filer_pb.Entry) {
+	fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
+	plain := make([]*filer_pb.FileChunk, 0, len(entry.Chunks))
+	for _, c := range entry.Chunks {
+		if !c.IsChunkManifest {
+			plain = append(plain, c)
+		}
+	}
+	fh.entryChunkGroup, _ = filer.NewChunkGroup(fh.wfs.LookupFn(), fh.wfs.chunkCache, plain, fh.wfs.option.ConcurrentReaders, fh.wfs.CacheInvalidator(), fh.wfs.manifestCache, fh.wfs.readerCacheBudget)
+	fh.chunkViewStale.Store(len(plain) != len(entry.Chunks))
+	fh.entry.SetEntry(entry)
+}

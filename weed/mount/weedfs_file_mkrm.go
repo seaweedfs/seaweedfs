@@ -611,7 +611,9 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	requestEntry := proto.Clone(entry).(*filer_pb.Entry)
 	dir := string(dirFullPath)
 	entryPath := dirFullPath.Child(entry.Name)
+	wfs.asyncCreates.Add(1)
 	go func() {
+		defer wfs.asyncCreates.Add(-1)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
 		request := &filer_pb.CreateEntryRequest{
 			Directory:                dir,

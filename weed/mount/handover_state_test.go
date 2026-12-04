@@ -1,0 +1,774 @@
+//go:build !windows
+
+package mount
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// newHandoverWFS builds a WFS without FUSE that has every table a handover
+// touches, in writeback mode so the per-inode refusal flags are bound.
+func newHandoverWFS(t *testing.T) *WFS {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.WritebackCache = true
+	wfs.option.FilerMountRootPath = "/"
+	wfs.dhMap = NewDirectoryHandleToInode()
+	wfs.posixLocks = NewPosixLockTable()
+	wfs.posixHint = newPosixLockHint()
+	wfs.posixOwn = posixlock.NewManager()
+	wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
+	wfs.atimeMap = make(map[uint64]time.Time)
+	wfs.dirMtimeMap = make(map[uint64]time.Time)
+	wfs.inodeToPath.RetainForgotten(8)
+	return wfs
+}
+
+func exportToBytes(t *testing.T, wfs *WFS) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := wfs.ExportHandoverState(&buf); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func testEntry(name string, inode uint64) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name: name,
+		Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0o644, FileSize: 10, Inode: inode, Mtime: 5, Uid: 1000, Gid: 1000,
+		},
+		Chunks: []*filer_pb.FileChunk{
+			{FileId: "3,0102", Offset: 0, Size: 5},
+			{FileId: "3,0203", Offset: 5, Size: 5, IsChunkManifest: true},
+		},
+		Extended: map[string][]byte{"k": []byte("v")},
+	}
+}
+
+// handoverFixture is the state the round trip carries.
+type handoverFixture struct {
+	dir, file, linked, removed, forgotten, unlinked uint64
+	openA, openB                                    FileHandleId
+	dirHandle                                       DirectoryHandleId
+}
+
+func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
+	t.Helper()
+	var fx handoverFixture
+	now := time.Now().Unix()
+	it := wfs.inodeToPath
+
+	fx.dir = it.Lookup("/a", now, true, false, 0, true)
+	it.SetSubdirCount("/a", 3)
+	fx.file = it.Lookup("/a/f1", now, false, false, 0, true)
+	it.Lookup("/a/f1", now, false, false, 0, true) // nlookup 2
+	// A hard link: the same inode under a second name.
+	if got := it.Lookup("/a/f1.link", now, false, true, fx.file, true); got != fx.file {
+		t.Fatalf("hard link inode %d, want %d", got, fx.file)
+	}
+	fx.removed = it.Lookup("/a/gone", now, false, false, 0, true)
+	it.RemovePath("/a/gone", nil) // the kernel still holds it, with no name
+	fx.forgotten = it.Lookup("/a/g", now, false, false, 0, true)
+	it.Forget(fx.forgotten, 1, nil, nil)
+	fx.unlinked = it.Lookup("/a/tmp", now, false, false, 0, true)
+
+	// A file opened twice, the second open O_APPEND, with state that changes
+	// what later operations do.
+	fhA, openA, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.file, testEntry("f1", fx.file), 111, 5, false)
+	fhA.RememberPath("/a/f1")
+	_, openB, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.file, nil, 0, 0, true)
+	fx.openA, fx.openB = openA, openB
+	fhA.contentType = "text/x-test"
+	fhA.isRenamed = true
+	fhA.nameTaken = true
+	fhA.linkRefresh = []byte("link-id")
+	fhA.deleteEpoch = 3
+	fhA.noteTruncate(7)
+
+	// An unlinked file still open: dirty for good, its entry only in the handle.
+	fhU, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.unlinked, testEntry("tmp", fx.unlinked), 222, 6, false)
+	fhU.RememberPath("/a/tmp")
+	fhU.isDeleted, fhU.deleteEpoch = true, 1
+	fhU.dirtyMetadata, fhU.dirtyContent = true, true
+	fhU.pendingAppend, fhU.pendingAppendOffset = true, 9
+	state, _ := wfs.writebackContentErrors.Load(fx.unlinked)
+	state.(*atomic.Bool).Store(true)
+
+	// A directory handle mid-listing.
+	var dh *DirectoryHandle
+	fx.dirHandle, dh = wfs.AcquireDirectoryHandle()
+	dh.entryStreamOffset = 12
+	dh.lastListedName = "x2"
+	dh.snapshotTsNs = 4444
+	dh.isFinished = true
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("x%d", i)
+		dh.entryStream = append(dh.entryStream, &filer.Entry{
+			FullPath: util.FullPath("/a").Child(name),
+			Attr:     filer.Attr{Mode: 0o644, Inode: uint64(100 + i), FileSize: uint64(i), Mtime: time.Unix(5, 0), Crtime: time.Unix(4, 0)},
+		})
+	}
+
+	// Locks.
+	if s := wfs.posixLocks.SetLk(fx.file, lockRange{Start: 0, End: 99, Typ: f_WRLCK, Owner: 9, Pid: 3}); s != fuse.OK {
+		t.Fatalf("SetLk: %v", s)
+	}
+	if s := wfs.posixLocks.SetLk(fx.file, lockRange{Start: 0, End: ^uint64(0), Typ: f_RDLCK, Owner: 11, Pid: 4, IsFlock: true}); s != fuse.OK {
+		t.Fatalf("flock: %v", s)
+	}
+	wfs.fhLocks.add(uint64(openA), 9)
+	wfs.fhLocks.add(uint64(openB), 12)
+	wfs.posixHint.add(fx.file, 9)
+	wfs.posixSid = 777
+	wfs.signature = 4242
+	wfs.posixOwn.Track("s3.fuse.lock:/a/f1", posixlock.Range{Start: 5, End: 8, Type: 1, Sid: 777, Owner: 9, Pid: 3})
+
+	// Overlays.
+	wfs.setAtime(fx.file, time.Unix(1700000000, 123))
+	wfs.setDirMtime(fx.dir, time.Unix(1700000001, 456))
+	wfs.rememberRemovedDir(fx.removed, &filer_pb.Entry{Name: "rd", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0o755}})
+	wfs.metaCache.NoteSubscribedTsNs(98765)
+	return fx
+}
+
+func sortedPaths(ps []util.FullPath) []string {
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		out[i] = string(p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func requireSameInodeTables(t *testing.T, src, dst *InodeToPath) {
+	t.Helper()
+	src.RLock()
+	defer src.RUnlock()
+	dst.RLock()
+	defer dst.RUnlock()
+	if len(src.inode2path) != len(dst.inode2path) {
+		t.Fatalf("inode2path: %d entries, want %d", len(dst.inode2path), len(src.inode2path))
+	}
+	for inode, want := range src.inode2path {
+		got := dst.inode2path[inode]
+		if got == nil {
+			t.Fatalf("inode %d missing", inode)
+		}
+		if got.nlookup != want.nlookup || !slices.Equal(sortedPaths(got.appendPaths(nil)), sortedPaths(want.appendPaths(nil))) || got.path != want.path {
+			t.Fatalf("inode %d: got %+v, want %+v", inode, got, want)
+		}
+	}
+	if !reflect.DeepEqual(src.path2inode, dst.path2inode) {
+		t.Fatalf("path2inode differs:\n got %v\nwant %v", dst.path2inode, src.path2inode)
+	}
+	if len(src.dirStates) != len(dst.dirStates) {
+		t.Fatalf("dirStates: %d, want %d", len(dst.dirStates), len(src.dirStates))
+	}
+	for inode, want := range src.dirStates {
+		got := dst.dirStates[inode]
+		if got == nil || got.path != want.path || got.subdirCount != want.subdirCount {
+			t.Fatalf("dirState %d: got %+v, want %+v", inode, got, want)
+		}
+		if got.isChildrenCached {
+			t.Fatalf("dirState %d: children-cached flag crossed", inode)
+		}
+	}
+	if len(src.dirPaths) != len(dst.dirPaths) {
+		t.Fatalf("dirPaths: %d, want %d", len(dst.dirPaths), len(src.dirPaths))
+	}
+	if !slices.Equal(src.forgotten.Keys(), dst.forgotten.Keys()) {
+		t.Fatalf("forgotten: %v, want %v", dst.forgotten.Keys(), src.forgotten.Keys())
+	}
+	for _, inode := range src.forgotten.Keys() {
+		a, _ := src.forgotten.Peek(inode)
+		b, _ := dst.forgotten.Peek(inode)
+		if a != b || dst.forgottenInodes[b] != inode {
+			t.Fatalf("forgotten %d: %q, want %q", inode, b, a)
+		}
+	}
+}
+
+func requireSameFileHandles(t *testing.T, src, dst *WFS) {
+	t.Helper()
+	if len(src.fhMap.inode2fh) != len(dst.fhMap.inode2fh) || !reflect.DeepEqual(src.fhMap.fh2inode, dst.fhMap.fh2inode) {
+		t.Fatalf("handle maps differ: %v / %v", dst.fhMap.fh2inode, src.fhMap.fh2inode)
+	}
+	for inode, want := range src.fhMap.inode2fh {
+		got := dst.fhMap.inode2fh[inode]
+		if got == nil {
+			t.Fatalf("handle of inode %d missing", inode)
+		}
+		if got.fh != want.fh || got.counter != want.counter || !reflect.DeepEqual(got.fhs, want.fhs) {
+			t.Fatalf("inode %d ids: got %d/%d/%v want %d/%d/%v", inode, got.fh, got.counter, got.fhs, want.fh, want.counter, want.fhs)
+		}
+		if !proto.Equal(got.entry.Entry, want.entry.Entry) || !proto.Equal(got.baseEntry.Load(), want.baseEntry.Load()) {
+			t.Fatalf("inode %d: entry or base differs", inode)
+		}
+		if got.entryVersionTsNs.Load() != want.entryVersionTsNs.Load() || got.entryVersionSignature.Load() != want.entryVersionSignature.Load() {
+			t.Fatalf("inode %d: entry version differs", inode)
+		}
+		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
+			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed != want.isRenamed ||
+			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
+			got.dirtyMetadata != want.dirtyMetadata || got.dirtyContent != want.dirtyContent ||
+			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset {
+			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
+		}
+		gm, wm := got.sinceBase.Load(), want.sinceBase.Load()
+		if (gm == nil) != (wm == nil) || gm != nil && (gm.truncatedTo != wm.truncatedTo || gm.rewrote != wm.rewrote || gm.base != got.baseEntry.Load()) {
+			t.Fatalf("inode %d: base mark %+v, want %+v", inode, gm, wm)
+		}
+		if (got.writebackContentError == nil) || got.writebackContentError.Load() != want.writebackContentError.Load() {
+			t.Fatalf("inode %d: writeback refusal flag differs", inode)
+		}
+		// Chunks with a manifest are resolved lazily, never at import.
+		hasManifest := false
+		for _, c := range want.entry.Entry.Chunks {
+			hasManifest = hasManifest || c.IsChunkManifest
+		}
+		if got.chunkViewStale.Load() != hasManifest {
+			t.Fatalf("inode %d: chunkViewStale %v, manifest %v", inode, got.chunkViewStale.Load(), hasManifest)
+		}
+	}
+}
+
+func TestHandoverRoundTrip(t *testing.T) {
+	src := newHandoverWFS(t)
+	fx := populateForHandover(t, src)
+	data := exportToBytes(t, src)
+
+	dst := newHandoverWFS(t)
+	dst.signature, dst.posixSid = 1, 1
+	if err := dst.ImportHandoverState(bytes.NewReader(data)); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+
+	requireSameInodeTables(t, src.inodeToPath, dst.inodeToPath)
+	if dst.inodeToPath.dirStateOf("/a") == nil || dst.inodeToPath.GetSubdirCount("/a") != 3 {
+		t.Fatal("directory state of /a not restored")
+	}
+	if paths := dst.inodeToPath.GetAllPaths(fx.file); !slices.Equal(sortedPaths(paths), []string{"/a/f1", "/a/f1.link"}) {
+		t.Fatalf("hard link paths: %v", paths)
+	}
+	if _, status := dst.inodeToPath.GetPath(fx.removed); status == fuse.OK {
+		t.Fatal("the removed inode got a path")
+	}
+	requireSameFileHandles(t, src, dst)
+
+	// Directory handle: the window the kernel is inside.
+	srcDh, dstDh := src.dhMap.dir2inode[fx.dirHandle], dst.dhMap.dir2inode[fx.dirHandle]
+	if dstDh == nil || dstDh.entryStreamOffset != 12 || dstDh.lastListedName != "x2" || dstDh.snapshotTsNs != 4444 || !dstDh.isFinished || len(dstDh.entryStream) != 3 {
+		t.Fatalf("directory handle: %+v", dstDh)
+	}
+	for i, e := range srcDh.entryStream {
+		g := dstDh.entryStream[i]
+		if g.FullPath != e.FullPath || g.Inode != e.Inode || g.FileSize != e.FileSize || g.Mode != e.Mode || !g.Mtime.Equal(e.Mtime) {
+			t.Fatalf("stream entry %d: %+v, want %+v", i, g, e)
+		}
+	}
+
+	// Locks.
+	il := dst.posixLocks.inodes[fx.file]
+	if il == nil || len(il.locks) != 2 || len(il.waiters) != 0 {
+		t.Fatalf("lock table: %+v", il)
+	}
+	if !reflect.DeepEqual(il.locks, src.posixLocks.inodes[fx.file].locks) {
+		t.Fatalf("locks %v, want %v", il.locks, src.posixLocks.inodes[fx.file].locks)
+	}
+	if st := dst.posixLocks.SetLk(fx.file, lockRange{Start: 10, End: 20, Typ: f_WRLCK, Owner: 99}); st != fuse.EAGAIN {
+		t.Fatalf("a conflicting lock got %v, want EAGAIN", st)
+	}
+	if !reflect.DeepEqual(dst.fhLocks.m, src.fhLocks.m) || !reflect.DeepEqual(dst.posixHint.m, src.posixHint.m) {
+		t.Fatalf("lock owners: %v %v", dst.fhLocks.m, dst.posixHint.m)
+	}
+	if !reflect.DeepEqual(dst.posixOwn.Snapshot(), src.posixOwn.Snapshot()) {
+		t.Fatalf("routed lock mirror: %v", dst.posixOwn.Snapshot())
+	}
+
+	// Identities.
+	if dst.signature != 4242 || dst.posixSid != 777 {
+		t.Fatalf("signature %d, session %d", dst.signature, dst.posixSid)
+	}
+	if dst.handoverMetaTsNs != 98765 {
+		t.Fatalf("subscription position %d, want 98765", dst.handoverMetaTsNs)
+	}
+
+	// Overlays.
+	if at := dst.atimeMap[fx.file]; !at.Equal(time.Unix(1700000000, 123)) {
+		t.Fatalf("atime %v", at)
+	}
+	if mt := dst.dirMtimeMap[fx.dir]; !mt.Equal(time.Unix(1700000001, 456)) {
+		t.Fatalf("dir mtime %v", mt)
+	}
+	if rd := dst.removedDirEntry(fx.removed); rd == nil || rd.Name != "rd" {
+		t.Fatalf("removed dir entry %v", rd)
+	}
+	state, ok := dst.writebackContentErrors.Load(fx.unlinked)
+	if !ok || !state.(*atomic.Bool).Load() {
+		t.Fatal("writeback refusal flag lost")
+	}
+
+	// Restored handles behave like live ones.
+	fh := dst.GetHandle(fx.openB)
+	if fh == nil || fh.inode != fx.file {
+		t.Fatalf("GetHandle after import: %v", fh)
+	}
+	if !dst.fhMap.isAppendHandle(fx.openB) || dst.fhMap.isAppendHandle(fx.openA) {
+		t.Fatal("append mode of the opens lost")
+	}
+	if _, err := fh.dirtyPages.AddPage(0, []byte("hello"), true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if !fh.dirtyPages.HasPendingUploads() {
+		t.Fatal("a write on a restored handle is not buffered")
+	}
+	fh.dirtyPages.Destroy()
+	dst.ReleaseHandle(fx.openA)
+	dst.ReleaseHandle(fx.openB)
+	if _, found := dst.fhMap.FindFileHandle(fx.file); found {
+		t.Fatal("handle survived its last release")
+	}
+}
+
+// An export is repeatable: what was imported exports to the same state.
+func TestHandoverReexport(t *testing.T) {
+	src := newHandoverWFS(t)
+	populateForHandover(t, src)
+	dst := newHandoverWFS(t)
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatal(err)
+	}
+	// The unlinked handle was dirty and stays so; the open handle's pending
+	// state is empty, so the second export must succeed too.
+	third := newHandoverWFS(t)
+	if err := third.ImportHandoverState(bytes.NewReader(exportToBytes(t, dst))); err != nil {
+		t.Fatal(err)
+	}
+	requireSameInodeTables(t, src.inodeToPath, third.inodeToPath)
+	requireSameFileHandles(t, src, third)
+}
+
+func TestHandoverExportRefusals(t *testing.T) {
+	now := time.Now().Unix()
+	open := func(wfs *WFS, path util.FullPath) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(path, now, false, false, 0, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, testEntry(path.Name(), inode), 1, 1, false)
+		fh.RememberPath(path)
+		return fh
+	}
+	cases := []struct {
+		name string
+		arm  func(t *testing.T, wfs *WFS) (undo func())
+		want string
+	}{
+		{"dirty pages", func(t *testing.T, wfs *WFS) func() {
+			fh := open(wfs, "/dirty")
+			if _, err := fh.dirtyPages.AddPage(0, []byte("data"), true, time.Now().UnixNano()); err != nil {
+				t.Fatal(err)
+			}
+			return func() { fh.dirtyPages.Destroy() }
+		}, "dirty pages or uploads"},
+		{"dirty metadata", func(t *testing.T, wfs *WFS) func() {
+			open(wfs, "/meta").dirtyMetadata = true
+			return func() {}
+		}, "unflushed changes"},
+		{"unpublished create", func(t *testing.T, wfs *WFS) func() {
+			fh := open(wfs, "/created")
+			fh.dirtyMetadata = true
+			fh.baseEntry.Store(nil)
+			return func() {}
+		}, "unpublished create"},
+		{"deferred close flush", func(t *testing.T, wfs *WFS) func() {
+			open(wfs, "/closed").asyncFlushPending = true
+			return func() {}
+		}, "close flush still deferred"},
+		{"operation in flight", func(t *testing.T, wfs *WFS) func() {
+			fh := open(wfs, "/busy")
+			lock := wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+			return func() { wfs.fhLockTable.ReleaseLock(fh.fh, lock) }
+		}, "an operation on it is in flight"},
+		{"failed flush left state", func(t *testing.T, wfs *WFS) func() {
+			open(wfs, "/failed").noteFailedFlush(&chunkFold{}, []*filer_pb.FileChunk{{FileId: "9,1"}})
+			return func() {}
+		}, "failed flush left state"},
+		{"blocked lock waiter", func(t *testing.T, wfs *WFS) func() {
+			inode := wfs.inodeToPath.Lookup("/locked", now, false, false, 0, true)
+			wfs.posixLocks.SetLk(inode, lockRange{Start: 0, End: 9, Typ: f_WRLCK, Owner: 1})
+			cancel := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				wfs.posixLocks.SetLkw(inode, lockRange{Start: 0, End: 9, Typ: f_WRLCK, Owner: 2}, cancel)
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				il := wfs.posixLocks.getInodeLocks(inode)
+				il.mu.Lock()
+				waiting := len(il.waiters)
+				il.mu.Unlock()
+				if waiting > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("waiter never blocked")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return func() { close(cancel); <-done }
+		}, "lock waiters still blocked"},
+		{"routed lock waiter", func(t *testing.T, wfs *WFS) func() {
+			wfs.routedLockWaiters.Add(1)
+			return func() { wfs.routedLockWaiters.Add(-1) }
+		}, "routed lock requests still waiting"},
+		{"background close flush", func(t *testing.T, wfs *WFS) func() {
+			wfs.pendingAsyncFlush[5] = make(chan struct{})
+			return func() { delete(wfs.pendingAsyncFlush, 5) }
+		}, "still flush in the background"},
+		{"background create", func(t *testing.T, wfs *WFS) func() {
+			wfs.asyncCreates.Add(1)
+			return func() { wfs.asyncCreates.Add(-1) }
+		}, "still being sent"},
+		{"filer token", func(t *testing.T, wfs *WFS) func() {
+			wfs.chunkProofs = newChunkProofs(chunkProofLimit)
+			return func() { wfs.chunkProofs = nil }
+		}, "filer token"},
+		{"directory read in flight", func(t *testing.T, wfs *WFS) func() {
+			_, dh := wfs.AcquireDirectoryHandle()
+			dh.Lock()
+			return dh.Unlock
+		}, "a read is in flight"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newHandoverWFS(t)
+			undo := tc.arm(t, wfs)
+			var buf bytes.Buffer
+			err := wfs.ExportHandoverState(&buf)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("export error %v, want one naming %q", err, tc.want)
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("a refused export wrote %d bytes", buf.Len())
+			}
+			undo()
+		})
+	}
+}
+
+// The unlinked file's handle is dirty for good; it must not block the export.
+func TestHandoverExportCarriesUnlinkedDirtyHandle(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	inode := wfs.inodeToPath.Lookup("/u", time.Now().Unix(), false, false, 0, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, testEntry("u", inode), 1, 1, false)
+	fh.isDeleted, fh.dirtyMetadata = true, true
+	exportToBytes(t, wfs)
+}
+
+func TestHandoverImportRefusals(t *testing.T) {
+	src := newHandoverWFS(t)
+	populateForHandover(t, src)
+	good := exportToBytes(t, src)
+
+	t.Run("truncated", func(t *testing.T) {
+		for _, cut := range []int{0, 5, 11, 40, len(good) / 2, len(good) - 1} {
+			dst := newHandoverWFS(t)
+			if err := dst.ImportHandoverState(bytes.NewReader(good[:cut])); err == nil {
+				t.Fatalf("a stream cut at %d of %d bytes was accepted", cut, len(good))
+			}
+			if dst.inodeToPath.HasPath("/a") || len(dst.fhMap.inode2fh) != 0 {
+				t.Fatalf("a refused import changed the WFS (cut %d)", cut)
+			}
+		}
+	})
+	t.Run("corrupt", func(t *testing.T) {
+		bad := bytes.Clone(good)
+		bad[len(bad)/2] ^= 0xff
+		dst := newHandoverWFS(t)
+		if err := dst.ImportHandoverState(bytes.NewReader(bad)); err == nil {
+			t.Fatal("a corrupt stream was accepted")
+		}
+		if dst.inodeToPath.HasPath("/a") {
+			t.Fatal("a refused import changed the WFS")
+		}
+	})
+	t.Run("version", func(t *testing.T) {
+		bad := bytes.Clone(good)
+		binary.BigEndian.PutUint32(bad[len(handoverMagic):], handoverFormatVersion+1)
+		if err := newHandoverWFS(t).ImportHandoverState(bytes.NewReader(bad)); err == nil || !strings.Contains(err.Error(), "version") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("mount root", func(t *testing.T) {
+		dst := newHandoverWFS(t)
+		dst.option.FilerMountRootPath = "/other"
+		if err := dst.ImportHandoverState(bytes.NewReader(good)); err == nil || !strings.Contains(err.Error(), "mount root") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("cache mode", func(t *testing.T) {
+		dst := newHandoverWFS(t)
+		dst.option.WritebackCache = false
+		if err := dst.ImportHandoverState(bytes.NewReader(good)); err == nil || !strings.Contains(err.Error(), "writebackCache") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("used WFS", func(t *testing.T) {
+		dst := newHandoverWFS(t)
+		dst.inodeToPath.Lookup("/already", time.Now().Unix(), false, false, 0, true)
+		if err := dst.ImportHandoverState(bytes.NewReader(good)); err == nil || !strings.Contains(err.Error(), "fresh") {
+			t.Fatalf("got %v", err)
+		}
+	})
+}
+
+// A newer build may add fields and frame bodies; this one skips them.
+func TestHandoverImportSkipsUnknownFields(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString(handoverMagic)
+	binary.Write(&buf, binary.BigEndian, handoverFormatVersion)
+	e := &handoverEncoder{w: &buf, crc: crc32.NewIEEE()}
+	unknownField := protowire.AppendString(protowire.AppendTag(nil, 999, protowire.BytesType), "from the future")
+
+	identity := &hpb.HandoverFrame{Body: &hpb.HandoverFrame_Identity{Identity: &hpb.Identity{MountRoot: "/", Writeback: true, Signature: 9}}}
+	identity.ProtoReflect().SetUnknown(unknownField)
+	root := &hpb.Inode{Inode: 1, Nlookup: 1, Path: "/", IsDir: true}
+	rootFrame := &hpb.HandoverFrame{Body: &hpb.HandoverFrame_Inode{Inode: root}}
+	root.ProtoReflect().SetUnknown(unknownField)
+	futureBody := &hpb.HandoverFrame{} // a body this build has no field for
+	futureBody.ProtoReflect().SetUnknown(protowire.AppendString(protowire.AppendTag(nil, 77, protowire.BytesType), "new section"))
+	for _, f := range []*hpb.HandoverFrame{identity, futureBody, rootFrame} {
+		if err := e.write(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := &hpb.HandoverFrame{Body: &hpb.HandoverFrame_End{End: &hpb.End{Crc32: e.crc.Sum32(), Frames: e.frames}}}
+	if err := e.write(end); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newHandoverWFS(t)
+	if err := dst.ImportHandoverState(&buf); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if dst.signature != 9 {
+		t.Fatalf("signature %d", dst.signature)
+	}
+}
+
+// Every field of the structures a handover touches has a place in the
+// classification written next to its type. Adding a field fails here until it
+// is classified in the code comment and in handover_*.go.
+func TestHandoverClassifiesEveryHandleField(t *testing.T) {
+	classified := map[string]map[string]string{
+		"FileHandle": {
+			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
+			"entryChunkGroup": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
+			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
+			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
+			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
+			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "pageWrites": "rebuilt", "entryVersionTsNs": "crosses",
+			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
+		},
+		"InodeToPath": {
+			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",
+			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
+			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
+		},
+		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
+		"dirState": {
+			"path": "crosses", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
+			"lastAccess": "dropped", "lastRefresh": "dropped", "lastRebuildAttempt": "dropped",
+			"lastSectionAttempts": "dropped", "subdirCount": "crosses",
+		},
+		"DirectoryHandle": {
+			"Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
+			"lastListedName": "crosses", "snapshotTsNs": "crosses",
+		},
+		"inodeLocks": {"mu": "rebuilt", "locks": "crosses", "waiters": "empty", "wakeRefs": "empty", "dead": "rebuilt"},
+		"lockRange":  {"Start": "crosses", "End": "crosses", "Typ": "crosses", "Owner": "crosses", "Pid": "crosses", "IsFlock": "crosses"},
+	}
+	types := map[string]reflect.Type{
+		"FileHandle": reflect.TypeOf(FileHandle{}), "InodeToPath": reflect.TypeOf(InodeToPath{}),
+		"InodeEntry": reflect.TypeOf(InodeEntry{}), "dirState": reflect.TypeOf(dirState{}),
+		"DirectoryHandle": reflect.TypeOf(DirectoryHandle{}), "inodeLocks": reflect.TypeOf(inodeLocks{}),
+		"lockRange": reflect.TypeOf(lockRange{}),
+	}
+	for name, typ := range types {
+		seen := map[string]bool{}
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i).Name
+			seen[f] = true
+			if _, ok := classified[name][f]; !ok {
+				t.Errorf("%s.%s is not classified for a handover: decide whether it crosses, is rebuilt or must be empty, and say so next to the type", name, f)
+			}
+		}
+		for f := range classified[name] {
+			if !seen[f] {
+				t.Errorf("%s.%s is classified but no longer exists", name, f)
+			}
+		}
+	}
+}
+
+// A listing in progress, with the kernel's offset in the middle of a batch,
+// continues after a handover with no entry skipped or repeated.
+func TestHandoverContinuesListingInProgress(t *testing.T) {
+	dir := util.FullPath("/big")
+	var names []string
+	for i := 0; i < 2600; i++ {
+		names = append(names, fmt.Sprintf("f%05d", i))
+	}
+	src := newPagingWFS(t, dir, names, 0)
+	prepare := func(wfs *WFS) { // what the handover test needs on top of the paging fixture
+		wfs.dhMap = NewDirectoryHandleToInode()
+		wfs.posixLocks = NewPosixLockTable()
+		wfs.posixHint = newPosixLockHint()
+		wfs.posixOwn = posixlock.NewManager()
+		wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
+		wfs.atimeMap = make(map[uint64]time.Time)
+		wfs.dirMtimeMap = make(map[uint64]time.Time)
+	}
+	prepare(src)
+	dirInode, _ := src.inodeToPath.GetInode(dir)
+	dhid, _ := src.AcquireDirectoryHandle()
+
+	var got []string
+	offset := uint64(0)
+	readRounds := func(wfs *WFS, rounds, perRound int) {
+		t.Helper()
+		for r := 0; r < rounds; r++ {
+			sink := &pagingSink{limit: perRound}
+			status := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
+				InHeader: fuse.InHeader{NodeId: dirInode}, Fh: uint64(dhid), Offset: offset,
+			}, sink, false)
+			if status != fuse.OK {
+				t.Fatalf("readdir at %d: %v", offset, status)
+			}
+			for _, n := range sink.names {
+				if n != "." && n != ".." {
+					got = append(got, n)
+				}
+			}
+			if sink.lastOff != 0 {
+				offset = sink.lastOff
+			}
+		}
+	}
+	// 5 rounds of 130 entries: well inside the first batch of 1000.
+	readRounds(src, 5, 130)
+	if len(got) != 648 || offset == 0 {
+		t.Fatalf("setup: read %d entries, offset %d", len(got), offset)
+	}
+
+	data := exportToBytes(t, src)
+	dst := newPagingWFS(t, dir, names, 0)
+	prepare(dst)
+	dst.inodeToPath = NewInodeToPath("/", 0) // a fresh process holds no inodes
+	if err := dst.ImportHandoverState(bytes.NewReader(data)); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	// The new process has the listing cached by now, as a first listing
+	// would have loaded it from the filer.
+	dst.inodeToPath.MarkChildrenCached("/")
+	dst.inodeToPath.MarkChildrenCached(dir)
+
+	if dh := dst.dhMap.dir2inode[dhid]; dh == nil || len(dh.entryStream) == 0 || dh.entryStreamOffset <= directoryStreamBaseOffset {
+		t.Fatalf("the handle's window did not cross: %+v", dh)
+	}
+
+	// The rest, across the end of the window and the next batches.
+	for len(got) < len(names) {
+		before := len(got)
+		readRounds(dst, 1, 130)
+		if len(got) == before {
+			break
+		}
+	}
+	if !slices.Equal(got, names) {
+		for i := range got {
+			if i >= len(names) || got[i] != names[i] {
+				t.Fatalf("listing diverges at %d: got %q, want %q (got %d names, want %d)", i, got[i], names[len(names)-1], len(got), len(names))
+			}
+		}
+		t.Fatalf("got %d names, want %d", len(got), len(names))
+	}
+}
+
+// A mount that hands over before its subscription saw an event still passes a
+// position on: where it started. Its successor would otherwise subscribe from
+// its own start time and miss what happened in between.
+func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
+	src := newHandoverWFS(t)
+	before := time.Now().UnixNano()
+	started := src.metadataFollowStart().UnixNano()
+	if started < before {
+		t.Fatalf("subscription start %d is before now %d", started, before)
+	}
+	if got := src.metaCache.SubscribedTsNs(); got != started {
+		t.Fatalf("position %d before the first event, want the start %d", got, started)
+	}
+
+	dst := newHandoverWFS(t)
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatal(err)
+	}
+	if got := dst.metadataFollowStart().UnixNano(); got != started {
+		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got, started)
+	}
+
+	// An event moves the position on, and it never moves back.
+	src.metaCache.NoteSubscribedTsNs(started + 1000)
+	src.metaCache.NoteSubscribedTsNs(started + 10)
+	if got := src.metaCache.SubscribedTsNs(); got != started+1000 {
+		t.Fatalf("position %d, want %d", got, started+1000)
+	}
+}
+
+// The import leaves a caller's buffered reader right behind the state, so the
+// rest of a conversation on the same connection is not swallowed.
+func TestHandoverImportStopsAtTheEndFrame(t *testing.T) {
+	src := newHandoverWFS(t)
+	populateForHandover(t, src)
+	const next = "the next message"
+	stream := append(exportToBytes(t, src), next...)
+
+	// Smaller than the import's own buffer: bufio would wrap it, not reuse it.
+	br := bufio.NewReaderSize(bytes.NewReader(stream), 4096)
+	dst := newHandoverWFS(t)
+	if err := dst.ImportHandoverState(br); err != nil {
+		t.Fatal(err)
+	}
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rest) != next {
+		t.Fatalf("after the state the reader holds %q, want %q", rest, next)
+	}
+}

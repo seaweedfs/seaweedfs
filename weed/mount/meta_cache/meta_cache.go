@@ -44,6 +44,7 @@ type MetaCache struct {
 	isCachedFn           func(fullpath util.FullPath) bool
 	invalidateFunc       func(EntryInvalidation)
 	onDirectoryUpdate    func(dir util.FullPath)
+	subscribedTsNs       atomic.Int64            // log position of the last subscribed event handled; see SubscribedTsNs
 	pinnedChildFn        func(*filer.Entry) bool // a child a rebuild must not drop (local-only, not yet on the filer); nil disables
 	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
@@ -1791,4 +1792,21 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	}
 
 	return invalidations
+}
+
+// SubscribedTsNs is the log position of the last event the metadata
+// subscription handled, applied or skipped as the mount's own. A successor
+// process resumes the subscription from it. 0 before the first event.
+func (mc *MetaCache) SubscribedTsNs() int64 {
+	return mc.subscribedTsNs.Load()
+}
+
+// NoteSubscribedTsNs records the log position of a handled subscribed event.
+func (mc *MetaCache) NoteSubscribedTsNs(tsNs int64) {
+	for {
+		current := mc.subscribedTsNs.Load()
+		if tsNs <= current || mc.subscribedTsNs.CompareAndSwap(current, tsNs) {
+			return
+		}
+	}
 }
