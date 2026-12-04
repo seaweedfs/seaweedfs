@@ -35,6 +35,11 @@ metadata:
     app: sw-blockmaster
 spec:
   replicas: {{ .Values.blockmaster.replicas }}
+  # blockmaster uses the host network and, with a state path, is pinned to
+  # one node: a rolling update's new pod can never start beside the old one
+  # (same host ports, only that node). An upgrade stops the old pod first.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: sw-blockmaster
