@@ -4,6 +4,7 @@ import (
 	"math"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/raft"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
@@ -296,5 +297,101 @@ func TestPickForWriteChargesNothingWhenTheFileIdsAreNotRecorded(t *testing.T) {
 	defer vl.accessLock.RUnlock()
 	if pending := vl.sizeTracking[1].effectiveSize - vl.sizeTracking[1].reportedSize; pending != 0 {
 		t.Fatalf("an assignment that failed charged the volume %d bytes", pending)
+	}
+}
+
+// A master that kept no record of the ids it handed out, as before the ceiling
+// existed, leaves no ceiling to start from, or one the ids have gone past. The
+// largest id a volume server reports shows it, and the ids above that one may
+// be in use without having landed.
+func TestReportedFileKeyPastTheCeilingStartsAMarginOn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ceiling   uint64 // recorded by the masters before
+		reported  uint64
+		wantPast  uint64 // the first id handed out is past this one
+		wantBelow uint64
+	}{
+		{name: "no ceiling recorded", reported: 1000, wantPast: 1000 + unrecordedFileIdMargin, wantBelow: math.MaxUint64},
+		{name: "ids past the recorded ceiling", ceiling: 5000, reported: 6000, wantPast: 6000 + unrecordedFileIdMargin, wantBelow: math.MaxUint64},
+		{name: "ids under the recorded ceiling", ceiling: 5000, reported: 3000, wantPast: 4999, wantBelow: 5000 + unrecordedFileIdMargin},
+		{name: "a server that holds nothing", wantPast: 0, wantBelow: unrecordedFileIdMargin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topo := newFileIdTestTopology()
+			topo.RaiseFileIdCeiling(tc.ceiling, "")
+			topo.ReportMaxFileKey("volume:8080", tc.reported)
+			if id := handOut(t, topo); id <= tc.wantPast || id >= tc.wantBelow {
+				t.Fatalf("file id %d handed out first, want one past %d and below %d", id, tc.wantPast, tc.wantBelow)
+			}
+		})
+	}
+}
+
+// A volume server that reports only after the master that took over handed out
+// ids holds none of them: its ids are past what the masters before recorded,
+// even when under the ceiling this master recorded since.
+func TestLateReportedFileKeyPastTheCeilingStartsAMarginOn(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("a:8080", 1000)
+	first := handOut(t, topo)
+
+	late := first + 10
+	if late >= topo.FileIdCeiling() {
+		t.Fatalf("the late report %d is not under the ceiling %d", late, topo.FileIdCeiling())
+	}
+	topo.ReportMaxFileKey("b:8080", late)
+	if id := handOut(t, topo); id <= late+unrecordedFileIdMargin {
+		t.Fatalf("file id %d handed out after a late report of %d, want one past %d", id, late, late+unrecordedFileIdMargin)
+	}
+
+	// a server that reported before holds the ids this master handed out
+	own := handOut(t, topo)
+	topo.ReportMaxFileKey("a:8080", own)
+	if id := handOut(t, topo); id != own+1 {
+		t.Fatalf("file id %d handed out after a known server reported %d, want %d", id, own, own+1)
+	}
+}
+
+// A master that leads again, having stayed up, after one that records nothing
+// led in between, as one of the previous version can during a rolling upgrade:
+// that one went on from the servers' reports, below the ceiling this master
+// recorded, and the ids it handed out may not have landed. This master must
+// not count on from where it stopped.
+func TestMasterLeadingAgainStartsPastItsOwnCeiling(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("a:8080", 1000)
+	stopped := handOut(t, topo)
+	recorded := topo.FileIdCeiling()
+
+	topo.SetLastLeaderChangeTime(time.Now()) // the other master leads
+	// it hands out ids up to recorded-1, of which stopped+50 lands
+	topo.SetLastLeaderChangeTime(time.Now()) // this master leads again
+	topo.ReportMaxFileKey("a:8080", stopped+50)
+	if id := handOut(t, topo); id < recorded {
+		t.Fatalf("file id %d handed out on leading again, the master in between may have handed out up to %d", id, recorded-1)
+	}
+	if ceiling := topo.FileIdCeiling(); ceiling <= recorded {
+		t.Fatalf("file id ceiling %d on leading again, want one recorded past %d", ceiling, recorded)
+	}
+}
+
+// A server that reported before a master that records nothing led in between
+// reports late, after this master leads again and records a ceiling past the
+// ids the master in between handed out. The report is its first since the
+// leader changed, so it still starts the margin.
+func TestKnownServerReportingLateAfterLeadingAgainStartsAMarginOn(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("a:8080", 1000)
+	handOut(t, topo)
+	recorded := topo.FileIdCeiling()
+
+	topo.SetLastLeaderChangeTime(time.Now()) // the other master leads
+	// it hands out ids past recorded, of which recorded+100 lands
+	topo.SetLastLeaderChangeTime(time.Now()) // this master leads again
+	handOut(t, topo)
+	topo.ReportMaxFileKey("a:8080", recorded+100)
+	if id := handOut(t, topo); id <= recorded+100+unrecordedFileIdMargin {
+		t.Fatalf("file id %d handed out after a late report of %d, want one past %d", id, recorded+100, recorded+100+unrecordedFileIdMargin)
 	}
 }

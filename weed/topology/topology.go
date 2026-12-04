@@ -166,10 +166,15 @@ type Topology struct {
 	// fileIdCeiling is the end of the file ids recorded through raft as
 	// handed out, and ownFileIdCeiling the one this master recorded last,
 	// under fileIdCeilingBy: another master can record the same value.
-	fileIdCeiling     atomic.Uint64
-	ownFileIdCeiling  atomic.Uint64
-	fileIdCeilingBy   string
-	fileIdCeilingLock sync.Mutex
+	// othersFileIdCeiling is the highest one recorded by other masters.
+	fileIdCeiling       atomic.Uint64
+	ownFileIdCeiling    atomic.Uint64
+	othersFileIdCeiling atomic.Uint64
+	fileIdCeilingBy     string
+	fileIdCeilingLock   sync.Mutex
+	// fileKeyReporters are the volume servers that reported to this master
+	// since the leader last changed
+	fileKeyReporters sync.Map
 }
 
 type quarantinedVolume struct {
@@ -480,11 +485,25 @@ func (t *Topology) IsChildLocked() (bool, error) {
 // does not retroactively flip into "warming up" state — there is no prior
 // topology to wait for on a bootstrap.
 func (t *Topology) SetLastLeaderChangeTime(ts time.Time) {
+	t.dropOwnFileIdCeiling()
 	hadVolumes := t.GetMaxVolumeId() > 0
 	t.lastLeaderChangeTimeLock.Lock()
 	defer t.lastLeaderChangeTimeLock.Unlock()
 	t.lastLeaderChangeTime = ts
 	t.hadVolumesAtLeaderChange = hadVolumes
+}
+
+// dropOwnFileIdCeiling gives up the ceiling this master recorded last: a master
+// that records nothing may have led since and handed ids out below it. The next
+// assignment records a new ceiling, past every one recorded so far, and the
+// servers' next reports count as their first. It runs in the raft leader change
+// callback, so it takes no lock a raft command is held under.
+func (t *Topology) dropOwnFileIdCeiling() {
+	if ceiling := t.fileIdCeiling.Load(); ceiling > 0 {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	t.ownFileIdCeiling.Store(0)
+	t.fileKeyReporters.Clear()
 }
 
 // GetLastLeaderChangeTime returns the time of the most recent leader transition.
@@ -768,9 +787,10 @@ const fileIdCeilingStep = 1 << 20
 // master moves its sequence past what another one recorded.
 //
 // An id is handed out only when it was drawn under a ceiling this master
-// recorded itself. Recording one applies whatever the masters before it
-// recorded first, so an id drawn after that is past all of theirs; one drawn
-// before is not, and is dropped.
+// recorded itself and still holds after the draw. Recording one applies
+// whatever the masters before it recorded first, so an id drawn after that is
+// past all of theirs; one drawn before is not, nor one drawn before a leader
+// change gave the ceiling up, and is dropped.
 func (t *Topology) nextFileId(count uint64) (uint64, error) {
 	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
 		// ids made from the clock are not handed out twice
@@ -785,7 +805,7 @@ func (t *Topology) nextFileId(count uint64) (uint64, error) {
 		if id > math.MaxUint64-2*count-fileIdCeilingStep {
 			return 0, fmt.Errorf("file ids are used up at %d", id)
 		}
-		if own != 0 && own == ceiling && id+count <= ceiling {
+		if own != 0 && own == ceiling && id+count <= ceiling && t.ownFileIdCeiling.Load() == own {
 			return id, nil
 		}
 		// past the dropped draw and the next one, however large count is
@@ -838,16 +858,46 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	if ceiling == 0 {
 		return
 	}
+	others := by == "" || by != t.fileIdCeilingBy
 	// before the ceiling is published, so no draw under it comes from below
-	if by == "" || by != t.fileIdCeilingBy || t.ownFileIdCeiling.Load() != ceiling {
+	if others || t.ownFileIdCeiling.Load() != ceiling {
 		t.Sequence.SetMax(ceiling - 1)
 	}
+	if others {
+		raiseFileIdCeiling(&t.othersFileIdCeiling, ceiling)
+	}
+	raiseFileIdCeiling(&t.fileIdCeiling, ceiling)
+}
+
+func raiseFileIdCeiling(v *atomic.Uint64, ceiling uint64) {
 	for {
-		recorded := t.fileIdCeiling.Load()
-		if ceiling <= recorded || t.fileIdCeiling.CompareAndSwap(recorded, ceiling) {
-			break
+		recorded := v.Load()
+		if ceiling <= recorded || v.CompareAndSwap(recorded, ceiling) {
+			return
 		}
 	}
+}
+
+// unrecordedFileIdMargin is how far past a reported needle id the sequence
+// goes on when the id shows that file ids were handed out without a record.
+const unrecordedFileIdMargin = 1 << 24
+
+// ReportMaxFileKey takes the largest needle id a volume server holds. One at
+// or past the recorded ceiling was handed out by a master that kept no record,
+// as the masters did before the ceiling existed, and so may others above it
+// that have not landed: the sequence goes on a margin past it. On a server's
+// first report since the leader changed, only the ceilings other masters
+// recorded count: the one this master recorded since may already have passed
+// ids that a master in between, or before it took over, handed out.
+func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
+	ceiling := t.fileIdCeiling.Load()
+	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {
+		ceiling = t.othersFileIdCeiling.Load()
+	}
+	if key > 0 && key >= ceiling && key < math.MaxUint64-unrecordedFileIdMargin {
+		key += unrecordedFileIdMargin
+	}
+	t.Sequence.SetMax(key)
 }
 
 // FileIdCeiling returns the end of the file ids recorded as handed out.
