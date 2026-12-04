@@ -152,3 +152,41 @@ func TestCopyChunkManifestPreservesOverwrites(t *testing.T) {
 		t.Fatalf("copied file reads %q, want NEW old", got)
 	}
 }
+
+func TestCopyChunkKeepsEncryption(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	plain := []byte(strings.Repeat("encrypted chunk data ", 20))
+	compressed, err := util.GzipData(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipherKey := util.GenCipherKey()
+	ciphertext, err := util.Encrypt(compressed, cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, store, mc := startChunkCopyFixture(t, ctx, map[string][]byte{"/1,0100000001": ciphertext})
+
+	src := newFileEntry("/src", 1)
+	src.Chunks = []*filer_pb.FileChunk{{FileId: "1,0100000001", Size: uint64(len(plain)), ModifiedTsNs: 1,
+		CipherKey: cipherKey, IsCompressed: true, SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("per-chunk")}}
+	filer_pb.BeforeEntrySerialization(src.Chunks)
+	filer_pb.AfterEntryDeserialization(src.Chunks)
+	store.entries["/src"] = src
+
+	dst := copyEntryThroughHandler(t, ctx, fs, "/src", "/dst")
+	if len(dst.Chunks) != 1 {
+		t.Fatalf("copied %d chunks, want 1", len(dst.Chunks))
+	}
+	if got := dst.Chunks[0]; got.SseType != filer_pb.SSEType_SSE_S3 || string(got.SseMetadata) != "per-chunk" {
+		t.Fatalf("copied chunk SSE %v %q, want SSE_S3 per-chunk", got.SseType, got.SseMetadata)
+	}
+	var buf bytes.Buffer
+	if err := filer.StreamContent(mc, &buf, dst.Chunks, 0, int64(len(plain))); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), plain) {
+		t.Fatalf("copied file reads %q, want %q", buf.Bytes(), plain)
+	}
+}

@@ -851,6 +851,11 @@ func (fs *FilerServer) streamCopyChunk(ctx context.Context, srcChunk *filer_pb.F
 			Size:         srcChunk.Size,
 			ETag:         srcChunk.ETag,
 			ModifiedTsNs: srcChunk.ModifiedTsNs,
+			CipherKey:    srcChunk.CipherKey,
+			// a plain gzip needle arrives decompressed; ciphertext is copied as stored
+			IsCompressed: srcChunk.IsCompressed && len(srcChunk.CipherKey) > 0,
+			SseType:      srcChunk.SseType,
+			SseMetadata:  srcChunk.SseMetadata,
 		}
 
 		glog.V(4).InfofCtx(ctx, "FilerServer.streamCopyChunk: successfully streamed %d bytes", srcChunk.Size)
@@ -899,7 +904,11 @@ func (fs *FilerServer) performStreamCopy(ctx context.Context, srcUrl, srcAuth, d
 	if err != nil {
 		return fmt.Errorf("failed to create destination request: %v", err)
 	}
+	// A ciphertext needle is longer than the chunk's clear size.
 	dstReq.ContentLength = int64(expectedSize)
+	if resp.ContentLength >= 0 {
+		dstReq.ContentLength = resp.ContentLength
+	}
 
 	// Set authorization header if provided
 	if auth != "" {
