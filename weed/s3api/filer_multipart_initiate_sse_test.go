@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
 )
 
@@ -188,6 +189,30 @@ func TestNewMultipartUploadRejectsInvalidSSEHeaders(t *testing.T) {
 			},
 			code: "InvalidRequest",
 		},
+		{
+			name: "KMS context value with a control character",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryption:        "aws:kms",
+				s3_constants.AmzServerSideEncryptionContext: base64.StdEncoding.EncodeToString([]byte(`{"department":"finance\nops"}`)),
+			},
+			code: "InvalidRequest",
+		},
+		{
+			name: "KMS context whitespace-only key",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryption:        "aws:kms",
+				s3_constants.AmzServerSideEncryptionContext: base64.StdEncoding.EncodeToString([]byte(`{" ":"finance"}`)),
+			},
+			code: "InvalidRequest",
+		},
+		{
+			name: "KMS context with more pairs than the key service takes",
+			request: map[string]string{
+				s3_constants.AmzServerSideEncryption:        "aws:kms",
+				s3_constants.AmzServerSideEncryptionContext: base64.StdEncoding.EncodeToString([]byte(`{"k0":"v","k1":"v","k2":"v","k3":"v","k4":"v","k5":"v","k6":"v","k7":"v","k8":"v","k9":"v"}`)),
+			},
+			code: "InvalidRequest",
+		},
 	}
 
 	for _, tc := range tests {
@@ -253,4 +278,16 @@ func TestUploadPartCopyUsesInitiateEncryptionContext(t *testing.T) {
 	encryptionContext, err := parseEncryptionContext(req.Header.Get(s3_constants.AmzServerSideEncryptionContext))
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"department": "finance"}, encryptionContext)
+}
+
+func TestHandleSSEKMSEncryptionRejectsContextTheKeyServiceRefuses(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	req := httptest.NewRequest(http.MethodPut, "http://s3/b/o", nil)
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	req.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
+	req.Header.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, kmsKey.KeyID)
+	req.Header.Set(s3_constants.AmzServerSideEncryptionContext, base64.StdEncoding.EncodeToString([]byte(`{"department":"finance\tops"}`)))
+	_, _, _, errCode := (&S3ApiServer{}).handleSSEKMSEncryption(req, strings.NewReader("data"), 0)
+	require.Equal(t, s3err.ErrInvalidRequest, errCode)
 }

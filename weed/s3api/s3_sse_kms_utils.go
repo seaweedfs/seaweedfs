@@ -17,6 +17,26 @@ type KMSDataKeyResult struct {
 	Block    cipher.Block
 }
 
+// validateKMSEncryptionContext rejects contexts that must not reach the KMS service.
+func validateKMSEncryptionContext(encryptionContext map[string]string) error {
+	for key, value := range encryptionContext {
+		if strings.TrimSpace(key) == "" {
+			return fmt.Errorf("invalid encryption context: keys cannot be empty or whitespace-only")
+		}
+		if strings.ContainsAny(key, "\x00\n\r\t") || strings.ContainsAny(value, "\x00\n\r\t") {
+			return fmt.Errorf("invalid encryption context: keys and values cannot contain control characters")
+		}
+		// AWS KMS has limits on key/value lengths
+		if len(key) > 2048 || len(value) > 2048 {
+			return fmt.Errorf("invalid encryption context: keys and values must be ≤ 2048 characters (key=%d, value=%d)", len(key), len(value))
+		}
+	}
+	if len(encryptionContext) > s3_constants.MaxKMSEncryptionContextPairs {
+		return fmt.Errorf("invalid encryption context: cannot exceed %d key-value pairs, got %d", s3_constants.MaxKMSEncryptionContextPairs, len(encryptionContext))
+	}
+	return nil
+}
+
 // generateKMSDataKey generates a new data encryption key using KMS
 // This function encapsulates the common pattern used across all SSE-KMS functions
 func generateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMSDataKeyResult, error) {
@@ -25,25 +45,8 @@ func generateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMS
 		return nil, fmt.Errorf("invalid KMS key ID format: key ID must be non-empty, without spaces or control characters")
 	}
 
-	// Validate encryption context to prevent malformed requests to KMS service
-	if encryptionContext != nil {
-		for key, value := range encryptionContext {
-			// Validate context keys and values for basic security
-			if strings.TrimSpace(key) == "" {
-				return nil, fmt.Errorf("invalid encryption context: keys cannot be empty or whitespace-only")
-			}
-			if strings.ContainsAny(key, "\x00\n\r\t") || strings.ContainsAny(value, "\x00\n\r\t") {
-				return nil, fmt.Errorf("invalid encryption context: keys and values cannot contain control characters")
-			}
-			// AWS KMS has limits on key/value lengths
-			if len(key) > 2048 || len(value) > 2048 {
-				return nil, fmt.Errorf("invalid encryption context: keys and values must be ≤ 2048 characters (key=%d, value=%d)", len(key), len(value))
-			}
-		}
-		// AWS KMS has a limit on the total number of context pairs
-		if len(encryptionContext) > s3_constants.MaxKMSEncryptionContextPairs {
-			return nil, fmt.Errorf("invalid encryption context: cannot exceed %d key-value pairs, got %d", s3_constants.MaxKMSEncryptionContextPairs, len(encryptionContext))
-		}
+	if err := validateKMSEncryptionContext(encryptionContext); err != nil {
+		return nil, err
 	}
 
 	// Get KMS provider

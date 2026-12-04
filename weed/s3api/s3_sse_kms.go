@@ -419,6 +419,23 @@ func BuildEncryptionContext(bucketName, objectKey string, useBucketKey bool) map
 	return kms.BuildS3EncryptionContext(bucketName, objectKey, useBucketKey)
 }
 
+// buildRequestEncryptionContext merges the request's context header over the
+// object's default context and applies the checks the KMS call would apply.
+func buildRequestEncryptionContext(bucketName, objectKey string, useBucketKey bool, contextHeader string) (map[string]string, error) {
+	userContext, err := parseEncryptionContext(contextHeader)
+	if err != nil {
+		return nil, err
+	}
+	encryptionContext := BuildEncryptionContext(bucketName, objectKey, useBucketKey)
+	for k, v := range userContext {
+		encryptionContext[k] = v
+	}
+	if err := validateKMSEncryptionContext(encryptionContext); err != nil {
+		return nil, err
+	}
+	return encryptionContext, nil
+}
+
 // parseEncryptionContext parses the user-provided encryption context from base64 JSON
 func parseEncryptionContext(contextHeader string) (map[string]string, error) {
 	if contextHeader == "" {
