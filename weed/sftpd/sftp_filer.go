@@ -316,6 +316,11 @@ func storedSize(entry *filer_pb.Entry) int64 {
 // writeContent writes the first size bytes of the file's logical content to
 // dst: inline bytes, then chunks, with zeros for the gaps no chunk stores.
 func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
+	// Copying ciphertext into a write would store it as plain data and lose
+	// the keys' metadata, making the object unreadable through S3 as well.
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
 	remote := entry.GetRemoteEntry()
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
 		if remote != nil && remote.RemoteSize > 0 {
@@ -556,6 +561,10 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	}
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
 		return err
+	}
+	// A new size would cut the ciphertext or pad it with plain zeros.
+	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
 	}
 	dir, _ := util.FullPath(absPath).DirAndName()
 	applyFileStat(entry, flags, attrs)
