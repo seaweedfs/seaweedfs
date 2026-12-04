@@ -782,10 +782,11 @@ impl DiskLocation {
 
     /// Delete all volumes in a collection.
     pub fn delete_collection(&mut self, collection: &str) -> Result<(), VolumeError> {
+        let mut first_error = None;
         let vids: Vec<VolumeId> = self
             .volumes
             .iter()
-            .filter(|(_, v)| v.collection == collection && !v.is_compacting())
+            .filter(|(_, v)| v.collection == collection)
             .map(|(vid, _)| *vid)
             .collect();
 
@@ -793,6 +794,7 @@ impl DiskLocation {
             if let Some(v) = self.volumes.remove(&vid) {
                 if let Err(e) = v.destroy(false, false, false) {
                     warn!(volume_id = vid.0, error = %e, "delete collection: failed to destroy volume");
+                    first_error.get_or_insert(e);
                     self.volumes.insert(vid, v);
                 } else {
                     crate::metrics::VOLUME_GAUGE
@@ -819,7 +821,7 @@ impl DiskLocation {
                 ec_vol.destroy();
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     // ---- Metrics ----
@@ -891,13 +893,7 @@ impl DiskLocation {
             if vol.is_read_only() {
                 continue;
             }
-            // A preallocated volume already holds its space on disk.
-            let dat_size = vol
-                .dat_file_size()
-                .unwrap_or(0)
-                .max(vol.dat_allocated_size());
-            let idx_size = vol.idx_file_size();
-            let used = dat_size + idx_size;
+            let used = vol.disk_footprint();
             if volume_size_limit > used {
                 unused += volume_size_limit - used;
             }
@@ -2221,6 +2217,65 @@ mod tests {
 
         loc.delete_collection("pics").unwrap();
         assert_eq!(loc.volumes_len(), 1);
+        assert!(loc.find_volume(VolumeId(3)).is_some());
+    }
+
+    // A write holds the sync lock across its fsync; a delete waits for it
+    // and refuses only a volume a compaction has claimed.
+    #[test]
+    fn test_delete_collection_waits_for_an_in_flight_write() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        for vid in [1, 2] {
+            loc.create_volume(
+                VolumeId(vid),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    collection: "pics",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let writing = loc.find_volume(VolumeId(1)).unwrap();
+        let (held, holding) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _sync_guard = writing.sync_lock_for_test();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        holding.recv().unwrap();
+        loc.delete_collection("pics").unwrap();
+        writer.join().unwrap();
+        assert_eq!(loc.volumes_len(), 0);
+
+        loc.create_volume(
+            VolumeId(3),
+            NeedleMapKind::InMemory,
+            &VolumeSpec {
+                collection: "pics",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let claim = loc
+            .find_volume(VolumeId(3))
+            .unwrap()
+            .claim_compaction()
+            .unwrap();
+        assert!(loc.delete_volume(VolumeId(3), false, false, false).is_err());
+        assert!(loc.delete_collection("pics").is_err());
+        drop(claim);
         assert!(loc.find_volume(VolumeId(3)).is_some());
     }
 

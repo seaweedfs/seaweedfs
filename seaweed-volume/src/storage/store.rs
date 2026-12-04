@@ -3708,9 +3708,10 @@ mod tests {
         let (committed, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+            let claim = vol.claim_compaction();
             let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
             let _lease = vol.instance().write_lock();
-            let _ = committed.send(vol.commit_compact_held());
+            let _ = committed.send(claim.and_then(|claim| vol.commit_compact_held(&claim)));
         });
         result
     }
@@ -3805,6 +3806,39 @@ mod tests {
     #[test]
     fn test_read_plan_waits_out_a_commit_swap_window_redb() {
         check_read_plan_waits_out_a_commit_swap_window(NeedleMapKind::Redb, VolumeId(83));
+    }
+
+    /// The heartbeat reads every volume of the server in turn, so while a
+    /// commit holds the volume it reports the status the commit started from,
+    /// rather than an empty volume or one it has to wait out the reload for.
+    #[test]
+    fn test_status_during_a_commit_is_the_status_it_started_from() {
+        let vid = VolumeId(1365);
+        let tmp = TempDir::new().unwrap();
+        let store =
+            store_ready_to_commit(tmp.path().to_str().unwrap(), vid, NeedleMapKind::InMemory);
+        let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+        let before = vol.collect_status();
+        assert_eq!(before.file_count, 1);
+        let footprint = vol.disk_footprint();
+        let (_hook, in_window, release) = hold_commit_in_swap_window(vid);
+        let commit = commit_like_the_rpc(store.clone(), vid);
+        in_window
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the commit never reached its swap window");
+
+        let during = vol.collect_status();
+        let footprint_during = vol.disk_footprint();
+        release.send(()).unwrap();
+        commit
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the commit never finished")
+            .unwrap();
+        assert_eq!(during, before);
+        assert_eq!(footprint_during, footprint);
+        let after = vol.collect_status();
+        assert_eq!(after.file_count, 1);
+        assert!(after.dat_file_size > 0);
     }
 
     /// A plan on a handle an unmount closed looks the volume up again and
@@ -3930,7 +3964,7 @@ mod tests {
         assert!(store.begin_compact_volume(vid, 0).unwrap().is_none());
         assert!(store.unmount_volume(vid).is_err());
         assert!(store.delete_volume(vid, false, false, false).is_err());
-        store.delete_collection("").unwrap();
+        assert!(store.delete_collection("").is_err());
         assert!(store.cleanup_compact_volume(vid).is_err());
         let (_, v) = store.find_volume(vid).unwrap();
         assert!(v.relocate_index_to(other.path().to_str().unwrap()).is_err());

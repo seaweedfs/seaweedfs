@@ -1046,8 +1046,36 @@ fn vacuum_ttl_expired(
     n.last_modified > 0 && now_secs >= n.last_modified + (ttl_minutes as u64) * 60
 }
 
+/// What the heartbeat reports about a loaded volume's files.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VolumeStatus {
+    pub max_file_key: NeedleId,
+    pub dat_file_size: u64,
+    pub dat_file_mod_time: u64,
+    pub file_count: i64,
+    pub deleted_count: i64,
+    pub deleted_size: u64,
+    pub compaction_revision: u16,
+}
+
+/// What a compaction commit pins for status reads while it holds the volume.
+#[derive(Clone, Copy)]
+struct CommitStatus {
+    status: VolumeStatus,
+    disk_footprint: u64,
+}
+
+/// Lets `collect_status` read the live volume again once a commit is done.
+struct CommitStatusHold<'a>(&'a Mutex<Option<CommitStatus>>);
+
+impl Drop for CommitStatusHold<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 /// Holds `Volume::is_compacting` set; dropping it clears the flag.
-struct CompactionClaim(Arc<AtomicBool>);
+pub(crate) struct CompactionClaim(Arc<AtomicBool>);
 
 impl CompactionClaim {
     fn try_claim(flag: &Arc<AtomicBool>) -> Option<Self> {
@@ -1757,6 +1785,11 @@ pub struct Volume {
     /// Shared with an in-flight `CompactionJob`, which runs off the store lock.
     is_compacting: Arc<AtomicBool>,
 
+    /// Go's statusLock and commitStatus: while a compaction commit holds the
+    /// volume, `collect_status` answers with the status it started from
+    /// instead of waiting out the reload.
+    commit_status: Mutex<Option<CommitStatus>>,
+
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
     /// remount that published a replacement) must fail closed instead of
@@ -1910,6 +1943,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1967,6 +2001,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1995,6 +2030,21 @@ impl Volume {
     /// Returns true if the volume is currently being compacted.
     pub fn is_compacting(&self) -> bool {
         self.is_compacting.load(Ordering::Acquire)
+    }
+
+    /// Confirms a missing `.dat` while holding the compaction claim: a commit
+    /// on Windows removes the `.dat` before it renames the compacted one in.
+    /// `settled` is false when a compaction holds the claim and the check must
+    /// wait. Mirrors Go's dataFileMissing.
+    pub fn data_file_missing(&self) -> (bool, bool) {
+        let dat = self.file_name(".dat");
+        if Path::new(&dat).exists() {
+            return (false, true);
+        }
+        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
+            return (false, false);
+        };
+        (!Path::new(&dat).exists(), true)
     }
 
     /// True once `close` ran: this handle is detached and any operation that
@@ -6025,10 +6075,13 @@ impl Volume {
     /// exceeds the file size when the file was preallocated with
     /// `FALLOC_FL_KEEP_SIZE`.
     pub fn dat_allocated_size(&self) -> u64 {
+        Self::dat_allocated_size_io(&self.io.read().unwrap())
+    }
+
+    fn dat_allocated_size_io(io: &VolumeIo) -> u64 {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let io = self.io.read().unwrap();
             io.dat_file
                 .as_ref()
                 .and_then(|f| f.metadata().ok())
@@ -6036,13 +6089,72 @@ impl Volume {
         }
         #[cfg(not(unix))]
         {
+            let _ = io;
             0
         }
     }
 
     /// Get the modification time of the .dat file as Unix seconds.
     pub fn dat_file_mod_time(&self) -> u64 {
+        Self::dat_file_mod_time_io(&self.io.read().unwrap())
+    }
+
+    /// What the heartbeat reports about the volume's files. Mirrors Go's
+    /// collectStatus.
+    pub fn collect_status(&self) -> VolumeStatus {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.status;
+        }
         let io = self.io.read().unwrap();
+        drop(held);
+        let nm = io.nm.as_ref();
+        VolumeStatus {
+            max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
+            dat_file_size: self.current_dat_file_size_io(&io).unwrap_or(0),
+            dat_file_mod_time: Self::dat_file_mod_time_io(&io),
+            file_count: nm.map_or(0, |nm| nm.file_count()),
+            deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
+            deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+            compaction_revision: self.super_block.read().unwrap().compaction_revision,
+        }
+    }
+
+    /// Pins what `collect_status` reports to the status a compaction commit
+    /// starts from, until the returned guard drops. The commit closes the
+    /// files and reloads the compacted ones under the `io` write lock, which
+    /// on a large volume outlasts the master's heartbeat timeout, and the
+    /// heartbeat reads every volume of the server in turn. Mirrors Go's
+    /// holdStatusForCommit.
+    fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
+        let status = self.collect_status();
+        let disk_footprint = self.disk_footprint();
+        *self.commit_status.lock().unwrap() = Some(CommitStatus {
+            status,
+            disk_footprint,
+        });
+        CommitStatusHold(&self.commit_status)
+    }
+
+    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
+    /// the volume, a preallocated .dat in full. While a commit holds the
+    /// volume it is the footprint the commit started from. Mirrors Go's
+    /// diskFootprint.
+    pub fn disk_footprint(&self) -> u64 {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.disk_footprint;
+        }
+        let io = self.io.read().unwrap();
+        drop(held);
+        let dat_size = self
+            .current_dat_file_size_io(&io)
+            .unwrap_or(0)
+            .max(Self::dat_allocated_size_io(&io));
+        dat_size + io.nm.as_ref().map_or(0, |nm| nm.index_file_size())
+    }
+
+    fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {
         if let Some(dat_file) = io.dat_file.as_ref() {
             dat_file
                 .metadata()
@@ -6155,6 +6267,7 @@ impl Volume {
     /// Commit a previously completed compaction: swap .cpd/.cpx to .dat/.idx and reload.
     /// Matches Go's isCompactionInProgress CompareAndSwap guard.
     pub fn commit_compact(&self) -> Result<(), VolumeError> {
+        let claim = self.claim_compaction()?;
         // Go parity: CommitCompact holds dataFileAccessLock, so the swap waits
         // out leased readers (a fast-read stream leases for its whole body).
         // Try-lock for callers that hold the store write lock; blocking there
@@ -6177,21 +6290,24 @@ impl Volume {
                 COMMIT_WAITS_FOR_READS,
             )));
         };
-        self.commit_compact_held()
+        self.commit_compact_held(&claim)
     }
 
-    /// `commit_compact` for callers already holding `data_file_sync_lock`
-    /// and the write lease — the swap must not land between a durable
-    /// write's append and its publish.
-    pub(crate) fn commit_compact_held(&self) -> Result<(), VolumeError> {
+    /// Claims the volume for a commit before its locks are taken, as Go's
+    /// CommitCompact does, so a delete refuses it instead of waiting it out.
+    pub(crate) fn claim_compaction(&self) -> Result<CompactionClaim, VolumeError> {
+        CompactionClaim::try_claim(&self.is_compacting).ok_or_else(|| self.compacting_error())
+    }
+
+    /// `commit_compact` for callers already holding the claim,
+    /// `data_file_sync_lock` and the write lease — the swap must not land
+    /// between a durable write's append and its publish.
+    pub(crate) fn commit_compact_held(&self, _claim: &CompactionClaim) -> Result<(), VolumeError> {
         // A handle detached between lookup and lease must not swap compacted
         // files over the ones its remounted replacement now owns.
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
-        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
-            return Err(self.compacting_error());
-        };
         // The reload would read the remote object through the compacted .idx.
         if self.has_remote_file() {
             let _ = fs::remove_file(self.file_name(".cpd"));
@@ -6205,6 +6321,7 @@ impl Volume {
     }
 
     fn do_commit_compact(&self) -> Result<(), VolumeError> {
+        let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
         if let Err(e) = self.makeup_diff() {
@@ -6732,8 +6849,12 @@ impl Volume {
     ) -> Result<(), VolumeError> {
         // Go's Destroy holds dataFileAccessLock: file unlinking must exclude
         // in-flight I/O from a shared handle, not just borrow exclusivity.
+        // Callers hold the store write guard and a commit claims the volume
+        // before it waits out leased readers, so claim first and refuse it.
+        let claim = self.claim_compaction()?;
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        drop(claim);
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:
         // index rows and live tallies drift apart on reload.
@@ -6833,6 +6954,12 @@ impl Volume {
     #[cfg(test)]
     pub(crate) fn io_read_for_test(&self) -> std::sync::RwLockReadGuard<'_, VolumeIo> {
         self.io.read().unwrap()
+    }
+
+    /// Holds `io` the way a compaction commit's reload does.
+    #[cfg(test)]
+    pub(crate) fn io_write_for_test(&self) -> std::sync::RwLockWriteGuard<'_, VolumeIo> {
+        self.io.write().unwrap()
     }
 
     /// Holds the lock a write waits on behind another write's fsync.
