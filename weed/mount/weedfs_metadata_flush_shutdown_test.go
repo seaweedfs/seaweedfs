@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"context"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -48,4 +49,33 @@ func TestFlushOpenFilesUploadsBufferedWrites(t *testing.T) {
 	if fh.dirtyMetadata {
 		t.Fatal("a refused change left the handle dirty")
 	}
+}
+
+// A close deferred to the writeback drain keeps that deferral through the
+// shutdown flush, so its last release drains instead of tearing down pages
+// the shutdown flush may still be uploading.
+func TestShutdownFlushKeepsDeferredClose(t *testing.T) {
+	cluster := newProofCluster()
+	_, addr := newProofFiler(t, cluster, newVolumeStub(t))
+	wfs := newProofMount(t, scopedMountToken(), addr)
+	wfs.option.WritebackCache = true
+	wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
+	wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
+	fh := openDirtyFile(t, wfs, cluster)
+
+	if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, true, metadataFlushTimeout); status != fuse.OK {
+		t.Fatalf("deferred close = %v", status)
+	}
+	if !wfs.flushOpenFiles() {
+		t.Fatal("shutdown flush failed")
+	}
+	if chunks := cluster.entry("/dir/file").GetChunks(); len(chunks) != 1 {
+		t.Fatalf("stored chunks = %v, want the buffered write uploaded", chunks)
+	}
+	wfs.ReleaseHandle(fh.fh)
+	if len(wfs.asyncFlushCh) != 1 {
+		t.Fatal("last release after the shutdown flush tore the handle down instead of draining it")
+	}
+	wfs.processAsyncFlushItem(<-wfs.asyncFlushCh)
+	wfs.asyncFlushWg.Wait()
 }
