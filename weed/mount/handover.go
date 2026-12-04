@@ -693,6 +693,7 @@ func (wfs *WFS) BeginTakeover(opts TakeoverOptions) (*Takeover, error) {
 	}
 	switch kind {
 	case headerRefused:
+		closeFd(fd)
 		reason, rerr := readPayload(conn, length)
 		if rerr != nil {
 			return nil, &HandoverRefusedError{Reason: "(no reason received)"}
