@@ -179,9 +179,9 @@ func TestScanReportsACancelDuringNamespaceListing(t *testing.T) {
 }
 
 // A bucket over the gather cap is scanned with the entries already read, not
-// listed again: a Lance-only namespace is listed once, as on master, and an
-// Iceberg one once by the scan and only by CatalogRecordRoots after that (two
-// calls, its paging ending on an empty page), also as on master.
+// listed again: a Lance-only namespace is listed once, and an Iceberg one once
+// by the scan and then only by CatalogRecordRoots (two calls, its paging
+// ending on an empty page).
 func TestScanOfALargeBucketListsItsNamespacesOnce(t *testing.T) {
 	limit := maxGatheredTableEntries
 	maxGatheredTableEntries = 1
@@ -217,7 +217,7 @@ func TestScanOfALargeBucketListsItsNamespacesOnce(t *testing.T) {
 			counting := newListCountingClient(client)
 			scanTables(t, counting, "")
 			if n := counting.count(path.Join(s3tables.TablesPath, rootsBucket, tc.ns)); n != tc.want {
-				t.Errorf("namespace %s listed %d times, want %d as on master", tc.ns, n, tc.want)
+				t.Errorf("namespace %s listed %d times, want %d", tc.ns, n, tc.want)
 			}
 		})
 	}

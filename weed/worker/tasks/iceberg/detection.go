@@ -95,18 +95,13 @@ func (h *Handler) scanTablesForMaintenance(
 			tableMatchers:     tableMatchers,
 			roots:             &bucketRoots{bucketName: bucketName},
 		}
-		// Unfiltered, the scan reads every namespace of the bucket, which is
-		// every catalog record the shared-location check compares against, so
-		// it gathers their roots on the way instead of listing them all again.
-		// A namespace filter leaves the others unread, and they may hold a
-		// record over a table's files, so that scan lists them when needed.
+		// An unfiltered scan reads every catalog record while it lists, so it
+		// gathers their roots on the way; a filtered one lists them on demand.
 		var namespaces []namespaceTables
 		gathered, rest := false, nsEntries
 		if nsMatchers == nil {
 			var ok bool
 			if namespaces, rest, gathered, ok = scan.listNamespaces(ctx, nsEntries); !ok {
-				// A listing the caller cut short is no bucket to skip: report
-				// it, as the next namespace's context check would.
 				if err := ctx.Err(); err != nil {
 					return tables, err
 				}
@@ -173,11 +168,9 @@ func (h *Handler) scanTablesForMaintenance(
 	return tables, nil
 }
 
-// maxGatheredTableEntries bounds how many table entries an unfiltered scan
-// holds for one bucket while it gathers the bucket's catalog roots. Past it,
-// the namespaces already listed are scanned from the entries read, the rest a
-// namespace at a time, as a filtered scan is, and the roots are listed
-// separately, so memory stays at the entries held when the cap was crossed.
+// maxGatheredTableEntries bounds the table entries an unfiltered scan holds for
+// one bucket; past it the rest is scanned a namespace at a time and the roots
+// are listed separately.
 var maxGatheredTableEntries = 10000
 
 // namespaceTables is one namespace's entries as the scan listed them.
@@ -186,12 +179,9 @@ type namespaceTables struct {
 	entries []*filer_pb.Entry
 }
 
-// bucketRoots resolves, once per bucket and only when a table needs it, the
-// catalog roots the shared-location check compares a table against. gathered
-// holds the namespace records' roots when the scan read them all itself; only
-// the live stage-creates are then left to list. Otherwise every record is
-// listed through CatalogRecordRoots. A failed listing leaves the roots
-// unresolved, so the next table tries again.
+// bucketRoots resolves a bucket's catalog roots once, when a table first needs
+// them. With gathered set only the stage-creates are left to list. A failed
+// listing leaves them unresolved, so the next table tries again.
 type bucketRoots struct {
 	bucketName string
 	gathered   map[string][]string
@@ -203,8 +193,7 @@ func (b *bucketRoots) get(ctx context.Context, client filer_pb.SeaweedFilerClien
 		return b.roots, nil
 	}
 	if b.gathered != nil {
-		// Read into a map of their own: a read that fails part way must
-		// leave no marker behind for the next try, which reads them afresh.
+		// a read that fails part way must leave no marker in gathered
 		staged := map[string][]string{}
 		if err := s3tables.AddStagedRoots(ctx, client, b.bucketName, staged); err != nil {
 			return nil, err
@@ -235,12 +224,9 @@ type bucketScan struct {
 }
 
 // listNamespaces lists every namespace of the bucket and gathers its catalog
-// roots. gathered is false when the bucket holds more entries than
-// maxGatheredTableEntries: namespaces then holds those listed so far, which
-// the caller scans without listing them again, and rest the entries not yet
-// listed, which it scans a namespace at a time. ok is false when a namespace
-// cannot be listed: it may hold a record over any table's files, so none of
-// the bucket's tables is maintained on this pass.
+// roots. Past maxGatheredTableEntries, gathered is false and rest holds the
+// namespaces not yet listed. ok is false when a namespace cannot be listed: it
+// may hold a record over any table's files, so the bucket is skipped this pass.
 func (s *bucketScan) listNamespaces(ctx context.Context, nsEntries []*filer_pb.Entry) (namespaces []namespaceTables, rest []*filer_pb.Entry, gathered, ok bool) {
 	roots := map[string][]string{}
 	held := 0
