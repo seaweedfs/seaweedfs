@@ -2,11 +2,13 @@ package weed_server
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -410,6 +412,7 @@ type FileInfo struct {
 	modifiedTime time.Time
 	etag         string
 	md5          []byte // content MD5 when the filer has it
+	mimeType     string // Content-Type stored by S3 or filer uploads
 	isDirectory  bool
 }
 
@@ -426,6 +429,25 @@ func (fi *FileInfo) ETag(ctx context.Context) (string, error) {
 		return "", webdav.ErrNotImplemented
 	}
 	return `"` + fi.etag + `"`, nil
+}
+
+// ContentType picks DAV:getcontenttype the way filer GET picks Content-Type.
+// Without it, webdav reads the first 512 bytes of every listed file whose
+// extension it does not know, to sniff a type. webdav puts the value into
+// the PROPFIND XML as is, so it comes back XML-escaped.
+func (fi *FileInfo) ContentType(ctx context.Context) (string, error) {
+	if fi.mimeType != "" {
+		// the stored type is whatever header the uploader sent
+		var escaped strings.Builder
+		if err := xml.EscapeText(&escaped, []byte(fi.mimeType)); err != nil {
+			return "", err
+		}
+		return escaped.String(), nil
+	}
+	if ctype := mime.TypeByExtension(path.Ext(fi.name)); ctype != "" {
+		return ctype, nil
+	}
+	return "application/octet-stream", nil
 }
 
 type WebDavFile struct {
@@ -838,6 +860,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		modifiedTime: time.Unix(entry.Attributes.Mtime, 0),
 		etag:         contentETag(entry),
 		md5:          contentMd5(entry),
+		mimeType:     entry.Attributes.Mime,
 		isDirectory:  entry.IsDirectory,
 	}
 

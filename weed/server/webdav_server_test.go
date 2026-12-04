@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1186,4 +1188,91 @@ func TestWebDavBasicAuth(t *testing.T) {
 	if _, ok := open.Handler.(basicAuthHandler); ok {
 		t.Fatalf("Basic Auth is on without a password")
 	}
+}
+
+// readRecordingFS records which paths webdav reads content from.
+type readRecordingFS struct {
+	webdav.FileSystem
+	mu   sync.Mutex
+	read []string
+}
+
+func (f *readRecordingFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return readRecordingFile{File: file, fs: f, name: name}, nil
+}
+
+type readRecordingFile struct {
+	webdav.File
+	fs   *readRecordingFS
+	name string
+}
+
+func (f readRecordingFile) Read(p []byte) (int, error) {
+	f.fs.mu.Lock()
+	f.fs.read = append(f.fs.read, f.name)
+	f.fs.mu.Unlock()
+	return f.File.Read(p)
+}
+
+// PROPFIND answers DAV:getcontenttype from the entry: the stored MIME type,
+// else the extension, else application/octet-stream. Reading each listed file
+// to sniff its type costs a filer lookup and a volume read per file.
+func TestPropfindContentTypeWithoutReadingFiles(t *testing.T) {
+	inline := func(name, mimeType string) *filer_pb.Entry {
+		content := []byte("plain text, which sniffing would call text/plain")
+		return &filer_pb.Entry{Name: name, Content: content, Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	dir := &filer_pb.Entry{Name: "b", IsDirectory: true}
+	fs, _ := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b":           dir,
+		"/buckets/b/":          dir, // the fake filer has no trailing-slash lookup
+		"/buckets/b/stored":    inline("stored", "image/png"),
+		"/buckets/b/notes.txt": inline("notes.txt", ""),
+		"/buckets/b/blob":      inline("blob", ""),
+		"/buckets/b/odd":       inline("odd", "a&b</D:getcontenttype><x>"),
+		"/buckets/b/sub":       {Name: "sub", IsDirectory: true},
+	})
+	rec := &readRecordingFS{FileSystem: fs}
+	h := listedEntriesHandler{next: &webdav.Handler{FileSystem: rec, LockSystem: webdav.NewMemLS()}}
+
+	req := httptest.NewRequest("PROPFIND", "/buckets/b/", nil)
+	req.Header.Set("Depth", "1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPFIND status %d: %s", w.Code, w.Body)
+	}
+
+	var ms struct {
+		Responses []struct {
+			Href        string `xml:"href"`
+			ContentType string `xml:"propstat>prop>getcontenttype"`
+		} `xml:"response"`
+	}
+	if err := xml.Unmarshal(w.Body.Bytes(), &ms); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range ms.Responses {
+		if r.ContentType != "" {
+			got[r.Href] = r.ContentType
+		}
+	}
+	want := map[string]string{
+		"/buckets/b/stored":    "image/png",
+		"/buckets/b/notes.txt": "text/plain; charset=utf-8",
+		"/buckets/b/blob":      "application/octet-stream",
+		"/buckets/b/odd":       "a&b</D:getcontenttype><x>", // escaped on the wire
+	}
+	assert.Equal(t, want, got, "folders carry no getcontenttype")
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	assert.Empty(t, rec.read, "PROPFIND read file content")
 }
