@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -86,6 +88,12 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 		var raw []byte
 		if err != nil && id == "" {
 			cancel()
+			// A failed dial sent no admission request. Other transport
+			// failures may have lost an applied request's answer.
+			var network *net.OpError
+			if errors.As(err, &network) && network.Op == "dial" && chunkTransportFailure(err) {
+				return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, "blockvolume not reachable: "+err.Error(), true)
+			}
 			return unknown(name + " admission answer was not received (" + err.Error() + "); no second one was started")
 		}
 		if err == nil {
