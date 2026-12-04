@@ -714,8 +714,7 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 		return err
 	}
 
-	// A KMS block that doesn't load keeps the previous providers, and the identities still
-	// apply so a reload can revoke access. Its error comes after them, and startup stops on it.
+	// The identities still apply when the KMS block fails, so a reload can revoke access.
 	kmsErr := iam.initializeKMSFromConfig(content)
 
 	// fromStaticFile=true: this file is the source of truth for its static
