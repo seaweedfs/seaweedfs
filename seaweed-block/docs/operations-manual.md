@@ -119,25 +119,25 @@ systemd and root access.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
-   for example `v1.1.0`. Download the release tarball and check it:
+   for example `v1.1.1`. Download the release tarball and check it:
 
    ```sh
-   TAG=v1.1.0
+   TAG=v1.1.1
    git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block   # git's detached-HEAD note here is expected
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS     # sw-block-<TAG>-linux-amd64.tar.gz: OK
-   tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1   # v1.1.0 (see below for v1.1.1 and later)
-   sha256sum -c SHA256SUMS                      # v1.1.0: all four OK
+   tar -xzf sw-block-$TAG-linux-amd64.tar.gz
 
    ./blockvolume --version      # revision=<commit>
-   git rev-parse HEAD           # the same commit (v1.1.0 is ff6b0b1bb481d22ee2abc9206bf1ef19938787f5)
+   git rev-parse HEAD           # the same commit
    ```
 
    From v1.1.1 the archive is flat (`blockmaster`, `blockvolume` and `sw-block` at its top) and `SHA256SUMS` lists
-   only the archive: check the archive as above, then extract it without `--strip-components`
-   (`tar -xzf sw-block-$TAG-linux-amd64.tar.gz`). The binaries themselves are checked by `--version`: each must
-   print the tag's commit, as `git rev-parse HEAD` shows it.
+   only the archive. The binaries themselves are checked by `--version`: each must print the tag's commit, as
+   `git rev-parse HEAD` shows it. v1.1.0's archive kept the binaries in a directory: extract it with
+   `--strip-components=1`, then `sha256sum -c SHA256SUMS` checks all four files (v1.1.0 is
+   ff6b0b1bb481d22ee2abc9206bf1ef19938787f5).
 
    Releases without a tarball (v1.0.x) take the binaries from the **release image**, which needs Docker or Podman
    (`docker.io` on Ubuntu; `podman podman-docker` on RHEL):

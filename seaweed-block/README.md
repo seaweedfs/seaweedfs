@@ -79,16 +79,16 @@ A trial on a disposable Linux host, not for data you keep. You need `nvme-cli`, 
 `mini` prints), and SeaweedFS's `weed` binary (tested with SeaweedFS 4.53).
 
 ```bash
-TAG=v1.1.0
+TAG=v1.1.1
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
 ./blockvolume --version      # must print the tag's commit
 ./sw-block mini --dir ./swb-mini --weed /path/to/weed
 ```
 
-This is for v1.1.0, whose archive keeps the binaries in a directory. From v1.1.1 the archive holds the three binaries
-at its top and `SHA256SUMS` lists the archive: extract it without `--strip-components`.
+v1.1.0's archive kept the binaries in a directory (extract it with `--strip-components=1`); from v1.1.1 they are at
+the archive's top.
 
 **What it shows today:**
 - `mini` starts `weed mini`, `blockmaster` and one `blockvolume`: volume `v1`, 256 MiB, on loopback.
@@ -102,8 +102,8 @@ at its top and `SHA256SUMS` lists the archive: extract it without `--strip-compo
 - Other ways to install (the release image, a build from the tag): [operations manual](docs/operations-manual.md#1-install-the-binaries-and-units).
 - Services, restore and a second host: [standalone deployment](docs/standalone-deployment.md) and
   [two hosts and a planned move](docs/operations-manual.md#appendix-b-two-hosts-and-a-planned-move).
-- Kubernetes (alpha): [Kubernetes quick start](docs/quickstart-kubernetes.md). v1.1.0's generated pod cannot start,
-  so use v1.1.1 or later.
+- Kubernetes (alpha): [Kubernetes quick start](docs/quickstart-kubernetes.md), with v1.1.1. v1.1.0's generated pod
+  cannot start.
 
 ## How it works
 
