@@ -162,6 +162,10 @@ func writeControl(w io.Writer, m *controlMsg) error {
 	if err != nil {
 		return err
 	}
+	// The peer refuses a larger frame.
+	if len(body) > maxControlFrame {
+		return fmt.Errorf("handover: control frame of %d bytes", len(body))
+	}
 	buf := make([]byte, 4, 4+len(body))
 	binary.BigEndian.PutUint32(buf, uint32(len(body)))
 	_, err = w.Write(append(buf, body...))

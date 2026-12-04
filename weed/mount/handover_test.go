@@ -414,6 +414,15 @@ func TestHandoverRefusals(t *testing.T) {
 	})
 }
 
+// A frame the peer would refuse is not sent.
+func TestWriteControlRefusesOversizedFrame(t *testing.T) {
+	var sent strings.Builder
+	err := writeControl(&sent, &controlMsg{Type: ctlAbort, Reason: strings.Repeat("x", maxControlFrame)})
+	if err == nil || sent.Len() != 0 {
+		t.Fatalf("error %v with %d bytes sent, want an error and nothing sent", err, sent.Len())
+	}
+}
+
 // A hello that is not one is refused, and so is a peer of another protocol.
 func TestHandoverBadHello(t *testing.T) {
 	r := newHandoverRig(t, HandoverOptions{})
