@@ -178,6 +178,8 @@ type CompleteMultipartUploadResult struct {
 
 	// Store the VersionId internally for setting HTTP header, but don't marshal to XML
 	VersionId *string `xml:"-"`
+
+	SSE SSEResponseMetadata `xml:"-"`
 }
 
 // copySSEHeadersFromFirstPart copies all SSE-related headers from the first part to the destination entry
@@ -251,12 +253,13 @@ type multipartCompletionState struct {
 	objectDir, objectName   string                // where this completion writes its object (the version file when versioned)
 }
 
-func completeMultipartResult(r *http.Request, input *s3.CompleteMultipartUploadInput, etag string, entry *filer_pb.Entry) *CompleteMultipartUploadResult {
+func (s3a *S3ApiServer) completeMultipartResult(r *http.Request, input *s3.CompleteMultipartUploadInput, etag string, entry *filer_pb.Entry) *CompleteMultipartUploadResult {
 	result := &CompleteMultipartUploadResult{
 		Location: aws.String(fmt.Sprintf("%s://%s/%s/%s", getRequestScheme(r), r.Host, url.PathEscape(*input.Bucket), urlPathEscape(*input.Key))),
 		Bucket:   input.Bucket,
 		ETag:     aws.String(etag),
 		Key:      objectKey(input.Key),
+		SSE:      s3a.completedObjectSSE(entry),
 	}
 	if entry != nil && entry.Extended != nil {
 		if versionIdBytes, ok := entry.Extended[s3_constants.ExtVersionIdKey]; ok {
@@ -269,6 +272,22 @@ func completeMultipartResult(r *http.Request, input *s3.CompleteMultipartUploadI
 		result.ChecksumType = string(entry.Extended[s3_constants.ExtChecksumType])
 	}
 	return result
+}
+
+// completedObjectSSE is the encryption CompleteMultipartUpload reports, read
+// from the object entry the way HEAD reads it; AWS sends no SSE-C headers here.
+func (s3a *S3ApiServer) completedObjectSSE(entry *filer_pb.Entry) SSEResponseMetadata {
+	switch s3a.detectPrimarySSEType(entry) {
+	case s3_constants.SSETypeS3:
+		return SSEResponseMetadata{SSEType: s3_constants.SSETypeS3}
+	case s3_constants.SSETypeKMS:
+		sse := SSEResponseMetadata{SSEType: s3_constants.SSETypeKMS}
+		if key, err := DeserializeSSEKMSMetadata(entry.Extended[s3_constants.SeaweedFSSSEKMSKey]); err == nil {
+			sse.KMSKeyID, sse.BucketKeyEnabled = key.KeyID, key.BucketKeyEnabled
+		}
+		return sse
+	}
+	return SSEResponseMetadata{}
 }
 
 func extractMultipartSSES3Info(entry *filer_pb.Entry) (*multipartSSES3Info, error) {
@@ -760,6 +779,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		completionState.objectDir, completionState.objectName = dirName, entryName
 
 		etagQuote := "\"" + completionState.multipartETag + "\""
+		var completedEntry *filer_pb.Entry
 		// Check if versioning is configured for this bucket BEFORE creating any files.
 		versioningState, vErr := s3a.getVersioningState(*input.Bucket)
 		if vErr != nil {
@@ -831,6 +851,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 				versionEntry.Attributes.FileSize = uint64(completionState.offset)
 				versionEntry.Attributes.Mtime = versionMtime
+				completedEntry = versionEntry
 			}
 
 			// Construct entry with metadata for caching in .versions directory
@@ -905,6 +926,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				Key:          objectKey(input.Key),
 				VersionId:    aws.String(versionId),
 				ChecksumType: completionState.checksumType,
+				SSE:          s3a.completedObjectSSE(completedEntry),
 			}
 			output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
 			return s3err.ErrNone
@@ -968,6 +990,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 					entry.Attributes.Mime = completionState.mime
 				}
 				entry.Attributes.FileSize = uint64(completionState.offset)
+				completedEntry = entry
 			}, removal, cond, versionsDir)
 			if err != nil {
 				if errors.Is(err, errUploadRemoved) {
@@ -1006,6 +1029,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				ETag:         aws.String(etagQuote),
 				Key:          objectKey(input.Key),
 				ChecksumType: completionState.checksumType,
+				SSE:          s3a.completedObjectSSE(completedEntry),
 				// VersionId field intentionally omitted for suspended versioning
 			}
 			output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
@@ -1069,6 +1093,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			if completionState.entityWithTtl {
 				entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 			}
+			completedEntry = entry
 		}, removal, cond, "")
 		if err != nil {
 			if errors.Is(err, errUploadRemoved) {
@@ -1098,6 +1123,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			ETag:         aws.String(etagQuote),
 			Key:          objectKey(input.Key),
 			ChecksumType: completionState.checksumType,
+			SSE:          s3a.completedObjectSSE(completedEntry),
 		}
 		output.SetChecksum(completionState.checksumHeaderName, completionState.checksumValue)
 		return s3err.ErrNone
@@ -1293,7 +1319,7 @@ func (s3a *S3ApiServer) committedCompletion(r *http.Request, input *s3.CompleteM
 	if uploadId, ok := entry.Extended[s3_constants.SeaweedFSUploadId]; !ok || string(uploadId) != *input.UploadId {
 		return nil, nil
 	}
-	return completeMultipartResult(r, input, getEtagFromEntry(entry), entry), entry
+	return s3a.completeMultipartResult(r, input, getEtagFromEntry(entry), entry), entry
 }
 
 // resumeCommittedObject finds an entry this upload already committed at the
@@ -1324,7 +1350,7 @@ func (s3a *S3ApiServer) resumeCommittedObject(r *http.Request, input *s3.Complet
 		glog.Errorf("completeMultipartUpload: failed to retire the null delete marker for %s/%s: %v", *input.Bucket, *input.Key, err)
 		return nil, s3err.ErrInternalError
 	}
-	return completeMultipartResult(r, input, getEtagFromEntry(entry), entry), s3err.ErrNone
+	return s3a.completeMultipartResult(r, input, getEtagFromEntry(entry), entry), s3err.ErrNone
 }
 
 // Metadata-only: the version file's chunks are the still-registered parts'
