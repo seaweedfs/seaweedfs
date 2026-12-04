@@ -282,3 +282,27 @@ func TestRemoveExpiredLeftoverNeedsAStoreThatLeavesSome(t *testing.T) {
 		t.Fatal("an empty directory was removed on a store that leaves nothing of an expired row")
 	}
 }
+
+func TestRemoveExpiredLeftoverKeepsADirectoryHoldingAnObject(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	store := &leftoverStore{stubFilerStore: stub, leftovers: map[util.FullPath]bool{"/buckets/cam/day1/tmp": true}}
+	f.Store = NewFilerStoreWrapper(store)
+	f.DirBucketsPath = "/buckets"
+	f.FilerConf = NewFilerConf()
+	if err := f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/day1/", Ttl: "1h"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, dir := range []string{"/buckets", "/buckets/cam"} {
+		putSweepTestEntry(t, stub, dir, true, 0, now)
+	}
+	promoted := &Entry{FullPath: "/buckets/cam/day1", Attr: Attr{Mode: os.ModeDir | 0o755, Crtime: now, Mtime: now}, Content: []byte("day1 object")}
+	if err := stub.InsertEntry(context.Background(), promoted); err != nil {
+		t.Fatal(err)
+	}
+
+	f.RemoveExpiredLeftover(context.Background(), "/buckets/cam/day1/tmp")
+	if stub.getEntry("/buckets/cam/day1") == nil {
+		t.Fatal("removed the directory that still holds the day1 object")
+	}
+}
