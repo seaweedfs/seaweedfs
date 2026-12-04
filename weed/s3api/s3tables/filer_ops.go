@@ -417,24 +417,20 @@ func snapshotExtended(extended map[string][]byte, keys ...string) map[string][]b
 
 // getExtendedAttribute gets an extended attribute from an entry
 func (h *S3TablesHandler) getExtendedAttribute(ctx context.Context, client filer_pb.SeaweedFilerClient, path, key string) ([]byte, error) {
-	dir, name := splitPath(path)
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: dir,
-		Name:      name,
-	})
+	entry, err := h.lookupEntry(ctx, client, path)
 	if err != nil {
 		return nil, err
 	}
+	return extendedAttr(entry, key)
+}
 
-	if resp.Entry.Extended == nil {
-		return nil, fmt.Errorf("%w: %s", ErrAttributeNotFound, key)
-	}
-
-	data, ok := resp.Entry.Extended[key]
+// extendedAttr is getExtendedAttribute on an entry already looked up, so a
+// caller needing several attributes of one entry reads it once.
+func extendedAttr(entry *filer_pb.Entry, key string) ([]byte, error) {
+	data, ok := entry.Extended[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrAttributeNotFound, key)
 	}
-
 	return data, nil
 }
 
