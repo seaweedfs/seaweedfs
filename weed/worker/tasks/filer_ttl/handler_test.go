@@ -135,13 +135,18 @@ func (f *ttlFiler) asS3Object(event *filer_pb.SubscribeMetadataResponse, mtime t
 	return event
 }
 
-// addLifecycleRules gives a bucket an S3 lifecycle configuration.
-func (f *ttlFiler) addLifecycleRules(bucket string) {
+// addLifecycleRules gives a bucket an S3 lifecycle configuration, with the
+// fast path that stamps its rules' TTLs on writes when fastPath is set.
+func (f *ttlFiler) addLifecycleRules(bucket string, fastPath bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.put("/buckets/"+bucket, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+	extended := map[string][]byte{
 		scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>365</Days></Expiration></Rule></LifecycleConfiguration>`),
-	}})
+	}
+	if fastPath {
+		extended[s3_constants.ExtLifecycleTtlFastPathKey] = []byte("true")
+	}
+	f.put("/buckets/"+bucket, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: extended})
 }
 
 func (f *ttlFiler) remove(fullPath string) *filer_pb.SubscribeMetadataResponse {
@@ -587,7 +592,7 @@ func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
 	f := newTTLFiler(1)
 	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
 	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
-	f.addLifecycleRules("cam")
+	f.addLifecycleRules("cam", true)
 	f.asS3Object(f.write("/buckets/cam/kept-a-year.mp4", now, 365*24*3600), now)
 	f.asS3Object(f.write("/buckets/cam/lifecycle-expired.mp4", now.Add(-2*time.Hour), 3600), now.Add(-2*time.Hour))
 	last := f.write("/buckets/cam/path-ttl.mp4", now.Add(-2*time.Hour), 3600)
@@ -629,6 +634,25 @@ func TestExecuteExpiresS3ObjectsOfABucketWithoutLifecycleRules(t *testing.T) {
 	}
 	if got := f.cursors()["/buckets/cam/"].TsNs; got >= rewritten.TsNs {
 		t.Fatalf("cursor = %d, want it held below the waiting S3 object's event %d", got, rewritten.TsNs)
+	}
+}
+
+// Without the fast path a bucket's lifecycle rules stamp no TTL, so a flagged
+// object there got its TTL from the path rule, which expires it.
+func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
+	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
+	f.addLifecycleRules("cam", false)
+	f.asS3Object(f.write("/buckets/cam/day1/expired.mp4", now.Add(-2*time.Hour), 3600), now.Add(-2*time.Hour))
+	address := serveFiler(t, f)
+
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("run: %s", c.ErrorMessage)
+	}
+	if f.row("/buckets/cam/day1/expired.mp4") != nil {
+		t.Fatal("an S3 object past its path TTL is still stored in a bucket whose lifecycle rules stamp no TTL")
 	}
 }
 

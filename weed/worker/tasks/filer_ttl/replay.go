@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -95,7 +96,8 @@ func owner(rules []ttlRule, path string) string {
 	return found
 }
 
-// lifecycleBuckets are the buckets that have S3 lifecycle rules.
+// lifecycleBuckets are the buckets whose lifecycle rules stamp object TTLs
+// at write time, the opt-in fast path. Elsewhere only a path rule does.
 type lifecycleBuckets struct {
 	dir   string // the buckets directory, ending in a slash
 	names map[string]bool
@@ -106,19 +108,30 @@ func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClien
 	if dirBuckets == "" {
 		return found, nil
 	}
-	inputs, _, err := scheduler.LoadCompileInputs(ctx, client, dirBuckets)
-	if err != nil {
-		return nil, fmt.Errorf("lifecycle buckets: %w", err)
+	const pageSize = 1024
+	for startFrom := ""; ; {
+		count := 0
+		err := filer_pb.SeaweedList(ctx, client, dirBuckets, "", func(entry *filer_pb.Entry, isLast bool) error {
+			count++
+			startFrom = entry.Name
+			if entry.IsDirectory && string(entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey]) == "true" &&
+				len(entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]) > 0 {
+				found.names[entry.Name] = true
+			}
+			return nil
+		}, startFrom, false, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("lifecycle buckets: %w", err)
+		}
+		if count < pageSize {
+			return found, nil
+		}
 	}
-	for _, input := range inputs {
-		found.names[input.Bucket] = true
-	}
-	return found, nil
 }
 
 // expires reports whether entry is left to the s3_lifecycle job. The filer
 // puts the S3 expiry flag on every S3 object it gives a TTL, a path rule's
-// TTL as well, and that job only evaluates buckets with lifecycle rules.
+// TTL as well, and that job expires by its rules, not by the stamped TTL.
 func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
 	if !entry.IsExpireS3Enabled() {
 		return false
