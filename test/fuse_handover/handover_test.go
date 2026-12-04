@@ -243,7 +243,7 @@ func TestHandoverEndToEnd(t *testing.T) {
 	// lazily if weed could not.
 	if _, ok := mountAt(m.mnt); ok {
 		t.Logf("the mount outlived its last process (weed's own unmount: %s)", lastMatching(e.log(), "failed to unmount"))
-		exec.Command("fusermount3", "-uz", m.mnt).Run()
+		unmountLazily(m.mnt)
 	}
 	require.Eventually(t, func() bool { _, ok := mountAt(m.mnt); return !ok }, 20*time.Second, 100*time.Millisecond, "mount still present after the last process stopped")
 }

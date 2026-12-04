@@ -202,7 +202,7 @@ func (c *cluster) stop() {
 		terminate(p)
 	}
 	for _, mp := range mountsUnder(c.base) {
-		exec.Command("fusermount3", "-uz", mp).Run()
+		unmountLazily(mp)
 	}
 	if c.mini != nil {
 		terminate(c.mini)
@@ -216,6 +216,17 @@ func (c *cluster) stop() {
 		return
 	}
 	os.RemoveAll(c.base)
+}
+
+// unmountLazily detaches a mount with whichever fusermount the host has: a
+// fuse3 host has fusermount3, and a fuse2 host, such as CentOS 7 or an Alpine
+// image with the fuse package, only fusermount.
+func unmountLazily(dir string) {
+	for _, helper := range []string{"fusermount3", "fusermount"} {
+		if exec.Command(helper, "-uz", dir).Run() == nil {
+			return
+		}
+	}
 }
 
 func terminate(p *weedProc) {

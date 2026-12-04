@@ -5,7 +5,6 @@ package fuse_handover
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -95,7 +94,7 @@ func TestHandoverPauseByInodes(t *testing.T) {
 
 	terminate(b)
 	if _, ok := mountAt(m.mnt); ok {
-		exec.Command("fusermount3", "-uz", m.mnt).Run()
+		unmountLazily(m.mnt)
 	}
 	require.Eventually(t, func() bool { _, ok := mountAt(m.mnt); return !ok }, 20*time.Second, 100*time.Millisecond)
 }
