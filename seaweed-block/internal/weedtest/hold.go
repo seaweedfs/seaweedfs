@@ -1,8 +1,8 @@
 package weedtest
 
 import (
+	"fmt"
 	"net"
-	"strconv"
 	"testing"
 )
 
@@ -12,9 +12,20 @@ import (
 // The hold ends when t ends.
 func HoldWithoutListening(t testing.TB, port int) {
 	t.Helper()
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	release, err := TryHoldWithoutListening(port)
 	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(release)
+}
+
+// TryHoldWithoutListening is HoldWithoutListening for a caller that handles
+// a port it cannot take (another process on the host holds it): it returns
+// the hold's release, or why the port could not be held.
+func TryHoldWithoutListening(port int) (release func(), err error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return nil, err
 	}
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -25,13 +36,14 @@ func HoldWithoutListening(t testing.TB, port int) {
 	conn, err := d.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		ln.Close()
-		t.Fatalf("hold port %s: %v", strconv.Itoa(port), err)
+		<-accepted
+		return nil, fmt.Errorf("hold port %d: %w", port, err)
 	}
-	t.Cleanup(func() {
+	return func() {
 		conn.Close()
 		ln.Close()
 		if c := <-accepted; c != nil {
 			c.Close()
 		}
-	})
+	}, nil
 }
