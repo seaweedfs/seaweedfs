@@ -347,6 +347,28 @@ func (nl *ItemList) ListNames(startFrom string, visitNamesFn func(name string) b
 	return nil
 }
 
+// ContainsName reports whether name is in the list, reading only the node that would hold it.
+func (nl *ItemList) ContainsName(name string) (bool, error) {
+	lookupKey := []byte(name)
+	_, nextNode, found, err := nl.skipList.FindGreaterOrEqual(lookupKey)
+	if err != nil {
+		return false, err
+	}
+	if found && bytes.Compare(nextNode.Key, lookupKey) == 0 {
+		return true, nil
+	}
+	var node *skiplist.SkipListElement
+	if found {
+		node, err = nl.skipList.LoadElement(nextNode.Prev)
+	} else {
+		node, err = nl.skipList.GetLargestNode()
+	}
+	if err != nil || node == nil {
+		return false, err
+	}
+	return nl.NodeContainsItem(node.Reference(), name), nil
+}
+
 func (nl *ItemList) IsEmpty() bool {
 	return nl.skipList.StartLevels[0] == nil
 }

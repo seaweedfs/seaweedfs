@@ -138,6 +138,19 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 
 }
 
+func hasChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) (bool, error) {
+	client := redisStore.Client
+	data, err := client.Get(ctx, key).Result()
+	if err != nil {
+		if err != redis.Nil {
+			return false, fmt.Errorf("read %s: %v", key, err)
+		}
+	}
+	store := newSkipListElementStore(key, client)
+	nameList := LoadItemList([]byte(data), key, client, store, maxNameBatchSizeLimit)
+	return nameList.ContainsName(name)
+}
+
 func listChildren(ctx context.Context, redisStore *UniversalRedis3Store, key string, startFileName string, eachFn func(name string) bool) error {
 	client := redisStore.Client
 	data, err := client.Get(ctx, key).Result()

@@ -246,11 +246,7 @@ func (store *UniversalRedis3Store) RemoveExpiredLeftover(ctx context.Context, fu
 		return false, nil
 	}
 	// Most misses are of a name that was never written: no member, nothing to do.
-	listed := false
-	if err := listChildren(ctx, store, store.getKey(genDirectoryListKey(dir)), name, func(fileName string) bool {
-		listed = fileName == name
-		return false
-	}); err != nil || !listed {
+	if listed, err := hasChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name); err != nil || !listed {
 		return false, err
 	}
 	return store.removeOrphanedDirectoryListMember(ctx, util.FullPath(dir), name)

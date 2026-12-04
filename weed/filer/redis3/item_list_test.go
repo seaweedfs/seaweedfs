@@ -70,3 +70,21 @@ func TestItemListListsFromInsideAnEarlierNode(t *testing.T) {
 		t.Fatalf("list from a0: %s, want [b c]", got)
 	}
 }
+
+func TestItemListContainsName(t *testing.T) {
+	store, dir := newTestStore(t)
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	// nodes [b d] and [f]
+	for _, name := range []string{"b", "d", "f"} {
+		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+	}
+	for name, want := range map[string]bool{"a": false, "b": true, "c": false, "d": true, "e": false, "f": true, "g": false} {
+		itemListOp(t, store, key, func(nl *ItemList) error {
+			got, err := nl.ContainsName(name)
+			if err == nil && got != want {
+				t.Errorf("ContainsName(%q) = %v, want %v", name, got, want)
+			}
+			return err
+		})
+	}
+}
