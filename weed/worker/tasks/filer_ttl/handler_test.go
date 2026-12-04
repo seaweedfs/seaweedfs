@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -144,6 +145,16 @@ func (f *ttlFiler) addLifecycleRules(bucket string) {
 		scheduler.BucketLifecycleConfigurationXMLKey: []byte(`<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>365</Days></Expiration></Rule></LifecycleConfiguration>`),
 		s3_constants.ExtLifecycleTtlFastPathKey:      []byte("true"),
 	}})
+}
+
+// lifecycleSignature is what a cursor of the rule at prefix saved under the
+// buckets' current lifecycle rules carries.
+func (f *ttlFiler) lifecycleSignature(prefix string, buckets ...string) int64 {
+	l := &lifecycleBuckets{dir: "/buckets/", rules: map[string][]*s3lifecycle.Rule{}}
+	for _, bucket := range buckets {
+		l.rules[bucket] = stampingRules(f.row("/buckets/" + bucket).Extended[scheduler.BucketLifecycleConfigurationXMLKey])
+	}
+	return l.signature(prefix)
 }
 
 func (f *ttlFiler) remove(fullPath string) *filer_pb.SubscribeMetadataResponse {
@@ -588,8 +599,8 @@ func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
 	now := time.Now()
 	f := newTTLFiler(1)
 	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
-	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano()}})
 	f.addLifecycleRules("cam")
+	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano(), Lifecycle: f.lifecycleSignature("/buckets/cam/", "cam")}})
 	f.asS3Object(f.write("/buckets/cam/kept-a-year.mp4", now, 365*24*3600), now)
 	yearAgo := now.Add(-366 * 24 * time.Hour)
 	f.asS3Object(f.write("/buckets/cam/lifecycle-expired.mp4", yearAgo, 365*24*3600), yearAgo)
@@ -602,11 +613,46 @@ func TestExecuteLeavesS3LifecycleExpiryToTheLifecycleJob(t *testing.T) {
 	if f.row("/buckets/cam/path-ttl.mp4") != nil {
 		t.Fatal("an entry past its path TTL is still stored")
 	}
-	if n := f.lookups["/buckets/cam/kept-a-year.mp4"] + f.lookups["/buckets/cam/lifecycle-expired.mp4"]; n != 0 {
-		t.Fatalf("entries with an S3 lifecycle expiry were looked up %d times", n)
+	if n := f.lookups["/buckets/cam/kept-a-year.mp4"] + f.lookups["/buckets/cam/lifecycle-expired.mp4"]; n != 0 || f.lists["/buckets/cam"] != 0 {
+		t.Fatalf("entries with an S3 lifecycle expiry were looked up %d times, rule listed %d times", n, f.lists["/buckets/cam"])
 	}
 	if got := f.cursors()["/buckets/cam/"].TsNs; got != last.TsNs {
 		t.Fatalf("cursor = %d, want the last event %d: an S3 lifecycle expiry held it", got, last.TsNs)
+	}
+}
+
+// An object the replay left to s3_lifecycle is reached again by listing the
+// rule once the bucket's fast-path rules change.
+func TestExecuteListsARuleAgainWhenItsBucketsLifecycleRulesChange(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
+	f.addLifecycleRules("cam")
+	f.saveCursors(t, map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: now.Add(-time.Hour).UnixNano(), Lifecycle: f.lifecycleSignature("/buckets/cam/", "cam")}})
+	yearAgo := now.Add(-366 * 24 * time.Hour)
+	f.asS3Object(f.write("/buckets/cam/stamped.mp4", yearAgo, 365*24*3600), yearAgo)
+	address := serveFiler(t, f)
+
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("run: %s", c.ErrorMessage)
+	}
+	if f.row("/buckets/cam/stamped.mp4") == nil || f.lists["/buckets/cam"] != 0 {
+		t.Fatalf("lists=%v: the object the fast path stamped was not left to s3_lifecycle", f.lists)
+	}
+	f.mu.Lock()
+	f.put("/buckets/cam", &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtLifecycleTtlFastPathKey: []byte("true")}})
+	f.mu.Unlock()
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("second run: %s", c.ErrorMessage)
+	}
+	if f.row("/buckets/cam/stamped.mp4") != nil || f.lists["/buckets/cam"] != 1 {
+		t.Fatalf("lists=%v: an expired object whose lifecycle rule was removed is still stored", f.lists)
+	}
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("third run: %s", c.ErrorMessage)
+	}
+	if f.lists["/buckets/cam"] != 1 {
+		t.Fatalf("rule listed %d times, want once", f.lists["/buckets/cam"])
 	}
 }
 

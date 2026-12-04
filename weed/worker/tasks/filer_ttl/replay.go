@@ -42,11 +42,14 @@ type ttlRule struct {
 // the last replay read with no entry left waiting, so the events up to it
 // are no longer needed. WalkAtNs, when set, is when the rule is listed again,
 // for a live entry the last listing met whose event the replay does not reach.
+// Lifecycle is the signature of the fast-path rules the rule's events were
+// read under.
 type ruleCursor struct {
-	TtlSec   int32 `json:"ttl_sec"`
-	TsNs     int64 `json:"ts_ns"`
-	ReadNs   int64 `json:"read_ns,omitempty"`
-	WalkAtNs int64 `json:"walk_at_ns,omitempty"`
+	TtlSec    int32 `json:"ttl_sec"`
+	TsNs      int64 `json:"ts_ns"`
+	ReadNs    int64 `json:"read_ns,omitempty"`
+	WalkAtNs  int64 `json:"walk_at_ns,omitempty"`
+	Lifecycle int64 `json:"lifecycle,omitempty"`
 }
 
 type savedCursors struct {
@@ -179,6 +182,30 @@ func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
 	return days > 0 && int64(entry.TtlSec) == days*secondsPerDay
 }
 
+// signature identifies the fast-path rules of the buckets prefix covers, and
+// is 0 without any.
+func (l *lifecycleBuckets) signature(prefix string) int64 {
+	var buckets []string
+	for bucket := range l.rules {
+		dir := l.dir + bucket + "/"
+		if strings.HasPrefix(dir, prefix) || strings.HasPrefix(prefix, dir) {
+			buckets = append(buckets, bucket)
+		}
+	}
+	if len(buckets) == 0 {
+		return 0
+	}
+	sort.Strings(buckets)
+	var b strings.Builder
+	for _, bucket := range buckets {
+		fmt.Fprintf(&b, "%s\n", bucket)
+		for _, r := range l.rules[bucket] {
+			fmt.Fprintf(&b, "%s\t%d\t%d\t%d\n", r.Prefix, r.ExpirationDays, r.FilterSizeGreaterThan, r.FilterSizeLessThan)
+		}
+	}
+	return util.HashStringToLong(b.String())
+}
+
 // expiresAt is when the filer's lookups and listings start treating entry as
 // gone; ok is false for an entry they never expire, and for one the
 // s3_lifecycle job expires.
@@ -256,7 +283,8 @@ func saveCursors(client filer_pb.SeaweedFilerClient, rules []ttlRule, name strin
 // whose unfinished events the filer no longer keeps. A live entry such a
 // listing meets that was last written before the window, for example one an
 // enclosing rule stamped with its longer TTL, has the rule listed again at
-// its deadline.
+// its deadline. A rule is also listed when the fast-path rules of the buckets
+// it covers change, for the objects its replay left to s3_lifecycle.
 func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, stats *runStats) error {
 	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
@@ -285,6 +313,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 	var walk []string
 	for _, rule := range rules {
 		c, found := saved[rule.prefix]
+		stamped := lifecycle.signature(rule.prefix)
 		switch {
 		case !found || c.TtlSec != rule.ttlSec:
 			window := time.Duration(max(rule.ttlSec, c.TtlSec)) * time.Second
@@ -293,10 +322,12 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 			c = ruleCursor{TtlSec: c.TtlSec, TsNs: logStart - 1}
 		case c.WalkAtNs != 0 && c.WalkAtNs <= runNow.UnixNano():
 			c.WalkAtNs = 0
+		case c.Lifecycle != stamped:
 		default:
 			cursors[rule.prefix] = c
 			continue
 		}
+		c.Lifecycle = stamped
 		cursors[rule.prefix] = c
 		walk = append(walk, rule.prefix)
 	}
