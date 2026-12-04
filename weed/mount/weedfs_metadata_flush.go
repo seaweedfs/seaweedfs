@@ -47,7 +47,7 @@ func (wfs *WFS) loopFlushDirtyMetadata() {
 // flushAllDirtyMetadata iterates through all open file handles and flushes
 // metadata for files that have dirty metadata (chunks uploaded but not yet persisted).
 func (wfs *WFS) flushAllDirtyMetadata() {
-	wfs.forEachDirtyHandle(func(fh *FileHandle) {
+	wfs.forEachOpenHandle(true, func(fh *FileHandle) {
 		if err := wfs.flushFileMetadata(fh); err != nil {
 			glog.Warningf("failed to flush metadata for %s: %v", fh.FullPath(), err)
 		}
@@ -56,22 +56,16 @@ func (wfs *WFS) flushAllDirtyMetadata() {
 
 // flushOpenFiles uploads the buffered data of every open file and commits
 // its metadata, as fsync would, so a terminated mount keeps the writes it
-// already acknowledged. Writes are refused from here on, and taking each
+// already acknowledged. Writes are refused from here on, and taking the
 // handle lock once waits out the writes already admitted.
 func (wfs *WFS) flushOpenFiles() bool {
 	wfs.shuttingDown.Store(true)
-	wfs.fhMap.RLock()
-	handles := make([]*FileHandle, 0, len(wfs.fhMap.inode2fh))
-	for _, fh := range wfs.fhMap.inode2fh {
-		handles = append(handles, fh)
-	}
-	wfs.fhMap.RUnlock()
-	for _, fh := range handles {
-		wfs.fhLockTable.ReleaseLock(fh.fh, wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock))
-	}
-
 	var failed atomic.Bool
-	wfs.forEachDirtyHandle(func(fh *FileHandle) {
+	wfs.forEachOpenHandle(false, func(fh *FileHandle) {
+		wfs.fhLockTable.ReleaseLock(fh.fh, wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock))
+		if !fh.dirtyMetadata {
+			return
+		}
 		if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); status != fuse.OK {
 			failed.Store(true)
 			glog.Warningf("failed to flush open file %s: %v", fh.FullPath(), status)
@@ -80,21 +74,21 @@ func (wfs *WFS) flushOpenFiles() bool {
 	return !failed.Load()
 }
 
-func (wfs *WFS) forEachDirtyHandle(fn func(fh *FileHandle)) {
-	var dirtyHandles []*FileHandle
+func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
+	var handles []*FileHandle
 	wfs.fhMap.RLock()
 	for _, fh := range wfs.fhMap.inode2fh {
-		if fh.dirtyMetadata {
-			dirtyHandles = append(dirtyHandles, fh)
+		if fh.dirtyMetadata || !dirtyOnly {
+			handles = append(handles, fh)
 		}
 	}
 	wfs.fhMap.RUnlock()
 
-	if len(dirtyHandles) == 0 {
+	if len(handles) == 0 {
 		return
 	}
 
-	glog.V(3).Infof("flushing %d open files", len(dirtyHandles))
+	glog.V(3).Infof("flushing %d open files", len(handles))
 
 	var wg sync.WaitGroup
 	concurrency := wfs.option.ConcurrentWriters
@@ -103,7 +97,7 @@ func (wfs *WFS) forEachDirtyHandle(fn func(fh *FileHandle)) {
 	}
 	sem := make(chan struct{}, concurrency)
 
-	for _, fh := range dirtyHandles {
+	for _, fh := range handles {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(handle *FileHandle) {
