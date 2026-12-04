@@ -301,9 +301,11 @@ func (w *workloads) start() {
 	var err error
 	w.lockFlock, err = os.OpenFile(w.flockPath, os.O_RDWR, 0)
 	require.NoError(t, err)
+	t.Cleanup(func() { w.lockFlock.Close() })
 	require.NoError(t, syscall.Flock(int(w.lockFlock.Fd()), syscall.LOCK_EX))
 	w.lockPosix, err = os.OpenFile(w.posixPath, os.O_RDWR, 0)
 	require.NoError(t, err)
+	t.Cleanup(func() { w.lockPosix.Close() })
 	lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: 0, Len: 0}
 	require.NoError(t, syscall.FcntlFlock(w.lockPosix.Fd(), syscall.F_SETLK, &lk))
 	w.requireLocksHeld("before the first handover")
