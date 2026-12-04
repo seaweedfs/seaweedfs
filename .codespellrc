@@ -1,6 +1,6 @@
 [codespell]
 # Ref: https://github.com/codespell-project/codespell#using-a-config-file
-skip = .git,.git-meta,.gitignore,.gitattributes,*.svg,go.sum,vendor,*.lock,*.css,*.min.*,.codespellrc,*_templ.go
+skip = .git,.git-meta,.gitignore,.gitattributes,*.svg,go.sum,vendor,*.lock,*.css,*.min.*,.codespellrc,*_templ.go,*.tla
 check-hidden = true
 # Ignore camelCase and PascalCase identifiers (very common in Go/Rust/JS
 # source, e.g. allLocations, publishErr, ReadInside, FlushInterval).
@@ -21,6 +21,7 @@ ignore-regex = \b[a-z]+[A-Z]\w*\b|\b[A-Z][a-z]+[A-Z]\w*\b
 # atleast: CLI mode literal string in test/benchmark/fuse_db/bin/sqlite_verify.py
 # sme: local variable for a *streamMutateError in mount tests
 # nin: AWS S3 Vectors "$nin" filter operator literal (API-defined, cannot rename)
-ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin
+# aer: NVMe Asynchronous Event Request (spec term, seaweed-block NVMe/TCP target)
+ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer
 # poligon: Yandex Disk API sandbox URL path (https://yandex.ru/dev/disk/poligon/)
 uri-ignore-words-list = poligon
