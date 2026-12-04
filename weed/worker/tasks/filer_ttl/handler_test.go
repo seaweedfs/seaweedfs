@@ -676,6 +676,39 @@ func TestExecuteExpiresS3ObjectsOfABucketWhoseLifecycleRulesStampNoTTL(t *testin
 	}
 }
 
+// The cursors an earlier version saved are past the S3 objects it skipped, so
+// they are not resumed: the rule is listed once more, which removes them.
+func TestExecuteListsARuleAgainWhoseCursorSkippedS3Objects(t *testing.T) {
+	now := time.Now()
+	f := newTTLFiler(1)
+	f.conf = filerConf(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/cam/", Ttl: "1h"})
+	skipped := f.asS3Object(f.write("/buckets/cam/day1/skipped.mp4", now.Add(-2*time.Hour), 3600), now.Add(-2*time.Hour))
+	content, err := json.Marshal(savedCursors{Rules: map[string]ruleCursor{"/buckets/cam/": {TtlSec: 3600, TsNs: skipped.TsNs, ReadNs: skipped.TsNs}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.put(fmt.Sprintf("%s/cursors-%d.json", cursorDir, f.signature), &filer_pb.Entry{Content: content, Attributes: &filer_pb.FuseAttributes{}})
+	f.mu.Unlock()
+	address := serveFiler(t, f)
+
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("run: %s", c.ErrorMessage)
+	}
+	if f.row("/buckets/cam/day1/skipped.mp4") != nil {
+		t.Fatal("an S3 object the earlier cursor had passed is still stored")
+	}
+	if f.lists["/buckets/cam"] != 1 || f.cursors()["/buckets/cam/"].TtlSec != 3600 {
+		t.Fatalf("lists=%v cursors=%v, want the rule listed once and a new cursor saved", f.lists, f.cursors())
+	}
+	if c := executeOn(t, address); !c.Success {
+		t.Fatalf("second run: %s", c.ErrorMessage)
+	}
+	if f.lists["/buckets/cam"] != 1 {
+		t.Fatalf("rule listed %d times, want once", f.lists["/buckets/cam"])
+	}
+}
+
 // A listing also schedules the next one for an S3 object the replay does not
 // reach, here one an enclosing rule stamped before the nested rule existed.
 func TestExecuteListsARuleAgainAtAnOlderS3ObjectsDeadline(t *testing.T) {

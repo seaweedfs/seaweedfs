@@ -181,9 +181,11 @@ func expiresAt(entry *filer.Entry, lifecycle *lifecycleBuckets) (deadline time.T
 }
 
 // cursorName is keyed by the store signature, so cursors that filer.sync
-// copies into another cluster's store are never read there.
+// copies into another cluster's store are never read there. The cursors
+// saved before v2 had moved past the S3 objects the replay then skipped;
+// under the new name every rule is listed once as new.
 func cursorName(signature int32) string {
-	return fmt.Sprintf("cursors-%d.json", signature)
+	return fmt.Sprintf("cursors-v2-%d.json", signature)
 }
 
 func loadCursors(ctx context.Context, client filer_pb.SeaweedFilerClient, name string) (map[string]ruleCursor, error) {
