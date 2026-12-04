@@ -101,10 +101,13 @@ for the checksum step):
 ```bash
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
 export PATH="$PWD:$PATH"
 sw-block --version
 ```
+
+From v1.1.1 the archive holds `blockmaster`, `blockvolume` and `sw-block` at its top level, so it is extracted without
+`--strip-components`; only v1.1.0's archive kept them in a directory, and this quick start does not use v1.1.0.
 
 To build it instead, install the Go version that `go.mod` names, as in
 [appendix A of the operations manual](operations-manual.md#appendix-a-build-from-source),
