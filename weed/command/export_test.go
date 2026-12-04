@@ -7,21 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
 func TestExportUnreadableNeedleBody(t *testing.T) {
-	oldDir, oldCollection, oldID := *export.dir, *export.collection, *export.volumeId
-	oldOutput, oldLimit, oldStatus := *output, *limit, commandExitStatus
-	oldTar, oldHeader, oldTemplate := tarOutputFile, tarHeader, fileNameTemplate
-	t.Cleanup(func() {
-		*export.dir, *export.collection, *export.volumeId = oldDir, oldCollection, oldID
-		*output, *limit, commandExitStatus = oldOutput, oldLimit, oldStatus
-		tarOutputFile, tarHeader, fileNameTemplate = oldTar, oldHeader, oldTemplate
-	})
-
 	for _, tc := range []struct {
 		name       string
 		indexLast  bool
@@ -46,29 +38,80 @@ func TestExportUnreadableNeedleBody(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			*export.dir, *export.collection, *export.volumeId = dir, "fix", 7
-			*output, *limit, commandExitStatus = filepath.Join(dir, "export.tar"), tc.limit, 0
-			runExport(cmdExport, nil)
-			if got := CommandExitStatus(); got != tc.wantStatus {
-				t.Errorf("exit status = %d, want %d", got, tc.wantStatus)
-			}
-
-			f, err := os.Open(*output)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			r := tar.NewReader(f)
-			if _, err = r.Next(); err != nil {
-				t.Fatal(err)
-			}
-			got, err := io.ReadAll(r)
-			if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{1}, 1000)) {
-				t.Fatalf("first member: %d bytes, error %v", len(got), err)
-			}
-			if h, err := r.Next(); err != io.EOF {
-				t.Fatalf("unexpected second member: %+v, error %v", h, err)
-			}
+			checkTestExport(t, dir, tc.limit, "", tc.wantStatus, bytes.Repeat([]byte{1}, 1000))
 		})
+	}
+}
+
+func TestExportNewerWithDamagedRecord(t *testing.T) {
+	const cutoff = 3600
+	since := time.Unix(cutoff, 0).In(localLocation).Format(timeFormat)
+	later := needle.Needle{Id: 2, Data: []byte("later"), LastModified: cutoff + 1, Flags: needle.FlagHasLastModifiedDate}
+	for _, tc := range []struct {
+		name        string
+		modified    uint64
+		damageDate  bool
+		wantStatus  int
+		wantMembers [][]byte
+	}{
+		{"before cutoff", 0, false, 0, [][]byte{later.Data}},
+		{"at cutoff", cutoff, false, 1, nil},
+		{"unreadable date", 0, true, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first := needle.Needle{Id: 1, Data: []byte("first"), LastModified: tc.modified, Flags: needle.FlagHasLastModifiedDate}
+			base, offsets := writeTestVolume(t, dir, needle.GetCurrentVersion(), first, later)
+			doFixOneVolume(dir, "fix_7", "fix", 7, true)
+			payload := offsets[0] + types.NeedleHeaderSize + types.DataSizeSize
+			overwriteAt(t, base+".dat", payload, []byte{'X'})
+			if tc.damageDate {
+				// The extra name field leaves too few bytes for the declared timestamp.
+				overwriteAt(t, base+".dat", payload+int64(len(first.Data)), []byte{needle.FlagHasName | needle.FlagHasLastModifiedDate})
+			}
+			checkTestExport(t, dir, 0, since, tc.wantStatus, tc.wantMembers...)
+		})
+	}
+}
+
+func checkTestExport(t *testing.T, dir string, maxEntries int, since string, wantStatus int, wantMembers ...[]byte) {
+	t.Helper()
+	oldDir, oldCollection, oldID := *export.dir, *export.collection, *export.volumeId
+	oldOutput, oldLimit, oldStatus := *output, *limit, commandExitStatus
+	oldTar, oldHeader, oldTemplate := tarOutputFile, tarHeader, fileNameTemplate
+	oldNewer, oldTime, oldUnix := *newer, newerThan, newerThanUnix
+	t.Cleanup(func() {
+		*export.dir, *export.collection, *export.volumeId = oldDir, oldCollection, oldID
+		*output, *limit, commandExitStatus = oldOutput, oldLimit, oldStatus
+		tarOutputFile, tarHeader, fileNameTemplate = oldTar, oldHeader, oldTemplate
+		*newer, newerThan, newerThanUnix = oldNewer, oldTime, oldUnix
+	})
+
+	*export.dir, *export.collection, *export.volumeId = dir, "fix", 7
+	*output, *limit, commandExitStatus = filepath.Join(dir, "export.tar"), maxEntries, 0
+	*newer, newerThanUnix = since, -1
+	if !runExport(cmdExport, nil) {
+		t.Fatal("export rejected test arguments")
+	}
+	if got := CommandExitStatus(); got != wantStatus {
+		t.Errorf("exit status = %d, want %d", got, wantStatus)
+	}
+	f, err := os.Open(*output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := tar.NewReader(f)
+	for i, want := range wantMembers {
+		if _, err := r.Next(); err != nil {
+			t.Fatalf("member %d: %v", i, err)
+		}
+		got, err := io.ReadAll(r)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("member %d: got %d bytes, want %d bytes, error %v", i, len(got), len(want), err)
+		}
+	}
+	if h, err := r.Next(); err != io.EOF {
+		t.Fatalf("unexpected tar member: %+v, error %v", h, err)
 	}
 }

@@ -118,14 +118,18 @@ func (scanner *VolumeFileScanner4Export) RequiresNeedleBody(n *needle.Needle, of
 		return false
 	}
 	selected, _ := scanner.selectNeedle(n, offset)
-	return selected
+	return selected && !beforeExportCutoff(n)
+}
+
+func beforeExportCutoff(n *needle.Needle) bool {
+	return newerThanUnix >= 0 && n.HasLastModifiedDate() && n.LastModified < uint64(newerThanUnix)
 }
 
 func (scanner *VolumeFileScanner4Export) VisitNeedle(n *needle.Needle, offset int64, needleHeader, needleBody []byte) error {
 	vid := scanner.vid
 	selected, found := scanner.selectNeedle(n, offset)
 	if selected {
-		if newerThanUnix >= 0 && n.HasLastModifiedDate() && n.LastModified < uint64(newerThanUnix) {
+		if beforeExportCutoff(n) {
 			glog.V(3).Infof("Skipping this file, as it's old enough: LastModified %d vs %d",
 				n.LastModified, newerThanUnix)
 			return nil

@@ -128,10 +128,14 @@ func (n *Needle) readNeedleDataVersion2(bytes []byte) (err error) {
 }
 func (n *Needle) readNeedleDataVersion2NonData(bytes []byte) (index int, err error) {
 	lenBytes := len(bytes)
-	if index < lenBytes {
-		n.Flags = bytes[index]
-		index = index + 1
+	if lenBytes == 0 {
+		return 0, nil
 	}
+	flags := bytes[index]
+	// A scanner may use the timestamp after a body read error. Expose its
+	// flag only once the timestamp itself has been decoded.
+	n.Flags = flags &^ FlagHasLastModifiedDate
+	index++
 	if index < lenBytes && n.HasName() {
 		n.NameSize = uint8(bytes[index])
 		index = index + 1
@@ -152,12 +156,13 @@ func (n *Needle) readNeedleDataVersion2NonData(bytes []byte) (index int, err err
 		n.Mime = bytes[index : index+int(n.MimeSize)]
 		index = index + int(n.MimeSize)
 	}
-	if index < lenBytes && n.HasLastModifiedDate() {
+	if flags&FlagHasLastModifiedDate != 0 {
 		if LastModifiedBytesLength+index > lenBytes {
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorIndexOutOfRange).Inc()
 			return index, fmt.Errorf("index out of range %d: %w", 4, ErrorCorrupted)
 		}
 		n.LastModified = util.BytesToUint64(bytes[index : index+LastModifiedBytesLength])
+		n.SetHasLastModifiedDate()
 		index = index + LastModifiedBytesLength
 	}
 	if index < lenBytes && n.HasTtl() {
