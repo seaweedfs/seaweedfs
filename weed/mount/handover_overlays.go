@@ -94,10 +94,11 @@ func (wfs *WFS) importOverlays(imp *handoverImport) {
 //
 // A record is dirty when the filer does not hold its latest state for sure:
 // the writer has it queued, has its write in flight, or waits to retry one that
-// failed. Writes in flight are not waited for: the successor writes the record
-// again, which gives the same result, as it registers under the same owner. An
-// inode whose removal timer has fired is only in the writer's hands, with no
-// path and no open left, and its record says just that: dirty, and no path.
+// failed. The export stopped the writer first (handOver), so the successor,
+// which registers under the same owner, writes these and no write of this
+// process lands after its own. An inode whose removal timer has fired is only
+// in the writer's hands, with no path and no open left, and its record says
+// just that: dirty, and no path.
 func (h *exportedHandles) capture() []*hpb.NfsRecord {
 	if h == nil {
 		return nil

@@ -118,10 +118,10 @@ func (e *handoverEncoder) write(frame *hpb.HandoverFrame) error {
 // a routed lock (it is never answered with EINTR, which the kernel turns into
 // a restart only for a caller with a signal pending); a background create or
 // close flush; a metadata subscription still running, or events of it that
-// did not reach the open files in time; a filer token. The caller then resumes
-// serving. The inode table is read under its lock while it is encoded, so w
-// must not block for long.
-func (wfs *WFS) ExportHandoverState(w io.Writer) error {
+// did not reach the open files in time; an nfs export record still being
+// written; a filer token. The caller then resumes serving. The inode table is
+// read under its lock while it is encoded, so w must not block for long.
+func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 	var blockers handoverBlockers
 	if wfs.option.FilerTokenSource != nil || wfs.chunkProofs != nil {
 		blockers.add("a filer token is configured: read tokens and chunk proofs do not cross")
@@ -148,6 +148,14 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) error {
 	if n := wfs.asyncCreates.Load(); n > 0 {
 		blockers.add("%d file creates are still being sent to the filer", n)
 	}
+	if err := wfs.exportedHandles.handOver(handoverEventSettleWait); err != nil {
+		blockers.add("%v", err)
+	}
+	defer func() {
+		if err != nil {
+			wfs.exportedHandles.resume()
+		}
+	}()
 	if err := blockers.err(); err != nil {
 		return err
 	}

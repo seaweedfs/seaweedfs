@@ -479,6 +479,25 @@ func TestHandoverExportRefusals(t *testing.T) {
 			t.Cleanup(func() { handoverEventSettleWait = wait })
 			return holdEntryInvalidations(t, wfs, updateEventFor("file", 1, 1000))
 		}, "still being applied"},
+		{"nfs export record being written", func(t *testing.T, wfs *WFS) func() {
+			wait := handoverEventSettleWait
+			handoverEventSettleWait = 20 * time.Millisecond
+			t.Cleanup(func() { handoverEventSettleWait = wait })
+			kv := &fakeKv{values: map[string][]byte{}}
+			entered, let := make(chan struct{}), make(chan struct{})
+			wfs.exportedHandles = newExportedHandles(1, func(key, value []byte) error {
+				close(entered)
+				<-let
+				return kv.put(key, value)
+			}, kv.get, kv.lock)
+			wfs.exportedHandles.AcquireHandle(5, "/a")
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the record write never reached the filer")
+			}
+			return func() { close(let) }
+		}, "still being written to the filer"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -494,6 +513,20 @@ func TestHandoverExportRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A refused export leaves the mount serving, and its nfs export writer with it.
+func TestHandoverRefusedExportResumesNfsExportWriter(t *testing.T) {
+	kv := &fakeKv{values: map[string][]byte{}}
+	wfs := newHandoverWFS(t)
+	wfs.exportedHandles = newExportedHandlesForTest(kv, 1, time.Minute)
+	wfs.asyncCreates.Add(1)
+	if err := wfs.ExportHandoverState(io.Discard); err == nil {
+		t.Fatal("export went through with a create still being sent")
+	}
+	wfs.asyncCreates.Add(-1)
+	wfs.exportedHandles.AcquireHandle(5, "/after")
+	kv.waitFor(t, 5, "/after")
 }
 
 // holdEntryInvalidations applies events as the metadata subscription does and
@@ -965,12 +998,13 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 	kv := &fakeKv{values: map[string][]byte{}}
 
 	// The exporter's writer: it fails every write of one inode, and can be
-	// held in the write of another for as long as the test runs, as when its
-	// process exits with the write in flight. Once the test is over it writes
-	// what it has left and goes idle.
+	// held in the write of another until the successor has written it again,
+	// as when the write is slow to reach the filer. Once the test is over it
+	// writes what it has left and goes idle.
 	var failed atomic.Int32
-	var heldOnce sync.Once
+	var heldOnce, heldDoneOnce sync.Once
 	hold, held, over := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	let, heldDone := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() { close(over) })
 	src := newHandoverWFS(t)
 	src.exportedHandles = newExportedHandles(1, kv.put, kv.get, func(inode uint64) (func(), error) {
@@ -983,7 +1017,11 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 		case <-hold:
 			if inode == renamed {
 				heldOnce.Do(func() { close(held) })
-				<-over
+				select {
+				case <-let:
+				case <-over:
+				}
+				return func() { heldDoneOnce.Do(func() { close(heldDone) }) }, nil
 			}
 		default:
 		}
@@ -1055,11 +1093,29 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 	kv.waitFor(t, stays, "/stays")     // untouched
 	d := dst.exportedHandles
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.paths[stays] != "/stays" || d.opens[stays] != 1 || d.paths[renamed] != "/new" || d.opens[failing] != 1 {
 		t.Fatalf("records of the open files: paths %v, opens %v", d.paths, d.opens)
 	}
 	if _, recorded := d.paths[closed]; recorded || d.opens[closed] != 0 || d.opens[closing] != 0 {
 		t.Fatalf("records of the closed files: paths %v, opens %v", d.paths, d.opens)
 	}
+	d.mu.Unlock()
+
+	// The successor renames the file again. The exporter's write still in
+	// flight must not take the record back once it gets through.
+	d.RememberPath(renamed, "/newest")
+	kv.waitFor(t, renamed, "/newest")
+	close(let)
+	select {
+	case <-heldDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the exporter's held write never finished")
+	}
+	h.mu.Lock()
+	h.delay = time.Millisecond
+	h.mu.Unlock()
+	h.ReleaseHandle(stays) // its removal timer fires in the exporter
+	time.Sleep(50 * time.Millisecond)
+	kv.waitFor(t, renamed, "/newest")
+	kv.waitFor(t, stays, "/stays")
 }
