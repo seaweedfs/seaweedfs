@@ -15,6 +15,7 @@ func TestServiceAccountsCLIExampleUsesS3Endpoint(t *testing.T) {
 		want     string
 	}{
 		{endpoint: "https://s3.example.com", want: "export AWS_ENDPOINT_URL=https://s3.example.com<"},
+		{endpoint: "https://proxy.example.com/s3;v1", want: "export AWS_ENDPOINT_URL=&#39;https://proxy.example.com/s3;v1&#39;<"},
 		{endpoint: "", want: "export AWS_ENDPOINT_URL=http://localhost:8333<"},
 	}
 	for _, tt := range tests {
