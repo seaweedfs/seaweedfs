@@ -187,7 +187,9 @@ func (w *putOutcomeWriter) Write(b []byte) (int, error) {
 
 // an overwriting MOVE or COPY removes the destination before reading the
 // source, so a destination that contains the source removes it too; a
-// destination under the source copies itself unless the copy is shallow
+// destination under the source copies itself unless the copy is shallow.
+// It also refuses PROPFIND Depth infinity on a collection, reads a missing
+// PROPFIND Depth as 1, and fixes up PUT and MOVE defaults.
 type copyMoveGuardHandler struct {
 	fs   webdav.FileSystem
 	next http.Handler
@@ -327,6 +329,32 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	// only overwrites on MOVE when it is set (golang/go#66059)
 	if r.Method == "MOVE" && len(r.Header.Values("Overwrite")) == 0 {
 		r.Header.Set("Overwrite", "T")
+	}
+	// webdav.Handler answers Depth infinity, and a PROPFIND without Depth,
+	// with the whole subtree in one response. Refuse infinity on a
+	// collection as RFC 4918 9.1 allows; a missing Depth, infinity in the
+	// RFC, lists one level instead so clients that leave it out keep working
+	if r.Method == "PROPFIND" {
+		switch r.Header.Get("Depth") {
+		case "infinity":
+			fi, err := h.fs.Stat(r.Context(), r.URL.Path)
+			if err == nil && fi.IsDir() {
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>`+"\n"+`<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
+				return
+			}
+			if err != nil && !os.IsNotExist(err) {
+				glog.V(1).Infof("webdav PROPFIND %s: %v", r.URL.Path, err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			// infinity on a file is Depth 0; never pass infinity on, in case
+			// the path has become a collection since the Stat above
+			r.Header.Set("Depth", "0")
+		case "":
+			r.Header.Set("Depth", "1")
+		}
 	}
 	next := h.next
 	if r.Method == "MOVE" {
