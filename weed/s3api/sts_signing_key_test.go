@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -23,6 +24,10 @@ type stsKeyTestFiler struct {
 	// createdBehind is stored by the first CreateEntry before it answers
 	// "already exists", as if another gateway had won the create.
 	createdBehind []byte
+	// hiddenLookups is how many lookups after a refused create still miss,
+	// as if the winner's key had not yet reached this filer.
+	hiddenLookups int
+	refused       bool
 	creates       int
 }
 
@@ -30,6 +35,10 @@ func (f *stsKeyTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	entry, ok := f.entries[req.Directory+"/"+req.Name]
+	if f.refused && f.hiddenLookups > 0 {
+		f.hiddenLookups--
+		ok = false
+	}
 	if !ok {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
@@ -46,6 +55,7 @@ func (f *stsKeyTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEnt
 		f.createdBehind = nil
 	}
 	if _, exists := f.entries[path]; exists && req.OExcl {
+		f.refused = true
 		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
 	f.entries[path] = req.Entry
@@ -100,6 +110,21 @@ func TestLoadOrCreateSTSSigningKeyLosesCreateRace(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, winner, key)
 	assert.Equal(t, winner, f.stored())
+}
+
+func TestLoadOrCreateSTSSigningKeyWaitsForWinnersKey(t *testing.T) {
+	saved := stsSigningKeyRetryInterval
+	stsSigningKeyRetryInterval = time.Millisecond
+	t.Cleanup(func() { stsSigningKeyRetryInterval = saved })
+
+	winner := bytes.Repeat([]byte{9}, stsSigningKeySize)
+	f := &stsKeyTestFiler{entries: map[string]*filer_pb.Entry{}, createdBehind: winner, hiddenLookups: 3}
+	address := startSTSKeyTestFiler(t, f)
+
+	key, err := loadOrCreateSTSSigningKey(address)
+	require.NoError(t, err)
+	assert.Equal(t, winner, key)
+	assert.Equal(t, 0, f.hiddenLookups)
 }
 
 func TestLoadIAMManagerFromConfig_NoFileKeepsSigningKeyOnFiler(t *testing.T) {

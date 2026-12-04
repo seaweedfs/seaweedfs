@@ -19,6 +19,8 @@ const (
 	stsSigningKeySize = 32
 )
 
+var stsSigningKeyRetryInterval = time.Second
+
 // loadOrCreateSTSSigningKey returns the STS signing key kept on the filer,
 // creating it on first use, so every gateway sharing the filer signs and
 // validates session tokens with the same key.
@@ -58,13 +60,26 @@ func loadOrCreateSTSSigningKey(filerAddress string) (key []byte, err error) {
 			key = fresh
 			return nil
 		}
-		// Another gateway may have created it first.
-		stored, readErr = filer.ReadInsideFiler(ctx, client, stsSigningKeyDir, stsSigningKeyName)
-		if readErr != nil || len(stored) == 0 {
+		if !errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) {
 			return createErr
 		}
-		key = stored
-		return nil
+		// Another gateway created it first; with per-filer stores it can
+		// reach this filer a little after the create was refused.
+		for {
+			stored, readErr = filer.ReadInsideFiler(ctx, client, stsSigningKeyDir, stsSigningKeyName)
+			if readErr == nil && len(stored) > 0 {
+				key = stored
+				return nil
+			}
+			if readErr != nil && !errors.Is(readErr, filer_pb.ErrNotFound) {
+				return readErr
+			}
+			select {
+			case <-ctx.Done():
+				return createErr
+			case <-time.After(stsSigningKeyRetryInterval):
+			}
+		}
 	})
 	return key, err
 }
