@@ -172,6 +172,9 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) error {
 		MetaResumeTsNs: metaResumeTsNs,
 		RoutedLocks:    wfs.crossMountLocks(),
 	}
+	if wfs.exportedHandles != nil {
+		identity.NfsOwner = wfs.exportedHandles.owner
+	}
 	if err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_Identity{Identity: identity}}); err != nil {
 		return err
 	}

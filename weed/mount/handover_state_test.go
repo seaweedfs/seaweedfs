@@ -1036,10 +1036,11 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 
 	state := exportToBytes(t, src)
 
-	// The successor registers under the same owner, as the same host and mount
-	// directory give it, and finds on the filer what the exporter last wrote.
+	// The successor runs in a new pod, whose hostname gives it another owner:
+	// it takes the exporter's, and finds on the filer what the exporter last
+	// wrote.
 	dst := newHandoverWFS(t)
-	dst.exportedHandles = newExportedHandlesForTest(kv, 1, 20*time.Millisecond)
+	dst.exportedHandles = newExportedHandlesForTest(kv, 2, 20*time.Millisecond)
 	if err := dst.ImportHandoverState(bytes.NewReader(state)); err != nil {
 		t.Fatalf("import: %v", err)
 	}

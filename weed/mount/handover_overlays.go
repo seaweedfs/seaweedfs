@@ -20,7 +20,7 @@ import (
 //	writebackContentErrors     crosses, set flags only (writeback mode): the sticky refusal of
 //	                           an inode, until its forget; see handoverContentErrors.
 //	exportedHandles            crosses its in-memory half (path, open count, pending removal,
-//	                           unwritten record) with -nfsExport; the records themselves
+//	                           unwritten record, owner) with -nfsExport; the records themselves
 //	                           are on the filer already. Unwritten covers what the writer has
 //	                           queued and what it has taken but not finished, a removal too,
 //	                           which has neither path nor open count left.
@@ -86,7 +86,7 @@ func (wfs *WFS) importOverlays(imp *handoverImport) {
 		}
 		wfs.removedDirMu.Unlock()
 	}
-	wfs.exportedHandles.restore(imp.nfs)
+	wfs.exportedHandles.restore(imp.identity.NfsOwner, imp.nfs)
 }
 
 // capture lists the in-memory records of the nfs export registrations. A nil
@@ -135,13 +135,18 @@ func (h *exportedHandles) capture() []*hpb.NfsRecord {
 // restore installs records captured by another process. A record whose file
 // was closed starts its removal timer again; one whose write had not reached
 // the filer is written by the background loop, as it would have been: with no
-// path, that write removes this mount's registration.
-func (h *exportedHandles) restore(records []*hpb.NfsRecord) {
+// path, that write removes this mount's registration. The owner is the
+// exporter's: a successor in a new pod has another hostname, and would
+// otherwise neither replace nor remove the registrations already on the filer.
+func (h *exportedHandles) restore(owner uint32, records []*hpb.NfsRecord) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if owner != 0 {
+		h.owner = owner
+	}
 	for _, r := range records {
 		inode := r.Inode
 		if r.Path != "" {

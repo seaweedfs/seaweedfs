@@ -52,6 +52,8 @@ message Identity {
     // advisory locks are held on the filer (-dlm without writeback cache), not in
     // the mount's own table; a successor must keep them where they are
     bool routed_locks = 7;
+    // the owner its nfs export registrations are stored under (-nfsExport)
+    uint32 nfs_owner = 8;
 }
 
 message Inode {
