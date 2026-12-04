@@ -247,13 +247,13 @@ func (f *fakeFilerServer) Ping(_ context.Context, _ *filer_pb.PingRequest) (*fil
 }
 
 // startFakeFiler starts a gRPC server and returns a connected client.
-func startFakeFiler(t *testing.T) (*fakeFilerServer, filer_pb.SeaweedFilerClient) {
+func startFakeFiler(t testing.TB) (*fakeFilerServer, filer_pb.SeaweedFilerClient) {
 	t.Helper()
 	fakeServer, client, _ := startFakeFilerWithAddress(t)
 	return fakeServer, client
 }
 
-func startFakeFilerWithAddress(t *testing.T) (*fakeFilerServer, filer_pb.SeaweedFilerClient, string) {
+func startFakeFilerWithAddress(t testing.TB) (*fakeFilerServer, filer_pb.SeaweedFilerClient, string) {
 	t.Helper()
 	fakeServer := newFakeFilerServer()
 
@@ -357,7 +357,7 @@ func (ts tableSetup) fileRef(elem ...string) string {
 // populateTable creates the directory hierarchy and metadata entries in the
 // fake filer for a table, writes manifest files referenced by snapshots,
 // and returns the built metadata.
-func populateTable(t *testing.T, fs *fakeFilerServer, setup tableSetup) table.Metadata {
+func populateTable(t testing.TB, fs *fakeFilerServer, setup tableSetup) table.Metadata {
 	t.Helper()
 
 	meta := buildTestMetadata(t, setup.Snapshots, setup.Refs, setup.Age, setup.Properties, setup.Schema, setup.Spec)

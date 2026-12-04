@@ -77,10 +77,57 @@ func (h *Handler) scanTablesForMaintenance(
 
 		// List namespaces within the bucket
 		bucketPath := path.Join(bucketsPath, bucketName)
-		var recordRoots map[string][]string
 		nsEntries, err := listFilerEntries(ctx, filerClient, bucketPath, "")
 		if err != nil {
 			glog.Warningf("iceberg maintenance: failed to list namespaces in bucket %s: %v", bucketName, err)
+			continue
+		}
+
+		scan := bucketScan{
+			h:                 h,
+			client:            filerClient,
+			config:            config,
+			ops:               ops,
+			bucketName:        bucketName,
+			bucketPath:        bucketPath,
+			bucketMaintenance: bucketMaintenance,
+			tableMatchers:     tableMatchers,
+			roots:             &bucketRoots{bucketName: bucketName},
+		}
+		// Unfiltered, the scan reads every namespace of the bucket, which is
+		// every catalog record the shared-location check compares against, so
+		// it gathers their roots on the way instead of listing them all again.
+		// A namespace filter leaves the others unread, and they may hold a
+		// record over a table's files, so that scan lists them when needed.
+		var namespaces []namespaceTables
+		gathered := false
+		if nsMatchers == nil {
+			var ok bool
+			if namespaces, gathered, ok = scan.listNamespaces(ctx, nsEntries); !ok {
+				// A listing the caller cut short is no bucket to skip: report
+				// it, as the next namespace's context check would.
+				if err := ctx.Err(); err != nil {
+					return tables, err
+				}
+				continue
+			}
+		}
+		if gathered {
+			for _, ns := range namespaces {
+				select {
+				case <-ctx.Done():
+					return tables, ctx.Err()
+				default:
+				}
+				for _, tableEntry := range ns.entries {
+					if info := scan.evaluate(ctx, ns.name, tableEntry); info != nil {
+						tables = append(tables, *info)
+						if limit > 0 && len(tables) > limit {
+							return tables, nil
+						}
+					}
+				}
+			}
 			continue
 		}
 
@@ -112,81 +159,8 @@ func (h *Handler) scanTablesForMaintenance(
 			}
 
 			for _, tableEntry := range tableEntries {
-				if !tableEntry.IsDirectory {
-					continue
-				}
-				tblName := tableEntry.Name
-				if !wildcard.MatchesAnyWildcard(tableMatchers, tblName) {
-					continue
-				}
-
-				// Check if this entry has table metadata
-				metadataBytes, ok := tableEntry.Extended[s3tables.ExtendedKeyMetadata]
-				if !ok || len(metadataBytes) == 0 {
-					continue
-				}
-
-				tablePath := path.Join(nsName, tblName)
-				state, err := parseTableMetadataEnvelope(metadataBytes, bucketName, tablePath)
-				if err != nil {
-					if errors.Is(err, errForeignFormat) {
-						glog.V(3).Infof("iceberg maintenance: skipping %s/%s/%s: %v", bucketName, nsName, tblName, err)
-					} else {
-						glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot parse iceberg metadata: %v", bucketName, nsName, tblName, err)
-					}
-					continue
-				}
-				// Maintenance deletes what a table's metadata does not reference,
-				// so a table sharing its files with another record is left alone.
-				if recordRoots == nil {
-					if recordRoots, err = s3tables.CatalogRecordRoots(ctx, filerClient, bucketName); err != nil {
-						glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot list catalog records: %v", bucketName, nsName, tblName, err)
-						continue
-					}
-				}
-				if filesShared(recordRoots, path.Join(bucketPath, tablePath), path.Join(bucketPath, state.DataPath)) {
-					glog.V(1).Infof("iceberg maintenance: skipping %s/%s/%s: its location is shared with another table or view", bucketName, nsName, tblName)
-					continue
-				}
-				if err := state.loadMetadata(ctx, filerClient, bucketName); err != nil {
-					glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot load iceberg metadata: %v", bucketName, nsName, tblName, err)
-					continue
-				}
-				if !isIcebergTableEntry(tableEntry.Extended, state.Metadata) {
-					glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: not an iceberg table", bucketName, nsName, tblName)
-					continue
-				}
-
-				tableMaintenance, err := parseMaintenanceConfiguration(tableEntry.Extended, path.Join(bucketName, tablePath))
-				if err != nil {
-					glog.Warningf("iceberg maintenance: skipping %s/%s/%s: %v", bucketName, nsName, tblName, err)
-					continue
-				}
-				maintenance := mergeMaintenanceConfiguration(bucketMaintenance, tableMaintenance)
-				tableOps := filterDisabledOperations(ops, maintenance)
-				if len(tableOps) == 0 {
-					continue
-				}
-				effective := resolveTableConfig(config, state.Metadata.Properties(), maintenance)
-
-				// A table whose files cannot be read is skipped for this pass;
-				// the other tables are still evaluated.
-				needsWork, err := guardRead(path.Join(bucketName, tablePath), func() (bool, error) {
-					return h.tableNeedsMaintenance(ctx, filerClient, bucketName, tablePath, state, effective, tableOps)
-				})
-				if err != nil {
-					glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot evaluate maintenance need: %v", bucketName, nsName, tblName, err)
-					continue
-				}
-				if needsWork {
-					tables = append(tables, tableInfo{
-						BucketName:       bucketName,
-						Namespace:        nsName,
-						TableName:        tblName,
-						TablePath:        tablePath,
-						MetadataFileName: state.MetadataFileName,
-						Metadata:         state.Metadata,
-					})
+				if info := scan.evaluate(ctx, nsName, tableEntry); info != nil {
+					tables = append(tables, *info)
 					if limit > 0 && len(tables) > limit {
 						return tables, nil
 					}
@@ -196,6 +170,175 @@ func (h *Handler) scanTablesForMaintenance(
 	}
 
 	return tables, nil
+}
+
+// maxGatheredTableEntries bounds how many table entries an unfiltered scan
+// holds for one bucket while it gathers the bucket's catalog roots. A bucket
+// with more is scanned a namespace at a time, as a filtered scan is, and its
+// roots are listed separately, so memory stays at one namespace's entries.
+var maxGatheredTableEntries = 10000
+
+// namespaceTables is one namespace's entries as the scan listed them.
+type namespaceTables struct {
+	name    string
+	entries []*filer_pb.Entry
+}
+
+// bucketRoots resolves, once per bucket and only when a table needs it, the
+// catalog roots the shared-location check compares a table against. gathered
+// holds the namespace records' roots when the scan read them all itself; only
+// the live stage-creates are then left to list. Otherwise every record is
+// listed through CatalogRecordRoots. A failed listing leaves the roots
+// unresolved, so the next table tries again.
+type bucketRoots struct {
+	bucketName string
+	gathered   map[string][]string
+	roots      map[string][]string
+}
+
+func (b *bucketRoots) get(ctx context.Context, client filer_pb.SeaweedFilerClient) (map[string][]string, error) {
+	if b.roots != nil {
+		return b.roots, nil
+	}
+	if b.gathered != nil {
+		if err := s3tables.AddStagedRoots(ctx, client, b.bucketName, b.gathered); err != nil {
+			return nil, err
+		}
+		b.roots = b.gathered
+		return b.roots, nil
+	}
+	roots, err := s3tables.CatalogRecordRoots(ctx, client, b.bucketName)
+	if err != nil {
+		return nil, err
+	}
+	b.roots = roots
+	return b.roots, nil
+}
+
+// bucketScan evaluates the tables of one bucket.
+type bucketScan struct {
+	h                 *Handler
+	client            filer_pb.SeaweedFilerClient
+	config            Config
+	ops               []string
+	bucketName        string
+	bucketPath        string
+	bucketMaintenance s3tables.MaintenanceConfiguration
+	tableMatchers     []*wildcard.WildcardMatcher
+	roots             *bucketRoots
+}
+
+// listNamespaces lists every namespace of the bucket and gathers its catalog
+// roots. gathered is false when the bucket holds more entries than
+// maxGatheredTableEntries; the caller then scans it a namespace at a time. ok
+// is false when a namespace cannot be listed: it may hold a record over any
+// table's files, so none of the bucket's tables is maintained on this pass.
+func (s *bucketScan) listNamespaces(ctx context.Context, nsEntries []*filer_pb.Entry) (namespaces []namespaceTables, gathered, ok bool) {
+	roots := map[string][]string{}
+	held := 0
+	for _, nsEntry := range nsEntries {
+		if !nsEntry.IsDirectory || strings.HasPrefix(nsEntry.Name, ".") {
+			continue
+		}
+		nsPath := path.Join(s.bucketPath, nsEntry.Name)
+		tableEntries, err := listFilerEntries(ctx, s.client, nsPath, "")
+		if err != nil {
+			glog.Warningf("iceberg maintenance: skipping bucket %s: failed to list tables in %s/%s: %v", s.bucketName, s.bucketName, nsEntry.Name, err)
+			return nil, false, false
+		}
+		if held += len(tableEntries); held > maxGatheredTableEntries {
+			glog.V(1).Infof("iceberg maintenance: bucket %s holds over %d table entries; scanning it a namespace at a time", s.bucketName, maxGatheredTableEntries)
+			return nil, false, true
+		}
+		for _, entry := range tableEntries {
+			s3tables.AppendCatalogRecordRoots(roots, s.bucketName, nsPath, entry)
+		}
+		namespaces = append(namespaces, namespaceTables{name: nsEntry.Name, entries: tableEntries})
+	}
+	s.roots.gathered = roots
+	return namespaces, true, true
+}
+
+// evaluate returns the table to maintain, or nil when tableEntry is not an
+// Iceberg table that needs maintenance now.
+func (s *bucketScan) evaluate(ctx context.Context, nsName string, tableEntry *filer_pb.Entry) *tableInfo {
+	bucketName, bucketPath := s.bucketName, s.bucketPath
+	if !tableEntry.IsDirectory {
+		return nil
+	}
+	tblName := tableEntry.Name
+	if !wildcard.MatchesAnyWildcard(s.tableMatchers, tblName) {
+		return nil
+	}
+
+	// Check if this entry has table metadata
+	metadataBytes, ok := tableEntry.Extended[s3tables.ExtendedKeyMetadata]
+	if !ok || len(metadataBytes) == 0 {
+		return nil
+	}
+
+	tablePath := path.Join(nsName, tblName)
+	state, err := parseTableMetadataEnvelope(metadataBytes, bucketName, tablePath)
+	if err != nil {
+		if errors.Is(err, errForeignFormat) {
+			glog.V(3).Infof("iceberg maintenance: skipping %s/%s/%s: %v", bucketName, nsName, tblName, err)
+		} else {
+			glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot parse iceberg metadata: %v", bucketName, nsName, tblName, err)
+		}
+		return nil
+	}
+	// Maintenance deletes what a table's metadata does not reference,
+	// so a table sharing its files with another record is left alone.
+	recordRoots, err := s.roots.get(ctx, s.client)
+	if err != nil {
+		glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot list catalog records: %v", bucketName, nsName, tblName, err)
+		return nil
+	}
+	if filesShared(recordRoots, path.Join(bucketPath, tablePath), path.Join(bucketPath, state.DataPath)) {
+		glog.V(1).Infof("iceberg maintenance: skipping %s/%s/%s: its location is shared with another table or view", bucketName, nsName, tblName)
+		return nil
+	}
+	if err := state.loadMetadata(ctx, s.client, bucketName); err != nil {
+		glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot load iceberg metadata: %v", bucketName, nsName, tblName, err)
+		return nil
+	}
+	if !isIcebergTableEntry(tableEntry.Extended, state.Metadata) {
+		glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: not an iceberg table", bucketName, nsName, tblName)
+		return nil
+	}
+
+	tableMaintenance, err := parseMaintenanceConfiguration(tableEntry.Extended, path.Join(bucketName, tablePath))
+	if err != nil {
+		glog.Warningf("iceberg maintenance: skipping %s/%s/%s: %v", bucketName, nsName, tblName, err)
+		return nil
+	}
+	maintenance := mergeMaintenanceConfiguration(s.bucketMaintenance, tableMaintenance)
+	tableOps := filterDisabledOperations(s.ops, maintenance)
+	if len(tableOps) == 0 {
+		return nil
+	}
+	effective := resolveTableConfig(s.config, state.Metadata.Properties(), maintenance)
+
+	// A table whose files cannot be read is skipped for this pass;
+	// the other tables are still evaluated.
+	needsWork, err := guardRead(path.Join(bucketName, tablePath), func() (bool, error) {
+		return s.h.tableNeedsMaintenance(ctx, s.client, bucketName, tablePath, state, effective, tableOps)
+	})
+	if err != nil {
+		glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot evaluate maintenance need: %v", bucketName, nsName, tblName, err)
+		return nil
+	}
+	if !needsWork {
+		return nil
+	}
+	return &tableInfo{
+		BucketName:       bucketName,
+		Namespace:        nsName,
+		TableName:        tblName,
+		TablePath:        tablePath,
+		MetadataFileName: state.MetadataFileName,
+		Metadata:         state.Metadata,
+	}
 }
 
 // filesShared reports whether a record other than selfPath keeps its files at

@@ -1093,36 +1093,46 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	for _, namespace := range namespaces {
 		namespacePath := GetNamespacePath(bucketName, namespace)
 		if err := eachDirEntry(ctx, client, namespacePath, func(entry *filer_pb.Entry) bool {
-			if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
-				return true
-			}
-			recordPath := path.Join(namespacePath, entry.Name)
-			for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
-				data, ok := entry.Extended[key]
-				if !ok {
-					continue
-				}
-				var record struct {
-					MetadataLocation  string `json:"metadataLocation"`
-					WarehouseLocation string `json:"warehouseLocation"`
-				}
-				_ = json.Unmarshal(data, &record)
-				roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
-			}
+			AppendCatalogRecordRoots(roots, bucketName, namespacePath, entry)
 			return true
 		}); err != nil {
 			return nil, err
 		}
 	}
-	if err := addStagedRoots(ctx, client, bucketName, roots); err != nil {
+	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
 		return nil, err
 	}
 	return roots, nil
 }
 
-// addStagedRoots adds every live Iceberg stage-create to roots, under its
+// AppendCatalogRecordRoots adds to roots what the entry listed under
+// namespacePath holds, if it is a catalog record: the root its metadata names,
+// and for a record mid-rename the root it is leaving too. CatalogRecordRoots
+// is this over every namespace of the bucket plus AddStagedRoots, so a caller
+// that lists the namespaces itself can build the same map without listing
+// them again.
+func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePath string, entry *filer_pb.Entry) {
+	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
+		return
+	}
+	recordPath := path.Join(namespacePath, entry.Name)
+	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
+		data, ok := entry.Extended[key]
+		if !ok {
+			continue
+		}
+		var record struct {
+			MetadataLocation  string `json:"metadataLocation"`
+			WarehouseLocation string `json:"warehouseLocation"`
+		}
+		_ = json.Unmarshal(data, &record)
+		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
+	}
+}
+
+// AddStagedRoots adds every live Iceberg stage-create to roots, under its
 // marker: its location and the record its commit would write.
-func addStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
+func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
 	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
 	var namespaceKeys []string
 	if err := eachDirEntry(ctx, client, stagedDir, func(entry *filer_pb.Entry) bool {
