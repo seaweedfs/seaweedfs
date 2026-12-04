@@ -49,6 +49,9 @@ message Identity {
     uint64 posix_sid = 5;
     // ts_ns of the last metadata event processed; the subscription resumes there
     int64 meta_resume_ts_ns = 6;
+    // advisory locks are held on the filer (-dlm without writeback cache), not in
+    // the mount's own table; a successor must keep them where they are
+    bool routed_locks = 7;
 }
 
 message Inode {

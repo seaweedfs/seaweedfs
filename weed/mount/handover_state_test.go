@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
@@ -637,6 +638,36 @@ func TestHandoverImportRefusals(t *testing.T) {
 		dst.option.WritebackCache = false
 		if err := dst.ImportHandoverState(bytes.NewReader(good)); err == nil || !strings.Contains(err.Error(), "writebackCache") {
 			t.Fatalf("got %v", err)
+		}
+	})
+	// A lock held in the exporter's own table would exclude no one in a mount
+	// that asks the filer, and the other way round.
+	t.Run("lock mode", func(t *testing.T) {
+		mount := func(routed bool) *WFS {
+			wfs := newHandoverWFS(t)
+			wfs.option.WritebackCache = false
+			if routed {
+				wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+			}
+			return wfs
+		}
+		for _, routed := range []bool{false, true} {
+			src := mount(routed)
+			src.posixLocks.SetLk(7, lockRange{Start: 0, End: 9, Typ: f_WRLCK, Owner: 1})
+			src.posixOwn.Track("key", posixlock.Range{Start: 0, End: 9, Type: 1, Sid: src.posixSid, Owner: 1})
+			state := exportToBytes(t, src)
+
+			other := mount(!routed)
+			err := other.ImportHandoverState(bytes.NewReader(state))
+			if err == nil || !strings.Contains(err.Error(), "-dlm") {
+				t.Fatalf("from routed=%v to routed=%v: got %v", routed, !routed, err)
+			}
+			if len(other.posixLocks.inodes) != 0 || len(other.posixOwn.Snapshot()) != 0 || other.inodeToPath.HasPath("/a") {
+				t.Fatalf("from routed=%v: a refused import changed the WFS", routed)
+			}
+			if err := mount(routed).ImportHandoverState(bytes.NewReader(state)); err != nil {
+				t.Fatalf("from routed=%v to the same mode: %v", routed, err)
+			}
 		}
 	})
 	t.Run("used WFS", func(t *testing.T) {

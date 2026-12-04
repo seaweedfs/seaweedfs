@@ -339,8 +339,11 @@ type Identity struct {
 	PosixSid uint64 `protobuf:"varint,5,opt,name=posix_sid,json=posixSid,proto3" json:"posix_sid,omitempty"`
 	// ts_ns of the last metadata event processed; the subscription resumes there
 	MetaResumeTsNs int64 `protobuf:"varint,6,opt,name=meta_resume_ts_ns,json=metaResumeTsNs,proto3" json:"meta_resume_ts_ns,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// advisory locks are held on the filer (-dlm without writeback cache), not in
+	// the mount's own table; a successor must keep them where they are
+	RoutedLocks   bool `protobuf:"varint,7,opt,name=routed_locks,json=routedLocks,proto3" json:"routed_locks,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Identity) Reset() {
@@ -413,6 +416,13 @@ func (x *Identity) GetMetaResumeTsNs() int64 {
 		return x.MetaResumeTsNs
 	}
 	return 0
+}
+
+func (x *Identity) GetRoutedLocks() bool {
+	if x != nil {
+		return x.RoutedLocks
+	}
+	return false
 }
 
 type Inode struct {
@@ -1694,7 +1704,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"removedDir\x12F\n" +
 	"\rcontent_error\x18\x0f \x01(\v2\x1f.mount_handover_pb.ContentErrorH\x00R\fcontentError\x12*\n" +
 	"\x03end\x18d \x01(\v2\x16.mount_handover_pb.EndH\x00R\x03endB\x06\n" +
-	"\x04body\"\xcc\x01\n" +
+	"\x04body\"\xef\x01\n" +
 	"\bIdentity\x12\x1d\n" +
 	"\n" +
 	"mount_root\x18\x01 \x01(\tR\tmountRoot\x12\x1c\n" +
@@ -1703,7 +1713,8 @@ const file_mount_handover_proto_rawDesc = "" +
 	"nfs_export\x18\x03 \x01(\bR\tnfsExport\x12\x1c\n" +
 	"\tsignature\x18\x04 \x01(\x05R\tsignature\x12\x1b\n" +
 	"\tposix_sid\x18\x05 \x01(\x04R\bposixSid\x12)\n" +
-	"\x11meta_resume_ts_ns\x18\x06 \x01(\x03R\x0emetaResumeTsNs\"\x92\x01\n" +
+	"\x11meta_resume_ts_ns\x18\x06 \x01(\x03R\x0emetaResumeTsNs\x12!\n" +
+	"\frouted_locks\x18\a \x01(\bR\vroutedLocks\"\x92\x01\n" +
 	"\x05Inode\x12\x14\n" +
 	"\x05inode\x18\x01 \x01(\x04R\x05inode\x12\x18\n" +
 	"\anlookup\x18\x02 \x01(\x04R\anlookup\x12\x12\n" +

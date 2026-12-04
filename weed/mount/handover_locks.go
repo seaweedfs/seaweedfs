@@ -27,6 +27,10 @@ import (
 //	WFS.posixOwn                     crosses: the mirror of routed locks the keepalive re-asserts.
 //	WFS.posixHint                    crosses: which owners FLUSH must release.
 //	WFS.posixLostKeys                dropped: only de-duplicates a warning.
+//
+// Whether locks are routed (crossMountLocks: -dlm without writeback cache)
+// crosses in the identity, and the importer refuses another mode: it would look
+// for the held locks in the place the exporter did not put them.
 
 // captureLocalLocks copies the held locks of the local table, and reports the
 // waiters that would be dropped.

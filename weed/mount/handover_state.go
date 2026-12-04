@@ -170,6 +170,7 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) error {
 		PosixSid:  wfs.posixSid,
 
 		MetaResumeTsNs: metaResumeTsNs,
+		RoutedLocks:    wfs.crossMountLocks(),
 	}
 	if err := e.write(&hpb.HandoverFrame{Body: &hpb.HandoverFrame_Identity{Identity: identity}}); err != nil {
 		return err
@@ -251,13 +252,13 @@ type handoverImport struct {
 // that has just been constructed: before StartBackgroundTasks, before any
 // request is served, with nothing opened or looked up. It makes no filer call.
 // A stream that is truncated, corrupt, of an unknown version or meant for
-// another mount root or cache mode is refused before anything is changed, and
-// so is a WFS that already holds state. Afterwards NewServerFromDev can serve
-// the connection: the kernel's ids resolve as they did in the old process, file
-// handles read, write, flush and release like live ones and refresh their
-// entries lazily, directory listings in progress continue where the kernel is,
-// and the metadata subscription resumes from the exported position instead of
-// the start time.
+// another mount root, cache mode or lock mode (-dlm) is refused before anything
+// is changed, and so is a WFS that already holds state. Afterwards
+// NewServerFromDev can serve the connection: the kernel's ids resolve as they
+// did in the old process, file handles read, write, flush and release like
+// live ones and refresh their entries lazily, directory listings in progress
+// continue where the kernel is, and the metadata subscription resumes from the
+// exported position instead of the start time.
 //
 // The stream is read through a buffer, which may take more from r than the
 // state. A caller with more to read after it, such as the rest of a handover
@@ -384,6 +385,13 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	}
 	if imp.identity.Writeback != wfs.option.WritebackCache {
 		return fmt.Errorf("handover state was exported with writebackCache=%v, this mount runs with %v", imp.identity.Writeback, wfs.option.WritebackCache)
+	}
+	// The held locks are either in the mount's table or on the filer, and each
+	// mode only asks its own place: with another mode here, a lock an
+	// application holds would no longer exclude anyone, and one held on the
+	// filer would lose the keepalive that renews its lease.
+	if imp.identity.RoutedLocks != wfs.crossMountLocks() {
+		return fmt.Errorf("handover state was exported with distributed locks (-dlm) in effect=%v, this mount runs with %v", imp.identity.RoutedLocks, wfs.crossMountLocks())
 	}
 	if err := wfs.requireFreshForHandover(); err != nil {
 		return err
