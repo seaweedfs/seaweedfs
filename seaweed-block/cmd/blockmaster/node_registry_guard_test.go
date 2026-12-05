@@ -19,7 +19,7 @@ import (
 // only a host that holds no volume: a retired id is then unregistered, so a
 // holder RPC under it is refused (refuseWorkspaceHolderHost) and the checks
 // only get stricter. This guard fails when any other non-test caller of
-// RegisterNode or RemoveNode appears anywhere.
+// RegisterNode, ImportNodes or RemoveNode appears anywhere.
 func TestNodeRegistryIsWrittenOnlyAtStartup(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

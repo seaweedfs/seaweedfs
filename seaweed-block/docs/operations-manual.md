@@ -249,7 +249,6 @@ and exits with status 1. Termination is armed before logging and occurs within o
 `sw-blockmaster.service` has `Restart=on-failure` and `RestartSec=5s`; restart reloads
 complete records through the recovery barriers before serving again.
 
-
 ## 3. Create and attach a volume
 
 1. **Add the volume to the cluster spec** with its `size_bytes` (edit it as root, as in section 2), and restart
