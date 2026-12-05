@@ -86,9 +86,25 @@ func (r *iamAccessKeyResource) Create(ctx context.Context, req resource.CreateRe
 	}
 
 	var key iamAccessKey
+	var known map[string]bool
 	err := r.data.withUserLock(plan.UserName.ValueString(), func() error {
 		return retryIAMEventuallyConsistent(ctx, 20, func() error {
-			var innerErr error
+			keys, innerErr := r.client.ListAccessKeys(ctx, plan.UserName.ValueString())
+			if innerErr != nil {
+				return innerErr
+			}
+			if known == nil {
+				known = map[string]bool{}
+				for _, existing := range keys {
+					known[existing.AccessKeyID] = true
+				}
+			} else {
+				for _, existing := range keys {
+					if !known[existing.AccessKeyID] {
+						return fmt.Errorf("a failed CreateAccessKey attempt left access key %s on user %s; delete or import it before retrying", existing.AccessKeyID, plan.UserName.ValueString())
+					}
+				}
+			}
 			key, innerErr = r.client.CreateAccessKey(ctx, plan.UserName.ValueString())
 			return innerErr
 		})
