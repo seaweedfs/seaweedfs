@@ -167,6 +167,7 @@ func workspaceBindingsMove(t *testing.T, forced bool) {
 		if _, err = client.MoveWorkspace(ctx, q); err == nil {
 			t.Fatal("explicit volume fell back to legacy node pair")
 		}
+		h.reads.note("node-b", vol, "", 1) // prepared target reports before the grant
 		q.RequestId = vol + "-move"
 		q.TargetDataAddr = target.DataAddr
 		q.TargetCtrlAddr = target.CtrlAddr

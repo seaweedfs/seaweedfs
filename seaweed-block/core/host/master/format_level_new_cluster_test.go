@@ -72,8 +72,8 @@ func TestANewClusterStartsAtTheCurrentFormatLevel(t *testing.T) {
 // On a new cluster (level 1) a node that has not reported is placeable (one
 // process per volume, created then started, cannot have reported at its
 // placement) and shows as awaiting report; it is not granted until its own
-// report: the publication of its line is refused and its publish never runs;
-// after its first heartbeat (reads level 1) the line is published and the
+// report: publication alone grants no serving deadline; after its own first
+// heartbeat (reads level 1), its lease renewal grants a deadline and the
 // condition is gone.
 func TestANewClusterPlacesAnUnreportedNodeAndGrantsAfterItsReport(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
@@ -109,14 +109,22 @@ func TestANewClusterPlacesAnUnreportedNodeAndGrantsAfterItsReport(t *testing.T) 
 			func() error { published = true; return nil })
 		return published, err
 	}
-	if published, err := grant(); err == nil || published {
-		t.Fatalf("the grant before node-b's report: err %v, published %v; want no grant", err, published)
+	if published, err := grant(); err != nil || !published {
+		t.Fatalf("publication before node-b's report: err %v, published %v; want placed", err, published)
+	}
+	if err := r.m.Controller().SubmitAssignmentAsk(authority.AssignmentAsk{VolumeID: "fresh", ReplicaID: "r1", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322", Intent: authority.IntentBind}); err != nil {
+		t.Fatal(err)
+	}
+	line := waitAuthorityLine(t, r.m.Publisher(), "fresh")
+	id := &control.WorkspaceIdentity{VolumeId: "fresh", ReplicaId: "r1", ServerId: "node-b", Epoch: line.Epoch}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, id); err == nil {
+		t.Fatal("unreported process obtained its first serving deadline")
 	}
 	if err := r.fgProcessHeartbeat("node-b", "proc-b", "fresh", 1); err != nil {
 		t.Fatal(err)
 	}
-	if published, err := grant(); err != nil || !published {
-		t.Fatalf("the grant after node-b's report: err %v, published %v; want granted", err, published)
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, id); err != nil {
+		t.Fatalf("first deadline after node-b's report: %v", err)
 	}
 	if awaiting() {
 		t.Fatal("node-b still shows awaiting report after its first heartbeat")
@@ -175,7 +183,7 @@ func TestAnEmptyAuthorityStoreOverAnExistingInventoryStartsAtLevel0(t *testing.T
 
 // The grant reads the holder's own report: on a server whose process for
 // volume u reported level 1, a new process for volume v that has not
-// reported yet is not granted v's line; once v's own process reports level
+// reported yet receives no serving deadline; once v's own process reports level
 // 1 it is (a sibling's report says nothing about this process's binary).
 func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
@@ -192,14 +200,22 @@ func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
 			func() error { published = true; return nil })
 		return published, err
 	}
-	if published, err := grant(); err == nil || published {
-		t.Fatalf("v's grant on u's report only: err %v, published %v; want no grant", err, published)
+	if published, err := grant(); err != nil || !published {
+		t.Fatalf("v's placement on an unreported process: err %v, published %v", err, published)
+	}
+	if err := r.m.Controller().SubmitAssignmentAsk(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: "127.0.0.1:19331", CtrlAddr: "127.0.0.1:19332", Intent: authority.IntentBind}); err != nil {
+		t.Fatal(err)
+	}
+	line := waitAuthorityLine(t, r.m.Publisher(), "v")
+	id := &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", ServerId: "node-b", Epoch: line.Epoch}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, id); err == nil {
+		t.Fatal("v's first deadline used u's report")
 	}
 	if err := r.fgProcessHeartbeat("node-b", "proc-v", "v", 1); err != nil {
 		t.Fatal(err)
 	}
-	if published, err := grant(); err != nil || !published {
-		t.Fatalf("v's grant after v's own report: err %v, published %v; want granted", err, published)
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, id); err != nil {
+		t.Fatalf("v's first deadline after its own report: %v", err)
 	}
 }
 

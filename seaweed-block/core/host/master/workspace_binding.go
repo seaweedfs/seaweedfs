@@ -281,18 +281,17 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
-	// The format gate at the grant: an authority line is published
-	// only to a server whose own report reads the cluster's level; no report
-	// means no grant (the ask waits for it), and an ask decided on
-	// observations taken before its server reported a lower level is not
-	// published.
-	// A line with no recorded owner (a static topology's) goes to the process
-	// the facts show at the ask's endpoints; its server is the one judged.
-	grantServer := server
-	if grantServer == "" && h.obs != nil {
-		grantServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
+	// Publication places an authority line; only a renewal reply authorizes
+	// serving. During finalize and at level 1, place only refuses known-old
+	// targets. Resolve the target at the ask's endpoints, not another source.
+	placeServer := ""
+	if h.obs != nil {
+		placeServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
 	}
-	if why := h.grantTooOld(grantServer, ask.VolumeID); why != "" {
+	if placeServer == "" {
+		placeServer = server
+	}
+	if why := h.placementTooOld(placeServer); why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}
