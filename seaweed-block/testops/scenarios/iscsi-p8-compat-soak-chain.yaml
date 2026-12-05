@@ -44,7 +44,7 @@ phases:
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
         node: node-a
-        cmd: "rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach"
+        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach"
       - action: assert_no_active_iscsi_sessions
         node: node-a
         iqn_substr: "io.seaweedfs"

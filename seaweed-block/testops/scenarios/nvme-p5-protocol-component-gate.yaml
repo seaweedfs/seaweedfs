@@ -42,7 +42,7 @@ phases:
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
       - action: exec
         node: node-a
-        cmd: "rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build"
+        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build"
 
   - name: pin_build
     actions:

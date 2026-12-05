@@ -31,7 +31,7 @@ phases:
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
         node: node-a
-        cmd: "rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover"
+        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover"
       - action: exec
         node: node-a
         cmd: "kubectl -n default delete pod sw-block-demo-reader sw-block-demo-writer --ignore-not-found=true --wait=true --timeout=120s >/dev/null 2>&1 || true; kubectl -n default delete pvc sw-block-demo-pvc --ignore-not-found=true --wait=true --timeout=120s >/dev/null 2>&1 || true; kubectl delete sc sw-block-dynamic --ignore-not-found=true >/dev/null 2>&1 || true; pkill -f 'kubectl.*port-forward.*svc/blockmaste[r]' >/dev/null 2>&1 || true"

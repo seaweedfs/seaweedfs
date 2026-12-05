@@ -34,7 +34,7 @@ phases:
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
         node: node-a
-        cmd: "rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume/activation {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume/basic-app {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume/cleanup"
+        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume/activation {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume/basic-app {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-first-volume/cleanup"
       - action: assert_no_active_iscsi_sessions
         node: node-a
         iqn_substr: "io.seaweedfs"
