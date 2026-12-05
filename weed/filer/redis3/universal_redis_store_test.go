@@ -523,3 +523,24 @@ func TestRelistingAfterTheLeaseRanOutRetries(t *testing.T) {
 		t.Fatalf("listed %v, want [updated]", names)
 	}
 }
+
+// A list change can outlast the list lock's lease, and another filer's change
+// based on an earlier read of the list can then drop the name. The lost lease
+// shows at unlock, and the name is listed again.
+func TestInsertEntryListsTheNameAgainAfterItsListChangeWasLost(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	key := store.getKey(genDirectoryListKey(string(dir)))
+
+	// after the list write, the lock is gone and another filer, which read the
+	// list before that write, removes the list's last name and with it the list
+	store.Client.AddHook(&afterCommand{name: "set", key: key, fn: func() {
+		if err := store.Client.Del(ctx, key+"lock", key).Err(); err != nil {
+			t.Errorf("del: %v", err)
+		}
+	}})
+	insertTestEntry(t, store, dir.Child("a"), time.Now(), 0)
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "a" {
+		t.Fatalf("listed %v, want [a]", names)
+	}
+}

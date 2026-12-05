@@ -141,6 +141,31 @@ func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook 
 	}
 }
 
+// afterCommand runs fn once, right after the first command of one name on key
+// has reached redis.
+type afterCommand struct {
+	name string
+	key  string
+	fn   func()
+	ran  atomic.Bool
+}
+
+func (h *afterCommand) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *afterCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *afterCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if args := cmd.Args(); cmd.Name() == h.name && len(args) > 1 && args[1] == h.key && h.ran.CompareAndSwap(false, true) {
+			h.fn()
+		}
+		return err
+	}
+}
+
 // Deleting the name a node is keyed by reads the node's next smallest name to
 // key it by. A failed read must not pass for an emptied node, which is dropped
 // with the names it still holds.

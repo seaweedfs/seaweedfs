@@ -41,6 +41,7 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 	store := newSkipListElementStore(key, client)
 	nameList := LoadItemList([]byte(data), key, client, store, maxNameBatchSizeLimit)
 
+	relist = true
 	if err := nameList.WriteName(name); err != nil {
 		glog.ErrorfCtx(ctx, "add %s %s: %v", key, name, err)
 		return err
@@ -53,16 +54,16 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 	}
 
 	if write != nil {
-		relist = true
 		return write()
 	}
 	return nil
 }
 
-// unlockOrRelist releases mutex after a write or check of name's value made
-// under it. If the lock's lease ran out first, another filer may have removed
-// or listed name in between, so name is listed again: the next listing removes
-// a name without a value, but nothing lists a value whose name is missing.
+// unlockOrRelist releases mutex after a change to name's listing or value, or a
+// check of its value, made under it. If the lock's lease ran out first, another
+// filer may have changed the list in between and dropped name, so name is
+// listed again: the next listing removes a name without a value, but nothing
+// lists a value whose name is missing.
 func unlockOrRelist(ctx context.Context, redisStore *UniversalRedis3Store, mutex *redsync.Mutex, key string, name string) error {
 	if held, err := mutex.Unlock(); held && err == nil {
 		return nil
