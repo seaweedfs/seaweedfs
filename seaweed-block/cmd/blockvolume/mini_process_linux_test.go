@@ -29,6 +29,10 @@ func assertMiniUnprivileged(t *testing.T) {
 		if err == nil {
 			break
 		}
+		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+			t.Logf("non-root uid=%d euid=%d; host lock path %s is inaccessible: %v", os.Getuid(), os.Geteuid(), p, err)
+			return
+		}
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("host lock preflight: %v", err)
 		}
