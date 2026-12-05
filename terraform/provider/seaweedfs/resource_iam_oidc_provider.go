@@ -150,10 +150,10 @@ func (r *iamOIDCProviderResource) Read(ctx context.Context, req resource.ReadReq
 	state.ID = types.StringValue(arn)
 	state.ARN = types.StringValue(arn)
 	state.URL = types.StringValue(provider.URL)
-	clientIDs, diags := types.SetValueFrom(ctx, types.StringType, provider.ClientIDs)
+	clientIDs, diags := types.SetValueFrom(ctx, types.StringType, nonNilStrings(provider.ClientIDs))
 	resp.Diagnostics.Append(diags...)
 	state.ClientIDs = clientIDs
-	thumbprints, thumbDiags := types.SetValueFrom(ctx, types.StringType, provider.Thumbprints)
+	thumbprints, thumbDiags := types.SetValueFrom(ctx, types.StringType, nonNilStrings(provider.Thumbprints))
 	resp.Diagnostics.Append(thumbDiags...)
 	state.Thumbprints = thumbprints
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -240,10 +240,10 @@ func (r *iamOIDCProviderResource) Update(ctx context.Context, req resource.Updat
 	plan.ID = types.StringValue(arn)
 	plan.ARN = types.StringValue(arn)
 	plan.URL = types.StringValue(provider.URL)
-	clientIDs, diags := types.SetValueFrom(ctx, types.StringType, provider.ClientIDs)
+	clientIDs, diags := types.SetValueFrom(ctx, types.StringType, nonNilStrings(provider.ClientIDs))
 	resp.Diagnostics.Append(diags...)
 	plan.ClientIDs = clientIDs
-	thumbprints, thumbDiags := types.SetValueFrom(ctx, types.StringType, provider.Thumbprints)
+	thumbprints, thumbDiags := types.SetValueFrom(ctx, types.StringType, nonNilStrings(provider.Thumbprints))
 	resp.Diagnostics.Append(thumbDiags...)
 	plan.Thumbprints = thumbprints
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -280,6 +280,13 @@ func (r *iamOIDCProviderResource) ImportState(ctx context.Context, req resource.
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), arn)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("arn"), arn)...)
+}
+
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
 }
 
 func validateOIDCProviderSettings(url string, clientIDs, thumbprints []string) error {
