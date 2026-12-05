@@ -2,10 +2,13 @@ package authority
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/adapter"
 )
 
 // The same-ask dedupe holds a desired Reassign only while that ask is
@@ -188,4 +191,62 @@ func TestAnAskPublishedDuringTheIntakeIsNotEnqueuedAgain(t *testing.T) {
 		t.Fatalf("an ask published during the intake was enqueued again: %q", out)
 	}
 	expectNoNext(t, ctrl)
+}
+
+// A controller Reassign waits in the queue until the publisher takes it. A
+// publication that lands meanwhile outside the queue (an operator's failback)
+// is not overwritten by the ask decided against the older line, whether the
+// ask is a first one or a lost one enqueued again.
+func TestAQueuedReassignDoesNotOverwriteALaterPublication(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		holder := &basisReaderHolder{}
+		ctrl := NewTopologyController(TopologyControllerConfig{}, holder)
+		pub := NewPublisher(ctrl)
+		holder.set(pub)
+		if err := pub.apply(AssignmentAsk{VolumeID: "v1", ReplicaID: "r1", DataAddr: "d1", CtrlAddr: "c1", Intent: IntentBind}); err != nil {
+			t.Fatal(err)
+		}
+		line, _ := pub.VolumeAuthorityLine("v1")
+		r1 := candidate("r1", "s1", "d1", "c1", 10)
+		r1.Reachable = false
+		snap := ClusterSnapshot{
+			CollectedRevision: 2,
+			Servers: []ServerObservation{
+				{ServerID: "s1", Reachable: true, Eligible: true},
+				{ServerID: "s2", Reachable: true, Eligible: true},
+				{ServerID: "s3", Reachable: true, Eligible: true},
+			},
+			Volumes: []VolumeTopologySnapshot{clusterVolume("v1", line, r1, candidate("r2", "s2", "d2", "c2", 20), candidate("r3", "s3", "d3", "c3", 10))},
+		}
+		if err := ctrl.SubmitClusterSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+		if lost {
+			nextAskOrFail(t, ctrl)
+			ended, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, _ = ctrl.Next(ended) // the apply ended without a publication
+			if err := ctrl.SubmitClusterSnapshot(snap); err != nil {
+				t.Fatal(err)
+			}
+			if out := ctrl.LastOutcome("v1"); !strings.HasPrefix(out, "enqueued again Reassign r2") {
+				t.Fatalf("outcome %q, want the lost ask enqueued again", out)
+			}
+		}
+		if err := pub.apply(AssignmentAsk{VolumeID: "v1", ReplicaID: "r3", DataAddr: "d3", CtrlAddr: "c3", Intent: IntentReassign,
+			Evidence:      adapter.PrimaryEvidence{Kind: adapter.PrimaryKindPromotion, DurableLSN: 10, Basis: adapter.BasisPlanned},
+			ExpectCurrent: &ExpectedLine{ReplicaID: line.ReplicaID, Epoch: line.Epoch}}); err != nil {
+			t.Fatalf("failback: %v", err)
+		}
+		ask := nextAskOrFail(t, ctrl)
+		if ask.Intent != IntentReassign || ask.ReplicaID != "r2" {
+			t.Fatalf("lost=%v: took %+v, want Reassign r2", lost, ask)
+		}
+		if err := pub.apply(ask); !errors.Is(err, ErrExpectedLineMoved) {
+			t.Fatalf("lost=%v: the queued Reassign decided against %s@%d: err=%v, want ErrExpectedLineMoved", lost, line.ReplicaID, line.Epoch, err)
+		}
+		if after, _ := pub.VolumeAuthorityLine("v1"); after.ReplicaID != "r3" || after.Epoch != line.Epoch+1 {
+			t.Fatalf("lost=%v: line %+v, want the failback's r3@%d", lost, after, line.Epoch+1)
+		}
+	}
 }
