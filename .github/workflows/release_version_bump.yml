@@ -152,7 +152,7 @@ jobs:
             exit 0
           fi
           # Not worth failing a release over: keep the current image instead.
-          if ! NEW=$(gh release view -R "$REPO" --json tagName --jq .tagName); then
+          if ! NEW=$(timeout 60 gh release view -R "$REPO" --json tagName --jq .tagName); then
             echo "::warning::could not read the latest ${REPO} release; cosi.image stays ${CUR}"
             exit 0
           fi
@@ -165,8 +165,8 @@ jobs:
             exit 0
           fi
           # A release without its image would break every chart install with cosi.enabled.
-          TOKEN=$(curl -sf "https://ghcr.io/token?scope=repository:${REPO}:pull" | jq -r .token || true)
-          if ! curl -sfI -o /dev/null -H "Authorization: Bearer ${TOKEN}" \
+          TOKEN=$(curl -sf --connect-timeout 10 --max-time 30 "https://ghcr.io/token?scope=repository:${REPO}:pull" | jq -r .token || true)
+          if ! curl -sfI -o /dev/null --connect-timeout 10 --max-time 30 -H "Authorization: Bearer ${TOKEN}" \
               -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
               "https://ghcr.io/v2/${REPO}/manifests/${NEW}"; then
             echo "::warning::${IMAGE}:${NEW} is not pullable; cosi.image stays ${CUR}"
