@@ -395,3 +395,32 @@ func TestUpdateEntryFailingToListTheNameRetries(t *testing.T) {
 		t.Fatalf("listed %v, want [updated]", names)
 	}
 }
+
+// A write under the list lock can outlast the lock's lease, so another filer's
+// cleanup can remove the name before the value lands. The lost lease shows at
+// unlock, and the name is listed again.
+func TestInsertChildListsTheNameAgainAfterTheLeaseRanOut(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	path := dir.Child("updated")
+
+	if err := insertChild(ctx, store, key, "updated", func() error {
+		if err := store.Client.Del(ctx, key+"lock").Err(); err != nil {
+			return err
+		}
+		if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "updated"); err != nil || !removed {
+			return fmt.Errorf("cleanup removed = %v, %v", removed, err)
+		}
+		return store.doInsertEntry(ctx, &filer.Entry{
+			FullPath: path,
+			Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644},
+		})
+	}); err != nil {
+		t.Fatalf("insertChild: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "updated" {
+		t.Fatalf("listed %v, want [updated]", names)
+	}
+}

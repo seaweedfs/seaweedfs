@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	redsync "github.com/go-redsync/redsync/v4"
 	"github.com/redis/go-redis/v9"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
@@ -13,15 +14,20 @@ const maxNameBatchSizeLimit = 1000000
 // insertChild adds name to the list at key. A non-nil write runs under the
 // list's lock once the name is listed, so no removeChild of the name runs
 // between the two.
-func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, write func() error) error {
+func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, write func() error) (err error) {
 
 	// lock and unlock
 	mutex := redisStore.redsync.NewMutex(key + "lock")
 	if err := mutex.Lock(); err != nil {
 		return fmt.Errorf("lock %s: %v", key, err)
 	}
+	relist := false
 	defer func() {
-		mutex.Unlock()
+		if relist && err == nil {
+			err = unlockOrRelist(ctx, redisStore, mutex, key, name)
+		} else {
+			mutex.Unlock()
+		}
 	}()
 
 	client := redisStore.onMaster()
@@ -46,9 +52,21 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 	}
 
 	if write != nil {
+		relist = true
 		return write()
 	}
 	return nil
+}
+
+// unlockOrRelist releases mutex after a write or check of name's value made
+// under it. If the lock's lease ran out first, another filer may have removed
+// or listed name in between, so name is listed again: the next listing removes
+// a name without a value, but nothing lists a value whose name is missing.
+func unlockOrRelist(ctx context.Context, redisStore *UniversalRedis3Store, mutex *redsync.Mutex, key string, name string) error {
+	if held, err := mutex.Unlock(); held && err == nil {
+		return nil
+	}
+	return insertChild(ctx, redisStore, key, name, nil)
 }
 
 // removeChild removes name from the list at key. A non-nil keep runs under the
