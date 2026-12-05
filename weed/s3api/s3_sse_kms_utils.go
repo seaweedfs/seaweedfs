@@ -40,9 +40,13 @@ func validateKMSEncryptionContext(encryptionContext map[string]string) error {
 // generateKMSDataKey generates a new data encryption key using KMS
 // This function encapsulates the common pattern used across all SSE-KMS functions
 func generateKMSDataKey(keyID string, encryptionContext map[string]string) (*KMSDataKeyResult, error) {
-	// Validate keyID to prevent injection attacks and malformed requests to KMS service
+	// Validate keyID to prevent injection attacks and malformed requests to KMS service.
+	// A KMS answers an ID it can't parse as not found, and so does CopyObject.
 	if !isValidKMSKeyID(keyID) {
-		return nil, fmt.Errorf("invalid KMS key ID format: key ID must be non-empty, without spaces or control characters")
+		return nil, &kms.KMSError{
+			Code:    kms.ErrCodeNotFoundException,
+			Message: "invalid KMS key ID format: key ID must be non-empty, without spaces or control characters",
+		}
 	}
 
 	if err := validateKMSEncryptionContext(encryptionContext); err != nil {

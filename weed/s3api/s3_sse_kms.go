@@ -781,21 +781,15 @@ func ParseSSEKMSCopyHeaders(r *http.Request) (destKeyID string, encryptionContex
 		return "", nil, false, fmt.Errorf("invalid KMS key ID: %s", destKeyID)
 	}
 
-	// Parse encryption context if provided
-	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
-		contextBytes, decodeErr := base64.StdEncoding.DecodeString(contextHeader)
-		if decodeErr != nil {
-			return "", nil, false, fmt.Errorf("invalid encryption context encoding: %v", decodeErr)
-		}
-
-		if unmarshalErr := json.Unmarshal(contextBytes, &encryptionContext); unmarshalErr != nil {
-			return "", nil, false, fmt.Errorf("invalid encryption context JSON: %v", unmarshalErr)
-		}
-	}
-
 	// Parse bucket key enabled flag
 	if bucketKeyHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled); bucketKeyHeader != "" {
 		bucketKeyEnabled = strings.ToLower(bucketKeyHeader) == "true"
+	}
+
+	dstBucket, dstObject := s3_constants.GetBucketAndObject(r)
+	encryptionContext, err = buildRequestEncryptionContext(dstBucket, dstObject, bucketKeyEnabled, r.Header.Get(s3_constants.AmzServerSideEncryptionContext))
+	if err != nil {
+		return "", nil, false, &CopyValidationError{Code: s3err.ErrInvalidRequest, Message: err.Error()}
 	}
 
 	return destKeyID, encryptionContext, bucketKeyEnabled, nil

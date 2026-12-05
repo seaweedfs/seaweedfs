@@ -40,6 +40,7 @@ cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeoutCause	1	p
 cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
 cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
 cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	control-timer	CutTime.Poll	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
+cmd/sw-block/chunk_b.go	bCatalog	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	the chunk condition probe of a writing command (operator --timeout; the probe's own 10 s and cleanup 5 s still apply)
 cmd/sw-block/chunk_b.go	volumeFlags.ref	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/chunk_b.go	bCommand.run	context.WithTimeout	1	pending-fix	NONE: no model row maps this file yet	unmeasured: applies each catalog command's own budget (its newBCommand row); open while snapshot delete and retain are unmeasured
 cmd/sw-block/chunk_b.go	chunkSnapshots	newBCommand	1	per-call	NONE: no model row maps this file yet	lists one volume's snapshot names from one HEAD read (30 s)
@@ -202,6 +203,7 @@ core/host/master/host.go	New	http.Server.ReadHeaderTimeout	1	per-call	NONE: no m
 core/host/master/host.go	New	http.Server.ReadTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.WriteTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.IdleTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
+core/host/master/lifecycle_failure.go	lifecycleFailStop	time.AfterFunc	1	availability-contract	NONE: process-fault exit projection of INV-LIFECYCLE-FAILSTOP-001, no wire state	one-second exit deadline armed before logger; independent of blocked sink
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
 core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	per-call	FormatGate.Report	one RPC or request
 core/host/master/spec_retirement.go	Host.reconcileDeletedSpecVolumes	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one fresh HEAD read after the no-live-lease barrier

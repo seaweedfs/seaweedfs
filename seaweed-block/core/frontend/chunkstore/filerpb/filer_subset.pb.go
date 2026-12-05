@@ -97,6 +97,52 @@ func (FilerError) EnumDescriptor() ([]byte, []int) {
 	return file_filer_subset_proto_rawDescGZIP(), []int{0}
 }
 
+type WriteCondition_Kind int32
+
+const (
+	WriteCondition_NONE            WriteCondition_Kind = 0
+	WriteCondition_IF_CHUNKS_EQUAL WriteCondition_Kind = 9 // fail unless the stored chunk fid multiset equals fids (absent entry = no chunks)
+)
+
+// Enum value maps for WriteCondition_Kind.
+var (
+	WriteCondition_Kind_name = map[int32]string{
+		0: "NONE",
+		9: "IF_CHUNKS_EQUAL",
+	}
+	WriteCondition_Kind_value = map[string]int32{
+		"NONE":            0,
+		"IF_CHUNKS_EQUAL": 9,
+	}
+)
+
+func (x WriteCondition_Kind) Enum() *WriteCondition_Kind {
+	p := new(WriteCondition_Kind)
+	*p = x
+	return p
+}
+
+func (x WriteCondition_Kind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (WriteCondition_Kind) Descriptor() protoreflect.EnumDescriptor {
+	return file_filer_subset_proto_enumTypes[1].Descriptor()
+}
+
+func (WriteCondition_Kind) Type() protoreflect.EnumType {
+	return &file_filer_subset_proto_enumTypes[1]
+}
+
+func (x WriteCondition_Kind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use WriteCondition_Kind.Descriptor instead.
+func (WriteCondition_Kind) EnumDescriptor() ([]byte, []int) {
+	return file_filer_subset_proto_rawDescGZIP(), []int{9, 0}
+}
+
 type LookupDirectoryEntryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Directory     string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
@@ -711,6 +757,54 @@ func (x *CreateEntryResponse) GetErrorCode() FilerError {
 	return FilerError_OK
 }
 
+// WriteCondition is copied from weed/pb/filer.proto (this repository): the
+// IF_CHUNKS_EQUAL clause only. A filer that predates it drops field 6 of
+// UpdateEntryRequest as unknown and applies the write unguarded, so the
+// chunkstore decides at startup, by a probe, whether it is enforced.
+type WriteCondition struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	Clauses       []*WriteCondition_Clause `protobuf:"bytes,1,rep,name=clauses,proto3" json:"clauses,omitempty"` // all must hold (logical AND)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WriteCondition) Reset() {
+	*x = WriteCondition{}
+	mi := &file_filer_subset_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteCondition) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteCondition) ProtoMessage() {}
+
+func (x *WriteCondition) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_subset_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteCondition.ProtoReflect.Descriptor instead.
+func (*WriteCondition) Descriptor() ([]byte, []int) {
+	return file_filer_subset_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *WriteCondition) GetClauses() []*WriteCondition_Clause {
+	if x != nil {
+		return x.Clauses
+	}
+	return nil
+}
+
 type UpdateEntryRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Directory          string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
@@ -718,13 +812,14 @@ type UpdateEntryRequest struct {
 	IsFromOtherCluster bool                   `protobuf:"varint,3,opt,name=is_from_other_cluster,json=isFromOtherCluster,proto3" json:"is_from_other_cluster,omitempty"`
 	Signatures         []int32                `protobuf:"varint,4,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
 	ExpectedExtended   map[string][]byte      `protobuf:"bytes,5,rep,name=expected_extended,json=expectedExtended,proto3" json:"expected_extended,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Condition          *WriteCondition        `protobuf:"bytes,6,opt,name=condition,proto3" json:"condition,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
 
 func (x *UpdateEntryRequest) Reset() {
 	*x = UpdateEntryRequest{}
-	mi := &file_filer_subset_proto_msgTypes[9]
+	mi := &file_filer_subset_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -736,7 +831,7 @@ func (x *UpdateEntryRequest) String() string {
 func (*UpdateEntryRequest) ProtoMessage() {}
 
 func (x *UpdateEntryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[9]
+	mi := &file_filer_subset_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -749,7 +844,7 @@ func (x *UpdateEntryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateEntryRequest.ProtoReflect.Descriptor instead.
 func (*UpdateEntryRequest) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{9}
+	return file_filer_subset_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *UpdateEntryRequest) GetDirectory() string {
@@ -787,6 +882,13 @@ func (x *UpdateEntryRequest) GetExpectedExtended() map[string][]byte {
 	return nil
 }
 
+func (x *UpdateEntryRequest) GetCondition() *WriteCondition {
+	if x != nil {
+		return x.Condition
+	}
+	return nil
+}
+
 type UpdateEntryResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -795,7 +897,7 @@ type UpdateEntryResponse struct {
 
 func (x *UpdateEntryResponse) Reset() {
 	*x = UpdateEntryResponse{}
-	mi := &file_filer_subset_proto_msgTypes[10]
+	mi := &file_filer_subset_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -807,7 +909,7 @@ func (x *UpdateEntryResponse) String() string {
 func (*UpdateEntryResponse) ProtoMessage() {}
 
 func (x *UpdateEntryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[10]
+	mi := &file_filer_subset_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -820,7 +922,7 @@ func (x *UpdateEntryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateEntryResponse.ProtoReflect.Descriptor instead.
 func (*UpdateEntryResponse) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{10}
+	return file_filer_subset_proto_rawDescGZIP(), []int{11}
 }
 
 type DeleteEntryRequest struct {
@@ -836,7 +938,7 @@ type DeleteEntryRequest struct {
 
 func (x *DeleteEntryRequest) Reset() {
 	*x = DeleteEntryRequest{}
-	mi := &file_filer_subset_proto_msgTypes[11]
+	mi := &file_filer_subset_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -848,7 +950,7 @@ func (x *DeleteEntryRequest) String() string {
 func (*DeleteEntryRequest) ProtoMessage() {}
 
 func (x *DeleteEntryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[11]
+	mi := &file_filer_subset_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -861,7 +963,7 @@ func (x *DeleteEntryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteEntryRequest.ProtoReflect.Descriptor instead.
 func (*DeleteEntryRequest) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{11}
+	return file_filer_subset_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *DeleteEntryRequest) GetDirectory() string {
@@ -908,7 +1010,7 @@ type DeleteEntryResponse struct {
 
 func (x *DeleteEntryResponse) Reset() {
 	*x = DeleteEntryResponse{}
-	mi := &file_filer_subset_proto_msgTypes[12]
+	mi := &file_filer_subset_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -920,7 +1022,7 @@ func (x *DeleteEntryResponse) String() string {
 func (*DeleteEntryResponse) ProtoMessage() {}
 
 func (x *DeleteEntryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[12]
+	mi := &file_filer_subset_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -933,7 +1035,7 @@ func (x *DeleteEntryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteEntryResponse.ProtoReflect.Descriptor instead.
 func (*DeleteEntryResponse) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{12}
+	return file_filer_subset_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DeleteEntryResponse) GetError() string {
@@ -961,7 +1063,7 @@ type AssignVolumeRequest struct {
 
 func (x *AssignVolumeRequest) Reset() {
 	*x = AssignVolumeRequest{}
-	mi := &file_filer_subset_proto_msgTypes[13]
+	mi := &file_filer_subset_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -973,7 +1075,7 @@ func (x *AssignVolumeRequest) String() string {
 func (*AssignVolumeRequest) ProtoMessage() {}
 
 func (x *AssignVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[13]
+	mi := &file_filer_subset_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -986,7 +1088,7 @@ func (x *AssignVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssignVolumeRequest.ProtoReflect.Descriptor instead.
 func (*AssignVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{13}
+	return file_filer_subset_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *AssignVolumeRequest) GetCount() int32 {
@@ -1077,7 +1179,7 @@ type AssignVolumeResponse struct {
 
 func (x *AssignVolumeResponse) Reset() {
 	*x = AssignVolumeResponse{}
-	mi := &file_filer_subset_proto_msgTypes[14]
+	mi := &file_filer_subset_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1089,7 +1191,7 @@ func (x *AssignVolumeResponse) String() string {
 func (*AssignVolumeResponse) ProtoMessage() {}
 
 func (x *AssignVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[14]
+	mi := &file_filer_subset_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1102,7 +1204,7 @@ func (x *AssignVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssignVolumeResponse.ProtoReflect.Descriptor instead.
 func (*AssignVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{14}
+	return file_filer_subset_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *AssignVolumeResponse) GetFileId() string {
@@ -1184,7 +1286,7 @@ type LookupVolumeRequest struct {
 
 func (x *LookupVolumeRequest) Reset() {
 	*x = LookupVolumeRequest{}
-	mi := &file_filer_subset_proto_msgTypes[15]
+	mi := &file_filer_subset_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1196,7 +1298,7 @@ func (x *LookupVolumeRequest) String() string {
 func (*LookupVolumeRequest) ProtoMessage() {}
 
 func (x *LookupVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[15]
+	mi := &file_filer_subset_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1209,7 +1311,7 @@ func (x *LookupVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LookupVolumeRequest.ProtoReflect.Descriptor instead.
 func (*LookupVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{15}
+	return file_filer_subset_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *LookupVolumeRequest) GetVolumeIds() []string {
@@ -1228,7 +1330,7 @@ type Locations struct {
 
 func (x *Locations) Reset() {
 	*x = Locations{}
-	mi := &file_filer_subset_proto_msgTypes[16]
+	mi := &file_filer_subset_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1240,7 +1342,7 @@ func (x *Locations) String() string {
 func (*Locations) ProtoMessage() {}
 
 func (x *Locations) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[16]
+	mi := &file_filer_subset_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1253,7 +1355,7 @@ func (x *Locations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Locations.ProtoReflect.Descriptor instead.
 func (*Locations) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{16}
+	return file_filer_subset_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *Locations) GetLocations() []*Location {
@@ -1276,7 +1378,7 @@ type Location struct {
 
 func (x *Location) Reset() {
 	*x = Location{}
-	mi := &file_filer_subset_proto_msgTypes[17]
+	mi := &file_filer_subset_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1288,7 +1390,7 @@ func (x *Location) String() string {
 func (*Location) ProtoMessage() {}
 
 func (x *Location) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[17]
+	mi := &file_filer_subset_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1301,7 +1403,7 @@ func (x *Location) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Location.ProtoReflect.Descriptor instead.
 func (*Location) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{17}
+	return file_filer_subset_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *Location) GetUrl() string {
@@ -1348,7 +1450,7 @@ type LookupVolumeResponse struct {
 
 func (x *LookupVolumeResponse) Reset() {
 	*x = LookupVolumeResponse{}
-	mi := &file_filer_subset_proto_msgTypes[18]
+	mi := &file_filer_subset_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1360,7 +1462,7 @@ func (x *LookupVolumeResponse) String() string {
 func (*LookupVolumeResponse) ProtoMessage() {}
 
 func (x *LookupVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[18]
+	mi := &file_filer_subset_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1373,7 +1475,7 @@ func (x *LookupVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LookupVolumeResponse.ProtoReflect.Descriptor instead.
 func (*LookupVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{18}
+	return file_filer_subset_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *LookupVolumeResponse) GetLocationsMap() map[string]*Locations {
@@ -1391,7 +1493,7 @@ type GetFilerConfigurationRequest struct {
 
 func (x *GetFilerConfigurationRequest) Reset() {
 	*x = GetFilerConfigurationRequest{}
-	mi := &file_filer_subset_proto_msgTypes[19]
+	mi := &file_filer_subset_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1403,7 +1505,7 @@ func (x *GetFilerConfigurationRequest) String() string {
 func (*GetFilerConfigurationRequest) ProtoMessage() {}
 
 func (x *GetFilerConfigurationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[19]
+	mi := &file_filer_subset_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1416,7 +1518,7 @@ func (x *GetFilerConfigurationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFilerConfigurationRequest.ProtoReflect.Descriptor instead.
 func (*GetFilerConfigurationRequest) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{19}
+	return file_filer_subset_proto_rawDescGZIP(), []int{20}
 }
 
 // Only the fields the single-filer startup check reads.
@@ -1430,7 +1532,7 @@ type GetFilerConfigurationResponse struct {
 
 func (x *GetFilerConfigurationResponse) Reset() {
 	*x = GetFilerConfigurationResponse{}
-	mi := &file_filer_subset_proto_msgTypes[20]
+	mi := &file_filer_subset_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1442,7 +1544,7 @@ func (x *GetFilerConfigurationResponse) String() string {
 func (*GetFilerConfigurationResponse) ProtoMessage() {}
 
 func (x *GetFilerConfigurationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_filer_subset_proto_msgTypes[20]
+	mi := &file_filer_subset_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1455,7 +1557,7 @@ func (x *GetFilerConfigurationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFilerConfigurationResponse.ProtoReflect.Descriptor instead.
 func (*GetFilerConfigurationResponse) Descriptor() ([]byte, []int) {
-	return file_filer_subset_proto_rawDescGZIP(), []int{20}
+	return file_filer_subset_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetFilerConfigurationResponse) GetMasters() []string {
@@ -1470,6 +1572,58 @@ func (x *GetFilerConfigurationResponse) GetFilerGroup() string {
 		return x.FilerGroup
 	}
 	return ""
+}
+
+type WriteCondition_Clause struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Kind          WriteCondition_Kind    `protobuf:"varint,1,opt,name=kind,proto3,enum=filer_pb.WriteCondition_Kind" json:"kind,omitempty"`
+	Fids          []string               `protobuf:"bytes,9,rep,name=fids,proto3" json:"fids,omitempty"` // chunk fid strings for IF_CHUNKS_EQUAL
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WriteCondition_Clause) Reset() {
+	*x = WriteCondition_Clause{}
+	mi := &file_filer_subset_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WriteCondition_Clause) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WriteCondition_Clause) ProtoMessage() {}
+
+func (x *WriteCondition_Clause) ProtoReflect() protoreflect.Message {
+	mi := &file_filer_subset_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WriteCondition_Clause.ProtoReflect.Descriptor instead.
+func (*WriteCondition_Clause) Descriptor() ([]byte, []int) {
+	return file_filer_subset_proto_rawDescGZIP(), []int{9, 0}
+}
+
+func (x *WriteCondition_Clause) GetKind() WriteCondition_Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return WriteCondition_NONE
+}
+
+func (x *WriteCondition_Clause) GetFids() []string {
+	if x != nil {
+		return x.Fids
+	}
+	return nil
 }
 
 var File_filer_subset_proto protoreflect.FileDescriptor
@@ -1530,7 +1684,15 @@ const file_filer_subset_proto_rawDesc = "" +
 	"\x13CreateEntryResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x123\n" +
 	"\n" +
-	"error_code\x18\x03 \x01(\x0e2\x14.filer_pb.FilerErrorR\terrorCode\"\xd2\x02\n" +
+	"error_code\x18\x03 \x01(\x0e2\x14.filer_pb.FilerErrorR\terrorCode\"\xc3\x01\n" +
+	"\x0eWriteCondition\x129\n" +
+	"\aclauses\x18\x01 \x03(\v2\x1f.filer_pb.WriteCondition.ClauseR\aclauses\x1aO\n" +
+	"\x06Clause\x121\n" +
+	"\x04kind\x18\x01 \x01(\x0e2\x1d.filer_pb.WriteCondition.KindR\x04kind\x12\x12\n" +
+	"\x04fids\x18\t \x03(\tR\x04fids\"%\n" +
+	"\x04Kind\x12\b\n" +
+	"\x04NONE\x10\x00\x12\x13\n" +
+	"\x0fIF_CHUNKS_EQUAL\x10\t\"\x8a\x03\n" +
 	"\x12UpdateEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x121\n" +
@@ -1538,7 +1700,8 @@ const file_filer_subset_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x04 \x03(\x05R\n" +
 	"signatures\x12_\n" +
-	"\x11expected_extended\x18\x05 \x03(\v22.filer_pb.UpdateEntryRequest.ExpectedExtendedEntryR\x10expectedExtended\x1aC\n" +
+	"\x11expected_extended\x18\x05 \x03(\v22.filer_pb.UpdateEntryRequest.ExpectedExtendedEntryR\x10expectedExtended\x126\n" +
+	"\tcondition\x18\x06 \x01(\v2\x18.filer_pb.WriteConditionR\tcondition\x1aC\n" +
 	"\x15ExpectedExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x15\n" +
@@ -1639,74 +1802,80 @@ func file_filer_subset_proto_rawDescGZIP() []byte {
 	return file_filer_subset_proto_rawDescData
 }
 
-var file_filer_subset_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_filer_subset_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_filer_subset_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_filer_subset_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_filer_subset_proto_goTypes = []any{
 	(FilerError)(0),                       // 0: filer_pb.FilerError
-	(*LookupDirectoryEntryRequest)(nil),   // 1: filer_pb.LookupDirectoryEntryRequest
-	(*LookupDirectoryEntryResponse)(nil),  // 2: filer_pb.LookupDirectoryEntryResponse
-	(*ListEntriesRequest)(nil),            // 3: filer_pb.ListEntriesRequest
-	(*ListEntriesResponse)(nil),           // 4: filer_pb.ListEntriesResponse
-	(*Entry)(nil),                         // 5: filer_pb.Entry
-	(*FileChunk)(nil),                     // 6: filer_pb.FileChunk
-	(*FuseAttributes)(nil),                // 7: filer_pb.FuseAttributes
-	(*CreateEntryRequest)(nil),            // 8: filer_pb.CreateEntryRequest
-	(*CreateEntryResponse)(nil),           // 9: filer_pb.CreateEntryResponse
-	(*UpdateEntryRequest)(nil),            // 10: filer_pb.UpdateEntryRequest
-	(*UpdateEntryResponse)(nil),           // 11: filer_pb.UpdateEntryResponse
-	(*DeleteEntryRequest)(nil),            // 12: filer_pb.DeleteEntryRequest
-	(*DeleteEntryResponse)(nil),           // 13: filer_pb.DeleteEntryResponse
-	(*AssignVolumeRequest)(nil),           // 14: filer_pb.AssignVolumeRequest
-	(*AssignVolumeResponse)(nil),          // 15: filer_pb.AssignVolumeResponse
-	(*LookupVolumeRequest)(nil),           // 16: filer_pb.LookupVolumeRequest
-	(*Locations)(nil),                     // 17: filer_pb.Locations
-	(*Location)(nil),                      // 18: filer_pb.Location
-	(*LookupVolumeResponse)(nil),          // 19: filer_pb.LookupVolumeResponse
-	(*GetFilerConfigurationRequest)(nil),  // 20: filer_pb.GetFilerConfigurationRequest
-	(*GetFilerConfigurationResponse)(nil), // 21: filer_pb.GetFilerConfigurationResponse
-	nil,                                   // 22: filer_pb.Entry.ExtendedEntry
-	nil,                                   // 23: filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
-	nil,                                   // 24: filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
-	nil,                                   // 25: filer_pb.LookupVolumeResponse.LocationsMapEntry
+	(WriteCondition_Kind)(0),              // 1: filer_pb.WriteCondition.Kind
+	(*LookupDirectoryEntryRequest)(nil),   // 2: filer_pb.LookupDirectoryEntryRequest
+	(*LookupDirectoryEntryResponse)(nil),  // 3: filer_pb.LookupDirectoryEntryResponse
+	(*ListEntriesRequest)(nil),            // 4: filer_pb.ListEntriesRequest
+	(*ListEntriesResponse)(nil),           // 5: filer_pb.ListEntriesResponse
+	(*Entry)(nil),                         // 6: filer_pb.Entry
+	(*FileChunk)(nil),                     // 7: filer_pb.FileChunk
+	(*FuseAttributes)(nil),                // 8: filer_pb.FuseAttributes
+	(*CreateEntryRequest)(nil),            // 9: filer_pb.CreateEntryRequest
+	(*CreateEntryResponse)(nil),           // 10: filer_pb.CreateEntryResponse
+	(*WriteCondition)(nil),                // 11: filer_pb.WriteCondition
+	(*UpdateEntryRequest)(nil),            // 12: filer_pb.UpdateEntryRequest
+	(*UpdateEntryResponse)(nil),           // 13: filer_pb.UpdateEntryResponse
+	(*DeleteEntryRequest)(nil),            // 14: filer_pb.DeleteEntryRequest
+	(*DeleteEntryResponse)(nil),           // 15: filer_pb.DeleteEntryResponse
+	(*AssignVolumeRequest)(nil),           // 16: filer_pb.AssignVolumeRequest
+	(*AssignVolumeResponse)(nil),          // 17: filer_pb.AssignVolumeResponse
+	(*LookupVolumeRequest)(nil),           // 18: filer_pb.LookupVolumeRequest
+	(*Locations)(nil),                     // 19: filer_pb.Locations
+	(*Location)(nil),                      // 20: filer_pb.Location
+	(*LookupVolumeResponse)(nil),          // 21: filer_pb.LookupVolumeResponse
+	(*GetFilerConfigurationRequest)(nil),  // 22: filer_pb.GetFilerConfigurationRequest
+	(*GetFilerConfigurationResponse)(nil), // 23: filer_pb.GetFilerConfigurationResponse
+	nil,                                   // 24: filer_pb.Entry.ExtendedEntry
+	(*WriteCondition_Clause)(nil),         // 25: filer_pb.WriteCondition.Clause
+	nil,                                   // 26: filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
+	nil,                                   // 27: filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
+	nil,                                   // 28: filer_pb.LookupVolumeResponse.LocationsMapEntry
 }
 var file_filer_subset_proto_depIdxs = []int32{
-	5,  // 0: filer_pb.LookupDirectoryEntryResponse.entry:type_name -> filer_pb.Entry
-	5,  // 1: filer_pb.ListEntriesResponse.entry:type_name -> filer_pb.Entry
-	6,  // 2: filer_pb.Entry.chunks:type_name -> filer_pb.FileChunk
-	7,  // 3: filer_pb.Entry.attributes:type_name -> filer_pb.FuseAttributes
-	22, // 4: filer_pb.Entry.extended:type_name -> filer_pb.Entry.ExtendedEntry
-	5,  // 5: filer_pb.CreateEntryRequest.entry:type_name -> filer_pb.Entry
+	6,  // 0: filer_pb.LookupDirectoryEntryResponse.entry:type_name -> filer_pb.Entry
+	6,  // 1: filer_pb.ListEntriesResponse.entry:type_name -> filer_pb.Entry
+	7,  // 2: filer_pb.Entry.chunks:type_name -> filer_pb.FileChunk
+	8,  // 3: filer_pb.Entry.attributes:type_name -> filer_pb.FuseAttributes
+	24, // 4: filer_pb.Entry.extended:type_name -> filer_pb.Entry.ExtendedEntry
+	6,  // 5: filer_pb.CreateEntryRequest.entry:type_name -> filer_pb.Entry
 	0,  // 6: filer_pb.CreateEntryResponse.error_code:type_name -> filer_pb.FilerError
-	5,  // 7: filer_pb.UpdateEntryRequest.entry:type_name -> filer_pb.Entry
-	23, // 8: filer_pb.UpdateEntryRequest.expected_extended:type_name -> filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
-	24, // 9: filer_pb.DeleteEntryRequest.expected_extended:type_name -> filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
-	18, // 10: filer_pb.AssignVolumeResponse.location:type_name -> filer_pb.Location
-	18, // 11: filer_pb.AssignVolumeResponse.replicas:type_name -> filer_pb.Location
-	0,  // 12: filer_pb.AssignVolumeResponse.error_code:type_name -> filer_pb.FilerError
-	18, // 13: filer_pb.Locations.locations:type_name -> filer_pb.Location
-	25, // 14: filer_pb.LookupVolumeResponse.locations_map:type_name -> filer_pb.LookupVolumeResponse.LocationsMapEntry
-	17, // 15: filer_pb.LookupVolumeResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
-	1,  // 16: filer_pb.SeaweedFiler.LookupDirectoryEntry:input_type -> filer_pb.LookupDirectoryEntryRequest
-	3,  // 17: filer_pb.SeaweedFiler.ListEntries:input_type -> filer_pb.ListEntriesRequest
-	8,  // 18: filer_pb.SeaweedFiler.CreateEntry:input_type -> filer_pb.CreateEntryRequest
-	10, // 19: filer_pb.SeaweedFiler.UpdateEntry:input_type -> filer_pb.UpdateEntryRequest
-	12, // 20: filer_pb.SeaweedFiler.DeleteEntry:input_type -> filer_pb.DeleteEntryRequest
-	14, // 21: filer_pb.SeaweedFiler.AssignVolume:input_type -> filer_pb.AssignVolumeRequest
-	16, // 22: filer_pb.SeaweedFiler.LookupVolume:input_type -> filer_pb.LookupVolumeRequest
-	20, // 23: filer_pb.SeaweedFiler.GetFilerConfiguration:input_type -> filer_pb.GetFilerConfigurationRequest
-	2,  // 24: filer_pb.SeaweedFiler.LookupDirectoryEntry:output_type -> filer_pb.LookupDirectoryEntryResponse
-	4,  // 25: filer_pb.SeaweedFiler.ListEntries:output_type -> filer_pb.ListEntriesResponse
-	9,  // 26: filer_pb.SeaweedFiler.CreateEntry:output_type -> filer_pb.CreateEntryResponse
-	11, // 27: filer_pb.SeaweedFiler.UpdateEntry:output_type -> filer_pb.UpdateEntryResponse
-	13, // 28: filer_pb.SeaweedFiler.DeleteEntry:output_type -> filer_pb.DeleteEntryResponse
-	15, // 29: filer_pb.SeaweedFiler.AssignVolume:output_type -> filer_pb.AssignVolumeResponse
-	19, // 30: filer_pb.SeaweedFiler.LookupVolume:output_type -> filer_pb.LookupVolumeResponse
-	21, // 31: filer_pb.SeaweedFiler.GetFilerConfiguration:output_type -> filer_pb.GetFilerConfigurationResponse
-	24, // [24:32] is the sub-list for method output_type
-	16, // [16:24] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	25, // 7: filer_pb.WriteCondition.clauses:type_name -> filer_pb.WriteCondition.Clause
+	6,  // 8: filer_pb.UpdateEntryRequest.entry:type_name -> filer_pb.Entry
+	26, // 9: filer_pb.UpdateEntryRequest.expected_extended:type_name -> filer_pb.UpdateEntryRequest.ExpectedExtendedEntry
+	11, // 10: filer_pb.UpdateEntryRequest.condition:type_name -> filer_pb.WriteCondition
+	27, // 11: filer_pb.DeleteEntryRequest.expected_extended:type_name -> filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
+	20, // 12: filer_pb.AssignVolumeResponse.location:type_name -> filer_pb.Location
+	20, // 13: filer_pb.AssignVolumeResponse.replicas:type_name -> filer_pb.Location
+	0,  // 14: filer_pb.AssignVolumeResponse.error_code:type_name -> filer_pb.FilerError
+	20, // 15: filer_pb.Locations.locations:type_name -> filer_pb.Location
+	28, // 16: filer_pb.LookupVolumeResponse.locations_map:type_name -> filer_pb.LookupVolumeResponse.LocationsMapEntry
+	1,  // 17: filer_pb.WriteCondition.Clause.kind:type_name -> filer_pb.WriteCondition.Kind
+	19, // 18: filer_pb.LookupVolumeResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
+	2,  // 19: filer_pb.SeaweedFiler.LookupDirectoryEntry:input_type -> filer_pb.LookupDirectoryEntryRequest
+	4,  // 20: filer_pb.SeaweedFiler.ListEntries:input_type -> filer_pb.ListEntriesRequest
+	9,  // 21: filer_pb.SeaweedFiler.CreateEntry:input_type -> filer_pb.CreateEntryRequest
+	12, // 22: filer_pb.SeaweedFiler.UpdateEntry:input_type -> filer_pb.UpdateEntryRequest
+	14, // 23: filer_pb.SeaweedFiler.DeleteEntry:input_type -> filer_pb.DeleteEntryRequest
+	16, // 24: filer_pb.SeaweedFiler.AssignVolume:input_type -> filer_pb.AssignVolumeRequest
+	18, // 25: filer_pb.SeaweedFiler.LookupVolume:input_type -> filer_pb.LookupVolumeRequest
+	22, // 26: filer_pb.SeaweedFiler.GetFilerConfiguration:input_type -> filer_pb.GetFilerConfigurationRequest
+	3,  // 27: filer_pb.SeaweedFiler.LookupDirectoryEntry:output_type -> filer_pb.LookupDirectoryEntryResponse
+	5,  // 28: filer_pb.SeaweedFiler.ListEntries:output_type -> filer_pb.ListEntriesResponse
+	10, // 29: filer_pb.SeaweedFiler.CreateEntry:output_type -> filer_pb.CreateEntryResponse
+	13, // 30: filer_pb.SeaweedFiler.UpdateEntry:output_type -> filer_pb.UpdateEntryResponse
+	15, // 31: filer_pb.SeaweedFiler.DeleteEntry:output_type -> filer_pb.DeleteEntryResponse
+	17, // 32: filer_pb.SeaweedFiler.AssignVolume:output_type -> filer_pb.AssignVolumeResponse
+	21, // 33: filer_pb.SeaweedFiler.LookupVolume:output_type -> filer_pb.LookupVolumeResponse
+	23, // 34: filer_pb.SeaweedFiler.GetFilerConfiguration:output_type -> filer_pb.GetFilerConfigurationResponse
+	27, // [27:35] is the sub-list for method output_type
+	19, // [19:27] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_filer_subset_proto_init() }
@@ -1719,8 +1888,8 @@ func file_filer_subset_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_filer_subset_proto_rawDesc), len(file_filer_subset_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   25,
+			NumEnums:      2,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -126,6 +126,13 @@ func TestLifecycleLayoutIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed = false
+	if _, err := loaded.CreateVolume(failedSpec); !errors.Is(err, ErrLifecycleRecoveryRequired) {
+		t.Fatalf("retry before recovery: %v", err)
+	}
+	loaded, err = OpenFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	b, err = loaded.CreateVolume(failedSpec)
 	if err != nil || b.Spec.LayoutID != written.Spec.LayoutID {
 		t.Fatalf("unknown put retry changed identity: %v %+v", err, b)

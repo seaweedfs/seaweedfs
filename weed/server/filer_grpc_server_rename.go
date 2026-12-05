@@ -694,7 +694,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			TsNs: time.Now().UnixNano(),
+			// The stamp of the event that covers the move: the wall clock can
+			// trail the log's stamps, and the client versions its cache by them.
+			TsNs: newEntry.CommitTsNs,
 		}); err != nil {
 			return err
 		}
@@ -754,7 +756,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			TsNs: time.Now().UnixNano(),
+			TsNs: newEntry.CommitTsNs,
 		}); err != nil {
 			return err
 		}

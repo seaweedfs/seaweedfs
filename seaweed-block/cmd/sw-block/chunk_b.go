@@ -36,8 +36,9 @@ var restoreCreateRPC = func(ctx context.Context, master string, req *control.Cre
 }
 
 // bCatalog dials the filer and opens the volume catalog; a command that
-// writes first passes the single-filer start check. It returns exit -1 on
-// success, else the exit code after reporting.
+// writes first passes the single-filer start check, then runs the chunk
+// condition probe; each runs within timeout. It returns exit -1 on success,
+// else the exit code after reporting.
 func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdout, stderr io.Writer) (*chunkstore.BCatalog, func() error, int) {
 	if filer == "" {
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--chunk-filer is required", false)
@@ -66,6 +67,11 @@ func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdo
 	cat, err := chunkstore.NewBCatalog(f, blobs, base)
 	if err != nil {
 		return fail(err.Error())
+	}
+	if writes {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		cat.ProbeChunkGuard(ctx)
+		cancel()
 	}
 	return cat, closeFn, -1
 }
@@ -354,7 +360,9 @@ func chunkUsage(args []string, stdout, stderr io.Writer) int {
 	c.bindVolume(&vol, "volume", "volume")
 	var ref chunkstore.VolumeRef
 	return c.run(args, false, func() (err error) { ref, err = vol.ref("volume"); return err }, func(ctx context.Context, cat *chunkstore.BCatalog) (any, error) {
-		return cat.Usage(ctx, ref)
+		u, err := cat.Usage(ctx, ref)
+		u.MetadataGuard = ""
+		return u, err
 	})
 }
 

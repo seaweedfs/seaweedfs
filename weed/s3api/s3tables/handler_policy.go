@@ -799,7 +799,7 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 	requestTagKeys := mapKeys(req.Tags)
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, resourcePath, ExtendedKeyMetadata)
+		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
@@ -965,7 +965,7 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 	var tableNamespace, tableName string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, resourcePath, ExtendedKeyMetadata)
+		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "ListTagsForResource", "not authorized to list tags for resource", req.ResourceARN, rType)
@@ -1094,7 +1094,7 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 	var createdAt time.Time
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, resourcePath, ExtendedKeyMetadata)
+		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
@@ -1237,6 +1237,16 @@ func (h *S3TablesHandler) absentTagTargetError(r *http.Request, client filer_pb.
 		return NewAuthError(operation, h.getAccountID(r), deniedMessage)
 	}
 	return filer_pb.ErrNotFound
+}
+
+// readResourceMetadata returns the metadata xattr of a tagging target. A table
+// ARN reads it the way the table operations do, so a view or an unfinished
+// record at that name is absent.
+func (h *S3TablesHandler) readResourceMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient, resourcePath string, rType ResourceType) ([]byte, error) {
+	if rType == ResourceTypeTable {
+		return h.readTableMetadataAttr(ctx, client, resourcePath)
+	}
+	return h.getExtendedAttribute(ctx, client, resourcePath, ExtendedKeyMetadata)
 }
 
 // resolveResourcePath determines the resource path and extended attribute key from a resource ARN
