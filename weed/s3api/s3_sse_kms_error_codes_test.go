@@ -79,6 +79,22 @@ func TestSSEKMSPutWithAMalformedKeyIsKMSKeyNotFound(t *testing.T) {
 	}
 }
 
+func TestSSEKMSCreateMultipartUploadWithAMalformedKeyIsKMSKeyNotFound(t *testing.T) {
+	s3a, filer := newMultipartInitiateSSETestServer(t, nil)
+	rr := initiateMultipartWithHeaders(s3a, map[string]string{
+		s3_constants.AmzServerSideEncryption:            "aws:kms",
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId: "bad key",
+	})
+	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+	require.Contains(t, rr.Body.String(), "KMS.NotFoundException")
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	for path := range filer.entries {
+		require.NotContains(t, path, s3_constants.MultipartUploadsFolder, "upload %s was created", path)
+	}
+}
+
 func TestSSEKMSCopyWithAnUnknownKeyIsKMSKeyNotFound(t *testing.T) {
 	setupKMSWithoutOnDemandKeys(t)
 	util_http.InitGlobalHttpClient()
