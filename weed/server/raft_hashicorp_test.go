@@ -1,14 +1,19 @@
 package weed_server
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-metrics"
 	"github.com/hashicorp/raft"
 	prom "github.com/prometheus/client_golang/prometheus"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
 func TestRaftServerID(t *testing.T) {
@@ -97,4 +102,61 @@ func TestRaftMetricsReachPrometheus(t *testing.T) {
 		}
 	}
 	t.Fatalf("%s_raft_peers was not gathered", stats.Namespace)
+}
+
+func TestLeaderReplicatesTopologyIdFromMirrorFile(t *testing.T) {
+	mirror := filepath.Join(t.TempDir(), "max_volume_id")
+	state, err := json.Marshal(&topology.MaxVolumeIdCommand{MaxVolumeId: 7, TopologyId: "cluster-a", StartedAt: time.Now().Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mirror, state, 0644); err != nil {
+		t.Fatal(err)
+	}
+	leaderTopo := topology.NewTopology("leader", nil, 128*1024*1024, 0, false)
+	leaderTopo.SetMaxVolumeIdFile(mirror)
+
+	newNode := func(id string, topo *topology.Topology) (*raft.Raft, raft.ServerAddress, *raft.InmemTransport) {
+		conf := raft.DefaultConfig()
+		conf.LocalID = raft.ServerID(id)
+		conf.HeartbeatTimeout = 50 * time.Millisecond
+		conf.ElectionTimeout = 50 * time.Millisecond
+		conf.LeaderLeaseTimeout = 25 * time.Millisecond
+		conf.CommitTimeout = 5 * time.Millisecond
+		addr, transport := raft.NewInmemTransport(raft.ServerAddress(id))
+		r, err := raft.NewRaft(conf, &StateMachine{topo: topo},
+			raft.NewInmemStore(), raft.NewInmemStore(), raft.NewInmemSnapshotStore(), transport)
+		if err != nil {
+			t.Fatalf("new raft %s: %v", id, err)
+		}
+		t.Cleanup(func() { r.Shutdown() })
+		return r, addr, transport
+	}
+	leader, leaderAddr, leaderTransport := newNode("master-0:9333", leaderTopo)
+	leaderTopo.HashicorpRaft = leader
+	go (&RaftServer{RaftHashicorp: leader, topo: leaderTopo}).monitorLeaderLoop(false)
+	if err := leader.BootstrapCluster(raft.Configuration{
+		Servers: []raft.Server{{Suffrage: raft.Voter, ID: "master-0:9333", Address: leaderAddr}},
+	}).Error(); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+
+	followerTopo := topology.NewTopology("follower", nil, 128*1024*1024, 0, false)
+	_, followerAddr, followerTransport := newNode("master-1:9333", followerTopo)
+	leaderTransport.Connect(followerAddr, followerTransport)
+	followerTransport.Connect(leaderAddr, leaderTransport)
+	for deadline := time.Now().Add(10 * time.Second); leader.State() != raft.Leader; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no leader elected")
+		}
+	}
+	if err := leader.AddVoter("master-1:9333", followerAddr, 0, 5*time.Second).Error(); err != nil {
+		t.Fatalf("add voter: %v", err)
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); followerTopo.GetTopologyId() != "cluster-a"; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("follower TopologyId = %q, want the leader's mirrored cluster-a in the raft log", followerTopo.GetTopologyId())
+		}
+	}
 }
