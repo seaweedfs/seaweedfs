@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -125,6 +126,10 @@ func (r *s3TableBucketResource) Create(ctx context.Context, req resource.CreateR
 		message := err.Error()
 		if cleanupErr := r.client.DeleteS3TableBucket(ctx, arn); cleanupErr != nil && !isNoSuchS3TablesEntityError(cleanupErr) {
 			message += "; cleanup failed: " + cleanupErr.Error()
+			plan.ID = types.StringValue(arn)
+			plan.ARN = types.StringValue(arn)
+			nullUnknownValues(ctx, &plan)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		}
 		resp.Diagnostics.AddError("Failed to read created S3 table bucket", message)
 		return
@@ -334,6 +339,9 @@ func (r *s3TableNamespaceResource) Create(ctx context.Context, req resource.Crea
 		message := err.Error()
 		if cleanupErr := r.client.DeleteS3TableNamespace(ctx, plan.TableBucketARN.ValueString(), plan.Namespace.ValueString()); cleanupErr != nil && !isNoSuchS3TablesEntityError(cleanupErr) {
 			message += "; cleanup failed: " + cleanupErr.Error()
+			plan.ID = types.StringValue(plan.TableBucketARN.ValueString() + "," + plan.Namespace.ValueString())
+			nullUnknownValues(ctx, &plan)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		}
 		resp.Diagnostics.AddError("Failed to read created S3 table namespace", message)
 		return
@@ -542,6 +550,13 @@ func (r *s3TableResource) Create(ctx context.Context, req resource.CreateRequest
 		message := err.Error()
 		if cleanupErr := r.client.DeleteS3Table(ctx, plan.TableBucketARN.ValueString(), plan.Namespace.ValueString(), plan.Name.ValueString(), created.VersionToken); cleanupErr != nil && !isNoSuchS3TablesEntityError(cleanupErr) {
 			message += "; cleanup failed: " + cleanupErr.Error()
+			id := created.TableARN
+			if id == "" {
+				id = plan.TableBucketARN.ValueString() + "," + plan.Namespace.ValueString() + "," + plan.Name.ValueString()
+			}
+			plan.ID = types.StringValue(id)
+			nullUnknownValues(ctx, &plan)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		}
 		resp.Diagnostics.AddError("Failed to read created S3 table", message)
 		return
@@ -731,6 +746,22 @@ func normalizeTableMetadata(raw string) (string, error) {
 		return "", err
 	}
 	return string(normalized), nil
+}
+
+func nullUnknownValues(ctx context.Context, model any) {
+	fields := reflect.ValueOf(model).Elem()
+	for i := 0; i < fields.NumField(); i++ {
+		switch value := fields.Field(i).Interface().(type) {
+		case types.String:
+			if value.IsUnknown() {
+				fields.Field(i).Set(reflect.ValueOf(types.StringNull()))
+			}
+		case types.Map:
+			if value.IsUnknown() {
+				fields.Field(i).Set(reflect.ValueOf(types.MapNull(value.ElementType(ctx))))
+			}
+		}
+	}
 }
 
 func parseTableBucketARN(arn string) (string, error) {

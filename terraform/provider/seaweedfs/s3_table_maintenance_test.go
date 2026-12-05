@@ -277,3 +277,33 @@ func TestEquivalentTableMetadataKeepsImportedState(t *testing.T) {
 		}
 	}
 }
+
+func TestS3TableNamespaceCreateKeepsStateWhenCleanupFails(t *testing.T) {
+	ctx := context.Background()
+	client := testIAMClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_, _ = w.Write([]byte(`{"namespace":["ns"],"tableBucketARN":"arn:aws:s3tables:us-east-1:000000000000:bucket/tb"}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"__type":"InternalServerErrorException","message":"unavailable"}`))
+	})
+	r := &s3TableNamespaceResource{client: client, data: &providerData{}}
+	plan, state := testResourcePlan(ctx, r, map[string]tftypes.Value{
+		"table_bucket_arn": tftypes.NewValue(tftypes.String, "arn:aws:s3tables:us-east-1:000000000000:bucket/tb"),
+		"namespace":        tftypes.NewValue(tftypes.String, "ns"),
+	})
+	resp := resource.CreateResponse{State: state}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected create to report the failed read and cleanup")
+	}
+	var got s3TableNamespaceResourceModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+	if got.ID.ValueString() != "arn:aws:s3tables:us-east-1:000000000000:bucket/tb,ns" {
+		t.Fatalf("state id = %q, want the created namespace", got.ID.ValueString())
+	}
+	if !got.CreatedAt.IsNull() {
+		t.Fatalf("created_at = %v, want null", got.CreatedAt)
+	}
+}
