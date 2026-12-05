@@ -346,7 +346,12 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("mini did not stop")
 	}
-	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "  " + miniResume(c) + "\n"} {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := miniResume(miniConfig{Dir: c.Dir, Self: self})
+	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "  " + resume + "\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("at stop, output lacks %q:\n%s", want, out.String())
 		}
