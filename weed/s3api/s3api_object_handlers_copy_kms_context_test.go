@@ -97,3 +97,28 @@ func TestCopyObjectSSEKMSContextKeepsTheDestinationARN(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyObjectRejectsAContextTheKeyServiceRefuses(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	t.Cleanup(kmsKey.Cleanup)
+	for name, contextHeader := range map[string]string{
+		"not base64":        "not base64!",
+		"not JSON":          base64.StdEncoding.EncodeToString([]byte("team=a")),
+		"control character": base64.StdEncoding.EncodeToString([]byte(`{"team":"a\tb"}`)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s3a, filer := newCopyKMSContextTestServer(t, &filer_pb.Entry{Name: "source", Content: []byte("data"),
+				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4, Mime: "text/plain"}}, nil)
+			rr := copyToDestination(s3a, map[string]string{
+				s3_constants.AmzServerSideEncryption:            "aws:kms",
+				s3_constants.AmzServerSideEncryptionAwsKmsKeyId: kmsKey.KeyID,
+				s3_constants.AmzServerSideEncryptionContext:     contextHeader,
+			})
+			require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+			require.Contains(t, rr.Body.String(), "InvalidRequest")
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.NotContains(t, filer.entries, "/buckets/b/destination")
+		})
+	}
+}
