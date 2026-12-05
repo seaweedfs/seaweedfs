@@ -87,7 +87,8 @@ not reach their backing files) and other platforms retain per-file fsync
 before rename; startup reports the chosen path. The filesystem-wide sync can
 also wait for unrelated writeback on that filesystem.
 The executable arms a one-second process-exit timer before logging
-and exits immediately after the log returns, rather than waiting for graceful
+and exits with status 74 (`lifecycle_persist_failed`) immediately after the log
+returns, rather than waiting for graceful
 shutdown behind a writer. Embedders without this process policy must reopen a
 failed store before any further mutation. Removal errors do not invoke this
 policy: the in-memory record and its published snapshot stay present until
