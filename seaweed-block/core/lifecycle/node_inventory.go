@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -65,11 +66,13 @@ type NodeRegistration struct {
 
 // NodeInventoryStore persists one JSON registration record per server.
 type NodeInventoryStore struct {
-	mu        sync.Mutex
-	dir       string
-	records   map[string]NodeRegistration
-	published sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
-	failWrite func() error // tests: a non-nil error fails the next record write or removal
+	mu                   sync.Mutex
+	dir                  string
+	writeErr             error // failed persistence requires reopen before another mutation
+	onPersistenceFailure PersistenceFailureHandler
+	records              map[string]NodeRegistration
+	published            sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
+	failWrite            func() error // tests: a non-nil error fails the next record write or removal
 }
 
 // SetPersistHookForTest installs (nil clears) a callback that each later
@@ -79,6 +82,14 @@ func (s *NodeInventoryStore) SetPersistHookForTest(hook func() error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failWrite = hook
+}
+
+// SetPersistenceFailureHandler installs the process host policy before serving.
+// The callback runs under the writer mutex and must not reenter the store.
+func (s *NodeInventoryStore) SetPersistenceFailureHandler(handler PersistenceFailureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPersistenceFailure = handler
 }
 
 // OpenNodeInventoryStore opens or creates a node inventory store.
@@ -111,6 +122,11 @@ func OpenNodeInventoryStore(dir string) (*NodeInventoryStore, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
+	// Loaded names may come from a failed rename/barrier attempt. Establish
+	// their durability before exposing them or taking an equality shortcut.
+	if err := syncRecordDirectory(dir); err != nil {
+		return nil, &RecordPersistenceError{Store: dir, Record: "<recovery>", Err: err}
+	}
 	for id, rec := range s.records {
 		s.published.Store(id, copyNodeRegistration(rec))
 	}
@@ -137,24 +153,29 @@ func (s *NodeInventoryStore) HoldWritesForTest() (release func()) {
 }
 
 // RegisterNode records the latest observed inventory for a server.
-// Repeating registration replaces observation fields, but still does not
-// publish authority or readiness.
+// Changed registration replaces observation fields, but still does not
+// publish authority or readiness. An unchanged declaration retains SeenAt
+// (INV-NODE-REGISTRATION-FRESHNESS-001); only a heartbeat adds fresh evidence.
 func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistration, error) {
 	if err := validateNodeRegistration(reg); err != nil {
 		return NodeRegistration{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if reg.SeenAt.IsZero() {
-		reg.SeenAt = time.Now().UTC()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return NodeRegistration{}, err
 	}
-	reg = normalizeNodeRegistration(reg)
+	reg, changed := s.registrationLocked(reg)
+	if !changed {
+		return copyNodeRegistration(reg), nil
+	}
 	if err := s.putLocked(reg); err != nil {
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 		return NodeRegistration{}, err
 	}
 	s.records[reg.ServerID] = reg
 	s.published.Store(reg.ServerID, copyNodeRegistration(reg)) // committed: the file is in place
-	return reg, nil
+	return copyNodeRegistration(reg), nil
 }
 
 // RemoveNode deletes one registration record. Missing nodes are a
@@ -165,15 +186,18 @@ func (s *NodeInventoryStore) RemoveNode(serverID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
 	if s.failWrite != nil {
 		if err := s.failWrite(); err != nil {
 			return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
 		}
 	}
-	delete(s.records, serverID)
 	if err := os.Remove(s.path(serverID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
 	}
+	delete(s.records, serverID)
 	s.published.Delete(serverID) // committed: the file is gone
 	return nil
 }
@@ -326,4 +350,79 @@ func copyStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// ImportNodes replays one startup node step. All changed data is durable before
+// rename; one directory barrier precedes publication of the changed snapshots.
+func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
+	changed := make(map[string]NodeRegistration)
+	seen := make(map[string]bool)
+	order := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		if err := validateNodeRegistration(node); err != nil {
+			return err
+		}
+		reg, differs := s.registrationLocked(node)
+		if !seen[reg.ServerID] {
+			order = append(order, reg.ServerID)
+			seen[reg.ServerID] = true
+		}
+		if !differs {
+			delete(changed, reg.ServerID)
+			continue
+		}
+		changed[reg.ServerID] = reg
+	}
+	writes := make([]recordWrite, 0, len(order))
+	for _, id := range order {
+		if _, ok := changed[id]; !ok {
+			continue
+		}
+		if s.failWrite != nil {
+			if err := s.failWrite(); err != nil {
+				return err
+			}
+		}
+		raw, err := json.MarshalIndent(changed[id], "", "  ")
+		if err != nil {
+			return fmt.Errorf("lifecycle: marshal node %s: %w", id, err)
+		}
+		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
+	}
+	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
+		return err
+	}
+	for _, id := range order {
+		if _, ok := changed[id]; !ok {
+			continue
+		}
+		reg := changed[id]
+		s.records[id] = reg
+		s.published.Store(id, copyNodeRegistration(reg))
+	}
+	return nil
+}
+
+func (s *NodeInventoryStore) registrationLocked(reg NodeRegistration) (NodeRegistration, bool) {
+	// Retain an independent value: a caller may reuse its pool slices.
+	reg = copyNodeRegistration(reg)
+	if old, ok := s.records[reg.ServerID]; ok {
+		unchanged := reg
+		unchanged.SeenAt = old.SeenAt
+		if reflect.DeepEqual(old, unchanged) {
+			// Declarative replay is not a new observation. Heartbeats supply
+			// freshness independently of this durable registration.
+			return copyNodeRegistration(old), false
+		}
+	}
+	if reg.SeenAt.IsZero() {
+		reg.SeenAt = time.Now().UTC()
+	}
+	return reg, true
 }
