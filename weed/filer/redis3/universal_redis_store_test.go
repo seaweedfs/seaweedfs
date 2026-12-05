@@ -453,3 +453,38 @@ func TestCleanupListsTheNameAgainAfterTheLeaseRanOut(t *testing.T) {
 		t.Fatalf("listed %v, want [updated]", names)
 	}
 }
+
+// A cleanup can lose its lease and then fail partway through removing the
+// name, after the name is already gone. The name is listed again all the same.
+func TestCleanupFailingAfterTheLeaseRanOutListsTheNameAgain(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	insertTestEntry(t, store, dir.Child("a"), now, 0)
+	if err := insertChild(ctx, store, key, "b", nil); err != nil {
+		t.Fatalf("insertChild: %v", err)
+	}
+
+	// fail the node size read that follows the removal of b from its node
+	failing := &failingCommands{name: "zlexcount"}
+	store.Client.AddHook(failing)
+	if err := removeChild(ctx, store, key, "b", func() (bool, error) {
+		if err := store.Client.Del(ctx, key+"lock").Err(); err != nil {
+			return true, err
+		}
+		if err := store.UpdateEntry(ctx, &filer.Entry{
+			FullPath: dir.Child("b"),
+			Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644},
+		}); err != nil {
+			return true, err
+		}
+		failing.left.Store(1)
+		return false, nil
+	}); err == nil {
+		t.Fatalf("removeChild succeeded although reading the node failed")
+	}
+	if names := listNames(t, store, dir); len(names) != 2 || names[0] != "a" || names[1] != "b" {
+		t.Fatalf("listed %v, want [a b]", names)
+	}
+}

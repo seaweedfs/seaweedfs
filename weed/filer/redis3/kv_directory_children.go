@@ -23,10 +23,10 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 	}
 	relist := false
 	defer func() {
-		if relist && err == nil {
-			err = unlockOrRelist(ctx, redisStore, mutex, key, name)
-		} else {
+		if !relist {
 			mutex.Unlock()
+		} else if relistErr := unlockOrRelist(ctx, redisStore, mutex, key, name); err == nil {
+			err = relistErr
 		}
 	}()
 
@@ -81,10 +81,10 @@ func removeChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 	}
 	relist := false
 	defer func() {
-		if relist && err == nil {
-			err = unlockOrRelist(ctx, redisStore, mutex, key, name)
-		} else {
+		if !relist {
 			mutex.Unlock()
+		} else if relistErr := unlockOrRelist(ctx, redisStore, mutex, key, name); err == nil {
+			err = relistErr
 		}
 	}()
 
