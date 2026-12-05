@@ -25,10 +25,11 @@ defaults:
 permissions:
   contents: read
 
-# One run per PR (or per branch for pushes). A new push to a PR cancels the
-# superseded run; runs on main are never cancelled so every merge gets a result.
+# One run per PR (or per commit for pushes). A new push to a PR cancels the
+# superseded run; a queued master run would be replaced by a newer one in a
+# shared group, so each merge gets its own group and its own result.
 concurrency:
-  group: block-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: block-test-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
