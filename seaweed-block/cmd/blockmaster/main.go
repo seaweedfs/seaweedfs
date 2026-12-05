@@ -389,12 +389,6 @@ func run(f flags) int {
 		}
 	}
 
-	if err := h.ReconcileDeletedSpecVolumes(context.Background()); err != nil {
-		fmt.Fprintln(os.Stderr, "blockmaster:", err)
-		_ = h.Close(context.Background())
-		return 1
-	}
-
 	if f.printReadyLine {
 		_ = json.NewEncoder(os.Stdout).Encode(readyLine{
 			Component: "blockmaster",

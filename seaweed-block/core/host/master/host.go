@@ -181,15 +181,12 @@ type Host struct {
 	specDesired map[string]bool
 	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.
 	noWork sync.Map
-	// retirementMu serializes the bounded background scan and startup sweep.
+	// retirementMu serializes the background worker and explicit retirement passes.
 	// Retry times are disposable pacing, never retirement evidence. Entries
 	// exist only for current reserved volume records; no retirement history.
 	retirementMu    sync.Mutex
 	retirementNext  map[string]time.Time
 	retirementAfter string
-	// One startup retry, after the latest lease barrier seen by that sweep.
-	// This is a scheduling hint; the retry rechecks every retirement guard.
-	retirementRetryAt time.Time
 	// bindingRetry: volumes whose binding reconcile failed, retried with the
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool
@@ -632,7 +629,7 @@ func (h *Host) Start() context.Context {
 	}()
 
 	h.obs.Start(ctx)
-	h.startPostFloorRetirement(ctx)
+	h.startRetirementWorker(ctx)
 
 	h.wg.Add(1)
 	go func() {

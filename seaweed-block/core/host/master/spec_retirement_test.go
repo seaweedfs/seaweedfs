@@ -371,8 +371,8 @@ func TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof(t *testing.T)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatal(err)
 	}
-	if reads["a"]+reads["b"]+reads["c"] != 1 {
-		t.Fatalf("actual product tick did not enforce one-read budget: %v", reads)
+	if reads["a"]+reads["b"]+reads["c"] != 0 {
+		t.Fatalf("product tick performed retirement I/O: %v", reads)
 	}
 	at := time.Now()
 	tick := func(now time.Time) {
@@ -382,8 +382,8 @@ func TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof(t *testing.T)
 			t.Fatal(err)
 		}
 		after := reads["a"] + reads["b"] + reads["c"]
-		if after-before > 1 {
-			t.Fatalf("one background tick made %d remote reads", after-before)
+		if after-before > 3 {
+			t.Fatalf("one background pass made %d remote reads", after-before)
 		}
 	}
 	for i := 0; i < 3; i++ {
