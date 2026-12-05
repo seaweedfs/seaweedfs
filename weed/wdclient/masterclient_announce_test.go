@@ -2,6 +2,7 @@ package wdclient
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,5 +61,53 @@ func TestAnnounceGateDelaysRegistration(t *testing.T) {
 	req := nextRequest(t, srv.requests)
 	if req.ClientAddress != "filer1:18888" {
 		t.Fatalf("registration ClientAddress = %q, want filer1:18888", req.ClientAddress)
+	}
+}
+
+type fakeFollowerServer struct {
+	master_pb.UnimplementedSeaweedServer
+	leader  pb.ServerAddress
+	release chan struct{}
+}
+
+func (s *fakeFollowerServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	select {
+	case <-s.release:
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
+	return stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{Leader: string(s.leader)}})
+}
+
+// A client without an announce gate must not hand out a follower it is still
+// waiting on: leader-only calls sent there fail with "Not current leader".
+func TestGetMasterWaitsForLeaderAnswer(t *testing.T) {
+	// distinct http ports, since masters compare by their http address
+	leader := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, &fakeKeepConnectedServer{requests: make(chan *master_pb.KeepConnectedRequest, 4)})), ":0.", ":1.", 1))
+	follower := &fakeFollowerServer{leader: leader, release: make(chan struct{})}
+	followerAddr := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, follower)), ":0.", ":2.", 1))
+	mc := NewMasterClient(
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		"", "shell", "", "", "",
+		*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": followerAddr}),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go mc.KeepConnectedToMaster(ctx)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != "" {
+		t.Fatalf("GetMaster = %q before any master answered", m)
+	}
+
+	close(follower.release)
+	waitCtx, waitCancel = context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != leader {
+		t.Fatalf("GetMaster = %q, want leader %q", m, leader)
 	}
 }
