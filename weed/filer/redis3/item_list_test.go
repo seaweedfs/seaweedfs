@@ -91,6 +91,31 @@ func TestItemListContainsName(t *testing.T) {
 	}
 }
 
+// A failed read of the node that would hold a name is an error, not a missing name.
+func TestItemListContainsNameFailingARead(t *testing.T) {
+	store, dir := newTestStore(t)
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	for _, name := range []string{"b", "d"} {
+		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+	}
+
+	failing := &failingCommands{name: "zscore"}
+	store.Client.AddHook(failing)
+	failing.left.Store(1)
+	data, err := store.Client.Get(context.Background(), key).Result()
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
+	}
+	nl := LoadItemList([]byte(data), key, store.Client, newSkipListElementStore(key, store.Client), 2)
+	if got, err := nl.ContainsName("d"); err == nil {
+		t.Fatalf("ContainsName = %v, nil although reading the node failed", got)
+	}
+	failing.left.Store(1)
+	if err := nl.DeleteName("d"); err == nil {
+		t.Fatalf("DeleteName succeeded although reading the node failed")
+	}
+}
+
 // failingCommands lets the next skip commands of one name through, then fails
 // the next left of them before they reach redis.
 type failingCommands struct {

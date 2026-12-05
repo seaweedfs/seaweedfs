@@ -280,8 +280,8 @@ func (nl *ItemList) DeleteName(name string) error {
 		// case 2.1
 		return nil
 	}
-	if !nl.NodeContainsItem(prevNode.Reference(), name) {
-		return nil
+	if contains, err := nl.NodeContainsItem(prevNode.Reference(), name); err != nil || !contains {
+		return err
 	}
 
 	// case 3
@@ -375,7 +375,7 @@ func (nl *ItemList) ContainsName(name string) (bool, error) {
 	if err != nil || node == nil {
 		return false, err
 	}
-	return nl.NodeContainsItem(node.Reference(), name), nil
+	return nl.NodeContainsItem(node.Reference(), name)
 }
 
 func (nl *ItemList) IsEmpty() bool {
@@ -407,16 +407,13 @@ func (nl *ItemList) RemoteAllListElement() error {
 
 }
 
-func (nl *ItemList) NodeContainsItem(node *skiplist.SkipListElementReference, item string) bool {
+func (nl *ItemList) NodeContainsItem(node *skiplist.SkipListElementReference, item string) (bool, error) {
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
 	_, err := nl.client.ZScore(context.Background(), key, item).Result()
 	if err == redis.Nil {
-		return false
+		return false, nil
 	}
-	if err == nil {
-		return true
-	}
-	return false
+	return err == nil, err
 }
 
 func (nl *ItemList) NodeSize(node *skiplist.SkipListElementReference) int {
