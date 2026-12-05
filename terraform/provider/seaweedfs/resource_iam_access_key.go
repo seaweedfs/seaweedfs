@@ -42,7 +42,7 @@ func (r *iamAccessKeyResource) Metadata(_ context.Context, req resource.Metadata
 
 func (r *iamAccessKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages a SeaweedFS IAM access key for a user.",
+		Description: "Manages a SeaweedFS IAM access key for a user. Import using `user_name,access_key_id`; an imported key has no `secret_access_key`, because SeaweedFS returns the secret only at creation.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true},
 			"user_name": schema.StringAttribute{

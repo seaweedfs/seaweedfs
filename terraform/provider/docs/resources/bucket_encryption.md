@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_encryption Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages a SeaweedFS S3 bucket default encryption configuration. Configuration is JSON encoded.
+  Manages a SeaweedFS S3 bucket default encryption configuration. Configuration is JSON encoded. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_encryption (Resource)
 
-Manages a SeaweedFS S3 bucket default encryption configuration. Configuration is JSON encoded.
+Manages a SeaweedFS S3 bucket default encryption configuration. Configuration is JSON encoded. Import using the bucket name.
 
 
 

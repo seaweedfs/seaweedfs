@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_cors_configuration Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages a SeaweedFS S3 bucket CORS configuration. Configuration is JSON encoded.
+  Manages a SeaweedFS S3 bucket CORS configuration. Configuration is JSON encoded. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_cors_configuration (Resource)
 
-Manages a SeaweedFS S3 bucket CORS configuration. Configuration is JSON encoded.
+Manages a SeaweedFS S3 bucket CORS configuration. Configuration is JSON encoded. Import using the bucket name.
 
 
 

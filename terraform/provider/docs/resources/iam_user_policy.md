@@ -3,12 +3,12 @@
 page_title: "seaweedfs_iam_user_policy Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages an inline IAM user policy in SeaweedFS.
+  Manages an inline IAM user policy in SeaweedFS. Import using user_name,policy_name.
 ---
 
 # seaweedfs_iam_user_policy (Resource)
 
-Manages an inline IAM user policy in SeaweedFS.
+Manages an inline IAM user policy in SeaweedFS. Import using `user_name,policy_name`.
 
 
 

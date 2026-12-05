@@ -21,7 +21,7 @@ Manages a SeaweedFS IAM user using IAM query API calls.
 
 ### Optional
 
-- `path` (String) IAM path for the user.
+- `path` (String) IAM path for the user. SeaweedFS 4.51.0 supports only `/`.
 
 ### Read-Only
 

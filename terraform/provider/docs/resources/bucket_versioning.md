@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_versioning Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages SeaweedFS S3 bucket versioning. Configuration is JSON encoded; destroy suspends versioning because S3 cannot unset it.
+  Manages SeaweedFS S3 bucket versioning. Configuration is JSON encoded; destroy suspends versioning because S3 cannot unset it. On a bucket with object lock, SeaweedFS rejects the suspension with InvalidBucketState, so remove the resource with terraform state rm instead of destroying it. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_versioning (Resource)
 
-Manages SeaweedFS S3 bucket versioning. Configuration is JSON encoded; destroy suspends versioning because S3 cannot unset it.
+Manages SeaweedFS S3 bucket versioning. Configuration is JSON encoded; destroy suspends versioning because S3 cannot unset it. On a bucket with object lock, SeaweedFS rejects the suspension with InvalidBucketState, so remove the resource with `terraform state rm` instead of destroying it. Import using the bucket name.
 
 
 

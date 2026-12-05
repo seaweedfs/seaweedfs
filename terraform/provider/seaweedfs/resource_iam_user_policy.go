@@ -41,7 +41,7 @@ func (r *iamUserPolicyResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *iamUserPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages an inline IAM user policy in SeaweedFS.",
+		Description: "Manages an inline IAM user policy in SeaweedFS. Import using `user_name,policy_name`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed: true,

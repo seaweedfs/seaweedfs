@@ -73,7 +73,7 @@ func NewBucketLifecycleConfigurationResource() resource.Resource {
 func NewBucketVersioningResource() resource.Resource {
 	return newBucketConfigurationResource(bucketConfigurationOperations{
 		suffix:      "bucket_versioning",
-		description: "Manages SeaweedFS S3 bucket versioning. Configuration is JSON encoded; destroy suspends versioning because S3 cannot unset it.",
+		description: "Manages SeaweedFS S3 bucket versioning. Configuration is JSON encoded; destroy suspends versioning because S3 cannot unset it. On a bucket with object lock, SeaweedFS rejects the suspension with InvalidBucketState, so remove the resource with `terraform state rm` instead of destroying it.",
 		normalize:   normalizeBucketConfiguration[s3types.VersioningConfiguration],
 		get:         getBucketVersioning,
 		put:         putBucketVersioning,
@@ -135,7 +135,7 @@ func (r *bucketConfigurationResource) Metadata(_ context.Context, req resource.M
 
 func (r *bucketConfigurationResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: r.ops.description,
+		Description: r.ops.description + " Import using the bucket name.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true},
 			"bucket": schema.StringAttribute{

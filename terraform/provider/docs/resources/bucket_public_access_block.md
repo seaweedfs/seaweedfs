@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_public_access_block Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages a SeaweedFS S3 bucket public access block configuration where supported. SeaweedFS 4.51.0 returns NotImplemented for this API.
+  Manages a SeaweedFS S3 bucket public access block configuration where supported. SeaweedFS 4.51.0 returns NotImplemented for this API. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_public_access_block (Resource)
 
-Manages a SeaweedFS S3 bucket public access block configuration where supported. SeaweedFS 4.51.0 returns NotImplemented for this API.
+Manages a SeaweedFS S3 bucket public access block configuration where supported. SeaweedFS 4.51.0 returns NotImplemented for this API. Import using the bucket name.
 
 
 

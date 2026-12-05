@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_lifecycle_configuration Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages a SeaweedFS S3 bucket lifecycle configuration. Configuration is JSON encoded.
+  Manages a SeaweedFS S3 bucket lifecycle configuration. Configuration is JSON encoded. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_lifecycle_configuration (Resource)
 
-Manages a SeaweedFS S3 bucket lifecycle configuration. Configuration is JSON encoded.
+Manages a SeaweedFS S3 bucket lifecycle configuration. Configuration is JSON encoded. Import using the bucket name.
 
 
 

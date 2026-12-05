@@ -3,12 +3,12 @@
 page_title: "seaweedfs_iam_access_key Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages a SeaweedFS IAM access key for a user.
+  Manages a SeaweedFS IAM access key for a user. Import using user_name,access_key_id; an imported key has no secret_access_key, because SeaweedFS returns the secret only at creation.
 ---
 
 # seaweedfs_iam_access_key (Resource)
 
-Manages a SeaweedFS IAM access key for a user.
+Manages a SeaweedFS IAM access key for a user. Import using `user_name,access_key_id`; an imported key has no `secret_access_key`, because SeaweedFS returns the secret only at creation.
 
 
 

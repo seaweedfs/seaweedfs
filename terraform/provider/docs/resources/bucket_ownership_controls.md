@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_ownership_controls Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages SeaweedFS S3 bucket ownership controls. Configuration is JSON encoded.
+  Manages SeaweedFS S3 bucket ownership controls. Configuration is JSON encoded. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_ownership_controls (Resource)
 
-Manages SeaweedFS S3 bucket ownership controls. Configuration is JSON encoded.
+Manages SeaweedFS S3 bucket ownership controls. Configuration is JSON encoded. Import using the bucket name.
 
 
 
