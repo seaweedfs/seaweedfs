@@ -48,7 +48,10 @@ def check_control_paths(base, head):
     # need independent workflow review; their own Actions results cannot waive it.
     # Diff from the merge base: master's later control changes are not the PR's,
     # and the tested merge commit already ran them.
-    paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base + "..." + head]).split(b"\0")
+    bases = subprocess.check_output(["git", "merge-base", "--all", base, head]).decode("ascii").splitlines()
+    if len(bases) != 1:
+        raise ValueError("ambiguous_merge_base: expected exactly one merge base")
+    paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", bases[0], head]).split(b"\0")
     controls = [p.decode("utf-8", errors="replace") for p in paths if p.startswith((b".github/workflows/", b".github/block/", b".github/dockerfiles/block-", b"seaweed-block/.github/"))]
     if controls:
         raise ValueError("workflow_review_required: CI controls changed: " + ", ".join(controls))
