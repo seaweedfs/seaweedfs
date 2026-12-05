@@ -374,7 +374,7 @@ func (s *LayoutStore) changeMeta(ctx context.Context, rel string, expect layout.
 	// filer's chunk condition refuses that write. Without it (a filer that
 	// does not enforce the condition), delete intent publication re-reads
 	// each adopted page instead (layout.RunDeleteSnapshotWithIntent).
-	if cf, ok := s.f.(ChunkConditionFiler); ok && s.chunkGuard {
+	if cf, ok := s.chunkCondition(); ok {
 		return layoutError(cf.UpdateEntryIfChunks(ctx, dir, e, objectExpected(expect), entryFids(e)))
 	}
 	return layoutError(s.f.UpdateEntry(ctx, dir, e, objectExpected(expect)))
@@ -385,7 +385,17 @@ func (s *LayoutStore) changeMeta(ctx context.Context, rel string, expect layout.
 func (s *LayoutStore) SetChunkGuard(on bool) { s.chunkGuard = on }
 
 // ChunkGuard reports whether metadata changes send the chunk condition.
-func (s *LayoutStore) ChunkGuard() bool { return s.chunkGuard }
+func (s *LayoutStore) ChunkGuard() bool {
+	_, ok := s.chunkCondition()
+	return ok
+}
+
+// chunkCondition is the filer metadata changes send the chunk condition
+// through: the guard is on and the filer can carry it.
+func (s *LayoutStore) chunkCondition() (ChunkConditionFiler, bool) {
+	cf, ok := s.f.(ChunkConditionFiler)
+	return cf, ok && s.chunkGuard
+}
 
 func (s *LayoutStore) Reuse(ctx context.Context, rel string, expect layout.ObjectMeta, session string) error {
 	if session == "" {
