@@ -194,12 +194,12 @@ indistinguishable from a clean D2 scenario run.
 
 ## QA Process Commitment
 
-- Validation host: m02 (`192.168.1.184`) k3s lab, or a user-provided
+- Validation host: node-b (`192.168.1.184`) k3s lab, or a user-provided
   equivalent single-node Kubernetes lab that passes
   `docs/quickstart-kubernetes.md` preflight.
 - QA does not sign off on close based on "all gates green in CI." QA runs
   the documented runbook by hand, cold, from a clean state on the supported
-  lab shape (m02 + k3s, or M01 + k3s), as a user who has not seen the dev
+  lab shape (node-b + k3s, or node-a + k3s), as a user who has not seen the dev
   process. If QA gets confused, close stops until the doc is fixed.
 - QA deliberately breaks at least the three break-classes in HG-10 and
   rejects the close if any break produces a bundle that does not help.

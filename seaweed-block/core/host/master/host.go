@@ -41,6 +41,10 @@ import (
 // Config holds the master host construction inputs. Flag parsing
 // lives in cmd/blockmaster; this type is the testable seam.
 type Config struct {
+	// EphemeralLauncherState: the launcher renders generated blockvolume
+	// state on an emptyDir (no --launcher-state-hostpath); cluster status
+	// then says that it loses all data whenever a holder pod restarts.
+	EphemeralLauncherState bool
 	// Auth authenticates and authorizes every gRPC call (phase 0): nil is
 	// development mode (plaintext; every call is marked so, and the node
 	// checks admit it).
@@ -143,6 +147,10 @@ type Host struct {
 	attest              *storeAttestations // primaries' attested write-ACK stores
 	healthMu            sync.Mutex         // orders replica health events with their accepted heartbeats (#128 rule 6)
 	log                 *log.Logger
+	gateNoteMu          sync.Mutex        // guards gateNoteLast
+	gateNoteLast        map[string]string // per kind, the last skip or drop a product-loop tick logged (noteGate)
+	primaryLossMu       sync.Mutex        // guards primaryLoss
+	primaryLoss         primaryLosses     // per volume, the recorded loss of the current primary (primary_loss.go)
 	boot                *bootstrap.DurableAuthorityBootstrap
 	ctrl                *authority.TopologyController
 	obs                 *authority.ObservationHost
@@ -169,6 +177,19 @@ type Host struct {
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
 	workspaceMu sync.Mutex
+	// specDesired is configured before Start; only spec-removed names retire.
+	specDesired map[string]bool
+	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.
+	noWork sync.Map
+	// retirementMu serializes the bounded background scan and startup sweep.
+	// Retry times are disposable pacing, never retirement evidence. Entries
+	// exist only for current reserved volume records; no retirement history.
+	retirementMu    sync.Mutex
+	retirementNext  map[string]time.Time
+	retirementAfter string
+	// One startup retry, after the latest lease barrier seen by that sweep.
+	// This is a scheduling hint; the retry rechecks every retirement guard.
+	retirementRetryAt time.Time
 	// bindingRetry: volumes whose binding reconcile failed, retried with the
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool
@@ -305,7 +326,7 @@ func New(cfg Config) (*Host, error) {
 		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
 	}
-	// A new cluster starts at the current level (r2.869): with no prior
+	// A new cluster starts at the current level: with no prior
 	// state in any master store (no authority record reloaded or skipped, no
 	// attestation file, no volume, node, placement or deletion in the
 	// lifecycle stores), the master writes the level-1 envelope durably now,
@@ -611,6 +632,7 @@ func (h *Host) Start() context.Context {
 	}()
 
 	h.obs.Start(ctx)
+	h.startPostFloorRetirement(ctx)
 
 	h.wg.Add(1)
 	go func() {

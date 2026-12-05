@@ -6,11 +6,13 @@ package main_test
 // Only real loopback SeaweedFS processes and per-test temporary state are used.
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 	"math"
-	"math/rand"
 	"net"
 	"os"
 	"os/exec"
@@ -40,54 +42,13 @@ func testListenHost() string {
 	return "127.0.0.1"
 }
 
-// ephemeralPorts is the host's range for outgoing connections' source ports
-// (Linux ip_local_port_range; the Linux default when unreadable). A port in it
-// can be taken by any outgoing connection between the free check and weed's
-// bind, so a port pair never uses it.
-func ephemeralPorts() (int, int) {
-	lo, hi := 32768, 60999
-	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
-		var a, z int
-		if n, _ := fmt.Sscan(string(b), &a, &z); n == 2 && a > 0 && z >= a {
-			lo, hi = a, z
-		}
-	}
-	return lo, hi
-}
-
 func w4FreePortPair(t *testing.T, used map[int]bool) int {
 	t.Helper()
-	lo, hi := ephemeralPorts()
-	// A CI shard draws its HTTP ports from its own slice of weedPairRange;
-	// their gRPC ports (+10000) then never meet another shard's.
-	sLo, sHi := testPortSpan(weedPairRange(lo))
-	for i := 0; i < 200; i++ {
-		p := sLo + rand.Intn(sHi-sLo)
-		if used[p] || used[p+10000] {
-			continue
-		}
-		if (p >= lo && p <= hi) || (p+10000 >= lo && p+10000 <= hi) {
-			continue
-		}
-		if !claimHostPort(p) || !claimHostPort(p+10000) {
-			continue
-		}
-		ok := true
-		for _, q := range []int{p, p + 10000} {
-			l, err := net.Listen("tcp", fmt.Sprintf("%s:%d", testListenHost(), q))
-			if err != nil {
-				ok = false
-				break
-			}
-			l.Close()
-		}
-		if ok {
-			used[p], used[p+10000] = true, true
-			return p
-		}
+	p, ok := weedtest.FreeWeedPair(testListenHost(), used)
+	if !ok {
+		t.Fatal("no free port pair")
 	}
-	t.Fatal("no free port pair")
-	return 0
+	return p
 }
 
 func w4WaitTCP(t *testing.T, addr string, d time.Duration) {
@@ -240,12 +201,19 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 	if err := w4ListeningWithin(c.master, 20*time.Second); err != nil {
 		return c, err
 	}
+	if err := c.exitedEarly("master"); err != nil {
+		return c, err
+	}
 	vp := w4PickPortPair(t, used, "volume")
 	run("volume", "volume", "-ip="+testListenHost(), fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, fmt.Sprintf("-max=%d", o.VolumeMax))
 	fp := w4PickPortPair(t, used, "filer")
 	c.filerHTTP = fmt.Sprintf("%s:%d", testListenHost(), fp)
 	c.filerGRPC = fmt.Sprintf("%s:%d", testListenHost(), fp+10000)
-	filerArgs := []string{"filer", "-ip=" + testListenHost(), fmt.Sprintf("-port=%d", fp), "-master=" + c.master, "-defaultStoreDir=" + filepath.Join(dir, "f")}
+	// Each cluster's filer has its own filer group: a filer of another
+	// cluster that reaches this cluster's master (a port pair two concurrent
+	// starts picked alike) registers in its own group, so neither cluster's
+	// single-filer census counts it.
+	filerArgs := []string{"filer", "-ip=" + testListenHost(), fmt.Sprintf("-port=%d", fp), "-master=" + c.master, "-defaultStoreDir=" + filepath.Join(dir, "f"), "-filerGroup=" + w4FilerGroup(t)}
 	if o.FilerBind != "" {
 		filerArgs = append(filerArgs, "-ip.bind="+o.FilerBind)
 		c.filerHTTP = net.JoinHostPort(o.FilerBind, fmt.Sprint(fp))
@@ -274,7 +242,38 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	// A master that could not bind its port has exited by now; the port
+	// answered for another cluster's master, which the servers above then
+	// joined. Start again on fresh ports.
+	if err := c.exitedEarly("master"); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// exitedEarly reports a server of this start that has already exited: its
+// port answered, but for another process.
+func (c *w4WeedCluster) exitedEarly(name string) error {
+	p := c.procs[name]
+	if p == nil || p.done == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return fmt.Errorf("weed %s exited (%v) although its port answered: another process holds that port", name, *p.exit)
+	default:
+		return nil
+	}
+}
+
+// w4FilerGroup is a filer group no other cluster on the host uses.
+func w4FilerGroup(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 6)
+	if _, err := crand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return "swt" + hex.EncodeToString(b)
 }
 
 // w4WeedProc is one weed process; a restart replaces it under the same name,

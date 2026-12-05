@@ -232,8 +232,9 @@ func TestOpsChunk_VerifyStartCheckIsBoundedByTheTimeout(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("a stalled start check held verify past its 200ms --timeout")
 	}
-	if code == 0 || !strings.Contains(out.String(), "remote_unavailable") || !strings.Contains(out.String(), `"retryable":true`) {
-		t.Errorf("verify: exit %d, out %q; want a retryable remote_unavailable refusal", code, out.String())
+	answer := chunkErrorOut(t, out.String())
+	if code != chunkExitFailed || answer.Code != chunkstore.CodeDeadlineExceeded || !answer.Retryable {
+		t.Errorf("verify: exit %d, out %q; want a retryable deadline_exceeded refusal for the caller's timeout", code, out.String())
 	}
 }
 

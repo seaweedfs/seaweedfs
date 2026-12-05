@@ -1,7 +1,7 @@
 # Phase 27 D8: multi-volume RF=3 mounted failover with app pods spread across nodes.
 #
 # Pass = three RF=3 PVCs are mounted by long-running writer pods distributed
-# across m01/m02/tp01, each target volume's current primary is stopped in turn,
+# across node-a/node-b/node-c, each target volume's current primary is stopped in turn,
 # the same writer pod UID verifies old data and writes new data through
 # dm-multipath, and cleanup is clean.
 

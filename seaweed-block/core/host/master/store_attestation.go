@@ -2,6 +2,7 @@ package master
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,11 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/seaweedfs/seaweed-block/core/auth"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // storeAttestationFile holds every volume's last primary attestation, in
@@ -104,7 +108,7 @@ func loadStoreAttestations(dir string) (*storeAttestations, error) {
 // newClusterAtStart says a starting master holds no prior state in any of
 // its stores: no authority record reloaded or skipped, no attestation file,
 // and empty lifecycle stores. Only then does it start at the current format
-// level (r2.869, FormatGate Init); any existing state reads its own level
+// level (FormatGate Init); any existing state reads its own level
 // (an upgrade starts at 0; an empty authority store over an existing
 // inventory is not new).
 func newClusterAtStart(reloaded, skipped int, attestationAbsent, lifecycleEmpty bool) bool {
@@ -564,6 +568,118 @@ func (h *Host) openStoreRecord(volumeID string) error {
 		return nil
 	}
 	return h.attest.open(volumeID, h.replicaSlotsFor(volumeID))
+}
+
+// GetReplicaStore answers a holder before it opens its local store: whether
+// the volume is listed and, once its creation ended, the store recorded for
+// the replica (read-only). Node-only, for the caller's own server id.
+func (s *services) GetReplicaStore(ctx context.Context, q *control.GetReplicaStoreRequest) (*control.GetReplicaStoreResponse, error) {
+	if err := auth.RequireNode(ctx, q.GetServerId()); err != nil {
+		return nil, err
+	}
+	if q.GetVolumeId() == "" || q.GetReplicaId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id and replica_id are required")
+	}
+	// Listed: a lifecycle volume record, or a volume of the accepted topology
+	// (a master run from a topology file has no lifecycle store).
+	listed := false
+	if stores := s.host.Lifecycle(); stores != nil {
+		_, listed = stores.Volumes.GetVolumeSnapshot(q.GetVolumeId())
+	}
+	for _, v := range s.host.topo.Volumes {
+		if v.VolumeID == q.GetVolumeId() {
+			listed = true
+		}
+	}
+	out := &control.GetReplicaStoreResponse{Listed: listed}
+	if !listed {
+		return out, nil
+	}
+	// A replicated volume's non-primary replica is rebuilt from its peers (a
+	// fresh store answers no durable LSN and is not the recorded store, so it
+	// never counts as a survivor or a promotion candidate). The line's
+	// primary gets its own store's answer: a wiped primary must not serve.
+	if len(s.host.replicaSlotsFor(q.GetVolumeId())) > 1 {
+		line, bound := s.host.Publisher().VolumeAuthorityLine(q.GetVolumeId())
+		if !bound || line.ReplicaID != q.GetReplicaId() {
+			out.Replicated = true
+			return out, nil
+		}
+	}
+	state, id := s.host.ReplicaStoreState(q.GetVolumeId(), q.GetReplicaId())
+	switch state {
+	case replicaStoreUnknown:
+		return nil, status.Error(codes.Unavailable, "the replica's store record is unreadable (an invalid recorded store id)")
+	case replicaStoreEnded:
+		out.CreationEnded = true
+		if !id.IsZero() {
+			out.StoreId = append([]byte(nil), id[:]...)
+		}
+	}
+	return out, nil
+}
+
+// replicaStoreState is what a holder may do with its replica's local store.
+type replicaStoreState int
+
+const (
+	// replicaStoreCreating: the replica's store may be created (it is still
+	// awaited among the volume's initial stores, or the volume is not bound).
+	replicaStoreCreating replicaStoreState = iota
+	// replicaStoreEnded: the replica's store is its data and must be found
+	// (a recorded store, or a replica past the initial set, or a bound volume
+	// with no attestation record, which predates attestation).
+	replicaStoreEnded
+	// replicaStoreUnknown: the record cannot be read (an invalid recorded id);
+	// never treated as creating.
+	replicaStoreUnknown
+)
+
+// ReplicaStoreState reads, under the attestation lock, the creation fact of
+// one replica's store, separately from the id lookup. A replica's store is
+// recorded before its holder can acknowledge a write (the holder serves only
+// once every initial store is attested), so a recorded store ends its
+// creation for the store's purpose, on the RF1 path too, whatever the
+// volume's first-ready state.
+func (h *Host) ReplicaStoreState(volumeID, replicaID string) (replicaStoreState, storage.StoreID) {
+	if h == nil || h.attest == nil {
+		return replicaStoreUnknown, storage.StoreID{}
+	}
+	h.attest.mu.Lock()
+	v, recorded := h.attest.vols[volumeID]
+	var raw string
+	var hasStore, awaited bool
+	if recorded {
+		raw, hasStore = v.Stores[replicaID]
+		for _, r := range v.Initial {
+			if r == replicaID {
+				awaited = true
+			}
+		}
+	}
+	h.attest.mu.Unlock()
+	if !recorded {
+		if _, bound := h.Publisher().VolumeAuthorityLine(volumeID); bound {
+			return replicaStoreEnded, storage.StoreID{}
+		}
+		return replicaStoreCreating, storage.StoreID{}
+	}
+	if hasStore {
+		var id storage.StoreID
+		b, err := hex.DecodeString(raw)
+		if err != nil || len(b) != len(id) {
+			return replicaStoreUnknown, storage.StoreID{}
+		}
+		copy(id[:], b)
+		if id.IsZero() {
+			return replicaStoreUnknown, storage.StoreID{}
+		}
+		return replicaStoreEnded, id
+	}
+	if awaited {
+		return replicaStoreCreating, storage.StoreID{}
+	}
+	return replicaStoreEnded, storage.StoreID{}
 }
 
 // AttestedStore is the store the primary of volumeID last attested for

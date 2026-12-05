@@ -10,8 +10,8 @@ contamination; and the lab closes with zero residue.
 Date: 2026-06-16
 Source: branch `phase41-lifecycle-owner-foundation` @ `874d0cf phase44: polish
 delete lifecycle surfaces`
-Images: fresh `sw-block:local` + `sw-block-csi:local` from `874d0cf`, m01+m02.
-Environment: m02 k3s **v1.34.4+k3s1** (VAP enforced). Install: operator-status +
+Images: fresh `sw-block:local` + `sw-block-csi:local` from `874d0cf`, node-a+node-b.
+Environment: node-b k3s **v1.34.4+k3s1** (VAP enforced). Install: operator-status +
 lifecycle-owner enabled, non-dry-run.
 
 ## D5 — Surface Agreement With `--cleanup-summary`
@@ -100,7 +100,7 @@ works; the lab is clean.
    shows the same hold/release reasoning.
 2. `ops explain` uses `--master` (not `--master-api`); the slim image has no
    python3 — minor tooling notes for future QA scripting.
-3. tp01 `NotReady` — unrelated to this single-node gate.
+3. node-c `NotReady` — unrelated to this single-node gate.
 
 ## Recommendation
 

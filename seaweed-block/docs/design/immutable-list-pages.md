@@ -246,3 +246,15 @@ are 114452, 1119764, 1119764 and 1119764. Root bytes remain the separate
 size-dependent term: 126, 225, 2700 and 10422. The by-change segment index
 and two-level root are deferred; these measurements do not remove the
 compatibility full sweep's namespace cost.
+
+
+### Staging request bound
+
+Each staging attempt starts a 30 s deadline before its HEAD read and passes it
+through the object write; an earlier caller deadline wins. This covers snapshot
+intent creation, generic list-page staging, and adoption's Stat, HEAD check and
+conditional Reuse. A new adoption attempt gets a fresh check and deadline;
+EnsureObject retries within an attempt do not renew that attempt's deadline.
+The bound limits client waiting, not a queued server apply. A volume-delete
+rerun collects a late page; durable scheduled resweep and its window starting
+at the deleting mark remain separate work.

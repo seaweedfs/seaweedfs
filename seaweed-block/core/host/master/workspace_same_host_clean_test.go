@@ -8,8 +8,8 @@ import (
 )
 
 // INV-WS-SAME-HOST-CLEAN-MOVE-001: retirement belongs to an epoch, so the
-// old epoch's replay cannot retire the re-prepared same-host binding.
-func TestWorkspaceRPCSameHostCleanMoveKeepsRepreparedBinding(t *testing.T) {
+// clean release retains the reservation for the same-host successor.
+func TestWorkspaceRPCSameHostCleanMoveKeepsTheReleasedBinding(t *testing.T) {
 	h, conn, ctx := reviewBindingHost(t)
 	reviewCreate(t, conn, ctx, "v")
 	ws := control.NewWorkspaceServiceClient(conn)
@@ -37,16 +37,10 @@ func TestWorkspaceRPCSameHostCleanMoveKeepsRepreparedBinding(t *testing.T) {
 	if _, err := ws.AckWorkspaceRevoked(ctx, &control.WorkspaceRevocationAck{Identity: id, HeadGen: 9}); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok, err := h.Lifecycle().WorkspaceBindings.Get("v"); err != nil || !ok || len(got) != 1 || !got[0].Retired {
-		t.Fatal("ACK did not retire the old binding", got, err)
+	if got, ok, err := h.Lifecycle().WorkspaceBindings.Get("v"); err != nil || !ok || len(got) != 1 || got[0].Retired {
+		t.Fatal("ACK retired the binding needed by the successor", got, err)
 	}
 	req := &control.WorkspaceMove{RequestId: "return", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-a", TargetDataAddr: b.DataAddr, TargetCtrlAddr: b.CtrlAddr, Kind: "clean"}
-	if _, err := ws.MoveWorkspace(ctx, req); err == nil {
-		t.Fatal("same-host move accepted an unprepared retired binding")
-	}
-	if _, err := ws.RegisterWorkspaceBinding(ctx, b); err != nil {
-		t.Fatal("same-host re-prepare refused", err)
-	}
 	forced := proto.Clone(req).(*control.WorkspaceMove)
 	forced.Kind, forced.Force = "forced", true
 	if _, err := ws.MoveWorkspace(ctx, forced); err == nil {
@@ -62,6 +56,6 @@ func TestWorkspaceRPCSameHostCleanMoveKeepsRepreparedBinding(t *testing.T) {
 		t.Fatal("same-host move did not publish exactly the next epoch", line)
 	}
 	if got, ok, err := h.Lifecycle().WorkspaceBindings.Get("v"); err != nil || !ok || len(got) != 1 || got[0].Retired {
-		t.Fatal("old epoch retired the re-prepared binding", got, err)
+		t.Fatal("old epoch retired the released binding", got, err)
 	}
 }

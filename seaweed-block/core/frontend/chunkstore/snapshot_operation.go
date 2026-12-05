@@ -145,6 +145,11 @@ func (s *LayoutStore) operationEntry(op SnapshotOperation) (*filerpb.Entry, erro
 // it never resets a running worker or an original terminal answer.
 // Delete admission uses AdmitSnapshotDeleteOperation to bind its target.
 func (s *LayoutStore) CreateSnapshotOperation(ctx context.Context, id, verb, name, fingerprint string) (SnapshotOperation, bool, error) {
+	if verb == "create" {
+		if err := ValidateNewSnapshotName(name); err != nil {
+			return SnapshotOperation{}, false, err
+		}
+	}
 	return s.createSnapshotOperation(ctx, id, verb, name, fingerprint)
 }
 

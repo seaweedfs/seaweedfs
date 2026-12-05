@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,8 @@ func TestIntegrationInvocationGuardReachesLateFlagChecks(t *testing.T) {
 		args []string
 		want string
 	}{
+		{[]string{"ops", "chunk", "cut", "--volume", "v1"}, guardRefused},
+		{[]string{"ops", "chunk", "cut", "--volume", "v1", "--status-addr", "127.0.0.1:1"}, guardPast},
 		{[]string{"ops", "chunk", "snapshots", "--master", "127.0.0.1:1", "--volume", "v1"}, guardRefused},
 		{[]string{"ops", "chunk", "snapshot-delete", "--master", "127.0.0.1:1", "--volume", "v1", "--name", "s1"}, guardRefused},
 		{[]string{"ops", "chunk", "restore", "--source", "v1", "--snapshot", "s1", "--target", "v2", "--chunk-filer", "127.0.0.1:1"}, guardRefused},
@@ -133,6 +136,13 @@ func TestIntegrationInvocationChild(t *testing.T) {
 	restoreCreateRPC = func(context.Context, string, *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 		return nil, errGuardPast
 	}
+	// The cut observer deliberately hides a lost transport answer behind
+	// outcome_unknown. Mark dispatch itself as the argument proof, rather
+	// than depending on a particular wrapped network-error message.
+	chunkHTTPClient = &http.Client{Transport: cutPollTransport(func(*http.Request) (*http.Response, error) {
+		fmt.Println(errGuardPast)
+		return nil, errGuardPast
+	})}
 	var stdout, stderr bytes.Buffer
 	code := run(args, &stdout, &stderr)
 	fmt.Printf("exit %d\n%s%s", code, stdout.String(), stderr.String())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"sync"
@@ -136,6 +137,11 @@ func reportWorkspaceExit(out workspaceExit) int {
 	return out.code
 }
 
+// lostStoreDetail is store_lost's cure: the volume's creation ended with a
+// store this host no longer has (a wiped or missing state directory, or a
+// re-created store), and a walstore volume has no other copy here.
+const lostStoreDetail = "this replica's local store is missing or was re-created; its data is not on this host: restore it from a replica or a backup (an operator's call); a fresh empty store is never served"
+
 // INV-WS-STARTUP-RETRY-001: one decision combines a newer other-replica
 // authority fact and the provider's generation-bound foreign-HEAD proof.
 // durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
@@ -144,6 +150,9 @@ func reportWorkspaceExit(out workspaceExit) int {
 func durableOpenFatalExit(err error) (int, string) {
 	if errors.Is(err, storage.ErrStoreFormatNewer) {
 		return exitWorkspaceSuperseded, "store_format_newer"
+	}
+	if errors.Is(err, durable.ErrLostStore) {
+		return exitWorkspaceSuperseded, "store_lost"
 	}
 	return 1, ""
 }
@@ -236,6 +245,9 @@ func waitWorkspaceStop(e *processExit, f flags, h *volume.Host, requests <-chan 
 // An ACKed revocation completes with status zero. A failure to confirm that
 // ACK is retryable; a signal observed first still retains the signal status.
 // M2 Revoking -> Revoked; INV-WS-REVOKE-ACK-001, INV-WS-STARTUP-RETRY-001.
+// closeoutLog receives the closeout's failure lines (os.Stderr; tests replace it).
+var closeoutLog io.Writer = os.Stderr
+
 func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan error) {
 	if done == nil {
 		return
@@ -246,7 +258,12 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 			e.choose(workspaceExit{reason: "revoked"})
 			return
 		}
-		fmt.Fprintln(os.Stderr, "blockvolume: workspace lease closeout:", err)
+		// A signal stopped the process: the lease worker's stop request ended
+		// with it (run's own shutdown closes the volume), so a cancelled stop is
+		// expected, not a closeout failure; the exit keeps the signal status.
+		if !(e.parent.Err() != nil && errors.Is(err, context.Canceled)) {
+			fmt.Fprintln(closeoutLog, "blockvolume: workspace lease closeout:", err)
+		}
 	case <-time.After(workspaceLeaseCloseoutTimeout):
 		fmt.Fprintln(os.Stderr, "blockvolume: workspace lease closeout deadline")
 	}

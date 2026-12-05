@@ -451,3 +451,23 @@ func TestWorkspaceBindingInFlightPublicationRechecksOwnershipAndLifetime(t *test
 		})
 	}
 }
+
+// A modern unreadable owner must not look like a legacy master's absent fields.
+func TestWorkspaceQueryUnreadablePublishedOwnerRetainsStatus(t *testing.T) {
+	h, c, ctx := reviewBindingHost(t)
+	reviewLegacyBind(t, h, c, ctx, "unreadable")
+	rpc := control.NewWorkspaceServiceClient(c)
+	if _, err := rpc.RenewWorkspaceLease(ctx, &control.WorkspaceIdentity{VolumeId: "unreadable", ServerId: "node-a", ReplicaId: "r1", Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Lifecycle().Placements.DeletePlacement("unreadable"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.Publisher().PublishedAuthorityLine("unreadable"); !ok {
+		t.Fatal("fixture has no published line")
+	}
+	reply, err := control.NewWorkspaceServiceClient(c).QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "unreadable"})
+	if err != nil || !reply.GetOwnerUnreadable() || reply.GetCurrentHolder() != nil || reply.GetNeverPublished() || reply.GetLease().GetEpoch() != 1 || reply.GetLease().GetReplicaId() != "r1" {
+		t.Fatalf("unreadable line looked legacy: %v %v", reply, err)
+	}
+}

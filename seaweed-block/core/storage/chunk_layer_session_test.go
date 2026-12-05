@@ -9,6 +9,7 @@ package storage
 // the session, and the settlement replays the same commit in it.
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"strings"
@@ -247,7 +248,7 @@ func TestSession_AdmissionRefusedBeforeCommitKeepsReusableUploads(t *testing.T) 
 	s, _ := newChunkTestStore(t)
 	f := newFakeChunkRemote()
 	cfg := ctConfig(1)
-	cfg.CaptureAllowed = func() error {
+	cfg.CaptureAllowed = func(context.Context) error {
 		// The gate is checked concurrently between COW claims as well. Bind
 		// demotion to the real upload event, not a call count/schedule.
 		if f.stats().puts > 0 { // uploaded in the session, before the CAS

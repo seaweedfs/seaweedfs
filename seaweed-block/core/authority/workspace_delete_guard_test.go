@@ -17,6 +17,11 @@ func TestDeletionReservationGuardSites(t *testing.T) {
 		"applyWithWorkspaceMove": true, "MoveWorkspace": true,
 		"RenewWorkspaceLease": true, "firstWorkspaceGrant": true,
 		"regrantWorkspaceLease": true,
+		// Retirement reads the permanent reservation before removing authority;
+		// it never clears the flag or increases validity. The causal controls
+		// are TestRetirementKeepsReservationAndWaitsForLiveLease and the
+		// post-unlink/restart witnesses in workspace_retirement_test.go.
+		"RetireDeletedWorkspace": true,
 		// Format level 0's horizon extender rechecks the reservation.
 		"extendWorkspaceLease": true,
 	}

@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -68,6 +69,22 @@ const DefaultChunkBlocks = 1024
 // selector does not match the on-disk superblock magic. Named so
 // tests can errors.Is on it.
 var ErrImplKindMismatch = errors.New("durable: impl kind mismatch between selector and on-disk superblock")
+
+// ErrLostStore refuses an open whose expected store (the master's record:
+// the volume's creation ended with this store) is missing or replaced. The
+// local store is such a volume's only copy (walstore has no remote HEAD), so
+// a fresh empty store would serve zeros over acknowledged data. Nothing is
+// created and nothing is served.
+var ErrLostStore = errors.New("durable: the volume's local store is missing or replaced")
+
+// ExpectStore sets, before the open, that the volume's creation ended
+// (ProviderConfig.MustExist) and the store the master recorded for the
+// replica, if any (ProviderConfig.ExpectStoreID).
+func (p *DurableProvider) ExpectStore(mustExist bool, id storage.StoreID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg.MustExist, p.cfg.ExpectStoreID = mustExist || !id.IsZero(), id
+}
 
 // RemovedEngineAdvice is what an operator is told about a volume created by an
 // experimental engine that this release no longer carries (smartwal,
@@ -143,6 +160,16 @@ type ProviderConfig struct {
 	// non-zero on first Open, zero means "open existing only".
 	BlockSize int
 	NumBlocks uint32
+
+	// ExpectStoreID, when set, is the store the master recorded for this
+	// replica once the volume's creation ended. The open then never creates:
+	// a missing store, or one with another id, is ErrLostStore.
+	ExpectStoreID storage.StoreID
+	// MustExist: the volume's creation ended (with or without a recorded
+	// id), so the open never creates; a missing store is ErrLostStore. It is
+	// carried into the open itself, so a store that disappears after an
+	// earlier existence check is refused, never re-created.
+	MustExist bool
 
 	// OpenTimeout caps how long Open waits for the projection to
 	// report healthy for the requested volumeID. Zero → default 5s.
@@ -228,13 +255,15 @@ type ProviderConfig struct {
 	// passed since the volume's last successful cut (of any kind). Zero
 	// disables the timer.
 	ChunkCaptureInterval time.Duration
-	// ChunkCutTimeout bounds a cut as a whole; zero uses five minutes.
+	// ChunkCutTimeout is the inactivity window between completed payload
+	// uploads, not a total cut deadline; zero uses five minutes.
 	ChunkCutTimeout time.Duration
 	// Maintenance runs serially for an attached healthy volume. Zero interval disables
 	// it. Callback ownership ends only after cancellation and worker settlement.
 	ChunkMaintenanceInterval time.Duration
-	ChunkMaintenanceTimeout  time.Duration
-	ChunkMaintenance         func(context.Context, string) error
+	// ChunkMaintenanceTimeout is the no-progress window, not a total pass bound.
+	ChunkMaintenanceTimeout time.Duration
+	ChunkMaintenance        func(context.Context, string) error
 	// ChunkSnapshotPeriod schedules a named snapshot of each attached
 	// healthy volume on its stable per-volume grid after HEAD's latest snapshot
 	// (zero disables it; no history means due now). ChunkScheduledSnapshot
@@ -326,6 +355,10 @@ type DurableProvider struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 	inflight    sync.WaitGroup
+
+	// projections is the one projection reader of capture admissions
+	// (provider_projection_flight.go); Close joins its read with a bound.
+	projections projectionFlight
 }
 
 type volHandle struct {
@@ -379,7 +412,11 @@ type volHandle struct {
 	chunkDetach bool
 	// settling is the single automatic retry of an unknown stop outcome.
 	// It is guarded by attachMu; no second stop may race its HEAD decision.
-	settling  bool
+	settling bool
+	// readBacks counts the settlement loop's completed read-backs of this
+	// holder's HEAD (not a fenced one); a waiting detach handle reports
+	// each as one step.
+	readBacks atomic.Uint64
 	chunkStop context.CancelFunc
 	chunkDone chan struct{}
 	// snapshots is the scheduled-snapshot state of the running loop, nil
@@ -935,12 +972,21 @@ func (p *DurableProvider) openOrCreate(volumeID string) (*volHandle, error) {
 		}
 	}
 
+	if !exists && (p.cfg.MustExist || !p.cfg.ExpectStoreID.IsZero()) {
+		return nil, fmt.Errorf("%w: %s holds no store, but the volume's creation ended (recorded store %x): its data is not here (restore it from a replica or a backup)", ErrLostStore, path, p.cfg.ExpectStoreID[:])
+	}
 	if exists {
 		impl, err := p.verifyImplOnDisk(path)
 		if err != nil {
 			return nil, err
 		}
 		h, err := p.openExisting(volumeID, path, impl)
+		if err == nil && !p.cfg.ExpectStoreID.IsZero() {
+			if got := storage.StoreIDOf(h.storage); got != p.cfg.ExpectStoreID {
+				_ = h.storage.Close()
+				return nil, fmt.Errorf("%w: %s holds store %x, but the master recorded store %x for this volume: it was re-created, and its data is not here", ErrLostStore, path, got[:], p.cfg.ExpectStoreID[:])
+			}
+		}
 		if err != nil || p.cfg.Impl != ImplWALStoreChunk {
 			return h, err
 		}
@@ -1237,6 +1283,9 @@ func (p *DurableProvider) Close() error {
 	// store is closed.
 	p.closeCancel()
 	p.inflight.Wait()
+	// The capture admissions' projection read: joined with a bound, holding
+	// no lock (provider_projection_flight.go).
+	p.joinProjectionReader(projectionReaderCloseWait)
 
 	var firstErr error
 	for _, h := range handles {

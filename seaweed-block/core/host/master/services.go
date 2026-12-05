@@ -90,6 +90,9 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	// snapshot, which might itself be absent.
 	if existing, ok := stores.Volumes.GetVolume(spec.VolumeID); ok {
 		if existing.Spec.SourceVolume != spec.SourceVolume || existing.Spec.SourceSnapshot != spec.SourceSnapshot || existing.Spec.CreateRequestID != spec.CreateRequestID {
+			if existing.Spec.SourceVolume == "" && existing.Spec.SourceSnapshot == "" && existing.Spec.CreateRequestID == "" {
+				return nil, status.Errorf(codes.AlreadyExists, "create volume: %s already exists as a volume (for example a cluster-spec entry with size_bytes, which creates it empty); restore into a new name, listed in the cluster spec without size_bytes so the restore creates it", spec.VolumeID)
+			}
 			return nil, status.Errorf(codes.AlreadyExists, "create volume: %s is bound to another restore request", spec.VolumeID)
 		}
 	} else if err := s.host.requireAssignmentProducer(spec.VolumeID); err != nil {
@@ -341,6 +344,10 @@ func (s *services) DeleteVolume(ctx context.Context, req *control.DeleteVolumeRe
 		}
 		return stores.WorkspaceBindings.DeleteVolume(req.GetVolumeId())
 	})
+	if errors.Is(err, authority.ErrWorkspaceHolderNotReleased) {
+		// Typed, so a client keys on the reason, never the message text.
+		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, err.Error()), lifecycleclient.ReasonHolderNotReleased).Err()
+	}
 	if err != nil {
 		return nil, workspaceError(err)
 	}
@@ -548,7 +555,7 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	// The format gate: the reporting process's read level is recorded and
-	// the heartbeat accepted whatever it reads (r2.881). An old binary is
+	// the heartbeat accepted whatever it reads. An old binary is
 	// refused where it matters: placement skips a host known to read a
 	// lower level, and the grant (publication) refuses a holder process
 	// whose own report is below the cluster's level, typed binary_too_old.

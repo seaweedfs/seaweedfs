@@ -242,7 +242,7 @@ the dm-multipath device path returned by `GetMultipathDeviceByIQN`. The real
 Linux utility now refreshes multipath maps with bounded subprocess calls,
 resolves the IQN to raw `/dev/disk/by-path` devices, and matches those devices
 to a `/dev/mapper/<map>` entry in `multipath -ll`. It still needs lab
-validation against M02 artifact output.
+validation against node-b artifact output.
 
 ### ALUA Must Be Wired To Product Facts
 

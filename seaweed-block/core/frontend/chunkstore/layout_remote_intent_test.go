@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,5 +96,29 @@ func TestHolderMaintenanceIntentIsCancelledBeforeTheCutJoins(t *testing.T) {
 	h, err := remote.ReadHead(ctx)
 	if err != nil || h.List == nil || h.Activity.Kind != layout.ActIdle || len(cost.deletes) != 0 {
 		t.Fatalf("cancelled work lost its continuation: head=%+v err=%v deletes=%v", h, err, cost.deletes)
+	}
+}
+
+func TestMaintenanceIntentCursorAdvancesAcrossPages(t *testing.T) {
+	cat, ref, cost := largeIntentCatalog(t, 1024) // a real two-page persisted intent
+	remote, err := NewLayoutRemote(cat, ref, cleanHolder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	pages := map[uint64]bool{}
+	ctx := layout.WithMaintenanceProgress(context.Background(), func(p layout.MaintenancePosition) {
+		mu.Lock()
+		defer mu.Unlock()
+		if p[0] != layout.MaintenanceIntent || p[1] == 0 {
+			t.Errorf("intent lost finite cursor scope: %v", p)
+		}
+		pages[p[1]] = true
+	})
+	if err := remote.Clean(ctx, func(context.Context, layout.HolderID, string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !pages[1] || !pages[2] || len(pages) != 2 || len(cost.deletes) != 4 {
+		t.Fatalf("intent progress pages=%v effects=%v", pages, cost.deletes)
 	}
 }

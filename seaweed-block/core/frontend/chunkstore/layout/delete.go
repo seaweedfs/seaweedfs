@@ -132,7 +132,7 @@ func RunMarkDeleting(ctx context.Context, st HeadStore, auth DeleteAuthority) (H
 			return next, changed, err
 		}
 		if err := auth.NoLiveLease(ctx); err != nil {
-			return Head{}, false, fmt.Errorf("%w: %v", ErrHolderActive, err)
+			return Head{}, false, fmt.Errorf("%w: %w", ErrHolderActive, err)
 		}
 		return next, true, nil
 	})
@@ -164,7 +164,7 @@ type DeleteProgress struct {
 // any line holds a live lease, checked between the HEAD read and its
 // conditional update, or while a snapshot has dependents; no holder
 // transition, claim or removal applies from here), then this volume released from every source it depends on,
-// then every object of its pool, segments and roots deleted, each
+// then every object of its pool, segments, roots and immutable lists deleted, each
 // conditional on belonging to this volume (a late delete of this run never
 // removes the object of a volume created again under the name), then HEAD
 // deleted. A source left out keeps an extra dependent, which over-protects
@@ -195,7 +195,7 @@ func DeleteVolume(ctx context.Context, st HeadStore, auth DeleteAuthority, id Vo
 	}
 	for _, rel := range objects {
 		if !isObjectPath(rel) {
-			return fmt.Errorf("%w: %q is not a pool, segment or root object; HEAD, VOLUME and the directory stay", ErrMalformed, rel)
+			return fmt.Errorf("%w: %q is not a pool, segment, root or list object; HEAD, VOLUME and the directory stay", ErrMalformed, rel)
 		}
 	}
 	report := func(p DeleteProgress) {
@@ -290,10 +290,10 @@ func namesVolume(ctx context.Context, r *Reader, h Head, owner VolumeID) (bool, 
 }
 
 // isObjectPath reports whether rel names a content-named object of the
-// volume (a chunk, a segment or a root): the only entries a volume delete
+// volume (a chunk, segment, root or immutable list page): the only entries a volume delete
 // removes. HEAD (which stays, deleted), VOLUME and the directory are not.
 func isObjectPath(rel string) bool {
-	for _, dir := range []string{PoolDir + "/", SegDir + "/", RootDir + "/"} {
+	for _, dir := range []string{PoolDir + "/", SegDir + "/", RootDir + "/", ListDir + "/"} {
 		if strings.HasPrefix(rel, dir) && len(rel) > len(dir) && !strings.Contains(rel, "..") {
 			return true
 		}

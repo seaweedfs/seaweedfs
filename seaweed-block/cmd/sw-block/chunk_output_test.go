@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
 )
 
 type failWriter struct{}
@@ -30,7 +29,9 @@ func (shortWriter) Write(p []byte) (int, error) {
 
 func sizedServer(t *testing.T, n int) *httptest.Server {
 	t.Helper()
-	body := bytes.Repeat([]byte("a"), n)
+	prefix, suffix := []byte(`{"volumeID":"v1","cutLSN":9,"headGen":4,"padding":"`), []byte(`"}`)
+	body := append(prefix, bytes.Repeat([]byte("a"), n-len(prefix)-len(suffix))...)
+	body = append(body, suffix...)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
@@ -43,11 +44,11 @@ func sizedServer(t *testing.T, n int) *httptest.Server {
 func TestOpsChunk_OversizedResponseIsRefused(t *testing.T) {
 	var out, errb bytes.Buffer
 	code := run([]string{"ops", "chunk", "cut", "--volume", "v1", "--status-addr", sizedServer(t, chunkResponseLimit+1).URL}, &out, &errb)
-	if code != chunkExitFailed || out.Len() > 1024 || !strings.Contains(errb.String(), "exceeds") {
+	if code != chunkExitUnknown || out.Len() > 1024 || !strings.Contains(errb.String(), "exceeds") {
 		t.Fatalf("200 body one byte over the limit: exit %d, %d bytes on stdout, stderr %q; want a refusal, not the body", code, out.Len(), errb.String())
 	}
-	if e := chunkErrorOut(t, out.String()); e.Code != "internal" {
-		t.Fatalf("200 body one byte over the limit: %+v, want the internal error body", e)
+	if e := chunkErrorOut(t, out.String()); e.Code != "outcome_unknown" {
+		t.Fatalf("200 body one byte over the limit: %+v, want the unknown-outcome error body", e)
 	}
 	out.Reset()
 	errb.Reset()
@@ -57,7 +58,7 @@ func TestOpsChunk_OversizedResponseIsRefused(t *testing.T) {
 }
 
 func TestOpsChunk_LostResultFailsTheCommand(t *testing.T) {
-	srv, _ := chunkServer(t, 200, `{"volumeID":"v1","cutLSN":9}`)
+	srv, _ := chunkServer(t, 200, `{"volumeID":"v1","cutLSN":9,"headGen":4}`)
 	store := newMemChunkStore()
 	useMemChunkStore(t, store)
 	v := cliVolume(t, store, "v1", "s1")

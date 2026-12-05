@@ -27,17 +27,17 @@ Source commits: `c28ada7 phase37: project csi image pull node blockers` (partial
 
 Environment: 3-node k3s `v1.34.4+k3s1`, `values.day1.yaml` install
 (`csiImage.pullPolicy` defaulted to `IfNotPresent`), write-mode operator-status,
-fresh `c28ada7` images. Missing-image fault induced on tp01 (remove
+fresh `c28ada7` images. Missing-image fault induced on node-c (remove
 `sw-block-csi:local` from its k3s + restart its csi-node), restored after.
 
 ## Core Detection — PASS (CRD / operator-status)
 
-tp01 csi-node init container went `ErrImagePull` → `ImagePullBackOff`; its
+node-c csi-node init container went `ErrImagePull` → `ImagePullBackOff`; its
 CSINode driver deregistered. The CRD correctly headlines the image-pull root
 cause:
 
 ```text
-SwBlockCluster.status.nodes[tp01]:
+SwBlockCluster.status.nodes[node-c]:
   status=blocked  reasonCode=image_missing_on_node
   missingImages=["sw-block-csi:local"]
   conditions: Ready=False/image_missing_on_node  Blocked=True/image_missing_on_node
@@ -64,7 +64,7 @@ With the missing-image fault active and pod `ImagePullBackOff`, CSINode
 deregistered:
 
 ```text
-CRD tp01:                          blocked / image_missing_on_node  missing=["sw-block-csi:local"]
+CRD node-c:                          blocked / image_missing_on_node  missing=["sw-block-csi:local"]
 ops report (default --namespace):  blocked / csi_driver_not_registered  missing_images=-   (x2, consistent)
 ops report --namespace kube-system: blocked / image_missing_on_node     missing_images=sw-block-csi:local
 ```
@@ -114,7 +114,7 @@ Non-blocking.
 
 ## Lab State
 
-Clean — tp01 CSI image restored, `SwBlockCluster` stub deleted, helm uninstalled,
+Clean — node-c CSI image restored, `SwBlockCluster` stub deleted, helm uninstalled,
 both CRDs deleted; final verifier `cleanup_status=ok`, all residue 0; 0 sw-block
 pods/CRDs.
 
@@ -153,7 +153,7 @@ pods/CRDs.
 
 ### Live results
 
-Same missing-image fault on tp01 (`IfNotPresent` → `ErrImagePull` →
+Same missing-image fault on node-c (`IfNotPresent` → `ErrImagePull` →
 `ImagePullBackOff`), then `pullPolicy=Never` → `ErrImageNeverPull`:
 
 | Check | Result | Evidence |
@@ -161,8 +161,8 @@ Same missing-image fault on tp01 (`IfNotPresent` → `ErrImagePull` →
 | CRD `image_missing_on_node` | PASS | `blocked/image_missing_on_node missing=["sw-block-csi:local"]` |
 | `ops report` **default namespace** agrees | PASS | `reason=image_missing_on_node missing_images=sw-block-csi:local` (was `csi_driver_not_registered` on `c28ada7`) |
 | `ops dashboard` **default namespace** agrees | PASS | `/operator-snapshot.json` → `image_missing_on_node` (only) |
-| `ErrImageNeverPull` (pullPolicy=Never) detected | PASS | patched DaemonSet to `Never`; tp01 init `ErrImageNeverPull`; CRD `blocked/image_missing_on_node missing=["sw-block-csi:local"]` |
-| Final cleanup verifier | PASS | `cleanup_status=ok`, all residue 0; tp01 CSI image restored |
+| `ErrImageNeverPull` (pullPolicy=Never) detected | PASS | patched DaemonSet to `Never`; node-c init `ErrImageNeverPull`; CRD `blocked/image_missing_on_node missing=["sw-block-csi:local"]` |
+| Final cleanup verifier | PASS | `cleanup_status=ok`, all residue 0; node-c CSI image restored |
 
 ### Bottom line
 

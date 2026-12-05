@@ -250,11 +250,11 @@ func TestOpsOperatorStatusDryRunFromBundle(t *testing.T) {
 		},
 		Replicas: []ops.ReplicaFact{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Role:           "primary",
 			Observed:       true,
 		}},
-		CSIStages: []ops.CSIStageFact{{NodeName: "m02", Target: "192.168.1.184:3260"}},
+		CSIStages: []ops.CSIStageFact{{NodeName: "node-b", Target: "192.168.1.184:3260"}},
 		Workload:  &ops.WorkloadCheckFact{WriterVerified: true, ReaderVerified: true},
 	})}
 	raw, err := ops.MarshalObservationJSON(cluster)
@@ -296,11 +296,11 @@ func TestOpsOperatorStatusWritesCRDStatusWhenDryRunDisabled(t *testing.T) {
 		},
 		Replicas: []ops.ReplicaFact{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Role:           "primary",
 			Observed:       true,
 		}},
-		CSIStages: []ops.CSIStageFact{{NodeName: "m02", Target: "192.168.1.184:3260"}},
+		CSIStages: []ops.CSIStageFact{{NodeName: "node-b", Target: "192.168.1.184:3260"}},
 		Workload:  &ops.WorkloadCheckFact{WriterVerified: true, ReaderVerified: true},
 	})}
 	raw, err := ops.MarshalObservationJSON(cluster)
@@ -1894,7 +1894,7 @@ func TestOpsClusterMasterAPIUsesSharedInClusterNodeEvidenceEnrichment(t *testing
 	}
 	out := stdout.String()
 	for _, want := range []string{
-		`"kubernetes_node": "m02"`,
+		`"kubernetes_node": "node-b"`,
 		`"ready": false`,
 		`"reason": "node_not_ready"`,
 	} {
@@ -1926,7 +1926,7 @@ func TestOpsReportMasterAPIUsesSharedInClusterNodeEvidenceEnrichment(t *testing.
 	}
 	out := string(raw)
 	for _, want := range []string{
-		`"kubernetes_node": "m02"`,
+		`"kubernetes_node": "node-b"`,
 		`"ready": false`,
 		`"reason": "node_not_ready"`,
 	} {
@@ -1956,7 +1956,7 @@ func TestLoadObservationVolumeUsesSharedInClusterNodeEvidenceEnrichment(t *testi
 	if code != ops.VolumeStatusExitOK {
 		t.Fatalf("exit=%d stderr=%s cluster=%+v", code, stderr.String(), cluster)
 	}
-	if len(cluster.Nodes) != 1 || cluster.Nodes[0].KubernetesNode != "m02" {
+	if len(cluster.Nodes) != 1 || cluster.Nodes[0].KubernetesNode != "node-b" {
 		t.Fatalf("cluster nodes=%+v", cluster.Nodes)
 	}
 	if !cmdConditionReason(cluster.Nodes[0].Conditions, ops.ReasonNodeNotReady) {
@@ -2051,7 +2051,7 @@ func TestOpsDashboardMasterAPIUsesSharedInClusterNodeEvidenceEnrichment(t *testi
 	}()
 
 	body := waitForHTTPContains(t, "http://"+addr+"/cluster-evidence.json", `"reason": "node_not_ready"`)
-	if !strings.Contains(body, `"kubernetes_node": "m02"`) || !strings.Contains(body, `"ready": false`) {
+	if !strings.Contains(body, `"kubernetes_node": "node-b"`) || !strings.Contains(body, `"ready": false`) {
 		t.Fatalf("dashboard cluster evidence missing enriched node:\n%s", body)
 	}
 	select {
@@ -2123,8 +2123,8 @@ type fakeNodeEvidenceEnricher struct{}
 
 func (fakeNodeEvidenceEnricher) EnrichNodeEvidence(_ context.Context, _ string, cluster ops.ClusterEvidence) (ops.ClusterEvidence, error) {
 	cluster.Nodes = []ops.NodeEvidence{{
-		NodeName:       "m02",
-		KubernetesNode: "m02",
+		NodeName:       "node-b",
+		KubernetesNode: "node-b",
 		Ready:          false,
 		Schedulable:    true,
 		Conditions: []ops.ObservationCondition{{
@@ -2538,7 +2538,7 @@ func TestOpsGenerateHelmValuesSingleNodeFromKubernetes(t *testing.T) {
 	code := run([]string{
 		"ops", "generate-helm-values",
 		"--out", outPath,
-		"--target-node", "m02",
+		"--target-node", "node-b",
 		"--node-limit", "1",
 		"--image", "ghcr.io/seaweedfs/seaweed-block:sha-test",
 		"--csi-image", "ghcr.io/seaweedfs/seaweed-block-csi:sha-test",
@@ -2551,8 +2551,9 @@ func TestOpsGenerateHelmValuesSingleNodeFromKubernetes(t *testing.T) {
 		"network_mode=loopback",
 		"ready_kubernetes_nodes=1",
 		"discovered_kubernetes_nodes=3",
-		"target_node=m02",
-		"restart_persistence_mode=ephemeral",
+		"target_node=node-b",
+		"restart_persistence_mode=hostpath",
+		"state_hostpath=/var/lib/sw-block/k8s",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -2570,11 +2571,12 @@ func TestOpsGenerateHelmValuesSingleNodeFromKubernetes(t *testing.T) {
 		"externalStatus: false",
 		"rejectLoopbackPublishTargets: false",
 		"restartPersistence:",
-		"mode: ephemeral",
+		"mode: hostpath",
+		"stateHostPath: /var/lib/sw-block/k8s",
 		"expectedSlotsPerVolume: 1",
 		"enabled: false",
-		"name: m02",
-		"kubernetesNode: m02",
+		"name: node-b",
+		"kubernetesNode: node-b",
 		"internalIP: 127.0.0.1",
 		"dataPort: 19101",
 		"controlPort: 19102",
@@ -2615,7 +2617,8 @@ func TestOpsGenerateHelmValuesMultiNodeExternalISCSI(t *testing.T) {
 		"chap_enabled=true",
 		"protocol=iscsi",
 		"ack_profile=sync-quorum",
-		"restart_persistence_mode=ephemeral",
+		"restart_persistence_mode=hostpath",
+		"state_hostpath=/var/lib/sw-block/k8s",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -2634,18 +2637,19 @@ func TestOpsGenerateHelmValuesMultiNodeExternalISCSI(t *testing.T) {
 		"externalStatus: false",
 		"rejectLoopbackPublishTargets: true",
 		"restartPersistence:",
-		"mode: ephemeral",
+		"mode: hostpath",
+		"stateHostPath: /var/lib/sw-block/k8s",
 		"enabled: true",
 		"secret: fixed-chap-secret",
-		"name: m01",
+		"name: node-a",
 		"internalIP: 192.168.1.181",
 		"dataPort: 19101",
 		"controlPort: 19102",
-		"name: m02",
+		"name: node-b",
 		"internalIP: 192.168.1.184",
 		"dataPort: 19103",
 		"controlPort: 19104",
-		"name: tp01",
+		"name: node-c",
 		"internalIP: 192.168.1.188",
 		"dataPort: 19105",
 		"controlPort: 19106",
@@ -2705,11 +2709,11 @@ func TestOpsGenerateHelmValuesMultiNodeExternalNVMe(t *testing.T) {
 		"enabled: false",
 		"create: false",
 		"secret: \"\"",
-		"name: m01",
+		"name: node-a",
 		"internalIP: 192.168.1.181",
-		"name: m02",
+		"name: node-b",
 		"internalIP: 192.168.1.184",
-		"name: tp01",
+		"name: node-c",
 		"internalIP: 192.168.1.188",
 	} {
 		if !strings.Contains(string(values), want) {
@@ -2735,7 +2739,7 @@ func TestOpsGenerateHelmValuesMultiNodeNVMeFrontendIPMap(t *testing.T) {
 		"--out", outPath,
 		"--replication-factor", "3",
 		"--protocol", "nvme",
-		"--frontend-ip-map", "m01=10.0.0.181,m02=10.0.0.184,tp01=10.0.0.188",
+		"--frontend-ip-map", "node-a=10.0.0.181,node-b=10.0.0.184,node-c=10.0.0.188",
 		"--frontend-network-class", "100gbe_tcp",
 	}, &stdout, &stderr)
 	if code != ops.VolumeStatusExitOK {
@@ -2743,7 +2747,7 @@ func TestOpsGenerateHelmValuesMultiNodeNVMeFrontendIPMap(t *testing.T) {
 	}
 	for _, want := range []string{
 		"network_mode=external-nvme",
-		"frontend_ip_map=m01=10.0.0.181,m02=10.0.0.184,tp01=10.0.0.188",
+		"frontend_ip_map=node-a=10.0.0.181,node-b=10.0.0.184,node-c=10.0.0.188",
 		"frontend_network_class=100gbe_tcp",
 	} {
 		if !strings.Contains(stdout.String(), want) {
@@ -2755,16 +2759,16 @@ func TestOpsGenerateHelmValuesMultiNodeNVMeFrontendIPMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"name: m01",
+		"name: node-a",
 		"internalIP: 192.168.1.181",
 		"managementIP: 192.168.1.181",
 		"frontendIP: 10.0.0.181",
 		"frontendNetworkClass: 100gbe_tcp",
-		"name: m02",
+		"name: node-b",
 		"internalIP: 192.168.1.184",
 		"managementIP: 192.168.1.184",
 		"frontendIP: 10.0.0.184",
-		"name: tp01",
+		"name: node-c",
 		"internalIP: 192.168.1.188",
 		"managementIP: 192.168.1.188",
 		"frontendIP: 10.0.0.188",
@@ -2787,7 +2791,7 @@ func TestPhase165_OpsGenerateHelmValuesNVMERDMA(t *testing.T) {
 	code := run([]string{
 		"ops", "generate-helm-values", "--out", outPath, "--replication-factor", "1",
 		"--protocol", "nvme", "--nvme-transport", "rdma",
-		"--frontend-ip-map", "m01=10.0.0.181,m02=10.0.0.184,tp01=10.0.0.188",
+		"--frontend-ip-map", "node-a=10.0.0.181,node-b=10.0.0.184,node-c=10.0.0.188",
 		"--frontend-network-class", "100gbe_roce",
 	}, &stdout, &stderr)
 	if code != ops.VolumeStatusExitOK {
@@ -2813,7 +2817,7 @@ func TestPhase165_OpsGenerateHelmValuesNVMERDMARequiresRoCEMap(t *testing.T) {
 	for _, args := range [][]string{
 		{"--protocol", "iscsi", "--nvme-transport", "rdma"},
 		{"--protocol", "nvme", "--nvme-transport", "rdma"},
-		{"--protocol", "nvme", "--nvme-transport", "rdma", "--frontend-ip-map", "m01=10.0.0.181", "--frontend-network-class", "100gbe_tcp"},
+		{"--protocol", "nvme", "--nvme-transport", "rdma", "--frontend-ip-map", "node-a=10.0.0.181", "--frontend-network-class", "100gbe_tcp"},
 	} {
 		var stdout, stderr bytes.Buffer
 		base := []string{"ops", "generate-helm-values", "--out", filepath.Join(t.TempDir(), "values.yaml")}
@@ -2837,20 +2841,20 @@ func TestOpsGenerateHelmValuesRejectsIncompleteFrontendIPMap(t *testing.T) {
 		"--out", filepath.Join(t.TempDir(), "values.yaml"),
 		"--replication-factor", "3",
 		"--protocol", "nvme",
-		"--frontend-ip-map", "m01=10.0.0.181,m02=10.0.0.184",
+		"--frontend-ip-map", "node-a=10.0.0.181,node-b=10.0.0.184",
 		"--frontend-network-class", "100gbe_tcp",
 	}, &stdout, &stderr)
 	if code != ops.VolumeStatusExitInvalid {
 		t.Fatalf("exit=%d want invalid stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), `--frontend-ip-map missing selected node "tp01"`) {
+	if !strings.Contains(stderr.String(), `--frontend-ip-map missing selected node "node-c"`) {
 		t.Fatalf("stderr=%s", stderr.String())
 	}
 }
 
 func TestNodeEvidenceFromWirePreservesFrontendAddress(t *testing.T) {
 	node := nodeEvidenceFromWire(&control.NodeEvidence{
-		NodeName:             "m01",
+		NodeName:             "node-a",
 		InternalIp:           "192.168.1.181",
 		FrontendIp:           "10.0.0.1",
 		FrontendNetworkClass: "100gbe_tcp",
@@ -2883,7 +2887,7 @@ func TestOpsGenerateHelmValuesRestartPersistenceHostPath(t *testing.T) {
 	code := run([]string{
 		"ops", "generate-helm-values",
 		"--out", outPath,
-		"--target-node", "m02",
+		"--target-node", "node-b",
 		"--node-limit", "1",
 		"--restart-persistence", "hostpath",
 		"--state-hostpath", "/var/lib/sw-block",
@@ -2941,7 +2945,7 @@ func TestOpsGenerateHelmValuesRejectsRFAboveSelectedNodes(t *testing.T) {
 	code := run([]string{
 		"ops", "generate-helm-values",
 		"--out", filepath.Join(t.TempDir(), "values.yaml"),
-		"--target-node", "m02",
+		"--target-node", "node-b",
 		"--replication-factor", "3",
 	}, &stdout, &stderr)
 	if code != ops.VolumeStatusExitInvalid {
@@ -2962,7 +2966,7 @@ func TestOpsDescribeVolumeFromBundle(t *testing.T) {
 	for _, want := range []string{
 		"cluster status=degraded volumes=1",
 		"volume pvc-observed status=ok rf=3 ack=sync-quorum",
-		"primary r2 on m02 frontend=192.168.1.184:3260",
+		"primary r2 on node-b frontend=192.168.1.184:3260",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -2980,7 +2984,7 @@ func TestOpsDescribeVolumeFromBundlePrefersProductClusterEvidence(t *testing.T) 
 	for _, want := range []string{
 		"cluster status=ok volumes=1 nodes=1",
 		"volume pvc-product status=ok rf=3 ack=sync-quorum",
-		"primary r2 on m02 frontend=192.168.1.184:3260",
+		"primary r2 on node-b frontend=192.168.1.184:3260",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -3337,7 +3341,7 @@ func TestOpsReportFromBundleSkipsCorruptClusterEvidenceCandidate(t *testing.T) {
 		ReplicationFactor: 1,
 		Status:            ops.ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m02",
+		PrimaryNode:       "node-b",
 		PublishTarget:     "192.168.1.184:3260",
 	}}
 	raw, err := ops.MarshalObservationJSON(cluster)
@@ -3509,7 +3513,7 @@ func TestOpsExplainVolumeFromBundleBlockedImagePull(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "demo", ops.KubeSystemPodsDeploysArtifact), []byte(`NAME READY STATUS RESTARTS AGE IP NODE
-pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 m02
+pod/sw-block-csi-node-n948t 0/2 Init:ErrImagePull 0 2m3s 192.168.1.184 node-b
 deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:local
 `), 0o644); err != nil {
 		t.Fatal(err)
@@ -3521,7 +3525,7 @@ deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:loca
 	}
 	for _, want := range []string{
 		"volume pvc-blocked status=blocked rf=3 reason=csi_node_image_pull_failed",
-		"waiting=ImagePullBackOff on node m02 image sw-block-csi:local",
+		"waiting=ImagePullBackOff on node node-b image sw-block-csi:local",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -3547,7 +3551,7 @@ func TestOpsDescribeVolumeLiveInventory(t *testing.T) {
 		"cluster status=ok volumes=1 nodes=0",
 		"volume pvc-live status=ok rf=1 ack=best-effort",
 		"pvc default/app-live",
-		"primary r1 on m02 frontend=127.0.0.1:3260",
+		"primary r1 on node-b frontend=127.0.0.1:3260",
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
@@ -3579,7 +3583,7 @@ func TestOpsClusterAndVolumesLiveInventory(t *testing.T) {
 	if code != ops.VolumeStatusExitOK {
 		t.Fatalf("volumes exit=%d stderr=%s stdout=%s", code, volumesErr.String(), volumesOut.String())
 	}
-	if !strings.Contains(volumesOut.String(), "volume pvc-live status=ok rf=1 primary=r1 node=m02 frontend=127.0.0.1:3260") {
+	if !strings.Contains(volumesOut.String(), "volume pvc-live status=ok rf=1 primary=r1 node=node-b frontend=127.0.0.1:3260") {
 		t.Fatalf("volumes output missing evidence:\n%s", volumesOut.String())
 	}
 }
@@ -3597,9 +3601,9 @@ func cleanCmdResidueCommand(_ context.Context, name string, args ...string) ([]b
 	}
 }
 
-const cmdHelmNodeWide = `m01    Ready                      worker          10d   v1.34.4+k3s1   192.168.1.181   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
-m02    Ready                      control-plane   10d   v1.34.4+k3s1   192.168.1.184   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
-tp01   Ready                      worker          10d   v1.34.4+k3s1   192.168.1.188   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
+const cmdHelmNodeWide = `node-a    Ready                      worker          10d   v1.34.4+k3s1   192.168.1.181   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
+node-b    Ready                      control-plane   10d   v1.34.4+k3s1   192.168.1.184   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
+node-c   Ready                      worker          10d   v1.34.4+k3s1   192.168.1.188   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
 bad1   Ready,SchedulingDisabled   worker          10d   v1.34.4+k3s1   192.168.1.199   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
 bad2   NotReady                   worker          10d   v1.34.4+k3s1   192.168.1.200   <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
 bad3   Ready                      worker          10d   v1.34.4+k3s1   127.0.0.1       <none>        Ubuntu 24.04   6.8.0   containerd://2.0.0
@@ -3626,7 +3630,7 @@ const cmdSingleDeploymentListJSON = `{
         "labels":{"app":"sw-blockvolume","sw-block.seaweedfs.com/volume":"pvc-live","sw-block.seaweedfs.com/replica":"r1"},
         "ownerReferences":[{"kind":"PersistentVolumeClaim","name":"app-live","uid":"uid-live"}]
       },
-      "spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"m02"},"containers":[{"name":"blockvolume","args":["--server-id=m02","--volume-id=pvc-live","--replica-id=r1","--data-addr=127.0.0.1:19101","--ctrl-addr=127.0.0.1:19102","--status-addr=127.0.0.1:23260","--iscsi-listen=127.0.0.1:3260","--iscsi-iqn=iqn.2026-05.io.seaweedfs:pvc-live"]}]}}},
+      "spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node-b"},"containers":[{"name":"blockvolume","args":["--server-id=node-b","--volume-id=pvc-live","--replica-id=r1","--data-addr=127.0.0.1:19101","--ctrl-addr=127.0.0.1:19102","--status-addr=127.0.0.1:23260","--iscsi-listen=127.0.0.1:3260","--iscsi-iqn=iqn.2026-05.io.seaweedfs:pvc-live"]}]}}},
       "status":{"replicas":1,"readyReplicas":1}
     }
   ]
@@ -3651,7 +3655,7 @@ func writeCmdObservationBundle(t *testing.T) string {
 				{
 					ReplicaID:              "r2",
 					ServerID:               "node-loss-r2",
-					NodeName:               "m02",
+					NodeName:               "node-b",
 					Observed:               true,
 					Protocol:               "iscsi",
 					FrontendAddress:        "192.168.1.184:3260",
@@ -3673,7 +3677,7 @@ func writeCmdObservationBundle(t *testing.T) string {
 				{
 					ReplicaID:              "r3",
 					ServerID:               "node-loss-r3",
-					NodeName:               "tp01",
+					NodeName:               "node-c",
 					Observed:               true,
 					Protocol:               "iscsi",
 					FrontendAddress:        "192.168.1.188:3260",
@@ -3701,7 +3705,7 @@ func writeCmdObservationBundle(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, "demo", ops.NodeLossRecoverySummaryArtifact), []byte(strings.Join([]string{
 		"result=promoted",
 		"ack_profile=sync-quorum",
-		"promoted=r2@m02",
+		"promoted=r2@node-b",
 		"before_frontend=192.168.1.181:3260",
 		"after_frontend=192.168.1.184:3260",
 		"reader_verified=true",
@@ -3727,7 +3731,7 @@ func writeCmdProductClusterBundle(t *testing.T) string {
 	cluster.ProductRevision = "product-cluster-rev"
 	cluster.Status = ops.ObservationStatusOK
 	cluster.Nodes = []ops.NodeEvidence{{
-		NodeName:      "m02",
+		NodeName:      "node-b",
 		InternalIP:    "192.168.1.184",
 		Schedulable:   true,
 		Ready:         true,
@@ -3744,11 +3748,11 @@ func writeCmdProductClusterBundle(t *testing.T) string {
 		ObservedReplicas:  3,
 		Status:            ops.ObservationStatusOK,
 		PrimaryReplica:    "r2",
-		PrimaryNode:       "m02",
+		PrimaryNode:       "node-b",
 		PublishTarget:     "192.168.1.184:3260",
 		Replicas: []ops.ReplicaEvidence{{
 			ReplicaID:      "r2",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "192.168.1.184:3260",
@@ -3792,7 +3796,7 @@ func writeCmdReturnedReplicaBundle(t *testing.T) string {
 		ReplicationFactor:     2,
 		Status:                ops.ObservationStatusRecovering,
 		PrimaryReplica:        "r2",
-		PrimaryNode:           "m02",
+		PrimaryNode:           "node-b",
 		PublishTarget:         "192.168.1.184:3260",
 		Epoch:                 2,
 		EndpointVersion:       1,
@@ -3800,7 +3804,7 @@ func writeCmdReturnedReplicaBundle(t *testing.T) string {
 		RequiredFrontierLSN:   4241,
 		Replicas: []ops.ReplicaEvidence{{
 			ReplicaID:            "r1",
-			KubernetesNode:       "m01",
+			KubernetesNode:       "node-a",
 			Observed:             true,
 			Role:                 "previous_primary",
 			ReplicationRole:      "replica_ready",
@@ -3814,7 +3818,7 @@ func writeCmdReturnedReplicaBundle(t *testing.T) string {
 			SupportBundlePath:    "returned-replica-summary.txt",
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Observed:             true,
 			Role:                 "primary",
 			Healthy:              true,
@@ -3852,7 +3856,7 @@ func writeCmdReturnedReplicaRebuildBundle(t *testing.T) string {
 		ReplicationFactor:     3,
 		Status:                ops.ObservationStatusRecovering,
 		PrimaryReplica:        "r2",
-		PrimaryNode:           "m02",
+		PrimaryNode:           "node-b",
 		PublishTarget:         "192.168.1.184:3260",
 		Epoch:                 3,
 		EndpointVersion:       7,
@@ -3860,7 +3864,7 @@ func writeCmdReturnedReplicaRebuildBundle(t *testing.T) string {
 		RequiredFrontierLSN:   4241,
 		Replicas: []ops.ReplicaEvidence{{
 			ReplicaID:            "r1",
-			KubernetesNode:       "m01",
+			KubernetesNode:       "node-a",
 			Observed:             true,
 			Role:                 "previous_primary",
 			ReplicationRole:      "replica_behind",
@@ -3874,7 +3878,7 @@ func writeCmdReturnedReplicaRebuildBundle(t *testing.T) string {
 			SupportBundlePath:    "returned-replica-rebuild-summary.txt",
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Observed:             true,
 			Role:                 "primary",
 			Healthy:              true,
@@ -4000,7 +4004,7 @@ func (cmdFakeClusterEvidenceServer) GetClusterStatus(context.Context, *control.G
 			ObservedReplicas:  3,
 			Status:            ops.ObservationStatusOK,
 			PrimaryReplica:    "r2",
-			PrimaryNode:       "m02",
+			PrimaryNode:       "node-b",
 			PublishTarget:     "192.168.1.184:3260",
 			Epoch:             2,
 			EndpointVersion:   1,
@@ -4010,7 +4014,7 @@ func (cmdFakeClusterEvidenceServer) GetClusterStatus(context.Context, *control.G
 			EventTime:       timestamppb.Now(),
 			VolumeId:        "v1",
 			ReplicaId:       "r2",
-			NodeName:        "m02",
+			NodeName:        "node-b",
 			EventType:       ops.EventTypeCSIReattachObserved,
 			Severity:        "info",
 			Message:         "CSI staged volume on node",

@@ -204,6 +204,7 @@ type fakeLifecycle struct {
 	control.UnimplementedLifecycleServiceServer
 	mu                sync.Mutex
 	held              bool
+	datedHorizon      bool
 	leaseAfterReserve bool
 	reserved, leased  bool
 	calls             []string
@@ -218,6 +219,9 @@ func (f *fakeLifecycle) record(name string) {
 func (f *fakeLifecycle) ReserveVolumeDeletion(_ context.Context, r *control.MarkVolumeDeletingRequest) (*control.MarkVolumeDeletingResponse, error) {
 	f.record("reserve")
 	if f.held {
+		if f.datedHorizon {
+			return nil, status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed")
+		}
 		return nil, status.Error(codes.FailedPrecondition, "volume has a live authority line")
 	}
 	f.reserved = true
@@ -230,6 +234,9 @@ func (f *fakeLifecycle) ReserveVolumeDeletion(_ context.Context, r *control.Mark
 func (f *fakeLifecycle) CheckVolumeNoLiveLease(context.Context, *control.MarkVolumeDeletingRequest) (*control.MarkVolumeDeletingResponse, error) {
 	f.record("check")
 	if !f.reserved || f.leased {
+		if f.datedHorizon {
+			return nil, status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed")
+		}
 		return nil, status.Error(codes.FailedPrecondition, "a line of the volume holds a live lease")
 	}
 	return &control.MarkVolumeDeletingResponse{Known: true}, nil
@@ -274,13 +281,33 @@ func TestOpsChunk_VolumeDeleteOnTheLayout(t *testing.T) {
 		return u.OwnChunks + u.ForeignChunks
 	}
 	held := &fakeLifecycle{held: true}
-	if code, out := del(held, tgt); code != chunkExitFailed || chunkErrorOut(t, out).Code != "not_admitted" || strings.Join(held.calls, ",") != "reserve" {
+	if code, out := del(held, tgt); code != 1 || chunkErrorOut(t, out).Code != "not_admitted" || chunkErrorOut(t, out).Retryable || strings.Join(held.calls, ",") != "reserve" {
 		t.Fatalf("delete of a held volume: %d %q calls %v", code, out, held.calls)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		before        bool
+		exit          int
+		retry         bool
+		calls, advice string
+	}{
+		{"Reserve live holder with dated horizon", true, 1, false, "reserve", "stop the volume first"},
+		{"committed reservation final dated barrier", false, 75, true, "reserve,check", "retry the same --request-id after 2026-12-03T13:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := &fakeLifecycle{held: tc.before, leaseAfterReserve: !tc.before, datedHorizon: true}
+			code, out := del(lc, tgt)
+			answer := chunkErrorOut(t, out)
+			if code != tc.exit || answer.Code != "not_admitted" || answer.Retryable != tc.retry || !strings.HasPrefix(answer.Message, tc.advice+": ") || strings.Join(lc.calls, ",") != tc.calls || objects(tgt) != 1 {
+				t.Fatalf("exit=%d answer=%+v calls=%v objects=%d", code, answer, lc.calls, objects(tgt))
+			}
+		})
 	}
 	// A grant racing the reservation: the master's check between the HEAD
 	// read and the update refuses, and nothing is deleted.
 	race := &fakeLifecycle{leaseAfterReserve: true}
-	if code, out := del(race, tgt); code != chunkExitFailed || chunkErrorOut(t, out).Code != "not_admitted" || strings.Join(race.calls, ",") != "reserve,check" || objects(tgt) != 1 {
+	if code, out := del(race, tgt); code != 1 || chunkErrorOut(t, out).Code != "not_admitted" || chunkErrorOut(t, out).Retryable || strings.Join(race.calls, ",") != "reserve,check" || objects(tgt) != 1 {
 		t.Fatalf("delete with a lease granted after the reservation: %d %q calls %v objects %d; want refused by the check, nothing deleted", code, out, race.calls, objects(tgt))
 	}
 	if h, _, _ := func() (layout.Head, bool, error) {

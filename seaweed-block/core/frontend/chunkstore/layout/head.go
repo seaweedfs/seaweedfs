@@ -736,6 +736,18 @@ func RunAbort(ctx context.Context, st HeadStore, me HolderID, session string, ca
 // changed it, written as cause. An absent HEAD is refused: no transition
 // creates one.
 func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t func(Head) (Head, bool, error)) (Head, error) {
+	// Optional process-local scheduling covers the entire one-shot proposal,
+	// including its HEAD read. Waiting only at CAS would stale its generation.
+	// This hook supplies no authority and never retries or refreshes a proposal.
+	if admission, ok := st.(interface {
+		BeginHeadPublication(context.Context) (func(), error)
+	}); ok {
+		done, err := admission.BeginHeadPublication(ctx)
+		if err != nil {
+			return Head{}, err
+		}
+		defer done()
+	}
 	h, found, err := st.ReadHead(ctx)
 	if err != nil {
 		return Head{}, err

@@ -9,7 +9,7 @@ then replacement app pod reads the same PVC.
 ## QA Result
 
 - Result: PASS.
-- Host: M02 or equivalent Linux Kubernetes lab node.
+- Host: node-b or equivalent Linux Kubernetes lab node.
 - Artifact:
   `[artifact-root]/20260505T231321Z-iscsi-p5-csi-node-restart`.
 - Final line:

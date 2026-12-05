@@ -27,6 +27,10 @@ message WorkspaceEmpty {}
 message WorkspaceLeaseFact {
   string volume_id = 1; string replica_id = 2; uint64 epoch = 3;
   int64 expires_at_ns = 4; int64 valid_for_ns = 5; bool revoking = 6;
+  // The cluster's format level when the master answered (a renewal carries
+  // it): a running holder adopts a higher level its binary reads, so a
+  // finalize reaches it within one renewal. Absent (an older master) is 0.
+  uint32 format_level = 7;
 }
 // The typed reason of a RenewWorkspaceLease refusal, carried as a gRPC status
 // detail (code and text unchanged). A refusal without it is OTHER. MOVED and
@@ -93,6 +97,15 @@ message WorkspaceStatus {
   WorkspaceLeaseFact lease = 1; WorkspaceRevocationAck revocation_ack = 2;
   repeated WorkspaceGrant moves = 3;
   repeated WorkspaceBinding bindings = 4;
+  // Read-only owner of the current authority line, resolved from its issued
+  // move or committed placement. A prepared binding never selects this owner.
+  // Absent when the master cannot prove the current holder.
+  WorkspaceIdentity current_holder = 5;
+  // Positive first-launch proof: no published line or workspace history.
+  // Missing on older masters, which cannot prove this exception.
+  bool never_published = 6;
+  // Owner proof is unavailable; lease/move/ACK/binding facts remain readable.
+  bool owner_unreadable = 7;
 }
 message WorkspaceBinding {
   string volume_id = 1; string server_id = 2;

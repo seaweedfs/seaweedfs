@@ -423,7 +423,7 @@ func (r *raceTarget) CreateDeletedHead(ctx context.Context, h Head, cause HeadWr
 // names HEAD (which stays, deleted), VOLUME or the directory is refused
 // before any object is deleted.
 func TestDeleteVolume_RemovesOnlyObjects(t *testing.T) {
-	for _, bad := range []string{HeadName, VolumeName, "", "pool/", "pool/../HEAD", "other/x"} {
+	for _, bad := range []string{HeadName, VolumeName, "", "pool/", "pool/../HEAD", "lists/", "lists/../HEAD", "other/x"} {
 		w := newDeleteWorld()
 		o := w.objects()
 		if err := DeleteVolume(context.Background(), w.t, &fakeMaster{}, idFor("t"), []HeadStore{w.src}, o, fixed(append(append([]string(nil), w.rels...), bad))); !errors.Is(err, ErrMalformed) || len(o.writes) != 0 {

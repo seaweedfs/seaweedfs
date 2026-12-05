@@ -180,7 +180,7 @@ func sameHostForcedRecovery(t *testing.T, pause time.Duration) {
 	if _, err := ws.AckWorkspaceRevoked(ctx, &control.WorkspaceRevocationAck{Identity: id, HeadGen: 10}); err != nil {
 		t.Fatal(err)
 	}
-	if bindings, ok, err := h.Lifecycle().WorkspaceBindings.Get("v"); err != nil || !ok || len(bindings) != 1 || !bindings[0].Retired {
-		t.Fatalf("successor ACK did not retire its same-host binding: %+v %v", bindings, err)
+	if bindings, ok, err := h.Lifecycle().WorkspaceBindings.Get("v"); err != nil || !ok || len(bindings) != 1 || bindings[0].Retired {
+		t.Fatalf("successor ACK retired its restart binding: %+v %v", bindings, err)
 	}
 }

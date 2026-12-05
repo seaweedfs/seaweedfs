@@ -4,24 +4,34 @@ import (
 	"context"
 	"fmt"
 
+	redsync "github.com/go-redsync/redsync/v4"
 	"github.com/redis/go-redis/v9"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const maxNameBatchSizeLimit = 1000000
 
-func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) error {
+// insertChild adds name to the list at key. A non-nil write runs under the
+// list's lock once the name is listed, so no removeChild of the name runs
+// between the two.
+func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, write func() error) (err error) {
 
 	// lock and unlock
 	mutex := redisStore.redsync.NewMutex(key + "lock")
 	if err := mutex.Lock(); err != nil {
 		return fmt.Errorf("lock %s: %v", key, err)
 	}
+	relist := false
 	defer func() {
-		mutex.Unlock()
+		if !relist {
+			mutex.Unlock()
+		} else if relistErr := unlockOrRelist(ctx, redisStore, mutex, key, name); err == nil {
+			err = relistErr
+		}
 	}()
 
-	client := redisStore.Client
+	client := redisStore.onMaster()
 	data, err := client.Get(ctx, key).Result()
 	if err != nil {
 		if err != redis.Nil {
@@ -31,32 +41,65 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 	store := newSkipListElementStore(key, client)
 	nameList := LoadItemList([]byte(data), key, client, store, maxNameBatchSizeLimit)
 
+	relist = true
 	if err := nameList.WriteName(name); err != nil {
 		glog.ErrorfCtx(ctx, "add %s %s: %v", key, name, err)
 		return err
 	}
 
-	if !nameList.HasChanges() {
-		return nil
+	if nameList.HasChanges() {
+		if err := client.Set(ctx, key, nameList.ToBytes(), 0).Err(); err != nil {
+			return err
+		}
 	}
 
-	if err := client.Set(ctx, key, nameList.ToBytes(), 0).Err(); err != nil {
-		return err
+	if write != nil {
+		return write()
 	}
-
 	return nil
 }
 
-func removeChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) error {
+// unlockOrRelist releases mutex after a change to name's listing or value, or a
+// check of its value, made under it. If the lock's lease ran out first, another
+// filer may have changed the list in between and dropped name, so name is
+// listed again: the next listing removes a name without a value, but nothing
+// lists a value whose name is missing.
+func unlockOrRelist(ctx context.Context, redisStore *UniversalRedis3Store, mutex *redsync.Mutex, key string, name string) error {
+	if held, err := mutex.Unlock(); held && err == nil {
+		return nil
+	}
+	return util.Retry("relist "+key+" "+name, func() error {
+		return insertChild(ctx, redisStore, key, name, nil)
+	})
+}
+
+// removeChild removes name from the list at key. A non-nil keep runs under the
+// list's lock, so no insertChild of the name runs during it, and a true from it
+// leaves the name in place.
+func removeChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, keep func() (bool, error)) (err error) {
 
 	// lock and unlock
 	mutex := redisStore.redsync.NewMutex(key + "lock")
 	if err := mutex.Lock(); err != nil {
 		return fmt.Errorf("lock %s: %v", key, err)
 	}
-	defer mutex.Unlock()
+	relist := false
+	defer func() {
+		if !relist {
+			mutex.Unlock()
+		} else if relistErr := unlockOrRelist(ctx, redisStore, mutex, key, name); err == nil {
+			err = relistErr
+		}
+	}()
 
-	client := redisStore.Client
+	if keep != nil {
+		if kept, err := keep(); err != nil || kept {
+			return err
+		}
+		relist = true
+	}
+
+	client := redisStore.onMaster()
 	data, err := client.Get(ctx, key).Result()
 	if err != nil {
 		if err != redis.Nil {
@@ -101,7 +144,7 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 	}
 	defer mutex.Unlock()
 
-	client := redisStore.Client
+	client := redisStore.onMaster()
 	data, err := client.Get(ctx, key).Result()
 	if err != nil {
 		if err != redis.Nil {
@@ -127,6 +170,19 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 
 	return nil
 
+}
+
+func hasChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) (bool, error) {
+	client := redisStore.Client
+	data, err := client.Get(ctx, key).Result()
+	if err != nil {
+		if err != redis.Nil {
+			return false, fmt.Errorf("read %s: %v", key, err)
+		}
+	}
+	store := newSkipListElementStore(key, client)
+	nameList := LoadItemList([]byte(data), key, client, store, maxNameBatchSizeLimit)
+	return nameList.ContainsName(name)
 }
 
 func listChildren(ctx context.Context, redisStore *UniversalRedis3Store, key string, startFileName string, eachFn func(name string) bool) error {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
@@ -25,7 +26,7 @@ func (s *services) workspaceVolume(volume string) error {
 	}
 	r, ok := s.host.lifecycle.Volumes.GetVolume(volume)
 	if !ok || r.Spec.ReplicationFactor != 1 {
-		return status.Error(codes.FailedPrecondition, "workspace move requires an existing RF1 volume")
+		return status.Error(codes.FailedPrecondition, ops.WorkspaceVolumeAbsent)
 	}
 	// Deletion first: a deleted name's CreateVolume is refused, so it must
 	// never be told to retry it.
@@ -53,7 +54,7 @@ func (s *services) workspaceVolumeForRenewal(volume string) error {
 	}
 	r, ok := s.host.lifecycle.Volumes.GetVolumeSnapshot(volume)
 	if !ok || r.Spec.ReplicationFactor != 1 {
-		return status.Error(codes.FailedPrecondition, "workspace move requires an existing RF1 volume")
+		return status.Error(codes.FailedPrecondition, ops.WorkspaceVolumeAbsent)
 	}
 	if s.host.lifecycle.Deletions.ReservedSnapshot(volume) {
 		if s.host.lifecycle.Deletions.CommittedSnapshot(volume) {
@@ -133,7 +134,9 @@ func workspaceError(err error) error {
 
 func leaseFact(p *authority.Publisher, volume string, l authority.WorkspaceLease) *control.WorkspaceLeaseFact {
 	// The client anchors this duration to its request START, not response arrival.
-	return &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: l.ReplicaID, Epoch: l.Epoch, ExpiresAtNs: l.ExpiresAtNS, ValidForNs: int64(p.WorkspaceLeaseValidity(l)), Revoking: l.Revoking}
+	// The cluster's format level rides along: a running holder adopts a higher
+	// level its binary reads at its next renewal (FormatGate: AdoptOnRenewal).
+	return &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: l.ReplicaID, Epoch: l.Epoch, ExpiresAtNs: l.ExpiresAtNS, ValidForNs: int64(p.WorkspaceLeaseValidity(l)), Revoking: l.Revoking, FormatLevel: p.FormatLevel()}
 }
 
 // holderMatches implements INV-AUTH-HOLDER-IDENTITY-001 for both holder RPCs.
@@ -461,7 +464,7 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 	case !replay && s.host.colocatedTargetRefused(target.ServerID):
 		refusal.text = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
 	case !replay && s.host.placementTooOld(target.ServerID) != "":
-		// Only a known-old report refuses a move target (r2.875); the
+		// Only a known-old report refuses a move target; the
 		// target's line is granted only after its own report.
 		refusal = moveRefusal{"move target " + s.host.placementTooOld(target.ServerID), s.host.formatTooOldReason(target.ServerID)}
 	case !matched:
@@ -507,6 +510,12 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 		return nil, err
 	}
 	out := &control.WorkspaceStatus{}
+	line, hasLine := s.host.Publisher().PublishedAuthorityLine(q.GetVolumeId())
+	if hasLine {
+		if owner := s.host.workspaceLineOwner(line, q.GetVolumeId(), line.ReplicaID, line.Epoch); owner != "" {
+			out.CurrentHolder = &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: line.ReplicaID, Epoch: line.Epoch, ServerId: owner}
+		}
+	}
 	bindings, _, err := s.host.lifecycle.WorkspaceBindings.Get(q.GetVolumeId())
 	if err != nil {
 		return nil, workspaceError(err)
@@ -516,18 +525,38 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 	}
 	state := s.host.Publisher().WorkspaceState(q.GetVolumeId())
 	if state == nil {
-		return out, nil
+		out.NeverPublished = !hasLine
+		return readableWorkspaceStatus(out)
 	}
 	if lease, ok := s.host.Publisher().WorkspaceLeaseReply(q.GetVolumeId()); ok {
 		out.Lease = leaseFact(s.host.Publisher(), q.GetVolumeId(), lease) // granted expiry, not the durable horizon
 	}
 	if state.Ack != nil {
-		out.RevocationAck = &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: state.Ack.ReplicaID, Epoch: state.Ack.Epoch}, HeadGen: state.Ack.HeadGen}
+		out.RevocationAck = RevocationAckFact(q.GetVolumeId(), state.Ack)
 	}
 	for _, r := range state.Moves {
 		out.Moves = append(out.Moves, s.grantWithLostRange(r))
 	}
+	out.NeverPublished = !hasLine && state.Lease == nil && state.Ack == nil && len(state.Moves) == 0
+	return readableWorkspaceStatus(out)
+}
+
+// An unreadable owner is a positive observation; do not hide the remaining
+// status facts used by repair and read-only clients.
+func readableWorkspaceStatus(out *control.WorkspaceStatus) (*control.WorkspaceStatus, error) {
+	out.OwnerUnreadable = out.GetCurrentHolder() == nil && !out.GetNeverPublished()
 	return out, nil
+}
+
+// RevocationAckFact is the recorded clean release as QueryWorkspace answers
+// it: the holder's identity at its epoch, including its server (the ACK was
+// accepted only from that server: Holder is "<server>/<replica>").
+func RevocationAckFact(volume string, a *authority.WorkspaceRevokeAck) *control.WorkspaceRevocationAck {
+	server, ok := strings.CutSuffix(a.Holder, "/"+a.ReplicaID)
+	if !ok {
+		server = "" // not this replica's holder form: no server is claimed
+	}
+	return &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: volume, ReplicaId: a.ReplicaID, Epoch: a.Epoch, ServerId: server}, HeadGen: a.HeadGen}
 }
 
 // QueryWorkspaceLostRange returns the stored lost ranges of the volume's

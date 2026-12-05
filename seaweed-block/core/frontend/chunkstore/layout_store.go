@@ -30,11 +30,12 @@ var ErrLegacyStore = errors.New("chunkstore: legacy store format; recreate the v
 // Objects carry their immutable bytes as file chunks; metadata updates preserve
 // those chunks, and deletion delegates their reclamation to the filer.
 type LayoutStore struct {
-	headWrites *headWriteCounters
-	f          Filer
-	b          Blobs
-	root       string
-	id         layout.VolumeID
+	publicationAdmission *cleanAdmission // only catalog publishing-step views
+	headWrites           *headWriteCounters
+	f                    Filer
+	b                    Blobs
+	root                 string
+	id                   layout.VolumeID
 }
 
 func NewLayoutStore(f Filer, b Blobs, root string, id layout.VolumeID) (*LayoutStore, error) {

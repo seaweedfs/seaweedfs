@@ -169,7 +169,7 @@ authority, placement, and replica readiness.
 ### P6-E: Mounted Failover
 
 - Status:
-  - QA green on M02 at `d1025f1`.
+  - QA green on node-b at `d1025f1`.
 - Start a mounted workload through the multipath device.
 - Kill or close the active primary path.
 - Drive authority movement to the replica path.

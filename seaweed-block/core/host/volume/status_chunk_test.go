@@ -1,9 +1,12 @@
 package volume
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -36,14 +39,37 @@ func TestStatusServer_StatusChunkUsage(t *testing.T) {
 }
 
 // The snapshot route carries the retention class through.
+// classOperationControl records the request a snapshot operation is
+// admitted with.
+type classOperationControl struct {
+	*fakeChunkControl
+	got ChunkSnapshotRequest
+}
+
+func (c *classOperationControl) startSnapshotOperation(_ context.Context, _ string, req ChunkSnapshotRequest) (chunkstore.SnapshotOperation, error) {
+	c.got = req
+	return chunkstore.SnapshotOperation{ID: req.RequestID, Verb: "create", State: "accepted"}, nil
+}
+
+func (c *classOperationControl) readSnapshotOperation(context.Context, string, string, string, string, ...string) (chunkstore.SnapshotOperation, error) {
+	return chunkstore.SnapshotOperation{}, errors.New("not read in this test")
+}
+
+func (c *classOperationControl) closeSnapshotOperations(context.Context) error { return nil }
+
 func TestStatusServer_ChunkSnapshotCarriesClass(t *testing.T) {
-	fake := &fakeChunkControl{snap: chunkstore.SnapshotInfo{VolumeID: "v1", Name: "s1"}}
-	s := chunkServer(t, fake, true)
-	if w := serve(t, s, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"s1","requestID":"r","class":"pinned"}`, ""); w.Code != http.StatusOK {
+	ctl := &classOperationControl{fakeChunkControl: &fakeChunkControl{}}
+	s := chunkServer(t, ctl, true)
+	req := httptest.NewRequest(http.MethodPost, "/chunk/snapshot", strings.NewReader(`{"volumeID":"v1","name":"s1","requestID":"r","class":"pinned"}`))
+	req.RemoteAddr = "127.0.0.1:5555"
+	req.Header.Set("Prefer", "respond-async")
+	w := httptest.NewRecorder()
+	s.chunkMux().ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
 		t.Fatalf("snapshot: %d %s", w.Code, w.Body)
 	}
-	if fake.lastSnap.Class != layout.ClassPinned {
-		t.Fatalf("class not passed through: %+v", fake.lastSnap)
+	if ctl.got.Class != layout.ClassPinned || ctl.got.Name != "s1" || ctl.got.RequestID != "r" {
+		t.Fatalf("class not passed through: %+v", ctl.got)
 	}
 }
 

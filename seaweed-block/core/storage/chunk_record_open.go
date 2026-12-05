@@ -55,7 +55,7 @@ func (l *chunkLayerImpl) openChunkRecordV11() (*chunkRecordShadow, error) {
 		seed := &upgradeSeed{proof: l.cfg.CleanStop, head: l.head, ref: l.headRef, zero: l.zeroChunkSum()}
 		err = upgradeChunkRecordSeeded(l.ctx, s, epoch, seed, l.attachProgress.add)
 	}
-	// A store this start created is born v1.1 (r2.882): there is nothing to
+	// A store this start created is born v1.1: there is nothing to
 	// compare (every chunk known-zero or absent), so its compare record is
 	// written as done and the upgrade pass never runs for it, on this start
 	// or a later one. A crash before this write leaves the upgrade's first

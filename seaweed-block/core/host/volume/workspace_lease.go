@@ -63,6 +63,9 @@ type WorkspaceLeaseGuard struct {
 	// observe, when set, receives every renewal's start and result (the
 	// host's master wait). Set before Run; never called with mu held.
 	observe func(time.Time, error)
+	// adoptLevel, when set, receives the cluster format level each successful
+	// renewal carries (the host raises its own level with it, never lowers).
+	adoptLevel func(uint32)
 }
 
 // stopPendingPoll caps Run's sleep after a completed renewal while a stop is
@@ -338,6 +341,9 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 	if closed {
 		g.logFence()
 		return g.drain(ctx, reply.Revoking)
+	}
+	if g.adoptLevel != nil {
+		g.adoptLevel(reply.GetFormatLevel())
 	}
 	return nil
 }

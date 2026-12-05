@@ -2,6 +2,7 @@ package volume
 
 import (
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 
@@ -112,6 +113,36 @@ func (h *Host) AckProfileRefusal() string {
 // FormatLevel is the format level of the latest self assignment (0 when
 // none, or when its master sends none).
 func (h *Host) FormatLevel() uint32 { return h.formatLevel.Load() }
+
+// adoptFormatLevel raises the host's format level to the one a lease renewal
+// carries, when that is higher and this binary reads it (FormatGate:
+// AdoptOnRenewal, EffNotAboveLevel). A finalize then reaches a running holder
+// within one renewal: its HEAD writes, snapshot operations and /status
+// FormatLevel follow, with no restart.
+func (h *Host) adoptFormatLevel(level uint32) {
+	if level > ReadsFormatLevel {
+		return // the grant gate keeps this from happening; never run above what this binary reads
+	}
+	if from, raised := h.raiseFormatLevel(level); raised {
+		log.Printf("format level: adopted level %d at a lease renewal (was %d); no restart needed", level, from)
+	}
+}
+
+// raiseFormatLevel sets the host's format level to level when that is higher,
+// never lowering it (the cluster level never falls after a finalize): a
+// renewal and an assignment fact both raise it, and neither can undo the
+// other, in either order. It reports the level it raised from.
+func (h *Host) raiseFormatLevel(level uint32) (from uint32, raised bool) {
+	for {
+		cur := h.formatLevel.Load()
+		if level <= cur {
+			return cur, false
+		}
+		if h.formatLevel.CompareAndSwap(cur, level) {
+			return cur, true
+		}
+	}
+}
 
 func canonicalAckProfile(p string) string {
 	return strings.ToLower(strings.ReplaceAll(p, "-", "_"))

@@ -141,7 +141,7 @@ func TestSpaceMeasurementControls(t *testing.T) {
 	}
 }
 
-// The SPACE baseline (V4-B PR 4's red, r2.736/r2.777): the holder's heap per
+// The SPACE baseline (V4-B PR 4's red): the holder's heap per
 // chunk for a 1 TiB volume's chunk count (262,144; one-block chunks, which
 // TestSpaceMeasurementControls shows stand for 4 MiB ones), every chunk
 // named by HEAD with canonical keys owned by the layer, after GC once the

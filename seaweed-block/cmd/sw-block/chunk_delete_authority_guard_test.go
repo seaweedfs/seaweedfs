@@ -17,7 +17,10 @@ func TestChunkVolumeDeleteAuthorityRPCSites(t *testing.T) {
 		// resolveVolumeID reads the name binding; restoreCreateRPC makes the
 		// restore's one master CreateVolume call (TestOpsChunkRestoreUsesOnlyMasterCreate).
 		{"chunk_b.go", map[string]int{"DialMasterFromEnv": 2}},
-		{"../../core/host/master/volume_delete_authority.go", map[string]int{"VolumeDeleteAuthority": 2, "Reserve": 1, "NoLiveLease": 1}},
+		// reserveLocked has exactly two entry points: the public Reserve
+		// wrapper and the RPC's already-locked call. The RPC must not call
+		// Reserve as well (which would take workspaceMu twice).
+		{"../../core/host/master/volume_delete_authority.go", map[string]int{"VolumeDeleteAuthority": 2, "reserveLocked": 2, "NoLiveLease": 1}},
 	} {
 		f, err := parser.ParseFile(token.NewFileSet(), tc.file, nil, 0)
 		if err != nil {
@@ -34,7 +37,7 @@ func TestChunkVolumeDeleteAuthorityRPCSites(t *testing.T) {
 				return true
 			}
 			switch sel.Sel.Name {
-			case "Dial", "DialMasterFromEnv", "ReserveVolumeDeletion", "CheckVolumeNoLiveLease", "MarkVolumeDeleting", "AbortVolumeDeleting", "CommitVolumeDeleting", "VolumeDeleteAuthority", "Reserve", "NoLiveLease":
+			case "Dial", "DialMasterFromEnv", "ReserveVolumeDeletion", "CheckVolumeNoLiveLease", "MarkVolumeDeleting", "AbortVolumeDeleting", "CommitVolumeDeleting", "VolumeDeleteAuthority", "Reserve", "reserveLocked", "NoLiveLease":
 				got[sel.Sel.Name]++
 			}
 			return true

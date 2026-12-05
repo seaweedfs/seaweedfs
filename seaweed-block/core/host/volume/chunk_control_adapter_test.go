@@ -226,7 +226,7 @@ func TestChunkControl_NamedSnapshotUsesUrgentFallback(t *testing.T) {
 	if _, err = ctl.Cut(context.Background(), "v1", 0); !errors.Is(err, hostlimit.ErrBusy) {
 		t.Fatalf("ordinary cut bypassed missing pool: %v", err)
 	}
-	info, err := ctl.Snapshot(context.Background(), "v1", ChunkSnapshotRequest{Name: "named", RequestID: "named-r1"})
+	info, err := snapshotNow(ctl, context.Background(), "v1", ChunkSnapshotRequest{Name: "named", RequestID: "named-r1"})
 	if err != nil || info.Name != "named" {
 		t.Fatalf("named seal did not use urgent fallback: %+v %v", info, err)
 	}

@@ -26,9 +26,9 @@ import (
 // commit checks another proposal.
 func TestEveryHeadCommitIsCheckedFirst(t *testing.T) {
 	sites := map[string]string{
-		"captureLocked":  "the cut's commit",
-		"SettleDetach":   "the cancellation of an unresolved detach",
-		"resolvePending": "the re-proposal of an unresolved cut",
+		"captureInvocationLocked":    "the cut's commit",
+		"SettleDetach":               "the cancellation of an unresolved detach",
+		"resolvePendingWithProgress": "the re-proposal of an unresolved cut",
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

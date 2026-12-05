@@ -74,7 +74,7 @@ func TestANewClusterStartsAtTheCurrentFormatLevel(t *testing.T) {
 // placement) and shows as awaiting report; it is not granted until its own
 // report: the publication of its line is refused and its publish never runs;
 // after its first heartbeat (reads level 1) the line is published and the
-// condition is gone (r2.875).
+// condition is gone.
 func TestANewClusterPlacesAnUnreportedNodeAndGrantsAfterItsReport(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
 	if r.m.formatLevel() != 1 {
@@ -206,7 +206,7 @@ func TestTheGrantReadsTheHoldersOwnReportNotASiblings(t *testing.T) {
 // On a new cluster an idle unreported host is info: the cluster stays ok. A
 // host that holds a placed volume waiting for its grant past the startup
 // window is a warning: the nodes degrade the cluster and the condition names
-// the volume and its wait (r2.877). Before the window it is still info.
+// the volume and its wait. Before the window it is still info.
 func TestAnIdleUnreportedHostLeavesTheClusterOKALateGrantDegradesIt(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
 	if _, err := r.m.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-b", DataAddr: "127.0.0.1:19321", CtrlAddr: "127.0.0.1:19322"}); err != nil {

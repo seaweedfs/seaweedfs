@@ -2,6 +2,7 @@ package durable
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,8 @@ type MaintenanceStatus struct {
 
 // MaintenancePassStatus describes the last completed or failed pass.
 type MaintenancePassStatus struct {
+	Processed       int64                           `json:"processed"`            // strict completed-work cursor advances in this pass
+	ErrorCode       string                          `json:"errorCode,omitempty"`  // no_progress when the inactivity window ends
 	SkipReason      layout.ListRetirementSkipReason `json:"skipReason,omitempty"` // conservative list-page retirement skip; never changes serving or the pass outcome
 	AtNs            int64                           `json:"atNs"`                 // unix ns when the pass ended
 	Planned         int64                           `json:"planned"`              // all objects considered for removal
@@ -52,6 +55,7 @@ func ReportMaintenance(ctx context.Context, result MaintenancePassStatus) {
 	}
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
+	result.Processed = slot.result.Processed
 	slot.result = result
 }
 func (m *maintenanceSlot) begin() {
@@ -66,6 +70,9 @@ func (m *maintenanceSlot) end(err error) {
 	m.result.AtNs = time.Now().UnixNano()
 	if err != nil {
 		m.result.Error = err.Error()
+		if errors.Is(err, ErrMaintenanceNoProgress) {
+			m.result.ErrorCode = "no_progress"
+		}
 	} else {
 		m.s.PassesOK++
 	}

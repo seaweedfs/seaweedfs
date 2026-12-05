@@ -10,6 +10,11 @@ import (
 // reports whether HEAD still names work, only when err is nil. The driver does
 // not claim a holder, infer a target from a receipt, or enumerate the namespace.
 func (c *BCatalog) CleanSnapshotDeletePage(ctx context.Context, v VolumeRef) (pending bool, err error) {
+	done, err := c.acquirePublishers(ctx, v)
+	if err != nil {
+		return false, err
+	}
+	defer done()
 	s, r, err := c.open(v)
 	if err != nil {
 		return false, err

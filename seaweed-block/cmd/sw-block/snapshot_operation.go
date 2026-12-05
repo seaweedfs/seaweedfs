@@ -30,8 +30,8 @@ type snapshotCLIAdmission struct {
 
 // The admission retry uses the existing request loop and the same body. Once
 // admitted, observation only GETs the returned handle; interrupt ends the
-// observer, never the server operation. Old synchronous servers still relay
-// their final 200 answer through the existing loop.
+// observer, never the server operation. A synchronous answer (a holder
+// older than this release) is an unknown outcome.
 func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]any, noWait bool, stdout, stderr io.Writer) int {
 	var a snapshotCLIAdmission
 	code := chunkPostLoop("snapshot", addr, "/chunk/snapshot", timeout, body, stdout, stderr, &a)
@@ -40,6 +40,15 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 	}
 	if noWait {
 		if err := writeAll(stdout, a.Raw); err != nil {
+			return chunkExitFailed
+		}
+		return 0
+	}
+	if a.Answer.State == "succeeded" {
+		if len(a.Answer.Result) == 0 || !json.Valid(a.Answer.Result) {
+			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation has no result", false)
+		}
+		if err := writeAll(stdout, a.Answer.Result); err != nil {
 			return chunkExitFailed
 		}
 		return 0

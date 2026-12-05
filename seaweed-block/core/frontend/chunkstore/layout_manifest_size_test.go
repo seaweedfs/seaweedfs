@@ -208,3 +208,31 @@ func TestALevelZeroCommitCannotRaiseHeadToVersionOne(t *testing.T) {
 		t.Fatalf("HEAD after the refused commit: version %d %v, want 0", h.Version, err)
 	}
 }
+
+// A holder that adopted the finalized level at a lease renewal writes at it:
+// the remote's HEAD writes run at the higher of the attach's level and the
+// holder's live one. Attached at level 0, the commit that raises HEAD to
+// version 1 is refused; once the holder's level reads 1, the same commit
+// writes version 1, with no new attach. (A remote that kept its attach-time
+// level refused it until a restart.)
+func TestAHeadWriteFollowsTheHoldersLiveFormatLevel(t *testing.T) {
+	ctx, _, r, h1 := threeShardVolume(t)
+	r.SetHeadFormat(true, 0)
+	var level uint8 // the holder's live level, 0 until its renewal carries 1
+	r.SetFormatLevelSource(func() uint8 { return level })
+	ref := putChunk(t, ctx, r, layout.ShardSize+9, "second")
+	changes := map[uint64]*storage.ChunkRef{layout.ShardSize + 9: &ref}
+	exp := storage.ChunkHeadVersion{Gen: h1.Gen, Epoch: 1}
+	next := storage.ChunkHead{Epoch: 1, RemoteLSN: 2}
+	if _, err := r.CASHeadDelta(ctx, exp, next, changes); !errors.Is(err, layout.ErrFormatLevelBelowHeadVersion) {
+		t.Fatalf("before the holder adopted level 1: %v, want format_level_below_head_version", err)
+	}
+	level = 1 // the finalize reached the holder at a renewal
+	if _, err := r.CASHeadDelta(ctx, exp, next, changes); err != nil {
+		t.Fatalf("after the holder adopted level 1: %v, want the commit to write", err)
+	}
+	h, _, err := r.st.ReadHead(ctx)
+	if err != nil || h.Version != layout.HeadVersion1 {
+		t.Fatalf("HEAD after the commit at the adopted level: version %d %v, want 1", h.Version, err)
+	}
+}

@@ -123,7 +123,7 @@ side payloads and preservation of other-prefix files/directories.
 ## Backend proxy result
 
 The source-identical `BenchmarkCutCOWProxy` was run parent/candidate interleaved
-three times, each row with three cuts, on tp04 (i7-13700, Go reports GOMAXPROCS
+three times, each row with three cuts, on a lab host (i7-13700, Go reports GOMAXPROCS
 24; actual work stays under the runner's quota). Parent is main d0e3895a plus
 only the benchmark, ref 3faecbd4. Candidate timing head is ee6c6f3b. Staging is
 disabled, copy/upload concurrency is 8, chunks are 4 MiB and each released

@@ -65,17 +65,19 @@ func refuseUnlessSingleFiler(name string, f chunkstore.Filer, timeout time.Durat
 // too (a caller's whole-pass deadline or cancellation); a refusal names the
 // parent's cancellation cause.
 func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, chunkstore.ErrSingleFilerWindowExpired)
 	defer cancel()
 	err := checkSingleFiler(ctx, f)
-	if err != nil && parent.Err() != nil {
+	if err != nil && !errors.Is(err, chunkstore.ErrSingleFilerWindowExpired) && parent.Err() != nil {
 		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
-			err = fmt.Errorf("%w (%v)", err, c)
+			err = fmt.Errorf("%w (%w)", err, c)
 		}
 	}
 	switch {
 	case err == nil:
 		return -1
+	case chunkCanceled(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) || chunkTransportFailure(err):
+		return chunkResult(name, nil, err, stdout, stderr)
 	case errors.Is(err, chunkstore.ErrNotSingleFiler):
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	default:
@@ -200,6 +202,11 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		a.Accepted = true
 		return 0
 	}
+	if resp.StatusCode == http.StatusOK && len(admission) == 1 && admission[0] != nil {
+		// A holder without snapshot operations predates this release: the
+		// asynchronous operation replaced its synchronous answer.
+		return chunkFail(name, stdout, stderr, chunkExitUnknown, "outcome_unknown", "the holder answered without a snapshot operation; upgrade it to this release, then repeat the command", false)
+	}
 	if resp.StatusCode == http.StatusOK {
 		if err := writeAll(stdout, out); err != nil {
 			fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
@@ -212,31 +219,41 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))), false)
 	}
 	// The route's error body is already the CLI's error body: relay it.
-	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, e.Message)
+	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, chunkErrorAdvice(e.Code, e.Retryable, e.Message))
 	if err := writeAll(stdout, out); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk %s: write the error: %v\n", name, err)
+		return chunkExitFailed
 	}
-	return chunkExitFailed
+	return chunkErrorExit(chunkExitFailed, e.Code, e.Retryable)
 }
 
 func chunkCut(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("cut", stderr)
 	var (
-		volumeID, statusAddr string
-		minLSN               uint64
-		timeout              time.Duration
+		volumeID, statusAddr, deadlineText string
+		minLSN                             uint64
+		timeout                            time.Duration
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
 	fs.Uint64Var(&minLSN, "min-lsn", 0, "fail unless the cut reaches this LSN")
-	fs.DurationVar(&timeout, "timeout", 60*time.Second, chunkTimeoutHelp)
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "no-progress window for this cut; answered polls alone do not renew it")
+	fs.StringVar(&deadlineText, "deadline", "", "optional absolute RFC3339 deadline")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("cut", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
-	return chunkPostLoop("cut", statusAddr, "/chunk/cut", timeout, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
+	var deadline time.Time
+	if deadlineText != "" {
+		var err error
+		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
+		if err != nil || deadline.IsZero() || !time.Unix(0, deadline.UnixNano()).Equal(deadline) {
+			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
+		}
+	}
+	return chunkObserveCut(statusAddr, timeout, deadline, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
 }
 
 func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
@@ -264,8 +281,11 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
-	if volumeID == "" || statusAddr == "" || name == "" {
-		return chunkFail("snapshot", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume, --status-addr and --name are required", false)
+	if volumeID == "" || statusAddr == "" {
+		return chunkFail("snapshot", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
+	}
+	if err := chunkstore.ValidateNewSnapshotName(name); err != nil {
+		return chunkFail("snapshot", stdout, stderr, ops.VolumeStatusExitInvalid, chunkstore.CodeInvalidName, err.Error(), false)
 	}
 	if pin {
 		if class != "" && class != layout.ClassPinned {
@@ -294,10 +314,10 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("detach", stderr)
 	var (
-		volumeID, statusAddr           string
-		timeout                        time.Duration
-		plain, frozen, allowOverBudget bool
-		freezeStartedAtNs              int64
+		volumeID, statusAddr, deadlineText string
+		timeout                            time.Duration
+		plain, frozen, allowOverBudget     bool
+		freezeStartedAtNs                  int64
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
@@ -306,8 +326,17 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&frozen, "frozen", false, "not supported in this release: the server refuses a frozen detach (frozen_detach_unsupported)")
 	fs.Int64Var(&freezeStartedAtNs, "freeze-started-at-ns", 0, "not supported in this release; only valid with --frozen")
 	fs.BoolVar(&allowOverBudget, "allow-over-budget", false, "not supported in this release; only valid with --frozen")
+	fs.StringVar(&deadlineText, "deadline", "", "with --plain: optional absolute RFC3339 deadline, the only total bound on the observed detach")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
+	}
+	var deadline time.Time
+	if deadlineText != "" {
+		var err error
+		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
+		if err != nil || deadline.IsZero() || !time.Unix(0, deadline.UnixNano()).Equal(deadline) || !plain {
+			return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--deadline needs --plain and a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
+		}
 	}
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
@@ -323,7 +352,7 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	body := map[string]any{"volumeID": volumeID}
 	if plain {
 		body["plain"] = true
-		return chunkPlainDetachPost(statusAddr, volumeID, timeout, body, stdout, stderr)
+		return chunkPlainDetachPost(statusAddr, volumeID, timeout, deadline, body, stdout, stderr)
 	}
 	if frozen {
 		body["frozen"] = true
@@ -341,11 +370,21 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 		var ce *chunkstore.CatalogError
 		switch {
 		case errors.As(err, &ce):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
+			exit := chunkExitFailed
+			if name == "volume-delete" && ce.Code == "not_admitted" && ce.Retryable {
+				exit = 75 // temporary admission refusal; retry the same request ID
+			}
+			return chunkFail(name, stdout, stderr, exit, ce.Code, ce.Detail(), ce.Retryable)
+		case chunkCanceled(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
 		case errors.Is(err, context.DeadlineExceeded):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
+		case chunkTransportFailure(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
+		case errors.Is(err, errVerifyStalled):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
 		case layoutCode(err) != "":
-			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrQueueFull))
+			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrBusy))
 		default:
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
 		}
@@ -365,6 +404,7 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 // CLI-side error codes, the same as the routes' (B9 §2.2 and the rulings
 // of 2026-11-15).
 const (
+	codeCanceledCLI    = "canceled"
 	codeBadRequestCLI  = "bad_request"
 	codeInternalCLI    = "internal"
 	codeUnavailableCLI = "remote_unavailable"
@@ -380,6 +420,8 @@ type chunkErrBody struct {
 // {code,message,retryable} on stdout, as the routes answer it, a log line on
 // stderr, and the exit code. The message does not repeat the code.
 func chunkFail(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool) int {
+	exit = chunkErrorExit(exit, code, retryable)
+	message = chunkErrorAdvice(code, retryable, message)
 	prefix := "sw-block ops chunk"
 	if name != "" {
 		prefix += " " + name
@@ -402,4 +444,18 @@ func writeAll(w io.Writer, p []byte) error {
 		err = io.ErrShortWrite
 	}
 	return err
+}
+
+// CLI temporary remote failures use EX_TEMPFAIL consistently across commands.
+func chunkErrorExit(exit int, code string, retryable bool) int {
+	if code == codeUnavailableCLI && retryable {
+		return 75
+	}
+	return exit
+}
+func chunkErrorAdvice(code string, retryable bool, message string) string {
+	if code == codeUnavailableCLI && retryable {
+		return message + "; retry the same operation when the remote is reachable"
+	}
+	return message
 }

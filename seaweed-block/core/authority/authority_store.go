@@ -37,7 +37,9 @@ import (
 //
 // The authority line never expires by wall-clock judgment. Optional Workspace
 // lease time gates serving and forced moves; it never erases the last authored
-// line. Only Publisher can mint its replacement.
+// line. Only Publisher can mint its replacement. A permanent deletion
+// reservation permits Publisher to retire the record after a fresh, post-lease
+// deleted/absent HEAD proof; that reservation continues to forbid all reuse.
 type DurableRecord struct {
 	// EnvelopeVersion is the envelope version the store writes the record
 	// in (0: storeEnvelopeVersion). Not part of the body or its checksum: a

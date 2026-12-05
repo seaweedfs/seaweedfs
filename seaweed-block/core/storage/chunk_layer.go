@@ -132,7 +132,7 @@ type chunkLayerImpl struct {
 	cowTransitions int
 	cowClosed      bool
 
-	capMu sync.Mutex // serializes Capture, Evict, Begin/EndBaseInstall
+	capMu captureMutex // serializes Capture, Evict, Begin/EndBaseInstall
 
 	presMu sync.Mutex // serializes a whole presence save: snapshot, fsync, replace, version
 
@@ -148,10 +148,13 @@ type chunkLayerImpl struct {
 	head       chunkHead
 	// refs is the ref table of head on the v1.1 format (nil on v1.0): headRef
 	// reads it; setHeadLocked and setHeadChangedLocked keep it head's.
-	refs     *refTable
-	pending  *chunkHead // a proposal whose CAS outcome is unresolved
-	fenced   bool
-	detached *chunkCutResult // set by a successful Detach
+	refs    *refTable
+	pending *chunkHead // a proposal whose CAS outcome is unresolved
+	// pendingInvocation tags the call that made the unresolved proposal.
+	// It is process-local and cannot make an inherited result this call's.
+	pendingInvocation *cutInvocation
+	fenced            bool
+	detached          *chunkCutResult // set by a successful Detach
 	// pendingDetach says the unresolved proposal in pending is a Detach;
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
@@ -247,6 +250,7 @@ type chunkLayerImpl struct {
 	testAfterStageReadHook       func(idx uint64)       // after a staging read, before its result is kept
 	testAfterBarrierSyncHook     func(h uint64)         // under the capture barrier, right after Sync fixed H
 	testBeforeBarrierLockHook    func()                 // right before the capture barrier's Lock request
+	testBarrierUnlockHook        func()                 // in the release span, right before the barrier's Unlock (a stand-in for its wake work)
 	testBeforeRecordMarksHook    func()                 // after a cut's compare, before it records its marks
 	testAfterCompareHook         func(idx uint64)       // after a captured chunk is compared (and marked if equal)
 	syncDirFn                    func(dir string) error // directory fsync after a rename; syncDir in production
@@ -1346,7 +1350,7 @@ func (l *chunkLayerImpl) register() (done func(), err error) {
 	return l.wg.Done, nil
 }
 
-func (l *chunkLayerImpl) admit() (err error) {
+func (l *chunkLayerImpl) admit(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			l.abortCOW(err)
@@ -1369,7 +1373,7 @@ func (l *chunkLayerImpl) admit() (err error) {
 		return fmt.Errorf("%w: %w", errChunkCaptureRefused, errChunkBaseInstalling)
 	}
 	if gate := l.cfg.CaptureAllowed; gate != nil {
-		if err := gate(); err != nil {
+		if err := gate(ctx); err != nil {
 			return fmt.Errorf("%w: %w", errChunkCaptureRefused, err)
 		}
 	}
@@ -1377,9 +1381,16 @@ func (l *chunkLayerImpl) admit() (err error) {
 }
 
 func (l *chunkLayerImpl) Cut(ctx context.Context) (chunkCutResult, error) {
-	l.capMu.Lock()
+	ctx, stop := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stop()
+	ctx, endPreempt := preemptibleCapture(ctx)
+	defer endPreempt()
+	if err := l.lockPrecopy(ctx); err != nil {
+		return chunkCutResult{}, CutWindowError(ctx, err)
+	}
 	defer l.unlockCap()
-	return l.captureLocked(ctx, false)
+	res, err := l.captureLocked(ctx, false)
+	return res, CutWindowError(ctx, err)
 }
 
 func (l *chunkLayerImpl) Capture(ctx context.Context) (uint64, error) {
@@ -1391,7 +1402,13 @@ func (l *chunkLayerImpl) Capture(ctx context.Context) (uint64, error) {
 }
 
 func (l *chunkLayerImpl) MakeRemoteDurable(ctx context.Context, t uint64) error {
-	l.capMu.Lock()
+	ctx, stop := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stop()
+	ctx, endPreempt := preemptibleCapture(ctx)
+	defer endPreempt()
+	if err := l.lockPrecopy(ctx); err != nil {
+		return CutWindowError(ctx, err)
+	}
 	defer l.unlockCap()
 	l.stMu.Lock()
 	fenced, detached := l.fenced, l.detached != nil
@@ -1407,7 +1424,7 @@ func (l *chunkLayerImpl) MakeRemoteDurable(ctx context.Context, t uint64) error 
 	}
 	r, err := l.captureLocked(ctx, false)
 	if err != nil {
-		return err
+		return CutWindowError(ctx, err)
 	}
 	if r.H < t {
 		return fmt.Errorf("storage: MakeRemoteDurable(%d): cut reached only %d", t, r.H)
@@ -1540,7 +1557,15 @@ var barrierHoldTry = 5 * time.Millisecond
 
 const preSyncMaxRounds = 6
 
-func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
+type cutInvocation struct{ identity byte } // nonzero size: distinct live calls have distinct tags
+
+func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (chunkCutResult, error) {
+	return l.captureInvocationLocked(ctx, detach, new(cutInvocation))
+}
+
+func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach bool, invocation *cutInvocation) (res chunkCutResult, err error) {
+	ctx, stopWindow := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stopWindow()
 	defer func() { err = l.latchIdentityMoved(err) }()
 	done, err := l.register()
 	if err != nil {
@@ -1596,6 +1621,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	var pauseStart time.Time
 	var payloadBeforeBarrier int64
 	defer func() {
+		err = CutWindowError(ctx, err)
 		var tailBytes uint64
 		if err == nil {
 			scanStart := time.Now()
@@ -1643,7 +1669,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 			float64(st.CASNs)/1e6, float64(st.CASWriteNs)/1e6,
 			float64(st.HeadReadbackNs+st.CommitStateNs+st.MapPersistNs)/1e6, float64(st.TotalNs)/1e6, errorText)
 	}()
-	if err := l.admit(); err != nil {
+	if err := l.admit(ctx); err != nil {
 		return chunkCutResult{}, err
 	}
 	if hook := l.testAfterAdmitHook; hook != nil {
@@ -1773,14 +1799,31 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		return chunkCutResult{}, cause
 	}
 	// Resume rejected tentative admission before any ordinary COW upload.
+	// unlockBarrier reads the pause's end clock right before the barrier's
+	// Unlock: Unlock admits the parked readers and then wakes each of them
+	// before it returns, and that wake work belongs to the release
+	// (BarrierReleaseNs), not to the guest pause.
+	unlockBarrier := func() time.Time {
+		at := time.Now()
+		if hook := l.testBarrierUnlockHook; hook != nil {
+			hook()
+		}
+		l.s.captureMu.Unlock()
+		return at
+	}
 	unlockCapture := func() {
 		l.paused = false
-		l.s.captureMu.Unlock()
+		drainedHere := !detach && releasePrecopy != nil
+		at := unlockBarrier()
 		releaseExtentHold()
-		if !detach && releasePrecopy != nil {
+		if drainedHere {
 			releasePrecopy()
 			releasePrecopy = nil
+			st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds() // a drained guest is back only now
+		} else {
+			st.BarrierPauseNs = at.Sub(pauseStart).Nanoseconds()
 		}
+		st.BarrierReleaseNs = time.Since(at).Nanoseconds()
 	}
 	if hook := l.testBeforeBarrierLockHook; hook != nil {
 		hook()
@@ -1811,7 +1854,6 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	}
 	if err != nil {
 		unlockCapture()
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
 		return chunkCutResult{}, fmt.Errorf("storage: capture sync: %w", err)
 	}
 	l.cutPhase("candidates")
@@ -1841,7 +1883,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	own := l.own // stable for the cut (set and cleared under capMu)
 	covers := func(idx uint64) bool { return all || filledTaken || taken.has(idx) || dirtyTaken[idx] || own[idx] }
 	windowStart := time.Now()
-	w, installErr := l.installCOWWindow(covers, spill)
+	w, installErr := l.installCOWWindow(ctx, covers, spill)
 	if installErr == nil {
 		w.budget = budget
 	}
@@ -1850,13 +1892,19 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// guest pause runs to that release, as before. An ordinary cut's guest
 	// is back now, and its pause did O(1) work.
 	drained := releasePrecopy != nil
-	l.s.captureMu.Unlock()
+	// An ordinary cut's guest is back from the Unlock on: the pause ends there.
+	// The Unlock's own wakes, the hold's release and the flusher's wake are
+	// reported apart (BarrierReleaseNs).
+	unlocked := unlockBarrier()
+	st.WindowSetupNs += unlocked.Sub(windowStart).Nanoseconds()
+	if !drained {
+		st.BarrierPauseNs = unlocked.Sub(pauseStart).Nanoseconds()
+	}
 	releaseExtentHold()
-	st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
 	if !drained {
 		l.paused = false
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
 	}
+	st.BarrierReleaseNs = time.Since(unlocked).Nanoseconds()
 	releaseDrain := func() {
 		if drained {
 			if releasePrecopy != nil && !detach {
@@ -1984,7 +2032,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	if guestFrozen && !detach {
 		l.endCOWWindow(w)
 		l.requeueCut(all)
-		return chunkCutResult{}, errors.Join(ErrFrozenTailTooLarge, context.Cause(ctx), l.admit())
+		return chunkCutResult{}, errors.Join(ErrFrozenTailTooLarge, context.Cause(ctx), l.admit(ctx))
 	}
 
 	if h < baseHead.RemoteLSN && !l.supersededBy(baseHead) {
@@ -2163,7 +2211,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.requeueCut(all)
 		return chunkCutResult{}, fmt.Errorf("storage: commit check: %w: %w", errChunkRemoteUnavailable, err)
 	}
-	if err := l.admit(); err != nil { // admission re-checked right before the CAS
+	if err := l.admit(ctx); err != nil { // admission re-checked right before the CAS
 		l.requeueCut(all)
 		return chunkCutResult{}, err
 	}
@@ -2193,12 +2241,20 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		persistCapturedMap(capturedVersions)
 		return l.cutDone(chunkCutResult{H: h, Head: l.resultHead(next), FullHash: all}, detach), nil
 	}
+	if errors.Is(casErr, errChunkHeadWriteRefused) && !errors.Is(casErr, errChunkCASOutcomeUnknown) {
+		// An answered pre-write refusal cannot land later. Keep reusable
+		// uploads, but do not invent a pending proposal or a settlement wait.
+		st.CASResult = "refused"
+		l.requeueCut(all)
+		return chunkCutResult{}, casErr
+	}
 	// Precondition or unknown outcome: resolve by re-reading HEAD, never by
 	// a blind retry.
 	keepPending := func() {
 		l.stMu.Lock()
 		p := copyHead(next)
 		l.pending = &p
+		l.pendingInvocation = invocation
 		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
 		l.pendingCaptured = pendingCapture(captured, capturedVersions)
 		l.pendingChanges, l.pendingMarked = changes, marked
@@ -2266,6 +2322,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 
 func (l *chunkLayerImpl) Detach(ctx context.Context) (chunkCutResult, error) {
 	l.capMu.Lock()
+	CutCaptureAdmitted(ctx) // a held (queued) owner's window starts at its admission
 	defer l.unlockCap()
 	if r, ok := l.storedDetach(); ok {
 		return r, nil
@@ -2287,6 +2344,7 @@ func (l *chunkLayerImpl) Detach(ctx context.Context) (chunkCutResult, error) {
 // successful cancel. resolvePending would re-propose the detach instead.
 func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettlement, result chunkCutResult, err error) {
 	l.capMu.Lock()
+	CutCaptureAdmitted(ctx) // a held (queued) owner's window starts at its admission
 	defer l.unlockCap()
 	defer func() { err = l.latchIdentityMoved(err) }()
 	if r, ok := l.storedDetach(); ok {
@@ -2312,7 +2370,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
 	if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
-		if err := l.admit(); err != nil {
+		if err := l.admit(ctx); err != nil {
 			return 0, chunkCutResult{}, fmt.Errorf("storage: detach outcome unresolved (%w); cancel refused: %w", errChunkCASOutcomeUnknown, err)
 		}
 		cancel := copyHead(baseHead)
@@ -2352,6 +2410,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	defer l.stMu.Unlock()
 	cut := l.pendingCut
 	l.pending = nil
+	l.pendingInvocation = nil
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
 	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
@@ -2699,6 +2758,10 @@ func (l *chunkLayerImpl) applyCommitLocked(id chunkHead, changed []uint64) {
 }
 
 func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
+	return l.resolvePendingWithProgress(ctx, nil)
+}
+
+func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, completedRead func()) (err error) {
 	// Registered before the state unlock, so invalidation runs without stMu.
 	defer func() {
 		if errors.Is(err, errChunkLayerFenced) {
@@ -2714,7 +2777,16 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	// reproposed: cur is the re-proposal this settlement landed, not HEAD
 	// as read; by change it names the cut's chunks only.
 	reproposed := false
-	cur, err := readChunkHead(ctx, l.remote)
+	read := func() (chunkHead, error) {
+		head, err := readChunkHead(ctx, l.remote)
+		// A foreign owner ends settlement, whether the proposal is proved
+		// landed or definitively fenced. Neither terminal read renews W.
+		if err == nil && completedRead != nil && !l.publicationOwnerChanged(head) {
+			completedRead()
+		}
+		return head, err
+	}
+	cur, err := read()
 	if err != nil {
 		return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
@@ -2726,7 +2798,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		// the capture admission again first: the HEAD read above may have
 		// blocked across a demotion or a lineage change. A refusal keeps
 		// the CAS unresolved.
-		if err := l.admit(); err != nil {
+		if err := l.admit(ctx); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%w); re-proposal refused: %w", errChunkCASOutcomeUnknown, err)
 		}
 		if err := l.checkCommitFirstBy(ctx, base, proposalOf(*pending, changes), changes); err != nil {
@@ -2740,7 +2812,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		} else if errors.Is(casErr, errChunkLayerFenced) {
 			l.fencePublication(chunkHead{})
 			return errChunkLayerFenced
-		} else if cur, err = readChunkHead(ctx, l.remote); err != nil {
+		} else if cur, err = read(); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%v): %w: %w", casErr, errChunkCASOutcomeUnknown, err)
 		} else if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%v): HEAD unchanged: %w", casErr, errChunkCASOutcomeUnknown)
@@ -2758,6 +2830,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	l.pending = nil
+	l.pendingInvocation = nil
 	wasDetach, cut := l.pendingDetach, l.pendingCut
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
@@ -2924,6 +2997,8 @@ func (l *chunkLayerImpl) noteCutFailureLocked(err error, abortReason string) {
 // first, then an unreachable one, then a local abort's reason.
 func cutFailureCode(err error, abortReason string) string {
 	switch {
+	case errors.Is(err, ErrCutStalled):
+		return "cut_stalled"
 	case errors.Is(err, errChunkRemoteFull):
 		return "remote_full"
 	case abortReason != "" && abortReason != "upload":
@@ -3139,6 +3214,7 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 		l.setHeadLocked(copyHead(head))
 	}
 	l.remoteLSN, l.pending = h, nil
+	l.pendingInvocation = nil
 	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
 	l.reusable = nil
 	l.inflight = map[uint64]bool{}

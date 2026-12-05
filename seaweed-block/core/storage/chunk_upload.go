@@ -20,10 +20,8 @@ func (l *chunkLayerImpl) putCaptured(ctx context.Context, key string, data []byt
 // putCapturedWith is putCaptured over put, one object's slot in an upload
 // round: every retry sends through the same put.
 func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data []byte, put func(context.Context) error) error {
-	// The per-object retry deadline also bounds a contextless cut. It retains
-	// the same point and buffer through a remote outage, never re-reads live data.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	// Each individual call has its own deadline. A timed-out call is not
+	// progress and does not end a still-live cut window or discard its image.
 	backoff := 100 * time.Millisecond
 	// full keeps a full store's answer through later attempts: SeaweedFS
 	// says so only to the assign that tries to grow a volume, and a retry
@@ -33,8 +31,11 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 		if err := ctx.Err(); err != nil {
 			return errors.Join(keepFull(full, lastErr), err)
 		}
-		err := put(ctx)
+		callCtx, cancelCall := context.WithTimeout(ctx, CutRequestTimeout)
+		err := put(callCtx)
+		cancelCall()
 		if err == nil {
+			reportCompletedCutUpload(ctx)
 			return nil
 		}
 		lastErr = err
@@ -42,9 +43,12 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 			full = err
 		}
 		// Resolve a possibly committed binding before replaying the Put.
-		got, readErr := l.remote.Get(ctx, key)
+		readCtx, cancelRead := context.WithTimeout(ctx, CutRequestTimeout)
+		got, readErr := l.remote.Get(readCtx, key)
+		cancelRead()
 		if readErr == nil {
 			if bytes.Equal(got, data) {
+				reportCompletedCutUpload(ctx)
 				return nil
 			}
 			return errChunkKeyExists

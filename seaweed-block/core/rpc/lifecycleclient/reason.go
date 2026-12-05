@@ -29,6 +29,10 @@ const (
 	// ReasonSizeRequiresFormatLevel1: a new volume above 256 GiB was refused
 	// because the cluster's format level is 0 (finalize the v1.1 format).
 	ReasonSizeRequiresFormatLevel1 = "SIZE_REQUIRES_FORMAT_LEVEL_1"
+	// ReasonHolderNotReleased: a volume delete was refused because the
+	// volume's authority line has no recorded clean release (its holder has
+	// not released it).
+	ReasonHolderNotReleased = "HOLDER_NOT_RELEASED"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in

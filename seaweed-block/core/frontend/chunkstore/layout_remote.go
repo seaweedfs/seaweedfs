@@ -35,19 +35,25 @@ type sessionStore interface {
 }
 
 type LayoutRemote struct {
-	st  sessionStore
-	r   *layout.Reader
-	vol VolumeRef
-	me  layout.HolderID
+	admission *cleanAdmission
+	st        sessionStore
+	r         *layout.Reader
+	vol       VolumeRef
+	me        layout.HolderID
 
 	// headV11: commits write a v1.1 HEAD (SetHeadFormat, at attach), at
 	// the format level headLevel (the HEAD write guard's input);
 	// readV11: the HEAD last read is version 1 (HeadV11).
 	headV11, readV11 atomic.Bool
 	headLevel        atomic.Uint32
+	levelSource      atomic.Pointer[func() uint8] // the holder's live format level (SetFormatLevelSource)
 
 	mu      sync.Mutex
 	session string
+	// snapshotOnlySession names a session used only to name the unchanged
+	// committed image. Losing its answer does not invalidate engine staging
+	// unless a payload was uploaded in it or the observed image changed.
+	snapshotOnlySession string
 	// visible is the HEAD generation the engine sees: it moves with this
 	// remote's commits and with writes of anyone else, never with this
 	// remote's own Begin, Abort or cleaning; ownGen is HEAD's generation
@@ -158,7 +164,7 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 	if err != nil {
 		return nil, err
 	}
-	return &LayoutRemote{st: st, r: r, vol: v, me: me}, nil
+	return &LayoutRemote{st: st, r: r, vol: v, me: me, admission: &cat.cleaningCursor(v).admission}, nil
 }
 
 // SetSnapshot names the snapshot the next commit at or past position from
@@ -237,8 +243,17 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 // beginSessionLocked opens a new session (no session is open) and returns
 // the HEAD its begin wrote.
 func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, error) {
+	// Preserve own-cleaner cancellation/join before waiting on another batch.
+	// Its cancellation prevents that pass from re-entering while we join it.
 	if err := l.stopCleaningLocked(ctx); err != nil {
 		return layout.Head{}, err
+	}
+	if l.admission != nil {
+		done, err := l.admission.publisher(ctx)
+		if err != nil {
+			return layout.Head{}, layoutRemoteErr(err)
+		}
+		defer done()
 	}
 	if _, err := l.rollBackLocked(ctx); err != nil {
 		return layout.Head{}, err
@@ -643,7 +658,7 @@ func (l *LayoutRemote) checkCommit(ctx context.Context, expected storage.ChunkHe
 		}
 		req.Plan = &plan
 	}
-	if err := layout.CheckCommitObjects(ctx, h, l.st, l.vol.Name, l.me, req); err != nil {
+	if err := layout.CheckCommitObjects(ctx, h, cutVerificationObjects{l.st}, l.vol.Name, l.me, req); err != nil {
 		if errors.Is(err, layout.ErrNotPrepared) {
 			l.forceView = true // as CASHead: the re-read drops what the ended session staged
 			return fmt.Errorf("%w: %w", storage.ErrChunkHeadPrecondition, err)
@@ -840,7 +855,7 @@ func (l *LayoutRemote) casHead(ctx context.Context, expected storage.ChunkHeadVe
 		// which also re-derives this session from HEAD (syncSessionLocked).
 		return 0, layoutRemoteErr(err)
 	}
-	l.session, l.lastCommit, l.uncommitted = "", got, false
+	l.session, l.snapshotOnlySession, l.lastCommit, l.uncommitted = "", "", got, false
 	if req.Snapshot != "" {
 		l.pending = nil // recorded; a name this commit was before stays pending
 	}
@@ -962,11 +977,23 @@ func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) bool {
 	return true
 }
 
-// atFormatLevel is ctx carrying this remote's format level for a HEAD write.
-// This package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
+// SetFormatLevelSource gives the remote its holder's live format level: a
+// HEAD write runs at the higher of the attach's level and that one, so a
+// holder that adopted a finalized level at a lease renewal writes at it
+// without a restart. The attach-time HEAD format is unchanged.
+func (l *LayoutRemote) SetFormatLevelSource(level func() uint8) {
+	l.levelSource.Store(&level)
+}
+
+// atFormatLevel is ctx carrying this remote's format level for a HEAD write:
+// the attach's, raised by the holder's live level when that is higher. This
+// package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
 // write as a level-1 attach would.
 func (l *LayoutRemote) atFormatLevel(ctx context.Context) context.Context {
 	level := uint8(l.headLevel.Load())
+	if src := l.levelSource.Load(); src != nil {
+		level = max(level, (*src)())
+	}
 	if f := manifestSizesTestOverride; f != nil && f() {
 		level = 1
 	}
@@ -1164,6 +1191,9 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 			l.pending = nil
 			return err
 		}
+		if !l.uncommitted {
+			l.snapshotOnlySession = l.session
+		}
 		return layoutRemoteErr(err)
 	}
 	// The image is the one the engine already holds (same root and
@@ -1171,7 +1201,7 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	// On a volume never cut it is HEAD's first root (the empty image): seen
 	// takes it too, so a later write by anyone else that leaves this image
 	// in place does not move visible under the engine's base.
-	l.session, l.pending, l.lastCommit = "", nil, got
+	l.session, l.snapshotOnlySession, l.pending, l.lastCommit = "", "", nil, got
 	l.ownGen, l.seen = got.Gen, imageOf(got)
 	return nil
 }
@@ -1311,14 +1341,41 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 
 	// Resume only the dedicated delete intent. A generic list is consumed by
 	// its own protocol; membership alone must not grant delete authority.
+	var intentPage uint64
 	for h.List != nil && h.List.Kind == layout.ListSnapshotDeleteIntent {
 		if err := cctx.Err(); err != nil {
 			return err
 		}
-		h, err = layout.RunConsumeSnapshotDeleteIntent(cctx, l.st, l.r)
+		intentPage++
+		// Intent consumption publishes a cursor; it is publisher interest,
+		// not a clean activity, and never nests a clean-batch admission.
+		var releaseIntent func()
+		if l.admission != nil {
+			releaseIntent, err = l.admission.publisher(cctx)
+			if err != nil {
+				return layoutRemoteErr(err)
+			}
+		}
+		h, err = layout.RunConsumeSnapshotDeleteIntent(layout.WithMaintenanceIntentPage(cctx, intentPage), l.st, l.r)
+		if releaseIntent != nil {
+			releaseIntent()
+		}
 		if err != nil {
 			return layoutRemoteErr(err)
 		}
+	}
+	// Acquire outside l.mu: a cut may need that mutex to cancel/join us.
+	// The catalog releases this lease at its initial durable close, before
+	// acquiring any per-page lease; defer covers non-catalog/error callbacks.
+	if l.admission != nil {
+		release, err := l.admission.batch(cctx)
+		if err != nil {
+			return layoutRemoteErr(err)
+		}
+		initial := &cleanAdmissionLease{done: release, gate: l.admission}
+		defer initial.release()
+		cctx = context.WithValue(cctx, initialCleanAdmissionKey{}, initial)
+		cctx = context.WithValue(cctx, heldCleanAdmissionKey{}, initial)
 	}
 	bh, err := layout.RunBeginClean(cctx, l.st, l.me, c)
 	if err != nil {
@@ -1351,7 +1408,10 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 // actor ended, never leaves a stale session behind.
 func (l *LayoutRemote) syncSessionLocked(h layout.Head) {
 	if l.session != "" && h.Activity != (layout.Activity{Kind: layout.ActSnap, Session: l.session}) {
-		l.session, l.forceView = "", true
+		if l.snapshotOnlySession != l.session || l.uncommitted {
+			l.forceView = true
+		}
+		l.session, l.snapshotOnlySession = "", ""
 	}
 }
 
@@ -1452,6 +1512,9 @@ func layoutRemoteErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, layout.ErrFormatLevelBelowHeadVersion):
+		// The shared format guard answered before any conditional HEAD write.
+		return fmt.Errorf("%w: %w", storage.ErrChunkHeadWriteRefused, err)
 	case errors.Is(err, layout.ErrNotHolder), errors.Is(err, layout.ErrStaleEpoch), errors.Is(err, layout.ErrDetached),
 		errors.Is(err, layout.ErrPositionBehind):
 		return fmt.Errorf("%w: %w", storage.ErrChunkLayerFenced, err)

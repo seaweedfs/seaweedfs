@@ -1,308 +1,231 @@
 # Seaweed Block
 
-[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweed-block?sort=semver&label=release)](docs/releases/v1.0.0.md)
+[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweed-block?sort=semver&label=release)](docs/releases/README.md)
 [![CI](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml/badge.svg)](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
 [![License](https://img.shields.io/github/license/seaweedfs/seaweed-block)](LICENSE)
 
-**Block storage for AI agent workspaces at local-disk speed, with snapshots, restore and moves backed by your own
-[SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk. Writes
-and `fsync` complete on the host's local disk; cuts copy the changed data to SeaweedFS in the background. Losing the
-host loses what was written since the last successful cut: normally about a day with the default schedule (one
-snapshot a day), not a guaranteed bound; `--chunk-capture-interval` (5 minutes or more) cuts more often. The same core serves Kubernetes block volumes (alpha).
+**Local-first block storage for AI agents.**
+
+*Run locally. Persist incrementally. Resume anywhere.*
+
+Seaweed Block gives each agent sandbox or microVM its own block disk on the host's local storage, and checkpoints the
+changed data to your own [SeaweedFS](https://github.com/seaweedfs/seaweedfs). Writes and `fsync` complete locally;
+checkpoints, named snapshots and restores carry the workspace's state beyond that host. High density per host is a
+design goal; see [Vision](#vision).
+
+**[Quick start](#quick-start)** · [How it works](#how-it-works) · [Project status](#project-status) ·
+[Documentation](#documentation)
 
 <p align="center">
-  <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; a write does not wait on SeaweedFS, except that a restored volume fetches each chunk from its snapshot once, on its first read or write. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
+  <img src="docs/assets/seaweed-block-lifecycle.svg" alt="The Seaweed Block lifecycle. Run locally: agent VMs on host A write to the host's local disk, where writes and fsync complete with no network round trip. Persist incrementally: checkpoints send only the changed 4 MiB chunks to your SeaweedFS in the background, and named snapshots share those chunks. Resume anywhere: host B restores a snapshot into a new volume, or takes a volume over in a planned move; it serves at once and fetches chunks on first read. Normal I/O to locally available data stays on the host." width="100%">
 </p>
 
-**Branches.** `main` is v1.1 in development: it is not a release, and the store format it writes may change
-before v1.1. Do not run it for data you keep. v1.0.x releases ship from the `release-1.0` branch.
+## Why not just use...
 
-## Install
+| | Local disk | Conventional network block storage | Seaweed Block |
+|---|---|---|---|
+| Where writes and `fsync` complete | On the host | Typically on a remote storage service | On the host |
+| Network in the I/O path | No | Typically, for every read and write | No, for data on the host; a restored or moved volume fetches chunks on first read |
+| If the host is lost | The state is lost with it | The volume typically survives | The state survives up to its last confirmed checkpoint |
+| Resume on another host | Copy the data yourself | Typically, detach the volume and attach it there | Move the volume there, or restore a snapshot into a new volume there (placed by the cluster spec) |
+| What persistence sends | Nothing | Typically every write, as it happens | Only the whole 4 MiB chunks that changed, at each checkpoint |
 
-The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI. The commands on this page are for v1.0.0.
-**Option 1:** copy them from the v1.0.0 image,
-`ghcr.io/seaweedfs/seaweed-block:v1.0.0` (index digest
-`sha256:648980beb519a086349d44367e9d19ba6ae94b8939456ae3eb7b7bb5e4b3b28b`):
+<p align="center">
+  <img src="docs/assets/seaweed-block-storage-models.svg" alt="Three ways to give an agent VM a disk. Local disk: all I/O stays on the host, fast, but the state is tied to that host. Network block storage: I/O typically crosses the network to a remote volume, so the state outlives the host, but the network is in the I/O path. Seaweed Block: normal I/O to locally available data stays on the host's local disk, and changed chunks go to your SeaweedFS in the background, so it runs at near-local speed and the state outlives the host up to its last checkpoint." width="100%">
+</p>
 
-```bash
-docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:v1.0.0
-for b in blockmaster blockvolume sw-block; do docker cp swb-extract:/usr/local/bin/$b .; done
-docker rm swb-extract && ./blockvolume --version
-```
+## Run, checkpoint, snapshot, restore
 
-**Option 2:** build from the tag `v1.0.0` (the Go version in `go.mod`):
-```bash
-git clone --branch v1.0.0 https://github.com/seaweedfs/seaweed-block && cd seaweed-block
-for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
-```
+1. **Run.** Start a volume on the host where the agent runs. The guest attaches it over NVMe/TCP or iSCSI, formats it
+   with its own file system, and works at near-local speed.
+2. **Checkpoint.** The changed chunks go to your SeaweedFS: on demand (`sw-block ops chunk cut`), periodically (the
+   holder's `--chunk-capture-interval`, 5 minutes or more), with the default daily snapshot, and when you stop the
+   volume (`sw-block volume stop`).
+3. **Snapshot.** `sw-block volume backup <volume> --name <name>` (or `sw-block ops chunk snapshot`) names a point in
+   time. Snapshots share chunks with each other.
+4. **Restore.** A restore makes a new volume from a snapshot, on the host that its placement in the cluster spec
+   names. It serves at once and fetches chunks on first read.
 
-**Option 3:** Helm, see the [Kubernetes quick start](#quick-start-kubernetes-alpha).
-Services: [standalone deployment](docs/standalone-deployment.md). Operator guide (supported setup, sizing, recovery point, host loss, limits): [operator guide](docs/operator-guide.md).
+The commands and what each needs: [snapshots, restore and verification](docs/operations-manual.md#5-snapshots-restore-and-verification).
 
-## Try it
+## Features
 
-The [first volume check](docs/standalone-deployment.md#first-volume-read-only-check)
-starts `blockmaster` and one `blockvolume`, attaches a 256 MiB volume over
-NVMe/TCP on loopback, shows the device and its status, and stops. It does
-not format or write the attached device; it only creates local backing files
-and logs. It needs Linux, bash, `nvme-cli`, `sudo` and the binaries
-above. To format and write, use the [write test](docs/standalone-deployment.md#write-test-scratch-host-only) (scratch host only).
+- **Near-local speed for agent workloads.** Writes and `fsync` complete on the host's disk, with no network round
+  trip, and every guest `fsync` reaches it.
+- **Any file system, unchanged tools.** The guest sees a plain block device, so `git`, `npm` and builds run as on a
+  local disk.
+- **Incremental checkpoints.** Only the changed 4 MiB chunks upload: on demand, periodically, or with the daily
+  snapshot.
+- **Snapshots and instant restore.** Named snapshots share chunks, and a restored volume serves before its data
+  arrives.
+- **Safe moves between hosts.** Epochs and leases fence the old host, so a stale host cannot publish over the
+  workspace's state.
+- **Self-hosted and open source.** Your data stays in your SeaweedFS. Apache-2.0, written in Go.
 
-### `sw-block mini`
+## Use cases
 
-A trial on a scratch host, not for data you keep. One command starts a single-host
-trial on loopback, with SeaweedFS's `weed mini` as the chunk store (run against SeaweedFS 4.53). Build all three
-binaries from the same checkout and run the one you built, so that `mini` finds its matching `blockmaster` and
-`blockvolume` next to it:
+- **AI coding agents** whose repositories, dependencies and build caches must outlive the sandbox.
+- **Agent sandboxes and microVM platforms** that give each sandbox its own disk.
+- **Long-running agents** that stop, resume and move between hosts.
+- **Also:** Kubernetes block volumes through the CSI driver (alpha), and replicated volumes for workloads that need
+  synchronous copies (`sync-quorum`, `sync-all`; preview).
 
-```bash
-git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
-for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
-./sw-block mini --dir ./swb-mini --weed /path/to/weed
-```
+## One engine, two durability profiles
 
-It starts `weed mini`, `blockmaster` and one `blockvolume` (volume `v1`, 256 MiB, `walstore-chunk` with its chunk
-control endpoint). Snapshots of `v1` work at once. A restore into a new volume is not possible inside a `mini` trial
-yet: `mini`'s blockmaster is its own child and `mini` stops everything when a child exits, and that blockmaster
-refuses a volume that is not in its one-volume cluster spec while its product loop is off. To restore today, use the
-standalone setup
-([restoring a snapshot](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume)).
-It prints every command it runs and never runs `sudo`: it prints the `nvme connect` command that attaches `v1`, and
-the status, check and snapshot commands. Before you stop it with Ctrl-C, unmount `v1` and run the
-`sudo nvme disconnect` it printed. If no `weed` is found on `PATH` and `--weed` is not given, it starts the local
-engine only, with no snapshots and a banner saying so; a `--weed` path that does not exist is refused. More in
-[standalone deployment](docs/standalone-deployment.md#quick-start-sw-block-mini).
+Agent workspaces are the focus. The same block engine (write-ahead log and extent, NVMe/TCP and iSCSI frontends,
+blockmaster's epochs) also runs replicated volumes, for workloads that need copies on other hosts before `fsync`
+completes (`sync-quorum`, `sync-all`).
 
-## Why Seaweed Block
+| | Checkpointed volume | Replicated volume (preview) |
+|---|---|---|
+| Built for | Agent workspaces: many independent, portable disks | Workloads that need online copies on other hosts |
+| When `fsync` completes | Once the data is on the host's local disk | With `sync-quorum` or `sync-all`, once a quorum or every replica has it (the default `best-effort` waits for none) |
+| After a host is lost | An operator's forced move continues from the last checkpoint in SeaweedFS | With `--cluster-spec` and the lifecycle loop enabled (`--lifecycle-product-loop-interval`, off by default), blockmaster fails a `sync-quorum` or `sync-all` volume over to a replica when its fencing round decides; the operator then starts the guest on the new primary's host (no path failover in the guest). `best-effort` is not failed over automatically; the operator's forced failover may lose the last acknowledged writes |
+| Snapshots, restore, moves | Yes | Not yet: the two profiles cannot be combined in v1.1.x |
+| Status in v1.1.x | Supported | Preview, with [known limits](docs/releases/replicated-volumes-preview.md) |
 
-- **Close to local-disk speed for agent work.** In a pre-release run on the `walstore` engine (the local engine the
-  released chunk path builds on), `npm ci`, `git clone` and untar ran within 0-4% of a local disk for the operation
-  itself. With the final file-system flush included on both sides, they were 11-23% slower than the local disk, and
-  untar of 5,000 small files took about 2.2 times as long. On the released path, `fsync` costs about
-  1.3 times local ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
-- **`fsync` is durable on the host that serves the volume.** Every guest `fsync` reaches the host's disk; no write
-  cache is turned off to get the speed (a gate counts flushes against backend syncs, with an unsafe-cache control).
-  In fault injection on the release candidate (process kills and a store pause on one host; not a power-loss test),
-  0 acknowledged writes were lost across 253 judged; the same runs failed other operation checks, listed with the
-  record. If the host itself is lost, the volume comes back from its last cut
-  ([records](docs/workspace-measurements.md)).
-- **Snapshots in your object store.** A cut uploads only the changed 4 MiB chunks. A snapshot names a root of about
-  2 KB and shares its chunks; a restore makes a new volume that reads them on first use
-  ([agent workspace design](docs/design/agent-workspace-design.md)).
-- **Safe moves between hosts.** One blockmaster issues epochs and leases, and a holder admits I/O only while its own
-  lease is current; run exactly one blockmaster per cluster. Separately, every HEAD update is conditional on
-  `{gen, epoch}`, so the store refuses a stale holder's publish even before that holder notices it was replaced
-  ([volume lifecycle](docs/volume-lifecycle.md), [TLA+ specifications](docs/spec/README.md)).
-- **Self-hosted.** Go, Apache-2.0, on your own hosts and your own SeaweedFS.
-- **Against an early FUSE prototype on the same host** (host-side, built on the SeaweedFS filer; not a released
-  product), in the same pre-release run, untar, `npm ci` and `git clone` were 4 to 36 times faster with the final
-  flush included; `fsync`-bound work took the same time ([record](docs/workspace-measurements.md)).
+The two biggest limits of the preview: a replica that falls behind the retained log needs a manual re-add, and a
+primary cut off from blockmaster is not stopped by a lease, so it may serve stale reads and, under `best-effort`,
+accept writes that are later lost. Do not use replicated volumes for data you cannot lose.
 
-## Measured results
+A workload chooses the durability it needs: a checkpointed workspace does not pay for synchronous replicas, and a
+replicated volume does not wait for checkpoints.
+
+## Performance
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/measured-results-dark.svg">
   <img src="docs/assets/measured-results-light.svg" alt="Time on Seaweed Block relative to a local disk, over NVMe/TCP loopback: npm ci 1.00, git clone 1.02, untar 100,000 files 1.04, cold find and stat 0.97, 2,000 create plus write plus fsync 1.52, guest fsync median 1.31." width="100%">
 </picture>
 
-Lab runs, median of 3; not SLOs. Workloads: Firecracker microVMs (4 vCPU, 4 GiB) on one bare-metal host over
-NVMe/TCP loopback, against a local file-backed disk. The first four rows come from a pre-release build on the
-`walstore` engine and time the operation itself. With the final `syncfs` flush included on both sides (recorded
-separately), the first three are 11-23% slower than the local disk (see the measurements page). The two `fsync` rows come from a later run of the released path
-(`walstore-chunk`) on the same host, after the group-commit fix
-([#173](https://github.com/seaweedfs/seaweed-block/pull/173)). The chart is drawn from
-[measured-results.csv](docs/assets/measured-results.csv) by `docs/assets/readme-chart.py`.
+Metadata-heavy agent work runs at local-disk speed, timing the operation itself (with the guest's final `syncfs`, 11-23%
+slower); `fsync` latency and `fsync`-bound work are 1.3 to 1.5 times local. These are lab runs of pre-release builds
+(the first four rows on the `walstore` engine, the last two on `walstore-chunk`) on Firecracker microVMs over NVMe/TCP
+loopback, median of 3: measurements, not SLOs. Every number and how it was measured, with the build where it was
+recorded: [workspace measurements](docs/workspace-measurements.md).
 
-| Measurement | Seaweed Block | Local disk |
-|---|---|---|
-| `npm ci` (617 packages, offline) / `git clone` (Go 1.23, local) | 2.14 s / 7.10 s | 2.14 s / 6.99 s |
-| Untar 100,000 files / cold `find` + `stat` over them | 1.10 s / 0.32 s | 1.06 s / 0.33 s |
-| 2,000 × create + write + `fsync` | 9.27 s | 6.11 s |
-| Guest `fsync` median, fio 4 KiB random write, one at a time | 3.59 ms | 2.74 ms |
-| Snapshot of a 10 GiB volume (2,560 chunks) | 0.18 ms | |
-| Two-host lifecycle (pre-release): create, snapshot, fork, move, stale holder, delete, GC | 35 of 35 checks | |
+## Quick start
 
-The snapshot row is a host-side proxy without network latency, guest `fsync` or the block frontend. The two-host
-lifecycle row is a pre-release run that included fork (removed from this release) and the earlier GC. The remaining
-cost is `fsync`: a median of 3.59 ms against 2.74 ms local over NVMe/TCP loopback. The ublk frontend measured
-3.23 ms in the same run; ublk is not among v1.0.0's supported frontends (NVMe/TCP and iSCSI).
-[Workspace measurements](docs/workspace-measurements.md) has every number, the FUSE comparison and how each was
-measured.
-
-## Status and limits
-
-- **Recovery point:** a lost host loses what was written since the volume's last successful snapshot or cut:
-  normally about a day with the default schedule (one scheduled snapshot a day, which is attempted, not
-  guaranteed). `--chunk-capture-interval`
-  (5 minutes or more) adds periodic cuts and shortens it.
-- **v1.0.0 supports** the single-replica volume (`--durable-impl walstore-chunk`), backed up to SeaweedFS with
-  snapshots, restore, moves and volume delete. New volumes are at most 256 GiB. See the
-  [release note](docs/releases/v1.0.0.md) and its [known limits](docs/releases/v1.0.0.md#known-limits).
-- **Replicated volumes** are a preview ([replicated volumes preview](docs/releases/replicated-volumes-preview.md)).
-- **Kubernetes** is an alpha, for supported lab clusters ([Kubernetes status](docs/kubernetes-status.md)).
-
-## Direction
-
-Seaweed Block is block storage for AI agent workspaces: one local-speed disk per sandbox or microVM, with its history
-(snapshots, restores, moves) in your own SeaweedFS. The same core serves Kubernetes block volumes (alpha).
-
-- **Works today (v1.0.1):** single-replica volumes up to 256 GiB over NVMe/TCP or iSCSI; scheduled and manual
-  snapshots; restore into a new volume; a planned hand-over to another machine (run across two machines on the
-  release candidate); a forced move after a host is lost, from the volume's last cut (tested with two server
-  identities on one machine); volume delete. Each is a documented sequence of `sw-block ops` commands and systemd
-  units. v1.0.1 adds `sw-block mini`, a single-host trial; whole-job volume commands (`sw-block volume start`,
-  `stop`, `backup`, `restore`); `sw-block shell` for inspection, with `cluster.check` and a troubleshooting page; a
-  log bundle without secrets; and a working `ops chunk verify` (see the [v1.0.1 note](docs/releases/v1.0.1.md)).
-- **After that, planned:** volumes up to 1 TiB (v1.1); replicated volumes beyond the preview; export of a snapshot to another object store, and
-  import from it; `volume fork` and `volume move` commands.
-
-## Agent workspace disks: chunk lifecycle
-
-The workspace path runs `blockvolume` with `--durable-impl=walstore-chunk`,
-`--chunk-filer <filer>` and `--chunk-control-endpoint`, against a SeaweedFS
-cluster. The `sw-block ops chunk` commands drive the lifecycle:
+A trial on a disposable Linux host, not for data you keep. You need `nvme-cli`, `sudo`, and SeaweedFS's `weed`
+binary, tested with SeaweedFS 4.53 (from its [release page](https://github.com/seaweedfs/seaweedfs/releases/tag/4.53),
+asset `linux_amd64.tar.gz`, which holds the one `weed` binary).
 
 ```bash
-sw-block ops chunk cut       --volume v1 --status-addr <status>  # publish changed chunks, advance HEAD
-sw-block ops chunk snapshot  --volume v1 --status-addr <status> --name s1   # name a snapshot
-sw-block ops chunk snapshots --master <blockmaster> --volume v1 --chunk-filer <filer>   # list snapshots
-sw-block ops chunk restore   --master <blockmaster> --chunk-filer <filer> --source v1 --snapshot s1 --target v3  # new volume from a snapshot
-sw-block ops chunk detach    --volume v1 --status-addr <status>  # final cut (seal); moving needs revoke + move, see docs/volume-lifecycle.md
-sw-block ops chunk volume-delete --volume v3 --chunk-filer <filer> --master <blockmaster> --request-id del-v3
+TAG=v1.1.1
+curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
+curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
+export PATH="$PWD:$PATH"     # so the sw-block commands that mini prints run as shown
+./blockvolume --version      # must print the tag's commit
+# blockvolume keeps one lock per volume here, so only one live process serves a volume on a host:
+sudo install -d -m 0755 -o root -g root /run/sw-block
+sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /run/sw-block/locks
+./sw-block mini --dir ./swb-mini --weed /path/to/weed
 ```
 
-`volume-delete` is refused until the volume's holder has been revoked and its ACK
-is recorded, and while the volume has snapshots: see
-[Delete a volume](docs/volume-lifecycle.md#delete-a-volume).
-Frozen detach and the pre-copy detach are not supported in this release: a
-detach with `--frozen` (`frozen:true` on `POST /chunk/detach`) is refused with
-409 `frozen_detach_unsupported`, and `blockvolume` refuses to start with
-`--chunk-detach-precopy`.
-`restore` creates the target from the snapshot; its blockvolume serves at
-once and reads every chunk it has not made local from the source's snapshot
-(there is no background copy). The source snapshot cannot be deleted while the
-target exists. Fork is not supported in this release; the command is removed.
-See [Restoring a snapshot](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume).
-In v1.0.0 the chunk path (`walstore-chunk`) is the supported single-replica
-configuration ([release note](docs/releases/v1.0.0.md), [operator guide](docs/operator-guide.md));
-it is not the `--durable-impl` default.
+A failed start leaves `--dir` behind: start again with a new `--dir`, or on the same one with `--reuse`.
 
-## Quick start: Kubernetes (alpha)
+**What it shows today:**
+- `mini` starts `weed mini`, `blockmaster` and one `blockvolume`: volume `v1`, 256 MiB, on loopback.
+- It never runs `sudo` itself. It prints the `nvme connect` command that attaches `v1`, and the status, check and
+  snapshot commands. After the connect, `sudo nvme list` shows the disk's device (for example `/dev/nvme0n1`).
+- Snapshots of `v1` work at once, through the `sw-block ops chunk snapshot` command it prints. A scheduled
+  `sched-<time>` snapshot also appears soon after the start. A restore into a new volume does not run inside `mini`
+  yet; use the standalone setup for it.
+- To stop: unmount `v1`, run the `sudo nvme disconnect` that `mini` printed, then press Ctrl-C.
 
-For supported lab clusters, not production. From the repository root, with
-`kubectl` and `helm` configured:
+**Next:**
+- Other ways to install (the release image, a build from the tag): [operations manual](docs/operations-manual.md#1-install-the-binaries-and-units).
+- Services, restore and a second host: [standalone deployment](docs/standalone-deployment.md) and
+  [two hosts and a planned move](docs/operations-manual.md#appendix-b-two-hosts-and-a-planned-move).
+- Kubernetes (alpha): [Kubernetes quick start](docs/quickstart-kubernetes.md), with v1.1.1. v1.1.0's generated pod
+  cannot start.
 
-```bash
-go build -o sw-block ./cmd/sw-block && export PATH="$PWD:$PATH"
-sw-block ops generate-helm-values --out values.day1.yaml \
-  --image ghcr.io/seaweedfs/seaweed-block:sha-dc2972d0059b \
-  --csi-image ghcr.io/seaweedfs/seaweed-block-csi:sha-dc2972d0059b
-helm install sw-block charts/seaweed-block --namespace kube-system \
-  --create-namespace -f values.day1.yaml --wait --timeout 10m
-SW_BLOCK_INSTALL_MODE=helm SW_BLOCK_HELM_RELEASE=sw-block \
-SW_BLOCK_HELM_NAMESPACE=kube-system SW_BLOCK_HELM_VALUES_FILE=values.day1.yaml \
-  bash scripts/run-basic-app-example.sh "$PWD"
-```
+## How it works
 
-The last command writes a PVC from one pod and reads it from a replacement
-pod; expect `first_volume_status=ok` in
-`/tmp/sw-block-basic-app-*/first-volume-summary.txt`. `sha-dc2972d0059b` is
-the validated tag for the v0.4 read-only status path; later paths need
-matching [release images](docs/kubernetes-status.md#release-images), and
-`:alpha` is for smoke tests only. Each step's output is in the [Kubernetes
-quickstart](docs/quickstart-kubernetes.md). To clean up:
+- **Local execution.** `blockvolume` serves the guest's block device over NVMe/TCP or iSCSI on the same host. A write
+  lands in a local write-ahead log, and `fsync` completes once the data is on the host's disk. The log then drains
+  into a local extent.
+- **Incremental persistence.** A checkpoint (a *cut* in the CLI and the manuals) uploads the volume's changed 4 MiB
+  chunks to SeaweedFS. It then advances the volume's HEAD root with a conditional update on its generation and epoch.
+  A snapshot names a root and shares chunks with the others, with no backing chain.
+- **Recovery and mobility.**
+  - A restore makes a new volume that serves at once and fetches each chunk from the snapshot on first read.
+  - One `blockmaster` issues epochs and leases, and the holder of a checkpointed (single-replica) volume serves only
+    under its current lease.
+  - A planned move first seals the volume with a final checkpoint, then revokes the old holder, waits for its recorded
+    release, and grants the next epoch on the new host, which loads chunks on first read.
+  - The store refuses a HEAD update from a stale holder, even before that holder notices it was replaced.
 
-```bash
-helm uninstall sw-block --namespace kube-system
-bash scripts/uninstall-k8s-alpha.sh "$PWD" && bash scripts/verify-helm-cleanup.sh
-```
+<p align="center">
+  <img src="docs/assets/seaweed-block-hero.svg" alt="Write path: a microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes write and fsync on its local WAL. Background path: a checkpoint uploads changed 4 MiB chunks to SeaweedFS and updates HEAD on generation and epoch; blockmaster issues epochs and leases; a stale holder's update is refused." width="100%">
+</p>
 
-## Detailed status
+More: [agent workspace design](docs/design/agent-workspace-design.md), [volume lifecycle](docs/volume-lifecycle.md),
+and the [TLA+ specifications](docs/spec/README.md) of the protocols where a bug would lose data.
 
-| Area | Status |
+## Durability model
+
+| Level | Reached when | Where the data is | What it protects against |
+|---|---|---|---|
+| Local synced | the guest's `fsync` returns | the holder host's disk | a crash or restart of the processes on that host |
+| Remotely checkpointed | a checkpoint is confirmed (after its commit in SeaweedFS) | SeaweedFS | the loss of the host: a forced move continues from the last confirmed checkpoint |
+| Named snapshot | a snapshot command answers ok | SeaweedFS, kept by name | a restore into a new volume at that point (in v1.1.x, not for a snapshot of a restored volume) |
+
+- **Writes since the last confirmed checkpoint are lost if the host is lost.**
+- **The default schedule is one snapshot a day.** It is attempted, not guaranteed, and it is not a recovery-point
+  objective. Periodic checkpoints (`--chunk-capture-interval`, 5 minutes or more) shorten the window. A persistent
+  agent should checkpoint at its task boundaries.
+- **`sw-block volume stop` takes a checkpoint by default** (`--no-cut` skips it). A holder stopped any other way
+  (`systemctl stop`, a kill, or the loss of its host) takes none.
+- **No production SLO, RPO or RTO is claimed.** Details: [operator guide](docs/operator-guide.md).
+
+## Project status
+
+| Capability | v1.1.x |
 |---|---|
-| Agent workspace disks (`walstore-chunk`), single replica | Supported in v1.0.0; see its [known limits](docs/releases/v1.0.0.md#known-limits) |
-| Replicated volumes (`replication_factor` above 1) | Preview in v1.0.0 ([replicated volumes preview](docs/releases/replicated-volumes-preview.md)) |
-| Kubernetes: Helm install, PVC provisioning, writer/reader check, read-only report and dashboard, CRD status and Events, support-bundle replay | Available (alpha) |
-| Kubernetes: RF=3 multi-volume, CSI reattach recovery, iSCSI ALUA/dm-multipath mounted failover, restart persistence with hostPath | Gated (supported lab) |
-| Kubernetes: `SwBlockVolume` finalizer lifecycle owner, returned-replica ACK eligibility executor | Beta candidate |
-| Kubernetes: NVMe/TCP CSI multipath, returned-replica failback runtime, WAL multi-block record opt-in | Source-gated |
-| Kubernetes: backup, snapshot and restore; returned-replica rebuild traffic | Planned |
+| Local single-replica volumes (`walstore-chunk`) | Supported |
+| NVMe/TCP and iSCSI | Supported; in a standalone setup the guest runs on the holder's host |
+| Incremental checkpoints | Supported |
+| Named snapshots and lazy restore into a new volume | Supported |
+| Planned moves between hosts (operator-run, fenced) | Supported |
+| Volumes up to 1 TiB | Supported; above 256 GiB only at format level 1 (new clusters start at it; upgraded clusters run `sw-block cluster finalize-format`) and only after every host runs v1.1 |
+| Replicated volumes (`replication_factor` above 1) | Preview: no snapshots, restore or moves; a replica that falls behind the retained log needs a manual re-add ([limits](docs/releases/replicated-volumes-preview.md)) |
+| Kubernetes CSI | Alpha; in v1.1.x deleting a PVC may leave its volume behind, and that volume cannot be removed until v1.2 |
+| Remote guests in a standalone setup, authenticated remote NVMe/TCP | Not in v1.1.x |
+| Templates, instant fork | Not in v1.1.x |
 
-Full table and conditions: [Kubernetes status](docs/kubernetes-status.md);
-run evidence: [release notes](docs/releases/README.md).
+Use tagged releases only: `main` is unreleased work. Each release's conditions are in the
+[capabilities](docs/releases/capabilities.md) table and the [release notes](docs/releases/README.md).
 
-**Upgrade note:** blockmaster listens off loopback only with mutual TLS
-(`--tls-cert`, `--tls-key`, `--tls-client-ca`, `--role-file`); the runtime HTTP
-listener always stays on loopback, and `--insecure-external-bind` is refused.
-The Helm chart and the shipped manifests run with mutual TLS; create their
-Secrets first ([quickstart](docs/quickstart-kubernetes.md)).
+## Vision
 
-### Not claimed yet
-
-- Production readiness, SLOs, or a published performance, RTO or RPO claim.
-- `fsync` parity with local disk. Today it is about 1.3× local over NVMe/TCP
-  (see Measured results).
-- ublk at high density. Unprivileged per-volume servers need a privileged
-  control broker, which is not done.
-- Crash-restart recovery of a ublk server. A crashed server fails closed.
-- Multi-replica workspaces combined with chunk snapshots.
-- The experimental engines `smartwal` and `parallel-walstore`: removed in
-  v1.1; their volumes are refused (copy the data to a walstore volume with
-  v1.0.x first).
-- Kubernetes: backup and restore, a production operator, automatic failback
-  or cleanup, upgrade execution, broad compatibility, and more: see
-  [what you should not expect yet](docs/kubernetes-status.md#what-you-should-not-expect-yet).
-
-## Correctness and verification
-
-- **CI** runs `go build`, `go vet` and `go test -short` on every pull request
-  and push to `main` ([workflow](.github/workflows/test.yml)); that set leaves out the four
-  long, disk-heavy packages (a pull request runs those of them it changes);
-  they run in full, together with the legacy-fixture configuration, on a
-  separate test VM for every merge train (commit status `full-suite (pool VM)`
-  on the train head). Crash,
-  mutation, real-SeaweedFS and binary tests are described in the
-  [core design, Part 2](docs/design/block-design.md#part-2-verification-lessons-known-issues),
-  with the known issues.
-- **Formal models**: [TLA+ specifications](docs/spec/README.md) of the
-  protocols where a bug would lose data. Counterexamples became fixes and
-  regression tests ([#152](https://github.com/seaweedfs/seaweed-block/pull/152), [#156](https://github.com/seaweedfs/seaweed-block/pull/156), [#158](https://github.com/seaweedfs/seaweed-block/pull/158), [#159](https://github.com/seaweedfs/seaweed-block/pull/159)).
-- **Fail closed**: recovery that cannot establish a consistent image reports
-  a typed reason (`wal_corrupt`, `io_error`) instead of serving; some
-  suspected damage (`wal_hole_suspected`) is a status warning only.
+Directions, not commitments; no dates.
+- **Lightweight execution:** more volumes per host and less overhead per volume.
+- **Instant workspaces:** shared templates, fast creation, branching.
+- **Continuous persistence:** efficient rolling checkpoints.
+- **Portable state:** recovery, migration and resume across hosts with less operator work.
+- **Storage efficiency:** remote space that is reclaimed and reused, and rolling persistence with low write
+  amplification.
+- **Flexible durability:** replicated volumes out of preview, and replicas combined with checkpoints and snapshots in
+  SeaweedFS.
 
 ## Documentation
 
-- Design: [core](docs/design/block-design.md), [agent workspace](docs/design/agent-workspace-design.md),
-  [Kubernetes block](docs/design/kubernetes-block-design.md), [invariants and state machines](docs/design/invariants.md),
-  [TLA+ specifications](docs/spec/README.md),
-  [workspace measurements](docs/workspace-measurements.md)
-- Operations: [standalone deployment](docs/standalone-deployment.md),
-  [volume lifecycle](docs/volume-lifecycle.md),
-  [Kubernetes quickstart](docs/quickstart-kubernetes.md), [user capabilities](docs/user-capabilities.md)
-- Claims: [Kubernetes status](docs/kubernetes-status.md), [release notes](docs/releases/README.md),
-  [NVMe/TCP supported-lab claim](docs/releases/nvme-tcp-supported-lab.md),
-  [known issues and work in progress](docs/design/block-design.md#24-known-issues-and-work-in-progress)
-- Engineering references, not release-claim sources: [architecture](docs/architecture.md),
-  [developer architecture](docs/developer-architecture.md), [runtime state machines](docs/runtime-state-machines.md)
+| To | Read |
+|---|---|
+| Try it, run the services, restore a snapshot | [Standalone deployment](docs/standalone-deployment.md) |
+| Install, upgrade, finalize, monitor, read typed errors | [Operations manual](docs/operations-manual.md) |
+| Size a host, choose a recovery point, handle host loss | [Operator guide](docs/operator-guide.md) |
+| Move, revoke, delete | [Volume lifecycle](docs/volume-lifecycle.md) |
+| Run on Kubernetes (alpha) | [Kubernetes quick start](docs/quickstart-kubernetes.md), [Kubernetes status](docs/kubernetes-status.md) |
+| See what each release supports | [Capabilities](docs/releases/capabilities.md), [release notes](docs/releases/README.md) |
+| Check the numbers | [Workspace measurements](docs/workspace-measurements.md) |
+| Read the architecture and formal specifications | [Agent workspace design](docs/design/agent-workspace-design.md), [core design](docs/design/block-design.md), [TLA+ specifications](docs/spec/README.md) |
 
-## Development
+## Community and license
 
-```bash
-go build ./... && go vet ./... && go test -short ./...    # what CI runs
-go test ./cmd/sw-block ./core/ops ./core/csi ./core/launcher ./core/host/master -count=1  # release-scoped
-```
-
-The full `go test ./...` sweep may include in-progress packages outside the
-release gate. `scripts/activate-k8s-alpha.sh` remains for local images.
-
-## Community
-
-Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweed-block/issues). Seaweed Block builds on
-[SeaweedFS](https://github.com/seaweedfs/seaweedfs).
-
-## License
-
-Apache-2.0
+Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweed-block/issues). To build and test:
+`go build ./... && go vet ./... && go test -short ./...` (the unit checks; CI also runs the process-level suite).
+Seaweed Block builds on [SeaweedFS](https://github.com/seaweedfs/seaweedfs). License: Apache-2.0.

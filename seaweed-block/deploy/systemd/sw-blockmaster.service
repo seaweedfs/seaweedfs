@@ -13,7 +13,9 @@ User=sw-block
 Group=sw-block
 EnvironmentFile=/etc/sw-block/blockmaster.env
 # systemd creates /var/lib/sw-block-master owned by User/Group. blockvolume
-# units use their own state directories, never this one.
+# units use their own state directories, never this one. It is the only
+# writable state path (ProtectSystem=strict): --authority-store and
+# --lifecycle-store must be under it.
 StateDirectory=sw-block-master
 StateDirectoryMode=0750
 ExecStart=/usr/local/bin/blockmaster \

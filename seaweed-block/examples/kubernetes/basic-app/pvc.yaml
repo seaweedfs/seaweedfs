@@ -1,0 +1,16 @@
+# A PVC on the StorageClass the Helm chart installs (sw-block-dynamic). That
+# class carries the chart's iSCSI CHAP node-stage Secret when CHAP is on (an
+# install with several nodes), so a pod on any node can mount the volume.
+# writer-pod.yaml and reader-pod.yaml use this claim name.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sw-block-example-pvc
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: sw-block-dynamic
+  resources:
+    requests:
+      storage: 64Mi

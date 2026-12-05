@@ -19,7 +19,7 @@ func TestPhase32D3ReadyStatusSurfacesAgree(t *testing.T) {
 		AckProfile:        "best-effort",
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m02",
+		PrimaryNode:       "node-b",
 		PublishTarget:     "127.0.0.1:3260",
 		Epoch:             1,
 		EndpointVersion:   1,
@@ -38,7 +38,7 @@ func TestPhase32D3ReadyStatusSurfacesAgree(t *testing.T) {
 			Epoch:           1,
 			EndpointVersion: 1,
 		},
-		CSIStages:    []CSIStageFact{{NodeName: "m02", Target: "127.0.0.1:3260"}},
+		CSIStages:    []CSIStageFact{{NodeName: "node-b", Target: "127.0.0.1:3260"}},
 		Workload:     &WorkloadCheckFact{WriterVerified: true, ReaderVerified: true},
 		EvidenceRefs: []string{"writer.log", "reader.log"},
 	})}
@@ -104,7 +104,7 @@ func TestPhase32D4BlockedStatusSurfacesAgree(t *testing.T) {
 		PVCName:   "demo-pvc",
 		PVC:       &PVCFact{Phase: "Bound"},
 		KubernetesNodes: []KubernetesNodeFact{{
-			NodeName:     "m02",
+			NodeName:     "node-b",
 			Ready:        true,
 			Schedulable:  true,
 			CSINodeReady: false,
@@ -178,7 +178,7 @@ func TestPhase32D5RestartPromotionStatusSurfacesAgree(t *testing.T) {
 		Status:            ObservationStatusOK,
 		Reason:            "authority_persisted",
 		PrimaryReplica:    "r2",
-		PrimaryNode:       "m02",
+		PrimaryNode:       "node-b",
 		PublishTarget:     "192.168.1.184:3260",
 		Epoch:             2,
 		EndpointVersion:   1,
@@ -202,13 +202,13 @@ func TestPhase32D5RestartPromotionStatusSurfacesAgree(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:          "r1",
-			KubernetesNode:     "m01",
+			KubernetesNode:     "node-a",
 			Role:               "unavailable",
 			Observed:           false,
 			StalePrimaryFenced: true,
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Role:                 "primary",
 			Observed:             true,
 			DurableFrontierKnown: true,
@@ -216,14 +216,14 @@ func TestPhase32D5RestartPromotionStatusSurfacesAgree(t *testing.T) {
 			FrontendAddr:         "192.168.1.184:3260",
 		}, {
 			ReplicaID:            "r3",
-			KubernetesNode:       "tp01",
+			KubernetesNode:       "node-c",
 			Role:                 "replica",
 			Observed:             true,
 			DurableFrontierKnown: true,
 			DurableFrontierLSN:   52,
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName:        "m02",
+			NodeName:        "node-b",
 			Target:          "192.168.1.184:3260",
 			Epoch:           2,
 			EndpointVersion: 1,
@@ -235,7 +235,7 @@ func TestPhase32D5RestartPromotionStatusSurfacesAgree(t *testing.T) {
 
 	summary := RenderObservationReportSummary(cluster)
 	for _, want := range []string{
-		"volume=pvc-restart status=ok pvc=default/demo-pvc primary=r2@m02 frontend=192.168.1.184:3260 rf=3 ack=sync-quorum",
+		"volume=pvc-restart status=ok pvc=default/demo-pvc primary=r2@node-b frontend=192.168.1.184:3260 rf=3 ack=sync-quorum",
 		"managed_volume=pvc-restart status=recovered reason=csi_reattach_recovered",
 		"managed_volume_condition=Ready status=True reason=csi_reattach_recovered severity=info",
 		"managed_volume_condition=Recovered status=True reason=csi_reattach_recovered severity=info",
@@ -261,9 +261,9 @@ func TestPhase32D5RestartPromotionStatusSurfacesAgree(t *testing.T) {
 func TestPhase32D6MultiVolumeStatusSurfacesKeepVolumesIndependent(t *testing.T) {
 	cluster := NewClusterEvidence(time.Date(2026, 5, 25, 22, 15, 0, 0, time.UTC))
 	cluster.Volumes = []VolumeEvidence{
-		phase32VolumeEvidence("pvc-a", "app-a", "r1", "m01", "192.168.1.181:3260"),
-		phase32VolumeEvidence("pvc-b", "app-b", "r2", "m02", "192.168.1.184:3260"),
-		phase32VolumeEvidence("pvc-c", "app-c", "r3", "tp01", "192.168.1.188:3260"),
+		phase32VolumeEvidence("pvc-a", "app-a", "r1", "node-a", "192.168.1.181:3260"),
+		phase32VolumeEvidence("pvc-b", "app-b", "r2", "node-b", "192.168.1.184:3260"),
+		phase32VolumeEvidence("pvc-c", "app-c", "r3", "node-c", "192.168.1.188:3260"),
 	}
 	cluster.ManagedVolumes = []ManagedVolumeProjection{
 		phase32ReadyManagedProjection("pvc-a", "app-a", "r1", "192.168.1.181:3260"),
@@ -298,9 +298,9 @@ func TestPhase32D6MultiVolumeStatusSurfacesKeepVolumesIndependent(t *testing.T) 
 
 	summary := RenderObservationReportSummary(cluster)
 	for _, want := range []string{
-		"volume=pvc-a status=ok pvc=default/app-a primary=r1@m01 frontend=192.168.1.181:3260 rf=3 ack=sync-quorum",
-		"volume=pvc-b status=ok pvc=default/app-b primary=r2@m02 frontend=192.168.1.184:3260 rf=3 ack=sync-quorum",
-		"volume=pvc-c status=ok pvc=default/app-c primary=r3@tp01 frontend=192.168.1.188:3260 rf=3 ack=sync-quorum",
+		"volume=pvc-a status=ok pvc=default/app-a primary=r1@node-a frontend=192.168.1.181:3260 rf=3 ack=sync-quorum",
+		"volume=pvc-b status=ok pvc=default/app-b primary=r2@node-b frontend=192.168.1.184:3260 rf=3 ack=sync-quorum",
+		"volume=pvc-c status=ok pvc=default/app-c primary=r3@node-c frontend=192.168.1.188:3260 rf=3 ack=sync-quorum",
 	} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("summary missing %q:\n%s", want, summary)

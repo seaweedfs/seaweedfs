@@ -5,7 +5,7 @@ not a scheduler, queue, or remote agent.
 
 ## Purpose
 
-M01/M02 are shared test resources. Before this contract, a developer or QA
+node-a/node-b are shared test resources. Before this contract, a developer or QA
 operator could see result bundles after a run, but could not reliably answer:
 
 - what is running now,
@@ -60,8 +60,8 @@ Scenario registrations may declare:
 ```json
 {
   "resources": {
-    "group": "m02-block-lab",
-    "exclusive": ["node:m02", "iscsi:m02", "k3s:m02"],
+    "group": "node-b-block-lab",
+    "exclusive": ["node:node-b", "iscsi:node-b", "k3s:node-b"],
     "ports": [3260, 4420]
   }
 }
@@ -97,7 +97,7 @@ state  run_id  scenario  source_commit  updated_at  locks  artifact_dir
 - No periodic heartbeat inside a long phase.
 - No per-phase progress in the product-local runner; active records show
   start/terminal ownership only.
-- No remote agent on M01/M02.
+- No remote agent on node-a/node-b.
 - No product cleanup or repair action.
 - No guarantee that external `swblock` has this exact implementation yet; this
   is the product-local contract to port into the standalone runner.

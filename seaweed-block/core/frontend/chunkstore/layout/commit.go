@@ -536,6 +536,15 @@ func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, sessi
 				ok, err = ownedBySession(ctx, os, rel, session)
 			}
 			got[i] = outcome{done: true, ok: ok, err: err}
+			if ok && err == nil {
+				// One completed object from this plan, after every ownership
+				// and conditional-adoption guard. Failed attempts never renew.
+				if progress, observes := os.(interface {
+					CommitObjectVerified(context.Context, string)
+				}); observes {
+					progress.CommitObjectVerified(ctx, rel)
+				}
+			}
 			if err != nil || !ok {
 				failed.Store(true)
 			}

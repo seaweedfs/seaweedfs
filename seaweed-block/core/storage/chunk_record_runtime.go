@@ -28,7 +28,7 @@ func chunkRecordStateCode(k chunkkernel.Kind) (uint8, error) {
 
 // kindByCode is chunkRecordKind for a code the runtime itself stored (every
 // one valid): the record keeps each chunk's state as its one-byte page code,
-// not the kernel's string (16 B a chunk; r2.735).
+// not the kernel's string (16 B a chunk).
 var kindByCode = [6]chunkkernel.Kind{1: chunkkernel.Absent, 2: chunkkernel.Partial, 3: chunkkernel.Unknown, 4: chunkkernel.HashUnpublished, 5: chunkkernel.HashPublished}
 
 func chunkRecordKind(code uint8) (chunkkernel.Kind, error) {

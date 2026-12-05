@@ -22,7 +22,7 @@ func TestManagedVolumeProjection_HealthyFirstVolumeReady(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:            "r1",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Role:                 "primary",
 			Observed:             true,
 			DurableFrontierKnown: true,
@@ -30,7 +30,7 @@ func TestManagedVolumeProjection_HealthyFirstVolumeReady(t *testing.T) {
 			FrontendAddr:         "127.0.0.1:3260",
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName: "m02",
+			NodeName: "node-b",
 			Target:   "127.0.0.1:3260",
 		}},
 		Workload: &WorkloadCheckFact{
@@ -161,7 +161,7 @@ func TestManagedVolumeProjection_BlocksMissingNVMeMultipath(t *testing.T) {
 			FrontendNSID:     1,
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName: "m02",
+			NodeName: "node-b",
 			Target:   "/var/lib/kubelet/plugins/kubernetes.io/csi",
 		}},
 		Workload: &WorkloadCheckFact{
@@ -220,18 +220,18 @@ func TestManagedVolumeProjection_LoopbackCrossNodeBlocked(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Role:           "primary",
 			Observed:       true,
 			FrontendAddr:   "127.0.0.1:3260",
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName: "m02",
+			NodeName: "node-b",
 			Target:   "127.0.0.1:3260",
 		}},
 		PodMounts: []PodMountFact{{
 			PodName:  "writer",
-			NodeName: "m02",
+			NodeName: "node-b",
 			Phase:    "Pending",
 		}},
 	})
@@ -271,7 +271,7 @@ func TestManagedVolumeProjection_NVMeLoopbackCrossNodeBlocked(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:        "r1",
-			KubernetesNode:   "m02",
+			KubernetesNode:   "node-b",
 			Role:             "primary",
 			Observed:         true,
 			FrontendProtocol: "nvme",
@@ -280,12 +280,12 @@ func TestManagedVolumeProjection_NVMeLoopbackCrossNodeBlocked(t *testing.T) {
 			FrontendNSID:     1,
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName: "m01",
+			NodeName: "node-a",
 			Target:   "127.0.0.1:4420",
 		}},
 		PodMounts: []PodMountFact{{
 			PodName:  "writer",
-			NodeName: "m01",
+			NodeName: "node-a",
 			Phase:    "Pending",
 		}},
 	})
@@ -349,7 +349,7 @@ func TestManagedVolumeProjection_WriterFailedMountBlocked(t *testing.T) {
 		},
 		PodMounts: []PodMountFact{{
 			PodName:  "writer",
-			NodeName: "m02",
+			NodeName: "node-b",
 			Phase:    "Pending",
 			Reason:   ReasonWriterMountFailed,
 			Message:  "MountVolume.MountDevice failed",
@@ -374,7 +374,7 @@ func TestManagedVolumeProjection_CSINodeImagePullBlocked(t *testing.T) {
 			Phase: "Bound",
 		},
 		KubernetesNodes: []KubernetesNodeFact{{
-			NodeName:     "m02",
+			NodeName:     "node-b",
 			Ready:        true,
 			CSINodeReady: false,
 			Reason:       ReasonCSINodeImagePullFailed,
@@ -414,24 +414,24 @@ func TestManagedVolumeProjection_TransparentISCSIALUARecovered(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:          "r1",
-			KubernetesNode:     "m01",
+			KubernetesNode:     "node-a",
 			Role:               "unavailable",
 			Observed:           false,
 			StalePrimaryFenced: true,
 		}, {
 			ReplicaID:      "r2",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Role:           "primary",
 			Observed:       true,
 			FrontendAddr:   "192.168.1.184:3261",
 		}, {
 			ReplicaID:      "r3",
-			KubernetesNode: "tp01",
+			KubernetesNode: "node-c",
 			Role:           "replica",
 			Observed:       true,
 		}},
 		HostPaths: []HostPathFact{{
-			NodeName:       "m02",
+			NodeName:       "node-b",
 			Protocol:       "iscsi",
 			Target:         "192.168.1.184:3261",
 			State:          HostPathStateActiveOptimized,
@@ -468,7 +468,7 @@ func TestManagedVolumeProjection_MissingMultipathBlocksTransparentClaim(t *testi
 			PublishTarget:   "192.168.1.184:3261",
 		},
 		HostPaths: []HostPathFact{{
-			NodeName:       "m02",
+			NodeName:       "node-b",
 			Protocol:       "iscsi",
 			Target:         "192.168.1.184:3261",
 			State:          HostPathStateSinglePath,
@@ -503,7 +503,7 @@ func TestManagedVolumeProjection_NVMeANASeamDoesNotInferTransparentRecovery(t *t
 			PublishTarget:  "10.0.0.1:4420",
 		},
 		HostPaths: []HostPathFact{{
-			NodeName: "m02",
+			NodeName: "node-b",
 			Protocol: "nvme",
 			Target:   "nqn.2026-05.io.seaweedfs:pvc-nvme",
 			State:    HostPathStateANAOptimized,
@@ -530,19 +530,19 @@ func TestManagedVolumeProjection_FactOrderIndependent(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:          "r1",
-			KubernetesNode:     "m01",
+			KubernetesNode:     "node-a",
 			Role:               "unavailable",
 			Observed:           false,
 			StalePrimaryFenced: true,
 		}, {
 			ReplicaID:      "r2",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Role:           "primary",
 			Observed:       true,
 			FrontendAddr:   "192.168.1.184:3260",
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName: "m02",
+			NodeName: "node-b",
 			Target:   "192.168.1.184:3260",
 			Reattach: true,
 		}},
@@ -569,11 +569,11 @@ func TestManagedVolumeProjection_ActionInvariantRefs(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Role:           "primary",
 			Observed:       true,
 		}},
-		CSIStages: []CSIStageFact{{NodeName: "m02", Target: "127.0.0.1:3260"}},
+		CSIStages: []CSIStageFact{{NodeName: "node-b", Target: "127.0.0.1:3260"}},
 	})
 
 	action := findManagedVolumeAction(blocked.Actions, ManagedVolumeActionReinstallExternalISCSI)
@@ -644,13 +644,13 @@ func TestManagedVolumeProjection_NodeLossReattachRecovered(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:          "r1",
-			KubernetesNode:     "m01",
+			KubernetesNode:     "node-a",
 			Role:               "unavailable",
 			Observed:           false,
 			StalePrimaryFenced: true,
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Role:                 "primary",
 			Observed:             true,
 			DurableFrontierKnown: true,
@@ -658,14 +658,14 @@ func TestManagedVolumeProjection_NodeLossReattachRecovered(t *testing.T) {
 			FrontendAddr:         "192.168.1.184:3260",
 		}, {
 			ReplicaID:            "r3",
-			KubernetesNode:       "tp01",
+			KubernetesNode:       "node-c",
 			Role:                 "replica",
 			Observed:             true,
 			DurableFrontierKnown: true,
 			DurableFrontierLSN:   52,
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName:        "m02",
+			NodeName:        "node-b",
 			Target:          "192.168.1.184:3260",
 			Epoch:           2,
 			EndpointVersion: 1,
@@ -709,7 +709,7 @@ func TestManagedVolumeProjection_ReturnedPreviousPrimaryStaysFrontendFenced(t *t
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:            "r1",
-			KubernetesNode:       "m01",
+			KubernetesNode:       "node-a",
 			Observed:             true,
 			Role:                 "replica",
 			ReplicationRole:      "ready",
@@ -722,7 +722,7 @@ func TestManagedVolumeProjection_ReturnedPreviousPrimaryStaysFrontendFenced(t *t
 			StalePrimaryFenced:   true,
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Observed:             true,
 			Role:                 "primary",
 			DurableFrontierKnown: true,
@@ -777,7 +777,7 @@ func TestManagedVolumeProjection_ReturnedReplicaFailbackActionAfterAckEligibilit
 			StalePrimaryFenced:   true,
 		}, {
 			ReplicaID:            "r2",
-			KubernetesNode:       "m02",
+			KubernetesNode:       "node-b",
 			Observed:             true,
 			Role:                 "primary",
 			DurableFrontierKnown: true,
@@ -843,19 +843,19 @@ func TestManagedVolumeProjection_InvalidDualPrimaryBeatsReady(t *testing.T) {
 		},
 		Replicas: []ReplicaFact{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Role:           "primary",
 			Observed:       true,
 			FrontendAddr:   "192.168.1.181:3260",
 		}, {
 			ReplicaID:      "r2",
-			KubernetesNode: "m02",
+			KubernetesNode: "node-b",
 			Role:           "primary",
 			Observed:       true,
 			FrontendAddr:   "192.168.1.184:3260",
 		}},
 		CSIStages: []CSIStageFact{{
-			NodeName: "m02",
+			NodeName: "node-b",
 			Target:   "192.168.1.181:3260",
 		}},
 		Workload: &WorkloadCheckFact{

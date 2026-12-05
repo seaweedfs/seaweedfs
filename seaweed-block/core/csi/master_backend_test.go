@@ -383,6 +383,7 @@ func TestControlStatusLookup_DoesNotMergeNVMeFrontendsWithDifferentNQN(t *testin
 }
 
 type fakeLifecycleClient struct {
+	deleteErr error // the master's answer to DeleteVolume
 	control.LifecycleServiceClient
 	createReq *control.CreateVolumeRequest
 	deleteReq *control.DeleteVolumeRequest
@@ -405,6 +406,9 @@ func (f *fakeLifecycleClient) CreateVolume(_ context.Context, req *control.Creat
 
 func (f *fakeLifecycleClient) DeleteVolume(_ context.Context, req *control.DeleteVolumeRequest, _ ...grpc.CallOption) (*control.DeleteVolumeResponse, error) {
 	f.deleteReq = req
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
 	return &control.DeleteVolumeResponse{}, nil
 }
 

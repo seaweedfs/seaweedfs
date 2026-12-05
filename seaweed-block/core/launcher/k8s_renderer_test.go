@@ -272,12 +272,9 @@ func TestG15d_K8sRenderer_DurableHostPathPreservesOwnerRefAndStatus(t *testing.T
 	}
 	raw := string(manifests[0].YAML)
 	for _, want := range []string{
-		"namespace: default",
-		"ownerReferences:",
-		"kind: PersistentVolumeClaim",
-		"name: demo-pvc",
-		"uid: uid-123",
-		"controller: true",
+		"namespace: kube-system",
+		"sw-block.seaweedfs.com/pvc-name: demo-pvc",
+		"sw-block.seaweedfs.com/pvc-uid: uid-123",
 		"hostPath:",
 		"path: /var/lib/sw-block/testops-run",
 		"type: DirectoryOrCreate",
@@ -499,16 +496,25 @@ func TestG15d_K8sRenderer_CanAttachPVCOwnerReference(t *testing.T) {
 	}
 	raw := string(manifests[0].YAML)
 	for _, want := range []string{
-		"namespace: default",
-		"ownerReferences:",
-		"apiVersion: v1",
-		"kind: PersistentVolumeClaim",
-		"name: demo-pvc",
-		"uid: uid-123",
-		"controller: true",
+		"namespace: kube-system",
+		"sw-block.seaweedfs.com/pvc-namespace: default",
+		"sw-block.seaweedfs.com/pvc-name: demo-pvc",
+		"sw-block.seaweedfs.com/pvc-uid: uid-123",
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("manifest missing %q:\n%s", want, raw)
+		}
+	}
+}
+
+func TestK8sRendererPutsNoOwnerReferenceAcrossNamespaces(t *testing.T) {
+	manifests, err := RenderBlockVolumeDeployments(sampleWorkloadPlan(), K8sRenderConfig{MasterAddr: "m:9333", OwnerReferenceToPVC: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range manifests {
+		if strings.Contains(string(m.YAML), "ownerReferences:") {
+			t.Fatalf("%s: an ownerReference cannot cross namespaces", m.Name)
 		}
 	}
 }

@@ -532,6 +532,11 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		if !ok || !capabilities.BoundsHeadStep() {
 			return nil, errChunkRemoteCapabilities
 		}
+		// Its HEAD writes follow the holder's live format level, so a level
+		// adopted at a lease renewal reaches the next cut with no restart.
+		if src, ok := inner.(interface{ SetFormatLevelSource(func() uint8) }); ok {
+			src.SetFormatLevelSource(p.liveFormatLevel)
+		}
 		p.mu.Lock()
 		h.layoutHolder, h.layoutHead, h.layoutRemote = me, st, inner
 		p.mu.Unlock()
@@ -574,8 +579,11 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Budget:              p.cfg.ChunkBudget,
 		COWSpillLimit:       p.cfg.ChunkCOWSpillLimit,
 		COWSpillFree:        spillFree(p.cfg.StorageRoot),
-		CaptureAllowed: func() error {
-			cur := p.view.Projection()
+		CaptureAllowed: func(ctx context.Context) error {
+			cur, err := p.projectionWithin(ctx)
+			if err != nil {
+				return err
+			}
 			if !cur.Healthy || cur.VolumeID != volumeID || lin.volumeID != volumeID {
 				return fmt.Errorf("%w: volume %s is not a healthy primary here", ErrChunkNotPrimary, volumeID)
 			}
@@ -1086,6 +1094,8 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			continue
 		}
 		cutCtx, cancel := p.chunkCutContext(ctx)
+		// A scheduled cut: a plain detach may preempt it (CutTime r7).
+		cutCtx = storage.WithScheduledCut(cutCtx)
 		if taker != nil && ticket == nil {
 			dueAt := s.lastSuccess.Add(pol.interval)
 			if !s.firstDue.IsZero() {
@@ -1436,26 +1446,24 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 		if timeout <= 0 {
 			timeout = time.Minute
 		}
-		err := boundedPass(ctx, layer, current, timeout, func(passCtx context.Context) error {
-			p.mu.Lock()
-			h := p.volumes[volumeID]
-			var slot *maintenanceSlot
-			if h != nil && h.chunk == layer {
-				slot = h.maintenance
-			}
-			p.mu.Unlock()
-			if slot == nil {
-				return p.cfg.ChunkMaintenance(passCtx, volumeID)
-			}
+		p.mu.Lock()
+		h := p.volumes[volumeID]
+		var slot *maintenanceSlot
+		if h != nil && h.chunk == layer {
+			slot = h.maintenance
+		}
+		p.mu.Unlock()
+		passCtx := ctx
+		if slot != nil {
 			slot.begin()
-			err := p.cfg.ChunkMaintenance(context.WithValue(passCtx, maintenanceContextKey{}, slot), volumeID)
-			observedErr := err
-			if observedErr == nil {
-				observedErr = passCtx.Err()
-			}
-			slot.end(observedErr)
-			return err
+			passCtx = context.WithValue(ctx, maintenanceContextKey{}, slot)
+		}
+		err := maintenancePass(passCtx, layer, current, timeout, func(passCtx context.Context) error {
+			return p.cfg.ChunkMaintenance(passCtx, volumeID)
 		})
+		if slot != nil {
+			slot.end(err)
+		}
 		if err == nil && observed != nil {
 			seen = observed
 		}
@@ -1489,7 +1497,13 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 // projection has no change channel: one bounded watcher belongs to the
 // pass, never to an individual tick, and is joined before return.
 func boundedPass(ctx context.Context, layer storage.ChunkLayer, current func() bool, timeout time.Duration, fn func(context.Context) error) error {
-	passCtx, cancel := context.WithTimeout(ctx, timeout)
+	var passCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		passCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		passCtx, cancel = context.WithCancel(ctx)
+	}
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
@@ -1603,9 +1617,9 @@ func chunkFenced(volumeID string, h *volHandle) error {
 func (p *DurableProvider) chunkCutContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := p.cfg.ChunkCutTimeout
 	if timeout <= 0 {
-		timeout = 5 * time.Minute
+		timeout = storage.DefaultCutProgressWindow
 	}
-	return context.WithTimeout(ctx, timeout)
+	return storage.WithCutProgressWindow(ctx, timeout)
 }
 
 func (p *DurableProvider) CutVolume(ctx context.Context, volumeID string, minLSN uint64) (storage.ChunkCutResult, error) {
@@ -1613,7 +1627,7 @@ func (p *DurableProvider) CutVolume(ctx context.Context, volumeID string, minLSN
 	defer cancel()
 	h, layer, err := p.chunkHandle(volumeID)
 	if err != nil {
-		return storage.ChunkCutResult{}, err
+		return storage.ChunkCutResult{}, storage.CutWindowError(ctx, err)
 	}
 	if hook := p.testAfterChunkResolve; hook != nil {
 		hook()
@@ -1628,12 +1642,38 @@ func (p *DurableProvider) CutVolume(ctx context.Context, volumeID string, minLSN
 	}
 	r, err := layer.Cut(ctx)
 	if err != nil {
-		return storage.ChunkCutResult{}, err
+		return storage.ChunkCutResult{}, storage.CutWindowError(ctx, err)
 	}
 	if r.H < minLSN {
 		return storage.ChunkCutResult{}, fmt.Errorf("durable: cut of %s reached LSN %d, below %d", volumeID, r.H, minLSN)
 	}
 	return r, nil
+}
+
+// AdmitManualCut reserves capture without queueing. The control owns the
+// returned worker and must run it once, including when shutdown cancels it.
+func (p *DurableProvider) AdmitManualCut(ctx context.Context, volumeID string, minLSN uint64, id string) (func(context.Context) (storage.ChunkCutResult, error), error) {
+	h, layer, err := p.chunkHandle(volumeID)
+	if err != nil {
+		return nil, err
+	}
+	if minLSN > 0 && minLSN > h.storage.NextLSN()-1 {
+		return nil, fmt.Errorf("durable: cut to LSN %d was never written", minLSN)
+	}
+	work, err := storage.AdmitManualChunkCut(ctx, layer, id)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (storage.ChunkCutResult, error) {
+		if minLSN > 0 {
+			ctx = hostlimit.WithClass(ctx, hostlimit.Urgent)
+		}
+		r, err := work(ctx)
+		if err == nil && r.H < minLSN {
+			err = fmt.Errorf("durable: cut reached LSN %d, below %d", r.H, minLSN)
+		}
+		return r, err
+	}, nil
 }
 
 // DetachVolume is a clean stop's final cut (B9 W2 Â§3.6): it stops the
@@ -1992,6 +2032,11 @@ func (p *DurableProvider) retryUnknownDetach(volumeID string, h *volHandle, laye
 				how, _, err = layer.SettleDetach(ctx)
 			}
 			cancel()
+			// A completed read-back of this holder's HEAD is one step; a foreign
+			// HEAD (fenced) is terminal and renews nothing (CutTime r8c).
+			if err == nil && how != storage.DetachFenced {
+				h.readBacks.Add(1)
+			}
 			switch {
 			case err == nil && how == storage.DetachApplied:
 				log.Printf("durable: unknown stop of volume=%s resolved: detached", volumeID)

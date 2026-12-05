@@ -24,7 +24,7 @@ func TestChunkBudgetAdmissionRefusalIsRetryable(t *testing.T) {
 func TestNamedSnapshotWindowAbortNeverSubstitutesPoint(t *testing.T) {
 	fp, ctl := adapterFixture(t)
 	fp.cutErr = storage.ErrCutCOWAborted
-	info, err := ctl.Snapshot(context.Background(), "v1", ChunkSnapshotRequest{Name: "exact-point", RequestID: "attempt-1"})
+	info, err := snapshotNow(ctl, context.Background(), "v1", ChunkSnapshotRequest{Name: "exact-point", RequestID: "attempt-1"})
 	if !errors.Is(err, storage.ErrCutCOWAborted) || fp.cuts != 1 || info.HeadGen != 0 {
 		t.Fatalf("snapshot=%+v cuts=%d err=%v", info, fp.cuts, err)
 	}

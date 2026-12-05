@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 )
 
@@ -29,13 +30,20 @@ import (
 
 // The sentence volume stop ends with (and the help and the page say): what
 // it promises, and only that.
-const stopRecoveryPoint = "recovery point in the object store: the cut at %s; writes after it are on this host only"
+// It is printed after the unit stopped, so it speaks of the writes between
+// the cut and the stop, in the past: with no guest counted at the check, only
+// a guest that connected after it can have made one. stopRecoveryPointForced
+// closes a stop that went on with a guest connected or uncounted (--force).
+const (
+	stopRecoveryPoint       = "recovery point in the object store: the cut at %s; the unit is stopped, and a write acknowledged after the cut (only from a guest that connected after the check) is on this host's disk only"
+	stopRecoveryPointForced = "recovery point in the object store: the cut at %s; the unit is stopped, and writes a guest made after the cut (one was connected or could not be counted: --force) are on this host's disk only"
+)
 
-const volumeUsage = `usage: sudo sw-block volume start <volume> [flags]
-       sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]
-       sudo sw-block volume backup <volume> --name S
-       sudo sw-block volume restore <volume> --snapshot S --as <new> [start flags for <new>]
-       sudo sw-block volume restore <volume> --snapshot S --as <new> --abort
+const volumeUsage = `usage: sudo /usr/local/bin/sw-block volume start <volume> [flags]
+       sudo /usr/local/bin/sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]
+       sudo /usr/local/bin/sw-block volume backup <volume> --name S
+       sudo /usr/local/bin/sw-block volume restore <volume> --snapshot S --as <new> [start flags for <new>]
+       sudo /usr/local/bin/sw-block volume restore <volume> --snapshot S --as <new> --abort
 
 start: an existing volume (in the cluster spec) as the systemd unit
 sw-blockvolume@<volume>: writes /etc/sw-block/volumes/<volume>.env, resolves
@@ -46,7 +54,10 @@ can create one: add it to blockmaster's cluster spec and restart blockmaster
 
 stop: refuses while a guest is connected (unless --force), takes a cut,
 refuses when the cut failed or its outcome is unknown (unless --no-cut),
-stops the unit, and ends with: "` + stopRecoveryPoint + `".
+releases a walstore-chunk volume's lease (released only when blockmaster
+recorded it; otherwise "not released" or "release not confirmed" and exit
+1), stops and disables the unit so it stays stopped across reboot, and
+ends with: "` + stopRecoveryPoint + `".
 
 backup: a named snapshot of a running walstore-chunk volume (--name is
 required; the same command with the same --name resumes it, never a second).
@@ -102,6 +113,21 @@ func runVolume(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 2 || !strings.Contains(" start stop backup restore ", " "+args[0]+" ") {
 		fmt.Fprintln(stderr, volumeHelp())
 		return ops.VolumeStatusExitInvalid
+	}
+	if asksHelp(args[1:]) { // the usage and the verb's flags, to stdout; it needs no root
+		fmt.Fprintln(stdout, volumeHelp())
+		fmt.Fprintln(stdout)
+		switch args[0] {
+		case "start":
+			_, _, _ = parseVolumeStart(args[1:], stdout)
+		case "stop":
+			_, _ = parseVolumeStop(args[1:], stdout)
+		case "backup":
+			_, _ = parseVolumeBackup(args[1:], stdout)
+		default:
+			_, _ = parseVolumeRestore(args[1:], stdout)
+		}
+		return 0
 	}
 	if os.Geteuid() != 0 {
 		fmt.Fprintf(stderr, "sw-block volume %s: needs root (systemctl and /etc/sw-block): run with sudo\n", args[0])
@@ -243,14 +269,13 @@ func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, st
 		v.LayoutID = id.String()
 	}
 	path := filepath.Join(env.EtcDir, v.VolumeID+".env")
-	if err := env.step(stdout, "settings", "write "+path); err != nil {
-		return fail("settings", err.Error(), "run the same command again")
-	}
 	body := renderEnv("# sw-block volume start "+v.VolumeID+": settings of "+unit+"\n", v.env())
 	old, err := os.ReadFile(path)
 	switch {
 	case err == nil && string(old) == body:
-		fmt.Fprintln(stdout, "  unchanged")
+		if err := env.step(stdout, "settings", "keep "+path+" (unchanged)"); err != nil {
+			return fail("settings", err.Error(), "run the same command again")
+		}
 	case err == nil && !o.Replace:
 		return fail("settings", path+" exists with other settings", "pass --replace to replace it (stop the volume first), or start another volume")
 	case err != nil && !errors.Is(err, os.ErrNotExist):
@@ -262,11 +287,19 @@ func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, st
 				return fail("settings", "cannot tell whether "+unit+" is stopped: "+serr.Error(), "check systemctl, then run the same command again")
 			}
 			if !unitStopped(st) {
-				return fail("settings", unit+" is "+st, "stop it first: sudo sw-block volume stop "+v.VolumeID)
+				return fail("settings", unit+" is "+st, "stop it first: sudo /usr/local/bin/sw-block volume stop "+v.VolumeID)
 			}
+		}
+		if err := env.step(stdout, "settings", "write "+path); err != nil {
+			return fail("settings", err.Error(), "run the same command again")
 		}
 		if err := writeFileAtomic(path, []byte(body), 0o640); err != nil {
 			return fail("settings", err.Error(), "")
+		}
+	}
+	if v.Chunk {
+		if code := prepareVolumeStart(ctx, v, stdout, stderr); code != 0 {
+			return code
 		}
 	}
 	if err := env.step(stdout, "unit", "systemctl enable --now "+unit); err != nil {
@@ -299,10 +332,28 @@ func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, st
 	fmt.Fprintf(stdout, "Connect:\n  sudo nvme connect -t tcp -a %s -s %s -n %s --ctrl-loss-tmo=180 --reconnect-delay=2\n",
 		shQuote(hostOf(v.NVMeListen)), shQuote(portOf(v.NVMeListen)), shQuote(v.NQN))
 	if v.ISCSIListen != "" {
-		fmt.Fprintf(stdout, "  sudo iscsiadm -m discovery -t sendtargets -p %s\n", shQuote(v.ISCSIListen))
+		fmt.Fprintf(stdout, "Or over iSCSI:\n  sudo iscsiadm -m discovery -t sendtargets -p %s\n  sudo iscsiadm -m node -T %s -p %s --login\n",
+			shQuote(v.ISCSIListen), shQuote(v.IQN), shQuote(v.ISCSIListen))
+		fmt.Fprintf(stdout, "Before stopping: unmount it, then sudo nvme disconnect -n %s (over iSCSI: sudo iscsiadm -m node -T %s -p %s --logout); then sudo /usr/local/bin/sw-block volume stop %s\n",
+			shQuote(v.NQN), shQuote(v.IQN), shQuote(v.ISCSIListen), v.VolumeID)
+		return 0
 	}
-	fmt.Fprintf(stdout, "Before stopping: unmount it, then sudo nvme disconnect -n %s; then sudo sw-block volume stop %s\n", shQuote(v.NQN), v.VolumeID)
+	fmt.Fprintf(stdout, "Before stopping: unmount it, then sudo nvme disconnect -n %s; then sudo /usr/local/bin/sw-block volume stop %s\n", shQuote(v.NQN), v.VolumeID)
 	return 0
+}
+
+// asksHelp says whether args ask for the usage (-h, -help, --help, before
+// any "--" terminator).
+func asksHelp(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "-h", "-help", "--help":
+			return true
+		}
+	}
+	return false
 }
 
 func hostOf(addr string) string {
@@ -376,6 +427,7 @@ type stopOpts struct {
 	Volume       string
 	Force, NoCut bool
 	Timeout      time.Duration
+	Deadline     time.Time // optional absolute bound on the cut (--deadline)
 }
 
 func parseVolumeStop(args []string, stderr io.Writer) (stopOpts, error) {
@@ -384,9 +436,17 @@ func parseVolumeStop(args []string, stderr io.Writer) (stopOpts, error) {
 	var o stopOpts
 	fs.BoolVar(&o.Force, "force", false, "stop although a guest is connected (it gets I/O errors), or although whether one is connected cannot be read")
 	fs.BoolVar(&o.NoCut, "no-cut", false, "stop without a cut (or although the cut failed): the recovery point in the object store does not move")
-	fs.DurationVar(&o.Timeout, "timeout", 2*time.Minute, "bound on the cut")
+	fs.DurationVar(&o.Timeout, "timeout", 2*time.Minute, "the cut's progress window: the stop waits while the cut progresses and gives up (outcome unknown) only after this long without progress")
+	deadline := fs.String("deadline", "", "optional absolute RFC3339 deadline: the only total bound on the cut")
 	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
 		return o, err
+	}
+	if *deadline != "" {
+		d, err := time.Parse(time.RFC3339Nano, *deadline)
+		if err != nil || d.IsZero() {
+			return o, errors.New("--deadline must be an absolute RFC3339 time")
+		}
+		o.Deadline = d
 	}
 	if fs.NArg() != 1 || !volumeNameRE.MatchString(fs.Arg(0)) {
 		fmt.Fprintln(stderr, volumeHelp())
@@ -426,7 +486,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 	unit := volumeUnit(o.Volume)
 	e, err := readEnvFile(filepath.Join(env.EtcDir, o.Volume+".env"))
 	if err != nil {
-		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo sw-block volume start?)", err, o.Volume))
+		return refuse("settings", fmt.Sprintf("%v (was %s started with sudo /usr/local/bin/sw-block volume start?)", err, o.Volume))
 	}
 	status := e["SWB_STATUS_ADDR"]
 	st, serr := unitState(ctx, env, unit)
@@ -434,7 +494,20 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 	case serr != nil:
 		return refuse("unit", "cannot tell whether "+unit+" runs: "+serr.Error()+"; nothing was done")
 	case unitStopped(st):
+		if code := disableStoppedVolumeUnit(ctx, env, unit, stdout, stderr); code != 0 {
+			return code
+		}
 		fmt.Fprintf(stdout, "sw-block volume stop: %s is not running (%s): nothing to cut or stop\n", unit, st)
+		if e["SWB_DURABLE_IMPL"] != "walstore-chunk" {
+			return 0
+		}
+		// A rerun reads the master's lease record: released, moved, or the
+		// lease ended without a release. It never asks for another run.
+		r := releaseLease(ctx, env, e, false, stdout)
+		fmt.Fprintln(stdout, r.Message)
+		if !r.Released && !r.Legacy {
+			return 1
+		}
 		return 0
 	}
 	if st != "active" {
@@ -472,7 +545,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		final = "walstore: no object store; all data is on this host only"
 	case o.NoCut:
 		fmt.Fprintln(stdout, "+ no cut (--no-cut)")
-		final = "no cut taken (--no-cut): " + lastConfirmedCut(ctx, env, status, o.Volume) + "; writes after it are on this host only"
+		final = "no cut taken (--no-cut): " + lastConfirmedCut(ctx, env, status, o.Volume) + "; the unit is stopped, and writes acknowledged after it are on this host's disk only"
 	default:
 		if err := env.step(stdout, "cut", "cut "+o.Volume+" (publish to the object store)"); err != nil {
 			return refuse("cut", err.Error())
@@ -480,19 +553,33 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		// The time printed is taken before the request: the cut's barrier is
 		// no earlier, so "writes after it" never claims a write the cut missed.
 		cutAt := env.Now()
-		res, err := volumeCut(ctx, env, status, o.Volume, o.Timeout)
+		res, err := volumeCut(ctx, env, status, o.Volume, o.Timeout, o.Deadline)
 		if err != nil {
 			return refuse("cut", fmt.Sprintf("%v. Nothing was stopped; the local data is safe on this host; %s. "+
 				"A cut that timed out keeps what it uploaded: running the same command again continues from it. "+
 				"Or pass --no-cut to stop without a cut.", err, lastConfirmedCut(ctx, env, status, o.Volume)))
 		}
 		fmt.Fprintf(stdout, "  cut: LSN %d, head generation %d (the time below is the request's start; the cut covers every write before it)\n", *res.CutLSN, *res.HeadGen)
-		final = fmt.Sprintf(stopRecoveryPoint, cutAt.UTC().Format(time.RFC3339))
+		point := stopRecoveryPoint
+		if gerr != nil || g.Connected > 0 { // only with --force, which a connected or uncounted guest needs
+			point = stopRecoveryPointForced
+		}
+		final = fmt.Sprintf(point, cutAt.UTC().Format(time.RFC3339))
 	}
-	return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
+	if !chunk {
+		return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
+	}
+	// The holder releases its lease before the unit stops: a SIGTERM drains
+	// without the recorded release, and only that record reads stopped.
+	r := releaseLease(ctx, env, e, true, stdout)
+	fmt.Fprintln(stdout, r.Message)
+	if code := stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr); code != 0 || r.Released || r.Legacy {
+		return code
+	}
+	return 1
 }
 
-// stopUnit is stop's last step: systemctl stop, then the closing lines.
+// stopUnit stops and disables the unit, then prints the closing lines.
 func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdout, stderr io.Writer) int {
 	if err := env.step(stdout, "unit", "systemctl stop "+unit); err != nil {
 		fmt.Fprintf(stderr, "sw-block volume stop: unit: %v\n", err)
@@ -502,63 +589,157 @@ func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdo
 		fmt.Fprintf(stderr, "sw-block volume stop: unit: %v: %s (see: journalctl -u %s; run the same command again)\n", err, out, unit)
 		return 1
 	}
-	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; sudo sw-block volume start %s (the same flags) starts it again\n", unit, volume)
+	if code := disableStoppedVolumeUnit(ctx, env, unit, stdout, stderr); code != 0 {
+		return code
+	}
+	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; restart command: sudo /usr/local/bin/sw-block volume start %s (the same flags; follow the outcome printed above)\n", unit, volume)
 	fmt.Fprintln(stdout, final)
+	return 0
+}
+
+// Disabling persists stop across reboot; start's enable --now restores it.
+func disableStoppedVolumeUnit(ctx context.Context, env verbEnv, unit string, stdout, stderr io.Writer) int {
+	fmt.Fprintf(stdout, "+ systemctl disable %s (stay stopped across reboot)\n", unit)
+	if out, err := env.Systemctl(ctx, "disable", unit); err != nil {
+		fmt.Fprintf(stderr, "sw-block volume stop: unit: stopped but could not disable boot start: %v: %s; rerun volume stop\n", err, out)
+		return 1
+	}
 	return 0
 }
 
 // cutAnswer is the part of POST /chunk/cut's success body volume stop checks.
 type cutAnswer struct {
 	VolumeID string  `json:"volumeID"`
+	CutID    string  `json:"cutID"`
 	CutLSN   *uint64 `json:"cutLSN"`  // required (0 is a legitimate empty volume's)
 	HeadGen  *uint64 `json:"headGen"` // required
 }
 
-// volumeCut is POST /chunk/cut, one request bounded by timeout. Only a
+// volumeCutSlack is added to the stop's cut window before silence is an
+// unknown outcome (a test shortens it).
+var volumeCutSlack = 5 * time.Second
+
+// volumeCut is the stop's observed manual cut (CutTime r7): one POST; an
+// answer within the window is the cut's, otherwise the cut's
+// handle is read by its id until it ends. Only a rise of its sequence renews
+// the wait: no rise for timeout plus slack, or the deadline passed, is an
+// unknown outcome, as is a holder that no longer knows the id. Only a
 // complete success answer for this volume is a cut; a refusal is an error,
-// and anything else (no answer, a timeout, an unreadable or foreign answer,
-// outcome_unknown) is an unknown outcome: the cut may have published.
-func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration) (cutAnswer, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	body, _ := json.Marshal(map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()})
+// and anything else is an unknown outcome: the cut may have published.
+func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration, deadline time.Time) (cutAnswer, error) {
+	slack := volumeCutSlack
+	payload := map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()}
+	if !deadline.IsZero() {
+		payload["deadlineNs"] = deadline.UnixNano()
+	}
+	body, _ := json.Marshal(payload)
 	unknown := func(why string) (cutAnswer, error) {
 		return cutAnswer{}, fmt.Errorf("the cut's outcome is unknown (%s): it may have published", why)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+status+"/chunk/cut", bytes.NewReader(body))
-	if err != nil {
-		return cutAnswer{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
 	client := *env.HTTP
-	client.Timeout = timeout + 5*time.Second
-	resp, err := client.Do(req)
-	if err != nil {
-		return unknown(err.Error())
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return unknown("answer unreadable: " + err.Error())
-	}
-	if resp.StatusCode != http.StatusOK {
-		var eb struct{ Code, Message string }
-		if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" {
-			return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
+	client.Timeout = timeout + slack
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	id, seen, last := "", uint64(0), time.Now()
+	for {
+		until := last.Add(timeout + slack)
+		if !deadline.IsZero() && deadline.Before(until) {
+			until = deadline
 		}
-		return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
+		if !time.Now().Before(until) {
+			return unknown("no progress within the window, or the deadline passed; cut id " + id)
+		}
+		method, url := http.MethodPost, "http://"+status+"/chunk/cut"
+		var reqBody io.Reader = bytes.NewReader(body)
+		if id != "" {
+			method, url, reqBody = http.MethodGet, url+"?volumeID="+volume+"&cutID="+id, nil
+		}
+		rctx, cancel := context.WithDeadline(ctx, until)
+		req, err := http.NewRequestWithContext(rctx, method, url, reqBody)
+		if err != nil {
+			cancel()
+			return cutAnswer{}, err
+		}
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			if id == "" {
+				return unknown(err.Error())
+			}
+			time.Sleep(min(env.Poll, time.Until(until)))
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		cancel()
+		if err != nil {
+			return unknown("answer unreadable: " + err.Error())
+		}
+		// Every answer speaks this CLI's integer cut API version (this
+		// CLI's or the one before). Only the first answer may lack it, as a
+		// synchronous 200 without a cut id from an older holder.
+		var proto struct {
+			Version json.RawMessage `json:"apiVersion"`
+		}
+		if json.Unmarshal(b, &proto) != nil {
+			return unknown("answer is not a cut answer")
+		}
+		legacy := len(proto.Version) == 0
+		if legacy && (id != "" || resp.StatusCode != http.StatusOK) {
+			return unknown("answer carries no cut API version")
+		}
+		if !legacy {
+			var v int
+			if strings.TrimSpace(string(proto.Version)) == "null" || json.Unmarshal(proto.Version, &v) != nil || v < max(0, chunkstore.CutAPIVersion-1) || v > chunkstore.CutAPIVersion {
+				return unknown("unsupported or invalid cut API version")
+			}
+		}
+		if resp.StatusCode == http.StatusAccepted {
+			var p struct {
+				Code     string `json:"code"`
+				CutID    string `json:"cutID"`
+				Sequence uint64 `json:"sequence"`
+			}
+			if json.Unmarshal(b, &p) != nil || p.Code != "in_progress" || p.CutID == "" || (id != "" && p.CutID != id) {
+				return unknown("progress answer not this cut's")
+			}
+			id = p.CutID
+			if p.Sequence > seen {
+				seen, last = p.Sequence, time.Now()
+			}
+			time.Sleep(min(env.Poll, max(0, time.Until(until))))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			var eb struct {
+				Code, Message string
+				CutID         string `json:"cutID"`
+			}
+			if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" || eb.Code == "unknown_cut_id" || (id != "" && eb.CutID != id) {
+				return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
+			}
+			return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
+		}
+		var a cutAnswer
+		if err := json.Unmarshal(b, &a); err != nil {
+			return unknown("answer not a cut: " + err.Error())
+		}
+		if a.VolumeID != volume {
+			return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
+		}
+		if id != "" && a.CutID != id {
+			return unknown(fmt.Sprintf("answer is cut %q, not this stop's %q", a.CutID, id))
+		}
+		if legacy && a.CutID != "" {
+			return unknown("an unversioned answer names a cut handle")
+		}
+		if a.CutLSN == nil || a.HeadGen == nil {
+			return unknown("answer lacks cutLSN or headGen")
+		}
+		return a, nil
 	}
-	var a cutAnswer
-	if err := json.Unmarshal(b, &a); err != nil {
-		return unknown("answer not a cut: " + err.Error())
-	}
-	if a.VolumeID != volume {
-		return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
-	}
-	if a.CutLSN == nil || a.HeadGen == nil {
-		return unknown("answer lacks cutLSN or headGen")
-	}
-	return a, nil
 }
 
 // lastConfirmedCut says when the holder last confirmed a cut (in its

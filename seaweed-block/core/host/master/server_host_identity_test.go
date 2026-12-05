@@ -166,7 +166,7 @@ func TestPortalAndPrimaryComeFromTheLineServerNotTheFreshestHeartbeat(t *testing
 	h := newTestMasterWithControllerConfig(t, t.TempDir(), authority.TopologyControllerConfig{ExpectedSlotsPerVolume: 3})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
@@ -179,7 +179,7 @@ func TestPortalAndPrimaryComeFromTheLineServerNotTheFreshestHeartbeat(t *testing
 	}
 	holderAddr := own.Frontends[0].Addr
 	stale := ""
-	for _, server := range []string{"m01", "m02", "tp01"} { // the fixture's placement servers
+	for _, server := range []string{"node-a", "node-b", "node-c"} { // the fixture's placement servers
 		if server != holder {
 			stale = server
 			break
@@ -348,7 +348,7 @@ func TestCSIPublishesNoTargetWhenThePrimaryFrontendIsMissingOrRejected(t *testin
 	h := newTestMasterWithControllerConfig(t, t.TempDir(), authority.TopologyControllerConfig{ExpectedSlotsPerVolume: 3})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)

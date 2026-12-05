@@ -1,11 +1,11 @@
-# Replicated volumes in v1.0: a preview
+# Replicated volumes in v1.x: a preview
 
-Replicated volumes (`replication_factor` above 1, standalone and Kubernetes RF3) ship in v1.0 as a preview. The
+Replicated volumes (`replication_factor` above 1, standalone and Kubernetes RF3) ship in v1.0 and v1.1.x as a preview. The
 single-replica volume is the supported configuration. In the acknowledging modes (`sync-quorum`, `sync-all`),
 acknowledged writes read back intact in every run behind this note. A volume in the default `best-effort` is not
 failed over automatically: blockmaster holds it, and only the operator's forced failover (`sw-block ops failover`)
 moves it, which may lose the writes acknowledged last.
-v1.0 is two designs: the single-replica volume with the object store (`walstore-chunk`: snapshots, restore,
+v1.x has two designs: the single-replica volume with the object store (`walstore-chunk`: snapshots, restore,
 moves, object-store copy), and replicated volumes on local stores, which have none of those (`walstore-chunk`
 refuses replication at start and on any assignment with replica slots). The limits are about availability under a
 writing guest:
@@ -21,12 +21,14 @@ writing guest:
    `sync-quorum`, one left-out replica plus one more fault loses the quorum; one failover can be enough.
 3. **`sync-all` refuses writes while any replica is down.**
 4. **No path failover.** A target that is no longer the primary answers with a status the guest does not retry, so
-   there is no multipath failover in v1.0; the guest is started again on the new primary.
+   the guest is started again on the new primary. No path failover in a standalone setup or the default Kubernetes
+   install; Kubernetes iSCSI ALUA/dm-multipath mounted failover is gated, supported in the lab only
+   ([capabilities](capabilities.md)).
 5. **Under `best-effort`, a replica can fall behind while it shows `healthy`.** A `best-effort` write waits for no
    replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
    when the replicas must hold the data.
 
-**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
 by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
 cannot lose.
