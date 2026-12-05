@@ -133,8 +133,6 @@ func TestLeaderReplicatesTopologyIdFromMirrorFile(t *testing.T) {
 		return r, addr, transport
 	}
 	leader, leaderAddr, leaderTransport := newNode("master-0:9333", leaderTopo)
-	leaderTopo.HashicorpRaft = leader
-	go (&RaftServer{RaftHashicorp: leader, topo: leaderTopo}).monitorLeaderLoop(false)
 	if err := leader.BootstrapCluster(raft.Configuration{
 		Servers: []raft.Server{{Suffrage: raft.Voter, ID: "master-0:9333", Address: leaderAddr}},
 	}).Error(); err != nil {
@@ -153,6 +151,7 @@ func TestLeaderReplicatesTopologyIdFromMirrorFile(t *testing.T) {
 	if err := leader.AddVoter("master-1:9333", followerAddr, 0, 5*time.Second).Error(); err != nil {
 		t.Fatalf("add voter: %v", err)
 	}
+	(&RaftServer{RaftHashicorp: leader, topo: leaderTopo}).syncRaftForTopologyId()
 
 	for deadline := time.Now().Add(10 * time.Second); followerTopo.GetTopologyId() != "cluster-a"; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
