@@ -446,7 +446,7 @@ func TestSaveEntryKeepsOpenHandleAheadOfOlderEvents(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}
-	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved); code != fuse.OK {
+	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -720,7 +720,7 @@ func TestEventlessSaveAckStillFencesOlderEvents(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}
-	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved); code != fuse.OK {
+	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -1374,7 +1374,7 @@ func TestAckedSaveInstallsIntoRacingOpenHandle(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}
-	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved); code != fuse.OK {
+	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -1395,7 +1395,7 @@ func TestAckedSaveInstallsIntoRacingOpenHandle(t *testing.T) {
 	if code := wfs.saveEntry(util.FullPath("/dir/dirty"), &filer_pb.Entry{
 		Name:       "dirty",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
-	}); code != fuse.OK {
+	}, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 	if size := dirtyFh.GetEntry().GetEntry().Attributes.FileSize; size != 88 {
@@ -1588,7 +1588,7 @@ func TestEventlessSaveVersionsCacheEntry(t *testing.T) {
 	if code := wfs.saveEntry(util.FullPath("/dir/file"), &filer_pb.Entry{
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200, FileMode: 0100644},
-	}); code != fuse.OK {
+	}, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -2342,7 +2342,7 @@ func TestPeerReplacementAfterALocalRenameKeepsTheHandle(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 	waitForHandleLockWaiter(t, "invalidateOpenFileHandle")
-	wfs.inodeToPath.MovePath(path, renamed)
+	wfs.inodeToPath.MovePath(path, renamed, 0)
 	release()
 	wfs.metaCache.WaitForEntryInvalidations()
 
@@ -2386,8 +2386,8 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 				t.Fatalf("apply: %v", err)
 			}
 			waitForHandleLockWaiter(t, "invalidateOpenFileHandle")
-			wfs.inodeToPath.MovePath(path, renamed)
-			wfs.inodeToPath.MovePath(incoming, path)
+			wfs.inodeToPath.MovePath(path, renamed, 0)
+			wfs.inodeToPath.MovePath(incoming, path, 0)
 			fh.RememberPath(renamed)
 			release()
 			wfs.metaCache.WaitForEntryInvalidations()

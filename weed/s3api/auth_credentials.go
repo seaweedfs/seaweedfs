@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -798,8 +798,6 @@ func parseS3ApiConfiguration(content []byte, fromStaticFile bool) (*iam_pb.S3Api
 	return s3ApiConfiguration, nil
 }
 
-var credentialEnvRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
-
 // expandCredentialEnvRefs resolves ${VAR} references in the keys of a static
 // config file, so a deployment can keep the keys in its own secret store and
 // hand them to the process as environment variables. A credential still holding
@@ -811,8 +809,8 @@ func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
 	for _, ident := range config.Identities {
 		kept := ident.Credentials[:0]
 		for _, cred := range ident.Credentials {
-			accessKey, accessResolved := expandEnvRefs(cred.AccessKey)
-			secretKey, secretResolved := expandEnvRefs(cred.SecretKey)
+			accessKey, accessResolved := util.ExpandEnvRefs(cred.AccessKey)
+			secretKey, secretResolved := util.ExpandEnvRefs(cred.SecretKey)
 			if !accessResolved || !secretResolved {
 				glog.Warningf("identity %s: dropping credential %s, it references an unset environment variable", ident.Name, cred.AccessKey)
 				continue
@@ -822,30 +820,6 @@ func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
 		}
 		ident.Credentials = kept
 	}
-}
-
-// expandEnvRefs reports false when any reference is malformed or names a
-// variable that is unset or empty, leaving the reference in place for the
-// caller to reject.
-func expandEnvRefs(value string) (string, bool) {
-	if !strings.Contains(value, "${") {
-		return value, true
-	}
-	// Every ${ has to open a well-formed reference. A typo like ${MY-VAR} matches
-	// nothing, so it would otherwise survive substitution as a literal key.
-	if strings.Count(value, "${") != len(credentialEnvRef.FindAllString(value, -1)) {
-		return value, false
-	}
-	resolved := true
-	expanded := credentialEnvRef.ReplaceAllStringFunc(value, func(ref string) string {
-		env, found := os.LookupEnv(ref[2 : len(ref)-1])
-		if !found || env == "" {
-			resolved = false
-			return ref
-		}
-		return env
-	})
-	return expanded, resolved
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfiguration(config *iam_pb.S3ApiConfiguration) error {
@@ -1981,21 +1955,35 @@ func (iam *IdentityAccessManagement) AuthenticateRequest(r *http.Request) (*Iden
 	return ident, err
 }
 
+// internalHeaders are canonicalized once: several are not in canonical form,
+// and Header.Del would canonicalize them again on every request.
+var internalHeaders = func() []string {
+	keys := []string{
+		s3_constants.SeaweedFSPrincipalHeader,
+		s3_constants.SeaweedFSSessionTokenHeader,
+		s3_constants.ExtObjectLockModeKey,
+		s3_constants.ExtRetentionUntilDateKey,
+		s3_constants.ExtLegalHoldKey,
+		s3_constants.ExtVersionIdKey,
+		s3_constants.SeaweedFSSSEKMSBaseIVHeader,
+		s3_constants.SeaweedFSSSES3BaseIVHeader,
+		s3_constants.SeaweedFSSSES3KeyDataHeader,
+	}
+	for i, key := range keys {
+		keys[i] = http.CanonicalHeaderKey(key)
+	}
+	return keys
+}()
+
 // scrubInternalHeaders drops internal headers only the server may set, so
 // client-supplied values cannot spoof identity claims or reach the handlers'
 // internal consumers (putToFiler persists the object-lock and version-id ones
 // into authoritative metadata; the SSE ones carry key material between handler
 // stages of a request). The server sets them itself after this point.
 func scrubInternalHeaders(r *http.Request) {
-	r.Header.Del(s3_constants.SeaweedFSPrincipalHeader)
-	r.Header.Del(s3_constants.SeaweedFSSessionTokenHeader)
-	r.Header.Del(s3_constants.ExtObjectLockModeKey)
-	r.Header.Del(s3_constants.ExtRetentionUntilDateKey)
-	r.Header.Del(s3_constants.ExtLegalHoldKey)
-	r.Header.Del(s3_constants.ExtVersionIdKey)
-	r.Header.Del(s3_constants.SeaweedFSSSEKMSBaseIVHeader)
-	r.Header.Del(s3_constants.SeaweedFSSSES3BaseIVHeader)
-	r.Header.Del(s3_constants.SeaweedFSSSES3KeyDataHeader)
+	for _, key := range internalHeaders {
+		delete(r.Header, key)
+	}
 }
 
 func (iam *IdentityAccessManagement) authenticateRequestInternal(r *http.Request) (*Identity, s3err.ErrorCode, authType) {

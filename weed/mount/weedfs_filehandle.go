@@ -48,6 +48,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			if status == fuse.ENOENT {
+				// The name the kernel resolved is gone from the filer: ESTALE
+				// has the open look it up again (with O_CREAT, create it),
+				// where ENOENT failed it.
+				return nil, 0, wfs.pathlessInodeStatus(inode, status)
+			}
 			if status != fuse.OK {
 				return nil, 0, status
 			}

@@ -7,8 +7,11 @@
 #
 # Expected invocation from sw-test-runner-standalone:
 #   swblock run \
-#     -env product_root=/path/to/seaweed_block/on/m02 \
-#     -env ssh_key=/path/to/testdev_key/on/controller \
+#     -env product_root=/path/to/seaweed_block/on/node-a \
+#     -env ssh_key=/path/to/ssh/key/on/controller \
+#     -env node_host=192.0.2.10 \
+#     -env node_user=tester \
+#     -env artifact_root=/path/to/shared/artifacts \
 #     testops/scenarios/nvme-p4-multipath-failover-chain.yaml
 
 name: nvme-p4-multipath-failover-chain
@@ -16,45 +19,49 @@ timeout: 25m
 
 env:
   product_root: "/tmp/seaweed_block"
-  ssh_key: "C:\\work\\dev_server\\testdev_key"
+  ssh_key: ""        # private key for node_user; set with -env ssh_key=<path>
+  node_host: ""      # address of the test node; set with -env node_host=<address>
+  node_user: ""      # ssh user on the test node; set with -env node_user=<user>
+  artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
 
 topology:
   nodes:
-    m02:
-      host: 192.168.1.184
-      user: testdev
+    node-a:
+      host: "{{ node_host }}"
+      user: "{{ node_user }}"
       key: "{{ ssh_key }}"
 
 phases:
   - name: pre_clean
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
-        node: m02
-        cmd: "rm -rf /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain && mkdir -p /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover"
+        node: node-a
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p4-chain && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: pin_build
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
-        cmd: "cd {{ product_root }} && go build -o /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockmaster ./cmd/blockmaster && go build -o /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockvolume ./cmd/blockvolume"
+        cmd: "cd {{ product_root }} && go build -o {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockmaster ./cmd/blockmaster && go build -o {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockvolume ./cmd/blockvolume"
       - action: exec
-        node: m02
-        cmd: "cd {{ product_root }} && git rev-parse HEAD > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/git.sha && git status --short > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/git.status && /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockmaster --version > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/blockmaster.version.txt && /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockvolume --version > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/blockvolume.version.txt"
+        node: node-a
+        cmd: "cd {{ product_root }} && git rev-parse HEAD > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/git.sha && git status --short > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/git.status && {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockmaster --version > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/blockmaster.version.txt && {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin/blockvolume --version > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/blockvolume.version.txt"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/blockvolume.version.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/pin_build/blockvolume.version.txt"
         pattern: "blockvolume revision="
         save_as: blockvolume_version_count
       - action: assert_greater
@@ -64,16 +71,16 @@ phases:
   - name: multipath_discovery
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
         cmd: "cd {{ product_root }} && bash scripts/run-nvme-multipath-smoke.sh {{ product_root }}"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery"
-        env.SW_BLOCK_BIN_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery"
+        env.SW_BLOCK_BIN_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin"
 
       # Bash-level gate: smoke's own PASS line ran.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/run.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/run.log"
         pattern: "\\[nvme-mpath\\] PASS:"
         save_as: multipath_pass_count
       - action: assert_greater
@@ -83,8 +90,8 @@ phases:
       # Field-level gate: cross-path identity ANAGRPID == 1 (was
       # the only field bash already gated; kept for parity).
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/identity-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/identity-summary.txt"
         pattern: "anagrpid=1"
         save_as: multipath_anagrpid_count
       - action: assert_greater
@@ -97,8 +104,8 @@ phases:
       # multiple controllers." Bash never gated the value, only
       # observed it in id-ctrl text.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-id-ctrl.dev1.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-id-ctrl.dev1.txt"
         pattern: "^cmic\\s*:\\s*0xa$"
         save_as: cmic_match_count
       - action: assert_greater
@@ -109,8 +116,8 @@ phases:
       # Revert of 035702f flips this to 0x0; kernel rejects with
       # "Duplicate unshared namespace 1." Bash never gated.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-id-ns.dev1.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-id-ns.dev1.txt"
         pattern: "^nmic\\s*:\\s*0x1$"
         save_as: nmic_match_count
       - action: assert_greater
@@ -122,8 +129,8 @@ phases:
       # recognized value (any of 0x01/0x02/0x03/0x04/0x0F);
       # post-promotion drift to non_optimized would have slipped.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-ana-log.dev1.summary"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-ana-log.dev1.summary"
         pattern: "^ana_state=0x01 optimized$"
         save_as: ana_optimized_count
       - action: assert_greater
@@ -132,8 +139,8 @@ phases:
 
       # Field-level gate: single ANA group reported.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-ana-log.dev1.summary"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/multipath_discovery/nvme-ana-log.dev1.summary"
         pattern: "^ana_group_count=1$"
         save_as: ana_group_count_match
       - action: assert_greater
@@ -141,36 +148,36 @@ phases:
         threshold: "0"
 
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: mounted_failover
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
         cmd: "cd {{ product_root }} && bash scripts/run-nvme-mounted-failover-smoke.sh {{ product_root }}"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover"
-        env.SW_BLOCK_BIN_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover"
+        env.SW_BLOCK_BIN_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/bin"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/run.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/run.log"
         pattern: "\\[nvme-failover\\] PASS:"
         save_as: failover_pass_count
       - action: assert_greater
         actual: "{{ failover_pass_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/pre-check-after-failover.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/pre-check-after-failover.log"
         pattern: "/pre.bin: OK"
         save_as: pre_checksum_count
       - action: assert_greater
         actual: "{{ pre_checksum_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/post-check.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/post-check.log"
         pattern: "/post.bin: OK"
         save_as: post_checksum_count
       - action: assert_greater
@@ -183,8 +190,8 @@ phases:
       # at 1). A regression in assignment-epoch logic surfaces as
       # Epoch=0 or Epoch=1.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/status-r2-primary.json"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/status-r2-primary.json"
         pattern: "\"Epoch\":[2-9][0-9]*"
         save_as: r2_epoch_ge2_count
       - action: assert_greater
@@ -193,8 +200,8 @@ phases:
 
       # Field-level gate: r2 promoted to AuthorityRole=primary.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/status-r2-primary.json"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/status-r2-primary.json"
         pattern: "\"AuthorityRole\":\"primary\""
         save_as: r2_role_primary_count
       - action: assert_greater
@@ -207,8 +214,8 @@ phases:
       # r2 could be authoritative-primary while still rejecting
       # I/O.
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/status-r2-primary.json"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/mounted_failover/status-r2-primary.json"
         pattern: "\"FrontendPrimaryReady\":true"
         save_as: r2_frontend_ready_count
       - action: assert_greater
@@ -218,25 +225,25 @@ phases:
   - name: final_asserts
     actions:
       - action: exec
-        node: m02
-        cmd: "sudo nvme list-subsys -o json > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain/nvme-list-subsys.final.json"
+        node: node-a
+        cmd: "sudo nvme list-subsys -o json > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain/nvme-list-subsys.final.json"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: collect_and_cleanup
     always: true
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: collect_path
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p4-chain"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p4-chain"
         name: "remote-phases"
         ignore_error: true

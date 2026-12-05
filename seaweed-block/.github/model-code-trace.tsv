@@ -11,14 +11,14 @@ cmd/sw-block/volume_backup.go	RestoreCommand.Abort
 cmd/sw-block/volume_backup.go	RestoreCommand.AbortVerify
 cmd/sw-block/volume_backup.go	RestoreCommand.Run
 cmd/sw-block/volume_backup.go	RestoreCommand.Start
+cmd/sw-block/volume_start_release.go	StopAndRestart.CrashRestart
 cmd/sw-block/volume_start_release.go	StopAndRestart.IssueClean
 cmd/sw-block/volume_start_release.go	StopAndRestart.ReadClean
-cmd/sw-block/volume_start_release.go	StopAndRestart.SameEpochReopen
 cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
 cmd/sw-block/volume_verbs.go	CutTime.Poll
 cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
-core/authority/authority.go	DeleteRetire.Retire
-core/authority/authority_store_file.go	DeleteRetire.Retire
+core/authority/authority.go	DeleteRetire.RetireLine
+core/authority/authority_store_file.go	DeleteRetire.RetireLine
 core/authority/workspace.go	HolderInterface.ForcedMove
 core/authority/workspace.go	HolderInterface.PlannedMove
 core/authority/workspace.go	MoveAdmission.Ack
@@ -36,7 +36,7 @@ core/authority/workspace_delete_reservation.go	MoveAdmission.DelCheck
 core/authority/workspace_delete_reservation.go	MoveAdmission.Reserve
 core/authority/workspace_lease_view.go	HolderInterface.Grant
 core/authority/workspace_lease_view.go	HolderInterface.Regrant
-core/authority/workspace_retirement.go	DeleteRetire.Retire
+core/authority/workspace_retirement.go	DeleteRetire.RetireLine
 core/engine/apply.go	ReplicationPeer.Reconcile
 core/frontend/chunkstore/catalog_b.go	CleanBatch.Publish
 core/frontend/chunkstore/catalog_b.go	CleanBatch.Request
@@ -187,6 +187,7 @@ core/frontend/durable/provider_layout.go	EngineAdapter.SettleDown
 core/frontend/durable/provider_layout.go	StopAndRestart.SettleDown
 core/frontend/durable/provider_preempt.go	CutTime.Preempt
 core/frontend/durable/provider_preempt.go	CutTime.Settle
+core/frontend/durable/provider_seal_replay.go	PlainSealReplay.Reply
 core/frontend/durable/storage_adapter.go	EngineAdapter.GuestWrite
 core/frontend/durable/storage_adapter.go	HolderInterface.Write
 core/frontend/durable/storage_adapter.go	WALHold.Resubmit

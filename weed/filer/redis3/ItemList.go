@@ -113,7 +113,10 @@ func (nl *ItemList) WriteName(name string) error {
 		}
 
 		// case 2.3
-		x := nl.NodeInnerPosition(prevNodeReference, name)
+		x, err := nl.NodeInnerPosition(prevNodeReference, name)
+		if err != nil {
+			return err
+		}
 		y := nodeSize - x
 		addToX := x <= y
 		// add to a new node
@@ -124,6 +127,12 @@ func (nl *ItemList) WriteName(name string) error {
 			return nil
 		}
 		if addToX {
+			// current Y keeps the names after name and is keyed by the smallest of them,
+			// read before anything is changed
+			minName, err := nl.NodeMin(prevNodeReference, name)
+			if err != nil {
+				return err
+			}
 			// collect names before name, add them to X
 			namesToX, err := nl.NodeRangeBeforeExclusive(prevNodeReference, name)
 			if err != nil {
@@ -144,7 +153,7 @@ func (nl *ItemList) WriteName(name string) error {
 			}
 
 			// point skip list to current Y
-			if err := nl.ItemAdd(lookupKey, prevNodeReference.ElementPointer); err != nil {
+			if err := nl.ItemAdd([]byte(minName), prevNodeReference.ElementPointer); err != nil {
 				return err
 			}
 			return nil
@@ -170,7 +179,10 @@ func (nl *ItemList) WriteName(name string) error {
 
 	// case 2.4
 	if nextNode != nil {
-		nodeSize := nl.NodeSize(nextNode.Reference())
+		nodeSize, err := nl.NodeSize(nextNode.Reference())
+		if err != nil {
+			return err
+		}
 		if nodeSize < nl.batchSize {
 			if id, err := nl.skipList.DeleteByKey(nextNode.Key); err != nil {
 				return err
@@ -245,7 +257,10 @@ func (nl *ItemList) DeleteName(name string) error {
 		if err := nl.NodeDeleteMember(nextNode.Reference(), name); err != nil {
 			return err
 		}
-		minName := nl.NodeMin(nextNode.Reference())
+		minName, err := nl.NodeMin(nextNode.Reference(), name)
+		if err != nil {
+			return err
+		}
 		if minName == "" {
 			return nl.NodeDelete(nextNode.Reference())
 		}
@@ -271,22 +286,28 @@ func (nl *ItemList) DeleteName(name string) error {
 		// case 2.1
 		return nil
 	}
-	if !nl.NodeContainsItem(prevNode.Reference(), name) {
-		return nil
+	if contains, err := nl.NodeContainsItem(prevNode.Reference(), name); err != nil || !contains {
+		return err
 	}
 
 	// case 3
 	if err := nl.NodeDeleteMember(prevNode.Reference(), name); err != nil {
 		return err
 	}
-	prevSize := nl.NodeSize(prevNode.Reference())
+	prevSize, err := nl.NodeSize(prevNode.Reference())
+	if err != nil {
+		return err
+	}
 	if prevSize == 0 {
 		if _, err := nl.skipList.DeleteByKey(prevNode.Key); err != nil {
 			return err
 		}
 		return nil
 	}
-	nextSize := nl.NodeSize(nextNode.Reference())
+	nextSize, err := nl.NodeSize(nextNode.Reference())
+	if err != nil {
+		return err
+	}
 	if nextSize > 0 && prevSize+nextSize < nl.batchSize {
 		// case 3.1 merge nextNode and prevNode
 		if _, err := nl.skipList.DeleteByKey(nextNode.Key); err != nil {
@@ -315,6 +336,11 @@ func (nl *ItemList) ListNames(startFrom string, visitNamesFn func(name string) b
 	}
 	if found && bytes.Compare(nextNode.Key, lookupKey) == 0 {
 		prevNode = nil
+	} else if found {
+		// the names from startFrom up to the next node's key are in the node before it
+		if prevNode, err = nl.skipList.LoadElement(nextNode.Prev); err != nil {
+			return err
+		}
 	}
 	if !found {
 		prevNode, err = nl.skipList.GetLargestNode()
@@ -340,6 +366,28 @@ func (nl *ItemList) ListNames(startFrom string, visitNamesFn func(name string) b
 	}
 
 	return nil
+}
+
+// ContainsName reports whether name is in the list, reading only the node that would hold it.
+func (nl *ItemList) ContainsName(name string) (bool, error) {
+	lookupKey := []byte(name)
+	_, nextNode, found, err := nl.skipList.FindGreaterOrEqual(lookupKey)
+	if err != nil {
+		return false, err
+	}
+	if found && bytes.Compare(nextNode.Key, lookupKey) == 0 {
+		return true, nil
+	}
+	var node *skiplist.SkipListElement
+	if found {
+		node, err = nl.skipList.LoadElement(nextNode.Prev)
+	} else {
+		node, err = nl.skipList.GetLargestNode()
+	}
+	if err != nil || node == nil {
+		return false, err
+	}
+	return nl.NodeContainsItem(node.Reference(), name)
 }
 
 func (nl *ItemList) IsEmpty() bool {
@@ -371,24 +419,22 @@ func (nl *ItemList) RemoteAllListElement() error {
 
 }
 
-func (nl *ItemList) NodeContainsItem(node *skiplist.SkipListElementReference, item string) bool {
+func (nl *ItemList) NodeContainsItem(node *skiplist.SkipListElementReference, item string) (bool, error) {
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
 	_, err := nl.client.ZScore(context.Background(), key, item).Result()
 	if err == redis.Nil {
-		return false
+		return false, nil
 	}
-	if err == nil {
-		return true
-	}
-	return false
+	return err == nil, err
 }
 
-func (nl *ItemList) NodeSize(node *skiplist.SkipListElementReference) int {
+func (nl *ItemList) NodeSize(node *skiplist.SkipListElementReference) (int, error) {
 	if node == nil {
-		return 0
+		return 0, nil
 	}
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
-	return int(nl.client.ZLexCount(context.Background(), key, "-", "+").Val())
+	n, err := nl.client.ZLexCount(context.Background(), key, "-", "+").Result()
+	return int(n), err
 }
 
 func (nl *ItemList) NodeAddMember(node *skiplist.SkipListElementReference, names ...string) error {
@@ -412,24 +458,25 @@ func (nl *ItemList) NodeDelete(node *skiplist.SkipListElementReference) error {
 	return nl.client.Del(context.Background(), key).Err()
 }
 
-func (nl *ItemList) NodeInnerPosition(node *skiplist.SkipListElementReference, name string) int {
+func (nl *ItemList) NodeInnerPosition(node *skiplist.SkipListElementReference, name string) (int, error) {
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
-	return int(nl.client.ZLexCount(context.Background(), key, "-", "("+name).Val())
+	n, err := nl.client.ZLexCount(context.Background(), key, "-", "("+name).Result()
+	return int(n), err
 }
 
-func (nl *ItemList) NodeMin(node *skiplist.SkipListElementReference) string {
+// NodeMin returns the node's smallest name after the given one, or "" if there is none.
+func (nl *ItemList) NodeMin(node *skiplist.SkipListElementReference, after string) (string, error) {
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
-	slice := nl.client.ZRangeByLex(context.Background(), key, &redis.ZRangeBy{
-		Min:    "-",
+	slice, err := nl.client.ZRangeByLex(context.Background(), key, &redis.ZRangeBy{
+		Min:    "(" + after,
 		Max:    "+",
 		Offset: 0,
 		Count:  1,
-	}).Val()
-	if len(slice) > 0 {
-		s := slice[0]
-		return s
+	}).Result()
+	if err != nil || len(slice) == 0 {
+		return "", err
 	}
-	return ""
+	return slice[0], nil
 }
 
 func (nl *ItemList) NodeScanInclusiveAfter(node *skiplist.SkipListElementReference, startFrom string, visitNamesFn func(name string) bool) bool {

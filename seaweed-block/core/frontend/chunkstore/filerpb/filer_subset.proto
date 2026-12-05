@@ -102,12 +102,29 @@ message CreateEntryResponse {
     FilerError error_code = 3;
 }
 
+// WriteCondition is copied from weed/pb/filer.proto (this repository): the
+// IF_CHUNKS_EQUAL clause only. A filer that predates it drops field 6 of
+// UpdateEntryRequest as unknown and applies the write unguarded, so the
+// chunkstore decides at startup, by a probe, whether it is enforced.
+message WriteCondition {
+    enum Kind {
+        NONE                  = 0;
+        IF_CHUNKS_EQUAL       = 9; // fail unless the stored chunk fid multiset equals fids (absent entry = no chunks)
+    }
+    message Clause {
+        Kind kind = 1;
+        repeated string fids = 9;  // chunk fid strings for IF_CHUNKS_EQUAL
+    }
+    repeated Clause clauses = 1;   // all must hold (logical AND)
+}
+
 message UpdateEntryRequest {
     string directory = 1;
     Entry entry = 2;
     bool is_from_other_cluster = 3;
     repeated int32 signatures = 4;
     map<string, bytes> expected_extended = 5;
+    WriteCondition condition = 6;
 }
 
 message UpdateEntryResponse {

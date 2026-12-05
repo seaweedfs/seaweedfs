@@ -232,6 +232,18 @@ func TestHexAndBase64NameTheSameKey(t *testing.T) {
 	}
 }
 
+func TestKeyMaterialFromTheEnvironment(t *testing.T) {
+	// a Secret file's trailing newline comes through secretKeyRef too
+	t.Setenv("SEAWEEDFS_TEST_KMS_MATERIAL", keyA+"\n")
+	fromEnv := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS_TEST_KMS_MATERIAL}"}]}`))
+	literal := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`))
+
+	resp := wrap(t, literal, "a")
+	if got := unwrap(t, fromEnv, resp); !bytes.Equal(got, resp.Plaintext) {
+		t.Fatal("material read from the environment gave a different key")
+	}
+}
+
 func TestConfiguredKeysLeaveNoGeneratedFallback(t *testing.T) {
 	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`))
 
@@ -314,6 +326,9 @@ func TestClosedKeyWrapsNothing(t *testing.T) {
 
 func TestInvalidKeyConfig(t *testing.T) {
 	short := base64.StdEncoding.EncodeToString(make([]byte, 16))
+	t.Setenv("SEAWEEDFS_TEST_KMS_EMPTY", "")
+	t.Setenv("SEAWEEDFS_TEST_KMS_SHORT", short)
+	t.Setenv("SEAWEEDFS_TEST_KMS_MATERIAL", keyA)
 	cases := map[string]string{
 		"missing key_id":              `{"keys": [{"key_material": "KEY_A"}]}`,
 		"alias as key_id":             `{"keys": [{"key_id": "alias/a", "key_material": "KEY_A"}]}`,
@@ -342,6 +357,12 @@ func TestInvalidKeyConfig(t *testing.T) {
 		"material as key_id, twice":   `{"keys": [{"key_id": "KEY_A", "key_material": "KEY_B"}, {"key_id": "KEY_A", "key_material": "KEY_B"}]}`,
 		"material as alias, twice":    `{"keys": [{"key_id": "a", "key_material": "KEY_B", "aliases": ["KEY_A", "KEY_A"]}]}`,
 		"material as alias key_id":    `{"keys": [{"key_id": "alias/KEY_A", "key_material": "KEY_B"}]}`,
+		"unset variable":              `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS_TEST_KMS_UNSET}"}]}`,
+		"empty variable":              `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS_TEST_KMS_EMPTY}"}]}`,
+		"short variable":              `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS_TEST_KMS_SHORT}"}]}`,
+		"malformed reference":         `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS-TEST-KMS-MATERIAL}"}]}`,
+		"unclosed reference":          `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS_TEST_KMS_MATERIAL"}]}`,
+		"variable and an unset one":   `{"keys": [{"key_id": "a", "key_material": "${SEAWEEDFS_TEST_KMS_MATERIAL}${SEAWEEDFS_TEST_KMS_UNSET}"}]}`,
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {

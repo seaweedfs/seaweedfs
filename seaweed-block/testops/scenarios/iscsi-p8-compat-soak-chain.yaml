@@ -6,8 +6,11 @@
 #
 # Expected invocation from sw-test-runner-standalone:
 #   swblock run \
-#     -env product_root=/path/to/seaweed_block/on/m02 \
-#     -env ssh_key=/path/to/testdev_key/on/controller \
+#     -env product_root=/path/to/seaweed_block/on/node-a \
+#     -env ssh_key=/path/to/ssh/key/on/controller \
+#     -env node_host=192.0.2.10 \
+#     -env node_user=tester \
+#     -env artifact_root=/path/to/shared/artifacts \
 #     testops/scenarios/iscsi-p8-compat-soak-chain.yaml
 
 name: iscsi-p8-compat-soak-chain
@@ -15,7 +18,10 @@ timeout: 35m
 
 env:
   product_root: "/tmp/seaweed_block"
-  ssh_key: "C:\\work\\dev_server\\testdev_key"
+  ssh_key: ""        # private key for node_user; set with -env ssh_key=<path>
+  node_host: ""      # address of the test node; set with -env node_host=<address>
+  node_user: ""      # ssh user on the test node; set with -env node_user=<user>
+  artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
   os_iterations: "2"
   os_fio_runtime: "120"
   os_fio_size: "128m"
@@ -23,47 +29,48 @@ env:
 
 topology:
   nodes:
-    m02:
-      host: 192.168.1.184
-      user: testdev
+    node-a:
+      host: "{{ node_host }}"
+      user: "{{ node_user }}"
       key: "{{ ssh_key }}"
 
 phases:
   - name: pre_clean
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
-        node: m02
-        cmd: "rm -rf /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain && mkdir -p /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach"
+        node: node-a
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p8-chain && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: pin_build
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
-        cmd: "cd {{ product_root }} && go build -o /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockmaster ./cmd/blockmaster && go build -o /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockvolume ./cmd/blockvolume"
+        cmd: "cd {{ product_root }} && go build -o {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockmaster ./cmd/blockmaster && go build -o {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockvolume ./cmd/blockvolume"
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
         cmd: "cd {{ product_root }} && bash scripts/build-alpha-images.sh {{ product_root }}"
         env.SW_BLOCK_IMPORT_K3S: "1"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build"
       - action: exec
-        node: m02
-        cmd: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockmaster --version > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/blockmaster.version.txt && /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockvolume --version > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/blockvolume.version.txt"
+        node: node-a
+        cmd: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockmaster --version > {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/blockmaster.version.txt && {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin/blockvolume --version > {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/blockvolume.version.txt"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/alpha-images.env"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/alpha-images.env"
         pattern: "SW_BLOCK_IMAGE_ID="
         save_as: pin_image_id_count
       - action: assert_greater
@@ -73,86 +80,86 @@ phases:
   - name: os_fio_repeat
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 12m
         cmd: "cd {{ product_root }} && bash scripts/run-iscsi-os-smoke.sh {{ product_root }}"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat"
-        env.SW_BLOCK_BIN_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat"
+        env.SW_BLOCK_BIN_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/bin"
         env.SW_BLOCK_ISCSI_ITERATIONS: "{{ os_iterations }}"
         env.SW_BLOCK_ISCSI_STRESS: "fio"
         env.SW_BLOCK_ISCSI_FIO_RUNTIME: "{{ os_fio_runtime }}"
         env.SW_BLOCK_ISCSI_FIO_SIZE: "{{ os_fio_size }}"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat/run.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/os_fio_repeat/run.log"
         pattern: "\\[iscsi-os\\] PASS:"
         save_as: os_pass_count
       - action: assert_greater
         actual: "{{ os_pass_count }}"
         threshold: "0"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: k8s_fio
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
         cmd: "cd {{ product_root }} && bash scripts/run-k8s-alpha-fio.sh {{ product_root }}"
-        env.SW_BLOCK_ALPHA_IMAGES_ENV: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/alpha-images.env"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio"
+        env.SW_BLOCK_ALPHA_IMAGES_ENV: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/alpha-images.env"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio/run.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_fio/run.log"
         pattern: "\\[alpha-fio\\] PASS:"
         save_as: k8s_fio_pass_count
       - action: assert_greater
         actual: "{{ k8s_fio_pass_count }}"
         threshold: "0"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: k8s_attach_detach
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 12m
-        cmd: "cd {{ product_root }} && set -a && . /mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/alpha-images.env && set +a && bash scripts/run-k8s-attach-detach-loop.sh {{ product_root }}"
+        cmd: "cd {{ product_root }} && set -a && . {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/pin_build/alpha-images.env && set +a && bash scripts/run-k8s-attach-detach-loop.sh {{ product_root }}"
         env.SW_BLOCK_ATTACH_DETACH_ITERATIONS: "{{ attach_iterations }}"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach/summary.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain/k8s_attach_detach/summary.log"
         pattern: "\\[attach-loop\\] PASS:"
         save_as: attach_pass_count
       - action: assert_greater
         actual: "{{ attach_pass_count }}"
         threshold: "0"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: collect_and_cleanup
     always: true
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: collect_path
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-iscsi-p8-chain"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p8-chain"
         name: "remote-phases"
         ignore_error: true

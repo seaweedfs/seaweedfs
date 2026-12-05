@@ -16,7 +16,7 @@ import (
 // GET /status/chunk?volume= answers the served volume's space accounting
 // and retention policy; the usual chunk-route guards apply.
 func TestStatusServer_StatusChunkUsage(t *testing.T) {
-	fake := &fakeChunkControl{usage: chunkstore.Usage{Snapshots: 1, Dependents: 2, OwnChunks: 3, ForeignChunks: 4}}
+	fake := &fakeChunkControl{usage: chunkstore.Usage{Snapshots: 1, Dependents: 2, OwnChunks: 3, ForeignChunks: 4, MetadataGuard: chunkstore.MetadataGuardChunks}}
 	s := chunkServer(t, fake, true)
 	w := serveStatusChunk(t, s, http.MethodGet, "/status/chunk?volume=v1")
 	if w.Code != http.StatusOK {

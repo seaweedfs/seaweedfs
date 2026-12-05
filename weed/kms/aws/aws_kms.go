@@ -340,7 +340,7 @@ func (p *AWSKMSProvider) convertAWSError(err error, keyID string) error {
 				Message: awsErr.Message(),
 				KeyID:   keyID,
 			}
-		case "DisabledException", "KeyUnavailableException":
+		case "DisabledException":
 			return &seaweedkms.KMSError{
 				Code:    seaweedkms.ErrCodeKeyUnavailable,
 				Message: awsErr.Message(),
@@ -364,7 +364,7 @@ func (p *AWSKMSProvider) convertAWSError(err error, keyID string) error {
 				Message: awsErr.Message(),
 				KeyID:   keyID,
 			}
-		case "KMSInternalException", "KMSInvalidStateException":
+		case "KMSInternalException", "KMSInvalidStateException", "KeyUnavailableException":
 			return &seaweedkms.KMSError{
 				Code:    seaweedkms.ErrCodeKMSInternalFailure,
 				Message: awsErr.Message(),
