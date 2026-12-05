@@ -8,7 +8,11 @@ DELETE_ALL_BLOCKVOLUMES="${SW_BLOCK_UNINSTALL_DELETE_ALL_BLOCKVOLUMES:-0}"
 CHAP_SECRET_NAME="${SW_BLOCK_ISCSI_CHAP_SECRET_NAME:-sw-block-iscsi-chap}"
 STORAGECLASS_NAME="${SW_BLOCK_STORAGECLASS_NAME:-sw-block-dynamic}"
 
-mkdir -p "$ARTIFACT_DIR"
+if ! mkdir -p "$ARTIFACT_DIR" 2>/dev/null; then
+  fallback_dir="$(mktemp -d "${TMPDIR:-/tmp}/sw-block-uninstall-XXXXXX")"
+  printf '[alpha-uninstall] cannot create %s; logging to %s\n' "$ARTIFACT_DIR" "$fallback_dir" >&2
+  ARTIFACT_DIR="$fallback_dir"
+fi
 
 if [[ -z "${KUBECONFIG:-}" && -f /etc/rancher/k3s/k3s.yaml ]]; then
   export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
