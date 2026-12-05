@@ -7,8 +7,8 @@
 #
 # Expected invocation:
 #   swblock run \
-#     -env product_root=/path/to/seaweed_block/on/m02 \
-#     -env ssh_key=/path/to/testdev_key/on/controller \
+#     -env product_root=/path/to/seaweed_block/on/node-a \
+#     -env ssh_key=/path/to/ssh/key/on/controller \
 #     testops/scenarios/nvme-p5-protocol-component-gate.yaml
 
 name: nvme-p5-protocol-component-gate
@@ -16,107 +16,110 @@ timeout: 5m
 
 env:
   product_root: "/tmp/seaweed_block"
-  ssh_key: "C:\\work\\dev_server\\testdev_key"
+  ssh_key: ""        # private key for node_user; set with -env ssh_key=<path>
+  node_host: ""      # address of the test node; set with -env node_host=<address>
+  node_user: ""      # ssh user on the test node; set with -env node_user=<user>
+  artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
 
 topology:
   nodes:
-    m02:
-      host: 192.168.1.184
-      user: testdev
+    node-a:
+      host: "{{ node_host }}"
+      user: "{{ node_user }}"
       key: "{{ ssh_key }}"
 
 phases:
   - name: pre_clean
     actions:
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
       - action: exec
-        node: m02
-        cmd: "rm -rf /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component && mkdir -p /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build"
+        node: node-a
+        cmd: "rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build"
 
   - name: pin_build
     actions:
       - action: exec
-        node: m02
-        cmd: "cd {{ product_root }} && git rev-parse HEAD > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build/git.sha && git status --porcelain > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build/git.status && test ! -s /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build/git.status"
+        node: node-a
+        cmd: "cd {{ product_root }} && git rev-parse HEAD > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build/git.sha && git status --porcelain > {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build/git.status && test ! -s {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/pin_build/git.status"
 
   - name: protocol_component_tests
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 3m
-        cmd: "cd {{ product_root }} && bash -o pipefail -c 'go test -count=1 -v ./core/csi ./core/host/master ./core/lifecycle ./core/launcher | tee /mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log'"
+        cmd: "cd {{ product_root }} && bash -o pipefail -c 'go test -count=1 -v ./core/csi ./core/host/master ./core/lifecycle ./core/launcher | tee {{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log'"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15c_ControllerCreateVolume_RecordsProtocolSelection"
         save_as: csi_protocol_selection_count
       - action: assert_greater
         actual: "{{ csi_protocol_selection_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15c_ControllerCreateVolume_RejectsConflictingProtocolParameters"
         save_as: csi_protocol_conflict_count
       - action: assert_greater
         actual: "{{ csi_protocol_conflict_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15c_ControllerCreateVolume_RejectsInvalidProtocol"
         save_as: csi_protocol_invalid_count
       - action: assert_greater
         actual: "{{ csi_protocol_invalid_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15c_LifecycleService_CreateVolumePersistsDesiredIntent"
         save_as: master_lifecycle_protocol_count
       - action: assert_greater
         actual: "{{ master_lifecycle_protocol_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestFileStore_CreateVolumePersistsProtocolSelection"
         save_as: lifecycle_store_protocol_count
       - action: assert_greater
         actual: "{{ lifecycle_store_protocol_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15d_WorkloadPlan_NVMeProtocolCreatesNVMeTargets"
         save_as: lifecycle_nvme_plan_count
       - action: assert_greater
         actual: "{{ lifecycle_nvme_plan_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15d_WorkloadPlan_BlankPoolRF2CreatesReplicaWorkloads"
         save_as: lifecycle_default_iscsi_count
       - action: assert_greater
         actual: "{{ lifecycle_default_iscsi_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15d_K8sRenderer_RendersNVMeBlockVolumeArgs"
         save_as: launcher_nvme_render_count
       - action: assert_greater
         actual: "{{ launcher_nvme_render_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component/protocol-component-go-test.log"
         pattern: "PASS: TestG15d_K8sRenderer_RendersBlockVolumeDeploymentArgs"
         save_as: launcher_iscsi_render_count
       - action: assert_greater
@@ -126,17 +129,17 @@ phases:
   - name: final_asserts
     actions:
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
 
   - name: collect_and_cleanup
     always: true
     actions:
       - action: collect_path
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-protocol-component"
         name: "remote-phases"
         ignore_error: true

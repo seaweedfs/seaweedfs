@@ -1,8 +1,11 @@
 param(
     [string]$ProductRepoRoot = (Get-Location).Path,
-    [string]$RunnerRoot = "C:\work\seaweedfs\learn\sw-test-runner-standalone",
+    [Parameter(Mandatory = $true)][string]$RunnerRoot,
     [string]$RemoteProductRoot = "/tmp/seaweed-block-nvme-p4l",
-    [string]$SshKey = "C:\work\dev_server\testdev_key",
+    [Parameter(Mandatory = $true)][string]$SshKey,
+    [Parameter(Mandatory = $true)][string]$NodeHost,
+    [Parameter(Mandatory = $true)][string]$NodeUser,
+    [Parameter(Mandatory = $true)][string]$NodeArtifactRoot,
     [string]$ArtifactRoot = "",
     [string]$RunId = ""
 )
@@ -200,6 +203,9 @@ function Invoke-Chain {
         "run",
         "--env", "product_root=$RemoteProductRoot",
         "--env", "ssh_key=$SshKey",
+        "--env", "node_host=$NodeHost",
+        "--env", "node_user=$NodeUser",
+        "--env", "artifact_root=$NodeArtifactRoot",
         "--results-dir", $stepResults,
         $scenarioPath
     )
