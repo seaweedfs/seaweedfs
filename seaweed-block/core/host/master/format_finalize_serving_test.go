@@ -163,7 +163,7 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 		t.Fatalf("known-old placement bypassed finalize intent: %v", err)
 	}
 	preview, err := r.ws.PreviewWorkspaceMove(r.ctx, &control.WorkspaceMove{RequestId: "during-finalize", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "forced", Force: true})
-	if err != nil || preview.GetAdmitted() || preview.GetReasonCode() != lifecycleclient.ReasonFormatHostsTooOld {
+	if err != nil || preview.GetAdmitted() || preview.GetReasonCode() != lifecycleclient.ReasonBinaryTooOld {
 		t.Fatalf("old guarded move bypassed finalize intent: %v %v", preview, err)
 	}
 	granted := make(chan error, 1)
@@ -189,14 +189,15 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 	case <-r.ctx.Done():
 		t.Fatal("finalize did not finish")
 	}
-	// Completing the durable raise must not turn off the target report gate.
+	// Completing the durable raise keeps the renewal proof gate. Unknown
+	// move targets remain placeable and still face the ordinary lease barrier.
 	r.m.reads.forget("node-b")
 	if _, err := r.ws.RenewWorkspaceLease(r.ctx, &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", Epoch: 1, ServerId: "node-b"}); err == nil {
 		t.Fatal("unreported process renewed after finalize completed")
 	}
 	preview, err = r.ws.PreviewWorkspaceMove(r.ctx, &control.WorkspaceMove{RequestId: "after-finalize", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "forced", Force: true})
-	if err != nil || preview.GetAdmitted() || preview.GetReasonCode() != lifecycleclient.ReasonFormatHostsTooOld {
-		t.Fatalf("unreported guarded move bypassed completed finalize: %v %v", preview, err)
+	if err != nil || !strings.Contains(preview.GetReason(), "lease expiry plus clock-skew") {
+		t.Fatalf("unreported guarded move did not reach its existing lease barrier: %v %v", preview, err)
 	}
 	if err := r.fgProcessHeartbeat("node-b", "capable-v", "v", 1); err != nil {
 		t.Fatal(err)

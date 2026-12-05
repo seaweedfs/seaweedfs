@@ -21,7 +21,7 @@ cmd/sw-block/volume_verbs.go	CutTime.Poll
 cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
 core/authority/authority.go	DeleteRetire.RetireLine
 core/authority/authority.go	FormatGate.Finalize
-core/authority/authority.go	FormatGate.Grant
+core/authority/authority.go	FormatGate.Place
 core/authority/authority_store_file.go	DeleteRetire.RetireLine
 core/authority/format_finalize.go	FormatGate.Finalize
 core/authority/format_finalize.go	FormatGate.Grant
@@ -216,8 +216,9 @@ core/host/master/product_loop.go	FencingRound.Decide
 core/host/master/product_loop.go	Promotion.Decide
 core/host/master/services.go	FormatGate.Report
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
+core/host/master/store_attestation.go	FormatGate.Finalize
 core/host/master/store_attestation.go	ReplicationPeer.Attest
-core/host/master/workspace_binding.go	FormatGate.Grant
+core/host/master/workspace_binding.go	FormatGate.Place
 core/host/master/workspace_binding.go	MoveAdmission.Ack
 core/host/master/workspace_service.go	FormatGate.Grant
 core/host/master/workspace_service.go	FormatGate.Place

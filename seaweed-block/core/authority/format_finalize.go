@@ -112,9 +112,3 @@ func (p *Publisher) formatReadProofError(proof FormatReadProof, replica string, 
 	}
 	return nil
 }
-
-// SetFormatGrantProofSource installs the master's in-memory report projection.
-// Configure before serving. The source runs before mu/leaseMu, never under them.
-func (p *Publisher) SetFormatGrantProofSource(source func(AssignmentAsk, string) FormatReadProof) {
-	p.formatGrantProofSource = source
-}

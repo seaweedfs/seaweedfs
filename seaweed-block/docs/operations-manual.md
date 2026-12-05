@@ -593,12 +593,18 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
      serving process refuses the finalize and names its host and volume. A clean ACKed release and a lease proven
      ended are excluded from this serving check; a placement alone is not proof of serving. During the durable
-     finalize and after level 1 commits, grants and deadline-extending renewals require the current process's
+     finalize and after level 1 commits, first serving deadlines and all renewal paths require the current process's
      level-1 report. A replacement old process cannot extend a live lease; capable renewals remain nonblocking.
+     Moves and authority publication may place an unreported target; an issued move does not permit serving.
+     The target starts, reports, and obtains a checked renewal reply before it serves.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
      placement with no report, a host with no work or report, or a stale capable report.
+   - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
+     intent and exits nonzero so its supervisor restarts from disk. Run it under a restarting supervisor.
+     ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
+     after recovery before retrying. A failure before replacement leaves level 0 and can be retried.
    - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**
-     any other failure (the level is unchanged).
+     any other failure. After a persistence fault the recovered level may be 0 or 1.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 
@@ -1120,3 +1126,4 @@ the master and filer remain on A. Keep the same volume size, replica id and chun
 
 Section 12's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
 Remove `/etc/sw-block/tls` with `/etc/sw-block`, and keep the CA key where it is.
+

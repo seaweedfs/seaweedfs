@@ -313,7 +313,6 @@ func New(cfg Config) (*Host, error) {
 	}
 	holder.set(boot.Publisher)
 	boot.Publisher.RequireFormatReadProofs()
-	boot.Publisher.SetFormatGrantProofSource(h.publicationFormatProof)
 	// Bootstrap creates a fresh store directory: sample its file system only
 	// now, or a first start would compare against an unknown device forever.
 	// An unknown identity (stat error, unsupported platform) never matches.

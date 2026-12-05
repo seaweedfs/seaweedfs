@@ -463,18 +463,12 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 	// after these endpoint and binding checks, also for a same-host target.
 	case !replay && s.host.colocatedTargetRefused(target.ServerID):
 		refusal.text = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
-	case !replay && s.host.formatFinalizing.Load() && s.host.grantTooOld(target.ServerID, q.GetVolumeId()) != "":
-		refusal = moveRefusal{"move target " + s.host.grantTooOld(target.ServerID, q.GetVolumeId()), lifecycleclient.ReasonFormatHostsTooOld}
 	case !replay && s.host.placementTooOld(target.ServerID) != "":
 		// Only a known-old report refuses a move target; the
-		// target's line is granted only after its own report.
+		// target receives a serving deadline only after its own report.
 		refusal = moveRefusal{"move target " + s.host.placementTooOld(target.ServerID), s.host.formatTooOldReason(target.ServerID)}
 	case !matched:
 		refusal.text = fmt.Sprintf("move target endpoints %s/%s on %q are not registered (%s)", q.GetTargetDataAddr(), q.GetTargetCtrlAddr(), target.ServerID, registeredTargetEndpoints(target, bindings, explicit))
-	case !replay && s.host.grantTooOld(target.ServerID, q.GetVolumeId()) != "":
-		// A move issues a lease, unlike a placement. At level 1 it needs the
-		// target process's own report even when that server is not known old.
-		refusal = moveRefusal{"move target " + s.host.grantTooOld(target.ServerID, q.GetVolumeId()), lifecycleclient.ReasonFormatHostsTooOld}
 	}
 	return req, target, replay, refusal, nil
 }

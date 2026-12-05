@@ -49,7 +49,7 @@ func binaryTooOld(err error) bool {
 // Every binary's heartbeat is taken and its read level recorded, at level 0
 // and at level 1 alike (the refusal is at the grant, never at the
 // heartbeat); at level 1 a host whose process reads only level 0 is then
-// known old, so placement skips it (its grant is refused at the publication
+// known old, so placement skips it (publication is refused at the admission
 // boundary: TestThePublicationBoundaryRefusesAnAskForAnOldServer).
 func TestFormatGateRecordsAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
 	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
@@ -69,8 +69,9 @@ func TestFormatGateRecordsAnOldBinarysHeartbeatAtLevel1(t *testing.T) {
 }
 
 // At level 1 no new work goes to a host that does not read it: a workspace
-// placement and a move onto an old host (or one that never reported) are
-// refused; at level 0 they are not refused for the format (FormatGate:
+// placement and a move onto a known-old host are
+// refused; an unreported target is allowed. At level 0 neither is refused
+// for the format (FormatGate:
 // Assign, NoStrand).
 func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 	for _, level := range []uint32{1, 0} {
@@ -94,9 +95,9 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 				_, moveErr := r.ws.MoveWorkspace(r.ctx, &control.WorkspaceMove{RequestId: "m1", VolumeId: "placed", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
 					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"})
 				if level == 1 && !reported {
-					// Placement alone grants nothing. A move issues a lease and
-					// therefore needs this target process's own report.
-					if placeErr != nil || reasonOf(moveErr) != lifecycleclient.ReasonFormatHostsTooOld {
+					// Neither placement nor a move record grants a serving deadline.
+					// An unreported target may pass this placement check.
+					if placeErr != nil || (moveErr != nil && strings.Contains(moveErr.Error(), "format")) {
 						t.Fatalf("silent target: placement=%v move=%v", placeErr, moveErr)
 					}
 					return
@@ -391,9 +392,10 @@ func TestAFailedFinalizeWriteLeavesLevel0(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	saved := syncAttestationDir
-	t.Cleanup(func() { syncAttestationDir = saved })
-	syncAttestationDir = func(string) error { return errors.New("injected directory fsync failure") }
+	// A temp-path directory prevents the file write before any rename.
+	if err := os.Mkdir(r.m.attest.path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); status.Code(err) != codes.Internal {
 		t.Fatalf("a finalize whose envelope write failed: %v, want Internal (a failure, not a transient answer)", err)
 	}
@@ -521,8 +523,7 @@ func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		old, silent bool
-	}{{"old-process", true, false}, {"silent (no report: no grant)", false, true}, {"control", false, false}} {
-		old := tc.old || tc.silent
+	}{{"old-process", true, false}, {"silent (placement only)", false, true}, {"control", false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
 			r.createVolume(t, "v")
@@ -543,10 +544,7 @@ func TestThePublicationBoundaryRefusesAnAskForAnOldServer(t *testing.T) {
 			if tc.old && (err == nil || published || !strings.Contains(err.Error(), "binary_too_old")) {
 				t.Fatalf("level 1, node-b's process reads 0: err %v, published %v; want refused before the publish", err, published)
 			}
-			if tc.silent && (err == nil || published || !strings.Contains(err.Error(), "has not reported")) {
-				t.Fatalf("level 1, node-b never reported: err %v, published %v; want no grant (refused before the publish)", err, published)
-			}
-			if !old && (err != nil || !published) {
+			if !tc.old && (err != nil || !published) {
 				t.Fatalf("control: err %v, published %v; want published", err, published)
 			}
 		})
@@ -581,8 +579,8 @@ func TestEveryVolumeOfAHeartbeatKeepsItsLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.m.format.v.Store(1)
-	if why := r.m.grantTooOld("node-b", "vb"); !strings.Contains(why, "binary_too_old") {
-		t.Fatalf("level 1: the grant for vb, held by the silent old process: %q, want binary_too_old", why)
+	if proof := r.m.formatReadProof("vb", "r-b", "node-b", 1); !proof.Reported || proof.Reads != 0 || proof.Process != "old-proc" {
+		t.Fatalf("the grant proof lost vb's own stale old report: %+v", proof)
 	}
 	r.m.format.v.Store(0)
 	resp, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1})
@@ -846,7 +844,7 @@ func upgradedStoreDir(t *testing.T) string {
 // two servers report the same volume and replica at different endpoints, one
 // process reading level 1 and one reading level 0; the ask at the first's
 // endpoints is published, the ask at the second's is refused binary_too_old,
-// and an ask at endpoints nobody reports is not granted (no report).
+// and an ask at unreported endpoints may publish, but grants no deadline.
 func TestAnOwnerlessGrantIsJudgedOnTheServerAtTheAsksEndpoints(t *testing.T) {
 	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
 	if r.m.formatLevel() != 1 {
@@ -870,8 +868,8 @@ func TestAnOwnerlessGrantIsJudgedOnTheServerAtTheAsksEndpoints(t *testing.T) {
 	if published, err := grant("127.0.0.1:19601", "127.0.0.1:19602"); err == nil || published || !strings.Contains(err.Error(), "binary_too_old") {
 		t.Fatalf("the ask at node-c's endpoints (its process reads 0): err %v, published %v; want refused binary_too_old", err, published)
 	}
-	if published, err := grant("127.0.0.1:19701", "127.0.0.1:19702"); err == nil || published || !strings.Contains(err.Error(), "has not reported") {
-		t.Fatalf("the ask at endpoints no server reports: err %v, published %v; want no grant", err, published)
+	if published, err := grant("127.0.0.1:19701", "127.0.0.1:19702"); err != nil || !published {
+		t.Fatalf("the ask at unreported endpoints: err %v, published %v; want placement accepted", err, published)
 	}
 	if published, err := grant("127.0.0.1:19501", "127.0.0.1:19502"); err != nil || !published {
 		t.Fatalf("the ask at node-b's endpoints (its process reads 1): err %v, published %v; want granted", err, published)

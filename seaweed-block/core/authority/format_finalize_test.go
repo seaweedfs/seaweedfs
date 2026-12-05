@@ -159,85 +159,6 @@ func TestFormatFinalizeCountsOnlyPossiblyLiveCurrentLeases(t *testing.T) {
 	}
 }
 
-func TestFormatFinalizeIntentChecksTheMintReportAtCommit(t *testing.T) {
-	disk, _ := newTempStore(t)
-	clock := newTestClock()
-	p := level0Publisher(t, disk, 30*time.Second, clock)
-	revision := &atomic.Uint64{}
-	var reads atomic.Uint32
-	p.SetFormatGrantProofSource(func(ask AssignmentAsk, _ string) FormatReadProof {
-		return FormatReadProof{Server: "node", Process: "process", Replica: ask.ReplicaID, Reported: true, Reads: reads.Load(), Revision: revision, Version: revision.Load()}
-	})
-	if blocked := p.BeginFormatFinalize(nil, true); len(blocked) != 0 {
-		t.Fatal(blocked)
-	}
-	ask := AssignmentAsk{VolumeID: "fresh", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Incarnation: "process", Intent: IntentBind}
-	if err := p.apply(ask); err == nil {
-		t.Fatal("level-0 mint crossed intent with an old report")
-	}
-	reads.Store(1)
-	revision.Add(1)
-	p.testBeforeGrantLock = func(site string) {
-		if site == "publication" {
-			reads.Store(0)
-			revision.Add(1)
-		}
-	}
-	if err := p.apply(ask); err == nil {
-		t.Fatal("report changed after capture but the mint committed")
-	}
-	p.testBeforeGrantLock = nil
-	reads.Store(1)
-	revision.Add(1)
-	if err := p.apply(ask); err != nil {
-		t.Fatalf("capable mint during intent: %v", err)
-	}
-	if _, ok := p.PublishedAuthorityLine("fresh"); !ok {
-		t.Fatal("capable mint did not publish")
-	}
-}
-
-func TestFormatFinalizeCompletedRaiseKeepsMintReportGate(t *testing.T) {
-	for _, state := range []string{"missing", "old", "changed-across-completion", "capable"} {
-		t.Run(state, func(t *testing.T) {
-			disk, _ := newTempStore(t)
-			p := level0Publisher(t, disk, 30*time.Second, newTestClock())
-			revision := &atomic.Uint64{}
-			var reads atomic.Uint32
-			reads.Store(1)
-			p.SetFormatGrantProofSource(func(ask AssignmentAsk, _ string) FormatReadProof {
-				return FormatReadProof{Server: "node", Process: "process", Replica: ask.ReplicaID, Reported: state != "missing", Reads: reads.Load(), Revision: revision, Version: revision.Load()}
-			})
-			if blocked := p.BeginFormatFinalize(nil, true); len(blocked) != 0 {
-				t.Fatal(blocked)
-			}
-			if state == "changed-across-completion" {
-				p.testBeforeGrantLock = func(site string) {
-					if site == "publication" {
-						reads.Store(0)
-						revision.Add(1)
-						p.FinalizeFormatLevel()
-					}
-				}
-			} else {
-				p.FinalizeFormatLevel()
-				if state == "old" {
-					reads.Store(0)
-				}
-			}
-			err := p.apply(AssignmentAsk{VolumeID: "fresh", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Incarnation: "process", Intent: IntentBind})
-			_, published := p.PublishedAuthorityLine("fresh")
-			if state == "capable" {
-				if err != nil || !published {
-					t.Fatalf("current capable publication failed: published=%v err=%v", published, err)
-				}
-			} else if err == nil || published {
-				t.Fatalf("invalid report crossed completed finalize: published=%v err=%v", published, err)
-			}
-		})
-	}
-}
-
 func TestFormatFinalizeLiveRenewalChecksCurrentProcess(t *testing.T) {
 	disk, _ := newTempStore(t)
 	p := level0Publisher(t, disk, 30*time.Second, newTestClock())
@@ -275,5 +196,45 @@ func TestFormatFinalizeLiveRenewalChecksCurrentProcess(t *testing.T) {
 		if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1, proof); err != nil {
 			t.Fatalf("%s: current capable process could not renew: %v", phase, err)
 		}
+	}
+}
+
+func TestFormatFinalizeDeadlineProofSurvivesIntentCompletion(t *testing.T) {
+	for _, path := range []string{"first", "live", "regrant"} {
+		t.Run(path, func(t *testing.T) {
+			disk, _ := newTempStore(t)
+			clock := newTestClock()
+			p := level0Publisher(t, disk, 30*time.Second, clock)
+			if err := p.apply(AssignmentAsk{VolumeID: "v", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Intent: IntentBind}); err != nil {
+				t.Fatal(err)
+			}
+			if path != "first" {
+				if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if path == "regrant" {
+				clock.at(120)
+			}
+			revision := &atomic.Uint64{}
+			proof := FormatReadProof{Server: "node", Replica: "r", Epoch: 1, Reported: true, Reads: 1, Revision: revision}
+			if blocked := p.BeginFormatFinalize(map[string]FormatReadProof{"v": proof}, true); len(blocked) != 0 {
+				t.Fatal(blocked)
+			}
+			p.testBeforeGrantLock = func(site string) {
+				if site == "renewal" {
+					revision.Add(1) // captured before the process report changed
+					p.FinalizeFormatLevel()
+				}
+			}
+			if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1, proof); err == nil {
+				t.Fatal("stale proof crossed intent completion into a serving deadline")
+			}
+			p.testBeforeGrantLock = nil
+			proof.Version = revision.Load()
+			if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1, proof); err != nil {
+				t.Fatalf("current capable proof did not retry after completion: %v", err)
+			}
+		})
 	}
 }

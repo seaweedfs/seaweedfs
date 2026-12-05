@@ -164,9 +164,8 @@ type Publisher struct {
 	// behaves as "never bound" until a new mint.
 	loadErrs []error
 
-	observer               PublishObserver
-	publicationAdmission   PublicationAdmission
-	formatGrantProofSource func(AssignmentAsk, string) FormatReadProof // configured before serving
+	observer             PublishObserver
+	publicationAdmission PublicationAdmission
 
 	// Workspace state is serialized with assignment minting under mu. Remote
 	// HEAD reads and subscriber delivery never run under this lock.
@@ -530,25 +529,11 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		}
 	}
 
-	var formatProof FormatReadProof
-	if p.formatGrantProofSource != nil {
-		server := ""
-		if grant != nil {
-			server = grant.request.TargetHost
-		}
-		formatProof = p.formatGrantProofSource(ask, server)
-	}
 	p.beforeWorkspaceGrantLock("publication")
 	p.mu.Lock()
 	if p.deleteReserved[ask.VolumeID] {
 		p.mu.Unlock()
 		return ErrWorkspaceDeleteReserved
-	}
-	// The report gate continues after the memory intent becomes durable level 1.
-	// In particular, revalidate a proof captured before that transition.
-	if err := p.formatReadProofError(formatProof, ask.ReplicaID, 0, ask.Incarnation); err != nil {
-		p.mu.Unlock()
-		return err
 	}
 	if p.workspaceUncertain[ask.VolumeID] {
 		p.mu.Unlock()

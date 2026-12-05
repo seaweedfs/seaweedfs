@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -306,7 +307,7 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 // (create, move, restore target, a failover candidate), or "" when it may:
 // only a KNOWN-old report refuses. An unknown server is placeable,
 // since with one process per volume and create-then-start a placement target
-// cannot have reported yet; the grant (formatTooOld) still needs its report.
+// cannot have reported yet; a serving deadline still needs its own report.
 func (h *Host) placementTooOld(server string) string {
 	level := h.admissionFormatLevel()
 	if level == 0 {
@@ -329,26 +330,6 @@ func (h *Host) formatRefusal(prefix, server string) error {
 		return nil
 	}
 	return lifecycleclient.WithReason(status.New(codes.FailedPrecondition, prefix+why), lifecycleclient.ReasonBinaryTooOld).Err()
-}
-
-// grantTooOld names why the process that will serve volume on server may not
-// be granted its line, or "" when it may: the grant reads that process's own
-// report (the (server, volume) entry), never a sibling process's, since
-// with one process per volume a sibling's report says nothing about this
-// one's binary. No report means no grant; a lower one is binary_too_old.
-func (h *Host) grantTooOld(server, volume string) string {
-	level := h.admissionFormatLevel()
-	if level == 0 {
-		return ""
-	}
-	reads, ok := h.reads.entry(server, volume, h.servedBy(server))
-	if !ok {
-		return fmt.Sprintf("node %q has not reported the format read level of its process for volume %q; the cluster's format level is %d (no grant before that process's report)", server, volume, level)
-	}
-	if reads < level {
-		return fmt.Sprintf("node %q's process for volume %q reads format level %d; the cluster's format level is %d (binary_too_old)", server, volume, reads, level)
-	}
-	return ""
 }
 
 // formatTooOld names why server is not format-eligible, or "" when it is.
@@ -513,7 +494,7 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBel
 		return false, nil, fmt.Errorf("format finalize: level %d; the only level to finalize is 1", level)
 	}
 	// Match RetireHost's lock order. Release workspaceMu before the store
-	// write; the intent then makes every publication use the level-1 gate.
+	// write; the intent then makes every serving deadline use the level-1 gate.
 	h.workspaceMu.Lock()
 	h.finalizeMu.Lock()
 	defer h.finalizeMu.Unlock()
@@ -552,6 +533,10 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBel
 	h.formatFinalizing.Store(true)
 	h.workspaceMu.Unlock()
 	if _, err := h.attest.finalize(); err != nil {
+		var uncertain *attestationWriteUncertain
+		if errors.As(err, &uncertain) {
+			h.failUncertainFormatFinalize(err)
+		}
 		h.Publisher().CancelFormatFinalize()
 		h.formatFinalizing.Store(false)
 		return false, unconfirmed, fmt.Errorf("format finalize: %w", err)
@@ -561,6 +546,15 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBel
 	h.formatFinalizing.Store(false)
 	h.log.Printf("blockmaster: cluster format level finalized at 1 (%d hosts unconfirmed, not blocking)", len(unconfirmed))
 	return false, unconfirmed, nil
+}
+
+// failUncertainFormatFinalize never reopens level-0 grants over a file whose
+// rename may already have raised the durable level. Arm exit before logging:
+// diagnostic delivery is best effort if the sink or its output lock is blocked.
+func (h *Host) failUncertainFormatFinalize(err error) {
+	time.AfterFunc(time.Second, func() { os.Exit(1) })
+	h.log.Printf("ERROR format finalize persistence failure store=%q error=%q; exiting so the supervisor restarts from durable state", h.attest.path, err)
+	os.Exit(1)
 }
 
 // RetireHost removes server from the node inventory, so it no longer counts
@@ -687,21 +681,4 @@ func formatReportVersion(e procLevel) uint64 {
 		return 0
 	}
 	return e.revision.Load()
-}
-
-func (h *Host) publicationFormatProof(ask authority.AssignmentAsk, server string) authority.FormatReadProof {
-	// An ordinary reassignment names the target by endpoints, which may be
-	// different from the current holder. Use the same target as the process
-	// incarnation lookup; a source holder's report cannot authorize its target.
-	if server == "" && h.obs != nil {
-		server, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
-	}
-	if server == "" {
-		var epoch uint64
-		if line, ok := h.Publisher().PublishedAuthorityLine(ask.VolumeID); ok {
-			epoch = line.Epoch
-		}
-		server = h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
-	}
-	return h.formatReadProof(ask.VolumeID, ask.ReplicaID, server, 0)
 }
