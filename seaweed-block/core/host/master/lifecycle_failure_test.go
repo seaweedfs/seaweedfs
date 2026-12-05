@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
@@ -33,15 +34,15 @@ func TestLifecyclePersistenceFailureStopsTheProcess(t *testing.T) {
 			cmd.Env = append(os.Environ(), "LIFECYCLE_EXIT_ROOT="+root, "LIFECYCLE_EXIT_KIND="+kind)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
-			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
-				t.Fatalf("master failed to exit1: %v context=%v\n%s", err, ctx.Err(), out)
+			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != authority.ExitDurabilityUnknown {
+				t.Fatalf("master failed to exit74: %v context=%v\n%s", err, ctx.Err(), out)
 			}
 			text := string(out)
 			record := "new.json"
 			if kind == "volumes" {
 				record = "kept.json"
 			}
-			if strings.Count(text, "exiting so the supervisor restarts from durable state") != 1 || !strings.Contains(text, "ERROR") || !strings.Contains(text, record) || !strings.Contains(text, filepath.Join(root, "lifecycle")) {
+			if strings.Count(text, "exiting so the supervisor restarts from durable state") != 1 || !strings.Contains(text, "ERROR") || !strings.Contains(text, "reason=lifecycle_persist_failed") || !strings.Contains(text, record) || !strings.Contains(text, filepath.Join(root, "lifecycle")) {
 				t.Fatalf("missing single record/store/error line: %s", text)
 			}
 			recovery := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLifecyclePersistenceRecoveryChild$", "-test.timeout=8s")
@@ -134,8 +135,8 @@ func TestLifecycleFailStopExitsWithBlockedLogger(t *testing.T) {
 			out, err := cmd.CombinedOutput()
 			exited := time.Now()
 			var exit *exec.ExitError
-			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
-				t.Fatalf("blocked logger prevented own exit1: %v context=%v\n%s", err, ctx.Err(), out)
+			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != authority.ExitDurabilityUnknown {
+				t.Fatalf("blocked logger prevented own exit74: %v context=%v\n%s", err, ctx.Err(), out)
 			}
 			var triggered int64
 			for _, line := range strings.Split(string(out), "\n") {
