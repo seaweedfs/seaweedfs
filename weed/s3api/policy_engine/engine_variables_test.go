@@ -150,3 +150,58 @@ func TestEvaluatePolicyForRequestVariables(t *testing.T) {
 		t.Errorf("Expected Indeterminate when resource doesn't match variable, got %v", result)
 	}
 }
+
+func TestPolicyVariableValuesAreNotWildcards(t *testing.T) {
+	engine := NewPolicyEngine()
+	policyJSON := `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{
+				"Effect": "Allow",
+				"Principal": "*",
+				"Action": "s3:GetObject",
+				"Resource": "arn:aws:s3:::home/${jwt:email}/*"
+			},
+			{
+				"Effect": "Allow",
+				"Principal": {"AWS": "arn:aws:iam::123456789012:user/${jwt:preferred_username}"},
+				"Action": "s3:PutObject",
+				"Resource": "arn:aws:s3:::home/*"
+			}
+		]
+	}`
+	if err := engine.SetBucketPolicy("home", policyJSON); err != nil {
+		t.Fatalf("Failed to set bucket policy: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		action    string
+		key       string
+		principal string
+		claims    map[string]interface{}
+		want      PolicyEvaluationResult
+	}{
+		{"owner", "s3:GetObject", "alice@corp.com/secret.txt", "*", map[string]interface{}{"email": "alice@corp.com"}, PolicyResultAllow},
+		{"other user", "s3:GetObject", "alice@corp.com/secret.txt", "*", map[string]interface{}{"email": "bob@corp.com"}, PolicyResultIndeterminate},
+		{"star email", "s3:GetObject", "alice@corp.com/secret.txt", "*", map[string]interface{}{"email": "*@corp.com"}, PolicyResultIndeterminate},
+		{"bare star email", "s3:GetObject", "alice@corp.com/secret.txt", "*", map[string]interface{}{"email": "*"}, PolicyResultIndeterminate},
+		{"question mark email", "s3:GetObject", "alice@corp.com/secret.txt", "*", map[string]interface{}{"email": "?lice@corp.com"}, PolicyResultIndeterminate},
+		{"literal star owner", "s3:GetObject", "*@corp.com/own.txt", "*", map[string]interface{}{"email": "*@corp.com"}, PolicyResultAllow},
+		{"principal owner", "s3:PutObject", "x", "arn:aws:iam::123456789012:user/alice", map[string]interface{}{"preferred_username": "alice"}, PolicyResultAllow},
+		{"principal star", "s3:PutObject", "x", "arn:aws:iam::123456789012:user/alice", map[string]interface{}{"preferred_username": "*"}, PolicyResultIndeterminate},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := engine.EvaluatePolicy("home", &PolicyEvaluationArgs{
+				Action:    tt.action,
+				Resource:  "arn:aws:s3:::home/" + tt.key,
+				Principal: tt.principal,
+				Claims:    tt.claims,
+			})
+			if got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
