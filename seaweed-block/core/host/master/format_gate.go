@@ -231,7 +231,7 @@ func (h *Host) grantStartupWindow() time.Duration {
 }
 
 // grantWaitEntry is a placed volume whose holder process on a server has
-// not reported (no grant before its report) and that has no line yet.
+// not reported (no serving grant before its report), even if a line was placed.
 type grantWaitEntry struct {
 	volume string
 	waited time.Duration
@@ -240,9 +240,9 @@ type grantWaitEntry struct {
 
 // grantWaits computes, once per status snapshot, the complete set of
 // (server, volume) grant waits at a level above 0: every placed slot without
-// an authority line whose own process on its server has not reported. The
+// a report from its own process on its server. A placed line is not a serving grant. The
 // first-seen times are reconciled against that one set: an entry that left
-// it (granted, reported, unplaced, removed) is dropped, a new one starts
+// it (reported, unplaced, removed) is dropped, a new one starts
 // now. The key is server and volume, so waits on different servers never
 // reset each other.
 func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
@@ -267,9 +267,6 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 	if h.formatLevel() > 0 {
 		window := h.grantStartupWindow()
 		for _, p := range placements {
-			if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted {
-				continue
-			}
 			for _, slot := range p.Slots {
 				if slot.ServerID == "" {
 					continue
@@ -493,11 +490,13 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBel
 	if level != 1 {
 		return false, nil, fmt.Errorf("format finalize: level %d; the only level to finalize is 1", level)
 	}
-	// Match RetireHost's lock order. Release workspaceMu before the store
+	// Match RetireHost's lock order. Wait for serialization without holding
+	// workspaceMu, so another finalize cannot block publications over this I/O.
+	// Release workspaceMu before the store
 	// write; the intent then makes every serving deadline use the level-1 gate.
-	h.workspaceMu.Lock()
 	h.finalizeMu.Lock()
 	defer h.finalizeMu.Unlock()
+	h.workspaceMu.Lock()
 	if h.formatLevel() >= 1 {
 		h.workspaceMu.Unlock()
 		return true, nil, nil
@@ -571,6 +570,8 @@ func (h *Host) RetireHost(server, confirm string) error {
 	}
 	h.finalizeMu.Lock()
 	defer h.finalizeMu.Unlock()
+	h.workspaceMu.Lock()
+	defer h.workspaceMu.Unlock()
 	if _, ok := h.lifecycle.Nodes.GetNode(server); !ok {
 		return fmt.Errorf("retire refused: host %q is not registered", server)
 	}
@@ -625,9 +626,8 @@ func (s *services) FormatLevel(ctx context.Context, _ *control.FormatLevelReques
 	return &control.FormatLevelResponse{FormatLevel: s.host.formatLevel()}, nil
 }
 
-// RetireHost is the RPC of Host.RetireHost. It holds the workspace lock, as
-// a placement does, so no placement onto the host lands between its check
-// and the removal.
+// RetireHost is the RPC of Host.RetireHost. The host method holds the workspace
+// lock across its check and removal, after acquiring finalize serialization.
 func (s *services) RetireHost(ctx context.Context, req *control.RetireHostRequest) (*control.RetireHostResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -637,8 +637,6 @@ func (s *services) RetireHost(ctx context.Context, req *control.RetireHostReques
 			return nil, workspaceError(err)
 		}
 	}
-	s.host.workspaceMu.Lock()
-	defer s.host.workspaceMu.Unlock()
 	err := s.host.RetireHost(req.GetServerId(), req.GetConfirm())
 	var holds errHostHoldsWork
 	var storage errRetireStorage

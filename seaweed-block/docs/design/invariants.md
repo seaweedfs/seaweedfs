@@ -779,7 +779,8 @@ Name-only snapshot deletion is a legacy-format transition only: it refuses a v1.
 stateDiagram-v2
     Level0 --> Finalizing: check possible live leases and set intent under grant locks
     Finalizing --> Level1: durable envelope succeeds, then publish level 1
-    Finalizing --> Level0: durable write fails, then clear intent
+    Finalizing --> Level0: proven pre-rename failure, then clear intent
+    Finalizing --> Exited74: uncertain post-rename failure, keep intent and fail-stop
 ```
 
 | From | To | Guard / action | Enforced in | Invariant |

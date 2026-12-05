@@ -291,7 +291,26 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 	if placeServer == "" {
 		placeServer = server
 	}
-	if why := h.placementTooOld(placeServer); why != "" {
+	why := h.placementTooOld(placeServer)
+	// A same-owner endpoint refresh gives no new placement to this server.
+	// Judge this volume's process rather than an unrelated sibling process.
+	// Publisher still checks ExpectCurrent atomically before changing the line.
+	if ask.Intent == authority.IntentRefreshEndpoint && ask.ExpectCurrent != nil {
+		line, ok := h.Publisher().VolumeAuthorityLine(ask.VolumeID)
+		expected := ask.ExpectCurrent
+		if ok && line.Assigned && line.ReplicaID == ask.ReplicaID &&
+			line.Epoch == expected.Epoch && line.ReplicaID == expected.ReplicaID &&
+			line.DataAddr == ask.DataAddr && line.CtrlAddr == ask.CtrlAddr &&
+			line.DataAddr == expected.DataAddr && line.CtrlAddr == expected.CtrlAddr &&
+			h.workspaceLineOwner(line, ask.VolumeID, ask.ReplicaID, line.Epoch) == placeServer {
+			reads, reported := h.reads.entry(placeServer, ask.VolumeID, h.servedBy(placeServer))
+			why = ""
+			if reported && reads < h.admissionFormatLevel() {
+				why = fmt.Sprintf("node %q's process for volume %q reads format level %d (binary_too_old)", placeServer, ask.VolumeID, reads)
+			}
+		}
+	}
+	if why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}
