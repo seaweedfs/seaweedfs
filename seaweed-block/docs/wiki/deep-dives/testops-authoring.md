@@ -85,7 +85,6 @@ Prefer gates that compare at least two surfaces:
 | Area | Path |
 |---|---|
 | scenario definitions | `testops/scenarios/` |
-| suites | `testops/suites/` |
 | runner contracts | `internal/docs/ref/testops-runner-binary-contract.md` |
 | control/data contract | `internal/docs/ref/testops-control-data-contract.md` |
 | QA sign-offs | `internal/docs/qa-assignments/` |
