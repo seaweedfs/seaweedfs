@@ -117,7 +117,7 @@ func NewBucketOwnershipControlsResource() resource.Resource {
 func NewBucketRequestPaymentResource() resource.Resource {
 	return newBucketConfigurationResource(bucketConfigurationOperations{
 		suffix:      "bucket_request_payment",
-		description: "Manages a SeaweedFS S3 bucket request payment configuration. Destroy resets the payer to BucketOwner.",
+		description: "Manages a SeaweedFS S3 bucket request payment configuration. Destroy resets the payer to BucketOwner. SeaweedFS accepts only `BucketOwner`; it rejects `Requester` with `MalformedXML`.",
 		normalize:   normalizeBucketConfiguration[s3types.RequestPaymentConfiguration],
 		get:         getBucketRequestPayment,
 		put:         putBucketRequestPayment,

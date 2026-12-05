@@ -3,12 +3,12 @@
 page_title: "seaweedfs_bucket_request_payment Resource - seaweedfs"
 subcategory: ""
 description: |-
-  Manages a SeaweedFS S3 bucket request payment configuration. Destroy resets the payer to BucketOwner. Import using the bucket name.
+  Manages a SeaweedFS S3 bucket request payment configuration. Destroy resets the payer to BucketOwner. SeaweedFS accepts only BucketOwner; it rejects Requester with MalformedXML. Import using the bucket name.
 ---
 
 # seaweedfs_bucket_request_payment (Resource)
 
-Manages a SeaweedFS S3 bucket request payment configuration. Destroy resets the payer to BucketOwner. Import using the bucket name.
+Manages a SeaweedFS S3 bucket request payment configuration. Destroy resets the payer to BucketOwner. SeaweedFS accepts only `BucketOwner`; it rejects `Requester` with `MalformedXML`. Import using the bucket name.
 
 
 
