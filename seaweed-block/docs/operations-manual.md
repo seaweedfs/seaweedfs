@@ -784,7 +784,9 @@ says otherwise.
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
-  request id until it answers. The answer settles what happened. This can take several minutes.
+  request id until it answers. The answer settles what happened. This can take several minutes. Do not repeat an
+  interrupted `snapshot-delete` by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot
+  delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)).
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds
