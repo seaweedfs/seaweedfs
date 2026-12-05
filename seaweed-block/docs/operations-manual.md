@@ -128,19 +128,36 @@ entry on its parent filesystem. A failed device lookup logs a fallback to the fu
 
 **Do not mount an empty filesystem over existing blockmaster state.** It hides the authority and lifecycle
 stores beneath the mount, and starting blockmaster there can create a separate state history. For a new install,
-create and mount the state filesystem before the first start. To migrate an existing installation:
+create and mount the state filesystem and configure the unit's mount dependency below before the first start.
+Migrating existing state stops service: volumes fence once blockmaster's downtime outlasts their leases.
+To migrate an existing installation:
 
 1. Stop blockmaster with `sudo systemctl stop sw-blockmaster` and keep it stopped throughout the migration.
 2. Mount the new filesystem at a temporary location. Copy the entire existing state directory onto it,
    preserving file contents, ownership, permissions and directory structure, including hidden files.
 3. Verify the copy against the stopped source, run `sync`, then unmount the temporary location. Retain the original state
    until the migration has been verified; do not initialize an empty replacement store.
-4. Mount the copied filesystem at the configured state directory, verify that it contains the copied authority
-   and lifecycle stores and their permissions, and run `sync`. Configure the mount to be present before the unit
-   starts, including after reboot.
-5. Start blockmaster with `sudo systemctl start sw-blockmaster` and verify that it opens the copied stores and
+4. With the old state directory unmounted, move it aside to an unused backup path outside the mount point.
+   Create an empty directory at the original state path. Do not leave the old stores under the mount: a missing
+   mount at boot must not expose stale state as a usable fallback.
+5. Configure the new filesystem's persistent mount, for example in `/etc/fstab`. While blockmaster is still
+   stopped, run `sudo systemctl edit sw-blockmaster` and add the following drop-in for the shipped state path:
+
+   ```ini
+   [Unit]
+   RequiresMountsFor=/var/lib/sw-block-master
+   AssertPathIsMountPoint=/var/lib/sw-block-master
+   ```
+
+   If the state path differs, change both paths to the actual mount point. Run `sudo systemctl daemon-reload`.
+   The dependency orders the service after its mount; the assertion refuses startup if the mount is absent,
+   including if its configuration is lost. Keep these protections installed after the migration.
+6. Mount the copied filesystem at the configured state directory, verify that it contains the copied authority
+   and lifecycle stores and their permissions, and run `sync`.
+7. Start blockmaster with `sudo systemctl start sw-blockmaster` and verify that it opens the copied stores and
    reloads the existing records before considering the migration complete.
    If verification fails, keep it stopped and correct the mount or copy before retrying.
+   Remove the moved original only after this successful startup and state verification.
 
 Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
 filesystem journal. In v1.1.2, startup also runs a `syncfs` for each store with changed import records on ext4, XFS,
