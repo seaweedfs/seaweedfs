@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -582,6 +583,45 @@ func TestMiniWeedDyingDuringStartupStopsTheRest(t *testing.T) {
 		if processAlive(pid) {
 			t.Fatalf("%s (pid %d) still runs", s[1], pid)
 		}
+	}
+}
+
+func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals and listening children: Linux")
+	}
+	t.Setenv("SWB_MINI_FAKE_CHILD", "die-weed")
+	bin := fakeBin(t)
+	abs := filepath.Join(bin, "weed")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: bin, Weed: rel, NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out := &syncBuf{}
+	code, err := mini(ctx, c, out, io.Discard)
+	if code == 0 || err == nil {
+		t.Fatalf("fixture must reach the dying weed: code=%d err=%v", code, err)
+	}
+	if !strings.Contains(out.String(), "+ "+abs+" ") {
+		t.Errorf("relative weed command: %s", out.String())
+	}
+	b, err := os.ReadFile(filepath.Join(c.Dir, miniRecordFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record miniRecord
+	if err := json.Unmarshal(b, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Weed != abs {
+		t.Errorf("record weed=%q, want %q", record.Weed, abs)
 	}
 }
 
