@@ -6,7 +6,16 @@ RUN_ID="${SW_BLOCK_RUN_ID:-protocol-release-gate-$(date -u +%Y%m%dT%H%M%SZ)}"
 ARTIFACT_ROOT="${SW_BLOCK_ARTIFACT_DIR:-$ROOT/results/$RUN_ID}"
 RESULTS_ROOT="${SW_BLOCK_RESULTS_DIR:-$ARTIFACT_ROOT/runs}"
 REMOTE_PRODUCT_ROOT="${SW_BLOCK_REMOTE_PRODUCT_ROOT:-/tmp/seaweed-block-nvme-p4l}"
-SSH_KEY="${SW_BLOCK_SSH_KEY:-C:\\work\\dev_server\\testdev_key}"
+# The test node and its access: required, with no default host, user, key or share.
+SSH_KEY="${SW_BLOCK_SSH_KEY:?set SW_BLOCK_SSH_KEY to the private key for the test node}"
+NODE_HOST="${SW_BLOCK_NODE_HOST:?set SW_BLOCK_NODE_HOST to the test node address}"
+NODE_USER="${SW_BLOCK_NODE_USER:?set SW_BLOCK_NODE_USER to the ssh user on the test node}"
+NODE_ARTIFACT_ROOT="${SW_BLOCK_NODE_ARTIFACT_ROOT:?set SW_BLOCK_NODE_ARTIFACT_ROOT to the shared artifact directory on the test node}"
+# The scenarios put artifact_root into shell commands as raw text.
+if [[ ! "$NODE_ARTIFACT_ROOT" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  echo "SW_BLOCK_NODE_ARTIFACT_ROOT must be an absolute path other than / using only A-Za-z0-9._/-: $NODE_ARTIFACT_ROOT" >&2
+  exit 2
+fi
 SWBLOCK_CMD="${SWBLOCK_CMD:-swblock}"
 SWBLOCK_RUNNER_ROOT="${SWBLOCK_RUNNER_ROOT:-}"
 SUITE_STARTED_EPOCH="$(date -u +%s)"
@@ -167,6 +176,9 @@ run_chain() {
   run_swblock run \
     --env "product_root=$REMOTE_PRODUCT_ROOT" \
     --env "ssh_key=$SSH_KEY" \
+    --env "node_host=$NODE_HOST" \
+    --env "node_user=$NODE_USER" \
+    --env "artifact_root=$NODE_ARTIFACT_ROOT" \
     --results-dir "$step_results" \
     "$ROOT/$scenario" \
     >"$step_dir/swblock.stdout.log" \

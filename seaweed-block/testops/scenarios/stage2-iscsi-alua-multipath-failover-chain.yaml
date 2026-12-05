@@ -9,44 +9,48 @@ timeout: 32m
 
 env:
   product_root: "/tmp/seaweed_block"
-  ssh_key: "C:\\work\\dev_server\\testdev_key"
+  ssh_key: ""        # private key for node_user; set with -env ssh_key=<path>
+  node_host: ""      # address of the test node; set with -env node_host=<address>
+  node_user: ""      # ssh user on the test node; set with -env node_user=<user>
+  artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
 
 topology:
   nodes:
-    m02:
-      host: 192.168.1.184
-      user: testdev
+    node-a:
+      host: "{{ node_host }}"
+      user: "{{ node_user }}"
       key: "{{ ssh_key }}"
 
 phases:
   - name: pre_clean
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,blockcsi,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
-        node: m02
-        cmd: "rm -rf /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover && mkdir -p /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover"
+        node: node-a
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
       - action: exec
-        node: m02
+        node: node-a
         cmd: "kubectl -n default delete pod sw-block-demo-reader sw-block-demo-writer --ignore-not-found=true --wait=true --timeout=120s >/dev/null 2>&1 || true; kubectl -n default delete pvc sw-block-demo-pvc --ignore-not-found=true --wait=true --timeout=120s >/dev/null 2>&1 || true; kubectl delete sc sw-block-dynamic --ignore-not-found=true >/dev/null 2>&1 || true; pkill -f 'kubectl.*port-forward.*svc/blockmaste[r]' >/dev/null 2>&1 || true"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|[/]blockcsi |[/]iscsi-target |^blockmaster |^blockvolume |^blockcsi |^iscsi-target "
 
   - name: preflight
     actions:
       - action: exec
-        node: m02
-        cmd: "cd {{ product_root }} && bash scripts/preflight-k8s-alpha.sh --local-k3s > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/preflight.txt 2>&1"
+        node: node-a
+        cmd: "cd {{ product_root }} && bash scripts/preflight-k8s-alpha.sh --local-k3s > {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/preflight.txt 2>&1"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/preflight.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/preflight.txt"
         pattern: "summary status=PASS"
         save_as: preflight_count
       - action: assert_greater
@@ -56,11 +60,11 @@ phases:
   - name: host_multipath_prereq
     actions:
       - action: exec
-        node: m02
-        cmd: "set -e; B=/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover; { echo stage2_protocol=iscsi-alua; command -v iscsiadm >/dev/null && echo command_iscsiadm=present; command -v multipath >/dev/null && echo command_multipath=present; command -v sg_rtpg >/dev/null && echo command_sg_rtpg=present; command -v sg_inq >/dev/null && echo command_sg_inq=present; sudo modprobe iscsi_tcp; sudo modprobe dm_multipath; sudo modprobe scsi_dh_alua; test -d /sys/module/iscsi_tcp && echo module_iscsi_tcp=loaded; test -d /sys/module/dm_multipath && echo module_dm_multipath=loaded; test -d /sys/module/scsi_dh_alua && echo module_scsi_dh_alua=loaded; test -d /run/udev && echo udev_run=present; sudo multipath -t > \"$B/multipath-prereq.config.txt\" 2>&1; sudo multipath -ll > \"$B/multipath-prereq.multipath-ll.txt\" 2>&1 || true; echo multipath_enabled=true; echo multipath_prereq=pass; } > \"$B/multipath-prereq.txt\" 2>&1"
+        node: node-a
+        cmd: "set -e; B={{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover; { echo stage2_protocol=iscsi-alua; command -v iscsiadm >/dev/null && echo command_iscsiadm=present; command -v multipath >/dev/null && echo command_multipath=present; command -v sg_rtpg >/dev/null && echo command_sg_rtpg=present; command -v sg_inq >/dev/null && echo command_sg_inq=present; sudo modprobe iscsi_tcp; sudo modprobe dm_multipath; sudo modprobe scsi_dh_alua; test -d /sys/module/iscsi_tcp && echo module_iscsi_tcp=loaded; test -d /sys/module/dm_multipath && echo module_dm_multipath=loaded; test -d /sys/module/scsi_dh_alua && echo module_scsi_dh_alua=loaded; test -d /run/udev && echo udev_run=present; sudo multipath -t > \"$B/multipath-prereq.config.txt\" 2>&1; sudo multipath -ll > \"$B/multipath-prereq.multipath-ll.txt\" 2>&1 || true; echo multipath_enabled=true; echo multipath_prereq=pass; } > \"$B/multipath-prereq.txt\" 2>&1"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/multipath-prereq.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/multipath-prereq.txt"
         pattern: "multipath_prereq=pass"
         save_as: multipath_prereq_count
       - action: assert_greater
@@ -70,22 +74,22 @@ phases:
   - name: pin_build_alpha_images
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 8m
         cmd: "cd {{ product_root }} && bash scripts/build-alpha-images.sh {{ product_root }}"
         env.SW_BLOCK_IMPORT_K3S: "1"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build/alpha-images.env"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build/alpha-images.env"
         pattern: "SW_BLOCK_IMAGE_ID="
         save_as: sw_block_image_id_count
       - action: assert_greater
         actual: "{{ sw_block_image_id_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build/alpha-images.env"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build/alpha-images.env"
         pattern: "SW_BLOCK_CSI_IMAGE_ID="
         save_as: sw_block_csi_image_id_count
       - action: assert_greater
@@ -95,11 +99,11 @@ phases:
   - name: render_rf3_demo_manifest
     actions:
       - action: exec
-        node: m02
-        cmd: "cd {{ product_root }} && sed 's/replicationFactor: \"1\"/replicationFactor: \"3\"/' deploy/k8s/alpha/demo-app-pvc-writer-hold.yaml > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/demo-app-rf3.yaml"
+        node: node-a
+        cmd: "cd {{ product_root }} && sed 's/replicationFactor: \"1\"/replicationFactor: \"3\"/' deploy/k8s/alpha/demo-app-pvc-writer-hold.yaml > {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/demo-app-rf3.yaml"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/demo-app-rf3.yaml"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/demo-app-rf3.yaml"
         pattern: "replicationFactor: \"3\""
         save_as: rf3_manifest_count
       - action: assert_greater
@@ -109,21 +113,21 @@ phases:
   - name: mounted_writer_prepare
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 16m
-        cmd: "cd {{ product_root }} && bash -c 'set -a; source /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build/alpha-images.env; set +a; set +e; SW_BLOCK_ARTIFACT_DIR=/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo SW_BLOCK_DEMO_APP_MANIFEST=/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/demo-app-rf3.yaml SW_BLOCK_STAGE2_MULTIPATH=1 SW_BLOCK_ALPHA_LOGICAL_SERVERS=3 SW_BLOCK_ALPHA_EXPECTED_SLOTS_PER_VOLUME=3 SW_BLOCK_ALPHA_REPLICATION_ACK=sync-quorum SW_BLOCK_OPS_INVENTORY_CLAIM_PROFILE=stage2-iscsi-alua-multipath SW_BLOCK_LAUNCHER_STATE_HOSTPATH=/var/lib/sw-block/testops-{{ run_id }}-stage2-iscsi-alua-multipath-failover SW_BLOCK_DEMO_STOP_AFTER=writer-verified SW_BLOCK_DEMO_KEEP_ON_STOP=1 bash scripts/run-k8s-demo.sh {{ product_root }}; rc=$?; echo $rc > /mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/exit_code.txt; test \"$rc\" -eq 44'"
+        cmd: "cd {{ product_root }} && bash -c 'set -a; source {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/pin_build/alpha-images.env; set +a; set +e; SW_BLOCK_ARTIFACT_DIR={{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo SW_BLOCK_DEMO_APP_MANIFEST={{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/demo-app-rf3.yaml SW_BLOCK_STAGE2_MULTIPATH=1 SW_BLOCK_ALPHA_LOGICAL_SERVERS=3 SW_BLOCK_ALPHA_EXPECTED_SLOTS_PER_VOLUME=3 SW_BLOCK_ALPHA_REPLICATION_ACK=sync-quorum SW_BLOCK_OPS_INVENTORY_CLAIM_PROFILE=stage2-iscsi-alua-multipath SW_BLOCK_LAUNCHER_STATE_HOSTPATH=/var/lib/sw-block/testops-{{ run_id }}-stage2-iscsi-alua-multipath-failover SW_BLOCK_DEMO_STOP_AFTER=writer-verified SW_BLOCK_DEMO_KEEP_ON_STOP=1 bash scripts/run-k8s-demo.sh {{ product_root }}; rc=$?; echo $rc > {{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/demo/exit_code.txt; test \"$rc\" -eq 44'"
       - action: exec
-        node: m02
-        cmd: "B=/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover; cp \"$B/demo/multipath.writer-mounted.txt\" \"$B/failover/multipath-before.txt\"; cp \"$B/demo/sg-rtpg.writer-mounted.txt\" \"$B/failover/sg-rtpg.before.txt\"; cp \"$B/demo/iscsi-sessions.writer-mounted.txt\" \"$B/failover/iscsi-sessions.before.txt\"; { echo pod_recreate_used=false; echo transparent_failover_claimed=pending; echo claim_profile=stage2-iscsi-alua-multipath; } > \"$B/failover/stage2-failover-boundary.txt\""
+        node: node-a
+        cmd: "B={{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover; cp \"$B/demo/multipath.writer-mounted.txt\" \"$B/failover/multipath-before.txt\"; cp \"$B/demo/sg-rtpg.writer-mounted.txt\" \"$B/failover/sg-rtpg.before.txt\"; cp \"$B/demo/iscsi-sessions.writer-mounted.txt\" \"$B/failover/iscsi-sessions.before.txt\"; { echo pod_recreate_used=false; echo transparent_failover_claimed=pending; echo claim_profile=stage2-iscsi-alua-multipath; } > \"$B/failover/stage2-failover-boundary.txt\""
 
   - name: mounted_primary_failure
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 10m
         cmd: |
           cd {{ product_root }} && bash -c 'set -euo pipefail
-          B=/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover
+          B={{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover
           D="$B/demo"
           O="$B/failover"
           SUMMARY="$D/ops-inventory-writer-verified/volume-inventory-summary.txt"
@@ -210,72 +214,72 @@ phases:
   - name: stage2_failover_asserts
     actions:
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
         pattern: "^pod_recreate_used=false$"
         save_as: no_pod_recreate_count
       - action: assert_greater
         actual: "{{ no_pod_recreate_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
         pattern: "^data_check_after_failover=mounted_workload_checksum_passed$"
         save_as: mounted_checksum_count
       - action: assert_greater
         actual: "{{ mounted_checksum_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/workload-after-failover.log"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/workload-after-failover.log"
         pattern: "mounted_workload_checksum_passed"
         save_as: workload_pass_count
       - action: assert_greater
         actual: "{{ workload_pass_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/multipath-before.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/multipath-before.txt"
         pattern: "hwhandler='1 alua'"
         save_as: multipath_before_alua_count
       - action: assert_greater
         actual: "{{ multipath_before_alua_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/sg-rtpg.before.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/sg-rtpg.before.txt"
         pattern: "asymmetric access state"
         save_as: rtpg_before_count
       - action: assert_greater
         actual: "{{ rtpg_before_count }}"
         threshold: "1"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/sg-rtpg.after.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/sg-rtpg.after.txt"
         pattern: "asymmetric access state"
         save_as: rtpg_after_count
       - action: assert_greater
         actual: "{{ rtpg_after_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
         pattern: "^old_primary_stale_io_success_count=0$"
         save_as: stale_primary_count
       - action: assert_greater
         actual: "{{ stale_primary_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/primary-failure.txt"
         pattern: "^post_failure_primary_count=1$"
         save_as: one_primary_count
       - action: assert_greater
         actual: "{{ one_primary_count }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/bounded-waits.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/failover/bounded-waits.txt"
         pattern: "^bounded_waits=pass$"
         save_as: bounded_waits_count
       - action: assert_greater
@@ -286,33 +290,34 @@ phases:
     always: true
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 5m
-        cmd: "cd {{ product_root }} && bash scripts/uninstall-k8s-alpha.sh {{ product_root }}"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/uninstall"
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; cd {{ product_root }} && bash scripts/uninstall-k8s-alpha.sh {{ product_root }}"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover/uninstall"
         env.SW_BLOCK_UNINSTALL_DELETE_ALL_BLOCKVOLUMES: "1"
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,blockcsi,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
-        node: m02
+        node: node-a
         cmd: "for map in $(sudo multipath -ll 2>/dev/null | awk '/^[^[:space:]][^ ]*[[:space:]]+\\(.*\\)/{print $1}'); do if sudo multipath -ll \"$map\" 2>/dev/null | grep -q 'io.seaweedfs'; then sudo multipath -f \"$map\" || true; fi; done; sudo rm -rf -- /var/lib/sw-block/testops-{{ run_id }}-stage2-iscsi-alua-multipath-failover; find /var/lib/sw-block -maxdepth 1 -type d -name 'testops-{{ run_id }}-*' -exec sudo rm -rf -- {} + 2>/dev/null || true; pkill -f 'kubectl.*port-forward.*svc/blockmaste[r]' >/dev/null 2>&1 || true"
       - action: assert_no_active_iscsi_sessions
-        node: m02
+        node: node-a
         iqn_substr: "io.seaweedfs"
       - action: assert_no_processes
-        node: m02
+        node: node-a
         pattern: "[/]blockmaster --|[/]blockvolume --|[/]blockcsi |[/]iscsi-target |[/]kubectl .*port-forward .*svc/blockmaste[r]|^blockmaster |^blockvolume |^blockcsi |^iscsi-target "
       - action: exec
-        node: m02
+        node: node-a
         cmd: "test ! -e /var/lib/sw-block/testops-{{ run_id }}-stage2-iscsi-alua-multipath-failover"
       - action: exec
-        node: m02
+        node: node-a
         cmd: "! sudo multipath -ll 2>/dev/null | grep -q 'io.seaweedfs'"
       - action: collect_path
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-stage2-iscsi-alua-multipath-failover"
         name: "remote-phases"
         ignore_error: true

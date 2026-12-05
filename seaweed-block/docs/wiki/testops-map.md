@@ -27,6 +27,9 @@ injection.
 | Cleanup | `cleanup-residue-chain.yaml` and cleanup verifier | zero-residue contract |
 | Protocol | `iscsi-*`, `nvme-*` | frontend-specific gates |
 
+Scenarios that run against the project's lab are kept in a private test repository. This repository keeps
+the ones its own tests and scripts use; [testops/README.md](../../testops/README.md) lists them and the settings each needs.
+
 ## Release Evidence
 
 Release claims should point to:

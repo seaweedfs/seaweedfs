@@ -439,6 +439,9 @@ Use this checklist when changing the feature.
 | `same-node-alpha-attach-chain.yaml` | loopback same-node accepted path |
 | `same-node-alpha-attach-negative-chain.yaml` | cross-node loopback blocked as unsupported |
 
+The last three run only against the project's lab and are kept in a private test repository; the first three
+are in `testops/scenarios/`.
+
 The runner must not pass a Stage 2 gate by grepping only lines it wrote itself.
 It needs independent evidence: pod UID, host sessions, multipath map, RTPG
 state, stale-I/O probe, and cleanup verifier.
