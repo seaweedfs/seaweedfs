@@ -59,18 +59,27 @@ func (r *iamServiceAccountResource) Schema(_ context.Context, _ resource.SchemaR
 				Description: "IAM user that owns this service account.",
 			},
 			"description": schema.StringAttribute{
-				Optional:    true,
-				Computed:    true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Service account description. Set to an empty string to clear it.",
 			},
 			"expiration": schema.StringAttribute{
-				Optional:    true,
-				Computed:    true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Expiration time in RFC3339 format. Set to an empty string to remove expiration.",
 			},
 			"status": schema.StringAttribute{
-				Optional:    true,
-				Computed:    true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Credential status: Active or Inactive.",
 			},
 			"access_key_id": schema.StringAttribute{Computed: true},
