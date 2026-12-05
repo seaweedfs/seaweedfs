@@ -23,6 +23,7 @@ class ReleaseAssets(unittest.TestCase):
                     else: self.fail("invalid fixture mode")
                 data=(f"#!/bin/sh\necho '{name} revision={revision} modified={modified}{suffix}'\nexit {status}\n").encode()
                 (image/name).write_bytes(data); (image/name).chmod(0o755); expected[name]=data
+            expected["sw-block.tmpfiles.conf"]=(HERE.parent.parent/"deploy"/"systemd"/"sw-block.tmpfiles.conf").read_bytes()
             log=root/"calls.jsonl"; state=root/"release.json"; state.write_text(json.dumps({"prerelease":"-" not in tag}))
             common="""#!/usr/bin/env python3
 import json,os,pathlib,shutil,sys

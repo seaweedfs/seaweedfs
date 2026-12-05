@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 )
 
 // The test lock directory override is refused under systemd
@@ -48,5 +50,21 @@ func TestVolumeLockDirTestOnlyHiddenFromHelp(t *testing.T) {
 	}
 	if strings.Contains(string(out), volumeLockDirTestOnlyFlag) {
 		t.Fatalf("--help lists the test override:\n%s", out)
+	}
+}
+
+// Without the override the lock directory stays the host one: the provider
+// gets no override, so it uses durable.HostVolumeLockDir.
+func TestVolumeLockDirDefaultIsTheHostDirectory(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "")
+	f, err := parseFlags(append(phase150RequiredBlockvolumeArgs(), "--durable-root="+t.TempDir(), "--durable-impl=walstore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.volumeLockDirTestOnly != "" {
+		t.Fatalf("a default start overrides the lock directory: %q", f.volumeLockDirTestOnly)
+	}
+	if durable.HostVolumeLockDir != "/run/sw-block/locks" {
+		t.Fatalf("the host lock directory moved: %s", durable.HostVolumeLockDir)
 	}
 }
