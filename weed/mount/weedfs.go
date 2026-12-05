@@ -801,8 +801,8 @@ func (wfs *WFS) maybeReadEntry(ctx context.Context, inode uint64) (path util.Ful
 	}
 	entry, _, status = wfs.maybeLoadEntry(ctx, path)
 	if status == fuse.ENOENT {
-		// The filer no longer has the inode's name (lookupEntry dropped it):
-		// the kernel looks the name up again on ESTALE.
+		// The filer no longer has the inode's name: the kernel looks the name
+		// up again on ESTALE.
 		status = wfs.pathlessInodeStatus(inode, status)
 	}
 	return
@@ -1015,11 +1015,6 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 		}
 	}
 
-	// The inode the name maps to as the request leaves. A rename can give the
-	// name to another inode while it is in flight, and a not-found answer
-	// says nothing about that one.
-	askedFor, _ := wfs.inodeToPath.GetInode(fullpath)
-
 	// Directory not cached - fetch directly from filer without caching the entire directory.
 	glog.V(4).Infof("lookupEntry fetching from filer %s", fullpath)
 	entry, lookupVersion, err := wfs.lookupEntryOnFiler(ctx, fullpath)
@@ -1109,17 +1104,8 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 				if localEntry, _, localErr := wfs.metaCache.FindEntry(ctx, fullpath); localErr == nil && localEntry != nil {
 					localPresent = true
 				}
-				// The name is gone. With no handle to own the inode's renames,
-				// drop it: the kernel's requests for the inode get ESTALE and
-				// look the name up again, and a file created at the name gets
-				// an inode of its own. Kept, the name answered those requests
-				// with ENOENT, an open with O_CREAT of the name included.
-				dropped := false
-				if _, open := wfs.fhMap.FindFileHandle(inode); !open && !hasPendingFlush && inode == askedFor {
-					dropped = wfs.inodeToPath.RemovePathOf(inode, fullpath)
-				}
-				glog.Warningf("lookupEntry: filer ErrNotFound for tracked path %s (inode=%d dirtyHandle=%v pendingFlush=%v localCache=%v dirCached=%v dropped=%v) — possible coherence bug",
-					fullpath, inode, hasDirtyHandle, hasPendingFlush, localPresent, wfs.metaCache.IsDirectoryCached(dirPath), dropped)
+				glog.Warningf("lookupEntry: filer ErrNotFound for tracked path %s (inode=%d dirtyHandle=%v pendingFlush=%v localCache=%v dirCached=%v) — possible coherence bug",
+					fullpath, inode, hasDirtyHandle, hasPendingFlush, localPresent, wfs.metaCache.IsDirectoryCached(dirPath))
 			} else {
 				glog.V(4).Infof("lookupEntry not found %s", fullpath)
 			}
