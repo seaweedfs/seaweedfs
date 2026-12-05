@@ -194,7 +194,7 @@ func miniMasterArgs(c miniConfig, chunk bool) []string {
 // (a trial override, which blockvolume refuses under systemd); with a chunk
 // store it takes no scheduled snapshot (mini prints how to take one).
 func miniVolumeArgs(c miniConfig, chunk bool, layoutID string) []string {
-	a := append(miniVolumeSpec(c, chunk, layoutID).args(), "--volume-lock-dir", filepath.Join(c.Dir, "locks"))
+	a := append(miniVolumeSpec(c, chunk, layoutID).args(), "--volume-lock-dir-test-only", filepath.Join(c.Dir, "locks"))
 	if chunk {
 		a = append(a, "--chunk-snapshot-schedule", "off")
 	}
@@ -285,6 +285,13 @@ func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = lf, lf, nil
+	// mini's children are not systemd units even when mini runs under one;
+	// blockvolume refuses mini's lock directory while INVOCATION_ID is set.
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "INVOCATION_ID=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		lf.Close()
 		return nil, fmt.Errorf("start %s: %w", name, err)
