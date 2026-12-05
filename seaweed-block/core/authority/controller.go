@@ -327,12 +327,22 @@ func (c *TopologyController) processSupportedVolumeLocked(
 		c.outcome[vol.VolumeID] = "no ask: " + reason
 		return
 	}
-	// Same-ask dedupe: if the identical ask is already the current
-	// desired, do not re-enqueue. Without this guard, repeated
-	// identical supported feeds would mint a new Reassign epoch
-	// each iteration — authority churn.
+	// Same-ask dedupe: while the identical ask is pending (queued, or
+	// taken by the publisher and still being applied), do not
+	// re-enqueue. Without this guard, repeated identical supported
+	// feeds would mint a new Reassign epoch each iteration —
+	// authority churn. An identical ask that is no longer pending
+	// ended without a publication (lost): enqueue it again, keeping
+	// its DesiredAt so a repeatedly lost ask still reports Stuck.
 	if prev, ok := c.desired[vol.VolumeID]; ok && sameAsk(prev.Ask, ask) {
-		c.outcome[vol.VolumeID] = fmt.Sprintf("already desired since %s: %s %s (%s)", prev.DesiredAt.UTC().Format(time.RFC3339Nano), ask.Intent, ask.ReplicaID, prev.Reason)
+		since := prev.DesiredAt.UTC().Format(time.RFC3339Nano)
+		if c.queue.pending(vol.VolumeID) {
+			c.outcome[vol.VolumeID] = fmt.Sprintf("already desired since %s: %s %s (%s)", since, ask.Intent, ask.ReplicaID, prev.Reason)
+			return
+		}
+		c.queue.enqueue(ask)
+		c.outcome[vol.VolumeID] = fmt.Sprintf("enqueued again %s %s (%s): desired since %s, its last ask ended without a publication", ask.Intent, ask.ReplicaID, prev.Reason, since)
+		applyProjectedMove(projectedLoad, vol, currentLine, hasLine, ask)
 		return
 	}
 
