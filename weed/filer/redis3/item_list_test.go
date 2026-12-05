@@ -91,9 +91,11 @@ func TestItemListContainsName(t *testing.T) {
 	}
 }
 
-// failingCommands fails the next commands of one name before they reach redis.
+// failingCommands lets the next skip commands of one name through, then fails
+// the next left of them before they reach redis.
 type failingCommands struct {
 	name string
+	skip atomic.Int32
 	left atomic.Int32
 }
 
@@ -105,7 +107,7 @@ func (h *failingCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) re
 
 func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == h.name && h.left.Add(-1) >= 0 {
+		if cmd.Name() == h.name && h.skip.Add(-1) < 0 && h.left.Add(-1) >= 0 {
 			err := errors.New("connection reset by peer")
 			cmd.SetErr(err)
 			return err
@@ -138,5 +140,40 @@ func TestItemListDeleteKeepsANodeItFailedToRead(t *testing.T) {
 	}
 	if n, err := store.Client.ZCard(context.Background(), fmt.Sprintf("%s%dm", key, node.ElementPointer)).Result(); err != nil || n != 1 {
 		t.Fatalf("node holds %d names (err %v), want b kept", n, err)
+	}
+}
+
+// A split that fails to read the node it splits returns before it changes the
+// list, so the saved list still reaches every name.
+func TestItemListSplitFailingAReadKeepsEveryName(t *testing.T) {
+	store, dir := newTestStore(t)
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	for _, name := range []string{"a", "c"} {
+		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+	}
+
+	failing := &failingCommands{name: "zrangebylex"}
+	store.Client.AddHook(failing)
+	for skip := int32(0); ; skip++ {
+		failing.skip.Store(skip)
+		failing.left.Store(1)
+		data, err := store.Client.Get(context.Background(), key).Result()
+		if err != nil {
+			t.Fatalf("get %s: %v", key, err)
+		}
+		nl := LoadItemList([]byte(data), key, store.Client, newSkipListElementStore(key, store.Client), 2)
+		if err := nl.WriteName("b"); err == nil {
+			if err := store.Client.Set(context.Background(), key, nl.ToBytes(), 0).Err(); err != nil {
+				t.Fatalf("set %s: %v", key, err)
+			}
+			break
+		}
+		if got := itemListNames(t, store, key, ""); got != "[a c]" {
+			t.Fatalf("after failing read %d of the split, listed %s, want [a c]", skip+1, got)
+		}
+	}
+	failing.left.Store(0)
+	if got := itemListNames(t, store, key, ""); got != "[a b c]" {
+		t.Fatalf("listed %s, want [a b c]", got)
 	}
 }

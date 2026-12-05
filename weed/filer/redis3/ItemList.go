@@ -124,6 +124,12 @@ func (nl *ItemList) WriteName(name string) error {
 			return nil
 		}
 		if addToX {
+			// current Y keeps the names after name and is keyed by the smallest of them,
+			// read before anything is changed
+			minName, err := nl.NodeMin(prevNodeReference, name)
+			if err != nil {
+				return err
+			}
 			// collect names before name, add them to X
 			namesToX, err := nl.NodeRangeBeforeExclusive(prevNodeReference, name)
 			if err != nil {
@@ -143,11 +149,7 @@ func (nl *ItemList) WriteName(name string) error {
 				return err
 			}
 
-			// point skip list to current Y, keyed by its smallest name now that name went to X
-			minName, err := nl.NodeMin(prevNodeReference)
-			if err != nil {
-				return err
-			}
+			// point skip list to current Y
 			if err := nl.ItemAdd([]byte(minName), prevNodeReference.ElementPointer); err != nil {
 				return err
 			}
@@ -249,7 +251,7 @@ func (nl *ItemList) DeleteName(name string) error {
 		if err := nl.NodeDeleteMember(nextNode.Reference(), name); err != nil {
 			return err
 		}
-		minName, err := nl.NodeMin(nextNode.Reference())
+		minName, err := nl.NodeMin(nextNode.Reference(), name)
 		if err != nil {
 			return err
 		}
@@ -451,11 +453,11 @@ func (nl *ItemList) NodeInnerPosition(node *skiplist.SkipListElementReference, n
 	return int(nl.client.ZLexCount(context.Background(), key, "-", "("+name).Val())
 }
 
-// NodeMin returns the smallest name of the node, or "" for an empty node.
-func (nl *ItemList) NodeMin(node *skiplist.SkipListElementReference) (string, error) {
+// NodeMin returns the node's smallest name after the given one, or "" if there is none.
+func (nl *ItemList) NodeMin(node *skiplist.SkipListElementReference, after string) (string, error) {
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
 	slice, err := nl.client.ZRangeByLex(context.Background(), key, &redis.ZRangeBy{
-		Min:    "-",
+		Min:    "(" + after,
 		Max:    "+",
 		Offset: 0,
 		Count:  1,
