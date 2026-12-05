@@ -742,6 +742,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | What you see | Meaning | What to do |
 |---|---|---|
 | `NotReadyReason: lease_not_held`, `MasterWait.Reason: unreachable` | The holder cannot reach blockmaster, so it has no lease and serves nothing. Until its lease expires (about 15-20 s after its last renewal) the old process still reports `Healthy: true`. Then it exits 75 and systemd restarts it 5 s later: the status page is gone for those seconds, the restarted process shows these fields, and the guest reconnects by itself. | Start or reach blockmaster. The volume serves again by itself. |
+| `NotReadyReason: waiting_for_master` | A plain walstore holder started while blockmaster gives no reply. It waits in the process before it opens or creates its store, writes nothing, and logs the wait every 30 s; the unit stays active and does not restart. | Start or reach blockmaster. The holder opens its store and serves by itself. |
 | `RecoveryWait: awaiting_authority` (recovery-progress `AwaitingAuthority: true`) | Recovery finished, and the volume waits for blockmaster's assignment. The startup window is paused. | As above. |
 | `recovery_stalled` | No recovery step completed for a whole startup window. | Look for disk starvation (section 8). The volume serves no I/O and continues once the disk serves it. |
 | `binary_too_old` | The holder's binary reads an older format than the cluster's, so it gets no assignment. | Upgrade that host to v1.1 (section 7). |
