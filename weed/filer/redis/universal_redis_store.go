@@ -202,7 +202,6 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 			}
 			break
 		} else {
-			// the filer's own rule: an S3 object's TTL counts from its mtime
 			if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
 				store.Client.Del(ctx, string(path)).Result()
 				store.Client.SRem(ctx, dirListKey, fileName).Result()

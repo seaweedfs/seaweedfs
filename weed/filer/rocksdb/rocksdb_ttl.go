@@ -27,7 +27,6 @@ func (t *TTLFilter) Filter(level int, key, val []byte) (remove bool, newVal []by
 	if !t.skipLevel0 || level > 0 {
 		entry := filer.Entry{}
 		if err := entry.DecodeAttributesAndChunks(val); err == nil {
-			// the filer's own rule: an S3 object's TTL counts from its mtime
 			if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
 				return true, nil
 			}
