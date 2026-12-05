@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -85,29 +86,36 @@ func (r *iamAccessKeyResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
+	userName := plan.UserName.ValueString()
 	var key iamAccessKey
-	var known map[string]bool
-	err := r.data.withUserLock(plan.UserName.ValueString(), func() error {
-		return retryIAMEventuallyConsistent(ctx, 20, func() error {
-			keys, innerErr := r.client.ListAccessKeys(ctx, plan.UserName.ValueString())
-			if innerErr != nil {
-				return innerErr
-			}
-			if known == nil {
-				known = map[string]bool{}
-				for _, existing := range keys {
-					known[existing.AccessKeyID] = true
-				}
-			} else {
-				for _, existing := range keys {
-					if !known[existing.AccessKeyID] {
-						return fmt.Errorf("a failed CreateAccessKey attempt left access key %s on user %s; delete or import it before retrying", existing.AccessKeyID, plan.UserName.ValueString())
-					}
-				}
-			}
-			key, innerErr = r.client.CreateAccessKey(ctx, plan.UserName.ValueString())
+	err := r.data.withUserLock(userName, func() error {
+		var keys []iamAccessKeyMetadata
+		if err := retryIAMEventuallyConsistent(ctx, 20, func() error {
+			var innerErr error
+			keys, innerErr = r.client.ListAccessKeys(ctx, userName)
 			return innerErr
-		})
+		}); err != nil {
+			return err
+		}
+		known := map[string]bool{}
+		for _, existing := range keys {
+			known[existing.AccessKeyID] = true
+		}
+
+		var createErr error
+		if err := retryIAMEventuallyConsistent(ctx, 20, func() error {
+			key, createErr = r.client.CreateAccessKey(ctx, userName)
+			if isNoSuchEntityError(createErr) {
+				return createErr
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if createErr != nil {
+			return r.uncertainCreateError(ctx, userName, known, createErr)
+		}
+		return nil
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create IAM access key", err.Error())
@@ -122,6 +130,25 @@ func (r *iamAccessKeyResource) Create(ctx context.Context, req resource.CreateRe
 		Status:          types.StringValue(key.Status),
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *iamAccessKeyResource) uncertainCreateError(ctx context.Context, userName string, known map[string]bool, createErr error) error {
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	keys, err := r.client.ListAccessKeys(checkCtx, userName)
+	if err != nil {
+		return fmt.Errorf("CreateAccessKey failed: %w; listing the access keys of user %s also failed (%v), so check whether a new key was created and delete or import it before retrying", createErr, userName, err)
+	}
+	var created []string
+	for _, existing := range keys {
+		if !known[existing.AccessKeyID] {
+			created = append(created, existing.AccessKeyID)
+		}
+	}
+	if len(created) > 0 {
+		return fmt.Errorf("CreateAccessKey failed: %w; the failed attempt left access key %s on user %s, delete or import it before retrying", createErr, strings.Join(created, ", "), userName)
+	}
+	return fmt.Errorf("CreateAccessKey failed: %w; no new access key is visible on user %s, but the request may still commit, so check the user's access keys before retrying", createErr, userName)
 }
 
 func (r *iamAccessKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
