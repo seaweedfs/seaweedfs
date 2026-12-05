@@ -117,6 +117,8 @@ systemd and root access.
 
 ## 1. Install the binaries and units
 
+After creating and mounting a dedicated blockmaster state filesystem, run `sync` before starting blockmaster. This commits the installer's mount-point entry on its parent filesystem. Startup syncs the state filesystem through its mount root; it does not commit mount-point entries on another filesystem. See [directory recovery](design/lifecycle-directory-sync.md).
+
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
    for example `v1.1.1`. Download the release tarball and check it:

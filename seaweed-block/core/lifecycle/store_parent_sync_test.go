@@ -15,11 +15,11 @@ import (
 	"time"
 )
 
-// INV-LIFECYCLE-STORE-DURABLE-001: every open syncs the full ancestor chain,
-// including a retry after failed creation; a trailing separator changes no target.
+// INV-LIFECYCLE-STORE-DURABLE-001: every open syncs the same-device ancestors,
+// including the mount root; unknown devices retain the full ancestor walk.
 func TestLifecycleStoreParentSync(t *testing.T) {
 	for _, kind := range []string{"node", "volume", "placement"} {
-		for _, shape := range []string{"nested", "trailing-slash", "failed-parent-sync", "ancestor-permission", "relative-path"} {
+		for _, shape := range []string{"nested", "trailing-slash", "failed-parent-sync", "ancestor-permission", "relative-path", "mount-boundary", "store-is-mount-root", "stat-store-failure", "stat-ancestor-failure", "stat-later-failure"} {
 			t.Run(kind+"/"+shape, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -40,6 +40,17 @@ func TestLifecycleStoreParentSyncChild(t *testing.T) {
 	}
 	shape := os.Getenv("LIFECYCLE_PARENT_SHAPE")
 	dir := filepath.Join(root, "new-parent", "deeper", "store")
+	mountRoot := filepath.Join(root, "new-parent")
+	if shape == "store-is-mount-root" {
+		dir = filepath.Join(root, "mounted-store")
+		mountRoot = dir
+	}
+	if shape == "mount-boundary" || shape == "store-is-mount-root" {
+		// The installer/runtime creates the mount point before product startup.
+		if err := os.MkdirAll(mountRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if shape == "trailing-slash" {
 		dir = filepath.Join(root, "store") + string(os.PathSeparator)
 	}
@@ -61,7 +72,40 @@ func TestLifecycleStoreParentSyncChild(t *testing.T) {
 	}
 	want = append(want, "/")
 	ancestor := want[len(want)-2]
+	if shape == "mount-boundary" {
+		want = []string{filepath.Dir(abs), mountRoot}
+	} else if shape == "store-is-mount-root" {
+		want = nil
+	}
 	want = append(want, abs)
+	// Independently remember every directory entry this Open must create.
+	var createdParents []string
+	for entry := abs; ; entry = filepath.Dir(entry) {
+		if _, err := os.Stat(entry); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		createdParents = append(createdParents, filepath.Dir(entry))
+	}
+	statDirectoryDevice = func(path string) (uint64, error) {
+		if (shape == "stat-store-failure" && path == abs) || (shape == "stat-ancestor-failure" && path == filepath.Dir(abs)) || (shape == "stat-later-failure" && path == mountRoot) {
+			return 0, &os.PathError{Op: "stat", Path: path, Err: os.ErrPermission}
+		}
+		if shape == "mount-boundary" || shape == "store-is-mount-root" {
+			if path == mountRoot || strings.HasPrefix(path, mountRoot+"/") {
+				return 2, nil
+			}
+			return 1, nil
+		}
+		if strings.HasPrefix(shape, "stat-") {
+			if path == abs || (shape == "stat-later-failure" && path == filepath.Dir(abs)) {
+				return 2, nil
+			}
+			return 1, nil // a stat error must disable even this later boundary
+		}
+		return 1, nil // keep the original same-device-through-root controls
+	}
 	var calls []string
 	var warnings bytes.Buffer
 	log.SetOutput(&warnings)
@@ -114,6 +158,18 @@ func TestLifecycleStoreParentSyncChild(t *testing.T) {
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("parent syncs %v want %v", calls, want)
+	}
+	for _, parent := range createdParents {
+		found := false
+		for _, call := range calls {
+			found = found || call == parent
+		}
+		if !found {
+			t.Fatalf("created entry's parent %q was not synced: %v", parent, calls)
+		}
+	}
+	if strings.HasPrefix(shape, "stat-") && (!strings.Contains(warnings.String(), "could not determine filesystem device") || !strings.Contains(warnings.String(), "syncing ancestors through the filesystem root")) {
+		t.Fatalf("missing stat-error fallback warning: %s", warnings.String())
 	}
 	if shape == "ancestor-permission" {
 		if strings.Count(warnings.String(), "lifecycle: could not sync ") != 1 || !strings.Contains(warnings.String(), "permission denied") || !strings.Contains(warnings.String(), "the store directory entry may not survive a crash right after its creation") {
