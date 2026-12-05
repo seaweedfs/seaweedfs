@@ -29,8 +29,8 @@ writing guest:
    when the replicas must hold the data.
 6. **An operator failover can be undone by an automatic rebalance.** With `sync-all`, or `sync-quorum` and two
    replicas, a rebalance blockmaster decided just before `sw-block ops failover` can still be applied after it and move
-   the primary again. No acknowledged write is lost. After a failover, check the primary with `sw-block ops volumes`
-   and repeat the failover against the new line if it moved.
+   the primary again. No acknowledged write is lost. After a failover, read the line with
+   `sw-block ops volumes --master-api <addr> -o json` and, if the primary moved, repeat the failover against it.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
