@@ -137,10 +137,14 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 	// Replaying the persisted log chunks here keeps the cost off the filer's heap.
 	// The caller's lookup says where to read them from, so a mount that cannot
 	// reach volume servers directly still replays through its filer.
+	startEpoch := mc.subscriptionEpoch.Load()
+	if startEpoch <= 0 {
+		startEpoch = 1
+	}
 	metadataFollowOption := &pb.MetadataFollowOption{
 		ClientName:             "mount",
 		ClientId:               selfSignature,
-		ClientEpoch:            1,
+		ClientEpoch:            startEpoch,
 		SelfSignature:          selfSignature,
 		PathPrefix:             prefix,
 		AdditionalPathPrefixes: prefixes,
@@ -176,6 +180,9 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 				return fmt.Errorf("%w: %w", pb.ErrStopFollowing, err)
 			}
 			metadataFollowOption.ClientEpoch++
+			// The filer holds this epoch now: a later subscription with
+			// the same client id has to start above it.
+			mc.subscriptionEpoch.Store(metadataFollowOption.ClientEpoch)
 			err := follow()
 			if credentials == nil || !errors.Is(err, pb.ErrResubscribe) {
 				return err

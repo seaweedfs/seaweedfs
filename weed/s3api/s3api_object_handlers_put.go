@@ -77,9 +77,10 @@ type BucketDefaultEncryptionResult struct {
 
 // SSEResponseMetadata holds encryption metadata needed for HTTP response headers
 type SSEResponseMetadata struct {
-	SSEType          string
-	KMSKeyID         string
-	BucketKeyEnabled bool
+	SSEType           string
+	KMSKeyID          string
+	BucketKeyEnabled  bool
+	EncryptionContext string
 	// Checksum fields for S3 additional checksum support
 	ChecksumHeaderName string // e.g. "X-Amz-Checksum-Sha256"
 	ChecksumValue      string // base64-encoded checksum value
@@ -786,7 +787,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, r, dataReader)
 		if applyErr != nil {
 			glog.Errorf("Failed to apply bucket default encryption: %v", applyErr)
-			return "", s3err.ErrInternalError, SSEResponseMetadata{}
+			return "", MapKMSErrorToS3Error(applyErr), SSEResponseMetadata{}
 		}
 
 		// Update variables based on the result
@@ -1929,6 +1930,10 @@ func (s3a *S3ApiServer) setSSEResponseHeaders(w http.ResponseWriter, r *http.Req
 			w.Header().Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, keyID)
 		}
 
+		if sseMetadata.EncryptionContext != "" {
+			w.Header().Set(s3_constants.AmzServerSideEncryptionContext, sseMetadata.EncryptionContext)
+		}
+
 		// Set bucket-key-enabled header if it was enabled
 		if sseMetadata.BucketKeyEnabled {
 			w.Header().Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
@@ -2627,11 +2632,7 @@ func (s3a *S3ApiServer) applySSES3DefaultEncryption(dataReader io.Reader) (*Buck
 
 // applySSEKMSDefaultEncryption applies SSE-KMS encryption as bucket default
 func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
-	// Use the KMS key ID from bucket configuration, or default if not specified
-	keyID := encryptionConfig.KmsKeyId
-	if keyID == "" {
-		keyID = s3_constants.SSEKMSDefaultKeyID
-	}
+	keyID := sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 
 	// Check if bucket key is enabled in configuration
 	bucketKeyEnabled := encryptionConfig.BucketKeyEnabled
@@ -2644,7 +2645,7 @@ func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Requ
 	// Create SSE-KMS encrypted reader
 	encryptedReader, sseKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(dataReader, keyID, encryptionContext, bucketKeyEnabled)
 	if encErr != nil {
-		return nil, fmt.Errorf("failed to create SSE-KMS encrypted reader for default encryption: %v", encErr)
+		return nil, fmt.Errorf("failed to create SSE-KMS encrypted reader for default encryption: %w", encErr)
 	}
 
 	glog.V(3).Infof("applySSEKMSDefaultEncryption: applied SSE-KMS default encryption with key ID: %s", keyID)

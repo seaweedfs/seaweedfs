@@ -180,6 +180,7 @@ func (h *ServiceAccountHandlers) getServiceAccountsData(r *http.Request) dash.Se
 			Username:        username,
 			ServiceAccounts: []dash.ServiceAccount{},
 			TotalAccounts:   0,
+			S3Endpoint:      h.adminServer.GetS3Endpoint(),
 			LastUpdated:     time.Now(),
 		}
 	}
@@ -209,6 +210,7 @@ func (h *ServiceAccountHandlers) getServiceAccountsData(r *http.Request) dash.Se
 		TotalAccounts:   len(accounts),
 		ActiveAccounts:  activeCount,
 		AvailableUsers:  availableUsers,
+		S3Endpoint:      h.adminServer.GetS3Endpoint(),
 		LastUpdated:     time.Now(),
 	}
 }

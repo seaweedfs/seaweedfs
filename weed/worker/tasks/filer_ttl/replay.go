@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +15,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/scheduler"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -37,11 +42,14 @@ type ttlRule struct {
 // the last replay read with no entry left waiting, so the events up to it
 // are no longer needed. WalkAtNs, when set, is when the rule is listed again,
 // for a live entry the last listing met whose event the replay does not reach.
+// Lifecycle is the signature of the fast-path rules the rule's events were
+// read under.
 type ruleCursor struct {
-	TtlSec   int32 `json:"ttl_sec"`
-	TsNs     int64 `json:"ts_ns"`
-	ReadNs   int64 `json:"read_ns,omitempty"`
-	WalkAtNs int64 `json:"walk_at_ns,omitempty"`
+	TtlSec    int32 `json:"ttl_sec"`
+	TsNs      int64 `json:"ts_ns"`
+	ReadNs    int64 `json:"read_ns,omitempty"`
+	WalkAtNs  int64 `json:"walk_at_ns,omitempty"`
+	Lifecycle int64 `json:"lifecycle,omitempty"`
 }
 
 type savedCursors struct {
@@ -94,20 +102,126 @@ func owner(rules []ttlRule, path string) string {
 	return found
 }
 
+// lifecycleBuckets holds each bucket's lifecycle rules that stamp object TTLs
+// at write time, the opt-in fast path. Any other TTL came from a path rule.
+type lifecycleBuckets struct {
+	dir   string // the buckets directory, ending in a slash
+	rules map[string][]*s3lifecycle.Rule
+}
+
+func loadLifecycleBuckets(ctx context.Context, client filer_pb.SeaweedFilerClient, dirBuckets string) (*lifecycleBuckets, error) {
+	found := &lifecycleBuckets{dir: strings.TrimSuffix(dirBuckets, "/") + "/", rules: map[string][]*s3lifecycle.Rule{}}
+	if dirBuckets == "" {
+		return found, nil
+	}
+	const pageSize = 1024
+	for startFrom := ""; ; {
+		count := 0
+		err := filer_pb.SeaweedList(ctx, client, dirBuckets, "", func(entry *filer_pb.Entry, isLast bool) error {
+			count++
+			startFrom = entry.Name
+			if entry.IsDirectory && string(entry.Extended[s3_constants.ExtLifecycleTtlFastPathKey]) == "true" {
+				if rules := stampingRules(entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]); len(rules) > 0 {
+					found.rules[entry.Name] = rules
+				}
+			}
+			return nil
+		}, startFrom, false, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("lifecycle buckets: %w", err)
+		}
+		if count < pageSize {
+			return found, nil
+		}
+	}
+}
+
+const secondsPerDay = 24 * 60 * 60
+
+// stampingRules are the rules of a lifecycle configuration the fast path
+// stamps on writes: enabled, expiring after days that fit a TTL, with no tag
+// filter.
+func stampingRules(lifecycleXML []byte) (stamping []*s3lifecycle.Rule) {
+	rules, err := lifecycle_xml.ParseCanonical(lifecycleXML)
+	if err != nil {
+		return nil
+	}
+	for _, r := range rules {
+		if r != nil && r.Status == s3lifecycle.StatusEnabled && r.ExpirationDays > 0 &&
+			int64(r.ExpirationDays)*secondsPerDay <= math.MaxInt32 && len(r.FilterTags) == 0 {
+			stamping = append(stamping, r)
+		}
+	}
+	return stamping
+}
+
+// expires reports whether entry is left to the s3_lifecycle job: its TTL is
+// the one the fast path stamps on its key and size, the shortest of the
+// matching rules. The filer puts the S3 expiry flag on every S3 object it
+// gives a TTL, and a path rule's TTL is also on the objects the fast path
+// leaves alone, multipart uploads and those written before the rule.
+func (l *lifecycleBuckets) expires(entry *filer.Entry) bool {
+	if !entry.IsExpireS3Enabled() {
+		return false
+	}
+	rest, under := strings.CutPrefix(string(entry.FullPath), l.dir)
+	if !under {
+		return false
+	}
+	bucket, key, _ := strings.Cut(rest, "/")
+	size := int64(entry.Size())
+	var days int64
+	for _, r := range l.rules[bucket] {
+		if strings.HasPrefix(key, r.Prefix) &&
+			(r.FilterSizeGreaterThan <= 0 || size > r.FilterSizeGreaterThan) &&
+			(r.FilterSizeLessThan <= 0 || size < r.FilterSizeLessThan) &&
+			(days == 0 || int64(r.ExpirationDays) < days) {
+			days = int64(r.ExpirationDays)
+		}
+	}
+	return days > 0 && int64(entry.TtlSec) == days*secondsPerDay
+}
+
+// signature identifies the fast-path rules of the buckets prefix covers, and
+// is 0 without any.
+func (l *lifecycleBuckets) signature(prefix string) int64 {
+	var buckets []string
+	for bucket := range l.rules {
+		dir := l.dir + bucket + "/"
+		if strings.HasPrefix(dir, prefix) || strings.HasPrefix(prefix, dir) {
+			buckets = append(buckets, bucket)
+		}
+	}
+	if len(buckets) == 0 {
+		return 0
+	}
+	sort.Strings(buckets)
+	var b strings.Builder
+	for _, bucket := range buckets {
+		fmt.Fprintf(&b, "%q\n", bucket)
+		for _, r := range l.rules[bucket] {
+			fmt.Fprintf(&b, "%q %d %d %d\n", r.Prefix, r.ExpirationDays, r.FilterSizeGreaterThan, r.FilterSizeLessThan)
+		}
+	}
+	return util.HashStringToLong(b.String())
+}
+
 // expiresAt is when the filer's lookups and listings start treating entry as
-// gone; ok is false for an entry they never expire, and for one whose TTL an
-// S3 lifecycle rule set, which the s3_lifecycle job expires.
-func expiresAt(entry *filer.Entry) (deadline time.Time, ok bool) {
-	if entry.IsDirectory() || entry.TtlSec <= 0 || entry.IsExpireS3Enabled() {
+// gone; ok is false for an entry they never expire, and for one the
+// s3_lifecycle job expires.
+func expiresAt(entry *filer.Entry, lifecycle *lifecycleBuckets) (deadline time.Time, ok bool) {
+	if lifecycle.expires(entry) {
 		return time.Time{}, false
 	}
-	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
+	return entry.ExpiresAt()
 }
 
 // cursorName is keyed by the store signature, so cursors that filer.sync
-// copies into another cluster's store are never read there.
+// copies into another cluster's store are never read there. The cursors
+// saved before v2 had moved past the S3 objects the replay then skipped;
+// under the new name every rule is listed once as new.
 func cursorName(signature int32) string {
-	return fmt.Sprintf("cursors-%d.json", signature)
+	return fmt.Sprintf("cursors-v2-%d.json", signature)
 }
 
 func loadCursors(ctx context.Context, client filer_pb.SeaweedFilerClient, name string) (map[string]ruleCursor, error) {
@@ -169,7 +283,8 @@ func saveCursors(client filer_pb.SeaweedFilerClient, rules []ttlRule, name strin
 // whose unfinished events the filer no longer keeps. A live entry such a
 // listing meets that was last written before the window, for example one an
 // enclosing rule stamped with its longer TTL, has the rule listed again at
-// its deadline.
+// its deadline. A rule is also listed when the fast-path rules of the buckets
+// it covers change, for the objects its replay left to s3_lifecycle.
 func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, stats *runStats) error {
 	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
@@ -177,6 +292,10 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 	}
 	name := cursorName(conf.Signature)
 	saved, err := loadCursors(ctx, client, name)
+	if err != nil {
+		return err
+	}
+	lifecycle, err := loadLifecycleBuckets(ctx, client, conf.DirBuckets)
 	if err != nil {
 		return err
 	}
@@ -194,6 +313,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 	var walk []string
 	for _, rule := range rules {
 		c, found := saved[rule.prefix]
+		stamped := lifecycle.signature(rule.prefix)
 		switch {
 		case !found || c.TtlSec != rule.ttlSec:
 			window := time.Duration(max(rule.ttlSec, c.TtlSec)) * time.Second
@@ -202,10 +322,12 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 			c = ruleCursor{TtlSec: c.TtlSec, TsNs: logStart - 1}
 		case c.WalkAtNs != 0 && c.WalkAtNs <= runNow.UnixNano():
 			c.WalkAtNs = 0
+		case c.Lifecycle != stamped:
 		default:
 			cursors[rule.prefix] = c
 			continue
 		}
+		c.Lifecycle = stamped
 		cursors[rule.prefix] = c
 		walk = append(walk, rule.prefix)
 	}
@@ -232,7 +354,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 		if !walking[prefix] {
 			return
 		}
-		deadline, ok := expiresAt(filer.FromPbEntry(string(dir), entry))
+		deadline, ok := expiresAt(filer.FromPbEntry(string(dir), entry), lifecycle)
 		if !ok || !deadline.After(runNow) {
 			return
 		}
@@ -278,7 +400,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 			continue
 		}
 		c := cursors[rule.prefix]
-		tsNs, readNs, err := replayRule(ctx, client, rules, rule.prefix, c.TsNs, runNow, stats)
+		tsNs, readNs, err := replayRule(ctx, client, rules, lifecycle, rule.prefix, c.TsNs, runNow, stats)
 		c.TsNs, c.ReadNs = tsNs, readNs
 		cursors[rule.prefix] = c
 		if err != nil {
@@ -301,7 +423,7 @@ func expireByEvents(ctx context.Context, client filer_pb.SeaweedFilerClient, rul
 // done: the first entry not yet due holds the cursor, so a later run replays
 // its event once the TTL has passed. readNs is runNow when the replay read
 // to it with no entry left waiting, and 0 otherwise.
-func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, prefix string, startTsNs int64, runNow time.Time, stats *runStats) (done, readNs int64, err error) {
+func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, lifecycle *lifecycleBuckets, prefix string, startTsNs int64, runNow time.Time, stats *runStats) (done, readNs int64, err error) {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	untilNs := runNow.UnixNano()
@@ -329,7 +451,7 @@ func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules [
 			return nil
 		}
 		stats.events++
-		waiting, err := expireEventEntry(streamCtx, client, rules, prefix, event, runNow, stats)
+		waiting, err := expireEventEntry(streamCtx, client, rules, lifecycle, prefix, event, runNow, stats)
 		if (waiting || err != nil) && !held {
 			held = true
 			if done == event.TsNs {
@@ -362,7 +484,7 @@ func replayRule(ctx context.Context, client filer_pb.SeaweedFilerClient, rules [
 
 // expireEventEntry reports whether the entry an event wrote is still waiting
 // for its TTL, after looking it up if the TTL has passed.
-func expireEventEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, prefix string, event *filer_pb.SubscribeMetadataResponse, runNow time.Time, stats *runStats) (waiting bool, err error) {
+func expireEventEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, rules []ttlRule, lifecycle *lifecycleBuckets, prefix string, event *filer_pb.SubscribeMetadataResponse, runNow time.Time, stats *runStats) (waiting bool, err error) {
 	notification := event.EventNotification
 	if notification.NewEntry == nil {
 		return false, nil
@@ -374,7 +496,7 @@ func expireEventEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, r
 	if owner(rules, string(util.NewFullPath(dir, notification.NewEntry.Name))) != prefix {
 		return false, nil
 	}
-	deadline, ok := expiresAt(filer.FromPbEntry(dir, notification.NewEntry))
+	deadline, ok := expiresAt(filer.FromPbEntry(dir, notification.NewEntry), lifecycle)
 	if !ok {
 		return false, nil
 	}
@@ -392,7 +514,7 @@ func expireEventEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, r
 	}
 	// The filer, whose clock may trail this one, still serves it. A later
 	// write that moved its deadline has its own event.
-	if live, ok := expiresAt(filer.FromPbEntry(dir, resp.Entry)); ok && !live.After(deadline) {
+	if live, ok := expiresAt(filer.FromPbEntry(dir, resp.Entry), lifecycle); ok && !live.After(deadline) {
 		stats.pending++
 		return true, nil
 	}

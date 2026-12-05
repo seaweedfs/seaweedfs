@@ -499,6 +499,26 @@ func (c *failoverCluster) FileIsOn(path, serverAddress string) (bool, error) {
 	return false, nil
 }
 
+// everyVolumeServerBacksOneOf reports whether each volume server holds a
+// chunk of at least one of the given files.
+func (c *failoverCluster) everyVolumeServerBacksOneOf(t *testing.T, names []string) bool {
+	for i := range c.volumePorts {
+		backed := false
+		for _, name := range names {
+			on, err := c.FileIsOn("/"+name, c.VolumeServerAddress(i))
+			require.NoError(t, err, "resolve placement of %s", name)
+			if on {
+				backed = true
+				break
+			}
+		}
+		if !backed {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *failoverCluster) masterAddress() string {
 	return string(pb.NewServerAddress("127.0.0.1", c.masterPort, c.masterGrpcPort))
 }

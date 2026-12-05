@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"path"
 	"regexp"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"golang.org/x/crypto/ssh"
@@ -164,11 +166,15 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	// the filer keeps the MD5 of files uploaded in one piece, and writers
 	// clear it when they change the content; it is the same MD5 the S3 and
 	// WebDAV ETags report
+	size := filer.FileSize(entry)
+	if size > math.MaxInt64 {
+		return "", fmt.Errorf("size %d is out of range", size)
+	}
 	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
 	h := newHash(kind)
-	if err := fs.writeContent(ctx, absPath, entry, ctxWriter{ctx, h}); err != nil {
+	if err := fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

@@ -88,6 +88,15 @@ func TestSaveToIdxWritesOffsetOrder(t *testing.T) {
 // base path and the offset of each needle, in key order.
 func writeFixTestVolume(t *testing.T, dir string, count int, version needle.Version) (string, []int64) {
 	t.Helper()
+	var needles []needle.Needle
+	for i := 1; i <= count; i++ {
+		needles = append(needles, needle.Needle{Id: types.Uint64ToNeedleId(uint64(i)), Data: bytes.Repeat([]byte{byte(i)}, 1000*i)})
+	}
+	return writeTestVolume(t, dir, version, needles...)
+}
+
+func writeTestVolume(t *testing.T, dir string, version needle.Version, needles ...needle.Needle) (string, []int64) {
+	t.Helper()
 	base := filepath.Join(dir, "fix_7")
 	f, err := os.OpenFile(base+".dat", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
@@ -100,12 +109,11 @@ func writeFixTestVolume(t *testing.T, dir string, count int, version needle.Vers
 		t.Fatal(err)
 	}
 	var offsets []int64
-	for i := 1; i <= count; i++ {
-		n := &needle.Needle{Id: types.Uint64ToNeedleId(uint64(i)), Data: bytes.Repeat([]byte{byte(i)}, 1000*i)}
+	for _, n := range needles {
 		n.Checksum = needle.NewCRC(n.Data)
 		offset, _, _, err := n.Append(datBackend, version)
 		if err != nil {
-			t.Fatalf("append needle %d: %v", i, err)
+			t.Fatalf("append needle %d: %v", n.Id, err)
 		}
 		offsets = append(offsets, int64(offset))
 	}
