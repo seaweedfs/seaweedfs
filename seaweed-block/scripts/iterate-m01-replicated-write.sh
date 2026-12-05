@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# iterate-m01-replicated-write.sh — G5-5 m01 hardware first-light orchestration
+# iterate-m01-replicated-write.sh — G5-5 lab hardware first-light orchestration
 #
 # Per v3-phase-15-g5-5-mini-plan.md v0.3 §2 acceptance criteria:
 #   #1 verify_cluster_ready          — blockmaster + 2x blockvolume, role-appropriate ready
@@ -10,8 +10,8 @@
 #   #6 verify_full_suite             — go test ./... clean
 #
 # Two-node cluster:
-#   m01 (192.168.1.181) — primary blockvolume + iSCSI target + blockmaster
-#   M02 (192.168.1.184) — replica blockvolume
+#   node-a (its address) — primary blockvolume + iSCSI target + blockmaster
+#   node-b (its address) — replica blockvolume
 #
 # Run from local workstation (Windows / Git Bash); SSH drives both nodes.
 # Exit 0 on all-green; non-zero + diagnostic artifacts on any failure.
@@ -39,14 +39,14 @@ DURABLE_BLOCKS="${DURABLE_BLOCKS:-256}"            # 1 MiB at 4 KiB blocks (smal
 DURABLE_BLOCKSIZE="${DURABLE_BLOCKSIZE:-4096}"
 ARTIFACT_DIR="${ARTIFACT_DIR:-${SRC_DIR%/*}/seaweedfs/sw-block/design/g5-artifacts}"
 
-# Network ports (m01 primary side)
+# Network ports (node-a primary side)
 M01_MASTER_PORT=9180
 M01_PRIMARY_CTRL_PORT=9210
 M01_PRIMARY_DATA_PORT=9220
 M01_PRIMARY_STATUS_PORT=9290
 M01_ISCSI_PORT=3260
 
-# Network ports (M02 replica side)
+# Network ports (node-b replica side)
 M02_REPLICA_CTRL_PORT=9211
 M02_REPLICA_DATA_PORT=9221
 M02_REPLICA_STATUS_PORT=9291
@@ -69,7 +69,7 @@ CATCHUP_DEADLINE=30
 #    MUST NOT include `-n` because `-n` redirects ssh stdin from
 #    /dev/null, which means `bash -s` reads EOF immediately and
 #    exits before running the heredoc body — the daemon never
-#    starts. QA round 53 isolated this: dbg.sh on m01 confirmed
+#    starts. QA round 53 isolated this: dbg.sh on node-a confirmed
 #    `bash -s` works without `-n` and silently does nothing with
 #    `-n`. The PTY-hang protection comes from `-T` alone, which
 #    both option sets keep.
@@ -140,11 +140,11 @@ mkdir -p "${ARTIFACT_DIR}"
 
 # Two-tier test mode (set BEFORE first SSH-or-bash command):
 #   Tier 1 (LOCAL_MODE=1): single Linux host (e.g. WSL Ubuntu)
-#     - both "m01" + "M02" processes on localhost
+#     - both "node-a" + "node-b" processes on localhost
 #     - no SSH overhead, no cross-node sync
 #     - iSCSI tests skip if iscsiadm not installed
 #     - use for fast iteration during dev
-#   Tier 2 (default, LOCAL_MODE=0): m01 (192.168.1.181) + M02 (192.168.1.184)
+#   Tier 2 (default, LOCAL_MODE=0): node-a (its address) + node-b (its address)
 #     - real network + real iSCSI/NVMe kernel + real cross-host wire
 #     - use for deployment-realism close evidence
 LOCAL_MODE="${LOCAL_MODE:-0}"
@@ -171,7 +171,7 @@ HAS_ISCSI=0
 if [ "${LOCAL_MODE}" = "1" ]; then
     if command -v iscsiadm >/dev/null 2>&1; then HAS_ISCSI=1; fi
 else
-    HAS_ISCSI=1  # assume m01/M02 have iscsiadm; verified at first iSCSI test
+    HAS_ISCSI=1  # assume node-a/node-b have iscsiadm; verified at first iSCSI test
 fi
 [ "${HAS_ISCSI}" = "0" ] && log "  (iscsiadm not present locally → criteria #2/#3/#4 will skip with explicit message)"
 
@@ -287,7 +287,7 @@ sync_and_build() {
     # If the operator has pre-built the 3 binaries (e.g. on a Windows
     # workstation cross-compiled GOOS=linux, or fetched from a CI
     # artifact), skip the source-tar + remote-build cycle entirely.
-    # Just scp the binaries to m01:/tmp/ and onward to M02.
+    # Just scp the binaries to node-a:/tmp/ and onward to node-b.
     if [ -n "${PREBUILT_BIN_DIR:-}" ]; then
         log "phase 1: use pre-built binaries from PREBUILT_BIN_DIR=${PREBUILT_BIN_DIR}"
         for bin in g5-blockmaster g5-blockvolume g5-m01verify; do
@@ -391,7 +391,7 @@ EOF
 start_cluster() {
     log "phase 2: start cluster"
     # Pre-flight: drop any stale iptables rules from prior aborted runs.
-    # Both possible patterns (old INPUT-on-M02 and new OUTPUT-on-m01) are
+    # Both possible patterns (old INPUT-on-node-b and new OUTPUT-on-node-a) are
     # cleared so repeated test runs don't poison each other. Use `|| true`
     # so missing rules don't fail set -e.
     $SSH_M01 "sudo iptables -D OUTPUT -d ${M02_IP} -p tcp --dport ${M02_REPLICA_DATA_PORT} -j DROP 2>/dev/null || true"
@@ -493,8 +493,8 @@ echo "WROTE-LBA-0-PATTERN-AB"
 #
 #   1. baseline write LBA[0]=0xab; byte-equal verify (already done in
 #      verify_byte_equal — primary now contains LBA0=0xab)
-#   2. iptables OUTPUT DROP on m01 toward M02:M02_REPLICA_DATA_PORT
-#      (architect ruling: m01 OUTPUT drop preferred over M02 INPUT
+#   2. iptables OUTPUT DROP on node-a toward node-b:M02_REPLICA_DATA_PORT
+#      (architect ruling: node-a OUTPUT drop preferred over node-b INPUT
 #      drop; least-broad rule that proves the scenario)
 #   3. primary write LBA[1]=0xcd (new pattern, BestEffort: primary
 #      WAL accepts; ship to r2 fails until heal)
@@ -521,7 +521,7 @@ verify_network_catchup() {
     }
     trap _verify_network_catchup_cleanup RETURN
 
-    # Step 2: iptables OUTPUT drop on m01.
+    # Step 2: iptables OUTPUT drop on node-a.
     $SSH_M01 "sudo iptables -A OUTPUT -d ${M02_IP} -p tcp --dport ${M02_REPLICA_DATA_PORT} -j DROP" \
         || die "iptables -A failed"
     log "  network partitioned (m01 OUTPUT → ${M02_IP}:${M02_REPLICA_DATA_PORT} DROP)"
@@ -554,7 +554,7 @@ verify_network_catchup() {
 #
 # Pattern (architect round 13 ratification):
 #   1. baseline: replica running, byte-equal at LBA[0]=0xab from #2
-#   2. kill replica: pkill -TERM g5-blockvolume on M02
+#   2. kill replica: pkill -TERM g5-blockvolume on node-b
 #   3. primary write LBA[2]=0xef while replica is down (BestEffort:
 #      primary's WAL accepts the write; ship attempts to r2 fail
 #      since r2 is offline)
@@ -629,7 +629,7 @@ verify_race_stress() {
     log "  ✓ race ×10"
 }
 
-# §2 #6 — full V3 suite green from m01
+# §2 #6 — full V3 suite green from node-a
 verify_full_suite() {
     if [ "${LOCAL_MODE}" = "1" ]; then
         local go_minor; go_minor=$(go version 2>/dev/null | grep -oP 'go1\.\K[0-9]+' || echo 0)

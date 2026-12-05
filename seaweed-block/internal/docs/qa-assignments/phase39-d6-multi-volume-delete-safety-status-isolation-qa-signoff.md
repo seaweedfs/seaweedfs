@@ -18,11 +18,11 @@ on the validated floor `f167f9a phase39: allow scripted volume actions`; branch
 
 ## Lab Node Health
 
-- m01 `Ready`, m02 `Ready`, **tp01 `NotReady`/unreachable** (unchanged since
+- node-a `Ready`, node-b `Ready`, **node-c `NotReady`/unreachable** (unchanged since
   Phase 38; "No route to host"). D6 is a status/events-only gate on three
   from-bundle volumes; it does not require a healthy 3-node RF=3 cluster. Install
-  used operator-status pinned to m02 with the image re-imported from docker
-  (binary unchanged from `f167f9a`; `afd98f5` is test/docs-only). Restore tp01
+  used operator-status pinned to node-b with the image re-imported from docker
+  (binary unchanged from `f167f9a`; `afd98f5` is test/docs-only). Restore node-c
   before any RF=3 live multi-node work.
 
 ## Evidence Shape
@@ -122,7 +122,7 @@ completed deletion.
    clearing/refreshing `deleteSafety` for managed volumes that have no current
    delete evidence so a consumer never sees `status=ready` with
    `deleteSafety=blocked`.
-2. **Lab: tp01 `NotReady`/unreachable.** Lab infra; restore before RF=3 live work.
+2. **Lab: node-c `NotReady`/unreachable.** Lab infra; restore before RF=3 live work.
 3. **(Carried) live/envtest status-writer regression.** Six live-vs-mock CRD
    schema defects across this phase chain (D3 casing, D2/D37 condition enum,
    finalizer URL 404 → RBAC 403, scripted-mode 422) all passed `go test`/`helm
@@ -137,5 +137,5 @@ observable and isolated per volume (blocked/releasable/decision/CleanupRequired/
 the scripted verify_cleanup action/`finalizerReleaseAllowed` as a fact), with
 RBAC-provable zero finalizer/spec/storage/workload mutation. **Phase 39 can
 close.** Track the stale-`deleteSafety` polish and the envtest-regression
-follow-up, and restore tp01 — these do not block close. Actual finalizer
+follow-up, and restore node-c — these do not block close. Actual finalizer
 add/remove remains correctly deferred to the future lifecycle-owner component.

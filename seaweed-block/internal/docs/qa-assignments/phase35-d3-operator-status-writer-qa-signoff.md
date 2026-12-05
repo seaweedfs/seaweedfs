@@ -196,7 +196,7 @@ Clean — helm uninstalled, both CRDs deleted, stubs deleted, PVC/PV deleted,
 ## RE-VALIDATION (`e3cf010`) — PASS
 
 Re-ran the exact live flow against `e3cf010 phase35: fix volume status action
-schema` (fresh images built + imported to m01/m02/tp01; `helm install … --set
+schema` (fresh images built + imported to node-a/node-b/node-c; `helm install … --set
 operatorStatus.create=true --set operatorStatus.dryRun=false`, exit=0).
 
 ### The fix

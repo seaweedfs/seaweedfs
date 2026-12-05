@@ -32,7 +32,7 @@ deduplicates it instead of creating a fresh Event. Including `event.Type` keeps
 `Normal` and `Warning` for the same object/reason on distinct names.
 
 Only `core/ops/kubernetes_status_writer.go` changed (product) vs `a2714c8`;
-fresh images built + imported to m01/m02/tp01. `go test ./core/ops` ok.
+fresh images built + imported to node-a/node-b/node-c. `go test ./core/ops` ok.
 
 ## Live results — repeated reconcile, no Event growth
 

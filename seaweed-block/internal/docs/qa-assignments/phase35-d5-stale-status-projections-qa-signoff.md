@@ -19,7 +19,7 @@ Source commit: `6859be1 phase35: cover stale operator status projections`
 Note: `6859be1` is **test-only** relative to `a2714c8` (the diff is
 `operator_status_controller_test.go` + two docs; zero product `.go`). The
 product binary is therefore the D4-validated `a2714c8` binary; the a2714c8
-images already on m01/m02/tp01 were reused (no rebuild). The D5 unit additions
+images already on node-a/node-b/node-c were reused (no rebuild). The D5 unit additions
 pass: `go test ./core/ops` → ok.
 
 ## How the gate was driven

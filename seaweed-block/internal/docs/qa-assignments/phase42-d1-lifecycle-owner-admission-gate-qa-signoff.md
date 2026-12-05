@@ -13,7 +13,7 @@ rejects; `/status` subresource denied and main-object status proven unmutated;
 object integrity preserved after rejected patches; and create/update/patch/delete
 denied for all forbidden resources.
 
-Re-ran on m02 (k3s v1.34.4): `GATE_EXIT=0`. Every criterion in the expanded
+Re-ran on node-b (k3s v1.34.4): `GATE_EXIT=0`. Every criterion in the expanded
 assignment holds:
 
 ```text
@@ -46,7 +46,7 @@ deny legitimate patches; (b) a probe object drives an admission-propagation wait
 before the real assertions, with `admission_policy_propagated=true` added to the
 pass criteria.
 
-Re-ran `bash scripts/run-phase42-lifecycle-owner-admission-gate.sh` on m02
+Re-ran `bash scripts/run-phase42-lifecycle-owner-admission-gate.sh` on node-b
 (k3s v1.34.4, VAP-capable), artifacts `/tmp/p42d1c`. `GATE_EXIT=0`, full summary:
 
 ```text
@@ -94,7 +94,7 @@ dev's VAP-less rancher-desktop, and is exactly the class Phase 42 exists to catc
 Date: 2026-06-14
 Source: branch `phase41-lifecycle-owner-foundation` @ `bc5ffc0 phase42: add live
 lifecycle owner admission gate`
-Environment: m02 k3s **v1.34.4+k3s1** — `admissionregistration.k8s.io/v1`
+Environment: node-b k3s **v1.34.4+k3s1** — `admissionregistration.k8s.io/v1`
 `ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding` served and
 enforced (this is **not** the env-blocked case; the gate's environment
 requirement is met).
@@ -102,7 +102,7 @@ requirement is met).
 ## How It Was Run
 
 `bash scripts/run-phase42-lifecycle-owner-admission-gate.sh /tmp/seaweed_block`
-on m02 (`KUBECONFIG=/etc/rancher/k3s/k3s.yaml`), artifacts in `/tmp/p42d1`. A
+on node-b (`KUBECONFIG=/etc/rancher/k3s/k3s.yaml`), artifacts in `/tmp/p42d1`. A
 second diagnostic run injected a 25 s VAP-propagation wait after the policy apply
 to separate the propagation race from the policy logic.
 
@@ -195,13 +195,13 @@ it *did* enforce in run 2; it enforced the wrong outcome.
 1. Gate has no VAP-propagation wait; the negative checks are order/timing
    dependent. Add a readiness gate so a fixed policy is deterministically
    enforced before the checks. (Surface this even after #1 is fixed.)
-2. tp01 `NotReady` — unrelated to this single-node admission gate.
+2. node-c `NotReady` — unrelated to this single-node admission gate.
 
 ## Recommendation
 
 **Hold Phase 42 D1.** The live gate did its job — it surfaced a real CEL defect
 that no mock could. Dev should: (a) `has()`-guard the optional-field comparisons
 in the VAP (status, ownerReferences, and any optional metadata), and (b) add a
-VAP-propagation readiness wait before the deny-checks. Then re-run on m02
+VAP-propagation readiness wait before the deny-checks. Then re-run on node-b
 (v1.34.4, VAP-capable) for the full G1–G4 sweep. I can re-run as soon as the fix
 lands.

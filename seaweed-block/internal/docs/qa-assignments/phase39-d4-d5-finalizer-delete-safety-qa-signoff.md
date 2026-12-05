@@ -32,10 +32,10 @@ endpoint` (URL fixed, now 403; branch `phase33-testops-failure-hardening`)
 
 ## Lab Node Health
 
-- m01 `Ready`, m02 `Ready`, **tp01 `NotReady`/unreachable** ("No route to host" on
+- node-a `Ready`, node-b `Ready`, **node-c `NotReady`/unreachable** ("No route to host" on
   SSH/image-import; same as Phase 38). D4/D5 are single-`SwBlockVolume` finalizer
-  gates and do not need tp01; the install used operator-status pinned to m02 with
-  the CSI image imported to m01 only. Flag for the lab admin to restore tp01
+  gates and do not need node-c; the install used operator-status pinned to node-b with
+  the CSI image imported to node-a only. Flag for the lab admin to restore node-c
   before D6 multi-volume isolation.
 
 ## RBAC Boundary — PASS (with a follow-on concern)
@@ -144,7 +144,7 @@ and `del-vol` deleted.)
 1. **RBAC follow-on.** After the URL fix, verify the `finalizers` subresource
    permission (the SA lacks main `patch swblockvolumes`) authorizes the
    finalizer-only patch for add-on-fresh and remove-on-deleting.
-2. **Lab infra: tp01 `NotReady`/unreachable.** Not a Phase 39 defect; restore
+2. **Lab infra: node-c `NotReady`/unreachable.** Not a Phase 39 defect; restore
    before D6 multi-volume isolation.
 
 ## Recommendation for D6 (Multi-Volume Isolation)
@@ -153,7 +153,7 @@ Do **not** advance to D6 yet. D6 multiplies the finalizer lifecycle across many
 volumes; it cannot pass while the single-volume finalizer patch 404s. Fix the
 `/finalizers` URL, add the envtest regression, re-run D4/D5 live (finalizer
 added → blocked-hold under a real `kubectl delete` → clean-release with one
-`finalizer_released` Event and object deletion completing), and restore tp01 —
+`finalizer_released` Event and object deletion completing), and restore node-c —
 then D6.
 
 ---
@@ -233,7 +233,7 @@ and now the 403).
   finalizer → object stuck terminating).
 - Final cleanup: clean (`cleanup_status=ok`, residue 0); the stuck `del-vol` was
   cleared by an admin finalizer patch.
-- Lab: tp01 still `NotReady`/unreachable.
+- Lab: node-c still `NotReady`/unreachable.
 
 ### Bottom line (updated)
 
@@ -318,7 +318,7 @@ action.
 | D4 blocked delete-safety status | **BLOCKED** — `allowedActions[].mode=scripted` 422 |
 | D5 clean delete-safety status | PASS |
 | Final cleanup verifier | PASS (`cleanup_status=ok`, residue 0) |
-| Lab: tp01 | still `NotReady`/unreachable |
+| Lab: node-c | still `NotReady`/unreachable |
 
 ### Bottom line (status-only)
 
@@ -366,13 +366,13 @@ storage/workload/host mutation. PASS.
 | D4 blocked delete-safety status | **PASS** (`f167f9a`) |
 | D5 clean delete-safety status | PASS |
 | Final cleanup verifier | PASS |
-| Lab: tp01 | still `NotReady`/unreachable |
+| Lab: node-c | still `NotReady`/unreachable |
 
 **D4 and D5 both pass on the status-only path.** The operator surfaces
 delete-safety (`blocked`/`releasable`, decision, `CleanupRequired`, the scripted
 verify_cleanup action, `finalizerReleaseAllowed` as a fact) and emits Events,
 with **zero finalizer/spec/storage/workload mutation** and an RBAC boundary that
 proves it. **Phase 39 D4/D5 can close; proceed to D6 multi-volume status
-isolation** (restore tp01 first if D6 exercises multiple nodes). Still recommend
+isolation** (restore node-c first if D6 exercises multiple nodes). Still recommend
 adding the live/envtest status-writer regression — it would have caught the
 404/403/422 chain before each handoff.

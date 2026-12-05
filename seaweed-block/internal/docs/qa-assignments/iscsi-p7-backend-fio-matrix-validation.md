@@ -1,6 +1,6 @@
 # QA Assignment: iSCSI P7 Backend FIO Matrix
 
-Status: PASS on M02.
+Status: PASS on node-b.
 Branch: `iscsi/p7-performance-matrix-clean`.
 Commit: `6826139ed9551df957a10a1cbc7368f63cccc36c`.
 Scope: experimental Linux iSCSI fio comparison between `walstore` and
@@ -71,7 +71,7 @@ SW_BLOCK_BACKEND_BASE_ISCSI_PORT=3290
 ## QA Result
 
 - Host:
-  - M02, `192.168.1.184`,
+  - node-b, `192.168.1.184`,
   - Ubuntu 24.04.3 LTS,
   - Linux 6.17.0-22-generic.
 - Tooling:

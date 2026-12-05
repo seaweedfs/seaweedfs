@@ -10,7 +10,7 @@ gate, not a new NVMe protocol gate.
 
 ## Preconditions
 
-- Host: M02 k3s lab or equivalent single-node k3s host.
+- Host: node-b k3s lab or equivalent single-node k3s host.
 - Required host tools:
   - `kubectl`,
   - `nvme-cli`,

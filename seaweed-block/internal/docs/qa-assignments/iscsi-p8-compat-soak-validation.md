@@ -4,7 +4,7 @@ Status: QA green on `iscsi/frontend-hardening@38ff850`.
 Branch: `iscsi/frontend-hardening`.
 Scope: repeatable soak evidence for the current iSCSI frontend stack.
 
-Verified on M02:
+Verified on node-b:
 
 - run ID: `20260506T223240Z-iscsi-p8-soak-38ff850`
 - artifact:
