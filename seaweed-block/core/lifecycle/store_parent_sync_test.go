@@ -60,6 +60,8 @@ func TestLifecycleStoreParentSyncChild(t *testing.T) {
 		want = append(want, "/"+strings.Join(parts[:n], "/"))
 	}
 	want = append(want, "/")
+	ancestor := want[len(want)-2]
+	want = append(want, abs)
 	var calls []string
 	var warnings bytes.Buffer
 	log.SetOutput(&warnings)
@@ -68,7 +70,7 @@ func TestLifecycleStoreParentSyncChild(t *testing.T) {
 	fault := &os.PathError{Op: "open", Path: want[0], Err: os.ErrPermission}
 	syncBindingParent = func(path string) error {
 		calls = append(calls, path)
-		if shape == "ancestor-permission" && path == want[len(want)-2] {
+		if shape == "ancestor-permission" && path == ancestor {
 			return &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
 		}
 		if failFirst {

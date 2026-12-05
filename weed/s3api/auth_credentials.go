@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -798,8 +798,6 @@ func parseS3ApiConfiguration(content []byte, fromStaticFile bool) (*iam_pb.S3Api
 	return s3ApiConfiguration, nil
 }
 
-var credentialEnvRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
-
 // expandCredentialEnvRefs resolves ${VAR} references in the keys of a static
 // config file, so a deployment can keep the keys in its own secret store and
 // hand them to the process as environment variables. A credential still holding
@@ -811,8 +809,8 @@ func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
 	for _, ident := range config.Identities {
 		kept := ident.Credentials[:0]
 		for _, cred := range ident.Credentials {
-			accessKey, accessResolved := expandEnvRefs(cred.AccessKey)
-			secretKey, secretResolved := expandEnvRefs(cred.SecretKey)
+			accessKey, accessResolved := util.ExpandEnvRefs(cred.AccessKey)
+			secretKey, secretResolved := util.ExpandEnvRefs(cred.SecretKey)
 			if !accessResolved || !secretResolved {
 				glog.Warningf("identity %s: dropping credential %s, it references an unset environment variable", ident.Name, cred.AccessKey)
 				continue
@@ -822,30 +820,6 @@ func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
 		}
 		ident.Credentials = kept
 	}
-}
-
-// expandEnvRefs reports false when any reference is malformed or names a
-// variable that is unset or empty, leaving the reference in place for the
-// caller to reject.
-func expandEnvRefs(value string) (string, bool) {
-	if !strings.Contains(value, "${") {
-		return value, true
-	}
-	// Every ${ has to open a well-formed reference. A typo like ${MY-VAR} matches
-	// nothing, so it would otherwise survive substitution as a literal key.
-	if strings.Count(value, "${") != len(credentialEnvRef.FindAllString(value, -1)) {
-		return value, false
-	}
-	resolved := true
-	expanded := credentialEnvRef.ReplaceAllStringFunc(value, func(ref string) string {
-		env, found := os.LookupEnv(ref[2 : len(ref)-1])
-		if !found || env == "" {
-			resolved = false
-			return ref
-		}
-		return env
-	})
-	return expanded, resolved
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfiguration(config *iam_pb.S3ApiConfiguration) error {

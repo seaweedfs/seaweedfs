@@ -285,6 +285,14 @@ func (s *ObservationStore) SetNowForTest(now func() time.Time) {
 	s.now = now
 }
 
+// clock reads the time from the clock source SetNowForTest may swap.
+func (s *ObservationStore) clock() time.Time {
+	s.mu.Lock()
+	now := s.now
+	s.mu.Unlock()
+	return now()
+}
+
 // NewObservationStore constructs a store with the given freshness
 // configuration. `now` is injected for deterministic testing; pass
 // time.Now in production.

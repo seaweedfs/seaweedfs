@@ -121,6 +121,11 @@ type Config struct {
 	// GET /status/workspace-lease on this loopback address.
 	StatusListen string
 
+	// FailStopLifecycleWrites exits the process on uncertain lifecycle-store
+	// persistence. The supervised blockmaster executable enables it; embedders
+	// that leave it off must reopen a failed store before attempting mutations.
+	FailStopLifecycleWrites bool
+
 	// Logger is used for structured startup and error logging. If
 	// nil, the default log package logger is used.
 	Logger *log.Logger
@@ -272,6 +277,10 @@ func New(cfg Config) (*Host, error) {
 	if lg == nil {
 		lg = log.Default()
 	}
+	var persistenceFailure lifecycle.PersistenceFailureHandler
+	if cfg.FailStopLifecycleWrites {
+		persistenceFailure = lifecycleFailStop(lg)
+	}
 
 	holder := &publisherHolder{}
 	ctrlCfg := cfg.ControllerConfig
@@ -320,8 +329,17 @@ func New(cfg Config) (*Host, error) {
 	// the master's state it reads.
 	lifecycleStores, err := openLifecycleStores(cfg.LifecycleStoreDir)
 	if err != nil {
+		var failure *lifecycle.RecordPersistenceError
+		if persistenceFailure != nil && errors.As(err, &failure) {
+			persistenceFailure(failure)
+		}
 		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
+	}
+	if lifecycleStores != nil && persistenceFailure != nil {
+		lifecycleStores.Nodes.SetPersistenceFailureHandler(persistenceFailure)
+		lifecycleStores.Placements.SetPersistenceFailureHandler(persistenceFailure)
+		lifecycleStores.Volumes.SetPersistenceFailureHandler(persistenceFailure)
 	}
 	// A new cluster starts at the current level: with no prior
 	// state in any master store (no authority record reloaded or skipped, no

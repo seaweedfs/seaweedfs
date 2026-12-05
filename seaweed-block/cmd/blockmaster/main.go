@@ -274,6 +274,7 @@ func run(f flags) int {
 		fmt.Fprintln(os.Stderr, "blockmaster: dynamic lifecycle topology enabled by cluster-spec node inventory; assignments will be derived from verified placement intents")
 	}
 	cfg := master.Config{
+		FailStopLifecycleWrites:          true,
 		EphemeralLauncherState:           (f.launcherManifestDir != "" || f.launcherKubernetesApply) && f.launcherStateHostPath == "",
 		AuthorityStoreDir:                f.authorityStore,
 		LifecycleStoreDir:                f.lifecycleStore,
@@ -338,6 +339,9 @@ func run(f flags) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "blockmaster:", err)
 		return 1
+	}
+	if st := h.Lifecycle(); st != nil {
+		fmt.Fprintf(os.Stderr, "blockmaster: lifecycle import durability: nodes %s; placements %s\n", st.Nodes.ImportDurabilityMode(), st.Placements.ImportDurabilityMode())
 	}
 	// Every promotion decides on the probe round's answers: each candidate
 	// answers a fresh round over its authenticated node stream.
@@ -472,10 +476,8 @@ func importLifecycleNodeInventory(h *master.Host, nodes []lifecycle.NodeRegistra
 	if stores == nil {
 		return fmt.Errorf("lifecycle node import requires --lifecycle-store")
 	}
-	for _, node := range nodes {
-		if _, err := stores.Nodes.RegisterNode(node); err != nil {
-			return fmt.Errorf("register lifecycle node %s: %w", node.ServerID, err)
-		}
+	if err := stores.Nodes.ImportNodes(nodes); err != nil {
+		return fmt.Errorf("import lifecycle nodes: %w", err)
 	}
 	return nil
 }
@@ -504,6 +506,7 @@ func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.Placeme
 	if stores == nil {
 		return fmt.Errorf("lifecycle placement import requires --lifecycle-store")
 	}
+	plans := make([]lifecycle.PlacementPlan, 0, len(intents))
 	for _, intent := range intents {
 		if stores.Deletions.Reserved(intent.VolumeID) {
 			continue // never placed again (see importLifecycleVolumes)
@@ -522,9 +525,10 @@ func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.Placeme
 				Source:    slot.Source,
 			})
 		}
-		if _, err := stores.Placements.ApplyPlan(plan); err != nil {
-			return fmt.Errorf("apply lifecycle placement seed %s: %w", intent.VolumeID, err)
-		}
+		plans = append(plans, plan)
+	}
+	if err := stores.Placements.ImportPlans(plans); err != nil {
+		return fmt.Errorf("import lifecycle placement seeds: %w", err)
 	}
 	return nil
 }

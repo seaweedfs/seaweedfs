@@ -2,7 +2,9 @@ package scripts_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -25,6 +27,52 @@ func TestUninstallK8sAlphaDeletesSeaweedISCSINodeRecords(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Fatalf("uninstall script missing %q", want)
 		}
+	}
+}
+
+func TestUninstallK8sAlphaRefusesBeforeCleanupWhenArtifactDirCannotBeCreated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash script")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	work := t.TempDir()
+	bin := filepath.Join(work, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(work, "calls.log")
+	for _, name := range []string{"kubectl", "iscsiadm", "helm", "sudo", "nvme"} {
+		stub := "#!/bin/sh\necho \"" + name + " $*\" >> \"" + calls + "\"\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocker := filepath.Join(work, "not-a-dir")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, filepath.Join(repoRoot(t), "scripts", "uninstall-k8s-alpha.sh"), repoRoot(t))
+	cmd.Env = append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"SW_BLOCK_ARTIFACT_DIR="+filepath.Join(blocker, "cleanup"),
+		"TMPDIR="+work,
+	)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("uninstall continued without its artifact directory:\n%s", out)
+	}
+	if log, err := os.ReadFile(calls); !os.IsNotExist(err) {
+		t.Fatalf("uninstall started cleanup without its artifact directory: %q (read=%v)", log, err)
+	}
+	good := exec.Command(bash, filepath.Join(repoRoot(t), "scripts", "uninstall-k8s-alpha.sh"), repoRoot(t))
+	good.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "SW_BLOCK_ARTIFACT_DIR="+filepath.Join(work, "artifacts"), "TMPDIR="+work)
+	if out, err := good.CombinedOutput(); err != nil {
+		t.Fatalf("valid artifact directory refused: %v\n%s", err, out)
+	}
+	if log, err := os.ReadFile(calls); err != nil || !strings.Contains(string(log), "kubectl delete") {
+		t.Fatalf("valid artifact directory did not reach cleanup: %q (%v)", log, err)
 	}
 }
 

@@ -1,13 +1,21 @@
 param(
     [string]$ProductRepoRoot = (Get-Location).Path,
-    [string]$RunnerRoot = "C:\work\seaweedfs\learn\sw-test-runner-standalone",
+    [string]$RunnerRoot = "",
     [string]$RemoteProductRoot = "/tmp/seaweed-block-nvme-p4l",
-    [string]$SshKey = "C:\work\dev_server\testdev_key",
+    [Parameter(Mandatory = $true)][string]$SshKey,
+    [Parameter(Mandatory = $true)][string]$NodeHost,
+    [Parameter(Mandatory = $true)][string]$NodeUser,
+    [Parameter(Mandatory = $true)][string]$NodeArtifactRoot,
     [string]$ArtifactRoot = "",
     [string]$RunId = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+# The scenarios put artifact_root into shell commands as raw text.
+if ($NodeArtifactRoot -cnotmatch '^/[A-Za-z0-9._/-]+\z') {
+    throw "NodeArtifactRoot must be an absolute path other than / using only A-Za-z0-9._/-: $NodeArtifactRoot"
+}
 
 if ([string]::IsNullOrWhiteSpace($RunId)) {
     $RunId = "protocol-release-gate-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
@@ -23,7 +31,7 @@ $ProductCommit = "unknown"
 $RunnerCommit = "unknown"
 try { $ProductCommit = (& git -C $ProductRepoRoot rev-parse HEAD).Trim() } catch {}
 try {
-    if (Test-Path $RunnerRoot) {
+    if ($RunnerRoot -and (Test-Path $RunnerRoot)) {
         $RunnerCommit = (& git -C $RunnerRoot rev-parse HEAD).Trim()
     }
 } catch {}
@@ -200,13 +208,16 @@ function Invoke-Chain {
         "run",
         "--env", "product_root=$RemoteProductRoot",
         "--env", "ssh_key=$SshKey",
+        "--env", "node_host=$NodeHost",
+        "--env", "node_user=$NodeUser",
+        "--env", "artifact_root=$NodeArtifactRoot",
         "--results-dir", $stepResults,
         $scenarioPath
     )
     Set-Content -Path (Join-Path $stepDir "swblock.command.txt") -Value ("swblock " + ($swblockArgs -join " "))
     $rc = 0
     try {
-        if (Test-Path $RunnerRoot) {
+        if ($RunnerRoot -and (Test-Path $RunnerRoot)) {
             $rc = Invoke-NativeRedirect -FilePath "go" -Arguments (@("run", "./cmd/swblock") + $swblockArgs) -WorkingDirectory $RunnerRoot -StdoutPath $stdout -StderrPath $stderr
         } else {
             $rc = Invoke-NativeRedirect -FilePath "swblock" -Arguments $swblockArgs -WorkingDirectory $ProductRepoRoot -StdoutPath $stdout -StderrPath $stderr

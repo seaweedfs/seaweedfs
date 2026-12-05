@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -129,7 +130,7 @@ func (r *readCloserAdapter) Close() error {
 // with the source's key — producing deterministic byte corruption on GET (#8908).
 //
 // Returns errCopySourceSSEUnsupported when the source's SSE type is not yet
-// implemented in this slow path (SSE-KMS, SSE-C). Callers should map that
+// implemented in this slow path (SSE-C). Callers should map that
 // sentinel to a 501 NotImplemented S3 response rather than collapsing it to
 // 500 InternalError, so clients can distinguish "we will not handle this
 // shape" from "the server failed".
@@ -150,7 +151,7 @@ func (s3a *S3ApiServer) openSourcePlaintextReader(
 	case s3_constants.SSETypeS3:
 		return s3a.openSSES3SourcePlaintextReader(ctx, srcEntry, startOffset, sliceLen)
 	case s3_constants.SSETypeKMS:
-		return nil, fmt.Errorf("%w: UploadPartCopy from SSE-KMS source", errCopySourceSSEUnsupported)
+		return s3a.openSSEKMSSourcePlaintextReader(ctx, srcEntry, startOffset, sliceLen)
 	case s3_constants.SSETypeC:
 		return nil, fmt.Errorf("%w: UploadPartCopy from SSE-C source", errCopySourceSSEUnsupported)
 	default:
@@ -188,11 +189,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 	}
 
 	if hasPerChunkSSE {
-		sortedChunks := make([]*filer_pb.FileChunk, len(chunks))
-		copy(sortedChunks, chunks)
-		sort.Slice(sortedChunks, func(i, j int) bool {
-			return sortedChunks[i].GetOffset() < sortedChunks[j].GetOffset()
-		})
+		sortedChunks, skip := sourceChunksFrom(chunks, startOffset)
 		decReader, err := buildMultipartSSES3Reader(
 			sortedChunks,
 			GetSSES3KeyManager(),
@@ -209,7 +206,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 		if rc, ok := decReader.(io.Closer); ok {
 			closer = rc
 		}
-		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, startOffset, sliceLen)
+		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, skip, sliceLen)
 	}
 
 	// Legacy single-part fallback: entry-level SeaweedFSSSES3Key + entry IV.
@@ -240,6 +237,75 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 		rc = &readCloserAdapter{Reader: dec, closer: encStream}
 	}
 	return applyRange(rc, startOffset, sliceLen)
+}
+
+// openSSEKMSSourcePlaintextReader decrypts an SSE-KMS source the way GET does:
+// chunks carrying their own SSE-KMS metadata (single-part puts, multipart
+// parts, copies) each decrypt with it, and a source without any falls back to
+// the entry-level key.
+func (s3a *S3ApiServer) openSSEKMSSourcePlaintextReader(
+	ctx context.Context,
+	srcEntry *filer_pb.Entry,
+	startOffset, sliceLen int64,
+) (io.ReadCloser, error) {
+	hasPerChunkSSE := slices.ContainsFunc(srcEntry.GetChunks(), func(c *filer_pb.FileChunk) bool {
+		return c.GetSseType() == filer_pb.SSEType_SSE_KMS && len(c.GetSseMetadata()) > 0
+	})
+	if hasPerChunkSSE {
+		chunks, skip := sourceChunksFrom(srcEntry.GetChunks(), startOffset)
+		if slices.ContainsFunc(chunks, func(c *filer_pb.FileChunk) bool {
+			return c.GetSseType() != filer_pb.SSEType_SSE_KMS && c.GetSseType() != filer_pb.SSEType_NONE
+		}) {
+			return nil, fmt.Errorf("SSE-KMS source holds chunks under another SSE type")
+		}
+		decReader, err := buildMultipartSSEKMSReader(chunks, func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+			return s3a.createEncryptedChunkReader(ctx, c)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build SSE-KMS source reader: %w", err)
+		}
+		var closer io.Closer
+		if rc, ok := decReader.(io.Closer); ok {
+			closer = rc
+		}
+		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, skip, sliceLen)
+	}
+
+	keyData := srcEntry.Extended[s3_constants.SeaweedFSSSEKMSKey]
+	if len(keyData) == 0 {
+		return nil, fmt.Errorf("SSE-KMS source has no per-chunk metadata and no entry-level SSE-KMS key")
+	}
+	sseKMSKey, err := DeserializeSSEKMSMetadata(keyData)
+	if err != nil {
+		return nil, fmt.Errorf("deserialize entry-level SSE-KMS key: %w", err)
+	}
+	encStream, err := s3a.getEncryptedStreamFromVolumes(ctx, srcEntry, 0, int64(filer.FileSize(srcEntry)))
+	if err != nil {
+		return nil, fmt.Errorf("open ciphertext source: %w", err)
+	}
+	dec, err := CreateSSEKMSDecryptedReader(encStream, sseKMSKey)
+	if err != nil {
+		encStream.Close()
+		return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", err)
+	}
+	return applyRange(&readCloserAdapter{Reader: dec, closer: encStream}, startOffset, sliceLen)
+}
+
+// sourceChunksFrom returns the chunks, by offset, from the one holding offset
+// on, and how far into it offset falls. Every chunk decrypts on its own, so a
+// part copied from deep in a large source doesn't have to fetch and decrypt
+// all the chunks before it.
+func sourceChunksFrom(chunks []*filer_pb.FileChunk, offset int64) ([]*filer_pb.FileChunk, int64) {
+	sorted := slices.Clone(chunks)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].GetOffset() < sorted[j].GetOffset()
+	})
+	for i, c := range sorted {
+		if c.GetOffset()+int64(c.GetSize()) > offset {
+			return sorted[i:], max(offset-c.GetOffset(), 0)
+		}
+	}
+	return nil, 0
 }
 
 // applyRange skips startOffset bytes from src and limits the result to
@@ -387,13 +453,13 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	if err != nil {
 		glog.Errorf("UploadPartCopy: open source plaintext reader: %v", err)
 		// Distinguish "we will not handle this shape" (501) from "the server
-		// failed" (500). SSE-KMS / SSE-C source support in this slow path is
-		// staged work; the explicit error lets clients see it as a feature
-		// gap rather than a server fault.
+		// failed" (500). SSE-C source support in this slow path is staged
+		// work; the explicit error lets clients see it as a feature gap
+		// rather than a server fault.
 		if errors.Is(err, errCopySourceSSEUnsupported) {
 			return "", SSEResponseMetadata{}, s3err.ErrNotImplemented
 		}
-		return "", SSEResponseMetadata{}, s3err.ErrInternalError
+		return "", SSEResponseMetadata{}, MapKMSErrorToS3Error(err)
 	}
 	defer srcReader.Close()
 
