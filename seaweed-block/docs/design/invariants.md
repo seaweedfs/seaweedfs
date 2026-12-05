@@ -735,8 +735,8 @@ stateDiagram-v2
 | Finalizing | Finalizing | Move and publication are placement: refuse only known-old targets. First serving deadlines, live renewals and regrants require the current process's level-1 report during intent and at level 1. A stored move lease alone permits no serving. Capable renewals stay memory-only; no grant lock spans the durable write. | `core/host/master/workspace_binding.go` `admitWorkspacePublication`; `core/authority/workspace_lease_view.go` `firstWorkspaceGrant`, `regrantWorkspaceLease` | `INV-FMT-FINALIZE-001`, `INV-WS-RENEW-NONBLOCKING-001` |
 | Finalizing | Level 1 / Level 0 | On durable success publish level 1 under the grant locks; on a proven pre-rename failure clear the intent; an uncertain post-rename persistence failure retains the intent and fail-stops for recovery. The in-memory intent is not a persisted format or a new authority fact. | `core/authority/workspace_lease_v100.go` `FinalizeFormatLevel`; `core/authority/format_finalize.go` `CancelFormatFinalize` | `INV-FMT-LEVEL-001`, `INV-FMT-FINALIZE-001` |
 
-This implementation interval refines FormatGate r12's atomic `Finalize`; the intent closes level-0 admission
-while the store write runs outside the grant locks. It neither grants authority nor raises a holder's effective level.
+FormatGate r12 models this interval as Begin, durable raise and Abort, refining r11's atomic `Finalize`.
+The intent closes level-0 serving admission while the store write runs outside the grant locks. It neither grants authority nor raises a holder's effective level.
 
 ## Part B. Invariant ledger
 

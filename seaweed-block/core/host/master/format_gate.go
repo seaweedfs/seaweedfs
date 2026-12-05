@@ -552,9 +552,9 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBel
 // rename may already have raised the durable level. Arm exit before logging:
 // diagnostic delivery is best effort if the sink or its output lock is blocked.
 func (h *Host) failUncertainFormatFinalize(err error) {
-	time.AfterFunc(time.Second, func() { os.Exit(1) })
+	time.AfterFunc(time.Second, func() { os.Exit(authority.ExitDurabilityUnknown) })
 	h.log.Printf("ERROR format finalize persistence failure store=%q error=%q; exiting so the supervisor restarts from durable state", h.attest.path, err)
-	os.Exit(1)
+	os.Exit(authority.ExitDurabilityUnknown)
 }
 
 // RetireHost removes server from the node inventory, so it no longer counts

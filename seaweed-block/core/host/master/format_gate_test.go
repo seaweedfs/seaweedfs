@@ -382,25 +382,32 @@ func TestRetireHostRefusesAHostThatHoldsWork(t *testing.T) {
 	}
 }
 
-// A finalize whose durable write fails changes no level: the publisher and
-// the master stay at 0 (the switch follows the write; FormatGateMaster
-// finalize_not_atomic).
+// A failure before the rename leaves both levels at 0, reopens admission,
+// and permits a later finalize retry once the obstruction is removed.
 func TestAFailedFinalizeWriteLeavesLevel0(t *testing.T) {
-	r := newIsolationRig(t, false, upgradedStoreDir(t), t.TempDir())
-	for _, s := range []string{"node-a", "node-b"} {
-		if err := r.fgHeartbeat(s, 1); err != nil {
-			t.Fatal(err)
-		}
+	if !finalizeServingChild(t) {
+		return
 	}
-	// A temp-path directory prevents the file write before any rename.
-	if err := os.Mkdir(r.m.attest.path+".tmp", 0o700); err != nil {
+	r := finalizeFailureRig(t)
+	obstruction := r.m.attest.path + ".tmp"
+	if err := os.Mkdir(obstruction, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.lc.FinalizeFormat(r.ctx, &control.FinalizeFormatRequest{Level: 1}); status.Code(err) != codes.Internal {
-		t.Fatalf("a finalize whose envelope write failed: %v, want Internal (a failure, not a transient answer)", err)
+		t.Fatalf("pre-rename failure: %v, want Internal", err)
 	}
-	if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 {
-		t.Fatalf("a failed finalize switched the level: master %d, publisher %d", r.m.formatLevel(), r.m.Publisher().FormatLevel())
+	if r.m.formatLevel() != 0 || r.m.Publisher().FormatLevel() != 0 || r.m.formatFinalizing.Load() {
+		t.Fatal("pre-rename failure changed level or left host intent set")
+	}
+	// A no-report level-0 deadline proves the publisher intent is clear too.
+	if _, err := r.m.Publisher().RenewWorkspaceLease(r.ctx, "v", "r1", 1); err != nil {
+		t.Fatalf("publisher intent was not cleared after pre-rename failure: %v", err)
+	}
+	if err := os.Remove(obstruction); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.m.FinalizeFormat(1); err != nil || r.m.formatLevel() != 1 || r.m.Publisher().FormatLevel() != 1 || r.m.formatFinalizing.Load() {
+		t.Fatalf("finalize could not retry after removing obstruction: %v", err)
 	}
 }
 

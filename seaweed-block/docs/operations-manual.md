@@ -600,7 +600,7 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
      placement with no report, a host with no work or report, or a stale capable report.
    - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
-     intent and exits nonzero so its supervisor restarts from disk. Run it under a restarting supervisor.
+     intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
      ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
      after recovery before retrying. A failure before replacement leaves level 0 and can be retried.
    - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**
