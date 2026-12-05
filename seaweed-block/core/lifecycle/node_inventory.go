@@ -352,6 +352,9 @@ func copyStringMap(in map[string]string) map[string]string {
 	return out
 }
 
+// ImportDurabilityMode reports the persistence path ImportNodes uses.
+func (s *NodeInventoryStore) ImportDurabilityMode() string { return importDurabilityMode(s.dir) }
+
 // ImportNodes replays one startup node step. All changed data is durable before
 // rename; one directory barrier precedes publication of the changed snapshots.
 func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
