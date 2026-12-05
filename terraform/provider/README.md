@@ -116,7 +116,9 @@ unit-tests this module on every change under `terraform/`.
 ## Local SeaweedFS integration smoke test
 
 The smoke fixture exercises bucket/tagging, core IAM, S3 Tables, and table
-maintenance create/read behavior with OpenTofu against SeaweedFS 4.51:
+maintenance create/read behavior with OpenTofu against the SeaweedFS version the
+chart deploys (by default the in-tree `k8s/charts/seaweedfs`, whose `appVersion`
+sets the image tag; set `SEAWEEDFS_CHART` to use another chart):
 
 ```sh
 make test-race
