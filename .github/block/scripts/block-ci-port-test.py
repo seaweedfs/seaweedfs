@@ -65,6 +65,7 @@ class PortTests(unittest.TestCase):
         self.assertIn('docker pull "${BLOCK_IMAGE}@${BLOCK_DIGEST}"', text)
         self.assertIn('gh release create "$GITHUB_REF_NAME"', text)
         self.assertIn('--latest=false', text)
+        self.assertIn('gh release upload "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber', text)
         self.assertIn("runs-on: ubuntu-latest", text)
         self.assertNotIn("BLOCK_RUNNER_LABEL", text)
         self.assertIn('sw-block-${version}-linux-amd64.tar.gz', text)

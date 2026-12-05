@@ -138,9 +138,16 @@ jobs:
           asset="sw-block-${version}-linux-amd64.tar.gz"
           tar -C "$out/bin" -czf "$out/$asset" blockmaster blockvolume sw-block
           (cd "$out" && sha256sum "$asset" >SHA256SUMS)
-          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "Seaweed Block $version" --notes-file "$NOTES")
-          if [[ "$version" == *-* ]]; then args+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" "${args[@]}"
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          # A rerun of a published tag replaces its assets instead of failing.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease="$prerelease"
+            gh release upload "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+              --prerelease="$prerelease" --title "Seaweed Block $version" --notes-file "$NOTES"
+          fi
 
       - name: Clean job workspace
         # Hosted runners are disposable; their setup-go cache upload runs in
