@@ -510,6 +510,10 @@ func (c *TopologyController) decideVolume(
 				Intent:      IntentReassign,
 				Evidence:    plannedEvidence(target.PromotionEvidence),
 				Incarnation: target.Incarnation,
+				// Decided against the line read for this intake: a line
+				// published directly since (an operator's failover) refuses
+				// it, so a queued rebalance never overrides that line.
+				ExpectCurrent: &ExpectedLine{ReplicaID: currentLine.ReplicaID, Epoch: currentLine.Epoch, DataAddr: currentLine.DataAddr, CtrlAddr: currentLine.CtrlAddr},
 			}, "rebalance", true
 		}
 		return AssignmentAsk{}, "", false
