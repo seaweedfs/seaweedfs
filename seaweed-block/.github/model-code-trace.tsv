@@ -17,8 +17,8 @@ cmd/sw-block/volume_start_release.go	StopAndRestart.SameEpochReopen
 cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
 cmd/sw-block/volume_verbs.go	CutTime.Poll
 cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
-core/authority/authority.go	DeleteRetire.Retire
-core/authority/authority_store_file.go	DeleteRetire.Retire
+core/authority/authority.go	DeleteRetire.RetireLine
+core/authority/authority_store_file.go	DeleteRetire.RetireLine
 core/authority/workspace.go	HolderInterface.ForcedMove
 core/authority/workspace.go	HolderInterface.PlannedMove
 core/authority/workspace.go	MoveAdmission.Ack
@@ -36,7 +36,7 @@ core/authority/workspace_delete_reservation.go	MoveAdmission.DelCheck
 core/authority/workspace_delete_reservation.go	MoveAdmission.Reserve
 core/authority/workspace_lease_view.go	HolderInterface.Grant
 core/authority/workspace_lease_view.go	HolderInterface.Regrant
-core/authority/workspace_retirement.go	DeleteRetire.Retire
+core/authority/workspace_retirement.go	DeleteRetire.RetireLine
 core/engine/apply.go	ReplicationPeer.Reconcile
 core/frontend/chunkstore/catalog_b.go	CleanBatch.Publish
 core/frontend/chunkstore/catalog_b.go	CleanBatch.Request
@@ -206,6 +206,7 @@ core/host/master/product_loop.go	FencingRound.Decide
 core/host/master/product_loop.go	Promotion.Decide
 core/host/master/services.go	FormatGate.Report
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
+core/host/master/spec_retirement.go	DeleteRetire.RetirePlace
 core/host/master/store_attestation.go	ReplicationPeer.Attest
 core/host/master/workspace_binding.go	FormatGate.Grant
 core/host/master/workspace_binding.go	MoveAdmission.Ack
