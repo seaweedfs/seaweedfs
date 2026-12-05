@@ -11,6 +11,11 @@ SSH_KEY="${SW_BLOCK_SSH_KEY:?set SW_BLOCK_SSH_KEY to the private key for the tes
 NODE_HOST="${SW_BLOCK_NODE_HOST:?set SW_BLOCK_NODE_HOST to the test node address}"
 NODE_USER="${SW_BLOCK_NODE_USER:?set SW_BLOCK_NODE_USER to the ssh user on the test node}"
 NODE_ARTIFACT_ROOT="${SW_BLOCK_NODE_ARTIFACT_ROOT:?set SW_BLOCK_NODE_ARTIFACT_ROOT to the shared artifact directory on the test node}"
+# The scenarios put artifact_root into shell commands unquoted.
+if [[ "$NODE_ARTIFACT_ROOT" =~ [[:space:]] ]]; then
+  echo "SW_BLOCK_NODE_ARTIFACT_ROOT must not contain whitespace: $NODE_ARTIFACT_ROOT" >&2
+  exit 2
+fi
 SWBLOCK_CMD="${SWBLOCK_CMD:-swblock}"
 SWBLOCK_RUNNER_ROOT="${SWBLOCK_RUNNER_ROOT:-}"
 SUITE_STARTED_EPOCH="$(date -u +%s)"

@@ -1,6 +1,6 @@
 param(
     [string]$ProductRepoRoot = (Get-Location).Path,
-    [Parameter(Mandatory = $true)][string]$RunnerRoot,
+    [string]$RunnerRoot = "",
     [string]$RemoteProductRoot = "/tmp/seaweed-block-nvme-p4l",
     [Parameter(Mandatory = $true)][string]$SshKey,
     [Parameter(Mandatory = $true)][string]$NodeHost,
@@ -11,6 +11,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# The scenarios put artifact_root into shell commands unquoted.
+if ($NodeArtifactRoot -match '\s') {
+    throw "NodeArtifactRoot must not contain whitespace: $NodeArtifactRoot"
+}
 
 if ([string]::IsNullOrWhiteSpace($RunId)) {
     $RunId = "protocol-release-gate-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
@@ -26,7 +31,7 @@ $ProductCommit = "unknown"
 $RunnerCommit = "unknown"
 try { $ProductCommit = (& git -C $ProductRepoRoot rev-parse HEAD).Trim() } catch {}
 try {
-    if (Test-Path $RunnerRoot) {
+    if ($RunnerRoot -and (Test-Path $RunnerRoot)) {
         $RunnerCommit = (& git -C $RunnerRoot rev-parse HEAD).Trim()
     }
 } catch {}
@@ -212,7 +217,7 @@ function Invoke-Chain {
     Set-Content -Path (Join-Path $stepDir "swblock.command.txt") -Value ("swblock " + ($swblockArgs -join " "))
     $rc = 0
     try {
-        if (Test-Path $RunnerRoot) {
+        if ($RunnerRoot -and (Test-Path $RunnerRoot)) {
             $rc = Invoke-NativeRedirect -FilePath "go" -Arguments (@("run", "./cmd/swblock") + $swblockArgs) -WorkingDirectory $RunnerRoot -StdoutPath $stdout -StderrPath $stderr
         } else {
             $rc = Invoke-NativeRedirect -FilePath "swblock" -Arguments $swblockArgs -WorkingDirectory $ProductRepoRoot -StdoutPath $stdout -StderrPath $stderr

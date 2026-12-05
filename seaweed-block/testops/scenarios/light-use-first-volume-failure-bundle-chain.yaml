@@ -9,6 +9,9 @@
 #   swblock run \
 #     -env product_root=/path/to/seaweed_block/on/node-a \
 #     -env ssh_key=/path/to/ssh/key/on/controller \
+#     -env node_host=192.0.2.10 \
+#     -env node_user=tester \
+#     -env artifact_root=/path/to/shared/artifacts \
 #     testops/scenarios/light-use-first-volume-failure-bundle-chain.yaml
 
 name: light-use-first-volume-failure-bundle-chain

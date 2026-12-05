@@ -18,8 +18,9 @@ not from this repository. Check a scenario before running it:
 swblock validate testops/scenarios/nvme-p5-protocol-component-gate.yaml
 ```
 
-No scenario names a host, user, key or share. Each one reads them from its `env`
-block, where they are empty, so set every one on the command line:
+Apart from `helm-multi-volume-rf3-app-spread-failover-chain.yaml`, which still targets
+the project's lab, no scenario names a host, user, key or share. Each one reads them
+from its `env` block, where they are empty, so set every one on the command line:
 
 | Setting | Meaning |
 | --- | --- |
@@ -27,15 +28,15 @@ block, where they are empty, so set every one on the command line:
 | `node_host` | address of the test node |
 | `node_user` | ssh user on the test node |
 | `ssh_key` | private key for `node_user`, on the controller |
-| `artifact_root` | shared directory for run artifacts, as the test node sees it |
-| `import_nodes` | extra k3s nodes for the image import (the two NVMe/TCP status chains) |
-| `node_ssh_key` | key path on the test node for the image import (the node-loss chain) |
+| `artifact_root` | shared directory for run artifacts, as the test node sees it; no whitespace, since commands use it unquoted |
+| `import_nodes` | every other k3s node, for the image import (`nvme-tcp-status-surface-evidence-chain`, `nvme-tcp-cross-node-multivolume-lifecycle-soak-chain`); without it only the test node gets the images |
+| `node_ssh_key` | key path on the test node for the image import (those two chains and `node-loss-survival-rf3-reattach-chain`) |
 
 ```bash
 swblock run \
   -env product_root=/path/to/seaweed-block \
-  -env node_host=<node address> \
-  -env node_user=<user> \
+  -env node_host=192.0.2.10 \
+  -env node_user=tester \
   -env ssh_key=/path/to/key \
   -env artifact_root=/path/to/shared/artifacts \
   testops/scenarios/nvme-p5-protocol-component-gate.yaml
