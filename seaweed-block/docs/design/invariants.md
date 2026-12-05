@@ -642,10 +642,10 @@ stateDiagram-v2
   idle --> clean: BeginClean(c)
   clean --> idle: EndClean(c)
   snap --> snap: PublishList (durable session pages, base CAS)
-  idle --> idle: DeleteSnapshotWithIntent (chunk-conditioned adoption, pages read again, one CAS)
-  snap --> snap: DeleteSnapshotWithIntent (chunk-conditioned adoption, pages read again, one CAS)
+  idle --> idle: DeleteSnapshotWithIntent (adoption chunk-conditioned when the guard is on, pages read again, one CAS)
+  snap --> snap: DeleteSnapshotWithIntent (adoption chunk-conditioned when the guard is on, pages read again, one CAS)
   clean --> clean: AdvanceList (effects then cursor CAS)
-  clean --> clean: roots, segments, chunk shards and unreached list pages (chunk-conditioned mark, conditional removal)
+  clean --> clean: roots, segments, chunk shards and unreached list pages (mark chunk-conditioned when the guard is on, conditional removal)
   idle --> deleting: MarkDeleting (no holder, no dependents)
   deleting --> deleted: MarkDeleted (after release and pool)
 ```
