@@ -131,6 +131,11 @@ func (e *HandshakeEvidence) record(ctx context.Context, err error) error {
 			fact = info.late.Load()
 		}
 	}
+	// A completed caller owns the RPC result before a later reader alert.
+	// Definite server answers were preserved above.
+	if context.Cause(ctx) != nil {
+		return RecordContext(ctx, phase, err)
+	}
 	if fact != nil && (fact.kind == Certificate || fact.kind == Trust || fact.kind == Name || fact.kind == Credential) {
 		return &failure{phase: phase, kind: fact.kind, cause: err}
 	}

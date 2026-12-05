@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
@@ -119,5 +120,44 @@ func TestReviewPickerCannotReplaceCustomCallerDeadline(t *testing.T) {
 	p, check := PolicyOf(err)
 	if check != nil || p.Code != "deadline_exceeded" || !errors.Is(err, custom) {
 		t.Fatalf("caller deadline lost: %+v %v %v", p, check, err)
+	}
+}
+
+// The selected connection can report an alert after the RPC's caller has
+// already won. Exercise both interceptors in their production order.
+func TestReviewSelectedTLSCannotReplaceCallerCompletion(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cancel", true: "custom-deadline"}[deadline], func(t *testing.T) {
+			custom := errors.New("caller chose this deadline")
+			ctx, cancel := context.WithCancel(context.Background())
+			if deadline {
+				cancel()
+				ctx, cancel = context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), custom)
+			} else {
+				cancel()
+			}
+			defer cancel()
+			e := &rpcEvidence{}
+			e.writeStarted.Store(true)
+			info := &connectionTLSInfo{}
+			info.late.Store(&observedTLSFailure{kind: Certificate})
+			e.tls.Store(info)
+			ctx = context.WithValue(ctx, rpcEvidenceKey{}, e)
+			code := codes.Canceled
+			wantCause := error(context.Canceled)
+			if deadline {
+				code = codes.DeadlineExceeded
+				wantCause = custom
+			}
+			inner := (&HandshakeEvidence{}).UnaryInterceptor(ctx, "/control", nil, nil, nil,
+				func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+					return status.Error(code, "caller completed selected RPC")
+				})
+			got := e.record(ctx, inner)
+			p, check := PolicyOf(got)
+			if check != nil || p.Code != "outcome_unknown" || p.Retry != Recover || !errors.Is(got, wantCause) {
+				t.Fatalf("selected TLS replaced caller: policy=%+v check=%v error=%v", p, check, got)
+			}
+		})
 	}
 }

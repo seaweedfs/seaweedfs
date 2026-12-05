@@ -70,6 +70,12 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 	if handle.Scheme != origin.Scheme || handle.Host != origin.Host || handle.User != nil {
 		return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation handle changed origin", false)
 	}
+	// A failed handle read says nothing definite about the admitted POST.
+	// Keep its identity and recovery contract even for a definite GET refusal.
+	unobserved := func(err error) int {
+		err = fmt.Errorf("snapshot operation %s status at %s: %w", a.Answer.ID, handle.String(), err)
+		return chunkResult("snapshot", nil, answer.Rekind(answer.Record(answer.PossiblyAdmitted, err), answer.Connection), stdout, stderr)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	for {
@@ -94,10 +100,10 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			return chunkExitFailed
 		}
 		if err != nil {
-			return chunkResult("snapshot", nil, err, stdout, stderr)
+			return unobserved(err)
 		}
 		if current.ID != a.Answer.ID {
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation status changed identity", false)
+			return unobserved(fmt.Errorf("operation status changed identity"))
 		}
 		switch current.State {
 		case "succeeded":
@@ -118,7 +124,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, "no_progress", "snapshot stalled; repeat with --request-id "+a.Answer.ID, true)
 		case "accepted", "running":
 		default:
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "unknown operation state", false)
+			return unobserved(fmt.Errorf("unknown operation state"))
 		}
 		timer := time.NewTimer(100 * time.Millisecond)
 		select {
