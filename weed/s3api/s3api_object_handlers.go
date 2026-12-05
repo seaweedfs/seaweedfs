@@ -303,7 +303,8 @@ func streamCanceled(ctx context.Context, err error) bool {
 // shared lookup canceled by another request both cancel it while the client is
 // still connected, and returning silently would send that client an empty 200.
 // A client that has gone away never sees the write; it is answered
-// ClientDisconnected so that an aborted download does not count as a 5xx.
+// ClientDisconnected so that an aborted download does not count as a 5xx. A
+// KMS refusal to decrypt gets its KMS error, as PUT and CopyObject answer it.
 func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
@@ -317,7 +318,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 		s3err.WriteErrorResponse(w, r, s3err.ErrClientDisconnected)
 		return
 	}
-	s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	s3err.WriteErrorResponse(w, r, MapKMSErrorToS3Error(err))
 }
 
 // logCanceledStream logs a canceled stream at V(3) when the request context is
@@ -694,7 +695,7 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	}
 	if err != nil {
 		glog.Errorf("decryptDirectoryContent: %v", err)
-		return nil, s3err.ErrInternalError
+		return nil, MapKMSErrorToS3Error(err)
 	}
 	content, readErr := io.ReadAll(reader)
 	if readErr != nil {
