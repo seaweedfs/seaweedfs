@@ -68,8 +68,8 @@ func TestGetReplicaStoreAnswersFromTheMastersCreationFact(t *testing.T) {
 	}
 	for _, bad := range []string{"zz", "00000000000000000000000000000000"} {
 		seed(&attestedStores{Stores: map[string]string{"r1": bad}})
-		if r, err := ask("vol"); status.Code(err) != codes.Unavailable {
-			t.Fatalf("an invalid recorded id %q: %+v %v, want Unavailable (never creating)", bad, r, err)
+		if r, err := ask("vol"); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("an invalid recorded id %q: %+v %v, want FailedPrecondition (an answer, never creating)", bad, r, err)
 		}
 	}
 }
