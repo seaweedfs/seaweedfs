@@ -11,6 +11,8 @@ import (
 // any dial. The same provenance is used by RPC and HTTP client constructors.
 func CertificatePool(raw []byte, now time.Time) (*x509.CertPool, error) {
 	count := 0
+	current := 0
+	var dateErr error
 	for rest := raw; len(rest) > 0; {
 		block, remaining := pem.Decode(rest)
 		if block == nil {
@@ -25,13 +27,24 @@ func CertificatePool(raw []byte, now time.Time) (*x509.CertPool, error) {
 			return nil, LocalCredential(err)
 		}
 		if err := ValidateCertificate(cert, now); err != nil {
-			return nil, err
+			if dateErr == nil {
+				dateErr = err
+			}
+		} else {
+			current++
 		}
 		count++
 	}
 	pool := x509.NewCertPool()
 	if count == 0 || !pool.AppendCertsFromPEM(raw) {
 		return nil, LocalCredential(fmt.Errorf("CA bundle holds no valid PEM certificate"))
+	}
+	// Roots are alternatives during rotation, not one certificate chain.
+	// An unused stale root does not invalidate a current one. TLS still
+	// verifies the dates of the chain it actually selects. Preserve the
+	// local configuration refusal when the bundle has no current entry.
+	if current == 0 {
+		return nil, dateErr
 	}
 	return pool, nil
 }

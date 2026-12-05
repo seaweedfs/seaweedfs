@@ -17,11 +17,44 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/auth/authtest"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
+
+func TestMasterLinkCARotationRejectsAllInvalidRootsLocally(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	good := authtest.NewCA(t, "own-certificate")
+	cert, key := good.Issue(t, "operator", now.Add(time.Hour)).WriteFiles(t, dir, "own")
+	expired, _, _ := datedRotationRoot(t, dir, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	future, _, _ := datedRotationRoot(t, dir, now.Add(time.Hour), now.Add(2*time.Hour))
+	path := filepath.Join(dir, "all-invalid.pem")
+	if err := os.WriteFile(path, append(expired, future...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := link.TLSFiles{Cert: cert, Key: key, CA: path}
+	for _, row := range []struct {
+		name  string
+		build func() error
+	}{
+		{"client", func() error { _, err := link.ClientCredentials(files, ""); return err }},
+		{"server", func() error { _, err := link.ServerCredentials(files); return err }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := row.build()
+			if err == nil {
+				t.Fatal("all-invalid bundle accepted locally")
+			}
+			policy, check := answer.PolicyOf(err)
+			if check != nil || policy.Exit != 78 || policy.Retryable || policy.Retry != answer.Never {
+				t.Fatalf("all-invalid bundle policy=%+v check=%v err=%v", policy, check, err)
+			}
+		})
+	}
+}
 
 // A CA bundle is a set of alternatives. An unused old/future root must not
 // prevent startup or a valid mTLS call; selecting that root must still fail.
