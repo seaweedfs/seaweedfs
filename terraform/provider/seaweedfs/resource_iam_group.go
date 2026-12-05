@@ -331,11 +331,6 @@ func (r *iamGroupMembershipResource) reconcile(ctx context.Context, groupName st
 	currentSet := make(map[string]struct{}, len(group.Users))
 	for _, user := range group.Users {
 		currentSet[user.Name] = struct{}{}
-		if _, ok := desiredSet[user.Name]; !ok {
-			if err := r.client.RemoveUserFromGroup(ctx, groupName, user.Name); err != nil && !isNoSuchEntityError(err) {
-				return err
-			}
-		}
 	}
 	sort.Strings(desired)
 	for _, user := range desired {
@@ -343,6 +338,14 @@ func (r *iamGroupMembershipResource) reconcile(ctx context.Context, groupName st
 			continue
 		}
 		if err := r.client.AddUserToGroup(ctx, groupName, user); err != nil {
+			return err
+		}
+	}
+	for _, user := range group.Users {
+		if _, ok := desiredSet[user.Name]; ok {
+			continue
+		}
+		if err := r.client.RemoveUserFromGroup(ctx, groupName, user.Name); err != nil && !isNoSuchEntityError(err) {
 			return err
 		}
 	}
