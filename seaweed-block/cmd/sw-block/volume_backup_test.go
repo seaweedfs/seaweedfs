@@ -590,6 +590,9 @@ func TestVolumeBackupInterruptedResumesWithTheSameCommand(t *testing.T) {
 			}
 			code, _, errs := runBackup(env, "vol-a", "--name", "nightly")
 			wantCode := 1
+			if c == "lost" || c == "unknown" {
+				wantCode = 3
+			}
 			if c == "refuse" {
 				wantCode = 2
 			}
@@ -617,7 +620,7 @@ func TestVolumeBackupIncompleteAnswerIsUnknown(t *testing.T) {
 			sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
 			sh.setMode("missing-" + f)
 			code, out, errs := runBackup(env, "vol-a", "--name", "n1")
-			if code != 1 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(out, "head generation") {
+			if code != 3 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(out, "head generation") {
 				t.Fatalf("missing %s: %d %s %s", f, code, out, errs)
 			}
 			sh.setMode("")
@@ -720,7 +723,11 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 				}
 				m.failNext = r.fail
 				code, _, errs := runRestore(env, restoreArgs(h)...)
-				if code != 1 || !strings.Contains(errs, "to finish, run the same command: sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r") ||
+				wantExit := 1
+				if r.step == "restore" || r.step == "place" || r.fail != "" {
+					wantExit = 3
+				}
+				if code != wantExit || !strings.Contains(errs, "to finish, run the same command: sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r") ||
 					!strings.Contains(errs, "to undo it: "+abortCmd) {
 					t.Fatalf("interrupted restore: %d\n%s", code, errs)
 				}
@@ -786,7 +793,7 @@ func TestVolumeRestoreCrashTableBothWays(t *testing.T) {
 				// After an abort the name is never created again: the master
 				// refuses the deleting target, and the catalog's tombstone
 				// refuses a target that never had HEAD (FailedPrecondition).
-				if code, _, errs := runRestore(env, restoreArgs(h)...); code != 2 || !strings.Contains(errs, "not_admitted") || !strings.Contains(errs, "restore target:") {
+				if code, _, errs := runRestore(env, restoreArgs(h)...); code != 1 || !strings.Contains(errs, "not_admitted") || !strings.Contains(errs, "restore target:") {
 					t.Fatalf("restore after abort: %d %s", code, errs)
 				}
 			})
@@ -822,7 +829,11 @@ func TestVolumeRestoreRefusals(t *testing.T) {
 		{"no snapshot flag", []string{"vol-a", "--as", "vol-r"}, "--snapshot is required"},
 		{"unknown source", append([]string{"vol-z"}, restoreArgs(h)[1:]...), "was vol-z started"},
 	} {
-		if code, _, errs := runRestore(env, c.args...); code != 2 || !strings.Contains(errs, c.want) {
+		wantExit := 2
+		if c.name == "missing snapshot" {
+			wantExit = 1
+		}
+		if code, _, errs := runRestore(env, c.args...); code != wantExit || !strings.Contains(errs, c.want) {
 			t.Errorf("%s: %d %s", c.name, code, errs)
 		}
 	}
@@ -831,11 +842,11 @@ func TestVolumeRestoreRefusals(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(env.EtcDir, "vol-a.env")); err != nil || os.WriteFile(sourceT, raw, 0o640) != nil {
 		t.Fatal(err)
 	}
-	if code, _, errs := runRestore(env, append([]string{"vol-t"}, restoreArgs(h)[1:]...)...); code != 2 || !strings.Contains(errs, "restore_source_not_own") {
+	if code, _, errs := runRestore(env, append([]string{"vol-t"}, restoreArgs(h)[1:]...)...); code != 1 || !strings.Contains(errs, "restore_source_not_own") {
 		t.Errorf("restore target as source: %d %s", code, errs)
 	}
 	m.vols["vol-r"] = &restoreRec{source: "vol-a", snap: "s1", req: "another", ready: true}
-	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 2 || !strings.Contains(errs, "target_exists") {
+	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 1 || !strings.Contains(errs, "target_exists") {
 		t.Errorf("target of another request: %d %s", code, errs)
 	}
 	delete(m.vols, "vol-r")
@@ -853,7 +864,7 @@ func TestVolumeRestoreRefusals(t *testing.T) {
 func TestVolumeRestoreRefusedPlacementNamesTheAbort(t *testing.T) {
 	h, env, m, _ := restoreSetup(t)
 	m.failNext = "bind-refuse"
-	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 2 || !strings.Contains(errs, "to undo it: "+abortCmd) {
+	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 1 || !strings.Contains(errs, "to undo it: "+abortCmd) {
 		t.Fatalf("refused placement: %d %s", code, errs)
 	}
 	if h.called("enable") != 0 {
@@ -994,7 +1005,7 @@ func TestVolumeRestorePublicationDuringThePlacement(t *testing.T) {
 	h3, env3, m3, _ := restoreSetup(t)
 	m3.failNext = "publish-race-reread-fails"
 	code, _, errs = runRestore(env3, restoreArgs(h3)...)
-	if code != 1 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(errs, "not placed") || !strings.Contains(errs, "to finish, run the same command") {
+	if code != 3 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(errs, "not placed") || !strings.Contains(errs, "to finish, run the same command") {
 		t.Fatalf("failed re-read: %d %s", code, errs)
 	}
 	if code, _, errs := runRestore(env3, restoreArgs(h3)...); code != 0 {
@@ -1066,7 +1077,7 @@ func TestVolumeRestoreRefusesAMalformedLayoutAnswer(t *testing.T) {
 	h, env, m, _ := restoreSetup(t)
 	m.failNext = "create-badlayout"
 	code, _, errs := runRestore(env, restoreArgs(h)...)
-	if code != 1 || !strings.Contains(errs, "no valid layout id") || !strings.Contains(errs, "to undo it: "+abortCmd) {
+	if code != 3 || !strings.Contains(errs, "no valid layout id") || !strings.Contains(errs, "to undo it: "+abortCmd) {
 		t.Fatalf("malformed layout answer: %d %s", code, errs)
 	}
 	if m.binds != 0 || h.called("enable") != 0 {

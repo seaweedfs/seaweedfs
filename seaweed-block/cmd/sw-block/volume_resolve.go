@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // runOpsVolume exposes the same master name binding used by ops chunk.
@@ -38,15 +37,11 @@ func runOpsVolume(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	id, err := resolveVolumeID(ctx, *master, fs.Arg(0))
 	if err != nil {
-		fmt.Fprintf(stderr, "sw-block ops volume resolve: %v\n", err)
-		// Match blockvolume: an unavailable or unknown master answer is retryable;
-		// a definite refusal or invalid local configuration needs correction.
-		if s, ok := status.FromError(err); ok {
-			switch s.Code() {
-			case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal:
-				return 75
-			}
+		if policy, check := answer.PolicyOf(answer.EnsureEvidence(answer.PossiblyAdmitted, err), answer.VolumeResolve); check == nil {
+			fmt.Fprintf(stderr, "sw-block ops volume resolve: %v; %s\n", err, policy.Cure)
+			return policy.Exit
 		}
+		fmt.Fprintf(stderr, "sw-block ops volume resolve: %v\n", err)
 		return 78
 	}
 	fmt.Fprintln(stdout, id.String())

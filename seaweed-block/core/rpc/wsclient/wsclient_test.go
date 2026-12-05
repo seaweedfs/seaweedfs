@@ -237,7 +237,7 @@ func TestForceMovePreservesRemoteCodesThroughOperatorTextAndWrapping(t *testing.
 		{codes.Unauthenticated, "no certificate", OutcomeNotAuthorized, "not authorized by blockmaster"},
 		{codes.PermissionDenied, "role denied", OutcomeNotAuthorized, "not authorized by blockmaster"},
 		{codes.DataLoss, "range unreadable", OutcomeReadoutUnproven, "range unreadable"},
-		{codes.Unavailable, "error reading server preface", OutcomeNotAuthorized, "requires mutual TLS"},
+		{codes.Unavailable, "error reading server preface", OutcomeUnknown, "replay key"},
 	} {
 		t.Run(tc.code.String(), func(t *testing.T) {
 			f := &fakeRPC{status: &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: "vol", ReplicaId: "r1", Epoch: 3}}, moveErr: status.Error(tc.code, tc.message)}

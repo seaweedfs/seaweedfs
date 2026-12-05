@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -202,8 +203,8 @@ func TestOpsFailoverRequiresAClientIdentity(t *testing.T) {
 			if len(f.calls) != c.calls {
 				t.Fatalf("calls=%d; want %d (rc=%d stderr %q)", len(f.calls), c.calls, rc, errb.String())
 			}
-			if c.calls == 0 && rc != 2 {
-				t.Fatalf("rc=%d; want 2", rc)
+			if c.calls == 0 && rc != 78 {
+				t.Fatalf("rc=%d; want 78", rc)
 			}
 			if c.calls == 1 && rc != 0 {
 				t.Fatalf("rc=%d stderr %q; want 0", rc, errb.String())
@@ -286,5 +287,29 @@ func TestAlphaFailbackExecutorRendersTheSelectedImage(t *testing.T) {
 	r := string(b)
 	if !strings.Contains(r, "image: "+image) || !strings.Contains(r, "imagePullPolicy: IfNotPresent") || strings.Contains(r, "sw-block:local") || strings.Contains(r, "imagePullPolicy: Never") {
 		t.Fatalf("rendered executor does not run the selected image: %s", r)
+	}
+}
+
+func TestOpsFailoverUsesSharedDefiniteExitProjection(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		err  error
+		exit int
+	}{
+		{"certificate", status.Error(codes.Unauthenticated, "certificate rejected"), 5},
+		{"role", status.Error(codes.PermissionDenied, "admin required"), 5},
+		{"integrity", status.Error(codes.DataLoss, "line readout unproven"), 4},
+		{"arguments", status.Error(codes.InvalidArgument, "invalid target"), 2},
+		{"precondition", status.Error(codes.FailedPrecondition, "target not ready"), 1},
+		{"unknown", status.Error(codes.Unavailable, "answer lost"), 3},
+		{"unsent", answer.Record(answer.Unsent, status.Error(codes.Unavailable, "connection unavailable")), 3},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withFailoverRuntime(t, &fakeFailoverRuntime{err: row.err})
+			var out, diag bytes.Buffer
+			if exit := run(failoverArgs(), &out, &diag); exit != row.exit {
+				t.Fatalf("exit=%d want=%d out=%s diag=%s", exit, row.exit, out.String(), diag.String())
+			}
+		})
 	}
 }

@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"net"
@@ -12,13 +15,47 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
+func TestChunkCensusPreflightPreservesOpaqueContextCause(t *testing.T) {
+	previous := checkSingleFiler
+	t.Cleanup(func() { checkSingleFiler = previous })
+	calls := 0
+	checkSingleFiler = func(context.Context, chunkstore.Filer) error { calls++; return nil }
+	for _, deadline := range []bool{false, true} {
+		t.Run(fmt.Sprint("deadline=", deadline), func(t *testing.T) {
+			cause := errors.New("opaque caller reason")
+			var ctx context.Context
+			if deadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), cause)
+				defer cancel()
+			} else {
+				var cancel context.CancelCauseFunc
+				ctx, cancel = context.WithCancelCause(context.Background())
+				cancel(cause)
+			}
+			var out, diag bytes.Buffer
+			exit := refuseUnlessSingleFilerWithin(ctx, "verify", nil, time.Second, &out, &diag)
+			got := chunkErrorOut(t, out.String())
+			code := "canceled"
+			if deadline {
+				code = "deadline_exceeded"
+			}
+			if exit != 1 || got.Code != code || got.Retryable != deadline {
+				t.Fatalf("exit=%d answer=%+v", exit, got)
+			}
+			if calls != 0 {
+				t.Fatalf("census calls=%d want zero", calls)
+			}
+		})
+	}
+}
+
 // A real gRPC call canceled by its caller keeps a cancellation answer.
 func TestChunkCallerCancelIsNotTransport(t *testing.T) {
-	conn, err := grpc.NewClient("127.0.0.1:1", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := link.Dial("127.0.0.1:1")
 	if err != nil {
 		t.Fatal(err)
 	}

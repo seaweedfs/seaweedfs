@@ -21,6 +21,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // The whole-job volume commands: each runs on the volume's host, prints
@@ -386,7 +387,7 @@ func getJSON(ctx context.Context, env verbEnv, url string, into any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := env.HTTP.Do(req)
+	resp, err := answer.DoHTTP(env.HTTP, req, answer.Unsent)
 	if err != nil {
 		return err
 	}
@@ -633,8 +634,16 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		payload["deadlineNs"] = deadline.UnixNano()
 	}
 	body, _ := json.Marshal(payload)
-	unknown := func(why string) (cutAnswer, error) {
-		return cutAnswer{}, fmt.Errorf("the cut's outcome is unknown (%s): it may have published", why)
+	unknown := func(why string, causes ...error) (cutAnswer, error) {
+		cause := error(errors.New(why))
+		if len(causes) == 1 {
+			cause = fmt.Errorf("%s: %w", why, causes[0])
+		}
+		policy, detail := operatorAnswer(cause, answer.VolumeStop)
+		if policy.Retry == answer.Recover {
+			detail = fmt.Errorf("%w: it may have published", detail)
+		}
+		return cutAnswer{}, detail
 	}
 	client := *env.HTTP
 	client.Timeout = timeout + slack
@@ -662,11 +671,15 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		if method == http.MethodPost {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client.Do(req)
+		phase := answer.Unsent
+		if id != "" {
+			phase = answer.PossiblyAdmitted
+		}
+		resp, err := answer.DoHTTP(&client, req, phase)
 		if err != nil {
 			cancel()
 			if id == "" {
-				return unknown(err.Error())
+				return unknown("cut admission answer not received", err)
 			}
 			time.Sleep(min(env.Poll, time.Until(until)))
 			continue
@@ -675,7 +688,7 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		resp.Body.Close()
 		cancel()
 		if err != nil {
-			return unknown("answer unreadable: " + err.Error())
+			return unknown("cut answer unreadable", err)
 		}
 		// Every answer speaks this CLI's integer cut API version (this
 		// CLI's or the one before). Only the first answer may lack it, as a

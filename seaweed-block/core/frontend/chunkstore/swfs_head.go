@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"net/http"
 	"strings"
 )
@@ -55,14 +56,14 @@ func (c *SWFS) headFromAll(ctx context.Context, urls []string, fid string) (uint
 		if err != nil {
 			return 0, false, err
 		}
-		resp, err := c.http.Do(req)
+		resp, err := answer.DoHTTP(c.http, req, answer.Unsent)
 		if err == nil {
 			closeErr := resp.Body.Close()
 			switch {
 			case closeErr != nil:
 				err = closeErr
 			case resp.StatusCode != http.StatusOK:
-				err = &blobStatusError{code: resp.StatusCode, host: host}
+				err = answer.HTTPStatusFailure(resp.StatusCode, &blobStatusError{code: resp.StatusCode, host: host})
 			case resp.ContentLength < 0:
 				err = errors.New("chunkstore: needle HEAD has no size")
 			default:

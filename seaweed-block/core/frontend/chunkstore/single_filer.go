@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
@@ -299,7 +300,7 @@ func singleFilerContextError(ctx context.Context, err error) error {
 	}
 	cause := context.Cause(ctx)
 	if errors.Is(cause, ErrSingleFilerWindowExpired) {
-		return fmt.Errorf("%w: %w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), cause, err)
+		return answer.Rekind(fmt.Errorf("%w: %w: %w", status.Error(codes.Unavailable, "filer transport unavailable"), cause, err), answer.Connection)
 	}
-	return fmt.Errorf("%w: %w: %v", done, cause, err)
+	return fmt.Errorf("%w: %w: %w", done, cause, err)
 }

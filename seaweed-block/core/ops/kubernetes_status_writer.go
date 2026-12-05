@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"net/url"
@@ -37,20 +37,24 @@ type KubernetesStatusClient struct {
 func NewInClusterKubernetesStatusClient() (*KubernetesStatusClient, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	return newKubernetesStatusClient(host, port, serviceAccountTokenPath, serviceAccountCAPath)
+}
+
+func newKubernetesStatusClient(host, port, tokenPath, caPath string) (*KubernetesStatusClient, error) {
 	if host == "" || port == "" {
-		return nil, fmt.Errorf("KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are required for non-dry-run operator status")
+		return nil, answer.Present(answer.LocalConfiguration(fmt.Errorf("KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are required for non-dry-run operator status")), answer.Ops)
 	}
-	token, err := os.ReadFile(serviceAccountTokenPath)
+	token, err := os.ReadFile(tokenPath)
 	if err != nil {
-		return nil, fmt.Errorf("read service account token: %w", err)
+		return nil, answer.Present(answer.LocalCredential(fmt.Errorf("read service account token: %w", err)), answer.Ops)
 	}
-	ca, err := os.ReadFile(serviceAccountCAPath)
+	ca, err := os.ReadFile(caPath)
 	if err != nil {
-		return nil, fmt.Errorf("read service account CA: %w", err)
+		return nil, answer.Present(answer.LocalCredential(fmt.Errorf("read service account CA: %w", err)), answer.Ops)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
-		return nil, fmt.Errorf("service account CA bundle is empty or invalid")
+	pool, err := answer.CertificatePool(ca, time.Now())
+	if err != nil {
+		return nil, answer.Present(fmt.Errorf("service account CA bundle is empty or invalid: %w", err), answer.Ops)
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{RootCAs: pool}
@@ -105,14 +109,14 @@ func (c *KubernetesStatusClient) ListSwBlockVolumes(ctx context.Context, namespa
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("list %s failed: http %d %s", SwBlockVolumePlural, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("list %s failed: http %d %s", SwBlockVolumePlural, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 	}
 	var list kubernetesSwBlockVolumeList
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
@@ -156,14 +160,14 @@ func (c *KubernetesStatusClient) ListSwBlockReplicaEligibilities(ctx context.Con
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("list %s failed: http %d %s", SwBlockReplicaEligibilityPlural, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("list %s failed: http %d %s", SwBlockReplicaEligibilityPlural, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 	}
 	var list kubernetesSwBlockReplicaEligibilityList
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
@@ -205,14 +209,14 @@ func (c *KubernetesStatusClient) ListSwBlockReplicaRebuilds(ctx context.Context,
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("list %s failed: http %d %s", SwBlockReplicaRebuildPlural, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("list %s failed: http %d %s", SwBlockReplicaRebuildPlural, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 	}
 	var list kubernetesSwBlockReplicaRebuildList
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
@@ -254,14 +258,14 @@ func (c *KubernetesStatusClient) ListSwBlockFrontendPublications(ctx context.Con
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("list %s failed: http %d %s", SwBlockFrontendPublicationPlural, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("list %s failed: http %d %s", SwBlockFrontendPublicationPlural, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 	}
 	var list kubernetesSwBlockFrontendPublicationList
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
@@ -303,14 +307,14 @@ func (c *KubernetesStatusClient) ListSwBlockReplicaFailbacks(ctx context.Context
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("list %s failed: http %d %s", SwBlockReplicaFailbackPlural, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("list %s failed: http %d %s", SwBlockReplicaFailbackPlural, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 	}
 	var list kubernetesSwBlockReplicaFailbackList
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
@@ -365,7 +369,7 @@ func (c *KubernetesStatusClient) CreateSwBlockReplicaRebuild(ctx context.Context
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -374,7 +378,7 @@ func (c *KubernetesStatusClient) CreateSwBlockReplicaRebuild(ctx context.Context
 		return nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("create %s/%s failed: http %d %s", SwBlockReplicaRebuildPlural, obj.Ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("create %s/%s failed: http %d %s", SwBlockReplicaRebuildPlural, obj.Ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) CreateSwBlockFrontendPublication(ctx context.Context, namespace string, obj SwBlockFrontendPublicationObject) error {
@@ -406,7 +410,7 @@ func (c *KubernetesStatusClient) CreateSwBlockFrontendPublication(ctx context.Co
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -415,7 +419,7 @@ func (c *KubernetesStatusClient) CreateSwBlockFrontendPublication(ctx context.Co
 		return nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("create %s/%s failed: http %d %s", SwBlockFrontendPublicationPlural, obj.Ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("create %s/%s failed: http %d %s", SwBlockFrontendPublicationPlural, obj.Ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) CreateSwBlockReplicaFailback(ctx context.Context, namespace string, obj SwBlockReplicaFailbackObject) error {
@@ -447,7 +451,7 @@ func (c *KubernetesStatusClient) CreateSwBlockReplicaFailback(ctx context.Contex
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -456,7 +460,7 @@ func (c *KubernetesStatusClient) CreateSwBlockReplicaFailback(ctx context.Contex
 		return nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("create %s/%s failed: http %d %s", SwBlockReplicaFailbackPlural, obj.Ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("create %s/%s failed: http %d %s", SwBlockReplicaFailbackPlural, obj.Ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) PatchSwBlockVolumeFinalizers(ctx context.Context, ref OperatorObjectRef, finalizers []string) error {
@@ -480,7 +484,7 @@ func (c *KubernetesStatusClient) PatchSwBlockVolumeFinalizers(ctx context.Contex
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -489,7 +493,7 @@ func (c *KubernetesStatusClient) PatchSwBlockVolumeFinalizers(ctx context.Contex
 		return nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("patch %s/%s finalizers failed: http %d %s", SwBlockVolumePlural, ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("patch %s/%s finalizers failed: http %d %s", SwBlockVolumePlural, ref.Name, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) patchStatus(ctx context.Context, namespace, resource, name string, status any) error {
@@ -513,7 +517,7 @@ func (c *KubernetesStatusClient) patchStatus(ctx context.Context, namespace, res
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -522,7 +526,7 @@ func (c *KubernetesStatusClient) patchStatus(ctx context.Context, namespace, res
 		return nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("patch %s/%s status failed: http %d %s", resource, name, resp.StatusCode, strings.TrimSpace(string(raw)))
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("patch %s/%s status failed: http %d %s", resource, name, resp.StatusCode, strings.TrimSpace(string(raw)))), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) EmitEvent(ctx context.Context, event OperatorKubernetesEvent) error {
@@ -564,7 +568,7 @@ func (c *KubernetesStatusClient) EmitEvent(ctx context.Context, event OperatorKu
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -576,7 +580,7 @@ func (c *KubernetesStatusClient) EmitEvent(ctx context.Context, event OperatorKu
 		return nil
 	}
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("create event %s failed: http %d %s", event.Reason, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("create event %s failed: http %d %s", event.Reason, resp.StatusCode, strings.TrimSpace(string(rawResp)))), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) statusURL(namespace, resource, name string) string {

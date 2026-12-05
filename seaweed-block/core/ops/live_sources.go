@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -96,10 +97,11 @@ func NewLiveVolumeStatusReportCollector(cfg LiveVolumeStatusConfig) VolumeStatus
 func queryLiveMasterStatus(ctx context.Context, masterAddr, volumeID string) (*control.StatusResponse, error) {
 	conn, err := link.DialMasterFromEnv(masterAddr)
 	if err != nil {
-		return nil, fmt.Errorf("dial master: %w", err)
+		return nil, answer.Present(fmt.Errorf("dial master: %w", err), answer.Ops)
 	}
 	defer conn.Close()
-	return control.NewEvidenceServiceClient(conn).QueryVolumeStatus(ctx, &control.StatusRequest{VolumeId: volumeID})
+	reply, err := control.NewEvidenceServiceClient(conn).QueryVolumeStatus(ctx, &control.StatusRequest{VolumeId: volumeID})
+	return reply, answer.Present(err, answer.Ops)
 }
 
 func getStatusJSON(ctx context.Context, client *http.Client, base, path, volumeID string, out any, allowNotFound bool) error {
@@ -111,7 +113,7 @@ func getStatusJSON(ctx context.Context, client *http.Client, base, path, volumeI
 	if err != nil {
 		return err
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -120,7 +122,7 @@ func getStatusJSON(ctx context.Context, client *http.Client, base, path, volumeI
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: %s", endpoint, resp.Status)
+		return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("GET %s: %s", endpoint, resp.Status)), answer.Ops)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

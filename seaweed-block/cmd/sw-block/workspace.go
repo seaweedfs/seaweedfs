@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
@@ -67,12 +68,12 @@ lost-range prints the stored lost ranges of the volume's issued forced moves, in
 issue order (all of them, or the one of --request-id). It never prints "no loss"
 for a forced move whose record is missing or fails its checks.
 
-exit: 0 done; 1 refused by the master (nothing moved); 2 refused locally (usage
-or confirmation; nothing sent); 3 outcome unknown: rerun with the SAME
---request-id; 4 the move is issued but its lost range is not proven (or a
-stored range is unreadable); 5 not authorized by blockmaster (no client
-certificate where it requires mutual TLS, or a certificate or role its role
-file does not admit; set SW_BLOCK_TLS_CERT, SW_BLOCK_TLS_KEY, SW_BLOCK_TLS_CA).
+exit: 0 done; 1 definite refusal or caller cancellation/deadline before send;
+2 local usage/confirmation or server argument refusal; 3 outcome unknown:
+rerun with the SAME --request-id; 4 unproven lost-range readout; 5 certificate
+or role rejection; 75 proven unsent remote failure; 78 local credential or
+configuration error. Set SW_BLOCK_TLS_CERT, SW_BLOCK_TLS_KEY and SW_BLOCK_TLS_CA
+for a master that requires mutual TLS.
 `
 
 // workspaceDial is swapped by tests.
@@ -105,20 +106,16 @@ func runOpsWorkspace(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func workspaceExit(o wsclient.Outcome) int {
-	switch o {
-	case wsclient.OutcomeOK:
+// Render the shared projection without a second outcome-to-exit table.
+func workspaceErrorExit(err error) int {
+	if err == nil {
 		return wsExitOK
-	case wsclient.OutcomeRefusedLocally:
-		return wsExitRefusedLocally
-	case wsclient.OutcomeRefused:
-		return wsExitRefused
-	case wsclient.OutcomeReadoutUnproven:
-		return wsExitReadoutUnproven
-	case wsclient.OutcomeNotAuthorized:
-		return wsExitNotAuthorized
 	}
-	return wsExitUnknown
+	if code, ok := wsclient.ExitOf(err); ok {
+		return code
+	}
+	policy, _ := operatorAnswer(err, answer.Workspace)
+	return policy.Exit
 }
 
 // workspaceForceMoveAnswer is output only; admission and exit policy stay in
@@ -199,7 +196,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: refused locally, nothing sent: master address: %v\n", workspaceForceMoveName, err)
-		return wsExitRefusedLocally
+		return workspaceErrorExit(err)
 	}
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -240,13 +237,16 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "%s: admissible at %s, master clock (the lease horizon plus clock skew); wait, there is no bypass\n", workspaceForceMoveName, wsclient.FormatTime(at.UnixNano()))
 		}
 		return wsExitRefused
+	case wsclient.OutcomeUnsent:
+		fmt.Fprintf(stderr, "%s: nothing sent: %v\n", workspaceForceMoveName, err)
+		return workspaceErrorExit(err)
 	case wsclient.OutcomeUnknown:
 		fmt.Fprintf(stderr, "%s: %v\n", workspaceForceMoveName, err)
 		fmt.Fprintf(stderr, "%s: outcome unknown: rerun with the SAME --request-id %s\n", workspaceForceMoveName, m.RequestID)
 		return wsExitUnknown
 	default:
 		fmt.Fprintf(stderr, "%s: %v\n", workspaceForceMoveName, err)
-		return workspaceExit(o)
+		return workspaceErrorExit(err)
 	}
 }
 
@@ -287,7 +287,7 @@ func workspacePreview(ctx context.Context, c *wsclient.Client, m wsclient.Forced
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
 			fmt.Fprintf(stderr, "%s --dry-run: the preview failed; nothing was written\n", workspaceForceMoveName)
 		}
-		return workspaceExit(wsclient.OutcomeOf(err))
+		return workspaceErrorExit(err)
 	}
 	if answer != nil {
 		answer.Admitted, answer.Code = p.GetAdmitted(), p.GetCode()
@@ -350,7 +350,7 @@ func runWorkspaceLostRange(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: master address: %v\n", workspaceLostRangeName, err)
-		return wsExitRefusedLocally
+		return workspaceErrorExit(err)
 	}
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -361,7 +361,7 @@ func runWorkspaceLostRange(args []string, stdout, stderr io.Writer) int {
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeReadoutUnproven {
 			fmt.Fprintf(stderr, "%s: a forced move's lost range is missing or unreadable: the readout is NOT proven; do not assume no loss\n", workspaceLostRangeName)
 		}
-		return workspaceExit(wsclient.OutcomeOf(err))
+		return workspaceErrorExit(err)
 	}
 	if len(ranges) == 0 {
 		fmt.Fprintf(stdout, "volume %s has no issued forced move\n", volume)

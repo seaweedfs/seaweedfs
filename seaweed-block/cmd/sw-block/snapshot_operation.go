@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"net/url"
@@ -78,7 +79,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			cancel()
 			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
 		}
-		resp, err := chunkHTTPClient.Do(req)
+		resp, err := answer.DoHTTP(chunkHTTPClient, req, answer.PossiblyAdmitted)
 		var current snapshotCLIAnswer
 		if err == nil {
 			err = json.NewDecoder(io.LimitReader(resp.Body, chunkResponseLimit+1)).Decode(&current)
@@ -93,7 +94,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			return chunkExitFailed
 		}
 		if err != nil {
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
+			return chunkResult("snapshot", nil, err, stdout, stderr)
 		}
 		if current.ID != a.Answer.ID {
 			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation status changed identity", false)
