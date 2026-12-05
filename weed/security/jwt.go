@@ -97,8 +97,6 @@ type SeaweedFilerAdminClaims struct {
 	jwt.RegisteredClaims
 }
 
-// GenJwtForFilerAdmin mints a Bearer token for the filer IAM gRPC service.
-// Returns an empty string if the signing key is not configured.
 // filerAdminJwt is the last admin token signed. Its claims hold only an
 // expiry, which jwt truncates to the second, so a token signed in the same
 // second with the same key is the same token.
@@ -110,6 +108,8 @@ type filerAdminJwt struct {
 
 var lastFilerAdminJwt atomic.Pointer[filerAdminJwt]
 
+// GenJwtForFilerAdmin mints a Bearer token for the filer IAM gRPC service.
+// Returns an empty string if the signing key is not configured.
 func GenJwtForFilerAdmin(signingKey SigningKey, expiresAfterSec int) EncodedJwt {
 	if len(signingKey) == 0 {
 		return ""
