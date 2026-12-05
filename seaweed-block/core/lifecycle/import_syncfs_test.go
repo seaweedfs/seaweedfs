@@ -423,7 +423,7 @@ func TestImportBatchSelectChild(t *testing.T) {
 		},
 	})
 	defer durableRecordHooksForTest.Store(nil)
-	if mode := ImportDurabilityMode(dir); strings.HasPrefix(mode, "syncfs") != wantSyncfs {
+	if mode := s.ImportDurabilityMode(); strings.HasPrefix(mode, "syncfs") != wantSyncfs {
 		t.Fatalf("%s reports %q", fs, mode)
 	}
 	if err := s.ImportNodes([]NodeRegistration{{ServerID: "a", Addr: "127.0.0.1:19001"}, {ServerID: "b", Addr: "127.0.0.1:19002"}}); err != nil {
@@ -434,5 +434,44 @@ func TestImportBatchSelectChild(t *testing.T) {
 	}
 	if len(s.ListNodes()) != 2 {
 		t.Fatalf("imported %d nodes", len(s.ListNodes()))
+	}
+}
+
+func TestImportDurabilityModeProbesEachStoreDirectory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestImportDurabilityModeChild$", "-test.timeout=8s")
+	cmd.Env = append(os.Environ(), "IMPORT_MODE_CHILD=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mode control: %v context=%v\n%s", err, ctx.Err(), out)
+	}
+}
+
+func TestImportDurabilityModeChild(t *testing.T) {
+	if os.Getenv("IMPORT_MODE_CHILD") == "" {
+		t.Skip("isolated filesystem hooks")
+	}
+	if !recordKernelSyncfsErrors {
+		t.Skip("kernel does not report writeback errors through syncfs")
+	}
+	root := t.TempDir()
+	nodes, err := OpenNodeInventoryStore(filepath.Join(root, "nodes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	placements, err := OpenPlacementIntentStore(filepath.Join(root, "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	durableRecordHooksForTest.Store(&durableRecordHooks{statfsType: func(dir string, _ uint32) uint32 {
+		if dir == filepath.Join(root, "nodes") {
+			return unix.EXT4_SUPER_MAGIC
+		}
+		return unix.OVERLAYFS_SUPER_MAGIC
+	}})
+	defer durableRecordHooksForTest.Store(nil)
+	nodeMode, placementMode := nodes.ImportDurabilityMode(), placements.ImportDurabilityMode()
+	if !strings.HasPrefix(nodeMode, "syncfs") || strings.HasPrefix(placementMode, "syncfs") {
+		t.Fatalf("nodes on ext4 report %q, placements on overlay report %q", nodeMode, placementMode)
 	}
 }

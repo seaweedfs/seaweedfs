@@ -84,7 +84,8 @@ syncs the directory before publication. A failed `syncfs` is never retried
 within the step: its writeback error may have been consumed. Recovery writes
 fresh temps. Older kernels, other filesystems (overlay, FUSE, NFS: syncfs does
 not reach their backing files) and other platforms retain per-file fsync
-before rename; startup reports the chosen path. The filesystem-wide sync can
+before rename; startup reports the chosen path for the node and placement
+stores, each probed at its own directory. The filesystem-wide sync can
 also wait for unrelated writeback on that filesystem.
 The executable arms a one-second process-exit timer before logging
 and exits immediately after the log returns, rather than waiting for graceful

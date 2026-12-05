@@ -271,6 +271,9 @@ func copyPlacementIntent(in PlacementIntent) PlacementIntent {
 	return out
 }
 
+// ImportDurabilityMode reports the persistence path ImportPlans uses.
+func (s *PlacementIntentStore) ImportDurabilityMode() string { return importDurabilityMode(s.dir) }
+
 // ImportPlans replays one startup placement step and publishes only after
 // the changed files and their shared directory barrier have completed.
 func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {

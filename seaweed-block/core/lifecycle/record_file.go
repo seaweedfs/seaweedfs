@@ -107,9 +107,9 @@ func writeRecordBatchDurably(dir string, records []recordWrite) error {
 	return nil
 }
 
-// ImportDurabilityMode reports the batch persistence path for records under dir.
+// importDurabilityMode reports the batch persistence path for records under dir.
 // Single-record mutations always retain their file and directory fsyncs.
-func ImportDurabilityMode(dir string) string {
+func importDurabilityMode(dir string) string {
 	if recordBatchSyncfsSupported(dir) {
 		return "syncfs (Linux >= 5.8, local filesystem)"
 	}
