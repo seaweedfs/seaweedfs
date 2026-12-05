@@ -113,6 +113,11 @@ func (r *bucketResource) Create(ctx context.Context, req resource.CreateRequest,
 			resp.Diagnostics.AddError("Failed to set bucket tags", err.Error())
 			return
 		}
+	} else if !plan.Tags.IsNull() && !plan.Tags.IsUnknown() {
+		if err := r.client.DeleteBucketTags(ctx, plan.Bucket.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Failed to clear bucket tags", err.Error())
+			return
+		}
 	}
 
 	remoteTags, err := r.client.GetBucketTags(ctx, plan.Bucket.ValueString())
