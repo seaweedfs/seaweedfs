@@ -778,7 +778,7 @@ func (h *S3TablesHandler) mutateCatalogRecord(
 // settings into a conflict.
 func requireTableCreatedAt(extended map[string][]byte, path string, createdAt time.Time) error {
 	var current tableMetadataInternal
-	if json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
+	if EntryType(extended) == EntryTypeView || json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
 		return fmt.Errorf("%w: %s holds another table", ErrConcurrentUpdate, path)
 	}
 	return nil
