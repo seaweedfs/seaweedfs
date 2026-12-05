@@ -25,7 +25,7 @@ import (
 type storeRecordMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	mu   sync.Mutex
-	mode string // "creating", "ended", "older", "unavailable"
+	mode string // "creating", "ended", "older", "unreadable", "unavailable"
 }
 
 func (m *storeRecordMaster) set(mode string) { m.mu.Lock(); m.mode = mode; m.mu.Unlock() }
@@ -42,6 +42,8 @@ func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetRep
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true}, nil
 	case "older":
 		return nil, status.Error(codes.Unimplemented, "unknown method GetReplicaStore")
+	case "unreadable":
+		return nil, status.Error(codes.FailedPrecondition, "the replica's store record is unreadable")
 	}
 	return nil, status.Error(codes.Unavailable, "lifecycle store unavailable")
 }
@@ -101,11 +103,11 @@ func runHolder(t *testing.T, bin, master, root, locks string, until func() bool,
 // before it creates or writes anything. Composed on the real binary: while
 // the volume is creating an empty state directory creates the store; once
 // creation ended, a store other than the recorded one, and a wiped state
-// directory, exit 78 store_lost; an older master (no GetReplicaStore) exits
-// 75 with an empty state directory left empty. A master that gives no reply
-// is waited out inside the process, writing nothing, so a start during an
-// outage does not burn the unit's start limit; once it answers creating, the
-// same process creates its store.
+// directory, exit 78 store_lost; an older master (no GetReplicaStore) and an
+// unreadable record exit 75 with an empty state directory left empty. A
+// master that gives no reply is waited out inside the process, writing
+// nothing, so a start during an outage does not burn the unit's start limit;
+// once it answers creating, the same process creates its store.
 func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the blockvolume binary")
@@ -187,11 +189,13 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 	empty(t)
 
-	m.set("older")
-	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, "master_too_old") {
-		t.Fatalf("older master, empty state: exit %d, want 75 master_too_old\n%s", code, out)
+	for mode, reason := range map[string]string{"older": "master_too_old", "unreadable": "store_record_unreadable"} {
+		m.set(mode)
+		if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, reason) {
+			t.Fatalf("%s master, empty state: exit %d, want 75 %s\n%s", mode, code, reason, out)
+		}
+		empty(t)
 	}
-	empty(t)
 
 	// No reply for longer than the old 10 s read bound plus the unit's 5 s
 	// restart delay: the process stays, writes nothing, and creates its
