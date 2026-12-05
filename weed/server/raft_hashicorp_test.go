@@ -141,7 +141,8 @@ func TestLeaderReplicatesTopologyIdFromMirrorFile(t *testing.T) {
 	}
 
 	followerTopo := topology.NewTopology("follower", nil, 128*1024*1024, 0, false)
-	_, followerAddr, followerTransport := newNode("master-1:9333", followerTopo)
+	follower, followerAddr, followerTransport := newNode("master-1:9333", followerTopo)
+	followerTopo.HashicorpRaft = follower
 	leaderTransport.Connect(followerAddr, followerTransport)
 	followerTransport.Connect(leaderAddr, leaderTransport)
 	for deadline := time.Now().Add(10 * time.Second); leader.State() != raft.Leader; time.Sleep(10 * time.Millisecond) {
@@ -158,5 +159,27 @@ func TestLeaderReplicatesTopologyIdFromMirrorFile(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("follower TopologyId = %q, want the leader's mirrored cluster-a in the raft log", followerTopo.GetTopologyId())
 		}
+	}
+
+	// The original master restarting hands leadership to a master that never
+	// read the mirror; it must keep the id rather than mint a new one.
+	if err := leader.LeadershipTransferToServer("master-1:9333", followerAddr).Error(); err != nil {
+		t.Fatalf("leadership transfer: %v", err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); follower.State() != raft.Leader; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("master-1 did not take leadership")
+		}
+	}
+	(&RaftServer{RaftHashicorp: follower, topo: followerTopo}).syncRaftForTopologyId()
+	EnsureTopologyId(followerTopo, func() bool { return follower.State() == raft.Leader }, func(topologyId string) error {
+		b, err := json.Marshal(topology.NewMaxVolumeIdCommand(followerTopo.GetMaxVolumeId(), topologyId))
+		if err != nil {
+			return err
+		}
+		return follower.Apply(b, 5*time.Second).Error()
+	})
+	if got := followerTopo.GetTopologyId(); got != "cluster-a" {
+		t.Fatalf("new leader TopologyId = %q, want cluster-a", got)
 	}
 }
