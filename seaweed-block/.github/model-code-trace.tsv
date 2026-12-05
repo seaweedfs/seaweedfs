@@ -187,6 +187,7 @@ core/frontend/durable/provider_layout.go	EngineAdapter.SettleDown
 core/frontend/durable/provider_layout.go	StopAndRestart.SettleDown
 core/frontend/durable/provider_preempt.go	CutTime.Preempt
 core/frontend/durable/provider_preempt.go	CutTime.Settle
+core/frontend/durable/provider_seal_replay.go	PlainSealReplay.Reply
 core/frontend/durable/storage_adapter.go	EngineAdapter.GuestWrite
 core/frontend/durable/storage_adapter.go	HolderInterface.Write
 core/frontend/durable/storage_adapter.go	WALHold.Resubmit
