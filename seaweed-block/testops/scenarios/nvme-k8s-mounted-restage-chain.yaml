@@ -28,7 +28,8 @@ phases:
       - action: exec
         node: node-a
         timeout: 8m
-        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; cd {{ product_root }} && bash scripts/run-phase129-nvme-k8s-mounted-restage-gate.sh {{ product_root }}"
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; cd {{ product_root }} && bash scripts/run-phase129-nvme-k8s-mounted-restage-gate.sh {{ product_root }}"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
         env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-mounted-restage"
       - action: grep_log
         node: node-a

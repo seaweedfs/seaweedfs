@@ -30,7 +30,7 @@ func TestUninstallK8sAlphaDeletesSeaweedISCSINodeRecords(t *testing.T) {
 	}
 }
 
-func TestUninstallK8sAlphaCleansUpWhenArtifactDirCannotBeCreated(t *testing.T) {
+func TestUninstallK8sAlphaRefusesBeforeCleanupWhenArtifactDirCannotBeCreated(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash script")
 	}
@@ -60,15 +60,19 @@ func TestUninstallK8sAlphaCleansUpWhenArtifactDirCannotBeCreated(t *testing.T) {
 		"SW_BLOCK_ARTIFACT_DIR="+filepath.Join(blocker, "cleanup"),
 		"TMPDIR="+work,
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("uninstall stopped when the artifact dir could not be created: %v\n%s", err, out)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("uninstall continued without its artifact directory:\n%s", out)
 	}
-	log, err := os.ReadFile(calls)
-	if err != nil {
-		t.Fatal(err)
+	if log, err := os.ReadFile(calls); !os.IsNotExist(err) {
+		t.Fatalf("uninstall started cleanup without its artifact directory: %q (read=%v)", log, err)
 	}
-	if !strings.Contains(string(log), "kubectl delete") {
-		t.Fatalf("uninstall did not delete cluster resources:\n%s", log)
+	good := exec.Command(bash, filepath.Join(repoRoot(t), "scripts", "uninstall-k8s-alpha.sh"), repoRoot(t))
+	good.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "SW_BLOCK_ARTIFACT_DIR="+filepath.Join(work, "artifacts"), "TMPDIR="+work)
+	if out, err := good.CombinedOutput(); err != nil {
+		t.Fatalf("valid artifact directory refused: %v\n%s", err, out)
+	}
+	if log, err := os.ReadFile(calls); err != nil || !strings.Contains(string(log), "kubectl delete") {
+		t.Fatalf("valid artifact directory did not reach cleanup: %q (%v)", log, err)
 	}
 }
 

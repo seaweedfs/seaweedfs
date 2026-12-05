@@ -41,7 +41,8 @@ phases:
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
         node: node-a
-        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-day1 && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-day1/activation {{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-day1/cleanup"
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-activation-day1 && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-activation-day1/activation $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-activation-day1/cleanup"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
       - action: assert_no_active_iscsi_sessions
         node: node-a
         iqn_substr: "io.seaweedfs"
@@ -155,7 +156,8 @@ phases:
       - action: exec
         node: node-a
         timeout: 5m
-        cmd: "cd {{ product_root }} && bash scripts/uninstall-k8s-alpha.sh {{ product_root }}"
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; cd {{ product_root }} && bash scripts/uninstall-k8s-alpha.sh {{ product_root }}"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
         env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-activation-day1/cleanup"
         env.SW_BLOCK_UNINSTALL_DELETE_ALL_BLOCKVOLUMES: "1"
       - action: assert_no_active_iscsi_sessions

@@ -42,7 +42,8 @@ phases:
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
         node: node-a
-        cmd: "case '{{ artifact_root }}' in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case '{{ artifact_root }}' in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p6-chain && mkdir -p {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p6-chain/bin {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p6-chain/pin_build {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p6-chain/alua_multipath {{ artifact_root }}/g15d-k8s/{{ run_id }}-iscsi-p6-chain/mounted_failover"
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p6-chain && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p6-chain/bin $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p6-chain/pin_build $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p6-chain/alua_multipath $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-iscsi-p6-chain/mounted_failover"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
       - action: assert_no_active_iscsi_sessions
         node: node-a
         iqn_substr: "io.seaweedfs"

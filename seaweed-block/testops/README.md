@@ -28,7 +28,7 @@ from its `env` block, where they are empty, so set every one on the command line
 | `node_host` | address of the test node |
 | `node_user` | ssh user on the test node |
 | `ssh_key` | private key for `node_user`, on the controller |
-| `artifact_root` | shared directory for run artifacts, as the test node sees it; an absolute path using only `A-Za-z0-9._/-`, since commands use it as raw text |
+| `artifact_root` | shared directory for run artifacts, as the test node sees it; an absolute path other than `/` using only `A-Za-z0-9._/-` |
 | `import_nodes` | every other k3s node, for the image import (`nvme-tcp-status-surface-evidence-chain`, `nvme-tcp-cross-node-multivolume-lifecycle-soak-chain`); without it only the test node gets the images |
 | `node_ssh_key` | key path on the test node for the image import (those two chains and `node-loss-survival-rf3-reattach-chain`) |
 
@@ -41,6 +41,15 @@ swblock run \
   -env artifact_root=/path/to/shared/artifacts \
   testops/scenarios/nvme-p5-protocol-component-gate.yaml
 ```
+
+Destructive and artifact-dependent always actions validate the root independently,
+before cleanup starts. The value reaches the guard through the runner's quoted
+`env.SW_BLOCK_ARTIFACT_ROOT` parameter, rather than being rendered into shell
+syntax. This also protects a direct `swblock run` when an earlier phase fails.
+Uninstall refuses cleanup if its artifact directory cannot be created.
+
+Check every complete guard/action copy locally, with cleanup stubs and no cluster:
+`bash scripts/testops-artifact-root-guard-test.sh` (requires Go on a POSIX system).
 
 ## Which gate to run
 
