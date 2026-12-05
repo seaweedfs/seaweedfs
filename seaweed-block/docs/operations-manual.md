@@ -1160,4 +1160,3 @@ the master and filer remain on A. Keep the same volume size, replica id and chun
 
 Section 12's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
 Remove `/etc/sw-block/tls` with `/etc/sw-block`, and keep the CA key where it is.
-
