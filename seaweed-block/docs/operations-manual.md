@@ -167,8 +167,8 @@ systemd and root access.
    `install`, not `mv`: with SELinux, a file moved from a home directory keeps its home label and systemd may refuse
    to run it.
 
-   blockvolume's volume locks are always in `/run/sw-block/locks` under the units. `--volume-lock-dir DIR` moves
-   them only for a one-user trial (`sw-block mini` uses it); blockvolume refuses it under systemd.
+   blockvolume's volume locks are always in `/run/sw-block/locks` under the units. Only `sw-block mini`, a one-user
+   trial, keeps them under its own `--dir`; blockvolume refuses that override under systemd.
 
 Do **not** enable `sw-blockvolume.service`. It is the single-volume example for the `--topology` setup, which cannot
 serve a walstore-chunk volume. This manual runs each volume as the template unit `sw-blockvolume@<volume>.service`,

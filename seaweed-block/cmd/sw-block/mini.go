@@ -194,7 +194,7 @@ func miniMasterArgs(c miniConfig, chunk bool) []string {
 // (a trial override, which blockvolume refuses under systemd); with a chunk
 // store it takes no scheduled snapshot (mini prints how to take one).
 func miniVolumeArgs(c miniConfig, chunk bool, layoutID string) []string {
-	a := append(miniVolumeSpec(c, chunk, layoutID).args(), "--volume-lock-dir", filepath.Join(c.Dir, "locks"))
+	a := append(miniVolumeSpec(c, chunk, layoutID).args(), "--volume-lock-dir-test-only", filepath.Join(c.Dir, "locks"))
 	if chunk {
 		a = append(a, "--chunk-snapshot-schedule", "off")
 	}
