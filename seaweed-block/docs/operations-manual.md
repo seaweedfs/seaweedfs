@@ -947,7 +947,17 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```
 
 3. **Remove sw-block.** The removal runs only after the same check succeeds in the same command. A failed query
-   removes nothing:
+   removes nothing. If section 1 put blockmaster's state on its own filesystem, empty and unmount it first, then
+   delete its persistent mount configuration (its `/etc/fstab` line): `rm -rf` cannot remove a mount point, so
+   the removal below would stop there.
+
+   ```sh
+   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+     test -z "$units" && mountpoint -q /var/lib/sw-block-master &&
+     sudo find /var/lib/sw-block-master -mindepth 1 -delete && sudo umount /var/lib/sw-block-master
+   ```
+
+   Then remove everything else:
 
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
@@ -956,7 +966,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
        /etc/tmpfiles.d/sw-block.conf /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block &&
-     sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /run/sw-block &&
+     sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d /run/sw-block &&
      sudo systemctl daemon-reload && sudo userdel sw-block
    sudo rmdir /mnt/v1 /mnt/v2 2>/dev/null || true   # the guest mount points (section 5's restore target too), if empty
    ```
