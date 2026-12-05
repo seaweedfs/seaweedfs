@@ -1,4 +1,6 @@
 # Exact repository-relative path<TAB>Module.Action; repeat a path for alternatives.
+# FormatGate.Finalize: BeginFormatFinalize checks and sets its memory-only intent atomically under Publisher mu + leaseMu; the durable raise holds neither lock.
+# FormatGate.Grant: grants/regrants after that intent require GrantReport (a current process report).
 cmd/blockvolume/snapshot_operation_shutdown.go	SnapOps.Stall
 cmd/sw-block/chunk.go	CutTime.Poll
 cmd/sw-block/cut_progress_poll.go	CutTime.CliGiveUp

@@ -2,11 +2,84 @@ package authority
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// Both the abrupt exit and recovery lifetime are bounded by the parent.
+func TestFormatFinalizeIntentDoesNotSurviveProcessExit(t *testing.T) {
+	if phase := os.Getenv("FORMAT_INTENT_CRASH_PHASE"); phase != "" {
+		disk, err := NewFileAuthorityStore(os.Getenv("FORMAT_INTENT_CRASH_STORE"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		clock := newTestClock()
+		p := level0Publisher(t, disk, 30*time.Second, clock)
+		if phase == "crash" {
+			bindAndGrant(t, p, "v", "r")
+			clock.at(120)
+			if blocked := p.BeginFormatFinalize(nil, true); len(blocked) != 0 || !p.formatFinalizing || p.FormatLevel() != 0 {
+				t.Fatalf("before durable raise: intent=%v level=%d blockers=%v", p.formatFinalizing, p.FormatLevel(), blocked)
+			}
+			os.Exit(23) // no Close, no Cancel, no durable raise
+		}
+		p.RequireFormatReadProofs()
+		if p.FormatLevel() != 0 || p.formatFinalizing {
+			t.Fatalf("restart retained intent or raised level: intent=%v level=%d", p.formatFinalizing, p.FormatLevel())
+		}
+		clock.at(360)
+		if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1); err != nil {
+			t.Fatalf("restart changed the level-0 regrant path: %v", err)
+		}
+		return
+	}
+	dir := t.TempDir()
+	for _, phase := range []string{"crash", "recover"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "FORMAT_INTENT_CRASH_PHASE="+phase, "FORMAT_INTENT_CRASH_STORE="+dir)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if phase == "crash" {
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 23 {
+				t.Fatalf("intent child did not reach its own crash boundary: %v\n%s", err, out)
+			}
+		} else if err != nil {
+			t.Fatalf("bounded recovery: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestFormatFinalizeFailedCheckLeavesLevelZeroGrantsOpen(t *testing.T) {
+	for _, otherGuardsPassed := range []bool{false, true} {
+		t.Run(fmt.Sprint(otherGuardsPassed), func(t *testing.T) {
+			disk, _ := newTempStore(t)
+			clock := newTestClock()
+			p := level0Publisher(t, disk, 30*time.Second, clock)
+			p.RequireFormatReadProofs()
+			if otherGuardsPassed {
+				bindAndGrant(t, p, "v", "r") // serving-report check fails
+			}
+			blocked := p.BeginFormatFinalize(nil, otherGuardsPassed)
+			if otherGuardsPassed && len(blocked) == 0 {
+				t.Fatal("unreported serving holder was not refused")
+			}
+			if p.formatFinalizing || p.FormatLevel() != 0 {
+				t.Fatal("failed check left an admission intent or raised the level")
+			}
+			if err := p.apply(AssignmentAsk{VolumeID: "fresh", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Intent: IntentBind}); err != nil {
+				t.Fatalf("failed finalize changed level-0 publication: %v", err)
+			}
+		})
+	}
+}
 
 func TestFormatFinalizeIntentRequiresRegrantReport(t *testing.T) {
 	disk, _ := newTempStore(t)
