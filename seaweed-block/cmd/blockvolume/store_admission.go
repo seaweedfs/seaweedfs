@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -12,6 +14,52 @@ import (
 // replicaStoreQueryTimeout bounds the holder's GetReplicaStore read before
 // its durable open.
 const replicaStoreQueryTimeout = 10 * time.Second
+
+// replicaStoreRetryEvery paces the store record read while blockmaster gives
+// no reply. A var only so a test can shorten it.
+var replicaStoreRetryEvery = 2 * time.Second
+
+// readReplicaStore reads the master's record of this replica's store. While
+// blockmaster gives no reply (Unavailable, DeadlineExceeded, Canceled: no
+// contact, as the master wait classes them) the process waits and reads
+// again, with no bound, so a start during a master outage does not exit and
+// burn the unit's start limit. Nothing is written meanwhile. Any answer, a
+// credentials refusal, or ctx's end returns the last result.
+func readReplicaStore(ctx context.Context, read func(context.Context) (*control.GetReplicaStoreResponse, error), logf func(string, ...any)) (*control.GetReplicaStoreResponse, error) {
+	var since time.Time
+	for {
+		qctx, cancel := context.WithTimeout(ctx, replicaStoreQueryTimeout)
+		rec, err := read(qctx)
+		cancel()
+		if err == nil || !storeRecordNoReply(err) || ctx.Err() != nil {
+			if !since.IsZero() && ctx.Err() == nil {
+				logf("blockvolume: the master answered this replica's store record after %s", time.Since(since).Round(time.Second))
+			}
+			return rec, err
+		}
+		if since.IsZero() {
+			since = time.Now()
+			logf("blockvolume: waiting for the master to answer this replica's store record (no reply: %v); nothing is written meanwhile", err)
+		}
+		select {
+		case <-ctx.Done():
+			return rec, err
+		case <-time.After(replicaStoreRetryEvery):
+		}
+	}
+}
+
+// storeRecordNoReply says whether err is no reply from blockmaster.
+func storeRecordNoReply(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		return true
+	}
+	return false
+}
 
 // storeAdmission is how the durable open may treat the local store: with
 // mustExist it never creates one (a missing store is refused at the open
@@ -27,7 +75,8 @@ type storeAdmission struct {
 // exists:
 //
 //	answer                          store present        store absent
-//	error / timeout                 refuse 75            refuse 75
+//	no reply (waited out in-process by readReplicaStore; only a shutdown ends the wait)
+//	other error                     refuse 75            refuse 75
 //	older master (Unimplemented)    open as before       refuse 75 master_too_old
 //	not listed                      open as before       refuse 75 volume_not_listed
 //	listed, replicated, non-primary open or create (peer rebuild path, as before)

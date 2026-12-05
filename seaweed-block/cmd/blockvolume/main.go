@@ -926,9 +926,7 @@ func runVolume(f flags, exits *processExit) int {
 		if xErr == nil && f.durableImpl != "walstore-chunk" {
 			// A plain walstore store is the volume's only copy: ask the master
 			// before anything is created or written (GetReplicaStore).
-			qctx, qcancel := context.WithTimeout(context.Background(), replicaStoreQueryTimeout)
-			rec, qerr := h.ReplicaStoreRecord(qctx)
-			qcancel()
+			rec, qerr := readReplicaStore(exits.parent, h.ReplicaStoreRecord, log.Printf)
 			admission, refuse := decideStoreAdmission(rec, qerr, exists)
 			if refuse != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: durable storage open refused:", refuse.reason, refuse.detail)
