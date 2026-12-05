@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/authority"
 )
 
 type blockedFinalizeLog struct{}
@@ -24,8 +26,8 @@ func TestFormatFinalizeUncertainWriteFailStops(t *testing.T) {
 			cmd.Env = append(os.Environ(), "FINALIZE_FAILURE_CHILD="+sink)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
-			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
-				t.Fatalf("uncertain finalize did not exit 1 itself: %v ctx=%v\n%s", err, ctx.Err(), out)
+			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != authority.ExitDurabilityUnknown {
+				t.Fatalf("uncertain finalize did not exit %d itself: %v ctx=%v\n%s", authority.ExitDurabilityUnknown, err, ctx.Err(), out)
 			}
 			if sink == "normal" && (!strings.Contains(string(out), "ERROR") || !strings.Contains(string(out), "supervisor restarts")) {
 				t.Fatalf("missing persistence diagnostic: %s", out)
