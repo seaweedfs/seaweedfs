@@ -80,10 +80,7 @@ func TestTouchDirMtimeCtimeLeavesTheMountRootOnTheFiler(t *testing.T) {
 	}
 }
 
-// A create, link, rename or removal waits for the update of its directory's
-// times and ignores how it went. In a directory many writers share, that
-// update conflicts in the filer store with theirs, and its retries held each
-// such call for up to about 7 s. It is tried once; other saves still retry.
+// The directory times update is tried once; other saves still retry.
 func TestTouchDirMtimeCtimeIsTriedOnce(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
 	root := util.FullPath("/buckets/b1")

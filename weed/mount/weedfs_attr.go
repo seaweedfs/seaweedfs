@@ -463,12 +463,8 @@ func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
 
 // touchDirMtimeCtime updates a directory's mtime and ctime on the filer.
 // POSIX requires this when entries are created or removed in the directory.
-//
-// The update is tried once. The create, link, rename or removal that calls
-// this waits for it and ignores how it went, so a retry only held that call:
-// in a directory many writers share, the update of its entry conflicts in the
-// filer store with theirs (TiKV reports a write conflict), and each call
-// waited out up to three backoffs, about 7 s.
+// It is tried once: callers ignore the outcome, and retrying a write conflict
+// on a directory many writers share only stalls them.
 func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
 	// The mount root reports its own times (setRootAttr), and maybeLoadEntry
 	// synthesizes its entry from the mount options instead of reading the
