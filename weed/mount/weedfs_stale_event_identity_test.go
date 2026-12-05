@@ -312,3 +312,17 @@ func TestPeerRenameOfFileWithCollidingInodeMoves(t *testing.T) {
 		t.Fatalf("renamed file answers to %q, want /dir/b", got)
 	}
 }
+
+// A peer's delete of an earlier file at the name, logged by another filer
+// than the one behind the handle's version, is not about the held file.
+func TestPeerDeleteOfEarlierFileKeepsTheHandle(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	applySubscribed(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1796392775195309000, EventNotification: &filer_pb.EventNotification{
+		OldEntry: staleEntry("0100.json.tmp-7", staleEarlierInode, staleEarlierCrt, 218686, "3,earlier"), Signatures: []int32{5}}})
+	if fh.isDeleted {
+		t.Fatal("handle marked deleted by a peer's delete of another file")
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("held file answers to %q, want the tmp name", got)
+	}
+}

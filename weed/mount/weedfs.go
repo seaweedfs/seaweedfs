@@ -1377,11 +1377,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// name every few seconds, and a delayed event about the earlier file, this
 	// mount's own included, finds the next one here: moving it to the earlier
 	// file's new name, or giving the name up to the earlier file, left its
-	// flush publishing under the wrong name or not at all. A rename names the
-	// file it moved; any other event is skipped only when it is this mount's
-	// own and about an earlier file (another inode number, created before the
-	// one held), so a file a peer put at the name still reaches the handle.
-	if invalidation.RenamedTo != "" {
+	// flush publishing under the wrong name or not at all. A rename or a
+	// delete names the file it moved or removed; any other event is skipped
+	// only when it is this mount's own and about an earlier file (another
+	// inode number, created before the one held), so a file a peer put at the
+	// name still reaches the handle.
+	if invalidation.RenamedTo != "" || invalidation.Deleted {
 		if fh.holdsAnotherFileThan(invalidation) {
 			return
 		}
