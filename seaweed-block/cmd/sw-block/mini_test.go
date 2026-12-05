@@ -900,3 +900,20 @@ func TestMiniChildrenStartWithoutInvocationID(t *testing.T) {
 		t.Fatalf("mini's child saw %q", got)
 	}
 }
+
+// An empty filtered environment must be explicit: nil would inherit again.
+func TestMiniOnlyInvocationIDDoesNotLeak(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix environment child")
+	}
+	saved := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range saved {
+			key, value, _ := strings.Cut(kv, "=")
+			_ = os.Setenv(key, value)
+		}
+	})
+	os.Clearenv()
+	TestMiniChildrenStartWithoutInvocationID(t)
+}
