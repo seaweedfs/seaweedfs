@@ -69,6 +69,12 @@ jobs:
       - name: Nested module CI contracts
         run: python3 -I ../.github/block/scripts/block-ci-port-test.py
 
+      - name: Relative documentation links
+        if: matrix.suite == 'unit'
+        run: |
+          python3 -B .github/scripts/doc-links-check-test.py
+          python3 -I .github/scripts/doc-links-check.py .
+
       - name: Runner disk is NVMe
         # A self-hosted runner whose work, temp or Go cache directory sits on a
         # SATA system disk times the process-level tests out under disk load;
