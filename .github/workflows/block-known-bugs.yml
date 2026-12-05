@@ -26,6 +26,26 @@ jobs:
       CGO_ENABLED: "0"
       SEAWEED_KNOWN_BUGS: "1"
     steps:
+      - name: Runner free space
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import shutil
+          import sys
+          required = 10_000_000_000
+          for path in dict.fromkeys((os.environ["GITHUB_WORKSPACE"], os.environ["RUNNER_TEMP"])):
+              try:
+                  free = shutil.disk_usage(path).free
+              except OSError as err:
+                  print(f"runner_disk_check_failed path={path!r} error={err}")
+                  sys.exit(75)
+              if free < required:
+                  print(f"runner_disk_low path={path!r} free_bytes={free} required_bytes={required}")
+                  sys.exit(75)
+              print(f"runner_disk_ok path={path!r} free_bytes={free} required_bytes={required}")
+          PY
+
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -68,3 +88,38 @@ jobs:
           #189 ./core/storage/ TestMultiBlockRecordsRequireDistinctOnDiskImplVersion
           LIST
           [ "$ok" = 1 ]
+
+      - name: Clean job workspace
+        # Hosted runners are disposable; their setup-go cache upload runs in
+        # a post action and still needs the checkout. Persistent runners do not
+        # upload that cache, and must release their checkout/build files here.
+        if: always() && runner.environment == 'self-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          root = workspace.resolve()
+          # Only this runner's repository checkout, never a parent, temp/cache root or
+          # a symlink supplied in place of the checkout itself.
+          if workspace.is_symlink() or root == Path(root.anchor) or root.name != root.parent.name or root == Path(os.environ["RUNNER_TEMP"]).resolve():
+              print(f"runner_workspace_cleanup_refused path={str(workspace)!r}")
+              sys.exit(1)
+          errors = []
+          if root.exists():
+              for entry in os.scandir(root):
+                  try:
+                      if entry.is_dir(follow_symlinks=False):
+                          shutil.rmtree(entry.path)
+                      else:
+                          os.unlink(entry.path)
+                  except OSError as err:
+                      errors.append(f"{entry.name}: {err}")
+          if errors:
+              print("runner_workspace_cleanup_failed " + "; ".join(errors))
+              sys.exit(1)
+          print(f"runner_workspace_clean path={str(root)!r}")
+          PY
