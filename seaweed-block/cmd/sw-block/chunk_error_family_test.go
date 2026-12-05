@@ -177,7 +177,7 @@ func TestVerifyIncompleteTransportPreservesPartialProgress(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &answer); err != nil {
 		t.Fatal(err)
 	}
-	const message = "rpc error: code = Unavailable desc = filer stopped; recover the same operation by its replay key or poll its existing handle; do not start another operation"
+	const message = "rpc error: code = Unavailable desc = filer stopped; verification is read-only; after resolving the failure, run verification again; do not treat the incomplete scan as a clean result"
 	if exit != 1 || answer.Code != "outcome_unknown" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: outcome_unknown: "+message+" (incomplete)\n" {
 		t.Fatalf("exit=%d answer=%+v stderr=%q", exit, answer, diag.String())
 	}

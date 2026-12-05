@@ -48,7 +48,10 @@ func (e *rpcEvidence) record(ctx context.Context, err error) error {
 	if e.writeStarted.Load() {
 		phase = PossiblyAdmitted
 	}
-	if phase == Unsent {
+	// Picker causes explain fail-fast Unavailable, not a WaitForReady call
+	// ended by its caller or a definite server answer.
+	kind, _ := ErrorKind(err)
+	if phase == Unsent && ctx.Err() == nil && kind == Connection {
 		if observation := e.dial.Load(); observation != nil {
 			err = &failure{phase: Unsent, kind: observation.kind, cause: errors.Join(err, observation.cause)}
 		}

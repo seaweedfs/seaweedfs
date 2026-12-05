@@ -85,7 +85,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			err = json.NewDecoder(io.LimitReader(resp.Body, chunkResponseLimit+1)).Decode(&current)
 			_ = resp.Body.Close()
 			if resp.StatusCode != 200 {
-				err = fmt.Errorf("operation status HTTP %d", resp.StatusCode)
+				err = answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("operation status HTTP %d", resp.StatusCode))
 			}
 		}
 		cancel()

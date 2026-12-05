@@ -41,6 +41,9 @@ var legacyExits = []LegacyExit{
 func LegacyExits() []LegacyExit { return append([]LegacyExit(nil), legacyExits...) }
 
 func exitClass(kind Kind, policy Policy) string {
+	if kind.Name == "server_domain" && kind.ServerCode == "forbidden" {
+		return "not_authorized"
+	}
 	if kind.Name == "server_domain" && policy.Code == "remote_unavailable" && !policy.Retryable {
 		return "domain_refusal"
 	}
@@ -50,7 +53,7 @@ func exitClass(kind Kind, policy Policy) string {
 	if kind.Name == Credential.Name || kind.Name == Configuration.Name {
 		return "local_configuration"
 	}
-	if kind.Name == rpcKindKey(codes.FailedPrecondition).Name {
+	if kind.Name == rpcKindKey(codes.FailedPrecondition).Name || kind.Name == "http/409" || kind.Name == "http/412" || kind.Name == "http/428" {
 		return "domain_precondition"
 	}
 	if _, listed := canonicalExits[policy.Code]; listed {

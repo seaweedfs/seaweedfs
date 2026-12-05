@@ -96,6 +96,20 @@ func ErrorKind(err error) (Kind, bool) {
 	return Kind{}, false
 }
 
+// DefiniteAnswer reports a typed server refusal, never a transport guess.
+func DefiniteAnswer(err error) bool {
+	kind, _ := ErrorKind(err)
+	if isDomainKind(kind) {
+		return true
+	}
+	switch kind.Name {
+	case "rpc/InvalidArgument", "rpc/FailedPrecondition", "rpc/NotFound", "rpc/AlreadyExists", "rpc/PermissionDenied", "rpc/Unauthenticated", "rpc/Unimplemented", "rpc/DataLoss",
+		"http/400", "http/401", "http/403", "http/404", "http/405", "http/406", "http/409", "http/410", "http/412", "http/413", "http/415", "http/422", "http/428", "http/501":
+		return true
+	}
+	return false
+}
+
 func rpcKindKey(code codes.Code) Kind {
 	switch code {
 	case codes.Unavailable:

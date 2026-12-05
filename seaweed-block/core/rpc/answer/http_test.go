@@ -9,7 +9,6 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -57,7 +56,7 @@ func TestHTTPCancellationBeforeDispatchKeepsOperationPhase(t *testing.T) {
 
 func TestHTTPAdapterKeepsAdmissionEvidence(t *testing.T) {
 	t.Run("nothing sent", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodPost, "http://"+refusedTCPAddress, strings.NewReader("request"))
+		req, err := http.NewRequest(http.MethodPost, "http://"+refusedTCPAddress(t), strings.NewReader("request"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +64,7 @@ func TestHTTPAdapterKeepsAdmissionEvidence(t *testing.T) {
 		// the target unavailable avoids the close/reallocate race of a
 		// listener's former ephemeral port on a busy test host.
 		_, err = answer.DoHTTP(&http.Client{Timeout: 5 * time.Second}, req, answer.Unsent)
-		if !errors.Is(err, syscall.ECONNREFUSED) {
+		if !isRefusedDial(err) {
 			t.Fatalf("fixture did not produce a refused TCP dial: %v", err)
 		}
 		if _, ok := status.FromError(err); ok {
@@ -77,7 +76,7 @@ func TestHTTPAdapterKeepsAdmissionEvidence(t *testing.T) {
 		}
 	})
 	t.Run("poll dial cannot erase earlier admission", func(t *testing.T) {
-		req, _ := http.NewRequest(http.MethodGet, "http://"+refusedTCPAddress, nil)
+		req, _ := http.NewRequest(http.MethodGet, "http://"+refusedTCPAddress(t), nil)
 		_, err := answer.DoHTTP(&http.Client{Timeout: 5 * time.Second}, req, answer.PossiblyAdmitted)
 		got, check := answer.PolicyOf(err)
 		if check != nil || got.Code != "outcome_unknown" || got.Retry != answer.Recover {

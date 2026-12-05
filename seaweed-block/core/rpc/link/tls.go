@@ -60,7 +60,9 @@ func (f TLSFiles) loadPair() (*tls.Certificate, error) {
 	if err != nil {
 		return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s / key %s: %w", f.Cert, f.Key, err))
 	}
-	for _, der := range c.Certificate {
+	// Only the leaf is our local identity. The peer builds and verifies its
+	// own chain and may ignore alternative certificates sent after the leaf.
+	for _, der := range c.Certificate[:1] {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
 			return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s: %w", f.Cert, err))

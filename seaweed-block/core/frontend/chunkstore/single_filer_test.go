@@ -20,7 +20,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
-"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 type configFiler struct {

@@ -165,21 +165,23 @@ func (cc *evidenceClientConn) NewSubConn(addrs []resolver.Address, opts balancer
 	return cc.ClientConn.NewSubConn(addrs, opts)
 }
 func (cc *evidenceClientConn) UpdateState(state balancer.State) {
-	state.Picker = &evidencePicker{Picker: state.Picker, pool: cc.pool}
+	cc.pool.mu.Lock()
+	generation := cc.pool.generation
+	cc.pool.mu.Unlock()
+	state.Picker = &evidencePicker{Picker: state.Picker, pool: cc.pool, generation: generation}
 	cc.ClientConn.UpdateState(state)
 }
 
 type evidencePicker struct {
 	balancer.Picker
-	pool *peerPool
+	pool       *peerPool
+	generation uint64 // immutable generation that produced this delegate picker
 }
 
 func (p *evidencePicker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 	rpc, _ := info.Ctx.Value(rpcEvidenceKey{}).(*rpcEvidence)
 	if rpc != nil {
-		p.pool.mu.Lock()
-		generation := p.pool.generation
-		p.pool.mu.Unlock()
+		generation := p.generation
 		if rpc.peerPool.CompareAndSwap(nil, p.pool) {
 			rpc.peerGeneration.Store(generation)
 		}

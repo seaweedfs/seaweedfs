@@ -1,9 +1,7 @@
 package answer_test
 
 import (
-	"errors"
 	"net"
-	"syscall"
 	"testing"
 	"time"
 
@@ -42,6 +40,9 @@ func TestCommandFamilyTransportGrid(t *testing.T) {
 					code, rule, exit := "remote_unavailable", answer.Resend, family.unsent
 					if phase == answer.PossiblyAdmitted {
 						code, rule, exit = "outcome_unknown", answer.Recover, family.possible
+						if family.contract == answer.ChunkVerify {
+							rule = answer.Resend
+						}
 					}
 					if check != nil || got.Code != code || !got.Retryable || (got.Retry != rule && family.contract != answer.Failover) || got.Exit != exit || got.Cure == "" {
 						t.Fatalf("phase=%s policy=%+v check=%v", phase, got, check)
@@ -55,17 +56,16 @@ func TestCommandFamilyTransportGrid(t *testing.T) {
 	}
 }
 
-// Port zero cannot identify a listening endpoint. Unlike a closed listener's
-// former ephemeral port, it cannot be reallocated between setup and dialing.
-const refusedTCPAddress = "127.0.0.1:0"
+// The platform fixture reserves a destination that cannot gain a listener
+// between setup and dialing; assert the native refusal rather than its text.
 
 func refusedDial(t *testing.T) error {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp", refusedTCPAddress, 5*time.Second)
+	conn, err := net.DialTimeout("tcp", refusedTCPAddress(t), 5*time.Second)
 	if conn != nil {
 		conn.Close()
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
+	if !isRefusedDial(err) {
 		t.Fatalf("fixture did not produce a refused TCP dial: %v", err)
 	}
 	return err

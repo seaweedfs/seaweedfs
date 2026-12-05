@@ -39,7 +39,12 @@ func DoHTTP(client *http.Client, req *http.Request, phase Phase) (*http.Response
 		observed = Unsent
 	}
 	if err != nil {
-		return resp, RecordContext(req.Context(), observed, err)
+		recorded := RecordContext(req.Context(), observed, err)
+		kind, _ := ErrorKind(recorded)
+		if phase == PossiblyAdmitted && (certificateKind(kind) || kind == Credential || kind == Configuration) {
+			return resp, Rekind(recorded, Connection)
+		}
+		return resp, recorded
 	}
 	if resp.Body != nil {
 		resp.Body = &responseBody{ReadCloser: resp.Body, ctx: req.Context()}

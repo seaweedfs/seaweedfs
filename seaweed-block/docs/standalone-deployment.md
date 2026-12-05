@@ -311,7 +311,7 @@ target is serving: resolve its layout id below, then configure and start
 blockvolume as described above. Host registration is a prerequisite; this
 command does not register a host. Use the same TLS environment as `ops chunk`.
 Invalid arguments exit 2, a definite refusal exits 78, and an unknown outcome
-or a store not yet ready exits 75. Earlier steps may already be recorded;
+or a store not yet ready exits 75 when the answer is retryable. A typed non-retryable `outcome_unknown` exits 3. Earlier steps may already be recorded;
 retry with the identical name, size, protocol, host, replica and endpoints.
 If that retry reports `volume already assigned; use move` (exit 78), the
 master has already assigned the volume: inspect `ops workspace show` and
@@ -894,7 +894,7 @@ read and decoded, and shared immutable objects are checked once per pass.
 Inline filer entries are checked directly from the content returned by the
 lookup; they have no backing needle and require no needle HEAD.
 
-Verify is read-only. Its exits are 0 complete and clean; 3 complete with findings; 1 incomplete operational/unknown answer; 2 usage or server argument refusal; 4 unproven integrity readout; 5 authentication rejection; 75 unsent/retryable remote failure; 78 local credential/configuration failure. An incomplete scan never exits 3; inspect its JSON `code` and partial `verify` result. `--depth data`
+Verify is read-only. Its exits are 0 complete and clean; 3 complete with findings; 1 incomplete operational/unknown answer; 2 usage or server argument refusal; 4 unproven integrity readout; 5 authentication rejection; 75 unsent/retryable remote failure; 78 local credential/configuration failure. An incomplete scan never exits 3. A failed walk may discard earlier findings and may return no partial `verify` result. A failed final HEAD confirmation instead returns the ordinary incomplete result, possibly without a `code` field; it exits 1 even when that confirmation failed with an authentication error. Inspect the output shape and rerun verification after resolving the failure. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
 it never deletes anything. Verify checks every named snapshot in turn, without
 pacing; it has no flag to choose snapshots or to set a pace, and a command that
@@ -903,7 +903,7 @@ passes one is refused (exit 2), even with its default value.
 `MISSING` and `ORPHAN` findings require matching nonzero generations on the
 HEAD read before the walk and the confirmation read after it. Live dependent
 HEADs used for orphan reachability are confirmed too. A changed, absent,
-unreadable or generation-less HEAD makes the pass incomplete (exit 1 for an unknown/unstable observation; transport/authentication/configuration failures retain the classes above), with
+unreadable or generation-less HEAD makes the pass incomplete (exit 1, including an unreadable final HEAD confirmation), with
 those findings suppressed; retry against a stable volume. HEAD generation advances
 on every cut, snapshot and cleaning pass, so MISSING/ORPHAN verification may never
 complete on a served volume; run it on a stopped volume or between cuts, snapshots

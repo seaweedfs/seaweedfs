@@ -60,7 +60,7 @@ func TestCanonicalExitProjectionGrid(t *testing.T) {
 				if check != nil || got.Exit != want {
 					t.Fatalf("policy=%+v wantExit=%d check=%v", got, want, check)
 				}
-				if row.name == "unknown" && got.Retry != answer.Recover {
+				if row.name == "unknown" && contract != answer.ChunkVerify && got.Retry != answer.Recover {
 					t.Fatalf("legacy exit weakened recovery: %+v", got)
 				}
 			})

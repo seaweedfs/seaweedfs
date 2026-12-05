@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReviewContextAndDefiniteAnswerPrecedence(t *testing.T) {
@@ -83,7 +84,7 @@ func TestReviewContractProjectionAndReadOnlyRecovery(t *testing.T) {
 		t.Errorf("typed authorization: %+v %v", p, err)
 	}
 	p, err = Lookup(PossiblyAdmitted, ForContract(ChunkVerify, Connection))
-	if err != nil || p.Exit != 1 || !strings.Contains(p.Cure, "verification") || strings.Contains(p.Cure, "replay key") {
+	if err != nil || p.Exit != 1 || p.Retry != Resend || !strings.Contains(p.Cure, "verification") || strings.Contains(p.Cure, "replay key") {
 		t.Errorf("read-only recovery: %+v %v", p, err)
 	}
 }
@@ -105,5 +106,18 @@ func TestReviewAdmittedPollTLSFailureKeepsOperationRecoverable(t *testing.T) {
 		if check != nil || p.Code != want {
 			t.Errorf("phase %s: %+v %v", phase, p, check)
 		}
+	}
+}
+
+func TestReviewPickerCannotReplaceCustomCallerDeadline(t *testing.T) {
+	custom := errors.New("caller deadline cause")
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), custom)
+	defer cancel()
+	e := &rpcEvidence{}
+	e.dial.Store(&dialObservation{kind: Trust, cause: errors.New("earlier trust rejection")})
+	err := e.record(ctx, status.Error(codes.DeadlineExceeded, "caller ended pending RPC"))
+	p, check := PolicyOf(err)
+	if check != nil || p.Code != "deadline_exceeded" || !errors.Is(err, custom) {
+		t.Fatalf("caller deadline lost: %+v %v %v", p, check, err)
 	}
 }

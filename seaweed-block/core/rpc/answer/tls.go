@@ -115,6 +115,9 @@ func (e *HandshakeEvidence) record(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	if DefiniteAnswer(err) {
+		return err
+	}
 	rpc, ok := ctx.Value(rpcEvidenceKey{}).(*rpcEvidence)
 	if !ok {
 		return err
