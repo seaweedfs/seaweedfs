@@ -590,8 +590,12 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **Refused** (exit 2, `FORMAT_HOSTS_TOO_OLD`) while a holder still runs v1.0.x. That holder reports format
      level 0 and is named in `hosts` (for example `"reported":"volume v1 reads level 0"`). Upgrade it, or move its
      volume, and run the finalize again.
-   - **`listed`** names the hosts the master cannot confirm but that do not block the finalize: a held volume with no
-     report or a stale one, a host with no report, and an old process that holds no volume.
+   - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
+     serving process refuses the finalize and names its host and volume. A clean ACKed release and a lease proven
+     ended are excluded from this serving check; a placement alone is not proof of serving. During the durable
+     finalize, new grants and re-grants already require a level-1 report; valid renewals remain nonblocking.
+   - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
+     placement with no report, a host with no work or report, or a stale capable report.
    - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**
      any other failure (the level is unchanged).
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.

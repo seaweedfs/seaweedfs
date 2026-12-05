@@ -31,7 +31,7 @@ func TestObservationReportsACleanlyStoppedVolumeStopped(t *testing.T) {
 	h, c, ctx := reviewBindingHost(t)
 	reviewLegacyBind(t, h, c, ctx, "vs")
 	p := h.Publisher()
-	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1); err != nil {
+	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1, h.formatReadProof("vs", "r1", "node-a", 1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.BeginWorkspaceRevocation(ctx, "vs", "r1", 1); err != nil {
@@ -79,7 +79,7 @@ func TestObservationDeletionOutranksStoppedAndRetiredTopology(t *testing.T) {
 	})
 	reviewLegacyBind(t, h, c, ctx, "vs")
 	p := h.Publisher()
-	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1); err != nil {
+	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1, h.formatReadProof("vs", "r1", "node-a", 1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.BeginWorkspaceRevocation(ctx, "vs", "r1", 1); err != nil {

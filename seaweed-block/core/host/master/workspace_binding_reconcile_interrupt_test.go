@@ -71,7 +71,8 @@ func bindingReconcileHistory(t *testing.T, legacySource bool) *Host {
 	p := h.Publisher()
 	ack := func(epoch uint64, server string) authority.WorkspaceHead {
 		t.Helper()
-		if _, err := p.RenewWorkspaceLease(ctx, "recover", "r1", epoch); err != nil {
+		h.reads.note(server, "recover", "history-"+server, 1)
+		if _, err := p.RenewWorkspaceLease(ctx, "recover", "r1", epoch, h.formatReadProof("recover", "r1", server, epoch)); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.BeginWorkspaceRevocation(ctx, "recover", "r1", epoch); err != nil {

@@ -116,6 +116,13 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "capable-v", "v", 1); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", Epoch: 1, ServerId: "node-b"}); err != nil {
+		t.Fatal(err)
+	}
+	r.createVolume(t, "fresh")
+	if _, err := r.ws.RegisterWorkspaceBinding(r.ctx, &control.WorkspaceBinding{VolumeId: "fresh", ServerId: "node-b", DataAddr: "127.0.0.1:19301", CtrlAddr: "127.0.0.1:19302"}); err != nil {
+		t.Fatal(err)
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
 	previous := syncAttestationDir
@@ -129,28 +136,37 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 	case <-r.ctx.Done():
 		t.Fatal("finalize never reached its directory barrier")
 	}
+	// A valid renewal must complete while the actual durable raise is held.
+	renewCtx, cancelRenew := context.WithTimeout(r.ctx, time.Second)
+	_, renewErr := r.ws.RenewWorkspaceLease(renewCtx, &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", Epoch: 1, ServerId: "node-b"})
+	cancelRenew()
+	if renewErr != nil {
+		t.Fatalf("renewal blocked by durable finalize: %v", renewErr)
+	}
 	// The holder restarts on a level-0 binary after the finalize check.
 	if err := r.fgProcessHeartbeat("node-b", "old-v", "v", 0); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); reasonOf(err) != lifecycleclient.ReasonBinaryTooOld {
+		t.Fatalf("known-old placement bypassed finalize intent: %v", err)
+	}
+	preview, err := r.ws.PreviewWorkspaceMove(r.ctx, &control.WorkspaceMove{RequestId: "during-finalize", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "forced", Force: true})
+	if err != nil || preview.GetAdmitted() || preview.GetReasonCode() != lifecycleclient.ReasonFormatHostsTooOld {
+		t.Fatalf("old guarded move bypassed finalize intent: %v %v", preview, err)
 	}
 	granted := make(chan error, 1)
 	var published atomic.Bool
 	go func() {
 		granted <- r.m.admitWorkspacePublication(authority.AssignmentAsk{VolumeID: "v", ReplicaID: "r1", DataAddr: hbPorts["node-b"][0], CtrlAddr: hbPorts["node-b"][1], Intent: authority.IntentBind}, func() error { published.Store(true); return nil })
 	}()
-	// At the durable raise, the same lock as publication must still be held.
-	// If it is free, let the competing old grant complete before the raise:
-	// this is the exact interleaving that strands the old process.
-	if r.m.workspaceMu.TryLock() {
-		r.m.workspaceMu.Unlock()
-		select {
-		case err := <-granted:
-			releaseOnce()
-			<-finalized
+	// The intent must reject the old publication before the held write ends.
+	select {
+	case err := <-granted:
+		if err == nil || published.Load() || !strings.Contains(err.Error(), "binary_too_old") {
 			t.Fatalf("level-0 publication crossed the finalize barrier: published=%v error=%v", published.Load(), err)
-		case <-r.ctx.Done():
-			t.Fatal("unguarded publication did not finish")
 		}
+	case <-r.ctx.Done():
+		t.Fatal("publication waited for the durable write instead of checking the intent")
 	}
 	releaseOnce()
 	select {
@@ -160,13 +176,5 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 		}
 	case <-r.ctx.Done():
 		t.Fatal("finalize did not finish")
-	}
-	select {
-	case err := <-granted:
-		if err == nil || published.Load() || !strings.Contains(err.Error(), "binary_too_old") {
-			t.Fatalf("old publication after finalize: published=%v error=%v", published.Load(), err)
-		}
-	case <-r.ctx.Done():
-		t.Fatal("publication did not finish")
 	}
 }

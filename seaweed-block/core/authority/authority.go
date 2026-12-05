@@ -164,8 +164,9 @@ type Publisher struct {
 	// behaves as "never bound" until a new mint.
 	loadErrs []error
 
-	observer             PublishObserver
-	publicationAdmission PublicationAdmission
+	observer               PublishObserver
+	publicationAdmission   PublicationAdmission
+	formatGrantProofSource func(AssignmentAsk, string) FormatReadProof // configured before serving
 
 	// Workspace state is serialized with assignment minting under mu. Remote
 	// HEAD reads and subscriber delivery never run under this lock.
@@ -189,7 +190,9 @@ type Publisher struct {
 	// 0 keeps v1.0's master semantics (a current lease horizon, version-1
 	// records), 1 is v1.1's. Written under mu and leaseMu, read under
 	// either.
-	formatLevel uint32
+	formatLevel             uint32
+	formatFinalizing        bool // guarded by mu and leaseMu; no store I/O while setting it
+	requireFormatReadProofs bool // configured by the master before serving
 	// Level 0's horizon extender (workspace_lease_v100.go).
 	leaseClosing   bool           // guarded by mu and leaseMu
 	extWG          sync.WaitGroup // admitted extenders
@@ -527,11 +530,25 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		}
 	}
 
+	var formatProof FormatReadProof
+	if p.formatGrantProofSource != nil {
+		server := ""
+		if grant != nil {
+			server = grant.request.TargetHost
+		}
+		formatProof = p.formatGrantProofSource(ask, server)
+	}
 	p.beforeWorkspaceGrantLock("publication")
 	p.mu.Lock()
 	if p.deleteReserved[ask.VolumeID] {
 		p.mu.Unlock()
 		return ErrWorkspaceDeleteReserved
+	}
+	if p.formatFinalizing {
+		if err := p.formatReadProofError(formatProof, ask.ReplicaID, 0, ask.Incarnation); err != nil {
+			p.mu.Unlock()
+			return err
+		}
 	}
 	if p.workspaceUncertain[ask.VolumeID] {
 		p.mu.Unlock()
