@@ -171,34 +171,66 @@ func TestItemListDeleteKeepsANodeItFailedToRead(t *testing.T) {
 // A split that fails to read the node it splits returns before it changes the
 // list, so the saved list still reaches every name.
 func TestItemListSplitFailingAReadKeepsEveryName(t *testing.T) {
+	for _, command := range []string{"zrangebylex", "zlexcount"} {
+		t.Run(command, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			key := store.getKey(genDirectoryListKey(string(dir)))
+			for _, name := range []string{"a", "c"} {
+				itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+			}
+
+			failing := &failingCommands{name: command}
+			store.Client.AddHook(failing)
+			for skip := int32(0); ; skip++ {
+				failing.skip.Store(skip)
+				failing.left.Store(1)
+				data, err := store.Client.Get(context.Background(), key).Result()
+				if err != nil {
+					t.Fatalf("get %s: %v", key, err)
+				}
+				nl := LoadItemList([]byte(data), key, store.Client, newSkipListElementStore(key, store.Client), 2)
+				if err := nl.WriteName("b"); err == nil {
+					if err := store.Client.Set(context.Background(), key, nl.ToBytes(), 0).Err(); err != nil {
+						t.Fatalf("set %s: %v", key, err)
+					}
+					break
+				}
+				if got := itemListNames(t, store, key, ""); got != "[a c]" {
+					t.Fatalf("after failing read %d of the split, listed %s, want [a c]", skip+1, got)
+				}
+			}
+			failing.left.Store(0)
+			if got := itemListNames(t, store, key, ""); got != "[a b c]" {
+				t.Fatalf("listed %s, want [a b c]", got)
+			}
+		})
+	}
+}
+
+// Deleting a name counts the names left in its node. A failed count must not
+// pass for an emptied node, which is dropped with the names it still holds.
+func TestItemListDeleteKeepsANodeItFailedToCount(t *testing.T) {
 	store, dir := newTestStore(t)
 	key := store.getKey(genDirectoryListKey(string(dir)))
-	for _, name := range []string{"a", "c"} {
+	for _, name := range []string{"a", "b"} {
 		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
 	}
 
-	failing := &failingCommands{name: "zrangebylex"}
+	failing := &failingCommands{name: "zlexcount"}
 	store.Client.AddHook(failing)
-	for skip := int32(0); ; skip++ {
-		failing.skip.Store(skip)
-		failing.left.Store(1)
-		data, err := store.Client.Get(context.Background(), key).Result()
-		if err != nil {
-			t.Fatalf("get %s: %v", key, err)
-		}
-		nl := LoadItemList([]byte(data), key, store.Client, newSkipListElementStore(key, store.Client), 2)
-		if err := nl.WriteName("b"); err == nil {
-			if err := store.Client.Set(context.Background(), key, nl.ToBytes(), 0).Err(); err != nil {
-				t.Fatalf("set %s: %v", key, err)
-			}
-			break
-		}
-		if got := itemListNames(t, store, key, ""); got != "[a c]" {
-			t.Fatalf("after failing read %d of the split, listed %s, want [a c]", skip+1, got)
-		}
+	failing.left.Store(1)
+	data, err := store.Client.Get(context.Background(), key).Result()
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
 	}
-	failing.left.Store(0)
-	if got := itemListNames(t, store, key, ""); got != "[a b c]" {
-		t.Fatalf("listed %s, want [a b c]", got)
+	nl := LoadItemList([]byte(data), key, store.Client, newSkipListElementStore(key, store.Client), 2)
+	if err := nl.DeleteName("b"); err == nil {
+		if err := store.Client.Set(context.Background(), key, nl.ToBytes(), 0).Err(); err != nil {
+			t.Fatalf("set %s: %v", key, err)
+		}
+		t.Errorf("DeleteName succeeded although counting the node failed")
+	}
+	if got := itemListNames(t, store, key, ""); got != "[a]" {
+		t.Fatalf("listed %s, want [a]", got)
 	}
 }
