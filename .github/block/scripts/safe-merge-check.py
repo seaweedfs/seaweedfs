@@ -46,7 +46,9 @@ def successful_run(pr, current):
 def check_control_paths(base, head):
     # Inspect both sides of renames and fail on enumeration errors. These PRs
     # need independent workflow review; their own Actions results cannot waive it.
-    paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head]).split(b"\0")
+    # Diff from the merge base: master's later control changes are not the PR's,
+    # and the tested merge commit already ran them.
+    paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base + "..." + head]).split(b"\0")
     controls = [p.decode("utf-8", errors="replace") for p in paths if p.startswith((b".github/workflows/", b".github/block/", b".github/dockerfiles/block-", b"seaweed-block/.github/"))]
     if controls:
         raise ValueError("workflow_review_required: CI controls changed: " + ", ".join(controls))

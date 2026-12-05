@@ -183,6 +183,15 @@ class PortTests(unittest.TestCase):
             head = git("rev-parse", "HEAD").decode().strip()
             with patch.object(check.subprocess, "check_output", side_effect=lambda args, **kw: real_output(args, cwd=root, **kw)):
                 check.check_control_paths(base, head)
+            git("checkout", "-q", "-b", "master-later", base)
+            (root / ".github/workflows").mkdir(parents=True, exist_ok=True)
+            (root / ".github/workflows/block-test.yml").write_text("master control")
+            git("add", "."); git("commit", "-m", "master control")
+            master = git("rev-parse", "HEAD").decode().strip()
+            with patch.object(check.subprocess, "check_output", side_effect=lambda args, **kw: real_output(args, cwd=root, **kw)):
+                check.check_control_paths(master, head)
+                with self.assertRaisesRegex(ValueError, "workflow_review_required"):
+                    check.check_control_paths(head, master)
         with patch.object(check, "check_control_paths", side_effect=ValueError("workflow_review_required")), patch.object(check.subprocess, "check_output", side_effect=["base", "head"]), patch.object(check.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "workflow_review_required"):
                 check.local_checks({"number": 1, "body": "body", "title": "title", "head": {"sha": "head"}}, "base")
