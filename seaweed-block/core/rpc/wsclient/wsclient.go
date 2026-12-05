@@ -158,6 +158,9 @@ func policyError(op string, err error, policy answer.Policy, code string) error 
 	switch policy.Exit {
 	case 1:
 		outcome = OutcomeRefused
+		if policy.Code == "deadline_exceeded" || policy.Code == "canceled" {
+			outcome = OutcomeUnsent
+		}
 	case 2, 78:
 		outcome = OutcomeRefusedLocally
 	case 4:
