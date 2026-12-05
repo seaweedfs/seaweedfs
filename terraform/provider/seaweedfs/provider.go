@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -134,6 +135,27 @@ func (p *seaweedfsProvider) Configure(ctx context.Context, req provider.Configur
 	var config seaweedfsProviderModel
 
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, setting := range []struct {
+		name    string
+		unknown bool
+	}{
+		{"endpoint", config.Endpoint.IsUnknown()},
+		{"region", config.Region.IsUnknown()},
+		{"access_key", config.AccessKey.IsUnknown()},
+		{"secret_key", config.SecretKey.IsUnknown()},
+		{"insecure", config.Insecure.IsUnknown()},
+	} {
+		if setting.unknown {
+			resp.Diagnostics.AddAttributeError(
+				path.Root(setting.name),
+				"Unknown SeaweedFS provider setting",
+				fmt.Sprintf("The provider cannot be configured while %q is unknown. Set it to a value known at plan time, or leave it unset to use the environment variable.", setting.name),
+			)
+		}
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}

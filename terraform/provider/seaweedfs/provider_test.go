@@ -1,10 +1,14 @@
 package seaweedfs
 
 import (
+	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestStringConfigValue(t *testing.T) {
@@ -54,6 +58,32 @@ func TestBoolConfigValue(t *testing.T) {
 				t.Fatalf("value = %t, want %t", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestConfigureRejectsUnknownEndpoint(t *testing.T) {
+	t.Setenv("SEAWEEDFS_ENDPOINT", "http://127.0.0.1:8333")
+	ctx := context.Background()
+	p := &seaweedfsProvider{}
+	var schemaResp provider.SchemaResponse
+	p.Schema(ctx, provider.SchemaRequest{}, &schemaResp)
+	objectType := schemaResp.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	values := map[string]tftypes.Value{}
+	for name, attrType := range objectType.AttributeTypes {
+		values[name] = tftypes.NewValue(attrType, nil)
+	}
+	values["endpoint"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+
+	var resp provider.ConfigureResponse
+	p.Configure(ctx, provider.ConfigureRequest{Config: tfsdk.Config{
+		Schema: schemaResp.Schema,
+		Raw:    tftypes.NewValue(objectType, values),
+	}}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an unknown endpoint to be rejected")
+	}
+	if resp.ResourceData != nil {
+		t.Fatal("expected no client when the endpoint is unknown")
 	}
 }
 
