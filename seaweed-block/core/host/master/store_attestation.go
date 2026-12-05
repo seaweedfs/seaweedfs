@@ -609,7 +609,7 @@ func (s *services) GetReplicaStore(ctx context.Context, q *control.GetReplicaSto
 	state, id := s.host.ReplicaStoreState(q.GetVolumeId(), q.GetReplicaId())
 	switch state {
 	case replicaStoreUnknown:
-		return nil, status.Error(codes.Unavailable, "the replica's store record is unreadable (an invalid recorded store id)")
+		return nil, status.Error(codes.FailedPrecondition, "the replica's store record is unreadable (an invalid recorded store id)")
 	case replicaStoreEnded:
 		out.CreationEnded = true
 		if !id.IsZero() {

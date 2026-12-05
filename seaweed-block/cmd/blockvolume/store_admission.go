@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"google.golang.org/grpc/codes"
@@ -12,6 +14,57 @@ import (
 // replicaStoreQueryTimeout bounds the holder's GetReplicaStore read before
 // its durable open.
 const replicaStoreQueryTimeout = 10 * time.Second
+
+// replicaStoreRetryEvery paces the store record read while blockmaster gives
+// no reply, and replicaStoreWaitLogEvery its log line. Vars only so a test
+// can shorten them.
+var (
+	replicaStoreRetryEvery   = 2 * time.Second
+	replicaStoreWaitLogEvery = 30 * time.Second
+)
+
+// readReplicaStore reads the master's record of this replica's store. While
+// blockmaster gives no reply (volume.MasterCallClass: neither contact nor a
+// credentials refusal) the process waits and reads again, with no bound, so
+// a start during a master outage does not exit and burn the unit's start
+// limit. It runs before the store is opened or created, so nothing is
+// written meanwhile; waiting reports the wait (for /status) and the log
+// repeats it every replicaStoreWaitLogEvery with the master's address and the
+// time waited. Any answer, a credentials refusal, or ctx's end returns the
+// last result.
+func readReplicaStore(ctx context.Context, master string, read func(context.Context) (*control.GetReplicaStoreResponse, error), logf func(string, ...any), waiting func(bool)) (*control.GetReplicaStoreResponse, error) {
+	var since, logged time.Time
+	defer func() {
+		if !since.IsZero() {
+			waiting(false)
+		}
+	}()
+	for {
+		qctx, cancel := context.WithTimeout(ctx, replicaStoreQueryTimeout)
+		rec, err := read(qctx)
+		cancel()
+		contact, credentials := volume.MasterCallClass(err)
+		if contact || credentials || ctx.Err() != nil {
+			if !since.IsZero() && ctx.Err() == nil {
+				logf("blockvolume: the master at %s answered this replica's store record after %s", master, time.Since(since).Round(time.Second))
+			}
+			return rec, err
+		}
+		if since.IsZero() {
+			since = time.Now()
+			waiting(true)
+		}
+		if logged.IsZero() || time.Since(logged) >= replicaStoreWaitLogEvery {
+			logged = time.Now()
+			logf("blockvolume: waiting for the master at %s to answer this replica's store record: no reply for %s (%v); nothing is created or written meanwhile", master, time.Since(since).Round(time.Second), err)
+		}
+		select {
+		case <-ctx.Done():
+			return rec, err
+		case <-time.After(replicaStoreRetryEvery):
+		}
+	}
+}
 
 // storeAdmission is how the durable open may treat the local store: with
 // mustExist it never creates one (a missing store is refused at the open
@@ -27,7 +80,8 @@ type storeAdmission struct {
 // exists:
 //
 //	answer                          store present        store absent
-//	error / timeout                 refuse 75            refuse 75
+//	no reply (waited out in-process by readReplicaStore; only a shutdown ends the wait)
+//	other error                     refuse 75            refuse 75
 //	older master (Unimplemented)    open as before       refuse 75 master_too_old
 //	not listed                      open as before       refuse 75 volume_not_listed
 //	listed, replicated, non-primary open or create (peer rebuild path, as before)

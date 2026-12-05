@@ -68,6 +68,7 @@ type StatusServer struct {
 	peerSource      peerStatusSource
 	durableSource   durableStatusSource
 	masterWait      func() *MasterWait // why a workspace primary holds no grant; nil: not wired
+	startupWait     func() bool        // true while the start waits for blockmaster's first answer; nil: not wired
 	nvmeSource      nvmeStatusSource
 	guestSources    map[string]func() int // frontend -> guests connected now
 	ublkSource      ublkStatusSource
@@ -619,6 +620,17 @@ func (s *StatusServer) handleStatusNVMe(w http.ResponseWriter, r *http.Request) 
 // the lease-readiness gate (no claim, no listen, not ready).
 const NotReadyLeaseNotHeld = "lease_not_held"
 
+// NotReadyWaitingForMaster: the start waits for blockmaster to answer before
+// it opens or creates the volume's store (blockmaster gives no reply).
+const NotReadyWaitingForMaster = "waiting_for_master"
+
+// SetStartupWait wires whether the start is waiting for blockmaster's answer.
+func (s *StatusServer) SetStartupWait(f func() bool) {
+	s.mu.Lock()
+	s.startupWait = f
+	s.mu.Unlock()
+}
+
 func (s *StatusServer) statusProjection() StatusProjection {
 	p := s.authorityProjection()
 	authorityReady := p.FrontendPrimaryReady
@@ -628,6 +640,7 @@ func (s *StatusServer) statusProjection() StatusProjection {
 	p.FrontendPrimaryReady = p.FrontendPrimaryReady && !nvmePending
 	src := s.durableSource
 	masterWait := s.masterWait
+	startupWait := s.startupWait
 	s.mu.Unlock()
 	// INV-FE-PRIMARY-READY-OPERATIONAL-001: not FrontendPrimaryReady while the
 	// local backend admits no I/O (before the storage claim of a chunk volume,
@@ -659,8 +672,14 @@ func (s *StatusServer) statusProjection() StatusProjection {
 	if backendReason != "" || leaseNotHeld || profileRefusal != "" {
 		p.FrontendPrimaryReady = false
 	}
+	waiting := startupWait != nil && startupWait()
+	if waiting {
+		p.FrontendPrimaryReady = false
+	}
 	if !p.FrontendPrimaryReady {
 		switch {
+		case waiting:
+			p.NotReadyReason = NotReadyWaitingForMaster
 		case profileRefusal != "":
 			p.NotReadyReason = profileRefusal
 		case leaseNotHeld:
