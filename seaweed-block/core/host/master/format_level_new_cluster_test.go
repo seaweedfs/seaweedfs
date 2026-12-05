@@ -314,6 +314,40 @@ func TestGrantWaitsAreReconciledPerServerAndVolume(t *testing.T) {
 	}
 }
 
+// A move does not rewrite the placement: the moved line waits on its new
+// holder until that process reports, and the former host's slot never waits
+// once its report for the volume expired.
+func TestAMovedLineWaitsOnItsNewHolderOnly(t *testing.T) {
+	r := newIsolationRig(t, false, t.TempDir(), t.TempDir())
+	r.issueMove(t, "v", "m1")
+	r.m.reads.forget("node-b")
+	r.m.format.v.Store(1)
+	now := time.Now().Add(r.m.reads.window + time.Second)
+	r.m.reads.now = func() time.Time { return now }
+	if _, ok := r.m.reads.entry("node-a", "v", r.m.servedBy("node-a")); ok {
+		t.Fatal("fixture: node-a's report for the moved volume is still live")
+	}
+	late := now.Add(r.m.grantStartupWindow() + time.Second)
+	waiting := func(at time.Time, server string) bool {
+		for _, w := range r.m.grantWaits(at)[server] {
+			if w.volume == "v" {
+				return true
+			}
+		}
+		return false
+	}
+	if waiting(now, "node-a") || waiting(late, "node-a") {
+		t.Fatal("the former host waits for the moved volume's report")
+	}
+	if !waiting(now, "node-b") {
+		t.Fatal("the moved line's unreported holder shows no wait")
+	}
+	r.m.reads.note("node-b", "v", "proc-v", 1)
+	if waiting(late, "node-a") || waiting(late, "node-b") {
+		t.Fatal("a wait outlived the new holder's report")
+	}
+}
+
 // A status snapshot that read the placements before a newer one never
 // reconciles after it: snapshot A holds its read (no placement yet) while
 // vb is placed on an unreported node and snapshot B is started; B must wait

@@ -240,9 +240,10 @@ type grantWaitEntry struct {
 
 // grantWaits computes, once per status snapshot, the complete set of
 // (server, volume) grant waits at a level above 0: every placed slot without
-// a report from its own process on its server. A placed line is not a serving grant. The
+// a report from its own process on its server. A placed line is not a serving grant;
+// it waits on the line's owner only (a move leaves the placement). The
 // first-seen times are reconciled against that one set: an entry that left
-// it (reported, unplaced, removed) is dropped, a new one starts
+// it (reported, moved, unplaced, removed) is dropped, a new one starts
 // now. The key is server and volume, so waits on different servers never
 // reset each other.
 func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
@@ -267,14 +268,23 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 	if h.formatLevel() > 0 {
 		window := h.grantStartupWindow()
 		for _, p := range placements {
-			for _, slot := range p.Slots {
-				if slot.ServerID == "" {
+			var servers []string
+			if line, ok := h.Publisher().PublishedAuthorityLine(p.VolumeID); ok {
+				// A move does not rewrite the placement: a line waits on its owner.
+				servers = []string{h.workspaceLineOwner(line, p.VolumeID, line.ReplicaID, line.Epoch)}
+			} else {
+				for _, slot := range p.Slots {
+					servers = append(servers, slot.ServerID)
+				}
+			}
+			for _, server := range servers {
+				if server == "" {
 					continue
 				}
-				if _, reported := h.reads.entry(slot.ServerID, p.VolumeID, h.servedBy(slot.ServerID)); reported {
+				if _, reported := h.reads.entry(server, p.VolumeID, h.servedBy(server)); reported {
 					continue
 				}
-				key := slot.ServerID + "\x00" + p.VolumeID
+				key := server + "\x00" + p.VolumeID
 				live[key] = true
 				first, seen := h.grantWait[key]
 				if !seen {
@@ -285,7 +295,7 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 				if waited < 0 { // a caller's now taken before another snapshot started this wait
 					waited = 0
 				}
-				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
+				out[server] = append(out[server], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
 			}
 		}
 	}
