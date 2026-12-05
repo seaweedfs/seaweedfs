@@ -27,6 +27,10 @@ writing guest:
 5. **Under `best-effort`, a replica can fall behind while it shows `healthy`.** A `best-effort` write waits for no
    replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
    when the replicas must hold the data.
+6. **An operator failover can be undone by an automatic rebalance.** With `sync-all`, or `sync-quorum` and two
+   replicas, a rebalance blockmaster decided just before `sw-block ops failover` can still be applied after it and move
+   the primary again. No acknowledged write is lost. After a failover, check which replica is the primary and repeat
+   the failover if it moved.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
