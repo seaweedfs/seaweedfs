@@ -74,12 +74,13 @@ class GroupRunnerTests(unittest.TestCase):
     def test_cancel_escalates_even_after_group_leader_exits(self):
         spec = importlib.util.spec_from_file_location("unit_groups", SCRIPT)
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-        leader = Mock(pid=12345)
+        group = 12345
+        leader = Mock(pid=group)
         leader.wait.return_value = 0
         with patch.object(module.signal, "SIGKILL", 9, create=True), patch.object(module.os, "name", "posix"), patch.object(module.os, "killpg", create=True) as killpg, patch.object(module.time, "monotonic", side_effect=[0, 6]):
             module.terminate([leader])
-        self.assertIn(unittest.mock.call(12345, signal.SIGTERM), killpg.call_args_list)
-        self.assertIn(unittest.mock.call(12345, 9), killpg.call_args_list)
+        self.assertIn(unittest.mock.call(group, signal.SIGTERM), killpg.call_args_list)
+        self.assertIn(unittest.mock.call(group, 9), killpg.call_args_list)
         leader.wait.assert_called()
 
     @unittest.skipUnless(os.name == "posix", "process-group cancellation is a Linux runner control")

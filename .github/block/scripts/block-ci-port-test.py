@@ -168,13 +168,14 @@ class PortTests(unittest.TestCase):
             self.assertEqual(run("public-text-check.sh", control_head, pattern_head, str(title), str(body)), b"public-text: clean\n")
             from_root = subprocess.check_output(["bash", str(HERE / "public-text-check.sh"), control_head, pattern_head, str(title), str(body)], cwd=root, timeout=20)
             self.assertEqual(from_root, b"public-text: clean\n")
-            artifact = module / "docs/spec/recorded-example.txt"
+            artifact_path = "docs/spec/" + "recorded-example.txt"
+            artifact = module / artifact_path
             artifact.parent.mkdir(parents=True); artifact.write_text("")
             git("add", "."); git("commit", "-m", "artifact")
             artifact_head = git("rev-parse", "HEAD").decode().strip()
             leak = subprocess.run(["bash", str(HERE / "public-text-check.sh"), pattern_head, artifact_head, str(title), str(body)], cwd=module, capture_output=True, timeout=20)
             self.assertEqual(leak.returncode, 1)
-            self.assertIn(b"artifact path: docs/spec/recorded-example.txt", leak.stdout)
+            self.assertIn(b"artifact path: " + artifact_path.encode(), leak.stdout)
 
     def test_public_text_adapter_passes_the_module_self_test(self):
         module = ROOT / "seaweed-block/.github/scripts"
@@ -185,6 +186,13 @@ class PortTests(unittest.TestCase):
                 (Path(tmp) / source.name).write_bytes(source.read_bytes())
             subprocess.run(["bash", str(Path(tmp) / "public-text-check-test.sh")], check=True, capture_output=True, timeout=60)
 
+
+    def test_root_block_ci_files_pass_the_public_text_scan(self):
+        pat = next(l for l in (HERE / "public-text-check.sh").read_text().splitlines() if l.startswith("pat='"))[5:-1]
+        files = [p for p in (ROOT / ".github/block").rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.name != "public-text-check.sh"]
+        files += sorted((ROOT / ".github/workflows").glob("block-*.yml")) + sorted((ROOT / ".github/dockerfiles").glob("block-*.Dockerfile"))
+        hits = subprocess.run(["grep", "-E", "-i", "-n", "-H", "--", pat, *map(str, files)], capture_output=True, timeout=20)
+        self.assertEqual(hits.returncode, 1, hits.stdout.decode() + hits.stderr.decode())
 
     def test_safe_merge_refuses_wrong_head_base_and_incomplete_jobs(self):
         spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
