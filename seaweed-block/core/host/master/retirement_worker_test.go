@@ -97,8 +97,11 @@ func TestRetirementWorkerServingWithOneHundredSlowHeads(t *testing.T) {
 			cfg := original.cfg
 			closeTestMaster(t, original)
 			entered := make(chan struct{}, 1)
+			completed := make(chan string, len(ids))
+			logs := &syncBuffer{}
+			cfg.Logger = log.New(logs, "", 0)
 			var active, maximum atomic.Int32
-			cfg.LayoutReadHead = func(ctx context.Context, _ lifecycle.VolumeSpec) (layout.Head, error) {
+			cfg.LayoutReadHead = func(ctx context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
 				n := active.Add(1)
 				defer active.Add(-1)
 				for old := maximum.Load(); n > old && !maximum.CompareAndSwap(old, n); old = maximum.Load() {
@@ -115,6 +118,7 @@ func TestRetirementWorkerServingWithOneHundredSlowHeads(t *testing.T) {
 				defer timer.Stop()
 				select {
 				case <-timer.C:
+					completed <- spec.VolumeID
 					return layout.Head{State: layout.StateDeleted}, nil
 				case <-ctx.Done():
 					return layout.Head{}, ctx.Err()
@@ -158,6 +162,32 @@ func TestRetirementWorkerServingWithOneHundredSlowHeads(t *testing.T) {
 				}
 			case <-ctx.Done():
 				t.Fatal("product tick waits for retirement read")
+			}
+			if !held {
+				// Complete the entire ten-second pass: serving early alone would
+				// miss a one-read budget or a five-second total cap on the scan.
+				passDeadline := time.Now().Add(15 * time.Second)
+				want := "eligible=100 reads=100 timeouts=0 retired=0"
+				for !strings.Contains(logs.String(), want) && time.Now().Before(passDeadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if !strings.Contains(logs.String(), want) || !strings.Contains(logs.String(), "kept_by_spec:100") || strings.Count(logs.String(), "deletion retirement pass") != 2 {
+					t.Fatalf("one full pass did not finish with all counters: %s", logs.String())
+				}
+				if elapsed := time.Since(started); elapsed <= 5*time.Second {
+					t.Fatalf("slow pass took %s, must cross the per-call five-second bound", elapsed)
+				}
+				for _, id := range ids {
+					select {
+					case got := <-completed:
+						if got != id {
+							t.Fatalf("completed visit=%s, want %s", got, id)
+						}
+					default:
+						t.Fatalf("no completed visit for %s", id)
+					}
+				}
+				t.Logf("completed one pass across all %d records through %s in %s; %s", len(ids), ids[len(ids)-1], time.Since(started), want)
 			}
 			closeTestMaster(t, h) // child bounds cancellation and all joins
 			if active.Load() != 0 || maximum.Load() != 1 {
