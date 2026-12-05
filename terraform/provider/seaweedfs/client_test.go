@@ -522,3 +522,16 @@ func TestJSONNormalizersPreserveLargeNumbers(t *testing.T) {
 		t.Fatal("expected trailing JSON to be rejected")
 	}
 }
+
+func TestPoliciesNormalizeStatementShapeSidAndConditions(t *testing.T) {
+	t.Parallel()
+
+	configured := `{"Version":"2012-10-17","Statement":{"Sid":"","Effect":"Allow","Action":"s3:GetObject","Resource":"*","Condition":{"StringEquals":{"aws:username":"alice"}}}}`
+	seaweedFS := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["*"],"Condition":{"StringEquals":{"aws:username":["alice"]}}}]}`
+	if !policiesSemanticallyEqual(configured, seaweedFS) {
+		t.Fatal("expected equivalent policy documents to compare equal")
+	}
+	if policiesSemanticallyEqual(seaweedFS, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["*"],"Condition":{"StringEquals":{"aws:username":["alice","bob"]}}}]}`) {
+		t.Fatal("expected different condition values to compare different")
+	}
+}

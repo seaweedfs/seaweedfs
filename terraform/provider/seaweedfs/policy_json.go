@@ -59,12 +59,29 @@ func normalizePolicyDocument(raw string) (string, error) {
 	if !ok {
 		if statement, isObject := document["Statement"].(map[string]any); isObject {
 			statements = []any{statement}
+			document["Statement"] = statements
 		}
 	}
 	for _, rawStatement := range statements {
 		statement, ok := rawStatement.(map[string]any)
 		if !ok {
 			continue
+		}
+		if sid, ok := statement["Sid"].(string); ok && sid == "" {
+			delete(statement, "Sid")
+		}
+		if conditions, ok := statement["Condition"].(map[string]any); ok {
+			for _, rawOperator := range conditions {
+				operator, ok := rawOperator.(map[string]any)
+				if !ok {
+					continue
+				}
+				for key, conditionValue := range operator {
+					if _, isList := conditionValue.([]any); !isList {
+						operator[key] = []any{conditionValue}
+					}
+				}
+			}
 		}
 		for _, key := range []string{"Action", "NotAction", "Resource", "NotResource"} {
 			if item, ok := statement[key].(string); ok {
