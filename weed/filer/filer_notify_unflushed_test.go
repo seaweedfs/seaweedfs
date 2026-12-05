@@ -1,7 +1,6 @@
 package filer
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -22,8 +21,9 @@ func restartOnStore(t *testing.T, store FilerStore, host pb.ServerAddress) (*Fil
 	f.LocalMetaLogBuffer.ShutdownLogBuffer()
 	f.LocalMetaLogBuffer.WaitForShutdown()
 	var flushed []byte
-	f.LocalMetaLogBuffer = log_buffer.NewLogBuffer("local", time.Hour, func(_ *log_buffer.LogBuffer, _, _ time.Time, buf []byte, _, _ int64) {
+	f.LocalMetaLogBuffer = log_buffer.NewLogBuffer("local", time.Hour, func(_ *log_buffer.LogBuffer, _, stopTime time.Time, buf []byte, _, _ int64) {
 		flushed = append(flushed, buf...)
+		f.noteMetaLogFlushed(stopTime.UnixNano())
 	}, nil, nil)
 	t.Cleanup(func() {
 		close(f.deletionQuit)
@@ -41,29 +41,57 @@ func restartOnStore(t *testing.T, store FilerStore, host pb.ServerAddress) (*Fil
 	}
 }
 
+func keptMetaLogKeys(store *stubFilerStore) (keys []string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for key := range store.kv {
+		if strings.HasPrefix(key, KvKeyUnflushedMetaLog) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+func addMetaLogEvent(t *testing.T, f *Filer, data string) int64 {
+	t.Helper()
+	tsNs, err := f.LocalMetaLogBuffer.AddDataToBufferAndGetTs([]byte("/dir"), []byte(data), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tsNs
+}
+
 func TestShutdownKeepsUnflushedMetaLogForNextStart(t *testing.T) {
 	store := newStubFilerStore()
 	first := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.1:8888", "", "", "", "", 255, nil)
 	first.SetStore(store)
 	var wantTs []int64
+	var wantData []string
 	for i := 0; i < 3; i++ {
-		tsNs, err := first.LocalMetaLogBuffer.AddDataToBufferAndGetTs([]byte("/dir"), []byte(fmt.Sprintf("event %d", i)), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantTs = append(wantTs, tsNs)
+		wantData = append(wantData, fmt.Sprintf("event %d", i))
+		wantTs = append(wantTs, addMetaLogEvent(t, first, wantData[i]))
 	}
 	// No master to assign a volume, and the shutdown flush budget already spent.
 	first.flushCancel()
 	first.Shutdown()
-
-	if _, err := store.KvGet(context.Background(), []byte(KvKeyUnflushedMetaLog)); err != nil {
-		t.Fatalf("shutdown kept no unflushed metadata log: %v", err)
+	if len(keptMetaLogKeys(store)) == 0 {
+		t.Fatal("shutdown kept no unflushed metadata log")
 	}
 
-	// The address changes across the restart, as a pod IP does.
-	second, stop := restartOnStore(t, store, "10.0.0.2:8888")
-	if fence := second.LogFenceTsNs(); fence <= wantTs[len(wantTs)-1] {
+	// The address changes on every restart, as a pod IP does, and the second
+	// start cannot flush either: its shutdown keeps the restored events again.
+	second := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.2:8888", "", "", "", "", 255, nil)
+	second.SetStore(store)
+	if len(keptMetaLogKeys(store)) == 0 {
+		t.Fatal("restored copy dropped before a flush wrote it")
+	}
+	wantData = append(wantData, "event after restart")
+	wantTs = append(wantTs, addMetaLogEvent(t, second, wantData[3]))
+	second.flushCancel()
+	second.Shutdown()
+
+	third, stop := restartOnStore(t, store, "10.0.0.3:8888")
+	if fence := third.LogFenceTsNs(); fence <= wantTs[len(wantTs)-1] {
 		t.Errorf("new stamps start at %d, not above the restored %d", fence, wantTs[len(wantTs)-1])
 	}
 	got := stop()
@@ -71,14 +99,12 @@ func TestShutdownKeepsUnflushedMetaLogForNextStart(t *testing.T) {
 		t.Fatalf("restored %d entries, want %d", len(got), len(wantTs))
 	}
 	for i, entry := range got {
-		if entry.TsNs != wantTs[i] || string(entry.Data) != fmt.Sprintf("event %d", i) || string(entry.Key) != "/dir" {
-			t.Errorf("entry %d = ts %d key %q data %q, want ts %d", i, entry.TsNs, entry.Key, entry.Data, wantTs[i])
+		if entry.TsNs != wantTs[i] || string(entry.Data) != wantData[i] || string(entry.Key) != "/dir" {
+			t.Errorf("entry %d = ts %d key %q data %q, want ts %d data %q", i, entry.TsNs, entry.Key, entry.Data, wantTs[i], wantData[i])
 		}
 	}
-	for key := range store.kv {
-		if strings.HasPrefix(key, KvKeyUnflushedMetaLog) {
-			t.Errorf("restored log left %s behind", key)
-		}
+	if keys := keptMetaLogKeys(store); len(keys) != 0 {
+		t.Errorf("flushed restored log left %v behind", keys)
 	}
 }
 

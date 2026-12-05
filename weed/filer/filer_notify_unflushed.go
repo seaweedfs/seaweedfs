@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -39,6 +41,15 @@ func (f *Filer) scopedUnflushedMetaLogKey() string {
 	return KvKeyUnflushedMetaLog + "." + f.Dlm.Host.ToHttpAddress()
 }
 
+// restoredMetaLog holds the kept copies a start restored until the log buffer
+// has flushed everything restored from them.
+type restoredMetaLog struct {
+	sync.Mutex
+	parts       map[string]int
+	tsNs        int64
+	flushedTsNs int64
+}
+
 func unflushedMetaLogPartKey(key string, part int) []byte {
 	return []byte(fmt.Sprintf("%s.part.%05d", key, part))
 }
@@ -59,6 +70,14 @@ func (f *Filer) keepUnflushedMetaLog(buf []byte) error {
 		return fmt.Errorf("no filer store")
 	}
 	ctx := context.Background()
+	// This shutdown's flushes and what it keeps now cover a copy restored at
+	// the last start.
+	f.restoredMetaLog.Lock()
+	for key, parts := range f.restoredMetaLog.parts {
+		f.deleteUnflushedMetaLog(ctx, key, parts)
+	}
+	f.restoredMetaLog.parts = nil
+	f.restoredMetaLog.Unlock()
 	key := f.unflushedMetaLogKey()
 	parts, err := f.unflushedMetaLogParts(ctx, key)
 	if errors.Is(err, ErrKvNotFound) {
@@ -108,8 +127,28 @@ func (f *Filer) deleteUnflushedMetaLog(ctx context.Context, key string, parts in
 	}
 }
 
+// noteMetaLogFlushed drops a restored copy once a flush covers its last entry.
+func (f *Filer) noteMetaLogFlushed(stopTsNs int64) {
+	f.restoredMetaLog.Lock()
+	defer f.restoredMetaLog.Unlock()
+	f.restoredMetaLog.flushedTsNs = max(f.restoredMetaLog.flushedTsNs, stopTsNs)
+	f.dropRestoredMetaLogLocked()
+}
+
+func (f *Filer) dropRestoredMetaLogLocked() {
+	r := &f.restoredMetaLog
+	if len(r.parts) == 0 || r.flushedTsNs < r.tsNs {
+		return
+	}
+	for key, parts := range r.parts {
+		f.deleteUnflushedMetaLog(context.Background(), key, parts)
+	}
+	r.parts = nil
+}
+
 // replayUnflushedMetaLog puts the log kept by the last shutdown back into the
-// log buffer with its original timestamps; the buffer flushes it as usual.
+// log buffer with its original timestamps; the buffer flushes it as usual, and
+// the kept copy stays until that flush lands.
 func (f *Filer) replayUnflushedMetaLog() {
 	ctx := context.Background()
 	keys := []string{KvKeyUnflushedMetaLog}
@@ -140,6 +179,10 @@ func (f *Filer) replayUnflushedMetaLog() {
 		return
 	}
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].TsNs < entries[j].TsNs })
+	f.restoredMetaLog.Lock()
+	f.restoredMetaLog.parts, f.restoredMetaLog.tsNs = read, math.MaxInt64
+	f.restoredMetaLog.Unlock()
+	var lastTsNs int64
 	for _, logEntry := range entries {
 		logEntry.Offset = -1
 		if err := f.LocalMetaLogBuffer.AddLogEntryToBuffer(logEntry); err != nil {
@@ -147,10 +190,12 @@ func (f *Filer) replayUnflushedMetaLog() {
 			continue
 		}
 		f.metaLogInflight.delivered(logEntry.TsNs)
+		lastTsNs = logEntry.TsNs
 	}
-	for key, parts := range read {
-		f.deleteUnflushedMetaLog(ctx, key, parts)
-	}
+	f.restoredMetaLog.Lock()
+	f.restoredMetaLog.tsNs = lastTsNs
+	f.dropRestoredMetaLogLocked()
+	f.restoredMetaLog.Unlock()
 	glog.V(0).Infof("restored %d metadata log entries the last shutdown could not flush", len(entries))
 }
 

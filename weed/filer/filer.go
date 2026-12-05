@@ -105,6 +105,7 @@ type Filer struct {
 	manifestRetryQueue            *DeletionRetryQueue
 	persistedLogCache             *persistedLogCache
 	metaLogInflight               metaLogInflight
+	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta

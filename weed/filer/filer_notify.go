@@ -438,6 +438,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 		}
 		buf = buf[len(piece):]
 	}
+	f.noteMetaLogFlushed(stopTime.UnixNano())
 }
 
 // nextLogPiece returns the leading piece of a flushed log buffer, at most
