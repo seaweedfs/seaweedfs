@@ -30,8 +30,10 @@ writing guest:
 6. **An operator failover can be undone by an automatic rebalance.** With `sync-all`, or `sync-quorum` and two
    replicas, a rebalance blockmaster decided just before `sw-block ops failover` can still be applied after it and move
    the primary again. No acknowledged write is lost. After a failover, read the line with
-   `sw-block ops volumes --master-api <addr> -o json`, again before relying on it, and if the primary moved, repeat
-   the failover against it.
+   `sw-block ops volumes --master-api <addr> -o json`, and if the primary moved, repeat the failover against it. A
+   read shows the line at that moment only: blockmaster applies the queued rebalance when its assignment queue reaches
+   it, not at a fixed time, so the primary can still move after any read, and the guest is then started again on the
+   new primary (item 4).
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
