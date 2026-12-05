@@ -18,8 +18,8 @@ class PortTests(unittest.TestCase):
         self.assertEqual(text.count(marker), 1)
         step = text.split(marker, 1)[1].split("\n      - name:", 1)[0]
         self.assertIn("if: matrix.suite == 'unit'", step)
-        self.assertIn("python3 -B .github/scripts/doc-links-check-test.py", step)
-        self.assertIn("python3 -I .github/scripts/doc-links-check.py .", step)
+        self.assertIn("python3 -B ../.github/block/scripts/doc-links-check-test.py", step)
+        self.assertIn("python3 -I ../.github/block/scripts/doc-links-check.py .", step)
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("|| true", step)
 
