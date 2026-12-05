@@ -95,6 +95,23 @@ func TestBucketConfigurationComparisonUsesTypedValues(t *testing.T) {
 	}
 }
 
+func TestBucketConfigurationComparisonTreatsEmptyListsAsAbsent(t *testing.T) {
+	desired := `{"CORSRules":[{"AllowedHeaders":[],"AllowedMethods":["GET"],"AllowedOrigins":["*"]}]}`
+	remote := `{"CORSRules":[{"AllowedMethods":["GET"],"AllowedOrigins":["*"]}]}`
+	normalize := normalizeBucketConfiguration[s3types.CORSConfiguration]
+	desiredNormalized, err := normalizeBucketConfigurationForComparison(normalize, desired)
+	if err != nil {
+		t.Fatalf("normalize desired configuration: %v", err)
+	}
+	remoteNormalized, err := normalizeBucketConfigurationForComparison(normalize, remote)
+	if err != nil {
+		t.Fatalf("normalize remote configuration: %v", err)
+	}
+	if desiredNormalized != remoteNormalized {
+		t.Fatalf("configurations differ:\nwant %s\ngot  %s", desiredNormalized, remoteNormalized)
+	}
+}
+
 func TestIsMissingBucketConfigurationWhenBucketIsGone(t *testing.T) {
 	for _, code := range []string{"NoSuchBucket", "HTTP404"} {
 		if !isMissingBucketConfiguration(iamError{Code: code}) {

@@ -360,7 +360,33 @@ func normalizeBucketConfigurationForComparison(normalize func(string) (string, e
 	if err != nil {
 		return "", err
 	}
-	return normalizeJSONString(typed)
+	value, err := decodeJSONValue(typed)
+	if err != nil {
+		return "", err
+	}
+	normalized, err := json.Marshal(omitEmptyJSONLists(omitNullJSONValues(value)))
+	if err != nil {
+		return "", err
+	}
+	return string(normalized), nil
+}
+
+func omitEmptyJSONLists(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			if list, ok := child.([]any); ok && len(list) == 0 {
+				delete(typed, key)
+				continue
+			}
+			typed[key] = omitEmptyJSONLists(child)
+		}
+	case []any:
+		for i, child := range typed {
+			typed[i] = omitEmptyJSONLists(child)
+		}
+	}
+	return value
 }
 
 func isMissingBucketConfiguration(err error) bool {
