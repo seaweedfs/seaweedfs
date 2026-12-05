@@ -321,7 +321,14 @@ func (mc *MasterClient) resetVidMap() {
 }
 
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
-	var nextHintedLeader pb.ServerAddress
+	var nextHintedLeader, redirectedFrom pb.ServerAddress
+	// A canceled client keeps an address for unary queries (see below), so
+	// give back the redirecting master if the hinted leader never answered.
+	defer func() {
+		if ctx.Err() != nil && redirectedFrom != "" && mc.getCurrentMaster() == "" {
+			mc.setCurrentMaster(redirectedFrom)
+		}
+	}()
 	failedMasters := make(map[pb.ServerAddress]struct{})
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
@@ -340,6 +347,11 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 				return
 			default:
 				target := nextHintedLeader
+				// the redirecting master cannot serve leader-only calls
+				if current := mc.getCurrentMaster(); current != "" {
+					redirectedFrom = current
+				}
+				mc.setCurrentMaster("")
 				nextHintedLeader = mc.tryConnectToMaster(ctx, target)
 				if nextHintedLeader == "" {
 					// connection to target failed; remember it so we skip
@@ -353,6 +365,7 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 		// only clear the serving address on an unintended disconnect.
 		if ctx.Err() == nil {
 			mc.setCurrentMaster("")
+			redirectedFrom = ""
 		}
 	}
 }
@@ -373,16 +386,22 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		}
 		glog.V(1).Infof("%s.%s masterClient gRPC stream established to %s in %v", mc.FilerGroup, mc.clientType, master, time.Since(connectStartTime))
 
-		// The stream is usable for queries before registration, so callers
-		// blocked in GetMaster (e.g. loading a chunked filer.conf during
-		// startup) proceed while the announce gate still holds.
-		mc.setCurrentMaster(master)
-
 		if mc.announceCh != nil {
 			select {
 			case <-mc.announceCh:
-			case <-ctx.Done():
-				return ctx.Err()
+			default:
+				// The stream is usable for queries before registration, so
+				// callers blocked in GetMaster (e.g. loading a chunked
+				// filer.conf during startup) proceed while the announce gate
+				// still holds. Otherwise wait for the first answer: a follower
+				// only names the leader, and queries sent to it fail with
+				// "Not current leader".
+				mc.setCurrentMaster(master)
+				select {
+				case <-mc.announceCh:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 
