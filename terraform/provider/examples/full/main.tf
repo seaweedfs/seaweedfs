@@ -25,7 +25,6 @@ resource "seaweedfs_bucket" "smoke" {
 
 resource "seaweedfs_iam_user" "smoke" {
   name = "terraform-provider-smoke"
-  path = "/terraform/"
 }
 
 resource "seaweedfs_iam_access_key" "smoke" {
