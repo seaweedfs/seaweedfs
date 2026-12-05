@@ -209,7 +209,7 @@ jobs:
           # have no parent. Ordinary PRs use the merge commit's base parent.
           : >"$plan/changed.txt"
           if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
-            git diff --relative --name-only HEAD^1 HEAD -- . >"$plan/changed.txt"
+            git diff --relative --name-only --no-renames HEAD^1 HEAD -- . >"$plan/changed.txt"
           fi
           python3 -I ../.github/block/scripts/unit-test-shards.py "$mod" "$plan" "$EVENT" "$HEAD_REF" "$plan/changed.txt" <"$plan/all.txt"
           python3 -I ../.github/block/scripts/run-unit-groups.py "$plan" "$CI_EVIDENCE_DIR" "$RUNNER_TEMP/unit-group-tmp" \

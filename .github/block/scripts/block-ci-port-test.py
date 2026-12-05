@@ -40,7 +40,7 @@ class PortTests(unittest.TestCase):
                 self.assertIn('".github/workflows/block-*.yml"', text)
         test = (ROOT / ".github/workflows/block-test.yml").read_text()
         self.assertIn("- master", test)
-        self.assertIn("git diff --relative --name-only HEAD^1 HEAD -- .", test)
+        self.assertIn("git diff --relative --name-only --no-renames HEAD^1 HEAD -- .", test)
         self.assertIn("go test (linux)", test)
         self.assertIn("process-level tests (real binaries)", test)
         post = (ROOT / ".github/workflows/block-post-merge-review.yml").read_text()
