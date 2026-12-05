@@ -584,7 +584,11 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Get metadata for ownership check
-		data, err := h.readTableMetadataAttr(r.Context(), client, tablePath)
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
+			return err
+		}
+		data, err := tableMetadata(table)
 		if err != nil {
 			return err
 		}
@@ -593,18 +597,20 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 		}
 
 		// Get policy
-		policy, err = h.getExtendedAttribute(r.Context(), client, tablePath, ExtendedKeyPolicy)
+		policy, err = extendedAttr(table, ExtendedKeyPolicy)
 		if err != nil {
 			return err
 		}
 
-		if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return fmt.Errorf("failed to read policy: %w", err)
+		}
+		bucketPolicy = policyFromEntry(bucket)
+		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		if bucketTags, err = h.readTags(r.Context(), client, bucketPath); err != nil {
-			return err
-		}
-		tableTags, err = h.readTags(r.Context(), client, tablePath)
+		tableTags, err = tagsFromEntry(table)
 		return err
 	})
 

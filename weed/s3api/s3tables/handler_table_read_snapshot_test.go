@@ -2,6 +2,7 @@ package s3tables
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,20 +17,29 @@ import (
 
 // A table read answers from the table record it looked up. When the table is
 // deleted and created again while the read is still deciding, the read used to
-// take the owner from the first record and the policy and tags from the
-// second: a caller the first record denies could list the second one's tags
-// under the second one's policy, and a caller the first record allows was
-// refused by a record it was never authorized against. The answer now follows
-// the first record alone.
+// take the metadata from the first record and the policy, tags or maintenance
+// configuration and status from the second: a caller the first record denies
+// could read its metadata, or the second one's tags, under the second one's
+// policy, and a caller the first record allows was refused by, or handed the
+// configuration or status of, a record it was never authorized against. The
+// answer now follows the first record alone.
 func TestTableReadsAnswerFromTheRecordTheyRead(t *testing.T) {
 	const (
 		allow = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3tables:*","Resource":"*"}]}`
 		deny  = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:*","Resource":"*"}]}`
 	)
-	readActions := []string{"s3tables:ListTagsForResource"}
+	readActions := []string{"s3tables:ListTagsForResource", "s3tables:GetTable", "s3tables:GetTablePolicy",
+		"s3tables:GetTableMaintenanceConfiguration", "s3tables:GetTableMaintenanceJobStatus"}
 	namespacePath := GetNamespacePath(renameTestBucket, "ns")
 	tableARN, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "t")
 	require.NoError(t, err)
+	maintenance := func(sizeMB int) []byte {
+		return []byte(fmt.Sprintf(
+			`{"icebergCompaction":{"status":"enabled","settings":{"icebergCompaction":{"targetFileSizeMB":%d}}}}`, sizeMB))
+	}
+	maintenanceStatus := func(run string) []byte {
+		return []byte(fmt.Sprintf(`{"icebergCompaction":{"status":"Failed","failureMessage":%q}}`, run))
+	}
 
 	for _, direction := range []struct {
 		name            string
@@ -37,9 +47,13 @@ func TestTableReadsAnswerFromTheRecordTheyRead(t *testing.T) {
 		answerFromFirst map[string]int
 	}{
 		{"an allowed table recreated as denied", allow, deny, map[string]int{
-			"ListTagsForResource": http.StatusOK}},
+			"ListTagsForResource": http.StatusOK,
+			"GetTable":            http.StatusOK, "GetTablePolicy": http.StatusOK,
+			"GetTableMaintenanceConfiguration": http.StatusOK, "GetTableMaintenanceJobStatus": http.StatusOK}},
 		{"a denied table recreated as allowed", deny, allow, map[string]int{
-			"ListTagsForResource": http.StatusForbidden}},
+			"ListTagsForResource": http.StatusForbidden,
+			"GetTable":            http.StatusNotFound, "GetTablePolicy": http.StatusForbidden,
+			"GetTableMaintenanceConfiguration": http.StatusForbidden, "GetTableMaintenanceJobStatus": http.StatusForbidden}},
 	} {
 		for _, op := range []struct {
 			operation string
@@ -49,6 +63,16 @@ func TestTableReadsAnswerFromTheRecordTheyRead(t *testing.T) {
 		}{
 			{"ListTagsForResource", &ListTagsForResourceRequest{ResourceARN: tableARN},
 				`"record":"first"`, `"record":"next"`},
+			{"GetTable", &GetTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t"},
+				"/ns/t/metadata/v3.metadata.json", "s3://recreated/"},
+			{"GetTablePolicy", &GetTablePolicyRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t"},
+				`\"Effect\":\"Allow\"`, `\"Effect\":\"Deny\"`},
+			{"GetTableMaintenanceConfiguration",
+				&GetTableMaintenanceConfigurationRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t"},
+				`"targetFileSizeMB":111`, `"targetFileSizeMB":222`},
+			{"GetTableMaintenanceJobStatus",
+				&GetTableMaintenanceJobStatusRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t"},
+				`"failureMessage":"first run"`, `"failureMessage":"next run"`},
 		} {
 			t.Run(direction.name+"/"+op.operation, func(t *testing.T) {
 				fs, m := startRenameManager(t)
@@ -57,6 +81,8 @@ func TestTableReadsAnswerFromTheRecordTheyRead(t *testing.T) {
 				first := fs.Get(namespacePath, "t").Extended
 				first[ExtendedKeyPolicy] = []byte(direction.first)
 				first[ExtendedKeyTags] = []byte(`{"record":"first"}`)
+				first[ExtendedKeyMaintenance] = maintenance(111)
+				first[ExtendedKeyMaintenanceStatus] = maintenanceStatus("first run")
 				fs.Put(namespacePath, "t", first)
 
 				nextMeta, err := json.Marshal(tableMetadataInternal{Name: "t", Namespace: "ns", Format: "ICEBERG",
@@ -64,10 +90,12 @@ func TestTableReadsAnswerFromTheRecordTheyRead(t *testing.T) {
 					MetadataLocation: "s3://recreated/metadata/v1.metadata.json"})
 				require.NoError(t, err)
 				next := map[string][]byte{
-					ExtendedKeyMetadata:        nextMeta,
-					ExtendedKeyMetadataVersion: []byte("1"),
-					ExtendedKeyPolicy:          []byte(direction.next),
-					ExtendedKeyTags:            []byte(`{"record":"next"}`),
+					ExtendedKeyMetadata:          nextMeta,
+					ExtendedKeyMetadataVersion:   []byte("1"),
+					ExtendedKeyPolicy:            []byte(direction.next),
+					ExtendedKeyTags:              []byte(`{"record":"next"}`),
+					ExtendedKeyMaintenance:       maintenance(222),
+					ExtendedKeyMaintenanceStatus: maintenanceStatus("next run"),
 				}
 				// The table is replaced as soon as the read has looked it up
 				// once, before any later lookup returns.
