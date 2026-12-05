@@ -132,6 +132,10 @@ type flags struct {
 	// volumeLockDirTestOnly replaces durable.HostVolumeLockDir (hidden,
 	// test-only; refused under systemd).
 	volumeLockDirTestOnly string
+	// volumeLockDir is the same override for a one-user trial run on a
+	// disposable host (sw-block mini): it lets the run keep every path in
+	// its own directory, without root. Refused under systemd, as above.
+	volumeLockDir string
 
 	// WAL retention window past checkpoint LSN. Zero = strict
 	// checkpoint-driven recycle. Non-zero = walstore relaxes the
@@ -285,6 +289,9 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 			"sync-* modes fail foreground writes when required replica acknowledgement is unavailable.")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.StringVar(&f.volumeLockDirTestOnly, volumeLockDirTestOnlyFlag, "", "")
+	fs.StringVar(&f.volumeLockDir, "volume-lock-dir", "",
+		"trial runs only: the volume lock directory instead of "+durable.HostVolumeLockDir+
+			"; one process per volume is then enforced only among processes using the same directory; refused under systemd")
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { printVisibleUsage(fs) }
 	if err := fs.Parse(args); err != nil {
@@ -331,6 +338,15 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	}
 	if err := checkMasterTLS(f); err != nil {
 		return flags{}, err
+	}
+	if f.volumeLockDir != "" {
+		if f.volumeLockDirTestOnly != "" {
+			return flags{}, fmt.Errorf("--volume-lock-dir and --%s both given: pass one", volumeLockDirTestOnlyFlag)
+		}
+		if os.Getenv("INVOCATION_ID") != "" {
+			return flags{}, fmt.Errorf("--volume-lock-dir is for trial runs and refused under systemd (INVOCATION_ID is set): the one-process-per-host guarantee needs %s", durable.HostVolumeLockDir)
+		}
+		f.volumeLockDirTestOnly = f.volumeLockDir
 	}
 	if f.volumeLockDirTestOnly != "" && os.Getenv("INVOCATION_ID") != "" {
 		return flags{}, fmt.Errorf("--%s is test-only and refused under systemd (INVOCATION_ID is set): the one-process-per-host guarantee needs %s", volumeLockDirTestOnlyFlag, durable.HostVolumeLockDir)
@@ -757,7 +773,7 @@ func runVolume(f flags, exits *processExit) int {
 			VolumeLockDirTestOnly: f.volumeLockDirTestOnly,
 		}
 		if f.volumeLockDirTestOnly != "" {
-			fmt.Fprintf(os.Stderr, "blockvolume: volume lock directory %s is a test override: the one-process-per-host guarantee does not hold\n", f.volumeLockDirTestOnly)
+			fmt.Fprintf(os.Stderr, "blockvolume: volume lock directory %s is an override: one process per volume is enforced only among processes using it\n", f.volumeLockDirTestOnly)
 		}
 		var chunkErr error
 		var chunk chunkWiring

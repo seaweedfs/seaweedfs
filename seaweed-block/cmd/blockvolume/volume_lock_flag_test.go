@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 )
 
 // The test lock directory override is refused under systemd
@@ -48,5 +50,41 @@ func TestVolumeLockDirTestOnlyHiddenFromHelp(t *testing.T) {
 	}
 	if strings.Contains(string(out), volumeLockDirTestOnlyFlag) {
 		t.Fatalf("--help lists the test override:\n%s", out)
+	}
+}
+
+// The trial lock directory (sw-block mini) takes the same path as the test
+// override: accepted outside systemd, refused under it, refused together
+// with the test override.
+func TestVolumeLockDirTrialFlag(t *testing.T) {
+	base := append(phase150RequiredBlockvolumeArgs(), "--durable-root="+t.TempDir(), "--durable-impl=walstore")
+	dir := t.TempDir()
+	t.Setenv("INVOCATION_ID", "")
+	f, err := parseFlags(append(base, "--volume-lock-dir="+dir))
+	if err != nil || f.volumeLockDirTestOnly != dir {
+		t.Fatalf("the trial lock dir outside systemd: %q %v", f.volumeLockDirTestOnly, err)
+	}
+	if _, err := parseFlags(append(base, "--volume-lock-dir="+dir, "--volume-lock-dir-test-only="+dir)); err == nil || !strings.Contains(err.Error(), "both given") {
+		t.Fatalf("both overrides were accepted: %v", err)
+	}
+	t.Setenv("INVOCATION_ID", "0123456789abcdef")
+	if _, err := parseFlags(append(base, "--volume-lock-dir="+dir)); err == nil || !strings.Contains(err.Error(), "refused under systemd") {
+		t.Fatalf("the trial lock dir was accepted under systemd: %v", err)
+	}
+}
+
+// Without either flag the lock directory stays the host one: the provider
+// gets no override, so it uses durable.HostVolumeLockDir.
+func TestVolumeLockDirDefaultIsTheHostDirectory(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "")
+	f, err := parseFlags(append(phase150RequiredBlockvolumeArgs(), "--durable-root="+t.TempDir(), "--durable-impl=walstore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.volumeLockDir != "" || f.volumeLockDirTestOnly != "" {
+		t.Fatalf("a default start overrides the lock directory: %q %q", f.volumeLockDir, f.volumeLockDirTestOnly)
+	}
+	if durable.HostVolumeLockDir != "/run/sw-block/locks" {
+		t.Fatalf("the host lock directory moved: %s", durable.HostVolumeLockDir)
 	}
 }

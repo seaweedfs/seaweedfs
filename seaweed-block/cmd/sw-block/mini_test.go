@@ -145,7 +145,9 @@ func TestMiniWalstoreFlagsAreThePage(t *testing.T) {
 			}
 		}
 		for f := range got {
-			if _, ok := page[f]; !ok {
+			// mini keeps the volume lock under --dir, so it needs no root
+			// (the page's unit uses the host lock directory).
+			if _, ok := page[f]; !ok && f != "--volume-lock-dir" {
 				t.Errorf("%s: mini passes %s; the page's swb_start does not", c.binary, f)
 			}
 		}
@@ -442,7 +444,8 @@ func wantChunkCommands(dir, id string) map[string][]string {
 			"--data-addr", "127.0.0.1:9201", "--ctrl-addr", "127.0.0.1:9202", "--status-addr", "127.0.0.1:9203",
 			"--durable-root", filepath.Join(dir, "vol"), "--durable-impl", "walstore-chunk", "--durable-blocks", "65536", "--durable-blocksize", "4096",
 			"--chunk-filer", "127.0.0.1:18888", "--chunk-path", "/swblock/chunks", "--chunk-control-endpoint", "--workspace-lease", "--layout-id", id,
-			"--nvme-listen", "127.0.0.1:4420", "--nvme-subsysnqn", "nqn.2026-05.io.seaweedfs:v1"},
+			"--nvme-listen", "127.0.0.1:4420", "--nvme-subsysnqn", "nqn.2026-05.io.seaweedfs:v1",
+			"--volume-lock-dir", filepath.Join(dir, "locks"), "--chunk-snapshot-schedule", "off"},
 	}
 }
 
