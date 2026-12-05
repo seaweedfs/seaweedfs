@@ -9,31 +9,39 @@ import sys
 import urllib.parse
 
 SKIP_DIRS = {".git", "node_modules", "vendor"}
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1")
-INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*(<[^>]*>|[^\s)]+)")
-REFERENCE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
+INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*(<[^>\n]*>|(?:[^\s()]|\([^\s()]*\))+)")
+REFERENCE = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)", re.M)
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
+def paragraph_targets(first, lines):
+    # A link label may wrap, so links are matched per paragraph.
+    text = INLINE_CODE.sub("", "\n".join(lines))
+    found = [(m.start(), m.group(1)) for regex in (INLINE_LINK, REFERENCE) for m in regex.finditer(text)]
+    for pos, target in sorted(found):
+        yield first + text.count("\n", 0, pos), target
+
+
 def link_targets(text):
-    fence = None
-    for lineno, line in enumerate(text.splitlines(), 1):
+    fence, block, first = None, [], 1
+    for lineno, line in enumerate(text.splitlines() + [""], 1):
         m = FENCE.match(line)
-        if m:
-            if fence is None:
-                fence = m.group(1)
-            elif m.group(1) == fence:
+        if fence is not None:
+            # Only a fence of the same character, at least as long, closes it.
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
                 fence = None
             continue
-        if fence is not None:
+        if m or not line.strip():
+            yield from paragraph_targets(first, block)
+            block = []
+            if m:
+                fence = m.group(1)
             continue
-        line = INLINE_CODE.sub("", line)
-        for m in INLINE_LINK.finditer(line):
-            yield lineno, m.group(1)
-        m = REFERENCE.match(line)
-        if m:
-            yield lineno, m.group(1)
+        if not block:
+            first = lineno
+        block.append(line)
 
 
 def local_path(target):

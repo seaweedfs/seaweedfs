@@ -56,6 +56,23 @@ class DocLinksTests(unittest.TestCase):
         })
         self.assertEqual(broken, [])
 
+    def test_wrapped_labels_parentheses_and_long_fences(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "guide(v2).md").write_text("")
+            Path(root, "README.md").write_text("\n".join([
+                "[guide](guide(v2).md) [old](guide(v1).md)",
+                "",
+                "see the [wrapped",
+                "label](wrapped.md) here",
+                "````md",
+                "```",
+                "[example](missing.md)",
+                "```",
+                "````",
+            ]) + "\n")
+            broken = [(line, target) for _, line, target in links.broken_links(root)]
+        self.assertEqual(broken, [(1, "guide(v1).md"), (3, "wrapped.md")])
+
     def test_main_exit_status(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
