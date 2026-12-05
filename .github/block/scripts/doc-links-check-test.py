@@ -111,6 +111,7 @@ class DocLinksTests(unittest.TestCase):
             ("reference context", "Use `code\nmore`[r]: gone.md\n\n[r]: real.md", [], [(4, "real.md")]),
             ("wrapped span", "`[code\nhere](hidden.md)`\n[after](after.md)", [], [(3, "after.md")]),
             ("hidden-space invalid target", "[example](`foo bar`)", [], []),
+            ("hidden-space invalid reference", "[r]: `a b`", [], []),
             ("existing literal target", "[example](`foo.md`)", ["`foo.md`"], []),
             ("missing literal target", "[example](`foo.md`)", [], [(1, "`foo.md`")]),
         ]
