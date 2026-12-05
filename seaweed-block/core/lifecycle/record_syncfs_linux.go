@@ -10,7 +10,29 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var recordBatchSyncfsSupported = detectRecordSyncfs()
+var recordKernelSyncfsErrors = detectRecordSyncfs()
+
+// recordBatchSyncfsSupported reports whether syncfs on dir's filesystem
+// returns the writeback errors a per-file fsync would. Overlay, FUSE and
+// network mounts keep per-file fsync: syncfs does not reach their backing files.
+func recordBatchSyncfsSupported(dir string) bool {
+	if !recordKernelSyncfsErrors {
+		return false
+	}
+	var st unix.Statfs_t
+	if unix.Statfs(dir, &st) != nil {
+		return false
+	}
+	return filesystemReportsSyncfsErrors(uint32(st.Type))
+}
+
+func filesystemReportsSyncfsErrors(fsType uint32) bool {
+	switch fsType {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC:
+		return true
+	}
+	return false
+}
 
 func detectRecordSyncfs() bool {
 	var u unix.Utsname

@@ -335,12 +335,12 @@ func run(f flags) int {
 		cfg.WorkspaceRPC = true
 		cfg.WorkspaceHeadReader = reader
 	}
-	fmt.Fprintf(os.Stderr, "blockmaster: lifecycle import durability: %s\n", lifecycle.ImportDurabilityMode())
 	h, err = master.New(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "blockmaster:", err)
 		return 1
 	}
+	fmt.Fprintf(os.Stderr, "blockmaster: lifecycle import durability: %s\n", lifecycle.ImportDurabilityMode(f.lifecycleStore))
 	// Every promotion decides on the probe round's answers: each candidate
 	// answers a fresh round over its authenticated node stream.
 	h.SetPromotionEvidenceProvider(h.NewRoundPromotionEvidenceProvider(f.launcherReplicationAck, nil))

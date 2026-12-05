@@ -81,12 +81,13 @@ type recordWrite struct {
 
 // A startup import makes all changed data durable before rename, then shares
 // a directory barrier before publication. A failed step leaves complete old/new
-// names. Linux >= 5.8 uses one syncfs for staged temps; other systems sync each.
+// names. Linux >= 5.8 on ext4, xfs, btrfs or tmpfs uses one syncfs for staged
+// temps; other systems sync each.
 func writeRecordBatchDurably(dir string, records []recordWrite) error {
 	if len(records) == 0 {
 		return nil
 	}
-	useSyncfs := recordBatchSyncfsSupported
+	useSyncfs := recordBatchSyncfsSupported(dir)
 	hooks := durableRecordHooksForTest.Load()
 	if hooks != nil && hooks.batchSyncfs != nil {
 		useSyncfs = *hooks.batchSyncfs
@@ -105,11 +106,11 @@ func writeRecordBatchDurably(dir string, records []recordWrite) error {
 	return nil
 }
 
-// ImportDurabilityMode reports the startup-selected batch persistence path.
+// ImportDurabilityMode reports the batch persistence path for records under dir.
 // Single-record mutations always retain their file and directory fsyncs.
-func ImportDurabilityMode() string {
-	if recordBatchSyncfsSupported {
-		return "syncfs (Linux >= 5.8)"
+func ImportDurabilityMode(dir string) string {
+	if recordBatchSyncfsSupported(dir) {
+		return "syncfs (Linux >= 5.8, local filesystem)"
 	}
 	return "per-file fsync (syncfs writeback error reporting unavailable)"
 }

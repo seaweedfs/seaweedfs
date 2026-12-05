@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestImportBatchStagesAllFilesBeforeAnyRename(t *testing.T) {
@@ -357,4 +359,21 @@ func TestImportSyncfsCrashChild(t *testing.T) {
 	}
 	raw, _ := json.Marshal(s.ListNodes())
 	t.Fatalf("crash boundary not reached: %s", raw)
+}
+
+func TestSyncfsFilesystemGate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		magic uint32
+		want  bool
+	}{
+		"ext4": {unix.EXT4_SUPER_MAGIC, true}, "xfs": {unix.XFS_SUPER_MAGIC, true}, "btrfs": {unix.BTRFS_SUPER_MAGIC, true}, "tmpfs": {unix.TMPFS_MAGIC, true},
+		"overlay": {unix.OVERLAYFS_SUPER_MAGIC, false}, "fuse": {unix.FUSE_SUPER_MAGIC, false}, "nfs": {unix.NFS_SUPER_MAGIC, false}, "unknown": {0, false},
+	} {
+		if got := filesystemReportsSyncfsErrors(tc.magic); got != tc.want {
+			t.Errorf("%s: got %v want %v", name, got, tc.want)
+		}
+	}
+	if recordBatchSyncfsSupported(filepath.Join(t.TempDir(), "missing")) {
+		t.Error("an unreadable records directory selected syncfs")
+	}
 }
