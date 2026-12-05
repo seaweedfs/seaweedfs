@@ -76,6 +76,20 @@ class DocLinksTests(unittest.TestCase):
             broken = [(line, target) for _, line, target in links.broken_links(root)]
         self.assertEqual(broken, [(1, "guide(v1).md"), (3, "wrapped.md"), (7, "after.md")])
 
+    def test_code_spans_require_complete_equal_delimiter_runs(self):
+        cases = [
+            ("`unmatched\n[real](real.md) ``", [(2, "real.md")]),
+            ("``unmatched\n[real](real.md) `", [(2, "real.md")]),
+            ("``unmatched\n[real](real.md) ```", [(2, "real.md")]),
+            ("`[wrapped\ncode](hidden.md)`\n[after](after.md)", [(3, "after.md")]),
+            ("``[wrapped `\ncode](hidden.md)``\n[after](after.md)", [(3, "after.md")]),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as root:
+                Path(root, "README.md").write_text(text + "\n", encoding="utf-8")
+                broken = [(line, target) for _, line, target in links.broken_links(root)]
+                self.assertEqual(broken, expected)
+
     def test_main_exit_status(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
