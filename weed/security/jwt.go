@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	jwt "github.com/golang-jwt/jwt/v5"
@@ -98,16 +99,36 @@ type SeaweedFilerAdminClaims struct {
 
 // GenJwtForFilerAdmin mints a Bearer token for the filer IAM gRPC service.
 // Returns an empty string if the signing key is not configured.
+// filerAdminJwt is the last admin token signed. Its claims hold only an
+// expiry, which jwt truncates to the second, so a token signed in the same
+// second with the same key is the same token.
+type filerAdminJwt struct {
+	signingKey string
+	expiresAt  int64
+	token      EncodedJwt
+}
+
+var lastFilerAdminJwt atomic.Pointer[filerAdminJwt]
+
 func GenJwtForFilerAdmin(signingKey SigningKey, expiresAfterSec int) EncodedJwt {
 	if len(signingKey) == 0 {
 		return ""
 	}
 
+	var expires time.Time
+	var expiresAt int64
+	if expiresAfterSec > 0 {
+		expires = time.Now().Add(time.Second * time.Duration(expiresAfterSec)).Truncate(jwt.TimePrecision)
+		expiresAt = expires.UnixNano()
+	}
+	if last := lastFilerAdminJwt.Load(); last != nil && last.expiresAt == expiresAt && last.signingKey == string(signingKey) {
+		return last.token
+	}
 	claims := SeaweedFilerAdminClaims{
 		RegisteredClaims: jwt.RegisteredClaims{},
 	}
 	if expiresAfterSec > 0 {
-		claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Second * time.Duration(expiresAfterSec)))
+		claims.ExpiresAt = jwt.NewNumericDate(expires)
 	}
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	encoded, e := t.SignedString([]byte(signingKey))
@@ -115,6 +136,7 @@ func GenJwtForFilerAdmin(signingKey SigningKey, expiresAfterSec int) EncodedJwt 
 		glog.V(0).Infof("Failed to sign claims %+v: %v", t.Claims, e)
 		return ""
 	}
+	lastFilerAdminJwt.Store(&filerAdminJwt{signingKey: string(signingKey), expiresAt: expiresAt, token: EncodedJwt(encoded)})
 	return EncodedJwt(encoded)
 }
 
