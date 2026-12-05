@@ -66,13 +66,18 @@ func TestAnnounceGateDelaysRegistration(t *testing.T) {
 
 type fakeFollowerServer struct {
 	master_pb.UnimplementedSeaweedServer
-	leader  pb.ServerAddress
-	release chan struct{}
+	leader     pb.ServerAddress
+	registered chan struct{}
+	release    chan struct{}
 }
 
 func (s *fakeFollowerServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
 	if _, err := stream.Recv(); err != nil {
 		return err
+	}
+	select {
+	case s.registered <- struct{}{}:
+	default:
 	}
 	select {
 	case <-s.release:
@@ -87,7 +92,7 @@ func (s *fakeFollowerServer) KeepConnected(stream master_pb.Seaweed_KeepConnecte
 func TestGetMasterWaitsForLeaderAnswer(t *testing.T) {
 	// distinct http ports, since masters compare by their http address
 	leader := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, &fakeKeepConnectedServer{requests: make(chan *master_pb.KeepConnectedRequest, 4)})), ":0.", ":1.", 1))
-	follower := &fakeFollowerServer{leader: leader, release: make(chan struct{})}
+	follower := &fakeFollowerServer{leader: leader, registered: make(chan struct{}, 1), release: make(chan struct{})}
 	followerAddr := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, follower)), ":0.", ":2.", 1))
 	mc := NewMasterClient(
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -98,6 +103,11 @@ func TestGetMasterWaitsForLeaderAnswer(t *testing.T) {
 	t.Cleanup(cancel)
 	go mc.KeepConnectedToMaster(ctx)
 
+	select {
+	case <-follower.registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower received no KeepConnected registration")
+	}
 	waitCtx, waitCancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer waitCancel()
 	if m := mc.GetMaster(waitCtx); m != "" {
