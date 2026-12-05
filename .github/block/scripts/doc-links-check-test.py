@@ -90,6 +90,20 @@ class DocLinksTests(unittest.TestCase):
                 broken = [(line, target) for _, line, target in links.broken_links(root)]
                 self.assertEqual(broken, expected)
 
+    def test_escaped_backticks_do_not_hide_links(self):
+        cases = [
+            ("\\`\n[real](real.md)\n\\`", [(2, "real.md")]),
+            ("\\\\`[code](hidden.md)`\n[after](after.md)", [(2, "after.md")]),
+            ("`[code](hidden.md)\\`\n[after](after.md)", [(2, "after.md")]),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(links.link_targets(text)), expected)
+
+    def test_masked_code_preserves_reference_line_context(self):
+        text = "Use `code\nmore`[r]: gone.md\n\n[r]: real.md\n"
+        self.assertEqual(list(links.link_targets(text)), [(4, "real.md")])
+
     def test_main_exit_status(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
