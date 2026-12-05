@@ -94,11 +94,11 @@ func TestOperatorFoundationSnapshot_BlockedVolumeCarriesWarningEvent(t *testing.
 		Status:         ObservationStatusBlocked,
 		Reason:         ReasonPublishTargetLoopbackCrossNode,
 		PrimaryReplica: "r1",
-		PrimaryNode:    "m01",
+		PrimaryNode:    "node-a",
 		PublishTarget:  "127.0.0.1:3260",
 		Replicas: []ReplicaEvidence{{
 			ReplicaID:      "r1",
-			KubernetesNode: "m01",
+			KubernetesNode: "node-a",
 			Observed:       true,
 			Role:           "primary",
 			FrontendAddr:   "127.0.0.1:3260",
@@ -154,16 +154,16 @@ func TestOperatorFoundationSnapshot_CountsStaleEvidenceVolumes(t *testing.T) {
 func TestOperatorFoundationSnapshot_IncludesNodeReadiness(t *testing.T) {
 	cluster := NewClusterEvidence(time.Date(2026, 6, 5, 16, 30, 0, 0, time.UTC))
 	cluster.Nodes = []NodeEvidence{{
-		NodeName:       "m02",
-		KubernetesNode: "m02",
+		NodeName:       "node-b",
+		KubernetesNode: "node-b",
 		InternalIP:     "192.168.1.184",
 		Schedulable:    true,
 		Ready:          true,
 		ReplicaCount:   1,
 		RequiredImages: []string{"sw-block:local"},
 	}, {
-		NodeName:       "tp01",
-		KubernetesNode: "tp01",
+		NodeName:       "node-c",
+		KubernetesNode: "node-c",
 		InternalIP:     "192.168.1.188",
 		Schedulable:    true,
 		Ready:          true,

@@ -398,11 +398,11 @@ Example healthy shape:
 ```text
 volume pvc-... status=ok rf=3 ack=sync-quorum
 pvc default/mysql-data
-primary r1 on m01 frontend=192.168.1.181:3260
+primary r1 on node-a frontend=192.168.1.181:3260
 replicas desired=3 observed=3
-r1 m01 primary ready durable_lsn=44
-r2 m02 replica_ready candidate_ready=true durable_lsn=44
-r3 tp01 replica_ready candidate_ready=true durable_lsn=44
+r1 node-a primary ready durable_lsn=44
+r2 node-b replica_ready candidate_ready=true durable_lsn=44
+r3 node-c replica_ready candidate_ready=true durable_lsn=44
 next action: none
 ```
 

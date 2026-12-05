@@ -5,7 +5,7 @@ the common admission callback sampled `s.wal`, the legacy writer. V3 appends go
 to `s.v3.w`, so the inactive legacy occupancy stayed zero. A real provider and
 NVMe handler writing 128 KiB requests with Flush every 48 MiB hit WRITE
 InternalError / WAL region full at 66,977,792 submitted bytes. The same schedule
-reproduced on root WSL and non-root tp04. The preceding Flush and a direct Sync
+reproduced on root WSL and as non-root on a Linux lab host. The preceding Flush and a direct Sync
 after the failed Write succeeded. This does not establish the cause of the
 reported guest SyncAll EIO; a host fsync error is not by itself an observed
 backend Sync error.

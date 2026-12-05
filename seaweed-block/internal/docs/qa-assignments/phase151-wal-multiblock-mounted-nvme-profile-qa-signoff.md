@@ -106,7 +106,7 @@ failure_count=0
 
 ## Notes
 
-- `tp01` remains NotReady in the lab, but this gate only requires the m01/m02
+- `node-c` remains NotReady in the lab, but this gate only requires the node-a/node-b
   NVMe/TCP path.
 - Throughput was recorded as diagnostic evidence only. It is not a performance
   claim.

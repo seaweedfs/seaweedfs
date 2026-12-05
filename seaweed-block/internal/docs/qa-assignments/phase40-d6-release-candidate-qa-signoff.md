@@ -72,7 +72,7 @@ seaweed-block-csi:
 ### G2 on the fresh release image — PASS (2026-06-14)
 
 Ran the operator-status live write-mode path against the shipped release images
-(`sha-dc2972d0059b`, pulled into m01+m02 k3s) on the gated chart (`5f0566e`, lab
+(`sha-dc2972d0059b`, pulled into node-a+node-b k3s) on the gated chart (`5f0566e`, lab
 tree; chart unchanged through `340e05f`). Image preflight: the shipped blockmaster
 binary defines **both** `--launcher-durable-root` and `--launcher-durable-impl`
 (fully current), and `sw-block ops` exposes `operator-status`.
@@ -146,7 +146,7 @@ writer/reader fails") for the as-published artifacts.
 Date: 2026-06-13
 
 Source commit: `9a8df78 phase40: update beta candidate evidence` (branch
-`feature/sw-block` working tree, synced to `/tmp/seaweed_block` on m02)
+`feature/sw-block` working tree, synced to `/tmp/seaweed_block` on node-b)
 
 Image(s):
 - **Tested-good:** fresh local build from `9a8df78` → `sw-block:local` /
@@ -155,23 +155,23 @@ Image(s):
   `:sha-6260e46fd3be` — both lack `--launcher-durable-impl`; blockmaster crashes.
 
 Runner: `swblock` from `sw-test-runner-standalone` `d45c60c` (built to
-`C:\work\swblock.exe`; runs from Windows, SSHes to m02).
+`C:\work\swblock.exe`; runs from Windows, SSHes to node-b).
 
 ## Lab Node Health
 
-- m01 `Ready`, m02 `Ready`, **tp01 `NotReady`/unreachable** (Connection timed
-  out; unchanged since Phase 37). Generated day1 values correctly exclude tp01
-  (m01+m02 only), and the csi-node DaemonSet's desired count is 2 (tp01 excluded)
-  — so the 2-node install does not wait on tp01. Restore tp01 before any RF=3
+- node-a `Ready`, node-b `Ready`, **node-c `NotReady`/unreachable** (Connection timed
+  out; unchanged since Phase 37). Generated day1 values correctly exclude node-c
+  (node-a+node-b only), and the csi-node DaemonSet's desired count is 2 (node-c excluded)
+  — so the 2-node install does not wait on node-c. Restore node-c before any RF=3
   live multi-node gate.
 - Two lab-infra issues were hit and resolved during this run (neither is a
   product defect; both are recorded under Non-Blocking):
-  1. **m02 disk pressure** (88% > k3s 85% image-GC-high-threshold) caused k3s to
+  1. **node-b disk pressure** (88% > k3s 85% image-GC-high-threshold) caused k3s to
      continuously GC the unused `:local` images, so installs raced GC →
      `ErrImageNeverPull`. Reclaimed 54 GB of dangling docker layers (no project
      data touched) → 63%; GC stopped; installs stable.
-  2. **`build-alpha-images.sh` remote import** did not refresh m01's containerd
-     tag; pushed the fresh tar to m01 explicitly. (F1-class image-distribution
+  2. **`build-alpha-images.sh` remote import** did not refresh node-a's containerd
+     tag; pushed the fresh tar to node-a explicitly. (F1-class image-distribution
      friction.)
 
 ## Local Gate — PASS
@@ -240,7 +240,7 @@ Status/events-only, exactly as claimed; no storage/workload/spec/finalizer
 mutation power. Note: the controller keys `SwBlockVolume` by **PVC name**
 (`sw-block-example-pvc`), not by `volume_id`.
 
-## G3 — Negative Status — PASS (substance), full-install path blocked by tp01
+## G3 — Negative Status — PASS (substance), full-install path blocked by node-c
 
 The negative-status substance was validated on `9a8df78` via the scenario's own
 cold synthetic-bundle + `sw-block ops explain`/`report` path (deterministic; no
@@ -248,7 +248,7 @@ live cluster needed):
 
 ```text
 volume pvc-blocked status=blocked  reason=csi_node_image_pull_failed
-condition Attach ... pod sw-block-csi-node waiting=ImagePullBackOff on node m02
+condition Attach ... pod sw-block-csi-node waiting=ImagePullBackOff on node node-b
 managed_volume_condition Ready   status=False  reason=csi_node_image_pull_failed
 managed_volume_condition Blocked status=True   reason=csi_node_image_pull_failed
 safe action: import_csi_image mode=dry_run side_effect=safe_k8s decision=rejected
@@ -263,7 +263,7 @@ Pass criteria met: stable blocked reason, no false `Ready=True` on any surface
 The full `helm-support-bundle-diagnostics-chain` live-install path was **not**
 run end-to-end because its `build_and_generate_values` phase hardcodes
 `SW_BLOCK_IMPORT_K3S_NODES='192.168.1.181,192.168.1.188'` under `set -euo
-pipefail`, and the `.188` (tp01) import aborts the step. Lab-infra block (tp01
+pipefail`, and the `.188` (node-c) import aborts the step. Lab-infra block (node-c
 down), not a product defect — see Non-Blocking.
 
 ## G4 — Status API Conformance TestOps Gate — PASS (with a fidelity caveat)
@@ -329,13 +329,13 @@ resources), `hostpath_residue` (no `/var/lib/sw-block` testops residue),
    The six sub-gates derive from one status; the envtest harness for
    `KubernetesStatusClient` (real apiserver + real RBAC) remains the gap-closer
    for the live-only RBAC/subresource class.
-3. **`helm-support-bundle-diagnostics-chain` hardcodes tp01 in the build import
+3. **`helm-support-bundle-diagnostics-chain` hardcodes node-c in the build import
    list** (`SW_BLOCK_IMPORT_K3S_NODES='192.168.1.181,192.168.1.188'`, fail-fast),
-   so it cannot run while tp01 is down. Recommend parameterizing the import node
+   so it cannot run while node-c is down. Recommend parameterizing the import node
    list (env-overridable) so single-node-down labs can still run it.
-4. **tp01 `NotReady`/unreachable** — lab infra; restore before RF=3 live work.
-5. **m02 local-image GC under disk pressure** — `:local` images get pruned when
-   m02 disk > 85%; keep m02 below the GC threshold (it was at 88%; 54 GB of
+4. **node-c `NotReady`/unreachable** — lab infra; restore before RF=3 live work.
+5. **node-b local-image GC under disk pressure** — `:local` images get pruned when
+   node-b disk > 85%; keep node-b below the GC threshold (it was at 88%; 54 GB of
    dangling docker layers reclaimed this run → 63%) or use a registry image so
    `helm install --wait` does not race containerd GC.
 

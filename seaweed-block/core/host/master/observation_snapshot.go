@@ -37,7 +37,7 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 		}
 		// Info while the node is idle or its placed volumes wait within their
 		// startup window; a warning (the cluster degraded) once one has waited
-		// for its grant past the window (r2.877). Each wait is shown, before
+		// for its grant past the window. Each wait is shown, before
 		// it is late too.
 		severity := "info"
 		message := fmt.Sprintf("awaiting report: no grant to a process of this node before its own report (cluster format level %d)", h.formatLevel())

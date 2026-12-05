@@ -22,16 +22,16 @@ evidence`; branch `phase33-testops-failure-hardening`)
 Synthetic bundle `host/host-prereq-summary.txt`:
 
 ```text
-node=m02  iscsi_prereq=missing multipath_prereq=ok command_iscsiadm=missing read_only=true
-node=tp01 iscsi_prereq=ok multipath_prereq=missing command_multipath=missing command_dmsetup=present read_only=true
+node=node-b  iscsi_prereq=missing multipath_prereq=ok command_iscsiadm=missing read_only=true
+node=node-c iscsi_prereq=ok multipath_prereq=missing command_multipath=missing command_dmsetup=present read_only=true
 ```
 
 `sw-block ops report/dashboard --from-bundle`:
 
 ```text
 summary.txt:
-  node=m02  status=blocked reason=iscsi_prereq_missing
-  node=tp01 status=blocked reason=multipath_prereq_missing
+  node=node-b  status=blocked reason=iscsi_prereq_missing
+  node=node-c status=blocked reason=multipath_prereq_missing
 operator-snapshot.json: iscsi_prereq_missing + multipath_prereq_missing present
 dashboard /operator-snapshot.json: HTTP 200, same reasons
 safe_next_step=observe.collect_bundle mode=read_only mutation_allowed=false
@@ -58,7 +58,7 @@ validated directly with a faithful artifact matching the documented format:
 
 ```text
 issue=unsupported_cross_node_loopback_attach
-volume_id=pvc-xnode  app_node=m01  blockvolume_node=m02  frontend=127.0.0.1:3260  replica_id=r1
+volume_id=pvc-xnode  app_node=node-a  blockvolume_node=node-b  frontend=127.0.0.1:3260  replica_id=r1
 ```
 
 `sw-block ops report/explain/dashboard --from-bundle`:
@@ -66,7 +66,7 @@ volume_id=pvc-xnode  app_node=m01  blockvolume_node=m02  frontend=127.0.0.1:3260
 ```text
 report:    managed_volume=pvc-xnode status=blocked reason=publish_target_loopback_cross_node
 explain:   volume pvc-xnode status=blocked reason=publish_target_loopback_cross_node
-           condition Blocked: "app node m01 differs from blockvolume node m02;
+           condition Blocked: "app node node-a differs from blockvolume node node-b;
                                loopback frontend is not cross-node reachable"
 dashboard /operator-snapshot.json: HTTP 200, publish_target_loopback_cross_node
 operator-snapshot.json: publish_target_loopback_cross_node
@@ -84,8 +84,8 @@ attempt (the fixture's app-vs-blockvolume node-mismatch rendering).
 
 ## D5 Same-Node Positive — NOT COMPLETED LIVE (environment)
 
-Installed the default `--set` loopback config (blockNode m02 `internalIP=127.0.0.1`)
-and pinned a writer/reader pod to m02 (same node). The attach failed:
+Installed the default `--set` loopback config (blockNode node-b `internalIP=127.0.0.1`)
+and pinned a writer/reader pod to node-b (same node). The attach failed:
 
 ```text
 FailedAttachVolume: volume "pvc-…" has no publish target
@@ -106,7 +106,7 @@ Two things that *are* confirmed here, both consistent with the gate intent:
   `publish_target_loopback_cross_node` — it surfaced `primary_unavailable`, so
   the loopback reason is not wrongly triggered for the same-node case.
 - The same-node writer/reader happy-path itself was already proven in Phase 36
-  D5 (`values.day1.yaml`, pod pinned to m02, log `D5_DATA`).
+  D5 (`values.day1.yaml`, pod pinned to node-b, log `D5_DATA`).
 
 Not completed: a clean live same-node loopback attach with writer/reader on this
 default install (blocked by the launcher-skip), and the `swblock`-driven
@@ -215,7 +215,7 @@ Live-produced `unsupported-cross-node-loopback-attach.txt`:
 ```text
 issue=unsupported_cross_node_loopback_attach
 app_node=sw-block-not-the-blockvolume-node
-blockvolume_node=m01
+blockvolume_node=node-a
 frontend=127.0.0.1:3260
 volume_id=pvc-f36f31cb-f36b-4294-bcaf-66c702fcd0b0
 replica_id=r1

@@ -464,7 +464,7 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 	case !replay && s.host.colocatedTargetRefused(target.ServerID):
 		refusal.text = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
 	case !replay && s.host.placementTooOld(target.ServerID) != "":
-		// Only a known-old report refuses a move target (r2.875); the
+		// Only a known-old report refuses a move target; the
 		// target's line is granted only after its own report.
 		refusal = moveRefusal{"move target " + s.host.placementTooOld(target.ServerID), s.host.formatTooOldReason(target.ServerID)}
 	case !matched:

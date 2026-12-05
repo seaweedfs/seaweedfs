@@ -1,6 +1,6 @@
 # The wrong-size local store a 1.0 first start left (3402e0dd, the 1.0 RC):
 # v2 restored with a 65536-block record, started with --durable-blocks 32768;
-# captured from that run on tp04 (archive sha256
+# captured from that run on a lab host (archive sha256
 # 0905c3af83b3a1dc226b417fa5acf7071907cc3e53478bc14a531481b717c5c1).
 # "file <name> <size> <octal mode>", then "<offset> <hex>" for each run of
 # non-zero bytes; every other byte is zero.

@@ -54,9 +54,9 @@ cat >"${FAKE_BIN_DIR}/kubectl" <<'EOF'
 set -euo pipefail
 if [[ "$*" == "get nodes -o wide --no-headers" ]]; then
   cat <<'NODES'
-m01 Ready <none> 1d v1.34.4 192.168.1.181 <none> Ubuntu 24.04 kernel containerd
-m02 Ready <none> 1d v1.34.4 192.168.1.184 <none> Ubuntu 24.04 kernel containerd
-tp01 Ready <none> 1d v1.34.4 192.168.1.188 <none> Ubuntu 24.04 kernel containerd
+node-a Ready <none> 1d v1.34.4 192.168.1.181 <none> Ubuntu 24.04 kernel containerd
+node-b Ready <none> 1d v1.34.4 192.168.1.184 <none> Ubuntu 24.04 kernel containerd
+node-c Ready <none> 1d v1.34.4 192.168.1.188 <none> Ubuntu 24.04 kernel containerd
 NODES
   exit 0
 fi

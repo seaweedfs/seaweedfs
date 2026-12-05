@@ -21,7 +21,7 @@ func TestClusterEvidenceService_GetClusterStatusSharesObservationSnapshot(t *tes
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
@@ -57,7 +57,7 @@ func TestClusterEvidenceService_GetClusterStatusSharesObservationSnapshot(t *tes
 
 func TestNodeEvidenceToWirePreservesFrontendAddress(t *testing.T) {
 	wire := nodeEvidenceToWire(ops.NodeEvidence{
-		NodeName:             "m01",
+		NodeName:             "node-a",
 		InternalIP:           "192.168.1.181",
 		FrontendIP:           "10.0.0.1",
 		FrontendNetworkClass: "100gbe_tcp",
@@ -84,7 +84,7 @@ func TestClusterEvidenceService_GRPCRegistered(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
@@ -113,7 +113,7 @@ func TestClusterEvidenceService_ListVolumesAndGetVolumeStatus(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, false)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
@@ -176,7 +176,7 @@ func TestObservationService_ReportClusterEventAppearsInVolumeTimeline(t *testing
 		EventTime:       timestamppb.New(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)),
 		VolumeId:        "pvc-a",
 		ReplicaId:       "r2",
-		NodeName:        "m02",
+		NodeName:        "node-b",
 		EventType:       "csi_reattach_observed",
 		Severity:        "warning",
 		Message:         "authority_published spoof",
@@ -232,7 +232,7 @@ func TestObservationService_ReportClusterEventRejectsAuthorityOwnedType(t *testi
 
 	_, err := newServices(h).ReportClusterEvent(context.Background(), &control.ClusterEvent{
 		VolumeId:  "pvc-a",
-		NodeName:  "m02",
+		NodeName:  "node-b",
 		EventType: "authority_published",
 		Severity:  "info",
 	})
@@ -246,7 +246,7 @@ func TestObservationService_ReportClusterEventRejectsCSIEventWithoutVolumeOrNode
 	defer closeTestMaster(t, h)
 
 	_, err := newServices(h).ReportClusterEvent(context.Background(), &control.ClusterEvent{
-		NodeName:  "m02",
+		NodeName:  "node-b",
 		EventType: "csi_reattach_observed",
 		Severity:  "info",
 	})

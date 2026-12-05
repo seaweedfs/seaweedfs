@@ -11,9 +11,9 @@ cmd/sw-block/volume_backup.go	RestoreCommand.Abort
 cmd/sw-block/volume_backup.go	RestoreCommand.AbortVerify
 cmd/sw-block/volume_backup.go	RestoreCommand.Run
 cmd/sw-block/volume_backup.go	RestoreCommand.Start
+cmd/sw-block/volume_start_release.go	StopAndRestart.CrashRestart
 cmd/sw-block/volume_start_release.go	StopAndRestart.IssueClean
 cmd/sw-block/volume_start_release.go	StopAndRestart.ReadClean
-cmd/sw-block/volume_start_release.go	StopAndRestart.SameEpochReopen
 cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
 cmd/sw-block/volume_verbs.go	CutTime.Poll
 cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
@@ -187,6 +187,7 @@ core/frontend/durable/provider_layout.go	EngineAdapter.SettleDown
 core/frontend/durable/provider_layout.go	StopAndRestart.SettleDown
 core/frontend/durable/provider_preempt.go	CutTime.Preempt
 core/frontend/durable/provider_preempt.go	CutTime.Settle
+core/frontend/durable/provider_seal_replay.go	PlainSealReplay.Reply
 core/frontend/durable/storage_adapter.go	EngineAdapter.GuestWrite
 core/frontend/durable/storage_adapter.go	HolderInterface.Write
 core/frontend/durable/storage_adapter.go	WALHold.Resubmit
