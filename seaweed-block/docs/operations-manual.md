@@ -134,7 +134,8 @@ To migrate an existing installation:
 
 1. Stop and disable blockmaster with `sudo systemctl disable --now sw-blockmaster`, so a reboot does not start it,
    and keep it stopped throughout the migration. With v1.1.0 volume units on this host, stop those volumes first
-   ([section 4](#4-stop-a-volume)): their restart starts blockmaster again.
+   ([section 4](#4-stop-a-volume)) and disable each with `sudo systemctl disable sw-blockvolume@<volume>`: their
+   restart or their start at boot starts blockmaster again, and a v1.1.0 `volume stop` leaves the unit enabled.
 2. Mount the new filesystem at a temporary location. Copy the entire existing state directory onto it,
    preserving file contents, ownership, permissions and directory structure, including hidden files.
 3. Verify the copy against the stopped source, run `sync`, then unmount the temporary location. Retain the original state
@@ -162,7 +163,7 @@ To migrate an existing installation:
    copied stores and reloads the existing records before considering the migration complete.
    If verification fails, stop it with `sudo systemctl disable --now sw-blockmaster`, keep it stopped, and correct
    the mount or copy before retrying.
-   Once it verifies, start any volumes stopped in step 1 again.
+   Once it verifies, start any volumes stopped in step 1 again with `volume start`, which enables their units.
    Remove the moved original, or the old state filesystem, only after this successful startup and state verification.
 
 Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
