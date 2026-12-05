@@ -801,6 +801,11 @@ func (wfs *WFS) maybeReadEntry(ctx context.Context, inode uint64) (path util.Ful
 		return "", nil, nil, wfs.pathlessInodeStatus(inode, status)
 	}
 	entry, _, status = wfs.maybeLoadEntry(ctx, path)
+	if status == fuse.ENOENT {
+		// The filer no longer has the inode's name: the kernel looks the name
+		// up again on ESTALE.
+		status = wfs.pathlessInodeStatus(inode, status)
+	}
 	return
 }
 
