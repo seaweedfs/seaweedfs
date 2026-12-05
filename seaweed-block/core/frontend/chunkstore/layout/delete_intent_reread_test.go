@@ -3,6 +3,7 @@ package layout
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -20,7 +21,7 @@ type staleUpdateBeforeAdoption struct {
 	*chainStore
 	rel      string
 	staleTag string
-	mode     string // "freed": the read fails; "wrong": it returns other bytes; "valid": the bytes are intact
+	mode     string // "freed": the read fails; "wrong": it returns other bytes; "deadline": the caller's deadline ends the read; "valid": the bytes are intact
 	wrong    []byte
 	landed   bool
 }
@@ -42,6 +43,8 @@ func (s *staleUpdateBeforeAdoption) ReadListPage(ctx context.Context, ref ListRe
 			return nil, false, errors.New("the page's data was freed")
 		case "wrong":
 			return append([]byte(nil), s.wrong...), true, nil
+		case "deadline":
+			return nil, false, fmt.Errorf("lookup: %w", context.DeadlineExceeded)
 		}
 	}
 	return s.chainStore.ReadListPage(ctx, ref)
@@ -115,13 +118,15 @@ func TestASnapshotDeleteIsNotPublishedOverAPageWhoseDataWasFreed(t *testing.T) {
 		mode     string
 		twoPages bool
 		publish  bool
+		cause    error
 	}{
-		{"freed, one page", "freed", false, false},
-		{"other bytes, one page", "wrong", false, false},
-		{"freed, the later of two pages", "freed", true, false},
-		{"other bytes, the later of two pages", "wrong", true, false},
-		{"intact bytes after the stale tag, one page", "valid", false, true},
-		{"intact bytes after the stale tag, two pages", "valid", true, true},
+		{"freed, one page", "freed", false, false, nil},
+		{"other bytes, one page", "wrong", false, false, nil},
+		{"freed, the later of two pages", "freed", true, false, nil},
+		{"other bytes, the later of two pages", "wrong", true, false, nil},
+		{"the caller's deadline ends the re-read", "deadline", false, false, context.DeadlineExceeded},
+		{"intact bytes after the stale tag, one page", "valid", false, true, nil},
+		{"intact bytes after the stale tag, two pages", "valid", true, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -147,6 +152,9 @@ func TestASnapshotDeleteIsNotPublishedOverAPageWhoseDataWasFreed(t *testing.T) {
 			}
 			if !errors.Is(publishErr, ErrPrecondition) {
 				t.Fatalf("publishing over a page whose data changed answered %v, want ErrPrecondition", publishErr)
+			}
+			if tc.cause != nil && !errors.Is(publishErr, tc.cause) {
+				t.Fatalf("the refusal dropped the re-read's cause: %v, want it to keep %v", publishErr, tc.cause)
 			}
 			if s.h.List != nil || s.updates != updates {
 				t.Fatalf("the refusal wrote HEAD: list %+v, %d update(s)", s.h.List, s.updates-updates)

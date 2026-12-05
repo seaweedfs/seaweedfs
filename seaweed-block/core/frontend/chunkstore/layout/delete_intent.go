@@ -181,7 +181,7 @@ func RunDeleteSnapshotWithIntent(ctx context.Context, st ListChainStore, base ui
 			again := c
 			again.Ref = ref
 			if _, err := readListPage(ctx, st, h.VolumeID, again); err != nil {
-				return fmt.Errorf("%w: delete intent page changed during adoption: %v", ErrPrecondition, err)
+				return fmt.Errorf("%w: delete intent page changed during adoption: %w", ErrPrecondition, err)
 			}
 			return nil
 		}); err != nil {
