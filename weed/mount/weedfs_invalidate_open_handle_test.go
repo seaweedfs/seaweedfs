@@ -2342,7 +2342,7 @@ func TestPeerReplacementAfterALocalRenameKeepsTheHandle(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 	waitForHandleLockWaiter(t, "invalidateOpenFileHandle")
-	wfs.inodeToPath.MovePath(path, renamed)
+	wfs.inodeToPath.MovePath(path, renamed, 0)
 	release()
 	wfs.metaCache.WaitForEntryInvalidations()
 
@@ -2386,8 +2386,8 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 				t.Fatalf("apply: %v", err)
 			}
 			waitForHandleLockWaiter(t, "invalidateOpenFileHandle")
-			wfs.inodeToPath.MovePath(path, renamed)
-			wfs.inodeToPath.MovePath(incoming, path)
+			wfs.inodeToPath.MovePath(path, renamed, 0)
+			wfs.inodeToPath.MovePath(incoming, path, 0)
 			fh.RememberPath(renamed)
 			release()
 			wfs.metaCache.WaitForEntryInvalidations()

@@ -1,0 +1,257 @@
+package mount
+
+import (
+	"context"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// A writer that publishes a JSON status by writing NNNN.json.tmp-PID and
+// renaming it over NNNN.json does so every few seconds, so the tmp name comes
+// back again and again. The mount's own events about the previous round reach
+// it through the subscription, later than its local apply, and can arrive
+// while the next round's file sits at the tmp name. These tests feed such
+// delayed events to a mount whose next tmp file is already there.
+
+const (
+	staleEarlierInode = uint64(8854146469129211641)
+	staleLaterInode   = uint64(8854146469129211752)
+	staleEarlierCrt   = int64(1796392775)
+	staleLaterCrt     = int64(1796392778)
+	// staleLaterTsNs is where the later file's create was logged, by a filer
+	// (signature staleOtherFiler) other than the one whose events follow:
+	// its clock does not fence them.
+	staleLaterTsNs  = int64(1796392778500000000)
+	staleOtherFiler = int32(7)
+)
+
+func staleEntry(name string, inode uint64, crtime int64, size uint64, fileId string) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name: name,
+		Attributes: &filer_pb.FuseAttributes{
+			Inode: inode, Crtime: crtime, Mtime: crtime, FileSize: size, FileMode: 0100644,
+		},
+		Chunks: []*filer_pb.FileChunk{{FileId: fileId, Size: size}},
+	}
+}
+
+func applySubscribed(t *testing.T, wfs *WFS, resp *filer_pb.SubscribeMetadataResponse) {
+	t.Helper()
+	if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), resp, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply event: %v", err)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+}
+
+// staleRenameRound sets up the state after round k renamed its tmp file over
+// the status file and round k+1 created the next tmp file: the earlier tmp
+// inode now answers to the status name, the later one to the tmp name. With
+// open, round k+1's file has a published, clean handle, as between its fsync
+// and its rename, versioned by the filer that took its create.
+func staleRenameRound(t *testing.T, open bool) (*WFS, *FileHandle) {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	tmp, final := util.FullPath("/dir/0100.json.tmp-7"), util.FullPath("/dir/0100.json")
+	wfs.inodeToPath.Lookup(tmp, staleEarlierCrt, false, false, staleEarlierInode, true)
+	if src, _ := wfs.inodeToPath.MovePath(tmp, final, 0); src != staleEarlierInode {
+		t.Fatalf("local rename moved %d, want %d", src, staleEarlierInode)
+	}
+	if got := wfs.inodeToPath.Lookup(tmp, staleLaterCrt, false, false, staleLaterInode, true); got != staleLaterInode {
+		t.Fatalf("later tmp inode = %d, want %d", got, staleLaterInode)
+	}
+	if !open {
+		return wfs, nil
+	}
+	entry := staleEntry("0100.json.tmp-7", staleLaterInode, staleLaterCrt, 218846, "3,later")
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, staleLaterInode, entry, staleLaterTsNs, staleOtherFiler)
+	fh.RememberPath(tmp)
+	return wfs, fh
+}
+
+func staleRenameEvent(inode uint64, crtime int64) *filer_pb.SubscribeMetadataResponse {
+	moved := staleEntry("0100.json", inode, crtime, 218686, "3,earlier")
+	left := proto.Clone(moved).(*filer_pb.Entry)
+	left.Name = "0100.json.tmp-7"
+	return &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392775195309000,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      left,
+			NewEntry:      moved,
+			NewParentPath: "/dir",
+			Signatures:    []int32{1, -1390797052},
+		},
+	}
+}
+
+// 12-04 mri-ss-dual-pvc-0100: the delayed rename of round k moved round k+1's
+// tmp file to the status name. Its handle then published under that name and
+// was refused, and the retry's data went straight into the status file while
+// the rename of the tmp name failed with ENOENT.
+func TestDelayedRenameOfEarlierFileDoesNotMoveTheNextOne(t *testing.T) {
+	for _, open := range []bool{true, false} {
+		name := "no handle"
+		if open {
+			name = "open handle"
+		}
+		t.Run(name, func(t *testing.T) {
+			wfs, fh := staleRenameRound(t, open)
+			applySubscribed(t, wfs, staleRenameEvent(staleEarlierInode, staleEarlierCrt))
+
+			if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+				t.Fatalf("round k+1's tmp file now answers to %q, want the tmp name it was created at", got)
+			}
+			if got, _ := wfs.inodeToPath.GetPath(staleEarlierInode); got != "/dir/0100.json" {
+				t.Fatalf("round k's file answers to %q, want the status name", got)
+			}
+			if fh != nil {
+				if got := fh.FullPath(); got != "/dir/0100.json.tmp-7" {
+					t.Fatalf("handle path = %q, want the tmp name", got)
+				}
+				if fh.isDeleted {
+					t.Fatal("handle marked deleted by an event about another file")
+				}
+			}
+		})
+	}
+}
+
+// The file an event renamed still follows it: a rename of the file the mount
+// holds at the name, by another client, moves it as before.
+func TestRenameOfTheFileHeldStillMovesIt(t *testing.T) {
+	for _, open := range []bool{true, false} {
+		name := "no handle"
+		if open {
+			name = "open handle"
+		}
+		t.Run(name, func(t *testing.T) {
+			wfs, fh := staleRenameRound(t, open)
+			event := staleRenameEvent(staleLaterInode, staleLaterCrt)
+			event.EventNotification.NewEntry.Name = "elsewhere.json"
+			applySubscribed(t, wfs, event)
+
+			if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/elsewhere.json" {
+				t.Fatalf("renamed file answers to %q, want /dir/elsewhere.json", got)
+			}
+			if fh != nil && fh.FullPath() != "/dir/elsewhere.json" {
+				t.Fatalf("handle path = %q, want /dir/elsewhere.json", fh.FullPath())
+			}
+		})
+	}
+}
+
+// An event that records no inode number says nothing about which file it
+// moved, and is applied as before.
+func TestRenameEventWithoutInodeStillMoves(t *testing.T) {
+	wfs, _ := staleRenameRound(t, false)
+	event := staleRenameEvent(0, 0)
+	applySubscribed(t, wfs, event)
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json" {
+		t.Fatalf("file at the old name answers to %q, want it moved to /dir/0100.json", got)
+	}
+}
+
+// 12-04 mri-ss-dual-pvc-0115: the delayed create of round k's tmp file became
+// the entry and base of round k+1's file at the same name. The flush then
+// published against that base, the filer no longer had it, and every flush of
+// the round failed with EIO.
+func TestDelayedCreateOfEarlierFileDoesNotBecomeTheNextOnesBase(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	want := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+
+	create := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392775117988000,
+		EventNotification: &filer_pb.EventNotification{
+			NewEntry:      staleEntry("0100.json.tmp-7", staleEarlierInode, staleEarlierCrt, 218686, "3,earlier"),
+			NewParentPath: "/dir",
+			Signatures:    []int32{1, -1390797052},
+		},
+	}
+	applySubscribed(t, wfs, create)
+
+	if got := fh.GetEntry().GetEntry(); got.GetAttributes().GetInode() != staleLaterInode || len(got.Chunks) != 1 || got.Chunks[0].FileId != "3,later" {
+		t.Fatalf("handle entry = %v, want the later file's own %v", got, want)
+	}
+	if base := fh.baseEntry.Load(); base.GetAttributes().GetInode() != staleLaterInode {
+		t.Fatalf("handle base = %v, want the later file's", base)
+	}
+	if fh.isDeleted {
+		t.Fatal("handle marked deleted by the earlier file's create; its flushes would be dropped")
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("later file answers to %q, want the tmp name", got)
+	}
+
+	// A delayed delete of the earlier file leaves the later one's handle be.
+	del := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392775195277000,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:   staleEntry("0100.json.tmp-7", staleEarlierInode, staleEarlierCrt, 218686, "3,earlier"),
+			Signatures: []int32{1, -1390797052},
+		},
+	}
+	applySubscribed(t, wfs, del)
+	if fh.isDeleted {
+		t.Fatal("handle marked deleted by a delayed delete of the earlier file; its flushes would be dropped")
+	}
+}
+
+// A later file another client put at the name is not filtered out as an
+// earlier one: it reaches the handle, which gives the name up to it, as for a
+// peer's rename over the file it has open (replacedByAnotherFile).
+func TestLaterFileAtTheNameStillReachesTheHandle(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	const laterStill = uint64(77)
+	update := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392790000000000,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "0100.json.tmp-7"},
+			NewEntry:      staleEntry("0100.json.tmp-7", laterStill, staleLaterCrt+10, 99, "4,peer"),
+			NewParentPath: "/dir",
+		},
+	}
+	applySubscribed(t, wfs, update)
+	if !fh.isDeleted {
+		t.Fatal("a later file at the name did not reach the handle: it still publishes over the newcomer")
+	}
+	if got, found := wfs.inodeToPath.GetInode("/dir/0100.json.tmp-7"); found && got == staleLaterInode {
+		t.Fatal("the handle's inode kept the name the later file has now")
+	}
+}
+
+// A delete of the file the handle holds still marks it, as before.
+func TestDeleteOfTheFileHeldStillMarksIt(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	del := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392791000000000,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: staleEntry("0100.json.tmp-7", staleLaterInode, staleLaterCrt, 218846, "3,later"),
+		},
+	}
+	applySubscribed(t, wfs, del)
+	if !fh.isDeleted {
+		t.Fatal("a delete of the file the handle holds did not mark it")
+	}
+}
+
+// A file this mount knows by another number than its creator stored, as when
+// the table kept the number of a name it still mapped, is still moved by a
+// rename of it: the table knows no file by the event's number.
+func TestRenameOfAFileTheTableKnowsByAnotherNumberStillMoves(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	const kept = uint64(4242)
+	wfs.inodeToPath.Lookup("/dir/0100.json.tmp-7", staleLaterCrt, false, false, kept, true)
+	applySubscribed(t, wfs, staleRenameEvent(staleLaterInode, staleLaterCrt))
+	if got, _ := wfs.inodeToPath.GetPath(kept); got != "/dir/0100.json" {
+		t.Fatalf("renamed file answers to %q, want /dir/0100.json", got)
+	}
+}

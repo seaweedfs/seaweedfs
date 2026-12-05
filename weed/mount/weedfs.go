@@ -1228,7 +1228,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// open.
 	handled, replacedInode, detached := wfs.invalidateOpenFileHandle(invalidation)
 	if !handled && invalidation.RenamedTo != "" {
-		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo)
+		// Only the file the rename moved: a later file at the old name stays.
+		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, invalidation.FileInode())
 	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. A
 		// newer stored entry means something has taken the name since.
@@ -1356,6 +1357,23 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		return
 	}
 
+	// An event about another file that had this name is not about the one the
+	// handle holds. A writer that renames tmp files into place recreates the
+	// name every few seconds, and a delayed event about the earlier file, this
+	// mount's own included, finds the next one here: moving it to the earlier
+	// file's new name, or giving the name up to the earlier file, left its
+	// flush publishing under the wrong name or not at all. A rename names the
+	// file it moved; any other event is skipped only for an earlier file
+	// (another inode number, created before the one held), so a later file a
+	// peer put at the name still reaches the handle.
+	if invalidation.RenamedTo != "" {
+		if fh.holdsAnotherFileThan(invalidation) {
+			return
+		}
+	} else if fh.holdsLaterFileThan(invalidation) {
+		return
+	}
+
 	// A rename changes which name the inode answers to, not which version of
 	// its content the handle holds, so it is applied ahead of the version fence
 	// below - a fence that skipped it would strand the inode and the handle on
@@ -1363,7 +1381,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// still ours to move, which is what makes a replayed rename a no-op here.
 	moved := false
 	if invalidation.RenamedTo != "" {
-		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo); sourceInode != 0 {
+		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
 			if replaced != inode {
 				replacedInode = replaced

@@ -67,6 +67,27 @@ func (i *FileHandleToInode) MarkInodeRenamed(inode uint64) {
 // Callers must treat a draining report as "wait for the pending flush, then
 // retry the whole acquire", not as success.
 func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode ...bool) (*FileHandle, FileHandleId, bool, bool) {
+	return i.acquireFileHandle(wfs, inode, entry, versionTsNs, signature, len(appendMode) > 0 && appendMode[0], nil)
+}
+
+// AcquireCreatedFileHandle is AcquireFileHandle for the file Create just made.
+// A new handle is in the state the create leaves it in before any other thread
+// can find it: a deferred create dirty with no filer base (an unpublished
+// create), an eager one clean on the entry the filer acknowledged. Setting that
+// state after the handle was in the map left a window in which an event
+// applied to the inode found a clean handle with a base and took it for a
+// published file. An existing handle, whose inode number outlived an earlier
+// file, comes back as from AcquireFileHandle; the caller installs the create
+// under its lock.
+func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
+	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, func(fh *FileHandle) {
+		fh.installCreated(entry, deferred)
+	})
+}
+
+// acquireFileHandle runs prepare, if given, on a new handle before the handle
+// is in the map.
+func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, prepare func(fh *FileHandle)) (*FileHandle, FileHandleId, bool, bool) {
 	// Bind before publishing the handle or queuing any async close. Capture
 	// under the inode-table lock, but release it before taking the fhMap lock.
 	var writebackError *atomic.Bool
@@ -85,9 +106,12 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	if !found {
 		fh = newFileHandle(wfs, FileHandleId(util.RandomUint64()), inode, entry)
 		fh.writebackContentError = writebackError
-		fh.fhs[fh.fh] = len(appendMode) > 0 && appendMode[0]
+		fh.fhs[fh.fh] = appendMode
 		fh.entryVersionTsNs.Store(versionTsNs)
 		fh.entryVersionSignature.Store(signature)
+		if prepare != nil {
+			prepare(fh)
+		}
 		i.inode2fh[inode] = fh
 		i.fh2inode[fh.fh] = inode
 		return fh, fh.fh, false, false
@@ -97,7 +121,7 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	}
 	fh.counter++
 	openFh := FileHandleId(util.RandomUint64())
-	fh.fhs[openFh] = len(appendMode) > 0 && appendMode[0]
+	fh.fhs[openFh] = appendMode
 	i.fh2inode[openFh] = inode
 	return fh, openFh, true, false
 }

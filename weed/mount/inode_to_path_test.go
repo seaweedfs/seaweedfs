@@ -196,8 +196,8 @@ func TestMovePathWithNoSourceLeavesTheTarget(t *testing.T) {
 	itp := NewInodeToPath(util.FullPath("/"), 0)
 	inode := itp.Lookup("/a/f.txt", time.Now().Unix(), false, false, 0, true)
 
-	itp.MovePath("/a/f.txt", "/a/g.txt")
-	if sourceInode, targetInode := itp.MovePath("/a/f.txt", "/a/g.txt"); sourceInode != 0 || targetInode != 0 {
+	itp.MovePath("/a/f.txt", "/a/g.txt", 0)
+	if sourceInode, targetInode := itp.MovePath("/a/f.txt", "/a/g.txt", 0); sourceInode != 0 || targetInode != 0 {
 		t.Errorf("repeat move reported %d -> %d, want nothing moved", sourceInode, targetInode)
 	}
 
