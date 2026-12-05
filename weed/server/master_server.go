@@ -72,14 +72,15 @@ type MasterOption struct {
 	VolumeGrowthDisabled    bool
 	// ReleaseAllocOnFirstReport lifts the post-mint allocation hold as soon as
 	// one full volume-server inventory has been applied, for setups whose
-	// embedded volume server is the only possible reporter (weed mini).
+	// embedded volume server is the only possible reporter.
 	// SingleVolumeReporter pins that reporter's ip:port; any other volume
 	// server trying to register is rejected.
 	ReleaseAllocOnFirstReport bool
 	SingleVolumeReporter      string
 	// ExpectedReporterAddr names the one volume server whose first clean full
-	// inventory lifts the post-mint allocation hold (a single-master weed
-	// server's embedded volume server). Other reporters are still admitted.
+	// inventory lifts the post-mint allocation hold (the embedded volume
+	// server of a single-master weed server or weed mini). Other reporters
+	// are still admitted.
 	ExpectedReporterAddr string
 }
 

@@ -2045,8 +2045,8 @@ func (t *Topology) SetTopologyInitPending(pending bool) {
 // ReleaseAllocationOnFirstReport opts the topology into lifting the post-mint
 // allocation hold once one full volume-server inventory has been applied, and
 // pins the admitted volume-server reporter: the early release is only sound
-// when a single embedded server (weed mini) can carry prior cluster state, so
-// every other reporter must be refused rather than silently trusted.
+// when a single embedded server can carry prior cluster state, so every other
+// reporter must be refused rather than silently trusted.
 func (t *Topology) ReleaseAllocationOnFirstReport(onlyReporter ...string) {
 	if len(onlyReporter) > 0 {
 		t.singleReporter.Store(onlyReporter[0])
