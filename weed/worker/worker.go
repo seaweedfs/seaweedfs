@@ -546,6 +546,8 @@ func (w *Worker) HandleTask(task *types.TaskInput) error {
 		w.id, task.ID, task.Type, task.VolumeID)
 
 	if err := w.setTask(task); err != nil {
+		// The admin already marked the task assigned to this worker.
+		w.completeTask(task.ID, false, err.Error())
 		return err
 	}
 

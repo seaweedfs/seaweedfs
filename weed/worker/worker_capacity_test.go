@@ -55,3 +55,49 @@ func TestSetTaskAtCapacityDoesNotBlockManagerLoop(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 }
+
+type completionRecorder struct {
+	AdminClient
+	completed chan string
+}
+
+func (c *completionRecorder) CompleteTask(taskID string, success bool, errorMsg string) error {
+	if !success {
+		c.completed <- taskID
+	}
+	return nil
+}
+
+func (c *completionRecorder) Disconnect() error { return nil }
+
+func TestHandleTaskAtCapacityReportsRejectionToAdmin(t *testing.T) {
+	w, err := NewWorker(&types.WorkerConfig{
+		BaseWorkingDir: t.TempDir(),
+		MaxConcurrent:  1,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	admin := &completionRecorder{completed: make(chan string, 1)}
+	w.SetAdminClient(admin)
+
+	if err := w.setTask(&types.TaskInput{ID: "t1"}); err != nil {
+		t.Fatalf("setTask(t1): %v", err)
+	}
+	if err := w.HandleTask(&types.TaskInput{ID: "t2"}); err == nil {
+		t.Fatalf("HandleTask at capacity = nil error, want capacity error")
+	}
+	select {
+	case id := <-admin.completed:
+		if id != "t2" {
+			t.Errorf("failure reported for %q, want t2", id)
+		}
+	default:
+		t.Fatalf("rejected task was not reported to the admin, which keeps it assigned")
+	}
+
+	w.removeTask(&types.TaskInput{ID: "t1"})
+	if err := w.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
