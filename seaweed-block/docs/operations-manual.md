@@ -126,6 +126,21 @@ isolates the startup syncs; run `sync` after creating and mounting it. This comm
 entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
 [directory recovery](design/lifecycle-directory-sync.md).
 
+**Do not mount an empty filesystem over existing blockmaster state.** It hides the authority and lifecycle
+stores beneath the mount, and starting blockmaster there can create a separate state history. For a new install,
+create and mount the state filesystem before the first start. To migrate an existing installation:
+
+1. Stop blockmaster with `sudo systemctl stop sw-blockmaster` and keep it stopped throughout the migration.
+2. Mount the new filesystem at a temporary location. Copy the entire existing state directory onto it,
+   preserving file contents, ownership, permissions and directory structure, including hidden files.
+3. Verify the copy against the stopped source, then unmount the temporary location. Retain the original state
+   until the migration has been verified; do not initialize an empty replacement store.
+4. Mount the copied filesystem at the configured state directory, verify that it contains the copied authority
+   and lifecycle stores and their permissions, and run `sync`. Configure the mount to be present before the unit
+   starts, including after reboot.
+5. Start blockmaster with `sudo systemctl start sw-blockmaster` and verify that it reloads the existing records.
+   If verification fails, keep it stopped and correct the mount or copy before retrying.
+
 Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
 filesystem journal. In v1.1.2, startup also runs a `syncfs` for each store with changed import records on ext4, XFS,
 btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including any holders'
