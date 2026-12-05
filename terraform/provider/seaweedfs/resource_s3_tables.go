@@ -675,6 +675,10 @@ func (r *s3TableResource) setState(ctx context.Context, state *s3TableResourceMo
 		diags.AddError("Invalid table metadata returned by SeaweedFS", err.Error())
 		return
 	}
+	if !state.Metadata.IsNull() && !state.Metadata.IsUnknown() &&
+		policiesSemanticallyEqual(state.Metadata.ValueString(), normalized) {
+		return
+	}
 	state.Metadata = types.StringValue(normalized)
 }
 

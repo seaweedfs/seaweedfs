@@ -100,7 +100,6 @@ func (r *iamGroupPolicyResource) Create(ctx context.Context, req resource.Create
 		return
 	}
 	plan.ID = types.StringValue(plan.GroupName.ValueString() + ":" + plan.Name.ValueString())
-	plan.Policy = types.StringValue(policy)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -159,7 +158,6 @@ func (r *iamGroupPolicyResource) Update(ctx context.Context, req resource.Update
 		return
 	}
 	plan.ID = types.StringValue(plan.GroupName.ValueString() + ":" + plan.Name.ValueString())
-	plan.Policy = types.StringValue(policy)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

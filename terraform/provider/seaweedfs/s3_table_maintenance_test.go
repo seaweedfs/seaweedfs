@@ -192,3 +192,28 @@ func TestS3TableSetStateRestoresImportedRequiredAttributes(t *testing.T) {
 		t.Fatalf("required imported attributes were not restored: %#v", state)
 	}
 }
+
+func TestS3TableSetStateKeepsConfiguredMetadataFormatting(t *testing.T) {
+	t.Parallel()
+
+	const configured = "{\n  \"iceberg\": {\n    \"schema\": {\"fields\": []}\n  }\n}\n"
+	state := &s3TableResourceModel{Metadata: types.StringValue(configured)}
+	var diagnostics diag.Diagnostics
+	resource := &s3TableResource{}
+	resource.setState(context.Background(), state, s3Table{
+		Metadata: json.RawMessage(`{"iceberg":{"schema":{"fields":[]}}}`),
+	}, &diagnostics)
+	if diagnostics.HasError() {
+		t.Fatalf("set table state diagnostics: %v", diagnostics)
+	}
+	if state.Metadata.ValueString() != configured {
+		t.Fatalf("metadata = %q, want the configured string", state.Metadata.ValueString())
+	}
+
+	resource.setState(context.Background(), state, s3Table{
+		Metadata: json.RawMessage(`{"iceberg":{"schema":{"fields":[{"id":1}]}}}`),
+	}, &diagnostics)
+	if state.Metadata.ValueString() != `{"iceberg":{"schema":{"fields":[{"id":1}]}}}` {
+		t.Fatalf("metadata = %q, want the changed remote document", state.Metadata.ValueString())
+	}
+}

@@ -124,7 +124,6 @@ func (r *s3TablePolicyResource) Create(ctx context.Context, req resource.CreateR
 		resp.Diagnostics.AddError("Failed to create S3 Tables policy", err.Error())
 		return
 	}
-	plan.Policy = types.StringValue(policy)
 	plan.ID = r.resourceID(plan)
 	resp.Diagnostics.Append(r.writeState(ctx, &resp.State, plan)...)
 }
@@ -179,7 +178,6 @@ func (r *s3TablePolicyResource) Update(ctx context.Context, req resource.UpdateR
 		resp.Diagnostics.AddError("Failed to update S3 Tables policy", err.Error())
 		return
 	}
-	plan.Policy = types.StringValue(policy)
 	plan.ID = r.resourceID(plan)
 	resp.Diagnostics.Append(r.writeState(ctx, &resp.State, plan)...)
 }

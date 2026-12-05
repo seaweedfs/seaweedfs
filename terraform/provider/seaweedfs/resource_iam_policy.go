@@ -102,7 +102,6 @@ func (r *iamPolicyResource) Create(ctx context.Context, req resource.CreateReque
 	}
 	plan.ID = types.StringValue(arn)
 	plan.ARN = types.StringValue(arn)
-	plan.Policy = types.StringValue(policy)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -175,7 +174,6 @@ func (r *iamPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 	plan.ID = types.StringValue(arn)
 	plan.ARN = types.StringValue(arn)
-	plan.Policy = types.StringValue(policy)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

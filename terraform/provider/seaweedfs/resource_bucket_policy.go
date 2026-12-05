@@ -100,7 +100,6 @@ func (r *bucketPolicyResource) Create(ctx context.Context, req resource.CreateRe
 	}
 
 	plan.ID = types.StringValue(plan.Bucket.ValueString())
-	plan.Policy = types.StringValue(normalized)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -159,7 +158,6 @@ func (r *bucketPolicyResource) Update(ctx context.Context, req resource.UpdateRe
 	}
 
 	plan.ID = types.StringValue(plan.Bucket.ValueString())
-	plan.Policy = types.StringValue(normalized)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
