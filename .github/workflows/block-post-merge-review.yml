@@ -82,13 +82,17 @@ jobs:
           set -euo pipefail
           bash .github/scripts/post-merge-review-check-test.sh
           git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
-          {
-            bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD"
-            # Host files keep their root path, so the allow list refuses them.
-            git -C .. diff -z --name-status --no-renames "$BASE...$HEAD" -- . ':(exclude)seaweed-block/' \
-              ':(exclude).github/workflows/block-*.yml' ':(exclude).github/dockerfiles/block-*.Dockerfile' ':(exclude).github/block/**'
-          } >changed.bin
+          bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
+          # The allow list speaks for the module only: any host file keeps the full review.
+          git -C .. diff -z --name-only --no-renames "$BASE...$HEAD" -- . ':(exclude)seaweed-block/' \
+            ':(exclude).github/workflows/block-*.yml' ':(exclude).github/dockerfiles/block-*.Dockerfile' ':(exclude).github/block/**' >host.bin
+          host=0
+          while IFS= read -r -d '' path; do
+            printf 'DENY host %q (outside seaweed-block)\n' "$path"
+            host=1
+          done <host.bin
           bash .github/scripts/post-merge-review-check.sh .github/post-merge-review-allow.txt <changed.bin
+          exit "$host"
 
       - name: Clean job workspace
         # Hosted runners are disposable; their setup-go cache upload runs in
