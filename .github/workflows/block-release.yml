@@ -140,10 +140,10 @@ jobs:
           (cd "$out" && sha256sum "$asset" >SHA256SUMS)
           prerelease=false
           if [[ "$version" == *-* ]]; then prerelease=true; fi
-          # A rerun of a published tag replaces its assets instead of failing.
+          # A rerun replaces the assets, then publishes a draft an interrupted run left.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease="$prerelease"
             gh release upload "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease="$prerelease" --draft=false --latest=false
           else
             gh release create "$GITHUB_REF_NAME" "$out/$asset" "$out/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
               --prerelease="$prerelease" --title "Seaweed Block $version" --notes-file "$NOTES"
