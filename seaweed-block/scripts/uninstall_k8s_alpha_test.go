@@ -2,7 +2,9 @@ package scripts_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -25,6 +27,48 @@ func TestUninstallK8sAlphaDeletesSeaweedISCSINodeRecords(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Fatalf("uninstall script missing %q", want)
 		}
+	}
+}
+
+func TestUninstallK8sAlphaCleansUpWhenArtifactDirCannotBeCreated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash script")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	work := t.TempDir()
+	bin := filepath.Join(work, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(work, "calls.log")
+	for _, name := range []string{"kubectl", "iscsiadm", "helm", "sudo", "nvme"} {
+		stub := "#!/bin/sh\necho \"" + name + " $*\" >> \"" + calls + "\"\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocker := filepath.Join(work, "not-a-dir")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, filepath.Join(repoRoot(t), "scripts", "uninstall-k8s-alpha.sh"), repoRoot(t))
+	cmd.Env = append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"SW_BLOCK_ARTIFACT_DIR="+filepath.Join(blocker, "cleanup"),
+		"TMPDIR="+work,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("uninstall stopped when the artifact dir could not be created: %v\n%s", err, out)
+	}
+	log, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "kubectl delete") {
+		t.Fatalf("uninstall did not delete cluster resources:\n%s", log)
 	}
 }
 

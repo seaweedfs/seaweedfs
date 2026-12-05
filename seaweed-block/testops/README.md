@@ -28,7 +28,7 @@ from its `env` block, where they are empty, so set every one on the command line
 | `node_host` | address of the test node |
 | `node_user` | ssh user on the test node |
 | `ssh_key` | private key for `node_user`, on the controller |
-| `artifact_root` | shared directory for run artifacts, as the test node sees it; no whitespace, since commands use it unquoted |
+| `artifact_root` | shared directory for run artifacts, as the test node sees it; an absolute path using only `A-Za-z0-9._/-`, since commands use it as raw text |
 | `import_nodes` | every other k3s node, for the image import (`nvme-tcp-status-surface-evidence-chain`, `nvme-tcp-cross-node-multivolume-lifecycle-soak-chain`); without it only the test node gets the images |
 | `node_ssh_key` | key path on the test node for the image import (those two chains and `node-loss-survival-rf3-reattach-chain`) |
 

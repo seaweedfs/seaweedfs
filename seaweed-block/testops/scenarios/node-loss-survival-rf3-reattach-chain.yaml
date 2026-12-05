@@ -98,6 +98,7 @@ phases:
       - action: exec
         node: node-a
         timeout: 8m
+        env.SW_BLOCK_IMPORT_K3S_SSH_KEY: "{{ node_ssh_key }}"
         cmd: |
           set -euo pipefail
           B={{ artifact_root }}/g15d-k8s/{{ run_id }}-node-loss-survival
@@ -108,7 +109,6 @@ phases:
           SW_BLOCK_IMPORT_K3S=1 \
           SW_BLOCK_IMPORT_K3S_NODES="$K3S_IMPORT_NODES" \
           SW_BLOCK_IMPORT_K3S_SSH_USER={{ node_user }} \
-          SW_BLOCK_IMPORT_K3S_SSH_KEY={{ node_ssh_key }} \
           SW_BLOCK_ARTIFACT_DIR="$B/pin_build" \
             bash scripts/build-alpha-images.sh {{ product_root }}
       - action: grep_log
