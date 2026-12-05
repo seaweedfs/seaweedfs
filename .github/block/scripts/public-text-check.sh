@@ -30,11 +30,14 @@ report() { # report WHERE < matching lines
 }
 # Raw run artifacts are not public specs, even with scrubbed contents.
 # Allow deletions so existing artifacts can be removed.
-if ! git diff --name-only -z --relative --no-renames --diff-filter=ACMT "$mb" "$head" -- docs/spec/ >"$paths"; then
+repo_root=$(git rev-parse --show-toplevel)
+if ! (cd "$repo_root" && git diff --name-only -z --no-relative --no-renames --diff-filter=ACMT "$mb" "$head" -- docs/spec/ seaweed-block/docs/spec/) >"$paths"; then
   echo 'public-text: cannot enumerate artifact paths' >&2
   exit 2
 fi
 while IFS= read -r -d '' path; do
+  # Match the module's paths the same way from either entry point.
+  path=${path#seaweed-block/}
   if [[ $path =~ ^docs/spec/(.*/)?recorded-[^/]+(/|$) ]]; then
     printf '%s\n' "$path" | report "artifact path"
   fi
