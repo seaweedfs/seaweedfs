@@ -481,6 +481,7 @@ func (r *s3TableResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.String{
+					equivalentTableMetadata{},
 					stringplanmodifier.RequiresReplace(),
 				},
 				Description: "Optional JSON encoded table metadata, including Iceberg schema fields.",
@@ -680,6 +681,25 @@ func (r *s3TableResource) setState(ctx context.Context, state *s3TableResourceMo
 		return
 	}
 	state.Metadata = types.StringValue(normalized)
+}
+
+type equivalentTableMetadata struct{}
+
+func (equivalentTableMetadata) Description(context.Context) string {
+	return "Keeps the stored metadata when the configured JSON is equivalent."
+}
+
+func (m equivalentTableMetadata) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (equivalentTableMetadata) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	if tableMetadataEqual(req.StateValue.ValueString(), req.PlanValue.ValueString()) {
+		resp.PlanValue = req.StateValue
+	}
 }
 
 func tableMetadataEqual(a, b string) bool {

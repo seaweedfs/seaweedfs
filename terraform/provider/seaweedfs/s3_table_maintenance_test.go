@@ -10,6 +10,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
@@ -254,5 +255,25 @@ func TestTableMetadataEqualIgnoresOmittedRequiredFalse(t *testing.T) {
 	changed := `{"iceberg":{"schema":{"fields":[{"name":"id","type":"long"},{"name":"ts","type":"timestamp"}]}}}`
 	if tableMetadataEqual(configured, changed) {
 		t.Fatal("expected a required flag change to compare different")
+	}
+}
+
+func TestEquivalentTableMetadataKeepsImportedState(t *testing.T) {
+	t.Parallel()
+
+	stored := `{"iceberg":{"schema":{"fields":[{"name":"id","type":"long"}]}}}`
+	for _, tc := range []struct {
+		configured string
+		want       string
+	}{
+		{configured: "{\n  \"iceberg\": {\"schema\": {\"fields\": [{\"type\": \"long\", \"name\": \"id\", \"required\": false}]}}\n}", want: stored},
+		{configured: `{"iceberg":{"schema":{"fields":[{"name":"id","type":"string"}]}}}`, want: `{"iceberg":{"schema":{"fields":[{"name":"id","type":"string"}]}}}`},
+	} {
+		req := planmodifier.StringRequest{StateValue: types.StringValue(stored), PlanValue: types.StringValue(tc.configured)}
+		resp := planmodifier.StringResponse{PlanValue: req.PlanValue}
+		equivalentTableMetadata{}.PlanModifyString(context.Background(), req, &resp)
+		if resp.PlanValue.ValueString() != tc.want {
+			t.Errorf("planned %q, want %q", resp.PlanValue.ValueString(), tc.want)
+		}
 	}
 }
