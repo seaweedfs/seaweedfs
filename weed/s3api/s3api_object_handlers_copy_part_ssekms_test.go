@@ -309,3 +309,15 @@ func TestCopyObjectPartFromSSEKMSSourceWithAMissingKeyIsKMSKeyNotFound(t *testin
 		})
 	}
 }
+
+func TestOpenSourcePlaintextReaderSSEKMSRefusesOtherSSEChunks(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+
+	chunks, _ := src.encryptPart(randomBytes(t, 128), 0, 64)
+	chunks = append(chunks, &filer_pb.FileChunk{FileId: "4,ff00000001", Offset: 128, Size: 64, SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("{}")})
+	entry := sseKMSSourceEntry(192, chunks)
+
+	_, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, 130, 191)
+	require.Error(t, err)
+	require.Empty(t, src.reads())
+}
