@@ -22,14 +22,19 @@ func staleStatus() fuse.Status {
 	return fuse.Status(syscall.ESTALE)
 }
 
-// vanishedNameFiler has the directory /dir and nothing in it.
+// vanishedNameFiler has the directory /dir and nothing in it. duringLookup,
+// when set, runs inside a lookup that finds nothing, before it answers.
 type vanishedNameFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
+	duringLookup func()
 }
 
 func (s *vanishedNameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if r.Directory == "/" && r.Name == "dir" {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0o777) | 1<<31}}}, nil
+	}
+	if s.duringLookup != nil {
+		s.duringLookup()
 	}
 	return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 }
@@ -122,5 +127,29 @@ func TestVanishedNameStaysWhileAHandleHoldsIt(t *testing.T) {
 	}
 	if got, found := wfs.inodeToPath.GetInode("/dir/open.json"); !found || got != inode {
 		t.Fatalf("name mapped to %d (%v), want the open handle's %d kept", got, found, inode)
+	}
+}
+
+// A rename that gives the name to another inode while the lookup is in flight
+// leaves that inode's name alone: the filer's not-found answer was about the
+// name as it was.
+func TestVanishedNameKeepsAnInodeRenamedInMeanwhile(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &vanishedNameFiler{}
+	startFakeFiler(t, wfs, fake)
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
+	const stale, movedIn = uint64(197923552737547634), uint64(4242)
+	wfs.inodeToPath.Lookup("/dir/0115.json.tmp-7", 1796393673, false, false, stale, true)
+	wfs.inodeToPath.Lookup("/dir/other", 1796393673, true, false, movedIn, true)
+	fake.duringLookup = func() {
+		fake.duringLookup = nil
+		wfs.inodeToPath.MovePath("/dir/other", "/dir/0115.json.tmp-7")
+	}
+	if _, _, code := wfs.lookupEntry(context.Background(), "/dir/0115.json.tmp-7"); code != fuse.ENOENT {
+		t.Fatalf("lookup: %v, want ENOENT", code)
+	}
+	if got, found := wfs.inodeToPath.GetInode("/dir/0115.json.tmp-7"); !found || got != movedIn {
+		t.Fatalf("name mapped to %d (%v), want the inode renamed in meanwhile, %d", got, found, movedIn)
 	}
 }

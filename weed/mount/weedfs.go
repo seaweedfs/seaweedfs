@@ -1015,6 +1015,11 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 		}
 	}
 
+	// The inode the name maps to as the request leaves. A rename can give the
+	// name to another inode while it is in flight, and a not-found answer
+	// says nothing about that one.
+	askedFor, _ := wfs.inodeToPath.GetInode(fullpath)
+
 	// Directory not cached - fetch directly from filer without caching the entire directory.
 	glog.V(4).Infof("lookupEntry fetching from filer %s", fullpath)
 	entry, lookupVersion, err := wfs.lookupEntryOnFiler(ctx, fullpath)
@@ -1110,7 +1115,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 				// an inode of its own. Kept, the name answered those requests
 				// with ENOENT, an open with O_CREAT of the name included.
 				dropped := false
-				if _, open := wfs.fhMap.FindFileHandle(inode); !open && !hasPendingFlush {
+				if _, open := wfs.fhMap.FindFileHandle(inode); !open && !hasPendingFlush && inode == askedFor {
 					dropped = wfs.inodeToPath.RemovePathOf(inode, fullpath)
 				}
 				glog.Warningf("lookupEntry: filer ErrNotFound for tracked path %s (inode=%d dirtyHandle=%v pendingFlush=%v localCache=%v dirCached=%v dropped=%v) — possible coherence bug",
