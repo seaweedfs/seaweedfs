@@ -121,6 +121,13 @@ func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return "", fmt.Errorf("--reuse: %s/%s: %w", c.Dir, miniRecordFile, err)
 	}
+	if r.Weed != "" {
+		abs, err := filepath.Abs(r.Weed)
+		if err != nil {
+			return "", fmt.Errorf("--reuse: resolve weed path: %w", err)
+		}
+		r.Weed = abs
+	}
 	differs := func(flag string, now, then any) error {
 		if c.Explicit[flag] && fmt.Sprint(now) != fmt.Sprint(then) {
 			return fmt.Errorf("--reuse: --%s %v differs from this dir's run (%v); drop it to reuse the run as recorded", flag, now, then)
@@ -455,6 +462,16 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 		weed, _ = exec.LookPath("weed")
 	} else if st, err := os.Stat(weed); err != nil || st.IsDir() {
 		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
+	}
+	if weed != "" {
+		abs, err := filepath.Abs(weed)
+		if err != nil {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("resolve weed path: %w", err)
+		}
+		weed = abs
+		if cfg.Weed != "" {
+			cfg.Weed = abs
+		}
 	}
 	// A reuse takes the recorded run (its binaries included) before any
 	// lookup; a fresh start finds the binaries next to sw-block by default.

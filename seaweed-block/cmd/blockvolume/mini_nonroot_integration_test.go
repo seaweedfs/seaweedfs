@@ -1,14 +1,11 @@
-//go:build subprocess && chunkstore_integration
+//go:build linux && subprocess && chunkstore_integration
 
 package main_test
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -22,6 +19,7 @@ import (
 // scheduled snapshot runs. A start that fails after --dir was made stops what
 // it started and prints the --reuse command for the same --dir.
 func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
+	assertMiniUnprivileged(t)
 	weed := os.Getenv("CHUNKSTORE_WEED")
 	if weed == "" {
 		t.Fatal("CHUNKSTORE_WEED must name the pinned real SeaweedFS binary")
@@ -33,58 +31,42 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 			miniGoBuild(t, filepath.Join(bins, b), "github.com/seaweedfs/seaweed-block/cmd/"+b)
 		}
 	}
-	t.Logf("uid %d; /run/sw-block exists: %v", os.Getuid(), exists("/run/sw-block"))
 	cli := filepath.Join(bins, "sw-block")
 	shift := 3000 + (os.Getpid()*13)%6000
 	dir := filepath.Join(t.TempDir(), "mini")
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cli, "mini", "--dir", dir, "--bin", bins, "--weed", weed, "--port-shift", fmt.Sprint(shift))
-	cmd.WaitDelay = 20 * time.Second
-	var out bytes.Buffer
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stdout, cmd.Stderr = pw, pw
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pw.Close()
-	running := make(chan bool, 1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sc := bufio.NewScanner(pr)
-		for sc.Scan() {
-			out.WriteString(sc.Text() + string(rune(10)))
-			if strings.HasPrefix(sc.Text(), "sw-block mini: running") {
-				select {
-				case running <- true:
-				default:
-				}
-			}
+	p := startOwnedMini(t, ctx, cli, "mini", "--dir", dir, "--bin", bins, "--weed", weed, "--port-shift", fmt.Sprint(shift))
+	for !strings.Contains(p.output.String(), "sw-block mini: running") {
+		select {
+		case <-p.done:
+			t.Fatalf("mini did not reach running: %v\n%s", p.err, p.output.String())
+		case <-ctx.Done():
+			t.Fatalf("mini startup expired: %s", p.output.String())
+		case <-time.After(20 * time.Millisecond):
 		}
-		running <- false
-	}()
-	ok := <-running
-	if !ok {
-		<-done
-		_ = cmd.Wait()
-		t.Fatalf("mini did not reach running:%s%s", string(rune(10)), out.String())
 	}
-	time.Sleep(2 * time.Second) // let the hints print
-	_ = cmd.Process.Signal(syscall.SIGINT)
-	werr := cmd.Wait()
-	<-done
-	t.Logf("sw-block mini output:%s%s", string(rune(10)), out.String())
-	if werr != nil {
-		t.Fatalf("mini after Ctrl-C: %v", werr)
+	// The running line precedes the hints; await the last hint without reading
+	// a buffer concurrently with its writer.
+	for !strings.Contains(p.output.String(), weed+" shell -master=") {
+		select {
+		case <-p.done:
+			t.Fatalf("mini exited before its hints: %s", p.output.String())
+		case <-ctx.Done():
+			t.Fatalf("mini hints expired: %s", p.output.String())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
+	_ = p.cmd.Process.Signal(syscall.SIGINT)
+	if err := p.join(t, 40*time.Second); err != nil {
+		t.Fatalf("mini after Ctrl-C: %v\n%s", err, p.output.String())
+	}
+	p.assertStopped(t) // before the safety-net cleanup: product shutdown owns this
+	t.Logf("sw-block mini output:\n%s", p.output.String())
 	if !exists(filepath.Join(dir, "locks", "v1.lock")) {
 		t.Fatalf("the holder's lock is not under --dir")
 	}
-	text := out.String()
+	text := p.output.String()
 	if strings.Contains(text, "+ sw-block ") || strings.Contains(text, "  sw-block ") {
 		t.Errorf("mini prints a sw-block command without its absolute path")
 	}
@@ -107,24 +89,32 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	dir2 := filepath.Join(t.TempDir(), "mini")
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel2()
-	c2 := exec.CommandContext(ctx2, cli, "mini", "--dir", dir2, "--bin", broken, "--weed", weed, "--port-shift", fmt.Sprint(shift+1))
-	c2.WaitDelay = 20 * time.Second
-	b2, err := c2.CombinedOutput()
-	t.Logf("failed start:%s%s", string(rune(10)), b2)
-	if err == nil || !strings.Contains(string(b2), "start again on it with") || !strings.Contains(string(b2), cli+" mini --dir "+dir2+" --reuse") {
+	p2 := startOwnedMini(t, ctx2, cli, "mini", "--dir", dir2, "--bin", broken, "--weed", weed, "--port-shift", fmt.Sprint(shift+1))
+	err := p2.join(t, 3*time.Minute+10*time.Second)
+	b2 := p2.output.String()
+	t.Logf("failed start:\n%s", b2)
+	if err == nil || !strings.Contains(b2, "start again on it with") || !strings.Contains(b2, cli+" mini --dir "+dir2+" --reuse") {
 		t.Fatalf("a failed start: %v", err)
 	}
+	for _, binary := range []string{weed, filepath.Join(broken, "blockmaster"), filepath.Join(broken, "blockvolume")} {
+		if !strings.Contains(b2, "+ "+binary+" ") {
+			t.Fatalf("failed-start path did not reach %s: %s", binary, b2)
+		}
+	}
+	p2.assertStopped(t) // rejects a failed start which left weed/master running
+
 }
 
 func miniGoBuild(t *testing.T, out, pkg string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, pkg)
-	cmd.WaitDelay = 5 * time.Second
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build %s: %v%s%s", pkg, err, string(rune(10)), b)
+	p := startOwnedMini(t, ctx, "go", "build", "-o", out, pkg)
+	if err := p.join(t, 3*time.Minute+10*time.Second); err != nil {
+		t.Fatalf("build %s: %v\n%s", pkg, err, p.output.String())
 	}
+	p.assertStopped(t)
+
 }
 
 func exists(p string) bool {
