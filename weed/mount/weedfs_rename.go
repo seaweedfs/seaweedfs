@@ -525,7 +525,7 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 		oldPath := oldParent.Child(oldName)
 		newPath := newParent.Child(newName)
 
-		sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath)
+		sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, 0)
 		if sourceInode != 0 {
 			fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
 			if foundFh {

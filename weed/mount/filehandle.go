@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -482,6 +483,57 @@ func (fh *FileHandle) markSince(base *filer_pb.Entry) baseMark {
 // setAuthoritativeBase installs the base snapshot a local ack acknowledged.
 func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 	fh.baseEntry.Store(base)
+}
+
+// installCreated puts the handle in the state Create leaves it in: a deferred
+// create dirty with no filer base, an eager one clean on the entry the filer
+// acknowledged. The caller holds the handle's lock, or has not exposed the
+// handle yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
+	fh.dirtyMetadata = deferred
+	if deferred {
+		// A local placeholder, not an acknowledged filer base.
+		fh.baseEntry.Store(nil)
+		return
+	}
+	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+}
+
+// fileIdentity is the inode number, creation time and hard link mark of the
+// file the handle holds, as its entry records them.
+func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool) {
+	fh.entry.RLock()
+	defer fh.entry.RUnlock()
+	if e := fh.entry.Entry; e != nil {
+		if a := e.Attributes; a != nil {
+			inode, crtime = a.Inode, a.Crtime
+		}
+		hardLink = len(e.HardLinkId) > 0
+	}
+	return
+}
+
+// holdsAnotherFileThan reports whether the handle holds a file other than the
+// one the event is about.
+func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) bool {
+	heldInode, _, heldHardLink := fh.fileIdentity()
+	return anotherFile(inv, heldInode, heldHardLink)
+}
+
+// holdsLaterFileThan reports whether the event is about an earlier file of
+// the name than the one the handle holds: another file, created before it.
+func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {
+	heldInode, heldCrtime, heldHardLink := fh.fileIdentity()
+	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldHardLink) && inv.Crtime < heldCrtime
+}
+
+// anotherFile reports whether the event is about another file than the one
+// numbered heldInode: both carry an inode number from their creators and the
+// numbers differ. Zero says nothing, and a hard link is known by its link
+// record instead.
+func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldHardLink bool) bool {
+	eventInode := inv.FileInode()
+	return eventInode != 0 && !heldHardLink && heldInode != 0 && heldInode != eventInode
 }
 
 // unpublishedCreate reports a file this mount created whose deferred create
