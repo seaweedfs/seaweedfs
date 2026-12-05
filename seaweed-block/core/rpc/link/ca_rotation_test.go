@@ -77,6 +77,17 @@ func TestMasterLinkCARotationUsesTheVerifiedChain(t *testing.T) {
 			}
 			sc, sk := good.Issue(t, "master", now.Add(time.Hour)).WriteFiles(t, dir, "master")
 			cc, ck := good.Issue(t, "operator", now.Add(time.Hour)).WriteFiles(t, dir, "operator")
+			// A transmitted chain may retain an unused alternative too.
+			// The peer builds its own chain; only our leaf is locally dated.
+			for _, path := range []string{sc, cc} {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, append(raw, badPEM...), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			serverOpt, serverErr := link.ServerCredentials(link.TLSFiles{Cert: sc, Key: sk, CA: caPath})
 			clientOpt, clientErr := link.ClientCredentials(link.TLSFiles{Cert: cc, Key: ck, CA: caPath}, "")
 			if serverErr != nil {

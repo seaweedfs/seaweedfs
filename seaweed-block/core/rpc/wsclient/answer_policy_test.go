@@ -51,3 +51,12 @@ func TestWorkspaceUsesSharedCredentialPolicies(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewUnsentCallerCancellationIsNotMasterRefusal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := classifyCode("forced move", answer.RecordContext(ctx, answer.Unsent, context.Canceled))
+	if OutcomeOf(err) != OutcomeUnsent {
+		t.Fatalf("no master answer: outcome=%v err=%v", OutcomeOf(err), err)
+	}
+}
