@@ -142,7 +142,8 @@ To migrate an existing installation:
    until the migration has been verified; do not initialize an empty replacement store.
 4. With the old state directory unmounted, move it aside to an unused backup path outside the mount point.
    If the old state directory is itself a mount point, unmount that filesystem and keep it intact as the backup,
-   and remove its persistent mount configuration: the directory left beneath it holds no state.
+   and remove its persistent mount configuration. The directory it uncovers is not the backup, but it can hold
+   older files the mount hid: move it aside as well, to a separate path.
    Create an empty directory at the original state path. Do not leave the old stores under the mount: a missing
    mount at boot must not expose stale state as a usable fallback.
 5. Configure the new filesystem's persistent mount, for example in `/etc/fstab`. While blockmaster is still
