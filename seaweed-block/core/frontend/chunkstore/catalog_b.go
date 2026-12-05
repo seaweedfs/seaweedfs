@@ -58,8 +58,12 @@ func (c *BCatalog) Store(v VolumeRef) (*LayoutStore, error) {
 
 // Metadata change protections, as /status and the startup log name them.
 const (
-	MetadataGuardChunks = "filer_chunk_condition" // IF_CHUNKS_EQUAL enforced; the page re-read stays as well
-	MetadataGuardReread = "page_reread_only"      // the filer ignores the condition; the re-read is the only check
+	MetadataGuardChunks = "filer_chunk_condition" // the probe saw IF_CHUNKS_EQUAL enforced; the page re-read stays as well
+	// MetadataGuardReread: enforcement was not established. The filer
+	// applied the probe, or did not answer it definitely, or this client
+	// cannot send the condition; it says nothing about what the filer
+	// supports. The re-read is the only check.
+	MetadataGuardReread = "page_reread_only"
 )
 
 // MetadataGuard names the protection this catalog's metadata changes run
@@ -363,8 +367,9 @@ type Usage struct {
 	OwnChunks     int `json:"own_chunks"`
 	ForeignChunks int `json:"foreign_chunks"`
 	// MetadataGuard names the protection of the volume's metadata changes:
-	// filer_chunk_condition (the filer enforces the chunk condition) or
-	// page_reread_only (it does not; delete intent pages are re-read).
+	// filer_chunk_condition (the startup probe saw the filer enforce the
+	// chunk condition) or page_reread_only (enforcement was not established
+	// at startup; delete intent pages are re-read).
 	MetadataGuard string `json:"metadata_guard"`
 }
 
