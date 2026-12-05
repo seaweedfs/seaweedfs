@@ -135,6 +135,7 @@ func TestPlacementSnapshotFailedCommitStaysCommitted(t *testing.T) {
 			if ok != existed || !reflect.DeepEqual(got, before) {
 				t.Fatal("reopen did not retain the committed placement")
 			}
+			s = reopened // failed persistence requires reopening before further writes
 			if _, err = s.ApplyPlan(plan); err != nil {
 				t.Fatal("unblocked commit", err)
 			}

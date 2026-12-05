@@ -242,6 +242,19 @@ with its size and home placement. A volume's record comes from the cluster spec:
 blockmaster reads the cluster spec only when it starts. After editing the spec, run
 `sudo systemctl restart sw-blockmaster`. Serving volumes keep serving across that restart.
 
+blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
+or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
+record and error, ending with `exiting so the supervisor restarts from durable state`,
+and exits with status 1. Termination is armed before logging and occurs within one second even if the log writer or its lock is blocked; a blocked sink may lose that diagnostic. It does not remain alive with a failed store. The shipped
+`sw-blockmaster.service` has `Restart=on-failure` and `RestartSec=5s`; restart reloads
+complete records through the recovery barriers before serving again.
+
+Deletion-reservation and workspace-binding write failures do not exit: the request returns
+the error and blockmaster keeps serving. A deletion reservation whose write outcome is unknown
+keeps a new exclusion in memory. A workspace-binding rename or directory-sync failure leaves
+the binding store uncertain, and every later binding operation fails with `restart required`
+until `sudo systemctl restart sw-blockmaster`.
+
 ## 3. Create and attach a volume
 
 1. **Add the volume to the cluster spec** with its `size_bytes` (edit it as root, as in section 2), and restart
