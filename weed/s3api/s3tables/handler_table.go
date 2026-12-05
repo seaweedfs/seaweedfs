@@ -695,7 +695,11 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			bucketTags := map[string]string{}
 
 			// Fetch bucket metadata and policy
-			data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+			entry, err := h.lookupEntry(r.Context(), client, bucketPath)
+			var data []byte
+			if err == nil {
+				data, err = extendedAttr(entry, ExtendedKeyMetadata)
+			}
 			if err != nil {
 				if !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrAttributeNotFound) {
 					return fmt.Errorf("failed to fetch bucket metadata: %w", err)
@@ -710,13 +714,8 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			}
 
 			// Fetch bucket policy if it exists
-			policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-			if err == nil {
-				bucketPolicy = string(policyData)
-			} else if !errors.Is(err, ErrAttributeNotFound) {
-				return fmt.Errorf("failed to fetch bucket policy: %w", err)
-			}
-			if tags, err := h.readTags(r.Context(), client, bucketPath); err != nil {
+			bucketPolicy = policyFromEntry(entry)
+			if tags, err := tagsFromEntry(entry); err != nil {
 				return fmt.Errorf("failed to read bucket tags: %w", err)
 			} else if tags != nil {
 				bucketTags = tags

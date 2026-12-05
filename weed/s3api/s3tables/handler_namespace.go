@@ -621,7 +621,11 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+		entry, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return err
+		}
+		data, err := extendedAttr(entry, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -630,18 +634,9 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 		}
 
 		// Fetch bucket policy if it exists
-		policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-		if err == nil {
-			bucketPolicy = string(policyData)
-		} else if !errors.Is(err, ErrAttributeNotFound) {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
-		}
-		bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-		if err != nil {
-			return err
-		}
-
-		return nil
+		bucketPolicy = policyFromEntry(entry)
+		bucketTags, err = tagsFromEntry(entry)
+		return err
 	})
 
 	if err != nil {
