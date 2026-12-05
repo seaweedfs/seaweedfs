@@ -11,8 +11,10 @@ import urllib.parse
 SKIP_DIRS = {".git", "node_modules", "vendor"}
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 BACKTICKS = re.compile(r"`+")
-INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*(<[^>\n]*>|(?:[^\s()]|\([^\s()]*\))+)")
-REFERENCE = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)", re.M)
+INLINE_DESTINATION = r"<[^>\n]*>|(?:[^\s()]|\([^\s()]*\))+"
+REFERENCE_DESTINATION = r"<[^>]*>|\S+"
+INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*(" + INLINE_DESTINATION + r")")
+REFERENCE = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:\s*(" + REFERENCE_DESTINATION + r")", re.M)
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
@@ -51,8 +53,12 @@ def paragraph_targets(first, lines):
     original = "\n".join(lines)
     text = mask_code_spans(original)
     # Masked bytes are context only, never a synthetic filesystem destination.
-    found = [(m.start(), original[m.start(1):m.end(1)])
-             for regex in (INLINE_LINK, REFERENCE) for m in regex.finditer(text)]
+    found = []
+    for regex, syntax in ((INLINE_LINK, INLINE_DESTINATION), (REFERENCE, REFERENCE_DESTINATION)):
+        for match in regex.finditer(text):
+            target = original[match.start(1):match.end(1)]
+            if re.fullmatch(syntax, target):
+                found.append((match.start(), target))
     for pos, target in sorted(found):
         yield first + text.count("\n", 0, pos), target
 
