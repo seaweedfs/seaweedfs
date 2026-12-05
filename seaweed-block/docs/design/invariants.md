@@ -88,8 +88,10 @@ before rename; startup reports the chosen path for the node and placement
 stores, each probed at its own directory. The filesystem-wide sync can
 also wait for unrelated writeback on that filesystem.
 The executable arms a one-second process-exit timer before logging
-and exits with status 74 (`lifecycle_persist_failed`) immediately after the log
-returns, rather than waiting for graceful
+and exits with status 74 (durability unknown) immediately after the log
+returns. The best-effort log reason is `lifecycle_persist_failed`; status 74
+alone does not identify a lifecycle fault, since authority-store faults use
+the same status. The process does not wait for graceful
 shutdown behind a writer. Embedders without this process policy must reopen a
 failed store before any further mutation. Removal errors do not invoke this
 policy: the in-memory record and its published snapshot stay present until
