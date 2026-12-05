@@ -259,7 +259,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		return fuse.OK
 	}
 
-	return wfs.saveEntry(path, entry)
+	return wfs.saveEntry(path, entry, false)
 
 }
 
@@ -463,6 +463,12 @@ func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
 
 // touchDirMtimeCtime updates a directory's mtime and ctime on the filer.
 // POSIX requires this when entries are created or removed in the directory.
+//
+// The update is tried once. The create, link, rename or removal that calls
+// this waits for it and ignores how it went, so a retry only held that call:
+// in a directory many writers share, the update of its entry conflicts in the
+// filer store with theirs (TiKV reports a write conflict), and each call
+// waited out up to three backoffs, about 7 s.
 func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
 	// The mount root reports its own times (setRootAttr), and maybeLoadEntry
 	// synthesizes its entry from the mount options instead of reading the
@@ -481,7 +487,7 @@ func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
 	dirEntry.Attributes.MtimeNs = int32(now.Nanosecond())
 	dirEntry.Attributes.Ctime = now.Unix()
 	dirEntry.Attributes.CtimeNs = int32(now.Nanosecond())
-	wfs.saveEntry(dirPath, dirEntry)
+	wfs.saveEntry(dirPath, dirEntry, true)
 }
 
 // touchDirMtimeCtimeLocal updates a directory's mtime and ctime in an in-memory
