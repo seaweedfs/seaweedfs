@@ -676,10 +676,41 @@ func (r *s3TableResource) setState(ctx context.Context, state *s3TableResourceMo
 		return
 	}
 	if !state.Metadata.IsNull() && !state.Metadata.IsUnknown() &&
-		policiesSemanticallyEqual(state.Metadata.ValueString(), normalized) {
+		tableMetadataEqual(state.Metadata.ValueString(), normalized) {
 		return
 	}
 	state.Metadata = types.StringValue(normalized)
+}
+
+func tableMetadataEqual(a, b string) bool {
+	na, errA := normalizeTableMetadata(a)
+	nb, errB := normalizeTableMetadata(b)
+	return errA == nil && errB == nil && na == nb
+}
+
+func normalizeTableMetadata(raw string) (string, error) {
+	value, err := decodeJSONValue(raw)
+	if err != nil {
+		return "", err
+	}
+	if document, ok := value.(map[string]any); ok {
+		if iceberg, ok := document["iceberg"].(map[string]any); ok {
+			if schema, ok := iceberg["schema"].(map[string]any); ok {
+				if fields, ok := schema["fields"].([]any); ok {
+					for _, rawField := range fields {
+						if field, ok := rawField.(map[string]any); ok && field["required"] == false {
+							delete(field, "required")
+						}
+					}
+				}
+			}
+		}
+	}
+	normalized, err := json.Marshal(omitNullJSONValues(value))
+	if err != nil {
+		return "", err
+	}
+	return string(normalized), nil
 }
 
 func parseTableBucketARN(arn string) (string, error) {

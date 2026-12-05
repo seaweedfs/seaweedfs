@@ -242,3 +242,17 @@ func TestS3TablePolicyRejectsEmptyNamespace(t *testing.T) {
 		t.Fatalf("sent %d requests, want none", puts)
 	}
 }
+
+func TestTableMetadataEqualIgnoresOmittedRequiredFalse(t *testing.T) {
+	t.Parallel()
+
+	configured := `{"iceberg":{"schema":{"fields":[{"name":"id","type":"long","required":false},{"name":"ts","type":"timestamp","required":true}]}}}`
+	remote := `{"iceberg":{"schema":{"fields":[{"name":"id","type":"long"},{"name":"ts","type":"timestamp","required":true}]}}}`
+	if !tableMetadataEqual(configured, remote) {
+		t.Fatal("expected an omitted required=false to compare equal")
+	}
+	changed := `{"iceberg":{"schema":{"fields":[{"name":"id","type":"long"},{"name":"ts","type":"timestamp"}]}}}`
+	if tableMetadataEqual(configured, changed) {
+		t.Fatal("expected a required flag change to compare different")
+	}
+}
