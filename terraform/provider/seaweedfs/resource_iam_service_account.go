@@ -135,7 +135,7 @@ func (r *iamServiceAccountResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 	if !plan.Status.IsNull() && plan.Status.ValueString() != "" && plan.Status.ValueString() != account.Status {
-		if err := r.client.UpdateServiceAccount(ctx, account.ID, plan.Status.ValueString(), account.Description, expiration); err != nil {
+		if err := r.client.UpdateServiceAccount(ctx, account.ID, plan.Status.ValueString(), account.Description, nil); err != nil {
 			cleanupErr := r.client.DeleteServiceAccount(ctx, account.ID)
 			message := err.Error()
 			if cleanupErr != nil && !isNoSuchEntityError(cleanupErr) {
@@ -204,10 +204,14 @@ func (r *iamServiceAccountResource) Update(ctx context.Context, req resource.Upd
 	if plan.SecretAccessKey.IsUnknown() || plan.SecretAccessKey.IsNull() {
 		plan.SecretAccessKey = state.SecretAccessKey
 	}
-	expiration, err := expirationToUnix(plan.Expiration.ValueString())
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid service account expiration", err.Error())
-		return
+	var expiration *string
+	if !sameExpirationInstant(plan.Expiration.ValueString(), state.Expiration.ValueString()) {
+		unix, err := expirationToUnix(plan.Expiration.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid service account expiration", err.Error())
+			return
+		}
+		expiration = &unix
 	}
 	if plan.Status.ValueString() != "" && plan.Status.ValueString() != "Active" && plan.Status.ValueString() != "Inactive" {
 		resp.Diagnostics.AddError("Invalid service account status", "Status must be Active or Inactive.")
@@ -274,6 +278,15 @@ func (r *iamServiceAccountResource) setServiceAccountState(state *iamServiceAcco
 	if account.SecretAccessKey != "" {
 		state.SecretAccessKey = types.StringValue(account.SecretAccessKey)
 	}
+}
+
+func sameExpirationInstant(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ta, errA := time.Parse(time.RFC3339, a)
+	tb, errB := time.Parse(time.RFC3339, b)
+	return errA == nil && errB == nil && ta.Unix() == tb.Unix()
 }
 
 func expirationToUnix(value string) (string, error) {

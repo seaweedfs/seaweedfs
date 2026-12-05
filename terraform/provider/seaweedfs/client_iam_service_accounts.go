@@ -48,14 +48,16 @@ func (c *iamClient) GetServiceAccount(ctx context.Context, id string) (iamServic
 	return response.Result.Account, nil
 }
 
-func (c *iamClient) UpdateServiceAccount(ctx context.Context, id, status, description, expiration string) error {
+func (c *iamClient) UpdateServiceAccount(ctx context.Context, id, status, description string, expiration *string) error {
 	values := iamActionValues("UpdateServiceAccount")
 	values.Set("ServiceAccountId", id)
 	if status != "" {
 		values.Set("Status", status)
 	}
 	values.Set("Description", description)
-	values.Set("Expiration", expiration)
+	if expiration != nil {
+		values.Set("Expiration", *expiration)
+	}
 	if err := c.doIAMAction(ctx, values, nil); err != nil {
 		return fmt.Errorf("update service account: %w", err)
 	}
