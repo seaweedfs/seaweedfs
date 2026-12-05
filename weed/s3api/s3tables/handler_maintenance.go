@@ -118,14 +118,14 @@ func (h *S3TablesHandler) handlePutTableMaintenanceConfiguration(w http.Response
 		return err
 	}
 
-	_, createdAt, err := h.authorizeMaintenanceTable(r, filerClient, "PutTableMaintenanceConfiguration", bucketName, namespaceName, tableName)
+	authorized, err := h.authorizeMaintenanceTable(r, filerClient, "PutTableMaintenanceConfiguration", bucketName, namespaceName, tableName)
 	if err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 		return err
 	}
 
 	tablePath := GetTablePath(bucketName, namespaceName, tableName)
-	if err := h.putMaintenanceConfiguration(r, filerClient, tablePath, req.Type, req.Value, requireTableCreatedAt, createdAt); err != nil {
+	if err := h.putMaintenanceConfiguration(r, filerClient, tablePath, req.Type, req.Value, requireTableCreatedAt, authorized.createdAt); err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 		return err
 	}
@@ -148,21 +148,21 @@ func (h *S3TablesHandler) handleGetTableMaintenanceConfiguration(w http.Response
 		return err
 	}
 
-	tableARN, _, err := h.authorizeMaintenanceTable(r, filerClient, "GetTableMaintenanceConfiguration", bucketName, namespaceName, tableName)
+	authorized, err := h.authorizeMaintenanceTable(r, filerClient, "GetTableMaintenanceConfiguration", bucketName, namespaceName, tableName)
 	if err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 		return err
 	}
 
-	tablePath := GetTablePath(bucketName, namespaceName, tableName)
-	config, err := h.readMaintenanceConfiguration(r, filerClient, tablePath)
+	// The configuration of the table record the caller was authorized against.
+	config, err := maintenanceConfigFromEntry(authorized.table)
 	if err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 		return err
 	}
 
 	h.writeJSON(w, http.StatusOK, &GetTableMaintenanceConfigurationResponse{
-		TableARN:      tableARN,
+		TableARN:      authorized.arn,
 		Namespace:     []string{namespaceName},
 		Name:          tableName,
 		Configuration: config,
@@ -184,22 +184,22 @@ func (h *S3TablesHandler) handleGetTableMaintenanceJobStatus(w http.ResponseWrit
 		return err
 	}
 
-	tableARN, _, err := h.authorizeMaintenanceTable(r, filerClient, "GetTableMaintenanceJobStatus", bucketName, namespaceName, tableName)
+	authorized, err := h.authorizeMaintenanceTable(r, filerClient, "GetTableMaintenanceJobStatus", bucketName, namespaceName, tableName)
 	if err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 		return err
 	}
 
-	tablePath := GetTablePath(bucketName, namespaceName, tableName)
-
-	// Unreferenced file removal is configured on the bucket, so a bucket-level
-	// disable has to show up here as Disabled rather than a stale table status.
-	bucketConfig, err := h.readMaintenanceConfiguration(r, filerClient, GetTableBucketPath(bucketName))
+	// The configuration and status come from the records the caller was
+	// authorized against. Unreferenced file removal is configured on the
+	// bucket, so a bucket-level disable has to show up here as Disabled rather
+	// than a stale table status.
+	bucketConfig, err := maintenanceConfigFromEntry(authorized.bucket)
 	if err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
 		return err
 	}
-	tableConfig, err := h.readMaintenanceConfiguration(r, filerClient, tablePath)
+	tableConfig, err := maintenanceConfigFromEntry(authorized.table)
 	if err != nil {
 		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 		return err
@@ -207,23 +207,15 @@ func (h *S3TablesHandler) handleGetTableMaintenanceJobStatus(w http.ResponseWrit
 	config := MergeMaintenanceConfiguration(bucketConfig, tableConfig)
 
 	recorded := MaintenanceJobStatus{}
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, tablePath, ExtendedKeyMaintenanceStatus)
-		if err != nil {
-			if errors.Is(err, ErrAttributeNotFound) {
-				return nil
-			}
+	if data, err := extendedAttr(authorized.table, ExtendedKeyMaintenanceStatus); err == nil {
+		if err := json.Unmarshal(data, &recorded); err != nil {
+			h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
 			return err
 		}
-		return json.Unmarshal(data, &recorded)
-	})
-	if err != nil {
-		h.writeMaintenanceError(w, err, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
-		return err
 	}
 
 	h.writeJSON(w, http.StatusOK, &GetTableMaintenanceJobStatusResponse{
-		TableARN: tableARN,
+		TableARN: authorized.arn,
 		Status:   buildJobStatusResponse(recorded, config),
 	})
 	return nil
@@ -294,26 +286,8 @@ func (h *S3TablesHandler) putMaintenanceConfiguration(
 	})
 }
 
-// readMaintenanceConfiguration returns the stored configuration, or an empty
-// one when the resource has never been configured.
-func (h *S3TablesHandler) readMaintenanceConfiguration(r *http.Request, filerClient FilerClient, resourcePath string) (MaintenanceConfiguration, error) {
-	var config MaintenanceConfiguration
-	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		entry, err := h.lookupEntry(r.Context(), client, resourcePath)
-		if err != nil {
-			return err
-		}
-		config, err = maintenanceConfigFromEntry(entry)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return config, nil
-}
-
-// maintenanceConfigFromEntry is readMaintenanceConfiguration on an entry
-// already looked up.
+// maintenanceConfigFromEntry returns the configuration stored on entry, or an
+// empty one when the resource has never been configured.
 func maintenanceConfigFromEntry(entry *filer_pb.Entry) (MaintenanceConfiguration, error) {
 	config := MaintenanceConfiguration{}
 	data, err := extendedAttr(entry, ExtendedKeyMaintenance)
@@ -401,39 +375,48 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 	return authorizedBucket{arn: bucketARN, entry: entry, createdAt: bucketMetadata.CreatedAt}, nil
 }
 
+// authorizedTable is the table a maintenance request was authorized against.
+type authorizedTable struct {
+	arn       string
+	table     *filer_pb.Entry // the table entry the check read
+	bucket    *filer_pb.Entry // the bucket entry the check read
+	createdAt time.Time       // the creation time of the table record
+}
+
 // authorizeMaintenanceTable checks the caller may perform operation on the
-// table, returning the table ARN and the creation time of the table record the
-// check read.
-func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient FilerClient, operation, bucketName, namespaceName, tableName string) (string, time.Time, error) {
+// table.
+func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient FilerClient, operation, bucketName, namespaceName, tableName string) (authorizedTable, error) {
 	tablePath := GetTablePath(bucketName, namespaceName, tableName)
 	bucketPath := GetTableBucketPath(bucketName)
 
+	var table, bucket *filer_pb.Entry
 	var metadata tableMetadataInternal
-	var bucketPolicy, tablePolicy string
 	var bucketTags, tableTags map[string]string
 	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.readTableMetadataAttr(r.Context(), client, tablePath)
+		var err error
+		if table, err = h.lookupEntry(r.Context(), client, tablePath); err != nil {
+			return err
+		}
+		data, err := tableMetadata(table)
 		if err != nil {
 			return err
 		}
 		if err := json.Unmarshal(data, &metadata); err != nil {
 			return fmt.Errorf("failed to unmarshal table metadata: %w", err)
 		}
-		if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+		if bucket, err = h.lookupEntry(r.Context(), client, bucketPath); err != nil {
+			return fmt.Errorf("failed to read policy: %w", err)
+		}
+		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		if bucketTags, err = h.readTags(r.Context(), client, bucketPath); err != nil {
-			return err
-		}
-		if tablePolicy, err = h.readPolicy(r, client, tablePath); err != nil {
-			return err
-		}
-		tableTags, err = h.readTags(r.Context(), client, tablePath)
+		tableTags, err = tagsFromEntry(table)
 		return err
 	})
 	if err != nil {
-		return "", time.Time{}, err
+		return authorizedTable{}, err
 	}
+	bucketPolicy, tablePolicy := policyFromEntry(bucket), policyFromEntry(table)
 
 	tableARN := h.generateTableARN(metadata.OwnerAccountID, bucketName, namespaceName+"/"+tableName)
 	principal := h.getAccountID(r)
@@ -451,10 +434,10 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 	}
 	if deniedByPolicy(operation, principal, tablePolicy, tableARN, ctx) ||
 		!CheckPermissionWithContext(operation, principal, metadata.OwnerAccountID, bucketPolicy, tableARN, ctx) {
-		return "", time.Time{}, NewAuthError(operation, principal, "not authorized to "+operation)
+		return authorizedTable{}, NewAuthError(operation, principal, "not authorized to "+operation)
 	}
 
-	return tableARN, metadata.CreatedAt, nil
+	return authorizedTable{arn: tableARN, table: table, bucket: bucket, createdAt: metadata.CreatedAt}, nil
 }
 
 // readPolicy returns the policy stored on path, or an empty string when the
