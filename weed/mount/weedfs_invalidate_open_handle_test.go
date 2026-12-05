@@ -446,7 +446,7 @@ func TestSaveEntryKeepsOpenHandleAheadOfOlderEvents(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}
-	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved); code != fuse.OK {
+	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -720,7 +720,7 @@ func TestEventlessSaveAckStillFencesOlderEvents(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}
-	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved); code != fuse.OK {
+	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -1374,7 +1374,7 @@ func TestAckedSaveInstallsIntoRacingOpenHandle(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}
-	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved); code != fuse.OK {
+	if code := wfs.saveEntry(util.FullPath("/dir/file"), saved, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
@@ -1395,7 +1395,7 @@ func TestAckedSaveInstallsIntoRacingOpenHandle(t *testing.T) {
 	if code := wfs.saveEntry(util.FullPath("/dir/dirty"), &filer_pb.Entry{
 		Name:       "dirty",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
-	}); code != fuse.OK {
+	}, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 	if size := dirtyFh.GetEntry().GetEntry().Attributes.FileSize; size != 88 {
@@ -1588,7 +1588,7 @@ func TestEventlessSaveVersionsCacheEntry(t *testing.T) {
 	if code := wfs.saveEntry(util.FullPath("/dir/file"), &filer_pb.Entry{
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200, FileMode: 0100644},
-	}); code != fuse.OK {
+	}, false); code != fuse.OK {
 		t.Fatalf("saveEntry status = %v, want OK", code)
 	}
 
