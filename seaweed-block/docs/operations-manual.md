@@ -132,7 +132,9 @@ create and mount the state filesystem and configure the unit's mount dependency 
 Migrating existing state stops service: volumes fence once blockmaster's downtime outlasts their leases.
 To migrate an existing installation:
 
-1. Stop blockmaster with `sudo systemctl stop sw-blockmaster` and keep it stopped throughout the migration.
+1. Stop and disable blockmaster with `sudo systemctl disable --now sw-blockmaster`, so a reboot does not start it,
+   and keep it stopped throughout the migration. With v1.1.0 volume units on this host, stop those volumes first
+   ([section 4](#4-stop-a-volume)): their restart starts blockmaster again.
 2. Mount the new filesystem at a temporary location. Copy the entire existing state directory onto it,
    preserving file contents, ownership, permissions and directory structure, including hidden files.
 3. Verify the copy against the stopped source, run `sync`, then unmount the temporary location. Retain the original state
@@ -154,9 +156,11 @@ To migrate an existing installation:
    including if its configuration is lost. Keep these protections installed after the migration.
 6. Mount the copied filesystem at the configured state directory, verify that it contains the copied authority
    and lifecycle stores and their permissions, and run `sync`.
-7. Start blockmaster with `sudo systemctl start sw-blockmaster` and verify that it opens the copied stores and
-   reloads the existing records before considering the migration complete.
-   If verification fails, keep it stopped and correct the mount or copy before retrying.
+7. Enable and start blockmaster with `sudo systemctl enable --now sw-blockmaster` and verify that it opens the
+   copied stores and reloads the existing records before considering the migration complete.
+   If verification fails, stop it with `sudo systemctl disable --now sw-blockmaster`, keep it stopped, and correct
+   the mount or copy before retrying.
+   Once it verifies, start any volumes stopped in step 1 again.
    Remove the moved original only after this successful startup and state verification.
 
 Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
