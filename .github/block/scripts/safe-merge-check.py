@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 REPO = "seaweedfs/seaweedfs"
+WORKFLOW_PATH = ".github/workflows/block-test.yml"
 JOBS = {"go test (linux)", "process-level tests (real binaries)"}
 
 
@@ -17,7 +18,7 @@ def validate(pr, run, jobs, current):
     if pr["state"] != "open" or pr["draft"] or pr["mergeable"] is not True:
         raise ValueError("PR must be open, ready and mergeable")
     if pr["base"]["ref"] != "master": raise ValueError("expected master base")
-    if run["name"] != "Block Test" or run["head_sha"] != pr["head"]["sha"]:
+    if run.get("path") != WORKFLOW_PATH or run["name"] != "Block Test" or run["head_sha"] != pr["head"]["sha"]:
         raise ValueError("wrong workflow or head")
     if run["status"] != "completed" or run["conclusion"] != "success":
         raise ValueError("Block Test is not successful")
@@ -34,7 +35,7 @@ def api(path):
 
 def successful_run(pr, current):
     runs = api("actions/runs?head_sha=" + pr["head"]["sha"] + "&event=pull_request&per_page=100")["workflow_runs"]
-    runs = [r for r in runs if r["name"] == "Block Test"]
+    runs = [r for r in runs if r.get("path") == WORKFLOW_PATH and r["name"] == "Block Test"]
     if not runs: raise ValueError("no Block Test run")
     run = max(runs, key=lambda r: (r["created_at"], r["id"]))
     pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", "repos/" + REPO + "/actions/runs/" + str(run["id"]) + "/jobs?per_page=100"]))
@@ -42,16 +43,31 @@ def successful_run(pr, current):
     return run
 
 
-def local_checks(pr, current):
+def check_control_paths(base, head):
+    # Inspect both sides of renames and fail on enumeration errors. These PRs
+    # need independent workflow review; their own Actions results cannot waive it.
+    paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head]).split(b"\0")
+    controls = [p.decode("utf-8", errors="replace") for p in paths if p.startswith((b".github/workflows/", b".github/block/", b".github/dockerfiles/block-", b"seaweed-block/.github/"))]
+    if controls:
+        raise ValueError("workflow_review_required: CI controls changed: " + ", ".join(controls))
+
+
+def fetch_review_head(pr, current):
     if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != current:
         raise ValueError("run from trusted current master checkout")
+    subprocess.run(["git", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "origin", "+refs/pull/" + str(pr["number"]) + "/head:refs/remotes/block-review/head"], check=True)
+    actual = subprocess.check_output(["git", "rev-parse", "refs/remotes/block-review/head"], text=True).strip()
+    if actual != pr["head"]["sha"]: raise ValueError("PR head moved; recheck")
+    check_control_paths(current, actual)
+    return actual
+
+
+def local_checks(pr, current):
+    actual = fetch_review_head(pr, current)
     with tempfile.TemporaryDirectory() as tmp:
         body, title = Path(tmp) / "body", Path(tmp) / "title"
         body.write_text(pr["body"] or "", encoding="utf-8")
         title.write_text(pr["title"], encoding="utf-8")
-        subprocess.run(["git", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "origin", "+refs/pull/" + str(pr["number"]) + "/head:refs/remotes/block-review/head"], check=True)
-        actual = subprocess.check_output(["git", "rev-parse", "refs/remotes/block-review/head"], text=True).strip()
-        if actual != pr["head"]["sha"]: raise ValueError("PR head moved; recheck")
         subprocess.run(["bash", str(Path(__file__).resolve().with_name("check-pr-base.sh")), current, actual, str(body), str(title)], check=True)
 
 
@@ -81,6 +97,7 @@ def main(args):
         validate_batch(manifest, prs, current)
         batch = api("pulls/" + str(manifest["batch_pr"]))
         if batch["head"]["sha"] != manifest["head"]: raise ValueError("batch head changed")
+        fetch_review_head(batch, current)
         run = successful_run(batch, current)
         for pr in prs: local_checks(pr, current)
         if api("git/ref/heads/master")["object"]["sha"] != current: raise ValueError("master moved; recheck")
