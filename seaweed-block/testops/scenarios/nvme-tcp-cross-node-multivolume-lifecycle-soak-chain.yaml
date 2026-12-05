@@ -8,6 +8,7 @@ env:
   node_user: ""      # ssh user on the test node; set with -env node_user=<user>
   artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
   import_nodes: ""   # extra k3s nodes for the image import; set with -env import_nodes=<addresses>
+  node_ssh_key: ""   # key path on the test node for the image import; set with -env node_ssh_key=<path>
   helm_release: "sw-block"
   helm_namespace: "kube-system"
   volume_count: "2"
@@ -43,7 +44,7 @@ phases:
         env.SW_BLOCK_IMPORT_K3S: "1"
         env.SW_BLOCK_IMPORT_K3S_NODES: "{{ import_nodes }}"
         env.SW_BLOCK_IMPORT_K3S_SSH_USER: "{{ node_user }}"
-        env.SW_BLOCK_IMPORT_K3S_SSH_KEY: "{{ ssh_key }}"
+        env.SW_BLOCK_IMPORT_K3S_SSH_KEY: "{{ node_ssh_key }}"
         env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase108-nvme-lifecycle/build"
       - action: grep_log
         node: node-a
