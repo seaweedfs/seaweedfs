@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -926,7 +927,24 @@ func runVolume(f flags, exits *processExit) int {
 		if xErr == nil && f.durableImpl != "walstore-chunk" {
 			// A plain walstore store is the volume's only copy: ask the master
 			// before anything is created or written (GetReplicaStore).
-			rec, qerr := readReplicaStore(exits.parent, h.ReplicaStoreRecord, log.Printf)
+			var storeWait atomic.Bool
+			if status != nil {
+				status.SetStartupWait(storeWait.Load)
+			}
+			rec, qerr := readReplicaStore(exits.parent, f.masterAddr, h.ReplicaStoreRecord, log.Printf, storeWait.Store)
+			if exits.parent.Err() != nil {
+				// Stopped while waiting for the master: nothing was opened or
+				// created, and a stop is not a failure.
+				fmt.Fprintln(os.Stderr, "blockvolume: stopped while waiting for the master's store record; nothing was created")
+				_ = closeProviderAfterSnapshotOperations(status, dp.Close)
+				if status != nil {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = status.Close(shutCtx)
+					shutCancel()
+				}
+				_ = h.Close()
+				return 0
+			}
 			admission, refuse := decideStoreAdmission(rec, qerr, exists)
 			if refuse != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: durable storage open refused:", refuse.reason, refuse.detail)

@@ -16,30 +16,46 @@ import (
 const replicaStoreQueryTimeout = 10 * time.Second
 
 // replicaStoreRetryEvery paces the store record read while blockmaster gives
-// no reply. A var only so a test can shorten it.
-var replicaStoreRetryEvery = 2 * time.Second
+// no reply, and replicaStoreWaitLogEvery its log line. Vars only so a test
+// can shorten them.
+var (
+	replicaStoreRetryEvery   = 2 * time.Second
+	replicaStoreWaitLogEvery = 30 * time.Second
+)
 
 // readReplicaStore reads the master's record of this replica's store. While
 // blockmaster gives no reply (Unavailable, DeadlineExceeded, Canceled: no
 // contact, as the master wait classes them) the process waits and reads
 // again, with no bound, so a start during a master outage does not exit and
-// burn the unit's start limit. Nothing is written meanwhile. Any answer, a
-// credentials refusal, or ctx's end returns the last result.
-func readReplicaStore(ctx context.Context, read func(context.Context) (*control.GetReplicaStoreResponse, error), logf func(string, ...any)) (*control.GetReplicaStoreResponse, error) {
-	var since time.Time
+// burn the unit's start limit. It runs before the store is opened or
+// created, so nothing is written meanwhile; waiting reports the wait (for
+// /status) and the log repeats it every replicaStoreWaitLogEvery with the
+// master's address and the time waited. Any answer, a credentials refusal, or
+// ctx's end returns the last result.
+func readReplicaStore(ctx context.Context, master string, read func(context.Context) (*control.GetReplicaStoreResponse, error), logf func(string, ...any), waiting func(bool)) (*control.GetReplicaStoreResponse, error) {
+	var since, logged time.Time
+	defer func() {
+		if !since.IsZero() {
+			waiting(false)
+		}
+	}()
 	for {
 		qctx, cancel := context.WithTimeout(ctx, replicaStoreQueryTimeout)
 		rec, err := read(qctx)
 		cancel()
 		if err == nil || !storeRecordNoReply(err) || ctx.Err() != nil {
 			if !since.IsZero() && ctx.Err() == nil {
-				logf("blockvolume: the master answered this replica's store record after %s", time.Since(since).Round(time.Second))
+				logf("blockvolume: the master at %s answered this replica's store record after %s", master, time.Since(since).Round(time.Second))
 			}
 			return rec, err
 		}
 		if since.IsZero() {
 			since = time.Now()
-			logf("blockvolume: waiting for the master to answer this replica's store record (no reply: %v); nothing is written meanwhile", err)
+			waiting(true)
+		}
+		if logged.IsZero() || time.Since(logged) >= replicaStoreWaitLogEvery {
+			logged = time.Now()
+			logf("blockvolume: waiting for the master at %s to answer this replica's store record: no reply for %s (%v); nothing is created or written meanwhile", master, time.Since(since).Round(time.Second), err)
 		}
 		select {
 		case <-ctx.Done():

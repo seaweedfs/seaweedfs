@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -208,7 +209,41 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 		}
 		return created()
 	}
-	if code, running, out := runHolder(t, bin, ln.Addr().String(), root, locks, answer, 90*time.Second); !running || !created() || !strings.Contains(out, "waiting for the master to answer") {
+	if code, running, out := runHolder(t, bin, ln.Addr().String(), root, locks, answer, 90*time.Second); !running || !created() || !strings.Contains(out, "waiting for the master at "+ln.Addr().String()) {
 		t.Fatalf("a master with no reply, then creating: exit %d running %v created %v\n%s", code, running, created(), out)
 	}
+
+	// A stop during the wait is a clean stop: exit 0, nothing created.
+	if runtime.GOOS == "windows" {
+		return // no SIGTERM to another process
+	}
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.set("unavailable")
+	var buf bytes.Buffer
+	cmd := exec.Command(bin, "--master", ln.Addr().String(), "--server-id", "s1", "--volume-id", "v1", "--replica-id", "r1",
+		"--data-addr", "127.0.0.1:0", "--ctrl-addr", "127.0.0.1:0", "--durable-root", root, "--durable-impl", "walstore",
+		"--durable-blocks", "64", "--"+volumeLockDirTestOnlyFlag, locks)
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	time.Sleep(5 * time.Second)
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case err := <-done:
+		if err != nil || !strings.Contains(buf.String(), "stopped while waiting for the master") {
+			t.Fatalf("SIGTERM during the wait: %v\n%s", err, buf.String())
+		}
+	case <-time.After(30 * time.Second):
+		killAndJoin(cmd, done)
+		t.Fatalf("SIGTERM did not end the wait\n%s", buf.String())
+	}
+	empty(t)
 }
