@@ -205,3 +205,24 @@ func TestPolicyVariableValuesAreNotWildcards(t *testing.T) {
 		})
 	}
 }
+
+func TestLikeConditionVariableValuesAreNotWildcards(t *testing.T) {
+	prefix := map[string][]string{"s3:prefix": {"alice@corp.com/"}}
+	for _, operator := range []string{"StringLike", "ForAnyValue:StringLike", "StringNotLike"} {
+		conditions := PolicyConditions{operator: {"s3:prefix": NewStringOrStringSlice("${jwt:email}/*")}}
+		for _, email := range []string{"alice@corp.com", "bob@corp.com", "*@corp.com", "*", "?lice@corp.com"} {
+			want := email == "alice@corp.com"
+			if operator == "StringNotLike" {
+				want = !want
+			}
+			if got := EvaluateConditions(conditions, prefix, nil, map[string]interface{}{"email": email}); got != want {
+				t.Errorf("%s email=%q: got %v, want %v", operator, email, got, want)
+			}
+		}
+	}
+	arnLike := PolicyConditions{"ArnLike": {"aws:SourceArn": NewStringOrStringSlice("arn:aws:iam::123456789012:user/${jwt:sub}")}}
+	source := map[string][]string{"aws:SourceArn": {"arn:aws:iam::123456789012:user/alice"}}
+	if EvaluateConditions(arnLike, source, nil, map[string]interface{}{"sub": "*"}) {
+		t.Errorf("ArnLike matched another user's ARN through a wildcard sub")
+	}
+}
