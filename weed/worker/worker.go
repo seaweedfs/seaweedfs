@@ -248,6 +248,7 @@ out:
 			currentLoad := len(w.state.currentTasks)
 			if currentLoad >= w.config.MaxConcurrent {
 				cmd.resp <- fmt.Errorf("worker is at capacity")
+				continue
 			}
 			task := cmd.data.(*types.TaskInput)
 			w.state.currentTasks[task.ID] = task
