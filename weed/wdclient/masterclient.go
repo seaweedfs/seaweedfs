@@ -321,7 +321,14 @@ func (mc *MasterClient) resetVidMap() {
 }
 
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
-	var nextHintedLeader pb.ServerAddress
+	var nextHintedLeader, redirectedFrom pb.ServerAddress
+	// A canceled client keeps an address for unary queries (see below), so
+	// give back the redirecting master if the hinted leader never answered.
+	defer func() {
+		if ctx.Err() != nil && redirectedFrom != "" && mc.getCurrentMaster() == "" {
+			mc.setCurrentMaster(redirectedFrom)
+		}
+	}()
 	failedMasters := make(map[pb.ServerAddress]struct{})
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
@@ -341,6 +348,9 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 			default:
 				target := nextHintedLeader
 				// the redirecting master cannot serve leader-only calls
+				if current := mc.getCurrentMaster(); current != "" {
+					redirectedFrom = current
+				}
 				mc.setCurrentMaster("")
 				nextHintedLeader = mc.tryConnectToMaster(ctx, target)
 				if nextHintedLeader == "" {
@@ -355,6 +365,7 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 		// only clear the serving address on an unintended disconnect.
 		if ctx.Err() == nil {
 			mc.setCurrentMaster("")
+			redirectedFrom = ""
 		}
 	}
 }

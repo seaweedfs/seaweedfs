@@ -189,3 +189,50 @@ func TestGetMasterDropsRedirectingFollower(t *testing.T) {
 		t.Fatalf("GetMaster = %q, want leader %q", m, leader)
 	}
 }
+
+// Canceling the client while it waits on the hinted leader keeps an address,
+// so unary queries after the cancel do not block forever.
+func TestGetMasterAfterCancelDuringRedirect(t *testing.T) {
+	leaderSrv := &fakeFollowerServer{registered: make(chan struct{}, 1), release: make(chan struct{})}
+	leader := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, leaderSrv)), ":0.", ":1.", 1))
+	follower := &fakeFollowerServer{leader: leader, registered: make(chan struct{}, 1), release: make(chan struct{})}
+	close(follower.release)
+	followerAddr := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, follower)), ":0.", ":2.", 1))
+	mc := NewMasterClient(
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		"", "filer", "filer1:18888", "", "",
+		*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": followerAddr}),
+	)
+	gate := make(chan struct{})
+	mc.SetAnnounceCh(gate)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan struct{})
+	go func() {
+		mc.KeepConnectedToMaster(ctx)
+		close(done)
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != followerAddr {
+		t.Fatalf("GetMaster behind the gate = %q, want %q", m, followerAddr)
+	}
+	close(gate)
+	select {
+	case <-leaderSrv.registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader received no KeepConnected registration")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("KeepConnectedToMaster did not stop after cancel")
+	}
+	waitCtx, waitCancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != followerAddr {
+		t.Fatalf("GetMaster after cancel = %q, want %q", m, followerAddr)
+	}
+}
