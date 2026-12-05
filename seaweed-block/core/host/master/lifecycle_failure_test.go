@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -131,9 +132,24 @@ func TestLifecycleFailStopExitsWithBlockedLogger(t *testing.T) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLifecycleBlockedLoggerChild$", "-test.timeout=4s")
 			cmd.Env = append(os.Environ(), "LIFECYCLE_BLOCKED_LOG="+mode)
 			out, err := cmd.CombinedOutput()
+			exited := time.Now()
 			var exit *exec.ExitError
 			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
 				t.Fatalf("blocked logger prevented own exit1: %v context=%v\n%s", err, ctx.Err(), out)
+			}
+			var triggered int64
+			for _, line := range strings.Split(string(out), "\n") {
+				if v, ok := strings.CutPrefix(line, "lifecycle-failure-triggered="); ok {
+					triggered, _ = strconv.ParseInt(v, 10, 64)
+				}
+			}
+			if triggered == 0 {
+				t.Fatalf("child did not report its failure trigger:\n%s", out)
+			}
+			// One-second deadline plus one second of scheduler tolerance; the
+			// subprocess watchdog above is separate and longer.
+			if elapsed := exited.Sub(time.Unix(0, triggered)); elapsed > 2*time.Second {
+				t.Fatalf("exit took %s after the failure, want within the one-second deadline", elapsed)
 			}
 		})
 	}
@@ -151,6 +167,7 @@ func TestLifecycleBlockedLoggerChild(t *testing.T) {
 		<-w.entered
 	}
 	fail := lifecycleFailStop(logger)
+	fmt.Printf("lifecycle-failure-triggered=%d\n", time.Now().UnixNano())
 	go fail(&lifecycle.RecordPersistenceError{Store: "nodes", Record: "v.json", Err: errors.New("fixture")})
 	fail(&lifecycle.RecordPersistenceError{Store: "placements", Record: "v.json", Err: errors.New("fixture")})
 	os.Exit(91)
