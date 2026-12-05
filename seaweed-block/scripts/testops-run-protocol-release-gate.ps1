@@ -12,9 +12,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# The scenarios put artifact_root into shell commands unquoted.
-if ($NodeArtifactRoot -match '\s') {
-    throw "NodeArtifactRoot must not contain whitespace: $NodeArtifactRoot"
+# The scenarios put artifact_root into shell commands as raw text.
+if ($NodeArtifactRoot -cnotmatch '^/[A-Za-z0-9._/-]+\z') {
+    throw "NodeArtifactRoot must be an absolute path other than / using only A-Za-z0-9._/-: $NodeArtifactRoot"
 }
 
 if ([string]::IsNullOrWhiteSpace($RunId)) {
