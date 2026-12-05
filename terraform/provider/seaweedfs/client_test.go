@@ -496,6 +496,9 @@ func TestIAMErrorHelpers(t *testing.T) {
 	if !isEntityAlreadyExistsError(iamError{Code: "EntityAlreadyExists", Message: "exists"}) {
 		t.Fatalf("expected EntityAlreadyExists helper to match")
 	}
+	if isBucketAlreadyExistsError(iamError{Code: "BucketAlreadyExists", Message: "taken"}) {
+		t.Fatal("a bucket owned by another identity must not be adopted")
+	}
 	if !isBucketAlreadyExistsError(iamError{Code: "BucketAlreadyOwnedByYou", Message: "exists"}) {
 		t.Fatalf("expected BucketAlreadyOwnedByYou helper to match")
 	}

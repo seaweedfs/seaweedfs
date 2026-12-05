@@ -591,7 +591,7 @@ func isNoSuchBucketError(err error) bool {
 func isBucketAlreadyExistsError(err error) bool {
 	var apiErr iamError
 	if errors.As(err, &apiErr) {
-		return apiErr.Code == "BucketAlreadyOwnedByYou" || apiErr.Code == "BucketAlreadyExists"
+		return apiErr.Code == "BucketAlreadyOwnedByYou"
 	}
 	return false
 }
