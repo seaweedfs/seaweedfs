@@ -272,7 +272,9 @@ func (r *iamServiceAccountResource) setServiceAccountState(state *iamServiceAcco
 	state.ServiceAccountID = types.StringValue(account.ID)
 	state.ParentUser = types.StringValue(account.ParentUser)
 	state.Description = types.StringValue(account.Description)
-	state.Expiration = types.StringValue(account.Expiration)
+	if state.Expiration.IsUnknown() || state.Expiration.IsNull() || !sameExpirationInstant(state.Expiration.ValueString(), account.Expiration) {
+		state.Expiration = types.StringValue(account.Expiration)
+	}
 	state.Status = types.StringValue(account.Status)
 	state.AccessKeyID = types.StringValue(account.AccessKeyID)
 	if account.SecretAccessKey != "" {

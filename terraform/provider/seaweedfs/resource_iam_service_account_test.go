@@ -68,6 +68,11 @@ func TestIAMServiceAccountUpdateOmitsUnchangedExpiration(t *testing.T) {
 			if sent != tc.wantSent || sentValue != tc.wantValue {
 				t.Fatalf("Expiration sent=%v value=%q, want sent=%v value=%q", sent, sentValue, tc.wantSent, tc.wantValue)
 			}
+			var got iamServiceAccountResourceModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+			if tc.name == "same instant in another zone" && got.Expiration.ValueString() != tc.planExpiration {
+				t.Fatalf("state expiration = %q, want the configured %q", got.Expiration.ValueString(), tc.planExpiration)
+			}
 		})
 	}
 }
