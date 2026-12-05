@@ -593,7 +593,8 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
      serving process refuses the finalize and names its host and volume. A clean ACKed release and a lease proven
      ended are excluded from this serving check; a placement alone is not proof of serving. During the durable
-     finalize, new grants and re-grants already require a level-1 report; valid renewals remain nonblocking.
+     finalize and after level 1 commits, grants and deadline-extending renewals require the current process's
+     level-1 report. A replacement old process cannot extend a live lease; capable renewals remain nonblocking.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
      placement with no report, a host with no work or report, or a stale capable report.
    - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**

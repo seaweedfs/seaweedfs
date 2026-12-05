@@ -544,11 +544,11 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		p.mu.Unlock()
 		return ErrWorkspaceDeleteReserved
 	}
-	if p.formatFinalizing {
-		if err := p.formatReadProofError(formatProof, ask.ReplicaID, 0, ask.Incarnation); err != nil {
-			p.mu.Unlock()
-			return err
-		}
+	// The report gate continues after the memory intent becomes durable level 1.
+	// In particular, revalidate a proof captured before that transition.
+	if err := p.formatReadProofError(formatProof, ask.ReplicaID, 0, ask.Incarnation); err != nil {
+		p.mu.Unlock()
+		return err
 	}
 	if p.workspaceUncertain[ask.VolumeID] {
 		p.mu.Unlock()

@@ -18,6 +18,7 @@ var ErrWorkspaceRevoked = errors.New("workspace lease: revocation ACK is recorde
 type leaseDerived struct {
 	bound         bool // an authority line exists for the volume
 	replica       string
+	incarnation   string // current line's process identity; renewal reads only leaseMu
 	epoch         uint64
 	ownerFromMove bool
 	issuedHost    string // NewHost of the issued move that minted the line; "" if none
@@ -48,6 +49,7 @@ func (p *Publisher) deriveLeaseLocked(volume string) leaseDerived {
 	d := leaseDerived{uncertain: p.workspaceUncertain[volume], storeless: p.store == nil, maxSkewNS: int64(p.workspaceSkew(nil))}
 	if _, line, ok := p.workspaceLineLocked(volume); ok {
 		d.bound, d.replica, d.epoch = true, line.info.ReplicaID, line.info.Epoch
+		d.incarnation = line.info.Incarnation
 		d.issuedHost, d.ownerFromMove = line.info.ServerID, line.info.OwnerFromMove
 	}
 	if s := p.workspace[volume]; s != nil {
@@ -289,6 +291,13 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	if lv.d.storeless || lv.d.uncertain {
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace durable store unavailable or uncertain")
+	}
+	// A live deadline does not prove that the caller is the capable process
+	// checked by finalize: a replacement may already have reported level 0.
+	// Validate its current report under this leaf lock, without I/O or mu.
+	if err := p.formatReadProofError(proof, holder, epoch, lv.d.incarnation); err != nil {
+		unlock()
+		return WorkspaceLease{}, err
 	}
 	if p.formatLevel == 0 {
 		return p.renewV100Locked(volume, holder, epoch, lv, now) // releases leaseMu

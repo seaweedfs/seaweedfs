@@ -690,15 +690,18 @@ func formatReportVersion(e procLevel) uint64 {
 }
 
 func (h *Host) publicationFormatProof(ask authority.AssignmentAsk, server string) authority.FormatReadProof {
+	// An ordinary reassignment names the target by endpoints, which may be
+	// different from the current holder. Use the same target as the process
+	// incarnation lookup; a source holder's report cannot authorize its target.
+	if server == "" && h.obs != nil {
+		server, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
+	}
 	if server == "" {
 		var epoch uint64
 		if line, ok := h.Publisher().PublishedAuthorityLine(ask.VolumeID); ok {
 			epoch = line.Epoch
 		}
 		server = h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
-		if server == "" && h.obs != nil {
-			server, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
-		}
 	}
 	return h.formatReadProof(ask.VolumeID, ask.ReplicaID, server, 0)
 }

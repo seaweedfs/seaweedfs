@@ -90,6 +90,7 @@ func bindingReconcileHistory(t *testing.T, legacySource bool) *Host {
 		epoch := uint64(i + 1)
 		source := []string{"node-a", "node-b", "node-c"}[i]
 		head := ack(epoch, source)
+		h.reads.note(target.ServerID, "recover", "history-"+target.ServerID, 1)
 		moved, err := p.MoveWorkspace(ctx, authority.WorkspaceMoveRequest{RequestID: fmt.Sprintf("move-%d", i), VolumeID: "recover", ExpectedReplicaID: "r1", ExpectedHost: source, ExpectedEpoch: epoch, TargetReplicaID: "r1", TargetHost: target.ServerID, TargetDataAddr: target.DataAddr, TargetCtrlAddr: target.CtrlAddr, Kind: "clean"}, head)
 		if err != nil || !moved.Issued || moved.NewEpoch != epoch+1 {
 			t.Fatalf("history move: %+v %v", moved, err)

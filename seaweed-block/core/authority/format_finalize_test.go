@@ -196,3 +196,84 @@ func TestFormatFinalizeIntentChecksTheMintReportAtCommit(t *testing.T) {
 		t.Fatal("capable mint did not publish")
 	}
 }
+
+func TestFormatFinalizeCompletedRaiseKeepsMintReportGate(t *testing.T) {
+	for _, state := range []string{"missing", "old", "changed-across-completion", "capable"} {
+		t.Run(state, func(t *testing.T) {
+			disk, _ := newTempStore(t)
+			p := level0Publisher(t, disk, 30*time.Second, newTestClock())
+			revision := &atomic.Uint64{}
+			var reads atomic.Uint32
+			reads.Store(1)
+			p.SetFormatGrantProofSource(func(ask AssignmentAsk, _ string) FormatReadProof {
+				return FormatReadProof{Server: "node", Process: "process", Replica: ask.ReplicaID, Reported: state != "missing", Reads: reads.Load(), Revision: revision, Version: revision.Load()}
+			})
+			if blocked := p.BeginFormatFinalize(nil, true); len(blocked) != 0 {
+				t.Fatal(blocked)
+			}
+			if state == "changed-across-completion" {
+				p.testBeforeGrantLock = func(site string) {
+					if site == "publication" {
+						reads.Store(0)
+						revision.Add(1)
+						p.FinalizeFormatLevel()
+					}
+				}
+			} else {
+				p.FinalizeFormatLevel()
+				if state == "old" {
+					reads.Store(0)
+				}
+			}
+			err := p.apply(AssignmentAsk{VolumeID: "fresh", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Incarnation: "process", Intent: IntentBind})
+			_, published := p.PublishedAuthorityLine("fresh")
+			if state == "capable" {
+				if err != nil || !published {
+					t.Fatalf("current capable publication failed: published=%v err=%v", published, err)
+				}
+			} else if err == nil || published {
+				t.Fatalf("invalid report crossed completed finalize: published=%v err=%v", published, err)
+			}
+		})
+	}
+}
+
+func TestFormatFinalizeLiveRenewalChecksCurrentProcess(t *testing.T) {
+	disk, _ := newTempStore(t)
+	p := level0Publisher(t, disk, 30*time.Second, newTestClock())
+	if err := p.apply(AssignmentAsk{VolumeID: "v", ReplicaID: "r", DataAddr: "d", CtrlAddr: "c", Incarnation: "capable", Intent: IntentBind}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1); err != nil {
+		t.Fatal(err)
+	}
+	revision := &atomic.Uint64{}
+	proof := FormatReadProof{Server: "node", Process: "capable", Replica: "r", Epoch: 1, Reported: true, Reads: 1, Revision: revision}
+	if blocked := p.BeginFormatFinalize(map[string]FormatReadProof{"v": proof}, true); len(blocked) != 0 {
+		t.Fatal(blocked)
+	}
+	for _, phase := range []string{"intent", "complete"} {
+		if phase == "complete" {
+			p.FinalizeFormatLevel()
+		}
+		for _, invalid := range []string{"missing", "old", "replacement", "stale"} {
+			bad := proof
+			switch invalid {
+			case "missing":
+				bad.Reported = false
+			case "old":
+				bad.Reads = 0
+			case "replacement":
+				bad.Process = "replacement"
+			case "stale":
+				bad.Version++
+			}
+			if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1, bad); err == nil {
+				t.Fatalf("%s: %s report renewed a live lease", phase, invalid)
+			}
+		}
+		if _, err := p.RenewWorkspaceLease(context.Background(), "v", "r", 1, proof); err != nil {
+			t.Fatalf("%s: current capable process could not renew: %v", phase, err)
+		}
+	}
+}

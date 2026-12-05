@@ -93,10 +93,15 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 				_, placeErr := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"})
 				_, moveErr := r.ws.MoveWorkspace(r.ctx, &control.WorkspaceMove{RequestId: "m1", VolumeId: "placed", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
 					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"})
-				if level == 0 || !reported {
-					// level 0, or an unknown (silent) host at level 1: placeable
-					// (placement refuses only a known-old report; the
-					// grant needs the holder's report).
+				if level == 1 && !reported {
+					// Placement alone grants nothing. A move issues a lease and
+					// therefore needs this target process's own report.
+					if placeErr != nil || reasonOf(moveErr) != lifecycleclient.ReasonFormatHostsTooOld {
+						t.Fatalf("silent target: placement=%v move=%v", placeErr, moveErr)
+					}
+					return
+				}
+				if level == 0 {
 					if placeErr != nil {
 						t.Fatalf("%s: placement refused: %v", name, placeErr)
 					}

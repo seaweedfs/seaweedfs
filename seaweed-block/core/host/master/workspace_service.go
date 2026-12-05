@@ -471,6 +471,10 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 		refusal = moveRefusal{"move target " + s.host.placementTooOld(target.ServerID), s.host.formatTooOldReason(target.ServerID)}
 	case !matched:
 		refusal.text = fmt.Sprintf("move target endpoints %s/%s on %q are not registered (%s)", q.GetTargetDataAddr(), q.GetTargetCtrlAddr(), target.ServerID, registeredTargetEndpoints(target, bindings, explicit))
+	case !replay && s.host.grantTooOld(target.ServerID, q.GetVolumeId()) != "":
+		// A move issues a lease, unlike a placement. At level 1 it needs the
+		// target process's own report even when that server is not known old.
+		refusal = moveRefusal{"move target " + s.host.grantTooOld(target.ServerID, q.GetVolumeId()), lifecycleclient.ReasonFormatHostsTooOld}
 	}
 	return req, target, replay, refusal, nil
 }

@@ -108,7 +108,7 @@ func (p *Publisher) formatReadProofError(proof FormatReadProof, replica string, 
 		return nil
 	}
 	if !proof.current(replica, epoch, incarnation) {
-		return fmt.Errorf("workspace lease: node %q's process must report reading format level 1 before a new grant (binary_too_old or no current report)", proof.Server)
+		return fmt.Errorf("workspace lease: node %q's process must report reading format level 1 before a grant or lease extension (binary_too_old or no current report)", proof.Server)
 	}
 	return nil
 }

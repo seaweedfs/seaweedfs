@@ -147,6 +147,18 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 	if err := r.fgProcessHeartbeat("node-b", "old-v", "v", 0); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", Epoch: 1, ServerId: "node-b"}); err == nil {
+		t.Fatal("replacement old process renewed the still-live lease during finalize")
+	}
+	if err := r.fgProcessHeartbeat("node-b", "capable-v", "v", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", Epoch: 1, ServerId: "node-b"}); err != nil {
+		t.Fatalf("capable process could not resume memory-only renewal during finalize: %v", err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "old-v", "v", 0); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.ws.PlaceWorkspace(r.ctx, &control.WorkspacePlacement{VolumeId: "fresh", ServerId: "node-b", ReplicaId: "r1"}); reasonOf(err) != lifecycleclient.ReasonBinaryTooOld {
 		t.Fatalf("known-old placement bypassed finalize intent: %v", err)
 	}
@@ -176,5 +188,21 @@ func TestFinalizeSerializesTheLevelZeroPublicationBoundary(t *testing.T) {
 		}
 	case <-r.ctx.Done():
 		t.Fatal("finalize did not finish")
+	}
+	// Completing the durable raise must not turn off the target report gate.
+	r.m.reads.forget("node-b")
+	if _, err := r.ws.RenewWorkspaceLease(r.ctx, &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r1", Epoch: 1, ServerId: "node-b"}); err == nil {
+		t.Fatal("unreported process renewed after finalize completed")
+	}
+	preview, err = r.ws.PreviewWorkspaceMove(r.ctx, &control.WorkspaceMove{RequestId: "after-finalize", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "forced", Force: true})
+	if err != nil || preview.GetAdmitted() || preview.GetReasonCode() != lifecycleclient.ReasonFormatHostsTooOld {
+		t.Fatalf("unreported guarded move bypassed completed finalize: %v %v", preview, err)
+	}
+	if err := r.fgProcessHeartbeat("node-b", "capable-v", "v", 1); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = r.ws.PreviewWorkspaceMove(r.ctx, &control.WorkspaceMove{RequestId: "after-finalize-capable", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "forced", Force: true})
+	if err != nil || preview.GetReasonCode() == lifecycleclient.ReasonFormatHostsTooOld || !strings.Contains(preview.GetReason(), "lease expiry plus clock-skew") {
+		t.Fatalf("reported capable guarded move did not reach its existing lease barrier: %v %v", preview, err)
 	}
 }

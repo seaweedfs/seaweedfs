@@ -105,6 +105,7 @@ func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
 	if _, err = ws.AckWorkspaceRevoked(ctx, &control.WorkspaceRevocationAck{Identity: oldID, HeadGen: seed.Gen}); err != nil {
 		t.Fatal(err)
 	}
+	m.reads.note("node-b", "vol-a", "", 1) // target process report before the grant
 	clean, err := ws.MoveWorkspace(ctx, &control.WorkspaceMove{RequestId: "clean-1", VolumeId: "vol-a", ExpectedReplicaId: "r1", ExpectedEpoch: oldLine.Epoch, TargetReplicaId: "r1",
 		TargetServerId: "node-b", TargetDataAddr: dst.DataAddr, TargetCtrlAddr: dst.CtrlAddr, Kind: "clean"})
 	if err != nil {
@@ -125,6 +126,7 @@ func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
 
 	// node-b dies before renewing or claiming. Before expiry plus skew the
 	// forced move is refused, and HEAD is not read for it.
+	m.reads.note("node-c", "vol-a", "", 1) // target process report before the forced grant
 	forced := &control.WorkspaceMove{RequestId: "forced-1", VolumeId: "vol-a", ExpectedReplicaId: "r1", ExpectedEpoch: grantee, TargetReplicaId: "r1",
 		TargetServerId: "node-c", TargetDataAddr: third.DataAddr, TargetCtrlAddr: third.CtrlAddr, Kind: "forced", Force: true}
 	before := reads.Load()
@@ -140,6 +142,7 @@ func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	m.reads.note("node-c", "vol-a", "", 1) // unserved target keeps reporting across the lease wait
 	grant, err := ws.MoveWorkspace(ctx, forced)
 	if err != nil {
 		t.Fatal("forced move after the issued lease expired:", err)
