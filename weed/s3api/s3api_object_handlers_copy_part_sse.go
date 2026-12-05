@@ -189,11 +189,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 	}
 
 	if hasPerChunkSSE {
-		sortedChunks := make([]*filer_pb.FileChunk, len(chunks))
-		copy(sortedChunks, chunks)
-		sort.Slice(sortedChunks, func(i, j int) bool {
-			return sortedChunks[i].GetOffset() < sortedChunks[j].GetOffset()
-		})
+		sortedChunks, skip := sourceChunksFrom(chunks, startOffset)
 		decReader, err := buildMultipartSSES3Reader(
 			sortedChunks,
 			GetSSES3KeyManager(),
@@ -210,7 +206,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 		if rc, ok := decReader.(io.Closer); ok {
 			closer = rc
 		}
-		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, startOffset, sliceLen)
+		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, skip, sliceLen)
 	}
 
 	// Legacy single-part fallback: entry-level SeaweedFSSSES3Key + entry IV.

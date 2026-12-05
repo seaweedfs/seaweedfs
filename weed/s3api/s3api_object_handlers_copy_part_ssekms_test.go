@@ -224,3 +224,52 @@ func TestCopyObjectPartFromSSEKMSSource(t *testing.T) {
 	wantMd5 := md5.Sum(plaintext[50:250])
 	require.Equal(t, hex.EncodeToString(wantMd5[:]), strings.Trim(etag, `"`))
 }
+
+func TestOpenSourcePlaintextReaderSSES3StartsAtRangeChunk(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+	initSSES3KeyManagerForTest(t)
+	key, err := GenerateSSES3Key()
+	require.NoError(t, err)
+	baseIV := randomBytes(t, s3_constants.AESBlockSize)
+
+	plaintext := randomBytes(t, 256)
+	encReader, _, err := CreateSSES3EncryptedReaderWithBaseIV(bytes.NewReader(plaintext), key, baseIV, 0)
+	require.NoError(t, err)
+	ciphertext, err := io.ReadAll(encReader)
+	require.NoError(t, err)
+
+	var chunks []*filer_pb.FileChunk
+	for off := 0; off < len(plaintext); off += 64 {
+		chunkIV, _ := calculateIVWithOffset(baseIV, int64(off))
+		metadata, err := SerializeSSES3Metadata(&SSES3Key{Key: key.Key, KeyID: key.KeyID, Algorithm: key.Algorithm, IV: chunkIV})
+		require.NoError(t, err)
+		src.nextFid++
+		fid := fmt.Sprintf("4,%016x%08x", src.nextFid, 1)
+		src.volume.mu.Lock()
+		src.volume.stored[fid] = ciphertext[off : off+64]
+		src.volume.mu.Unlock()
+		chunks = append(chunks, &filer_pb.FileChunk{
+			FileId:      fid,
+			Offset:      int64(off),
+			Size:        64,
+			SseType:     filer_pb.SSEType_SSE_S3,
+			SseMetadata: metadata,
+		})
+	}
+	entry := &filer_pb.Entry{
+		Name:       "src",
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(plaintext))},
+		Chunks:     chunks,
+		Extended: map[string][]byte{
+			s3_constants.AmzServerSideEncryption: []byte(s3_constants.SSEAlgorithmAES256),
+		},
+	}
+
+	reader, err := src.s3a.openSourcePlaintextReader(context.Background(), entry, 140, 220)
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, reader.Close())
+	require.NoError(t, err)
+	require.Equal(t, plaintext[140:221], got)
+	require.Equal(t, []string{chunks[2].GetFileIdString(), chunks[3].GetFileIdString()}, src.reads())
+}
