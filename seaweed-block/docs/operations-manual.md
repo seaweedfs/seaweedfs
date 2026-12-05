@@ -117,6 +117,18 @@ systemd and root access.
 
 ## 1. Install the binaries and units
 
+**Plan blockmaster's state storage before starting it.** Put its state directory
+(`/var/lib/sw-block-master` with the shipped unit, including the authority and lifecycle stores) on a dedicated
+filesystem, preferably on a separate disk from the holders' local data. A different directory on the same
+filesystem still shares its journal. Under heavy writes, an `fsync` when blockmaster opens its state directory
+can wait for that journal. In v1.1.2, when the import has changed records, startup also runs a `syncfs` for each store with changed records on
+ext4, XFS, btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including
+the holders' data. Starts took from about 20 seconds to over 150 seconds in our tests (one start was not
+ready after 2 minutes); this is not an upper bound. A volume whose lease expires stops serving (fences) before
+another can serve, so no acknowledged write is lost. Restart blockmaster at low write load, including when the
+cluster spec has not changed. See the
+[restart known issue](releases/v1.1.1.md#known-issue-blockmaster-restart-can-stall-on-a-busy-filesystem).
+
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
    for example `v1.1.1`. Download the release tarball and check it:
@@ -240,7 +252,8 @@ with its size and home placement. A volume's record comes from the cluster spec:
    ```
 
 blockmaster reads the cluster spec only when it starts. After editing the spec, run
-`sudo systemctl restart sw-blockmaster`. Serving volumes keep serving across that restart.
+`sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
+follow the state-storage and low-write-load guidance in section 1 before restarting.
 
 blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
 or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
