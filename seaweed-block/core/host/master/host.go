@@ -99,9 +99,13 @@ type Config struct {
 	LayoutCreateVolume func(context.Context, lifecycle.VolumeSpec) error
 	// Restore creation reads the source VOLUME's immutable geometry before
 	// persisting the target, then replays CreateTarget using that record.
-	LayoutReadVolume   func(context.Context, lifecycle.VolumeSpec) (layout.Volume, error)
-	LayoutReadHead     func(context.Context, lifecycle.VolumeSpec) (layout.Head, error)
-	LayoutCreateTarget func(context.Context, lifecycle.VolumeSpec, lifecycle.VolumeSpec, string) error
+	LayoutReadVolume func(context.Context, lifecycle.VolumeSpec) (layout.Volume, error)
+	LayoutReadHead   func(context.Context, lifecycle.VolumeSpec) (layout.Head, error)
+	// LayoutRetirementReadHead uses a separate transport so background outage
+	// reads cannot change the serving catalog connection's reconnect state.
+	// Embedded callers may leave it nil to reuse their injected HEAD reader.
+	LayoutRetirementReadHead func(context.Context, lifecycle.VolumeSpec) (layout.Head, error)
+	LayoutCreateTarget       func(context.Context, lifecycle.VolumeSpec, lifecycle.VolumeSpec, string) error
 
 	// FrontendPublicationRuntimeHTTP enables the frontend publication runtime
 	// HTTP surface. It is disabled by default and only confirms a post-failback

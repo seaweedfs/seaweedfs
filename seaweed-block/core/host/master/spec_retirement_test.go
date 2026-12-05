@@ -658,3 +658,27 @@ func TestRetireHostDeletionProofKeepsSecondLiveVolume(t *testing.T) {
 		t.Fatalf("cache bypassed reservation recheck: %v", err)
 	}
 }
+
+// A retirement pass must not use the serving catalog reader, even on failure.
+func TestSpecRetirementUsesItsDedicatedReader(t *testing.T) {
+	h, _ := retirementScanHost(t, "gone")
+	h.specDesired = map[string]bool{"gone": true}
+	servingReads, retirementReads := 0, 0
+	h.cfg.LayoutReadHead = func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) {
+		servingReads++
+		return layout.Head{}, errors.New("serving reader must stay untouched")
+	}
+	h.cfg.LayoutRetirementReadHead = func(ctx context.Context, _ lifecycle.VolumeSpec) (layout.Head, error) {
+		retirementReads++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("retirement read has no per-call deadline")
+		}
+		return layout.Head{}, errors.New("outage on retirement connection")
+	}
+	if err := h.ReconcileDeletedSpecVolumes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if retirementReads != 1 || servingReads != 0 {
+		t.Fatalf("reads: retirement=%d serving=%d", retirementReads, servingReads)
+	}
+}

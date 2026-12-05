@@ -218,35 +218,8 @@ func (env *handoffEnv) requireNeverStarted(t *testing.T, v string, e, headEpoch 
 // and the process exits. The filer comes back. Line at 1, no lease, HEAD 0.
 func (env *handoffEnv) strandStoreDown(t *testing.T, v string) {
 	t.Helper()
-	// A previous arm stopped the filer. Its TCP listener can be back while
-	// the master's shared catalog channel still backs off after an outage
-	// read. Resume only the typed retryable refusal, with the same request id;
-	// an unknown outcome or any other refusal still fails setup immediately.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for {
-		out, errOut, code, err := runCLI(ctx, env.h, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", "v1", "--snapshot", "s1", "--target", v,
-			"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--request-id", "strand-restore-"+v)
-		if err != nil {
-			t.Fatalf("restore %s before stranding: %v", v, err)
-		}
-		if code == 0 {
-			break
-		}
-		var refusal struct {
-			Code      string `json:"code"`
-			Retryable bool   `json:"retryable"`
-		}
-		if code != 75 || json.Unmarshal([]byte(out), &refusal) != nil || refusal.Code != "remote_unavailable" || !refusal.Retryable {
-			t.Fatalf("restore %s before stranding: exit %d:\n%s\n%s", v, code, out, errOut)
-		}
-		t.Logf("restore %s waits for the master's filer channel to recover: %s", v, out)
-		select {
-		case <-ctx.Done():
-			t.Fatalf("restore %s before stranding: %v", v, ctx.Err())
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+	env.h.command(t, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", "v1", "--snapshot", "s1", "--target", v,
+		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath)
 	env.cluster.stopProc(t, "filer")
 	d := env.h.start(t, "blockvolume-"+v+"-store-down", env.h.volume, env.volArgsFor(env.hosts["n-"+v])...)
 	err := d.wait(120 * time.Second)

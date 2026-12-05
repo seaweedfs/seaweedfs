@@ -69,7 +69,11 @@ func (h *Host) ReconcileDeletedSpecVolumes(ctx context.Context) error {
 // configured observation freshness window. This is pacing, not a validity TTL.
 func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now time.Time) error {
 	stores := h.Lifecycle()
-	if stores == nil || h.cfg.LayoutReadHead == nil {
+	readHead := h.cfg.LayoutRetirementReadHead
+	if readHead == nil {
+		readHead = h.cfg.LayoutReadHead
+	}
+	if stores == nil || readHead == nil {
 		return nil
 	}
 	h.retirementMu.Lock()
@@ -150,7 +154,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 		h.retirementNext[id] = now.Add(h.cfg.Freshness.EffectiveFreshnessWindow())
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		reads++
-		head, readErr := h.cfg.LayoutReadHead(readCtx, rec.Spec)
+		head, readErr := readHead(readCtx, rec.Spec)
 		ended := readCtx.Err()
 		cancel()
 		if errors.Is(ended, context.DeadlineExceeded) || errors.Is(readErr, context.DeadlineExceeded) {
@@ -217,7 +221,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 // the product loop is disabled. A pass has no total time limit: each HEAD call
 // has its own bound. Close cancels and joins this worker before closing stores.
 func (h *Host) startRetirementWorker(ctx context.Context) {
-	if h.cfg.LayoutReadHead == nil {
+	if h.cfg.LayoutRetirementReadHead == nil && h.cfg.LayoutReadHead == nil {
 		return
 	}
 	h.wg.Add(1)
