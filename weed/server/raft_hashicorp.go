@@ -61,9 +61,7 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 					updatePeers = false
 				}
 
-				if s.topo.DoBarrier() {
-					s.syncRaftForTopologyId()
-				}
+				s.syncRaftForTopologyId()
 
 				EnsureTopologyId(s.topo, func() bool {
 					return s.RaftHashicorp.State() == hashicorpRaft.Leader
@@ -99,11 +97,15 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 // restored from the max_volume_id mirror is otherwise known to this master
 // only, and the next leader would mint a different one.
 func (s *RaftServer) syncRaftForTopologyId() {
-	topologyId := s.topo.GetTopologyId()
-	if topologyId == "" {
-		return
-	}
 	for s.RaftHashicorp.State() == hashicorpRaft.Leader {
+		if !s.topo.DoBarrier() {
+			time.Sleep(time.Second)
+			continue
+		}
+		topologyId := s.topo.GetTopologyId()
+		if topologyId == "" {
+			return
+		}
 		b, err := json.Marshal(topology.NewMaxVolumeIdCommand(s.topo.GetMaxVolumeId(), topologyId))
 		if err != nil {
 			glog.Errorf("marshal TopologyId %s: %v", topologyId, err)

@@ -133,6 +133,7 @@ func TestLeaderReplicatesTopologyIdFromMirrorFile(t *testing.T) {
 		return r, addr, transport
 	}
 	leader, leaderAddr, leaderTransport := newNode("master-0:9333", leaderTopo)
+	leaderTopo.HashicorpRaft = leader
 	if err := leader.BootstrapCluster(raft.Configuration{
 		Servers: []raft.Server{{Suffrage: raft.Voter, ID: "master-0:9333", Address: leaderAddr}},
 	}).Error(); err != nil {
