@@ -121,7 +121,7 @@ systemd and root access.
 (`/var/lib/sw-block-master` with the shipped unit, including the authority and lifecycle stores) on a dedicated
 filesystem, preferably on a separate disk from the holders' local data. A different directory on the same
 filesystem still shares its journal. Under heavy writes, an `fsync` when blockmaster opens its state directory
-can wait for that journal. In v1.1.2, when the import has changed records, startup also runs one `syncfs` on
+can wait for that journal. In v1.1.2, when the import has changed records, startup also runs a `syncfs` for each store with changed records on
 ext4, XFS, btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including
 the holders' data. Starts took from about 20 seconds to over 150 seconds in our tests (one start was not
 ready after 2 minutes); this is not an upper bound. A volume whose lease expires stops serving (fences) before
