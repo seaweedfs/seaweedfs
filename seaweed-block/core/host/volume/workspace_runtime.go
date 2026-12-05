@@ -31,7 +31,7 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			return err
 		}
 		p := h.view.Projection()
-		if p.Epoch > 0 {
+		if p.Epoch > 0 && h.firstHeartbeatAnswered() {
 			id := &control.WorkspaceIdentity{VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID, ServerId: h.cfg.ServerID, Epoch: p.Epoch}
 			guard, err := NewWorkspaceLeaseGuard(h.view, control.NewWorkspaceServiceClient(h.conn), id, func(c context.Context) (uint64, error) { return stop(c, id) }, nil)
 			if err != nil {
@@ -62,6 +62,23 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			return ctx.Err()
 		case <-tick.C:
 		}
+	}
+}
+
+// firstHeartbeatAnswered reports whether the lease runtime may renew: the
+// master has answered this process's first heartbeat (with its incarnation),
+// so a renewal is judged on this process's own report, never on a
+// predecessor's. A host whose heartbeat loop never started (Start not called)
+// has nothing to wait for.
+func (h *Host) firstHeartbeatAnswered() bool {
+	if !h.started.Load() {
+		return true
+	}
+	select {
+	case <-h.heartbeatAnswered:
+		return true
+	default:
+		return false
 	}
 }
 
