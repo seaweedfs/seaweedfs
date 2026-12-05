@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -91,4 +92,58 @@ func TestStreamRenameEndsItsTransaction(t *testing.T) {
 			t.Fatalf("moved child: %v", err)
 		}
 	})
+}
+
+// The client applies each response at its TsNs over versions its own writes
+// left at their log stamps. Where the wall clock is coarse (Windows), those
+// stamps run ahead of it: a response stamped from the clock lands below the
+// source's last write, and the client keeps the name the rename took away.
+func TestStreamRenameResponsesStampAboveEarlierEvents(t *testing.T) {
+	cases := []struct {
+		name             string
+		store            func() *renameTestStore
+		oldName, newName string
+	}{
+		{"file over a file", func() *renameTestStore {
+			store := newRenameTestStore()
+			store.entries["/dir"] = newDirectoryEntry("/dir", 100)
+			store.entries["/dir/src.txt"] = newFileEntry("/dir/src.txt", 101)
+			store.entries["/dir/dst.txt"] = newFileEntry("/dir/dst.txt", 102)
+			return store
+		}, "src.txt", "dst.txt"},
+		{"file over a file in place", func() *renameTestStore {
+			store := newInPlaceRenameStore()
+			store.entries["/dir/dst.txt"] = fileEntryWithChunk("/dir/dst.txt", 202, "2,0b02")
+			return store
+		}, "src.txt", "dst.txt"},
+		{"directory with a child", func() *renameTestStore {
+			store := newRenameTestStore()
+			store.entries["/dir"] = newDirectoryEntry("/dir", 100)
+			store.entries["/dir/a"] = newDirectoryEntry("/dir/a", 101)
+			store.entries["/dir/a/x.txt"] = newFileEntry("/dir/a/x.txt", 102)
+			return store
+		}, "a", "b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRenameTestFiler(t, tc.store())
+			earlier := f.LocalDeliveredThroughTsNs(time.Now().Add(time.Hour).UnixNano())
+			server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+			stream := &renameTestStream{}
+			if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/dir", OldName: tc.oldName, NewDirectory: "/dir", NewName: tc.newName,
+			}, stream); err != nil {
+				t.Fatalf("StreamRenameEntry: %v", err)
+			}
+			if len(stream.sent) == 0 {
+				t.Fatal("no responses")
+			}
+			for i, resp := range stream.sent {
+				if resp.TsNs <= earlier {
+					t.Errorf("response %d (%s -> %s) stamped %d, not above %d stamped before the rename", i,
+						resp.EventNotification.GetOldEntry().GetName(), resp.EventNotification.GetNewEntry().GetName(), resp.TsNs, earlier)
+				}
+			}
+		})
+	}
 }
