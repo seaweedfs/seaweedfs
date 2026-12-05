@@ -724,10 +724,15 @@ Security contexts configured for a component also apply to the chart-managed hel
 
 ### Run as a non-root user with PVC storage
 
-The standard SeaweedFS image creates a `seaweed` user and group with UID/GID `1000`. When using PVCs, configure the pod security context so kubelet gives that user access to the mounted volumes:
+The standard SeaweedFS image creates a `seaweed` user and group with UID/GID `1000`. Configure the pod security context so kubelet gives that user access to the mounted volumes. kubelet applies `fsGroup` to claims and `emptyDir`, but not to `hostPath`, which the master, volume and filer data and logs use by default, so move those off `hostPath` as well:
 
 ```yaml
 master:
+  data:
+    type: "persistentVolumeClaim"
+    size: "1Gi"
+  logs:
+    type: "emptyDir"
   podSecurityContext:
     enabled: true
     runAsUser: 1000
@@ -736,6 +741,11 @@ master:
     fsGroup: 1000
 
 volume:
+  dataDirs:
+    - name: data1
+      type: "persistentVolumeClaim"
+      size: "100Gi"
+      maxVolumes: 0
   podSecurityContext:
     enabled: true
     runAsUser: 1000
@@ -744,6 +754,11 @@ volume:
     fsGroup: 1000
 
 filer:
+  data:
+    type: "persistentVolumeClaim"
+    size: "25Gi"
+  logs:
+    type: "emptyDir"
   podSecurityContext:
     enabled: true
     runAsUser: 1000
@@ -752,7 +767,7 @@ filer:
     fsGroup: 1000
 ```
 
-Apply the same settings to every other enabled workload, such as `s3`, `admin`, `worker`, or `sftp`; for an all-in-one deployment, use the `allInOne` values key. If you use a custom image with a different UID/GID, replace `1000` with the values for that image. `hostPath` volumes and storage classes that do not support `fsGroup` may need permissions adjusted on the host or storage backend.
+Apply the same `podSecurityContext` to every other enabled workload, such as `s3`, `admin`, `worker`, or `sftp`, and set `s3.logs` and `sftp.logs` to `emptyDir`; for an all-in-one deployment, use the `allInOne` values key. If you use a custom image with a different UID/GID, replace `1000` with the values for that image. Storage classes that do not support `fsGroup` may need permissions adjusted on the storage backend. A release that already runs on `hostPath` cannot switch its claims in place; see [Master data](#master-data-hostpath-vs-a-claim).
 
 ## OpenShift Support
 
