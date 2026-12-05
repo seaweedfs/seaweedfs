@@ -488,3 +488,38 @@ func TestCleanupFailingAfterTheLeaseRanOutListsTheNameAgain(t *testing.T) {
 		t.Fatalf("listed %v, want [a b]", names)
 	}
 }
+
+// Listing the name again after a lost lease is the only thing that lists a
+// value written in between, so a failed attempt is retried.
+func TestRelistingAfterTheLeaseRanOutRetries(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	path := dir.Child("updated")
+
+	// fail the list read of the first attempt to list the name again
+	failing := &failingCommands{name: "get"}
+	store.Client.AddHook(failing)
+	if err := insertChild(ctx, store, key, "updated", func() error {
+		if err := store.Client.Del(ctx, key+"lock").Err(); err != nil {
+			return err
+		}
+		if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "updated"); err != nil || !removed {
+			return fmt.Errorf("cleanup removed = %v, %v", removed, err)
+		}
+		if err := store.doInsertEntry(ctx, &filer.Entry{
+			FullPath: path,
+			Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644},
+		}); err != nil {
+			return err
+		}
+		failing.left.Store(1)
+		return nil
+	}); err != nil {
+		t.Fatalf("insertChild: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "updated" {
+		t.Fatalf("listed %v, want [updated]", names)
+	}
+}

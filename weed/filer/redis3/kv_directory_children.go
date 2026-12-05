@@ -7,6 +7,7 @@ import (
 	redsync "github.com/go-redsync/redsync/v4"
 	"github.com/redis/go-redis/v9"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const maxNameBatchSizeLimit = 1000000
@@ -66,7 +67,9 @@ func unlockOrRelist(ctx context.Context, redisStore *UniversalRedis3Store, mutex
 	if held, err := mutex.Unlock(); held && err == nil {
 		return nil
 	}
-	return insertChild(ctx, redisStore, key, name, nil)
+	return util.Retry("relist "+key+" "+name, func() error {
+		return insertChild(ctx, redisStore, key, name, nil)
+	})
 }
 
 // removeChild removes name from the list at key. A non-nil keep runs under the
