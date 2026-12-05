@@ -273,3 +273,39 @@ func TestOpenSourcePlaintextReaderSSES3StartsAtRangeChunk(t *testing.T) {
 	require.Equal(t, plaintext[140:221], got)
 	require.Equal(t, []string{chunks[2].GetFileIdString(), chunks[3].GetFileIdString()}, src.reads())
 }
+
+func TestCopyObjectPartFromSSEKMSSourceWithAMissingKeyIsKMSKeyNotFound(t *testing.T) {
+	src := newSSEKMSCopySource(t)
+
+	plaintext := randomBytes(t, 300)
+	chunks, key := src.encryptPart(plaintext, 0, 64)
+	keyData, err := SerializeSSEKMSMetadata(key)
+	require.NoError(t, err)
+	inline := sseKMSSourceEntry(len(plaintext), nil)
+	src.volume.mu.Lock()
+	for _, c := range chunks {
+		inline.Content = append(inline.Content, src.volume.stored[c.GetFileIdString()]...)
+	}
+	src.volume.mu.Unlock()
+	inline.Extended[s3_constants.SeaweedFSSSEKMSKey] = keyData
+
+	// the KMS reading the source no longer holds its key
+	setupKMSWithoutOnDemandKeys(t)
+
+	cases := []struct {
+		name       string
+		entry      *filer_pb.Entry
+		start, end int64
+	}{
+		{"chunks from the start", sseKMSSourceEntry(len(plaintext), chunks), 0, 199},
+		{"chunks from inside a chunk", sseKMSSourceEntry(len(plaintext), chunks), 70, 199},
+		{"entry-level key", inline, 10, 199},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/b/dst?partNumber=1&uploadId=u1", nil)
+			_, _, code := src.s3a.copyObjectPartViaReencryption(r, tc.entry, tc.start, tc.end, "b", "dst", "u1", i+1, &filer_pb.Entry{})
+			require.Equal(t, s3err.ErrKMSKeyNotFound, code)
+		})
+	}
+}
