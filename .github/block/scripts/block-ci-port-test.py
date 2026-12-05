@@ -123,6 +123,24 @@ class PortTests(unittest.TestCase):
             title, body = root / "title.txt", root / "body.txt"
             title.write_text("CI scope"); body.write_text("Checker patterns")
             self.assertEqual(run("public-text-check.sh", control_head, pattern_head, str(title), str(body)), b"public-text: clean\n")
+            from_root = subprocess.check_output(["bash", str(HERE / "public-text-check.sh"), control_head, pattern_head, str(title), str(body)], cwd=root, timeout=20)
+            self.assertEqual(from_root, b"public-text: clean\n")
+            artifact = module / "docs/spec/recorded-example.txt"
+            artifact.parent.mkdir(parents=True); artifact.write_text("")
+            git("add", "."); git("commit", "-m", "artifact")
+            artifact_head = git("rev-parse", "HEAD").decode().strip()
+            leak = subprocess.run(["bash", str(HERE / "public-text-check.sh"), pattern_head, artifact_head, str(title), str(body)], cwd=module, capture_output=True, timeout=20)
+            self.assertEqual(leak.returncode, 1)
+            self.assertIn(b"artifact path: docs/spec/recorded-example.txt", leak.stdout)
+
+    def test_public_text_adapter_passes_the_module_self_test(self):
+        module = ROOT / "seaweed-block/.github/scripts"
+        pattern = lambda path: [l for l in path.read_text().splitlines() if l.startswith("pat=")]
+        self.assertEqual(pattern(HERE / "public-text-check.sh"), pattern(module / "public-text-check.sh"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for source in (module / "public-text-check-test.sh", HERE / "public-text-check.sh"):
+                (Path(tmp) / source.name).write_bytes(source.read_bytes())
+            subprocess.run(["bash", str(Path(tmp) / "public-text-check-test.sh")], check=True, capture_output=True, timeout=60)
 
 
     def test_safe_merge_refuses_wrong_head_base_and_incomplete_jobs(self):
