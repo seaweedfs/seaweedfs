@@ -479,14 +479,15 @@ func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient
 	return &metadata, nil
 }
 
-// readTableMetadataAttr returns the table-metadata xattr at tablePath. A
-// directory without it is not a table, so its absence reads as a missing entry.
+// readTableMetadataAttr returns the table-metadata xattr at tablePath. A view,
+// an unfinished record, or a directory without it is not a table, so each reads
+// as a missing entry.
 func (h *S3TablesHandler) readTableMetadataAttr(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string) ([]byte, error) {
-	data, err := h.getExtendedAttribute(ctx, client, tablePath, ExtendedKeyMetadata)
-	if errors.Is(err, ErrAttributeNotFound) {
-		return nil, fmt.Errorf("%w: %s", filer_pb.ErrNotFound, tablePath)
+	entry, err := h.lookupEntry(ctx, client, tablePath)
+	if err != nil {
+		return nil, err
 	}
-	return data, err
+	return tableMetadata(entry)
 }
 
 // lookupEntry returns the filer entry at the given path.
@@ -777,7 +778,7 @@ func (h *S3TablesHandler) mutateCatalogRecord(
 // settings into a conflict.
 func requireTableCreatedAt(extended map[string][]byte, path string, createdAt time.Time) error {
 	var current tableMetadataInternal
-	if json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
+	if EntryType(extended) == EntryTypeView || json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
 		return fmt.Errorf("%w: %s holds another table", ErrConcurrentUpdate, path)
 	}
 	return nil
