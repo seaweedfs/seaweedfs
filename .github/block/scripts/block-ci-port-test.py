@@ -45,6 +45,7 @@ class PortTests(unittest.TestCase):
         self.assertIn("process-level tests (real binaries)", test)
         post = (ROOT / ".github/workflows/block-post-merge-review.yml").read_text()
         self.assertIn("working-directory: ${{ github.workspace }}", post)
+        self.assertIn("""git -C .. diff -z --name-status --no-renames "$BASE...$HEAD" -- . ':(exclude)seaweed-block/'""", post)
 
     def test_known_bugs_use_the_module_verdict_helper(self):
         text = (ROOT / ".github/workflows/block-known-bugs.yml").read_text()

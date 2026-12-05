@@ -82,7 +82,12 @@ jobs:
           set -euo pipefail
           bash .github/scripts/post-merge-review-check-test.sh
           git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
-          bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
+          {
+            bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD"
+            # Host files keep their root path, so the allow list refuses them.
+            git -C .. diff -z --name-status --no-renames "$BASE...$HEAD" -- . ':(exclude)seaweed-block/' \
+              ':(exclude).github/workflows/block-*.yml' ':(exclude).github/dockerfiles/block-*.Dockerfile' ':(exclude).github/block/**'
+          } >changed.bin
           bash .github/scripts/post-merge-review-check.sh .github/post-merge-review-allow.txt <changed.bin
 
       - name: Clean job workspace
