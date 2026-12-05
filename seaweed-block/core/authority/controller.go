@@ -137,6 +137,21 @@ func (c *TopologyController) SubmitClusterSnapshot(snap ClusterSnapshot) error {
 // desired state live; SubmitObservedState always processes the
 // report.
 func (c *TopologyController) SubmitObservedState(snap ClusterSnapshot, report SupportabilityReport) error {
+	return c.submitObservedState(snap, report, nil)
+}
+
+// SubmitObservedStateOutcomes is SubmitObservedState that also returns what
+// this intake did with each volume it carried (supported, pending or
+// unsupported), read while the intake still holds the controller's lock: a
+// later intake (the background observation host shares the controller)
+// cannot change it. A volume this intake did not carry has no entry.
+func (c *TopologyController) SubmitObservedStateOutcomes(snap ClusterSnapshot, report SupportabilityReport) (map[string]string, error) {
+	out := map[string]string{}
+	err := c.submitObservedState(snap, report, out)
+	return out, err
+}
+
+func (c *TopologyController) submitObservedState(snap ClusterSnapshot, report SupportabilityReport, outcomes map[string]string) error {
 	// Validate non-empty supported snapshots the same way
 	// SubmitClusterSnapshot does. Empty supported + empty report
 	// is allowed (no-op).
@@ -209,6 +224,17 @@ func (c *TopologyController) SubmitObservedState(snap ClusterSnapshot, report Su
 	for _, vol := range volumes {
 		currentLine, hasLine := c.reader.VolumeAuthorityLine(vol.VolumeID)
 		c.processSupportedVolumeLocked(vol, snap, serverIndex, currentLine, hasLine, currentLoad, projectedLoad)
+	}
+	if outcomes != nil {
+		for vid := range report.Pending {
+			outcomes[vid] = c.outcome[vid]
+		}
+		for vid := range report.Unsupported {
+			outcomes[vid] = c.outcome[vid]
+		}
+		for _, vol := range volumes {
+			outcomes[vol.VolumeID] = c.outcome[vol.VolumeID]
+		}
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -28,10 +29,11 @@ func TestAReplaceDecisionLogsWhatTheControllerDidWithIt(t *testing.T) {
 	}
 	submit := func(t *testing.T, h *Host, ctrl *authority.TopologyController, snap authority.ClusterSnapshot) {
 		t.Helper()
-		if err := ctrl.SubmitClusterSnapshot(snap); err != nil {
+		outcomes, err := ctrl.SubmitObservedStateOutcomes(snap, authority.SupportabilityReport{})
+		if err != nil {
 			t.Fatal(err)
 		}
-		h.reportReplaces("", nil)
+		h.reportReplaces("", nil, outcomes)
 	}
 	want := func(t *testing.T, buf *lockedBuffer, pattern string) {
 		t.Helper()
@@ -61,13 +63,41 @@ func TestAReplaceDecisionLogsWhatTheControllerDidWithIt(t *testing.T) {
 	})
 	t.Run("not submitted", func(t *testing.T) {
 		h, buf, _, _ := replaced(t)
-		h.reportReplaces("not submitted: the placements changed during the probe", nil)
+		h.reportReplaces("not submitted: the placements changed during the probe", nil, nil)
 		want(t, buf, `decision=replace\(fenced_at=2\) not submitted: the placements changed during the probe`)
+	})
+	t.Run("an intake after the submission does not change its report", func(t *testing.T) {
+		// The background observation host shares the controller: its intake
+		// may land between the tick's submit and the report.
+		h, buf, ctrl, snap := replaced(t)
+		outcomes, err := ctrl.SubmitObservedStateOutcomes(snap, authority.SupportabilityReport{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale := snap
+		stale.Volumes = append([]authority.VolumeTopologySnapshot(nil), snap.Volumes...)
+		stale.Volumes[0].Authority.Epoch++ // a basis the publisher does not hold
+		if err := ctrl.SubmitClusterSnapshot(stale); err != nil {
+			t.Fatal(err)
+		}
+		if o := ctrl.LastOutcome("vol-rf3"); !strings.HasPrefix(o, "no ask: stale snapshot basis") {
+			t.Fatalf("fixture: the intervening intake did not record its own outcome: %q", o)
+		}
+		h.reportReplaces("", nil, outcomes)
+		want(t, buf, `decision=replace\(fenced_at=2\) controller: enqueued Reassign r[23] \(failover\)`)
+		if strings.Contains(buf.String(), "decision=replace(fenced_at=2) controller: no ask: stale") {
+			t.Fatalf("the report took the later intake's outcome:\n%s", buf.String())
+		}
+	})
+	t.Run("a submission that did not carry the volume", func(t *testing.T) {
+		h, buf, _, _ := replaced(t)
+		h.reportReplaces("", nil, map[string]string{})
+		want(t, buf, `decision=replace\(fenced_at=2\) controller: no outcome \(the submission did not carry the volume\)`)
 	})
 	t.Run("one report per decision", func(t *testing.T) {
 		h, buf, ctrl, snap := replaced(t)
 		submit(t, h, ctrl, snap)
-		h.reportReplaces("", nil) // nothing decided since: nothing to report
+		h.reportReplaces("", nil, nil) // nothing decided since: nothing to report
 		if n := strings.Count(buf.String(), "decision=replace(fenced_at=2) controller:"); n != 1 {
 			t.Fatalf("%d reports of one decision:\n%s", n, buf.String())
 		}
@@ -76,8 +106,10 @@ func TestAReplaceDecisionLogsWhatTheControllerDidWithIt(t *testing.T) {
 
 // The same through the production tick on the supported gate: an
 // established volume whose primary turns ineligible is replaced by a fencing
-// round; the gate's replace is followed by the controller's enqueued
-// failover, and the publication is logged.
+// round; the gate's replace is reported with the controller's enqueued
+// failover, and the publication is logged. The publication line comes from
+// the publisher's observer after the line is visible, so it is waited for
+// (bounded); the two lines are not ordered against each other.
 func TestAProductTickReplaceLogsTheControllerOutcomeAndThePublication(t *testing.T) {
 	buf := &lockedBuffer{}
 	h := newBootGraceMaster(t, Config{Logger: log.New(buf, "", 0)})
@@ -90,8 +122,17 @@ func TestAProductTickReplaceLogsTheControllerOutcomeAndThePublication(t *testing
 		`promotion gate volume=vol-rf3 decision=replace\(fenced_at=2\) controller: enqueued Reassign r2 \(failover\)`,
 		`blockmaster: volume=vol-rf3 authority reassigned to replica r2 epoch=2 endpoint_version=1 \(Reassign\)`,
 	} {
-		if !regexp.MustCompile(pattern).MatchString(buf.String()) {
-			t.Fatalf("no log line matching %q:\n%s", pattern, buf.String())
+		waitLogLine(t, buf, pattern, 5*time.Second)
+	}
+}
+
+// waitLogLine waits up to limit for a line of buf matching pattern.
+func waitLogLine(t *testing.T, buf *lockedBuffer, pattern string, limit time.Duration) {
+	t.Helper()
+	re := regexp.MustCompile(pattern)
+	for end := time.Now().Add(limit); !re.MatchString(buf.String()); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("no log line matching %q within %v:\n%s", pattern, limit, buf.String())
 		}
 	}
 }
