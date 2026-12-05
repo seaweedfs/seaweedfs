@@ -7,14 +7,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 )
 
-// A task can arrive while the worker is at capacity: HandleTask (direct admin
-// assignment) does not pre-check load the way requestTasks does. The manager
-// loop must reject it and keep serving. The rejection used to fall through
-// into the accept path: the loop sent the capacity error, inserted the task
-// anyway, and blocked on a second send to the same unbuffered response channel
-// that setTask no longer reads — setTask's rejection log calls getTaskLoad,
-// which needs the loop. Both sides wait on each other and the whole worker
-// freezes, with the rejected task stuck in currentTasks forever.
+// HandleTask does not pre-check load the way requestTasks does, so a task can
+// arrive at capacity. The manager loop must reject it and keep serving.
 func TestSetTaskAtCapacityDoesNotBlockManagerLoop(t *testing.T) {
 	w, err := NewWorker(&types.WorkerConfig{
 		BaseWorkingDir: t.TempDir(),
