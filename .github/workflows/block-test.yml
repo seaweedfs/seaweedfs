@@ -72,8 +72,8 @@ jobs:
       - name: Relative documentation links
         if: matrix.suite == 'unit'
         run: |
-          python3 -B .github/scripts/doc-links-check-test.py
-          python3 -I .github/scripts/doc-links-check.py .
+          python3 -B ../.github/block/scripts/doc-links-check-test.py
+          python3 -I ../.github/block/scripts/doc-links-check.py .
 
       - name: Runner disk is NVMe
         # A self-hosted runner whose work, temp or Go cache directory sits on a
