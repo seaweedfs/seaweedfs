@@ -257,7 +257,7 @@ func (c *iamClient) GetUserPolicy(ctx context.Context, userName string, policyNa
 		return "", err
 	}
 
-	decoded, err := url.QueryUnescape(out.PolicyDocument)
+	decoded, err := decodeIAMDocument(out.PolicyDocument)
 	if err != nil {
 		return out.PolicyDocument, nil
 	}

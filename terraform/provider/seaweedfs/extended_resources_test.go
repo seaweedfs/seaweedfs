@@ -151,3 +151,22 @@ func TestExpirationToUnix(t *testing.T) {
 		t.Fatal("expected malformed expiration error")
 	}
 }
+
+func TestDecodeIAMDocument(t *testing.T) {
+	t.Parallel()
+
+	raw := `{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/a+b/100%/*"}]}`
+	for name, document := range map[string]string{
+		"raw JSON":      raw,
+		"path escaped":  url.PathEscape(raw),
+		"query escaped": strings.ReplaceAll(url.QueryEscape(raw), "+", "%20"),
+	} {
+		decoded, err := decodeIAMDocument(document)
+		if err != nil {
+			t.Fatalf("%s: decode: %v", name, err)
+		}
+		if decoded != raw {
+			t.Fatalf("%s: decoded %q, want %q", name, decoded, raw)
+		}
+	}
+}

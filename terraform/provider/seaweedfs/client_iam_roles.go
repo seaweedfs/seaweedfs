@@ -2,6 +2,7 @@ package seaweedfs
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -99,12 +100,8 @@ func parseIAMImportID(id string) (string, error) {
 }
 
 func decodeIAMDocument(document string) (string, error) {
-	if document == "" {
-		return "", nil
+	if document == "" || json.Valid([]byte(document)) {
+		return document, nil
 	}
-	decoded, err := url.QueryUnescape(document)
-	if err != nil {
-		return "", err
-	}
-	return decoded, nil
+	return url.PathUnescape(document)
 }
