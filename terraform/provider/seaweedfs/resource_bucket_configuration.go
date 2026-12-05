@@ -96,7 +96,7 @@ func NewBucketPublicAccessBlockResource() resource.Resource {
 	return newBucketConfigurationResource(bucketConfigurationOperations{
 		suffix:      "bucket_public_access_block",
 		description: "Manages a SeaweedFS S3 bucket public access block configuration where supported. SeaweedFS 4.51.0 returns NotImplemented for this API.",
-		normalize:   normalizeBucketConfiguration[s3types.PublicAccessBlockConfiguration],
+		normalize:   normalizeBucketPublicAccessBlockConfiguration,
 		get:         getBucketPublicAccessBlock,
 		put:         putBucketPublicAccessBlock,
 		delete:      deleteBucketPublicAccessBlock,
@@ -350,6 +350,19 @@ func normalizeBucketEncryptionConfiguration(raw string) (string, error) {
 	for i := range configuration.Rules {
 		if configuration.Rules[i].BucketKeyEnabled != nil && !*configuration.Rules[i].BucketKeyEnabled {
 			configuration.Rules[i].BucketKeyEnabled = nil
+		}
+	}
+	return encodeBucketConfiguration(configuration)
+}
+
+func normalizeBucketPublicAccessBlockConfiguration(raw string) (string, error) {
+	var configuration s3types.PublicAccessBlockConfiguration
+	if err := decodeBucketConfiguration(raw, &configuration); err != nil {
+		return "", err
+	}
+	for _, flag := range []**bool{&configuration.BlockPublicAcls, &configuration.IgnorePublicAcls, &configuration.BlockPublicPolicy, &configuration.RestrictPublicBuckets} {
+		if *flag == nil {
+			*flag = aws.Bool(false)
 		}
 	}
 	return encodeBucketConfiguration(configuration)

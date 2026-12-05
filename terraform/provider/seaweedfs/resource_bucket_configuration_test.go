@@ -193,3 +193,22 @@ func TestBucketConfigurationCreateReportsUnappliedSettings(t *testing.T) {
 		t.Fatalf("state configuration = %s, want the stored document", got)
 	}
 }
+
+func TestPublicAccessBlockComparisonTreatsOmittedFlagsAsFalse(t *testing.T) {
+	normalize := func(raw string) string {
+		t.Helper()
+		got, err := normalizeBucketConfigurationForComparison(normalizeBucketPublicAccessBlockConfiguration, raw)
+		if err != nil {
+			t.Fatalf("normalize %s: %v", raw, err)
+		}
+		return got
+	}
+	configured := normalize(`{"BlockPublicAcls":true}`)
+	stored := normalize(`{"BlockPublicAcls":true,"IgnorePublicAcls":false,"BlockPublicPolicy":false,"RestrictPublicBuckets":false}`)
+	if configured != stored {
+		t.Fatalf("omitted flags compare different: %s vs %s", configured, stored)
+	}
+	if normalize(`{"BlockPublicAcls":false}`) == configured {
+		t.Fatal("true and false flags compare equal")
+	}
+}
