@@ -61,7 +61,9 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 					updatePeers = false
 				}
 
-				s.topo.DoBarrier()
+				if s.topo.DoBarrier() {
+					s.syncRaftForTopologyId()
+				}
 
 				EnsureTopologyId(s.topo, func() bool {
 					return s.RaftHashicorp.State() == hashicorpRaft.Leader
@@ -90,6 +92,28 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 			glog.V(0).Infof("is leader %+v change event: %+v => %+v", isLeader, prevLeader, leader)
 			prevLeader = leader
 		}
+	}
+}
+
+// syncRaftForTopologyId writes the leader's TopologyId into the raft log. An id
+// restored from the max_volume_id mirror is otherwise known to this master
+// only, and the next leader would mint a different one.
+func (s *RaftServer) syncRaftForTopologyId() {
+	topologyId := s.topo.GetTopologyId()
+	if topologyId == "" {
+		return
+	}
+	for s.RaftHashicorp.State() == hashicorpRaft.Leader {
+		b, err := json.Marshal(topology.NewMaxVolumeIdCommand(s.topo.GetMaxVolumeId(), topologyId))
+		if err != nil {
+			glog.Errorf("marshal TopologyId %s: %v", topologyId, err)
+			return
+		}
+		if err = s.RaftHashicorp.Apply(b, 5*time.Second).Error(); err == nil {
+			return
+		}
+		glog.Errorf("failed to sync raft for topologyId %s, retrying in 1s: %v", topologyId, err)
+		time.Sleep(time.Second)
 	}
 }
 
