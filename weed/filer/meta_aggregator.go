@@ -221,7 +221,7 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 	defer ma.peerChansLock.Unlock()
 	if ma.peerChans[peer] == stopChan {
 		ma.peerSharesStore[peer] = sharesStore
-		if sharesStore {
+		if sharesStore && !peer.Equals(ma.self) {
 			ma.storeShared.Store(true)
 		}
 	}

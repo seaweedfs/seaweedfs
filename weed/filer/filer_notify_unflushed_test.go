@@ -41,6 +41,18 @@ func restartOnStore(t *testing.T, store FilerStore, host pb.ServerAddress) (*Fil
 	}
 }
 
+// followSelf gives f the aggregator state of its subscription to itself,
+// which always reports this filer's own store.
+func followSelf(f *Filer, self pb.ServerAddress) {
+	stop := make(chan struct{})
+	f.MetaAggregator = &MetaAggregator{
+		self:            self,
+		peerChans:       map[pb.ServerAddress]chan struct{}{self: stop},
+		peerSharesStore: map[pb.ServerAddress]bool{},
+	}
+	f.MetaAggregator.notePeerStore(self, stop, true)
+}
+
 func keptMetaLogKeys(store *stubFilerStore) (keys []string) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -65,6 +77,7 @@ func TestShutdownKeepsUnflushedMetaLogForNextStart(t *testing.T) {
 	store := newStubFilerStore()
 	first := NewFiler(pb.ServerDiscovery{}, nil, "10.0.0.1:8888", "", "", "", "", 255, nil)
 	first.SetStore(store)
+	followSelf(first, "10.0.0.1:8888")
 	var wantTs []int64
 	var wantData []string
 	for i := 0; i < 3; i++ {
