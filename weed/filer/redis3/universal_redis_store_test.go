@@ -424,3 +424,32 @@ func TestInsertChildListsTheNameAgainAfterTheLeaseRanOut(t *testing.T) {
 		t.Fatalf("listed %v, want [updated]", names)
 	}
 }
+
+// A cleanup that found no value can outlast the list lock's lease, so another
+// filer can list the name and write its value before the cleanup removes the
+// name. The lost lease shows at unlock, and the name is listed again.
+func TestCleanupListsTheNameAgainAfterTheLeaseRanOut(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	path := dir.Child("updated")
+	if err := insertChild(ctx, store, key, "updated", nil); err != nil {
+		t.Fatalf("insertChild: %v", err)
+	}
+
+	if err := removeChild(ctx, store, key, "updated", func() (bool, error) {
+		if err := store.Client.Del(ctx, key+"lock").Err(); err != nil {
+			return true, err
+		}
+		return false, store.UpdateEntry(ctx, &filer.Entry{
+			FullPath: path,
+			Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644},
+		})
+	}); err != nil {
+		t.Fatalf("removeChild: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "updated" {
+		t.Fatalf("listed %v, want [updated]", names)
+	}
+}

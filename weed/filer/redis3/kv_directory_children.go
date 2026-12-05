@@ -72,19 +72,27 @@ func unlockOrRelist(ctx context.Context, redisStore *UniversalRedis3Store, mutex
 // removeChild removes name from the list at key. A non-nil keep runs under the
 // list's lock, so no insertChild of the name runs during it, and a true from it
 // leaves the name in place.
-func removeChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, keep func() (bool, error)) error {
+func removeChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, keep func() (bool, error)) (err error) {
 
 	// lock and unlock
 	mutex := redisStore.redsync.NewMutex(key + "lock")
 	if err := mutex.Lock(); err != nil {
 		return fmt.Errorf("lock %s: %v", key, err)
 	}
-	defer mutex.Unlock()
+	relist := false
+	defer func() {
+		if relist && err == nil {
+			err = unlockOrRelist(ctx, redisStore, mutex, key, name)
+		} else {
+			mutex.Unlock()
+		}
+	}()
 
 	if keep != nil {
 		if kept, err := keep(); err != nil || kept {
 			return err
 		}
+		relist = true
 	}
 
 	client := redisStore.onMaster()
