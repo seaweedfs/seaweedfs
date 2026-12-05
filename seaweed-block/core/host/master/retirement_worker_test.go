@@ -166,3 +166,40 @@ func TestRetirementWorkerServingWithOneHundredSlowHeads(t *testing.T) {
 		})
 	}
 }
+
+func TestRetirementPassReportsOnlyPendingRecords(t *testing.T) {
+	original, _ := retirementScanHost(t, "kept")
+	cfg := original.cfg
+	closeTestMaster(t, original)
+	logs := &syncBuffer{}
+	cfg.Logger = log.New(logs, "", 0)
+	h, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeTestMaster(t, h) })
+	if _, err := h.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "live", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PruneUnusedSpecPlacements(t.Context(), []string{"kept", "live"}); err != nil {
+		t.Fatal(err)
+	}
+	h.Start() // no reader yet, so no worker: this test drives the passes
+	h.cfg.LayoutReadHead = func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) {
+		return layout.Head{State: layout.StateDeleted}, nil
+	}
+	pass := func() int {
+		if err := h.reconcileDeletedSpecVolumes(t.Context(), true, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(logs.String(), "deletion retirement pass")
+	}
+	if got := pass(); got != 2 || !strings.Contains(logs.String(), "eligible=1 reads=1") {
+		t.Fatalf("pending pass lines=%d, want start and end with counters:\n%s", got, logs.String())
+	}
+	for i := 0; i < 3; i++ {
+		if got := pass(); got != 2 {
+			t.Fatalf("idle pass %d logged; pass lines=%d:\n%s", i, got, logs.String())
+		}
+	}
+}
