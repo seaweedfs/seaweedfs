@@ -236,6 +236,10 @@ func configuredKey(fields map[string]interface{}) (*LocalKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	material, resolved := util.ExpandEnvRefs(material)
+	if !resolved {
+		return nil, fmt.Errorf("key_material names an environment variable that is unset or empty, or isn't written as ${NAME}")
+	}
 	keyMaterial, err := decodeKeyMaterial(material)
 	if err != nil {
 		return nil, err
