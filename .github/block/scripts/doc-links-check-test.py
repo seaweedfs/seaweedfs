@@ -64,6 +64,9 @@ class DocLinksTests(unittest.TestCase):
                 "",
                 "see the [wrapped",
                 "label](wrapped.md) here",
+                "",
+                "`[wrapped",
+                "code](gone.md)` then [after](after.md)",
                 "````md",
                 "```",
                 "[example](missing.md)",
@@ -71,7 +74,7 @@ class DocLinksTests(unittest.TestCase):
                 "````",
             ]) + "\n")
             broken = [(line, target) for _, line, target in links.broken_links(root)]
-        self.assertEqual(broken, [(1, "guide(v1).md"), (3, "wrapped.md")])
+        self.assertEqual(broken, [(1, "guide(v1).md"), (3, "wrapped.md"), (7, "after.md")])
 
     def test_main_exit_status(self):
         out = io.StringIO()
