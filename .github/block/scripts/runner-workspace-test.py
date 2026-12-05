@@ -21,7 +21,7 @@ def step(text, name):
 
 
 def code(block):
-    return textwrap.dedent(block.split("        run: |\n", 1)[1]).split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    return textwrap.dedent(block.split("        run: |\n", 1)[1]).split("\n", 1)[1].rsplit("\nPY", 1)[0]
 
 
 def execute(source, workspace, temp, free=None):
@@ -49,6 +49,8 @@ class RunnerWorkspaceTests(unittest.TestCase):
             self.assertNotIn("- name:", text.split("- name: Clean job workspace", 1)[1])
             self.assertIn("working-directory: ${{ runner.temp }}", before)
             self.assertIn("working-directory: ${{ runner.temp }}", after)
+            self.assertIn("python3 -I -", before)
+            self.assertIn("python3 -I -", after)
 
     def test_low_space_refuses_and_boundary_admits(self):
         for path in WORKFLOWS:
@@ -86,6 +88,19 @@ class RunnerWorkspaceTests(unittest.TestCase):
                 self.assertEqual(execute(source, Path(root.anchor), root)[0], 1)
                 alias = root / "alias"; alias.symlink_to(work, target_is_directory=True)
                 self.assertEqual(execute(source, alias, root)[0], 1)
+
+    def test_cleanup_refuses_symlinked_ancestors_and_preserves_external_sentinel(self):
+        for path in WORKFLOWS:
+            with self.subTest(workflow=path.name), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                external = base / "external/repo/repo"; external.mkdir(parents=True)
+                sentinel = external / "keep"; sentinel.write_text("outside checkout")
+                alias = base / "alias"; alias.symlink_to(base / "external", target_is_directory=True)
+                source = code(step(path.read_text(), "Clean job workspace"))
+                rc, out = execute(source, alias / "repo/repo", base)
+                self.assertTrue(sentinel.is_file(), "cleanup followed a workspace ancestor outside the checkout")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("runner_workspace_cleanup_refused", out)
 
 
 if __name__ == "__main__": unittest.main()
