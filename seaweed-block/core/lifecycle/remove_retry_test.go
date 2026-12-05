@@ -12,7 +12,7 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			var remove func() error
-			var present func() bool
+			var present func() (record, snapshot bool)
 			switch kind {
 			case "node":
 				s, err := OpenNodeInventoryStore(dir)
@@ -23,7 +23,7 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 				remove = func() error { return s.RemoveNode("v") }
-				present = func() bool { _, a := s.GetNode("v"); _, b := s.GetNodeSnapshot("v"); return a && b }
+				present = func() (bool, bool) { _, a := s.GetNode("v"); _, b := s.GetNodeSnapshot("v"); return a, b }
 			case "placement":
 				s, err := OpenPlacementIntentStore(dir)
 				if err != nil {
@@ -33,7 +33,7 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 				remove = func() error { return s.DeletePlacement("v") }
-				present = func() bool { _, a := s.GetPlacement("v"); _, b := s.GetPlacementSnapshot("v"); return a && b }
+				present = func() (bool, bool) { _, a := s.GetPlacement("v"); _, b := s.GetPlacementSnapshot("v"); return a, b }
 			case "volume":
 				s, err := OpenFileStore(dir)
 				if err != nil {
@@ -43,7 +43,7 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 				remove = func() error { return s.DeleteVolume("v") }
-				present = func() bool { _, a := s.GetVolume("v"); _, b := s.GetVolumeSnapshot("v"); return a && b }
+				present = func() (bool, bool) { _, a := s.GetVolume("v"); _, b := s.GetVolumeSnapshot("v"); return a, b }
 			}
 			path := filepath.Join(dir, "v.json")
 			backup := path + ".saved"
@@ -60,8 +60,8 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 			if err := remove(); err == nil {
 				t.Fatal("nonempty-directory removal succeeded")
 			}
-			if !present() {
-				t.Fatal("failed removal hid retry record or snapshot")
+			if record, snapshot := present(); !record || !snapshot {
+				t.Fatalf("failed removal hid retry state: record=%v snapshot=%v", record, snapshot)
 			}
 			if err := os.Remove(blocker); err != nil {
 				t.Fatal(err)
@@ -75,8 +75,8 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 			if err := remove(); err != nil {
 				t.Fatalf("later removal retry: %v", err)
 			}
-			if present() {
-				t.Fatal("successful removal left record present")
+			if record, snapshot := present(); record || snapshot {
+				t.Fatalf("successful removal left state: record=%v snapshot=%v", record, snapshot)
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatalf("record file survived successful retry: %v", err)
