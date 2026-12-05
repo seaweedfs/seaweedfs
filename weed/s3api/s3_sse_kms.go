@@ -789,7 +789,7 @@ func ParseSSEKMSCopyHeaders(r *http.Request) (destKeyID string, encryptionContex
 	dstBucket, dstObject := s3_constants.GetBucketAndObject(r)
 	encryptionContext, err = buildRequestEncryptionContext(dstBucket, dstObject, bucketKeyEnabled, r.Header.Get(s3_constants.AmzServerSideEncryptionContext))
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, false, &CopyValidationError{Code: s3err.ErrInvalidRequest, Message: err.Error()}
 	}
 
 	return destKeyID, encryptionContext, bucketKeyEnabled, nil
