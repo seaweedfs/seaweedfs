@@ -803,3 +803,24 @@ func TestMiniPrintedResumeRunsOnASpacedDir(t *testing.T) {
 		t.Fatalf("control: the unquoted line reached the dir too (exit %d)", code)
 	}
 }
+
+// mini started from a systemd service's process tree (a CI runner unit, a
+// terminal server) inherits INVOCATION_ID; blockvolume refuses the lock-dir
+// override under it, so mini's children must start without it.
+func TestMiniChildrenStartWithoutInvocationID(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "0123456789abcdef")
+	dir := t.TempDir()
+	r := &miniRun{cfg: miniConfig{Dir: dir}, out: io.Discard, log: io.Discard}
+	c, err := r.start("env", "/bin/sh", []string{"-c", `echo "id=${INVOCATION_ID-unset}"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-c.done
+	b, err := os.ReadFile(filepath.Join(dir, "env.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(b)); got != "id=unset" {
+		t.Fatalf("mini's child saw %q", got)
+	}
+}
