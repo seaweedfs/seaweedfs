@@ -105,17 +105,19 @@ func (r *iamUserResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	var user getUserResponse
-	attempts := 0
+	var firstErr error
 	err := r.data.withUserLock(plan.Name.ValueString(), func() error {
 		return retryIAMEventuallyConsistent(ctx, 8, func() error {
-			attempts++
 			var innerErr error
 			user, innerErr = r.client.CreateUser(ctx, plan.Name.ValueString(), plan.Path.ValueString())
+			if firstErr == nil {
+				firstErr = innerErr
+			}
 			return innerErr
 		})
 	})
 	if err != nil {
-		if isEntityAlreadyExistsError(err) && attempts == 1 {
+		if isEntityAlreadyExistsError(err) && isEntityAlreadyExistsError(firstErr) {
 			resp.Diagnostics.AddError(
 				"IAM user already exists",
 				fmt.Sprintf("IAM user %q already exists. Import it with `terraform import` to manage it.", plan.Name.ValueString()),
@@ -123,25 +125,17 @@ func (r *iamUserResource) Create(ctx context.Context, req resource.CreateRequest
 			return
 		}
 		if isEntityAlreadyExistsError(err) {
-			readErr := retryIAMEventuallyConsistent(ctx, 6, func() error {
-				var innerErr error
-				user, innerErr = r.client.GetUser(ctx, plan.Name.ValueString())
-				return innerErr
-			})
-			if readErr != nil {
-				resp.Diagnostics.AddError(
-					"Failed to read existing IAM user",
-					readErr.Error(),
-				)
-				return
-			}
-		} else {
 			resp.Diagnostics.AddError(
-				"Failed to create IAM user",
-				err.Error(),
+				"IAM user creation outcome unknown",
+				fmt.Sprintf("CreateUser first failed with %v, and a retry found IAM user %q already present. The failed attempt may have created it, or another client did. Check the user and import it with `terraform import` to manage it.", firstErr, plan.Name.ValueString()),
 			)
 			return
 		}
+		resp.Diagnostics.AddError(
+			"Failed to create IAM user",
+			err.Error(),
+		)
+		return
 	}
 
 	userPath := user.User.Path

@@ -12,13 +12,12 @@ import (
 func TestIAMUserCreateRejectsExistingUser(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		name          string
-		failFirst     bool
-		wantError     bool
-		wantStateName string
+		name        string
+		failFirst   bool
+		wantSummary string
 	}{
-		{name: "collision on first attempt", wantError: true},
-		{name: "retried create that already committed", failFirst: true, wantStateName: "alice"},
+		{name: "collision on first attempt", wantSummary: "IAM user already exists"},
+		{name: "retried create that may have committed", failFirst: true, wantSummary: "IAM user creation outcome unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			creates := 0
@@ -34,8 +33,6 @@ func TestIAMUserCreateRejectsExistingUser(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusConflict)
 					_, _ = w.Write([]byte(`<ErrorResponse><Error><Code>EntityAlreadyExists</Code><Message>exists</Message></Error></ErrorResponse>`))
-				case "GetUser":
-					_, _ = w.Write([]byte(`<GetUserResponse><GetUserResult><User><Path>/</Path><UserName>alice</UserName><UserId>uid-1</UserId><Arn>arn:aws:iam:::user/alice</Arn></User></GetUserResult></GetUserResponse>`))
 				default:
 					t.Errorf("unexpected action %s", r.Form.Get("Action"))
 				}
@@ -47,15 +44,15 @@ func TestIAMUserCreateRejectsExistingUser(t *testing.T) {
 			})
 			resp := resource.CreateResponse{State: state}
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
-			if resp.Diagnostics.HasError() != tc.wantError {
-				t.Fatalf("diagnostics = %v, want error %v", resp.Diagnostics, tc.wantError)
+			if !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != tc.wantSummary {
+				t.Fatalf("diagnostics = %v, want error %q", resp.Diagnostics, tc.wantSummary)
 			}
-			var got iamUserResourceModel
 			if !resp.State.Raw.IsNull() {
+				var got iamUserResourceModel
 				resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
-			}
-			if got.Name.ValueString() != tc.wantStateName {
-				t.Fatalf("state name = %q, want %q", got.Name.ValueString(), tc.wantStateName)
+				if got.Name.ValueString() != "" {
+					t.Fatalf("state adopted user %q", got.Name.ValueString())
+				}
 			}
 		})
 	}
