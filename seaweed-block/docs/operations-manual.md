@@ -117,6 +117,22 @@ systemd and root access.
 
 ## 1. Install the binaries and units
 
+**Plan blockmaster's state storage before starting it.** Keep the holders' local data off both the state
+directory's filesystem and the filesystem holding its ancestors. In practice, put the holders' data on its own
+filesystem, not the root filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`,
+including the authority and lifecycle stores. A different directory on the same filesystem is not enough. A
+dedicated state-directory mount alone does not isolate every startup sync: opening the store also syncs ancestor
+directories up to `/`, including `/var/lib` and `/var` with this layout. Keep write load low on those filesystems
+when restarting too. Under heavy writes, an `fsync` when blockmaster opens its state directory can wait for the
+filesystem journal. In v1.1.2, startup also runs a `syncfs` for each store with changed import records on ext4, XFS,
+btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including the holders'
+data. Starts took from about 20 seconds to over 150 seconds in our tests (one start was not ready after 2 minutes);
+this is not an upper bound. A volume whose lease expires stops serving until blockmaster is back; it is then
+granted again on the same holder, with its data. A forced move during that time can lose writes after the last
+published HEAD (see [forced move](volume-lifecycle.md#after-a-crash)).
+Restart blockmaster at low write load, including when the cluster spec has not changed. See the
+[restart known issue](releases/v1.1.1.md#known-issue-blockmaster-restart-can-stall-on-a-busy-filesystem).
+
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
    for example `v1.1.1`. Download the release tarball and check it:
@@ -240,7 +256,21 @@ with its size and home placement. A volume's record comes from the cluster spec:
    ```
 
 blockmaster reads the cluster spec only when it starts. After editing the spec, run
-`sudo systemctl restart sw-blockmaster`. Serving volumes keep serving across that restart.
+`sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
+follow the state-storage and low-write-load guidance in section 1 before restarting.
+
+blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
+or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
+record and error, ending with `exiting so the supervisor restarts from durable state`,
+and exits with status 1. Termination is armed before logging and occurs within one second even if the log writer or its lock is blocked; a blocked sink may lose that diagnostic. It does not remain alive with a failed store. The shipped
+`sw-blockmaster.service` has `Restart=on-failure` and `RestartSec=5s`; restart reloads
+complete records through the recovery barriers before serving again.
+
+Deletion-reservation and workspace-binding write failures do not exit: the request returns
+the error and blockmaster keeps serving. A deletion reservation whose write outcome is unknown
+keeps a new exclusion in memory. A workspace-binding rename or directory-sync failure leaves
+the binding store uncertain, and every later binding operation fails with `restart required`
+until `sudo systemctl restart sw-blockmaster`.
 
 ## 3. Create and attach a volume
 
@@ -566,7 +596,9 @@ writing the v1.0 format until you finalize. Until then you can go back.
    sw-block cluster format-level --master 127.0.0.1:9180      # format level 0
    ```
 
-   Volumes keep serving.
+   Volumes keep serving only if the restart completes before their leases expire; otherwise they fence.
+   Follow the [state-storage and low-write-load restart guidance](#1-install-the-binaries-and-units), including
+   during upgrades.
 
 4. **Each holder.** Install the new binary once per host, then restart each volume on that host:
 
@@ -766,9 +798,9 @@ says otherwise.
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
-| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying with the same request id settles it, which can take several minutes. | Keep retrying with the same id. |
+| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, do not resume it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)). |
 | `snapshot_has_dependents` (exit 1) | snapshot-delete | A restored volume depends on the snapshot. Not retryable: retrying does not help until that volume is deleted. | Delete the dependent volume first (section 6), then run the same command with the same request id; or keep the snapshot. |
-| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | Keep retrying with the same id; it settles after that pass. |
+| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | Keep retrying with the same id; it settles after that pass. If it does not settle after a cleaning pass, see the snapshot delete known issue in the [v1.1.1 notes](releases/v1.1.1.md). |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
@@ -784,7 +816,9 @@ says otherwise.
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
-  request id until it answers. The answer settles what happened. This can take several minutes.
+  request id until it answers. The answer settles what happened. This can take several minutes. Do not repeat an
+  interrupted `snapshot-delete` by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot
+  delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)).
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds

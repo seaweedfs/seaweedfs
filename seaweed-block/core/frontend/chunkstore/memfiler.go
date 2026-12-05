@@ -63,6 +63,23 @@ func (m *MemFiler) UpdateEntry(_ context.Context, dir string, e *filerpb.Entry, 
 	return nil
 }
 
+// UpdateEntryIfChunks is UpdateEntry that also requires the stored chunk
+// fids to equal fids as a multiset, as the filer's IF_CHUNKS_EQUAL does.
+func (m *MemFiler) UpdateEntryIfChunks(_ context.Context, dir string, e *filerpb.Entry, expected map[string][]byte, fids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := path.Join(dir, e.GetName())
+	cur, ok := m.e[p]
+	if !ok {
+		return ErrNotFound
+	}
+	if !extendedMatch(cur, expected) || !fidsEqual(entryFids(cur), fids) {
+		return ErrPrecondition
+	}
+	m.e[p] = proto.Clone(e).(*filerpb.Entry)
+	return nil
+}
+
 func (m *MemFiler) ListEntries(_ context.Context, dir, prefix, startAfter string, limit uint32) ([]*filerpb.Entry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

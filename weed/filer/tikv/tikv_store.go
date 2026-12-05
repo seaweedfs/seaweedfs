@@ -181,8 +181,10 @@ func (store *TikvStore) deleteExpiredEntry(ctx context.Context, path util.FullPa
 	})
 }
 
+// isLogicallyExpired applies the filer's own rule, since a listing removes what it finds expired.
 func isLogicallyExpired(entry *filer.Entry) bool {
-	return entry.TtlSec > 0 && entry.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // ~ Entry APIs

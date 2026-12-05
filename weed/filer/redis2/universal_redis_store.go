@@ -369,8 +369,10 @@ func (store *UniversalRedis2Store) existsOnMaster(ctx context.Context, key strin
 	return runScript(ctx, store.Client, existsScript, existsScriptSHA1, []string{key}).Int64()
 }
 
+// isLogicallyExpired applies the filer's own rule, since a listing removes what it finds expired.
 func isLogicallyExpired(entry *filer.Entry) bool {
-	return entry.TtlSec > 0 && entry.Attr.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // deletes the value only when it still holds exactly the bytes the expiry decision was made on;

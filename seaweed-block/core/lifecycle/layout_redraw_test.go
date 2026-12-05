@@ -61,8 +61,15 @@ func TestRedrawPendingLayoutID(t *testing.T) {
 		t.Fatal(e)
 	}
 	fail = false
+	if _, e := s.CreateVolume(spec); !errors.Is(e, ErrLifecycleRecoveryRequired) {
+		t.Fatalf("retry before recovery: %v", e)
+	}
+	s, e = OpenFileStore(s.dir)
+	if e != nil {
+		t.Fatal(e)
+	}
 	// Exercise the public retry path, including metadata enrichment. It
-	// must settle disk B before a metadata put could overwrite it with A.
+	// must preserve recovered disk B before a metadata put could overwrite it with A.
 	retry := spec
 	retry.PVCName, retry.PVName = "claim", "pv"
 	public, retryErr := s.CreateVolume(retry)

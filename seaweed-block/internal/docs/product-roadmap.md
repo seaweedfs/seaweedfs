@@ -1164,11 +1164,11 @@ Approximate engineering effort if scope remains tight:
   baseline and corrects stale audit wording: ANA log/Identify/provider and CSI
   single-path NVMe stage/unstage are present. Phase 100 closed the Kubernetes
   CSI NVMe multipath attach follow-up for the supported lab path.
-- Operation milestone release readiness is active and blocked only on matching
-  published images. Run `scripts/run-operation-milestone-release-readiness.ps1`
-  plus the published-image Day-1 smoke before marking the operation milestone
-  released. Development has moved ahead in parallel; this does not mark the
-  operation milestone released.
+- Operation milestone release readiness is blocked only on matching published
+  images. Its readiness script ran against the project lab and is kept outside
+  this repository with the lab scenarios; run it and the published-image Day-1
+  smoke there before marking the operation milestone released. Development has
+  moved ahead in parallel; this does not mark the operation milestone released.
 - Phase 100 Kubernetes CSI NVMe Multipath Attach is closed. It implements and
   gates the path from dynamic PVC `protocol=nvme` and `replicationFactor=2` to
   master NVMe frontend grouping, CSI `nvmeAddrs` publish context, NodeStage

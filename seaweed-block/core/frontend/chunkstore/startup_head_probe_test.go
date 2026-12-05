@@ -23,8 +23,13 @@ type conditionalProbeServer struct {
 	configFiler
 	store   *fakeFiler
 	mode    string
-	updates int
-	creates []*filerpb.CreateEntryRequest
+	updates int // updates without a write condition: the wrong-generation exchange
+	// chunkProbes counts updates carrying a write condition: the chunk
+	// condition probe. Only mode conditional-chunk-filer enforces it; the
+	// other modes drop it, as a filer that predates it does.
+	chunkProbes          int
+	headReadsAfterUpdate int
+	creates              []*filerpb.CreateEntryRequest
 }
 
 func (f *conditionalProbeServer) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
@@ -38,9 +43,42 @@ func (f *conditionalProbeServer) CreateEntry(ctx context.Context, r *filerpb.Cre
 }
 func (f *conditionalProbeServer) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequest) (*filerpb.UpdateEntryResponse, error) {
 	f.mu.Lock()
-	f.updates++
+	if r.GetCondition() != nil {
+		f.chunkProbes++
+	} else {
+		f.updates++
+	}
 	mode := f.mode
 	f.mu.Unlock()
+	if r.GetCondition() != nil {
+		// The HEAD gate passed; only the chunk condition probe fails here.
+		switch mode {
+		case "chunk-probe-unavailable":
+			return nil, status.Error(codes.Unavailable, "lost answer")
+		case "chunk-probe-deadline":
+			return nil, status.Error(codes.DeadlineExceeded, "no answer in time")
+		case "chunk-probe-internal":
+			return nil, status.Error(codes.Internal, "filer error")
+		case "chunk-probe-not-found":
+			return nil, status.Error(codes.NotFound, "update target absent")
+		}
+	}
+	if mode == "conditional-chunk-filer" && r.GetCondition() != nil {
+		var fids []string
+		for _, c := range r.GetCondition().GetClauses() {
+			if c.GetKind() != filerpb.WriteCondition_IF_CHUNKS_EQUAL {
+				return nil, status.Error(codes.InvalidArgument, "unexpected clause")
+			}
+			fids = append(fids, c.GetFids()...)
+		}
+		if err := f.store.UpdateEntryIfChunks(ctx, r.Directory, r.Entry, r.ExpectedExtended, fids); err != nil {
+			if errors.Is(err, ErrPrecondition) {
+				return nil, status.Error(codes.FailedPrecondition, err.Error())
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &filerpb.UpdateEntryResponse{}, nil
+	}
 	if mode == "not-found" {
 		return nil, status.Error(codes.NotFound, "update target absent")
 	}
@@ -64,6 +102,17 @@ func (f *conditionalProbeServer) UpdateEntry(ctx context.Context, r *filerpb.Upd
 	return &filerpb.UpdateEntryResponse{}, nil
 }
 func (f *conditionalProbeServer) LookupDirectoryEntry(ctx context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	if r.Name == layout.HeadName && f.updates > 0 {
+		f.headReadsAfterUpdate++
+	}
+	failProbeRead := f.mode == "chunk-probe-lookup-error" && f.headReadsAfterUpdate == 2
+	f.mu.Unlock()
+	// After the wrong-generation exchange the gate confirms HEAD (first read);
+	// the second read is the chunk condition probe's.
+	if failProbeRead {
+		return nil, status.Error(codes.Unavailable, "lookup lost")
+	}
 	e, err := f.store.LookupEntry(ctx, r.Directory, r.Name)
 	if err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
@@ -95,7 +144,9 @@ func (f *conditionalProbeServer) DeleteEntry(ctx context.Context, r *filerpb.Del
 	return &filerpb.DeleteEntryResponse{}, nil
 }
 func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
-	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "not-found", "conditional-filer", "cleanup-head-error", "cleanup-dir-error"} {
+	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "not-found", "conditional-filer", "conditional-chunk-filer", "cleanup-head-error", "cleanup-dir-error",
+		// The HEAD gate passes; the chunk condition probe gets no definite refusal.
+		"chunk-probe-unavailable", "chunk-probe-deadline", "chunk-probe-internal", "chunk-probe-not-found", "chunk-probe-lookup-error"} {
 		t.Run(mode, func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := log.Writer()
@@ -120,7 +171,8 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 			if client != nil {
 				defer client.Close()
 			}
-			if mode != "conditional-filer" && !strings.HasPrefix(mode, "cleanup-") {
+			admitted := mode == "conditional-filer" || mode == "conditional-chunk-filer" || strings.HasPrefix(mode, "cleanup-") || strings.HasPrefix(mode, "chunk-probe-")
+			if !admitted {
 				if !errors.Is(err, ErrConditionalHead) || cat != nil || !strings.Contains(err.Error(), "conditional HEAD") {
 					t.Fatalf("broken conditional startup: cat=%v err=%v", cat, err)
 				}
@@ -131,9 +183,36 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 				t.Fatalf("cleanup warning missing: %s", logs.String())
 			}
 			f.mu.Lock()
-			updates := f.updates
+			updates, chunkProbes := f.updates, f.chunkProbes
 			creates := append([]*filerpb.CreateEntryRequest(nil), f.creates...)
 			f.mu.Unlock()
+			// An admitted startup sends one chunk condition probe, over the
+			// real client, and keeps the guard on only if the filer refused it.
+			wantProbes, wantGuard := 0, ""
+			if admitted {
+				wantProbes, wantGuard = 1, MetadataGuardReread
+				if mode == "chunk-probe-lookup-error" {
+					wantProbes = 0 // the probe could not read HEAD, so it sent nothing
+				}
+				if mode == "conditional-chunk-filer" {
+					wantGuard = MetadataGuardChunks
+				}
+			}
+			if chunkProbes != wantProbes {
+				t.Fatalf("chunk condition probes=%d want %d", chunkProbes, wantProbes)
+			}
+			if admitted && cat.MetadataGuard() != wantGuard {
+				t.Fatalf("metadata guard %q want %q", cat.MetadataGuard(), wantGuard)
+			}
+			if admitted && !strings.Contains(logs.String(), "metadata change guard: "+wantGuard) {
+				t.Fatalf("the startup log does not name the guard %q: %s", wantGuard, logs.String())
+			}
+			if admitted {
+				st, err := cat.Store(VolumeRef{Name: "v1", ID: layout.VolumeID{1}})
+				if err != nil || st.ChunkGuard() != (wantGuard == MetadataGuardChunks) {
+					t.Fatalf("a store the catalog opens has chunk guard %v (%v), want %v", st.ChunkGuard(), err, wantGuard == MetadataGuardChunks)
+				}
+			}
 			// This mint is a disposable HEAD label, not an alternate volume
 			// creator. No VOLUME, lifecycle identity or real volume root is used.
 			if len(creates) != 1 {

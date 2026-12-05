@@ -104,11 +104,15 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	// For deferred creates, bypass AcquireHandle (which calls maybeReadEntry
 	// and would fail since the entry is not yet on the filer or in the meta cache).
 	// We already have the entry from createRegularFile, so create the handle directly.
+	// A deferred create is dirty, so its filer create happens on Flush even if
+	// the file is closed without any writes; an eager create has already
+	// persisted the entry, so its handle starts clean. A new handle is in that
+	// state before anything can find it.
 	var fileHandle *FileHandle
 	var openFh FileHandleId
 	var existed, draining bool
 	for {
-		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireFileHandle(wfs, inode, newEntry, 0, 0, in.Flags&syscall.O_APPEND != 0)
+		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireCreatedFileHandle(wfs, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0)
 		if !draining {
 			break
 		}
@@ -118,24 +122,19 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 			return fuse.EINTR
 		}
 	}
+	createHandleVisible(fileHandle)
 	if existed {
 		// A create is authoritative for the entry it just made, so it takes
 		// effect even on a handle that outlived a previous incarnation.
+		// Installed under the handle's lock, as events install theirs.
+		fhActiveLock := wfs.fhLockTable.AcquireLock("Create", fileHandle.fh, util.ExclusiveLock)
 		fileHandle.SetEntry(newEntry)
+		fileHandle.installCreated(newEntry, deferCreate)
+		wfs.fhLockTable.ReleaseLock(fileHandle.fh, fhActiveLock)
 	}
 	fileHandle.RememberPath(entryFullPath)
 	if !existed {
 		wfs.exportedHandles.AcquireHandle(inode, entryFullPath)
-	}
-	// Mark dirty so the deferred filer create happens on Flush, even if the
-	// file is closed without any writes. An eager create has already
-	// persisted the entry, so its handle starts clean.
-	fileHandle.dirtyMetadata = deferCreate
-	if deferCreate {
-		// This is a local placeholder, not an acknowledged filer base.
-		fileHandle.baseEntry.Store(nil)
-	} else {
-		fileHandle.setAuthoritativeBase(proto.Clone(newEntry).(*filer_pb.Entry))
 	}
 
 	// Create bypasses AcquireHandle, so attach the lock acquired above.
@@ -154,6 +153,10 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 	return fuse.OK
 }
+
+// createHandleVisible runs as soon as Create's handle can be found by other
+// threads. A hook for tests.
+var createHandleVisible = func(fh *FileHandle) {}
 
 // openExistingForCreate answers a create whose name already exists: an
 // exclusive create fails, any other opens the entry, truncating it if asked.

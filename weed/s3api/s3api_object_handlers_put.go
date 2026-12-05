@@ -2065,7 +2065,8 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		// its retries: load the client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
 	default:
-		return s3err.ErrInternalError
+		// A part copy's source can fail to decrypt mid-stream.
+		return MapKMSErrorToS3Error(err)
 	}
 }
 

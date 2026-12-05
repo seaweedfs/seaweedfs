@@ -100,6 +100,9 @@ type waitingDeleteFiler struct {
 }
 
 func (f *waitingDeleteFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	if inStartupProbe(dir, name) {
+		return f.memChunkStore.DeleteEntry(ctx, dir, name, expected)
+	}
 	f.calls++
 	if f.calls == 1 {
 		timer := time.NewTimer(f.bound / 2)
@@ -166,6 +169,9 @@ func TestVolumeDeleteRefreshesAnExpiredSweepAndWaitsFromLastRemoval(t *testing.T
 type blockedDeleteFiler struct{ *memChunkStore }
 
 func (f *blockedDeleteFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	if inStartupProbe(dir, name) {
+		return f.memChunkStore.DeleteEntry(ctx, dir, name, expected)
+	}
 	<-ctx.Done()
 	return ctx.Err()
 }

@@ -202,12 +202,10 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 			}
 			break
 		} else {
-			if entry.TtlSec > 0 {
-				if entry.Attr.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now()) {
-					store.Client.Del(ctx, string(path)).Result()
-					store.Client.SRem(ctx, dirListKey, fileName).Result()
-					continue
-				}
+			if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
+				store.Client.Del(ctx, string(path)).Result()
+				store.Client.SRem(ctx, dirListKey, fileName).Result()
+				continue
 			}
 
 			count++

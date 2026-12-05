@@ -253,3 +253,45 @@ func TestNoRefreshWithoutAnExpiringToken(t *testing.T) {
 		})
 	}
 }
+
+func TestServerErrorIsAnInternalFailure(t *testing.T) {
+	t.Setenv("VAULT_MAX_RETRIES", "0")
+	for _, tc := range []struct {
+		status int
+		errors string
+		want   string
+	}{
+		{http.StatusInternalServerError, "local node not active but active cluster node not found", seaweedkms.ErrCodeKMSInternalFailure},
+		{http.StatusServiceUnavailable, "service temporarily unavailable", seaweedkms.ErrCodeKMSInternalFailure},
+		{http.StatusBadRequest, "encryption key not found", seaweedkms.ErrCodeNotFoundException},
+		{http.StatusForbidden, "permission denied", seaweedkms.ErrCodeAccessDenied},
+	} {
+		t.Run(tc.errors, func(t *testing.T) {
+			t.Setenv("VAULT_AGENT_ADDR", "")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string][]string{"errors": {tc.errors}})
+			}))
+			t.Cleanup(server.Close)
+			provider, err := NewOpenBaoKMSProvider(mapConfig{"address": server.URL, "token": "t"})
+			if err != nil {
+				t.Fatalf("NewOpenBaoKMSProvider: %v", err)
+			}
+			t.Cleanup(func() { provider.Close() })
+
+			_, err = provider.GenerateDataKey(context.Background(), &seaweedkms.GenerateDataKeyRequest{
+				KeyID:   "test-key",
+				KeySpec: seaweedkms.KeySpecAES256,
+			})
+			kmsErr, ok := err.(*seaweedkms.KMSError)
+			if !ok {
+				t.Fatalf("got %T %v, want a KMSError", err, err)
+			}
+			if kmsErr.Code != tc.want {
+				t.Errorf("got %s, want %s", kmsErr.Code, tc.want)
+			}
+		})
+	}
+}
