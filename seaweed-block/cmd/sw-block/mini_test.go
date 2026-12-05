@@ -853,6 +853,9 @@ func TestMiniPrintedResumeRunsOnASpacedDir(t *testing.T) {
 // terminal server) inherits INVOCATION_ID; blockvolume refuses the lock-dir
 // override under it, so mini's children must start without it.
 func TestMiniChildrenStartWithoutInvocationID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix child environment and signals")
+	}
 	t.Setenv("INVOCATION_ID", "0123456789abcdef")
 	dir := t.TempDir()
 	r := &miniRun{cfg: miniConfig{Dir: dir}, out: io.Discard, log: io.Discard}
@@ -860,7 +863,35 @@ func TestMiniChildrenStartWithoutInvocationID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-c.done
+	joined := false
+	stop := func() {
+		if joined {
+			return
+		}
+		_ = c.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-c.done:
+			joined = true
+			return
+		case <-time.After(2 * time.Second):
+		}
+		_ = c.cmd.Process.Kill()
+		select {
+		case <-c.done:
+			joined = true
+		case <-time.After(2 * time.Second):
+			fmt.Fprintln(os.Stderr, "mini child did not join; stopping tests before directory cleanup")
+			os.Exit(86)
+		}
+	}
+	t.Cleanup(stop)
+	select {
+	case <-c.done:
+		joined = true
+	case <-time.After(2 * time.Second):
+		stop()
+		t.Fatal("mini environment child did not finish")
+	}
 	b, err := os.ReadFile(filepath.Join(dir, "env.log"))
 	if err != nil {
 		t.Fatal(err)
