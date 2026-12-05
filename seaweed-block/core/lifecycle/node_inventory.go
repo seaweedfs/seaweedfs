@@ -154,8 +154,8 @@ func (s *NodeInventoryStore) HoldWritesForTest() (release func()) {
 
 // RegisterNode records the latest observed inventory for a server.
 // Changed registration replaces observation fields, but still does not
-// publish authority or readiness. An unchanged declaration retains SeenAt
-// (INV-NODE-REGISTRATION-FRESHNESS-001); only a heartbeat adds fresh evidence.
+// publish authority or readiness. A declaration without SeenAt retains the
+// stored one (INV-NODE-REGISTRATION-FRESHNESS-001); only a heartbeat adds fresh evidence.
 func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistration, error) {
 	if err := validateNodeRegistration(reg); err != nil {
 		return NodeRegistration{}, err
@@ -419,6 +419,10 @@ func (s *NodeInventoryStore) registrationLocked(reg NodeRegistration) (NodeRegis
 			// Declarative replay is not a new observation. Heartbeats supply
 			// freshness independently of this durable registration.
 			return copyNodeRegistration(old), false
+		}
+		if reg.SeenAt.IsZero() {
+			// A changed declaration is not an observation either.
+			reg.SeenAt = old.SeenAt
 		}
 	}
 	if reg.SeenAt.IsZero() {
