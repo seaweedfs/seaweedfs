@@ -12,6 +12,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# The scenarios put artifact_root into shell commands unquoted.
+if ($NodeArtifactRoot -match '\s') {
+    throw "NodeArtifactRoot must not contain whitespace: $NodeArtifactRoot"
+}
+
 if ([string]::IsNullOrWhiteSpace($RunId)) {
     $RunId = "protocol-release-gate-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 }

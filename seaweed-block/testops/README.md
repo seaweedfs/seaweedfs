@@ -27,7 +27,7 @@ block, where they are empty, so set every one on the command line:
 | `node_host` | address of the test node |
 | `node_user` | ssh user on the test node |
 | `ssh_key` | private key for `node_user`, on the controller |
-| `artifact_root` | shared directory for run artifacts, as the test node sees it |
+| `artifact_root` | shared directory for run artifacts, as the test node sees it; no whitespace, since commands use it unquoted |
 | `import_nodes` | extra k3s nodes for the image import (the two NVMe/TCP status chains) |
 | `node_ssh_key` | key path on the test node for the image import (the node-loss chain) |
 
