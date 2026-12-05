@@ -170,3 +170,21 @@ func TestDecodeIAMDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateOIDCProviderSettings(t *testing.T) {
+	valid := []string{"abc"}
+	if err := validateOIDCProviderSettings("https://issuer.example", valid, valid); err != nil {
+		t.Fatalf("valid settings rejected: %v", err)
+	}
+	for name, err := range map[string]error{
+		"empty thumbprint":  validateOIDCProviderSettings("https://issuer.example", valid, []string{"", "abc"}),
+		"empty client id":   validateOIDCProviderSettings("https://issuer.example", []string{"", "abc"}, valid),
+		"no thumbprints":    validateOIDCProviderSettings("https://issuer.example", valid, nil),
+		"padded url":        validateOIDCProviderSettings(" https://issuer.example", valid, valid),
+		"padded thumbprint": validateOIDCProviderSettings("https://issuer.example", valid, []string{"abc "}),
+	} {
+		if err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

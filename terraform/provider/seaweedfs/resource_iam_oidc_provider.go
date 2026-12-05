@@ -94,8 +94,8 @@ func (r *iamOIDCProviderResource) Create(ctx context.Context, req resource.Creat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if len(thumbprints) == 0 {
-		resp.Diagnostics.AddError("Invalid OIDC thumbprints", "At least one TLS certificate thumbprint must be configured.")
+	if err := validateOIDCProviderSettings(plan.URL.ValueString(), clientIDs, thumbprints); err != nil {
+		resp.Diagnostics.AddError("Invalid OIDC provider settings", err.Error())
 		return
 	}
 	sort.Strings(clientIDs)
@@ -172,8 +172,8 @@ func (r *iamOIDCProviderResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if len(desiredThumbprints) == 0 {
-		resp.Diagnostics.AddError("Invalid OIDC thumbprints", "At least one TLS certificate thumbprint must be configured.")
+	if err := validateOIDCProviderSettings(plan.URL.ValueString(), desiredClientIDs, desiredThumbprints); err != nil {
+		resp.Diagnostics.AddError("Invalid OIDC provider settings", err.Error())
 		return
 	}
 	sort.Strings(desiredClientIDs)
@@ -280,6 +280,26 @@ func (r *iamOIDCProviderResource) ImportState(ctx context.Context, req resource.
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), arn)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("arn"), arn)...)
+}
+
+func validateOIDCProviderSettings(url string, clientIDs, thumbprints []string) error {
+	if strings.TrimSpace(url) != url {
+		return fmt.Errorf("url must not have leading or trailing whitespace")
+	}
+	if len(thumbprints) == 0 {
+		return fmt.Errorf("at least one TLS certificate thumbprint must be configured")
+	}
+	for _, list := range []struct {
+		name   string
+		values []string
+	}{{"client_ids", clientIDs}, {"thumbprints", thumbprints}} {
+		for _, value := range list.values {
+			if value == "" || strings.TrimSpace(value) != value {
+				return fmt.Errorf("%s entries must be non-empty and have no leading or trailing whitespace, got %q", list.name, value)
+			}
+		}
+	}
+	return nil
 }
 
 func sameStringSet(left, right []string) bool {
