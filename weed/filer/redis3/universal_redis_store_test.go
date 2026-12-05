@@ -356,8 +356,8 @@ func TestUpdateEntryOfAnExpiredValueListsItAgain(t *testing.T) {
 	}
 }
 
-// An update that writes an expired value again and then fails to list the name
-// takes the value back, so that its retry lists the name.
+// An update that finds the value expired lists the name before it writes the
+// value back. Failing to list it leaves the value missing, so a retry lists it.
 func TestUpdateEntryFailingToListTheNameRetries(t *testing.T) {
 	store, dir := newTestStore(t)
 	ctx := context.Background()
@@ -375,16 +375,17 @@ func TestUpdateEntryFailingToListTheNameRetries(t *testing.T) {
 		FullPath: path,
 		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 7200},
 	}
-	// the list lock is taken with SET NX
+	// let the update's SET XX through, then fail the SET NX that takes the list lock
 	failing := &failingCommands{name: "set"}
 	store.Client.AddHook(failing)
+	failing.skip.Store(1)
 	failing.left.Store(1 << 20)
 	if err := store.UpdateEntry(ctx, update); err == nil {
 		t.Fatalf("UpdateEntry succeeded although the list lock failed")
 	}
 	failing.left.Store(0)
 	if n, err := store.Client.Exists(ctx, store.getKey(string(path))).Result(); err != nil || n != 0 {
-		t.Fatalf("value exists = %d, %v; want it taken back", n, err)
+		t.Fatalf("value exists = %d, %v; want it left missing", n, err)
 	}
 
 	if err := store.UpdateEntry(ctx, update); err != nil {

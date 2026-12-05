@@ -10,7 +10,10 @@ import (
 
 const maxNameBatchSizeLimit = 1000000
 
-func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string) error {
+// insertChild adds name to the list at key. A non-nil write runs under the
+// list's lock once the name is listed, so no removeChild of the name runs
+// between the two.
+func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key string, name string, write func() error) error {
 
 	// lock and unlock
 	mutex := redisStore.redsync.NewMutex(key + "lock")
@@ -36,14 +39,15 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 		return err
 	}
 
-	if !nameList.HasChanges() {
-		return nil
+	if nameList.HasChanges() {
+		if err := client.Set(ctx, key, nameList.ToBytes(), 0).Err(); err != nil {
+			return err
+		}
 	}
 
-	if err := client.Set(ctx, key, nameList.ToBytes(), 0).Err(); err != nil {
-		return err
+	if write != nil {
+		return write()
 	}
-
 	return nil
 }
 
