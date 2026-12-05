@@ -2,10 +2,12 @@
 set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-CHART=${SEAWEEDFS_CHART:-/home/lcosta/work/k8s/seaweedfs/charts/seaweedfs-4.51.0.tgz}
+CHART=${SEAWEEDFS_CHART:-$ROOT/../../k8s/charts/seaweedfs}
 NAMESPACE=${SEAWEEDFS_NAMESPACE:-seaweedfs}
 RELEASE=${SEAWEEDFS_RELEASE:-seaweedfs}
 PROFILE=${MINIKUBE_PROFILE:-seaweedfs-podman-smoke}
+LOCAL_PORT=${SEAWEEDFS_LOCAL_PORT:-8333}
+ENDPOINT="http://127.0.0.1:$LOCAL_PORT"
 
 for tool in minikube kubectl helm tofu curl python3; do
   command -v "$tool" >/dev/null || {
@@ -13,6 +15,12 @@ for tool in minikube kubectl helm tofu curl python3; do
     exit 1
   }
 done
+
+if [ ! -e "$CHART" ]; then
+  echo "SeaweedFS chart not found: $CHART (set SEAWEEDFS_CHART)" >&2
+  exit 1
+fi
+helm show chart "$CHART" >/dev/null
 
 MINIKUBE_ROOTLESS=true minikube -p "$PROFILE" status >/dev/null 2>&1 || {
   echo "Minikube profile $PROFILE is unavailable. Start it with the host-compatible driver." >&2
@@ -57,7 +65,7 @@ helm upgrade --install "$RELEASE" "$CHART" \
 kubectl -n "$NAMESPACE" rollout status deployment/"$RELEASE"-all-in-one --timeout=5m
 
 PORT_FORWARD_LOG=$(mktemp)
-kubectl -n "$NAMESPACE" port-forward service/"$RELEASE"-all-in-one 8333:8333 >"$PORT_FORWARD_LOG" 2>&1 &
+kubectl -n "$NAMESPACE" port-forward --address 127.0.0.1 service/"$RELEASE"-all-in-one "$LOCAL_PORT":8333 >"$PORT_FORWARD_LOG" 2>&1 &
 PF_PID=$!
 cleanup() {
   kill "$PF_PID" 2>/dev/null || true
@@ -72,19 +80,26 @@ trap 'exit 143' TERM
 
 attempt=1
 while [ "$attempt" -le 30 ]; do
-  if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:8333/ 2>/dev/null; then
+  if ! kill -0 "$PF_PID" 2>/dev/null; then
+    echo "kubectl port-forward exited:" >&2
+    cat "$PORT_FORWARD_LOG" >&2
+    exit 1
+  fi
+  if grep -q "Forwarding from 127.0.0.1:$LOCAL_PORT" "$PORT_FORWARD_LOG" &&
+    curl -sS --max-time 1 -o /dev/null "$ENDPOINT/" 2>/dev/null; then
     break
   fi
   attempt=$((attempt + 1))
   sleep 1
 done
 if [ "$attempt" -gt 30 ]; then
-  echo "SeaweedFS S3 gateway did not become ready on 127.0.0.1:8333" >&2
+  echo "SeaweedFS S3 gateway did not become ready on $ENDPOINT" >&2
+  cat "$PORT_FORWARD_LOG" >&2
   exit 1
 fi
 
 mkdir -p "$ROOT/bin"
-go build -o "$ROOT/bin/terraform-provider-seaweedfs" "$ROOT/main.go"
+(cd "$ROOT" && go build -o bin/terraform-provider-seaweedfs .)
 
 TMP_CONFIG=$(mktemp)
 cat >"$TMP_CONFIG" <<EOF
@@ -101,10 +116,10 @@ export TF_IN_AUTOMATION=1
 cd "$ROOT/examples/full"
 tofu validate
 tofu apply -input=false -auto-approve \
-  -var="seaweedfs_endpoint=http://127.0.0.1:8333" \
+  -var="seaweedfs_endpoint=$ENDPOINT" \
   -var="admin_access_key=terraform-admin" \
   -var="admin_secret_key=terraform-admin-secret-key-000000000001"
 tofu plan -input=false -detailed-exitcode \
-  -var="seaweedfs_endpoint=http://127.0.0.1:8333" \
+  -var="seaweedfs_endpoint=$ENDPOINT" \
   -var="admin_access_key=terraform-admin" \
   -var="admin_secret_key=terraform-admin-secret-key-000000000001"

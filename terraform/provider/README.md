@@ -50,7 +50,7 @@ and configuration you intend to use before relying on IAM resources.
 
 ```bash
 cd terraform/provider
-go build -o terraform-provider-seaweedfs
+go build -o bin/terraform-provider-seaweedfs .
 ```
 
 ## Generate Docs
@@ -68,7 +68,7 @@ Create `~/.terraformrc`:
 ```hcl
 provider_installation {
   dev_overrides {
-    "seaweedfs/seaweedfs" = "/absolute/path/to/terraform-provider-seaweedfs"
+    "seaweedfs/seaweedfs" = "/absolute/path/to/seaweedfs/terraform/provider/bin"
   }
   direct {}
 }
@@ -124,8 +124,10 @@ tofu fmt -check -recursive
 ./scripts/minikube-smoke.sh
 ```
 
-The script requires the existing `seaweedfs-kvm-smoke` Minikube profile (or a
-profile selected with `MINIKUBE_PROFILE`). It creates the namespace and Helm
+The script requires a running Minikube profile, `seaweedfs-podman-smoke` by
+default (set `MINIKUBE_PROFILE` to use another). It installs the chart from
+`k8s/charts/seaweedfs` unless `SEAWEEDFS_CHART` points elsewhere, and forwards
+the S3 port to `127.0.0.1:${SEAWEEDFS_LOCAL_PORT:-8333}`. It creates the namespace and Helm
 resources if needed, but does not delete the cluster, release, or Terraform
 resources. It applies the example automatically; use only a disposable test
 cluster and review the local example state before any manual cleanup.
