@@ -206,6 +206,9 @@ func (r *s3TablePolicyResource) modelFromData(ctx context.Context, data s3TableP
 	if r.ops.table {
 		diags.Append(data.GetAttribute(ctx, path.Root("namespace"), &model.Namespace)...)
 		diags.Append(data.GetAttribute(ctx, path.Root("name"), &model.Name)...)
+		if !diags.HasError() && (model.Namespace.ValueString() == "" || model.Name.ValueString() == "") {
+			diags.AddError("Invalid S3 table policy target", "namespace and name must be non-empty for a table policy.")
+		}
 	}
 	return model, diags
 }

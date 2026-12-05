@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestS3TableMaintenanceClientRequests(t *testing.T) {
@@ -215,5 +217,28 @@ func TestS3TableSetStateKeepsConfiguredMetadataFormatting(t *testing.T) {
 	}, &diagnostics)
 	if state.Metadata.ValueString() != `{"iceberg":{"schema":{"fields":[{"id":1}]}}}` {
 		t.Fatalf("metadata = %q, want the changed remote document", state.Metadata.ValueString())
+	}
+}
+
+func TestS3TablePolicyRejectsEmptyNamespace(t *testing.T) {
+	ctx := context.Background()
+	puts := 0
+	client := testIAMClient(t, func(http.ResponseWriter, *http.Request) {
+		puts++
+	})
+	r := &s3TablePolicyResource{client: client, data: &providerData{}, ops: s3TablePolicyOperations{suffix: "table_policy", table: true}}
+	plan, state := testResourcePlan(ctx, r, map[string]tftypes.Value{
+		"table_bucket_arn": tftypes.NewValue(tftypes.String, "arn:aws:s3tables:us-east-1:000000000000:bucket/tb"),
+		"namespace":        tftypes.NewValue(tftypes.String, ""),
+		"name":             tftypes.NewValue(tftypes.String, "t1"),
+		"policy":           tftypes.NewValue(tftypes.String, `{"Version":"2012-10-17","Statement":[]}`),
+	})
+	resp := resource.CreateResponse{State: state}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an empty namespace to be rejected")
+	}
+	if puts != 0 {
+		t.Fatalf("sent %d requests, want none", puts)
 	}
 }
