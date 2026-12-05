@@ -326,6 +326,21 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   answer in `Chunk.Stats.LastCutFailure`, and the holder logs one `cuts failing` WARN. A full store behind a follower
   master, or a master with volume growth disabled, still answers `remote_unavailable`. v1.0.1 answers a full store as
   `remote_unavailable` in every case. Alert on SeaweedFS capacity rather than waiting for this.
+- **SeaweedFS vacuum:** keep the SeaweedFS master's automatic vacuum on, or run an equivalent managed compaction
+  schedule. A snapshot delete and the holder's cleaning delete the unreachable chunks, but their disk space returns
+  only as the vacuum compacts each SeaweedFS volume file. Until then the deleted data stays on disk.
+  - Reserve free space and I/O for compaction, and room for garbage that is not yet compacted between passes.
+    Budget for the data that the current image, every retained snapshot, restore targets and staging still use,
+    plus that garbage. The snapshot count alone does not bound it.
+  - Monitor the volume servers' deleted bytes and completed vacuum commits during sustained snapshot churn. Keep the
+    write and delete rate below the reclaim rate you measure; if the garbage backlog keeps growing, lower the load
+    before the disk fills.
+  - The vacuum interval is not a reclaim deadline. weed's defaults are `-garbageThreshold=0.3` (a volume is compacted
+    once 30% of it is garbage), a pause of `-vacuumIntervalSeconds=840` plus up to 120 s of jitter *after* each sweep
+    over all volumes completes, and one volume compacted per volume server at a time
+    (`-maxParallelVacuumPerServer=1`; `master.vacuum.max_parallel_per_server` in `master.toml` overrides it). These
+    are weed's defaults, not measured bounds: a sweep over many volumes can take much longer than the interval. Do
+    not raise the parallelism on a nearly full store without measuring it first.
 
 Each volume process reports its own heartbeat slot (server, volume and replica).
 The master orders each slot against that slot's previous report. In version 1.0,
@@ -466,14 +481,14 @@ so such a rerun did not finish either.
 
 ## Replicated volumes (preview)
 
-Replicated volumes (`replication_factor` above 1) are a preview in v1.0. In the acknowledging modes (`sync-quorum`,
+Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
 `sync-all`) they keep acknowledged data. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, and only the operator's forced failover
 (`sw-block ops failover`) moves it, which may lose the writes acknowledged last.
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
-- **No snapshots, restore, moves or object-store copy.** v1.0 has two designs: the single-replica volume with the
+- **No snapshots, restore, moves or object-store copy.** v1.x has two designs: the single-replica volume with the
   object store (`--durable-impl walstore-chunk`: snapshots, restore, moves) and replicated volumes on local stores
   without any of those. `walstore-chunk` refuses replication at start
   (`--durable-impl=walstore-chunk is single-replica: --replication-ack="sync-quorum" needs replica peers (...)`) and
@@ -506,16 +521,17 @@ acts. The limits, as they show on a running system:
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
   while it misses writes. Use `sync-quorum` when the replicas must hold the data.
 - **No path failover in the guest.** A guest connects to one target, and a target that is no longer the primary
-  answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. There is
-  no multipath for replicated volumes in v1.0; after a failover the guest is started on the new primary's host (see
-  [host connect settings](#host-connect-settings)).
+  answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. No path
+  failover in a standalone setup or the default Kubernetes install; Kubernetes iSCSI ALUA/dm-multipath mounted failover
+  is gated, supported in the lab only ([capabilities](releases/capabilities.md)). After a failover the guest is started
+  on the new primary's host (see [host connect settings](#host-connect-settings)).
 - **The same holds on Kubernetes** for RF3 volumes. This preview has no remedy for a pod-backed replica that is
   left out: it stays out, and the volume serves while the remaining replicas meet the ack mode.
 
 In the acknowledging modes, acknowledged writes were read back intact in every run that found these limits. What the
 release supports without these limits is the single-replica volume.
 
-**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
 by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
 cannot lose.
@@ -647,7 +663,7 @@ and the volume does not serve. A monitor that only watches for failed units does
   holder itself (the schedule's retention) and every `--chunk-maintenance-interval` (default 1 h). A snapshot deleted
   with `ops chunk snapshot-delete` is cleaned at the next pass, so its space can take up to that interval to return;
   when freeing space on a full store, allow for it. `--chunk-maintenance-gc=false` turns it off, and then nothing
-  removes them. The disk space returns when SeaweedFS vacuums its volumes.
+  removes them. The disk space returns when SeaweedFS vacuums its volumes. A maintenance pass has no total time limit: each strict advance of the finite (phase, cursor) work position renews its one-minute inactivity window. A stalled pass reports `no_progress` and the next pass resumes its cursor; each remote request is bounded separately at 30 seconds. Compatibility cleaning normally prepares outside its HEAD activity, then closes that activity after at most 1,000 candidate decisions or 5 seconds, checked between completed decisions; an in-flight operation keeps its own request bound. It continues from the remaining cursor without ending the pass. After an intervening HEAD write it rebuilds reachability and rejects preparation that raced a publication. After three preparation refusals without passing the stuck cursor position, the whole retry pass prepares under activity; read-only preparation shares the 5-second hold budget. Root/segment revisits do not erase the refusal history. Same-catalog publishers go before the next cleaning batch; an independent CLI has no shared waiter. A concurrent layout operation reports retryable `layout_busy`, and snapshot-delete resumes its captured operation within its own command window.
 - **Node reattach events under mutual TLS.** Node reattach events are not recorded in the cluster event log under
   mutual TLS: a CSI node's certificate is `viewer`, so blockmaster refuses the event and the node logs one line per
   reattach.

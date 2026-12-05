@@ -188,9 +188,9 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 		}
 		return finalizeExitOK
 	}
-	answer.Result, answer.Message = "finalized", "v1.0.x binaries now refuse this cluster's stores"
+	answer.Result, answer.Message = "finalized", "v1.0.x binaries now refuse this cluster's stores; running v1.1 holders adopt the level at their next lease renewal"
 	if !*jsonOut {
-		fmt.Fprintf(stdout, "format level %d finalized: v1.0.x binaries now refuse this cluster's stores\n", resp.GetFormatLevel())
+		fmt.Fprintf(stdout, "format level %d finalized: v1.0.x binaries now refuse this cluster's stores; running v1.1 holders adopt the level at their next lease renewal\n", resp.GetFormatLevel())
 	}
 	return finalizeExitOK
 }

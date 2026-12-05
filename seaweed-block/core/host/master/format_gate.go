@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
@@ -518,8 +519,16 @@ func (h *Host) RetireHost(server, confirm string) error {
 	if _, ok := h.lifecycle.Nodes.GetNode(server); !ok {
 		return fmt.Errorf("retire refused: host %q is not registered", server)
 	}
-	if vols := h.volumesServedBy(server); len(vols) > 0 {
-		return errHostHoldsWork{server: server, volumes: vols}
+	var work []string
+	for _, id := range h.candidateVolumesServedBy(server) {
+		proof, ok := h.noWork.Load(id)
+		if ok && (proof == layout.StateDeleting || proof == layout.StateDeleted) && h.lifecycle.Deletions.CommittedSnapshot(id) && h.Publisher().NoLiveWorkspaceLease(context.Background(), id) == nil {
+			continue
+		}
+		work = append(work, id)
+	}
+	if len(work) > 0 {
+		return errHostHoldsWork{server: server, volumes: work}
 	}
 	if err := h.lifecycle.Nodes.RemoveNode(server); err != nil {
 		return errRetireStorage{err}
@@ -567,6 +576,11 @@ func (s *services) FormatLevel(ctx context.Context, _ *control.FormatLevelReques
 func (s *services) RetireHost(ctx context.Context, req *control.RetireHostRequest) (*control.RetireHostResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if req.GetServerId() != "" && req.GetConfirm() == req.GetServerId() {
+		if err := s.host.refreshHostDeletionProofs(ctx, req.GetServerId()); err != nil {
+			return nil, workspaceError(err)
+		}
 	}
 	s.host.workspaceMu.Lock()
 	defer s.host.workspaceMu.Unlock()

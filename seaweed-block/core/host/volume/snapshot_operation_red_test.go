@@ -56,7 +56,7 @@ func TestSnapshotOperationAppliedAnswerFailureNeverBecomesRefused(t *testing.T) 
 			}
 			req := ChunkSnapshotRequest{Name: "daily", RequestID: "applied-confirmation-lost"}
 			ctl := NewChunkControl(p, f.Catalog, f.Ref)
-			got, err := ctl.Snapshot(ctx, "v1", req)
+			got, err := snapshotNow(ctl, ctx, "v1", req)
 			op, found, readErr := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
 			if readErr != nil || !found || op.State == "refused" {
 				t.Fatalf("applied write became final refusal: %+v found=%v err=%v", op, found, readErr)
@@ -65,7 +65,7 @@ func TestSnapshotOperationAppliedAnswerFailureNeverBecomesRefused(t *testing.T) 
 				t.Fatalf("lost receipt race ignored stored success: %+v %v", got, err)
 			}
 			before := head()
-			again, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+			again, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req)
 			if err != nil || again.Name != "daily" || !reflect.DeepEqual(before, head()) {
 				t.Fatalf("retry failed original result or republished: %+v %v", again, err)
 			}
@@ -81,7 +81,7 @@ func TestSnapshotOperationFailureBeforePublicationRemainsNonterminal(t *testing.
 	dp, f, _, head := limitVolume(t)
 	p := &snapshotOperationAnswerFault{DurableProvider: dp, before: storage.ErrChunkLayerDetached}
 	req := ChunkSnapshotRequest{Name: "daily", RequestID: "pre-publication-failure"}
-	_, err := NewChunkControl(p, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+	_, err := snapshotNow(NewChunkControl(p, f.Catalog, f.Ref), ctx, "v1", req)
 	if err == nil {
 		t.Fatal("fault returned success")
 	}
@@ -90,11 +90,11 @@ func TestSnapshotOperationFailureBeforePublicationRemainsNonterminal(t *testing.
 	if err != nil || !found || op.State != "stalled" {
 		t.Fatalf("uncertain work became terminal: %+v found=%v err=%v", op, found, err)
 	}
-	if _, err = NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil {
+	if _, err = snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req); err != nil {
 		t.Fatal(err)
 	}
 	before := head()
-	if _, err = NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil || !reflect.DeepEqual(before, head()) {
+	if _, err = snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req); err != nil || !reflect.DeepEqual(before, head()) {
 		t.Fatalf("replay republished: %v", err)
 	}
 }
@@ -111,7 +111,7 @@ func TestSnapshotOperationFencedFailurePreservesPublishedBinding(t *testing.T) {
 				return errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkLayerFenced)
 			}}
 			req := ChunkSnapshotRequest{Name: "daily", RequestID: "fenced-confirmation"}
-			if _, err := NewChunkControl(p, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); !errors.Is(err, storage.ErrChunkLayerFenced) {
+			if _, err := snapshotNow(NewChunkControl(p, f.Catalog, f.Ref), ctx, "v1", req); !errors.Is(err, storage.ErrChunkLayerFenced) {
 				t.Fatalf("fencing evidence lost: %v", err)
 			}
 			st, _ := f.Catalog.Store(f.Ref)
@@ -130,7 +130,7 @@ func TestSnapshotOperationFencedFailurePreservesPublishedBinding(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := head()
-			got, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+			got, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req)
 			if err != nil || !sameSnapshotOutcome(original, got) || !reflect.DeepEqual(before, head()) {
 				t.Fatalf("removed fenced publication lost original outcome: %+v %v", got, err)
 			}
@@ -156,7 +156,7 @@ func TestSnapshotOperationRetryAfterRemovalKeepsOriginalOutcome(t *testing.T) {
 			if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
 				t.Fatal(err)
 			}
-			original, err := ctl.Snapshot(ctx, "v1", req)
+			original, err := snapshotNow(ctl, ctx, "v1", req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -183,7 +183,7 @@ func TestSnapshotOperationRetryAfterRemovalKeepsOriginalOutcome(t *testing.T) {
 			// Reconstruct the control over the same persisted catalog. No map in
 			// this test remembers the original answer for the production code.
 			ctl = NewChunkControl(dp, f.Catalog, f.Ref)
-			again, err := ctl.Snapshot(ctx, "v1", req)
+			again, err := snapshotNow(ctl, ctx, "v1", req)
 			after := head()
 			if err != nil || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, after) {
 				t.Fatalf("retained operation was executed again: err=%v original=%+v retry=%+v HEAD gen %d -> %d snapshots=%v", err, original, again, before.Gen, after.Gen, after.Snapshots)
@@ -200,7 +200,7 @@ func TestSnapshotOperationOldIDDoesNotAliasReusedName(t *testing.T) {
 	if _, err := s.Write(0, bytes.Repeat([]byte{'A'}, 4096)); err != nil {
 		t.Fatal(err)
 	}
-	original, err := ctl.Snapshot(ctx, "v1", old)
+	original, err := snapshotNow(ctl, ctx, "v1", old)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestSnapshotOperationOldIDDoesNotAliasReusedName(t *testing.T) {
 	}
 	newReq := old
 	newReq.RequestID = "new-operation"
-	newOutcome, err := ctl.Snapshot(ctx, "v1", newReq)
+	newOutcome, err := snapshotNow(ctl, ctx, "v1", newReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestSnapshotOperationOldIDDoesNotAliasReusedName(t *testing.T) {
 		t.Fatal("fixture did not produce distinct snapshot instances")
 	}
 	before := head()
-	again, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", old)
+	again, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", old)
 	if err != nil || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, head()) {
 		t.Fatalf("old request answered with a reused name: original=%+v new=%+v retry=%+v err=%v", original, newOutcome, again, err)
 	}
@@ -231,12 +231,12 @@ func TestSnapshotOperationSameIDChangedIntentRefusesBeforeWrite(t *testing.T) {
 	dp, f, _, head := limitVolume(t)
 	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
 	req := ChunkSnapshotRequest{Name: "first", RequestID: "one-operation"}
-	if _, err := ctl.Snapshot(ctx, "v1", req); err != nil {
+	if _, err := snapshotNow(ctl, ctx, "v1", req); err != nil {
 		t.Fatal(err)
 	}
 	before := head()
 	req.Name = "different"
-	_, err := ctl.Snapshot(ctx, "v1", req)
+	_, err := snapshotNow(ctl, ctx, "v1", req)
 	if err == nil || !reflect.DeepEqual(before, head()) {
 		t.Fatalf("same ID with changed intent was not refused without writes: err=%v HEAD gen %d -> %d", err, before.Gen, head().Gen)
 	}
@@ -332,7 +332,7 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 	fault.mu.Lock()
 	fault.cancel = cancel
 	fault.mu.Unlock()
-	_, firstErr := ctl.Snapshot(firstCtx, "v1", req)
+	_, firstErr := snapshotNow(ctl, firstCtx, "v1", req)
 	fault.mu.Lock()
 	published := fault.published
 	fault.mu.Unlock()
@@ -350,7 +350,7 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 	original := chunkstore.SnapshotInfoFromHead("v1", "daily", *published)
 	if readmit {
 		// This separate control settles via a successful re-admission first.
-		resumed, err := NewChunkControl(dp, cat, f.Ref).Snapshot(ctx, "v1", req)
+		resumed, err := snapshotNow(NewChunkControl(dp, cat, f.Ref), ctx, "v1", req)
 		if err != nil || !sameSnapshotOutcome(original, resumed) {
 			t.Fatalf("readmit did not reconcile original publication: %+v %v", resumed, err)
 		}
@@ -384,7 +384,7 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 	if err != nil || !found {
 		t.Fatal(err)
 	}
-	again, err := NewChunkControl(dp, cat, f.Ref).Snapshot(ctx, "v1", req)
+	again, err := snapshotNow(NewChunkControl(dp, cat, f.Ref), ctx, "v1", req)
 	after, found, readErr := cat.ReadHead(ctx, f.Ref)
 	if err != nil || readErr != nil || !found || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, after) {
 		t.Fatalf("published/readmitted/removed operation ran another cut or lost its outcome: original=%+v retry=%+v err=%v readErr=%v HEAD gen %d -> %d", original, again, err, readErr, before.Gen, after.Gen)
@@ -397,7 +397,7 @@ func TestSnapshotOperationMissingHeadRefusesBeforeIntent(t *testing.T) {
 	if err := f.Filer.DeleteEntry(ctx, "/provider-test/"+f.Ref.Dir(), layout.HeadName, nil); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", ChunkSnapshotRequest{Name: "daily", RequestID: "missing-head"})
+	_, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", ChunkSnapshotRequest{Name: "daily", RequestID: "missing-head"})
 	if !errors.Is(err, layout.ErrHeadAbsent) {
 		t.Fatalf("absent HEAD must refuse: %v", err)
 	}
@@ -415,14 +415,14 @@ func TestSnapshotOperationEquivalentEmptyLabelsReplayOriginal(t *testing.T) {
 	dp, f, _, head := limitVolume(t)
 	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
 	req := ChunkSnapshotRequest{Name: "daily", RequestID: "canonical-intent"}
-	original, err := ctl.Snapshot(ctx, "v1", req)
+	original, err := snapshotNow(ctl, ctx, "v1", req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := head()
 	req.Labels = map[string]string{}
 	req.Consistency = "crash"
-	again, err := ctl.Snapshot(ctx, "v1", req)
+	again, err := snapshotNow(ctl, ctx, "v1", req)
 	if err != nil || !sameSnapshotOutcome(original, again) || !reflect.DeepEqual(before, head()) {
 		t.Fatalf("equivalent default intent changed identity: err=%v original=%+v replay=%+v", err, original, again)
 	}
@@ -433,12 +433,12 @@ func TestSnapshotOperationNameConflictRemainsRefusedAfterRemoval(t *testing.T) {
 	dp, f, _, head := limitVolume(t)
 	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
 	first := ChunkSnapshotRequest{Name: "daily", RequestID: "first-owner"}
-	if _, err := ctl.Snapshot(ctx, "v1", first); err != nil {
+	if _, err := snapshotNow(ctl, ctx, "v1", first); err != nil {
 		t.Fatal(err)
 	}
 	conflicting := first
 	conflicting.RequestID = "other-operation"
-	_, err := ctl.Snapshot(ctx, "v1", conflicting)
+	_, err := snapshotNow(ctl, ctx, "v1", conflicting)
 	if err == nil {
 		t.Fatal("new operation was answered by another operation's live name")
 	}
@@ -451,12 +451,47 @@ func TestSnapshotOperationNameConflictRemainsRefusedAfterRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := head()
-	_, err = NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", conflicting)
+	_, err = snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", conflicting)
 	if err == nil {
 		t.Fatal("terminal refusal became a new create after removal")
 	}
 	againStatus, againCode, _ := chunkErrorCode(err)
 	if againStatus != status || againCode != code || err.Error() != message || !reflect.DeepEqual(before, head()) {
 		t.Fatalf("refusal changed: status=%d/%d code=%s/%s err=%v", status, againStatus, code, againCode, err)
+	}
+}
+
+// An uncertain answer does not restore a displaced worker's authority to
+// change its receipt, whether fencing is detected before or after publication.
+func TestSnapshotOperationUnknownAuthorityLossKeepsReceiptForReadmission(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"fenced", storage.ErrChunkLayerFenced},
+		{"epoch-stale", durable.ErrChunkEpochStale},
+		{"not-primary", durable.ErrChunkNotPrimary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dp, f, _, _ := limitVolume(t)
+			p := &snapshotOperationAnswerFault{DurableProvider: dp, before: errors.Join(storage.ErrChunkCASOutcomeUnknown, tc.cause)}
+			req := ChunkSnapshotRequest{Name: "daily", RequestID: "authority-lost-before-publication"}
+			_, err := snapshotNow(NewChunkControl(p, f.Catalog, f.Ref), ctx, "v1", req)
+			if !errors.Is(err, tc.cause) || !errors.Is(err, storage.ErrChunkCASOutcomeUnknown) {
+				t.Fatalf("lost typed causes: %v", err)
+			}
+			st, err := f.Catalog.Store(f.Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
+			if err != nil || !found || op.State != "running" {
+				t.Fatalf("displaced worker mutated receipt: %+v found=%v err=%v", op, found, err)
+			}
+			if _, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req); err != nil {
+				t.Fatalf("readmission failed: %v", err)
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -13,7 +14,7 @@ func TestChunkCapture_RefusalIsTyped(t *testing.T) {
 	s, _ := newChunkTestStore(t)
 	f := newFakeChunkRemote()
 	cfg := ctConfig(1)
-	cfg.CaptureAllowed = func() error { return fmt.Errorf("volume v1: %w", errNotPrimary) }
+	cfg.CaptureAllowed = func(context.Context) error { return fmt.Errorf("volume v1: %w", errNotPrimary) }
 	layer := mustAttach(t, s, f, cfg)
 	newWriteLog().write(t, s, 1, 0x11)
 

@@ -61,7 +61,8 @@ func (h *Histogram) Snapshot() Distribution {
 	return s
 }
 
-// Requests is the common frontend-to-backend boundary, shared by ublk and NVMe.
+// Requests is the common frontend-to-backend boundary, shared by ublk, NVMe/TCP
+// and iSCSI.
 // AckDispatch ends before the handler returns a result, not at guest receipt.
 type Requests struct {
 	writeTotal, flushTotal, fuaTotal Histogram

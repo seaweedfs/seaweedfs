@@ -21,6 +21,19 @@ bash scripts/activate-k8s-alpha.sh "$PWD"
 
 ## Apply
 
+On a Helm install (the [Kubernetes quick start](../../../docs/quickstart-kubernetes.md)), use the
+PVC on the chart's StorageClass, which carries the CHAP Secret that nodes need to mount a volume
+when the install has several nodes:
+
+```bash
+kubectl apply -f pvc.yaml
+kubectl apply -f writer-pod.yaml
+```
+
+`storageclass-pvc.yaml` brings its own StorageClass without that Secret. The first-volume helper
+(`scripts/run-basic-app-example.sh`) adds the Secret before applying it, and on a single-node
+install (no CHAP) it applies as-is:
+
 ```bash
 kubectl apply -f storageclass-pvc.yaml
 kubectl apply -f writer-pod.yaml

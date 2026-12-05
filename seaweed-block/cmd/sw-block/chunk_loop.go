@@ -42,13 +42,10 @@ func chunkMinRequest() time.Duration { return min(time.Second, chunkRequestBound
 // cannot take a request's time (2 s; less when the bound is short, as in tests).
 func chunkReadBound() time.Duration { return min(2*time.Second, chunkRequestBound/10) }
 
-// chunkPostLoop is the cut budget's request loop (v1.0.1): a cut,
-// snapshot or detach whose work outlasts the server's bound on one request
-// (chunkRequestBound) finishes across requests. Each request carries the same
-// body; the server answers a snapshot name it already holds from HEAD, so a
-// snapshot that committed during a timed-out request is found by the next one,
-// not taken again. The holder keeps an unfinished cut's uploads between
-// requests, so each request sends only what is missing.
+// chunkPostLoop repeats snapshot and detach requests after a retryable or
+// uncertain answer. Manual cuts use one POST and read-only handle polling.
+// Each request carries the same snapshot intent or detach body; the holder
+// answers an already committed snapshot from HEAD rather than taking it again.
 //
 // One deadline, now + timeout, bounds everything the loop does: each request's
 // own bound and the client's wait for its answer end inside it, the progress

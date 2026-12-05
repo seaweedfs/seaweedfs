@@ -17,6 +17,15 @@ const (
 	ObservationStatusBlocked     = "blocked"
 	ObservationStatusInvalid     = "invalid"
 	ObservationStatusUnavailable = "unavailable"
+	// A volume stopped on purpose: its holder released its lease cleanly
+	// and nothing serves it. Not a fault; the cluster status ignores it.
+	ObservationStatusStopped = "stopped"
+	// Deleting and deleted are intentional lifecycle states, not serving failures.
+	ObservationStatusDeleting = "deleting"
+	ObservationStatusDeleted  = "deleted"
+	// ReasonStoppedCleanly: the master recorded the holder's clean release
+	// (its revocation ACK) for the volume's current epoch.
+	ReasonStoppedCleanly = "stopped_cleanly"
 
 	ReasonPrimaryNodeLost                 = "primary_node_lost"
 	ReasonCandidateCoversRequiredFrontier = "candidate_covers_required_frontier"

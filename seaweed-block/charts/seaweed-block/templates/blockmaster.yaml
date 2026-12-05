@@ -10,6 +10,28 @@
 {{- if and (ne .Values.blockmaster.durableImpl "walstore") (not .Values.compat.launcherDurableImplFlag) -}}
 {{- fail "blockmaster.durableImpl requires compat.launcherDurableImplFlag=true because older published images do not accept --launcher-durable-impl" -}}
 {{- end -}}
+{{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
+{{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
+{{- end -}}
+{{- $volumeState := include "seaweed-block.volumeStatePath" . -}}
+{{- if and $volumeState (ne $volumeState (clean .Values.blockmaster.stateHostPath)) (hasPrefix (printf "%s/" (trimSuffix "/" $volumeState)) (clean .Values.blockmaster.stateHostPath)) -}}
+{{- fail "restartPersistence.stateHostPath is above blockmaster.stateHostPath: every generated blockvolume pod mounts its state path, so it would mount blockmaster's stores: put the two side by side (for example <base>/volumes and <base>/master)" -}}
+{{- end -}}
+{{- if and .Release.IsInstall .Values.blockmaster.stateHostPath (not .Values.restartPersistence.stateHostPath) (ne (base (clean .Values.blockmaster.stateHostPath)) "master") -}}
+{{- fail "blockmaster.stateHostPath is outside the default layout and restartPersistence.stateHostPath is unset: a new install would put the generated blockvolume pods' state in blockmaster's directory, so they would mount its stores: set restartPersistence.stateHostPath beside blockmaster.stateHostPath (not above it)" -}}
+{{- end -}}
+{{- if and .Values.blockmaster.stateHostPath (not .Values.restartPersistence.acknowledgeEphemeralDataLoss) -}}
+{{- $running := lookup "apps/v1" "Deployment" .Release.Namespace "sw-blockmaster" -}}
+{{- if $running -}}
+{{- $persistent := false -}}
+{{- range $running.spec.template.spec.volumes -}}
+{{- if and (eq .name "state") .hostPath -}}{{- $persistent = true -}}{{- end -}}
+{{- end -}}
+{{- if not $persistent -}}
+{{- fail "this release runs with ephemeral state: switching to blockmaster.stateHostPath discards its volumes' data (still live in their pods until they restart), and their holders then refuse to start empty: set restartPersistence.acknowledgeEphemeralDataLoss=true to switch anyway" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,6 +42,11 @@ metadata:
     app: sw-blockmaster
 spec:
   replicas: {{ .Values.blockmaster.replicas }}
+  # blockmaster uses the host network and, with a state path, is pinned to
+  # one node: a rolling update's new pod can never start beside the old one
+  # (same host ports, only that node). An upgrade stops the old pod first.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: sw-blockmaster
@@ -90,7 +117,7 @@ spec:
             - "--launcher-pvc-owner-ref"
             {{- end }}
             {{- if .Values.blockmaster.stateHostPath }}
-            - "--launcher-state-hostpath={{ .Values.blockmaster.stateHostPath }}"
+            - "--launcher-state-hostpath={{ include "seaweed-block.volumeStatePath" . }}"
             {{- end }}
             {{- if .Values.network.externalISCSI }}
             - "--launcher-external-iscsi"

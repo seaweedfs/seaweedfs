@@ -162,6 +162,10 @@ func (p *Publisher) RecordWorkspacePlacement(ctx context.Context, volume string,
 // ("" when unknown), used only to name the refusal. A Sealed HEAD without an
 // ACK keeps the ACK rule. The delete's HEAD compare-and-swap to deleting is
 // the fence against a claim that lands after the read.
+// ErrWorkspaceHolderNotReleased refuses a delete whose authority line has no
+// recorded clean release (the holder has not released the volume).
+var ErrWorkspaceHolderNotReleased = errors.New("workspace delete: live authority requires clean revocation ACK")
+
 func (p *Publisher) RecordWorkspaceDeletion(ctx context.Context, volume string, pendingPlacement bool, head *WorkspaceHead, owner string, persist func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -184,7 +188,7 @@ func (p *Publisher) RecordWorkspaceDeletion(ctx context.Context, volume string, 
 		}
 	case HolderDrained, HolderNeverStarted, HolderDeleting:
 	default:
-		return fmt.Errorf("workspace delete: live authority requires clean revocation ACK: revoke the line with its sealed generation (sw-block ops workspace revoke --epoch E --sealed-gen G) and wait for the recorded ACK, then delete (holder: %s)", v)
+		return fmt.Errorf("%w: revoke the line with its sealed generation (sw-block ops workspace revoke --epoch E --sealed-gen G) and wait for the recorded ACK, then delete (holder: %s)", ErrWorkspaceHolderNotReleased, v)
 	}
 	return persist()
 }

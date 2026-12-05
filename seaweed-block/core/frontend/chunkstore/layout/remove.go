@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Cleaner is one clean(session)'s removal plan. Tags are read before each
@@ -15,6 +16,7 @@ type Cleaner struct {
 	// intent is set only by the persisted delete-intent consumer. Ordinary
 	// full-sweep cleaners retain their holder + clean-session authority.
 	intent      *ListCursor
+	page        uint64 // completed/attempted pages in this finite sweep; not request retries
 	tagParallel int
 	st          HeadStore
 	r           *Reader
@@ -33,11 +35,18 @@ func NewCleaner(st HeadStore, r *Reader, os ObjectStore, me HolderID, session st
 	return &Cleaner{st: st, r: r, os: os, me: me, session: session, tagParallel: 32}
 }
 
+// ResetReachability starts a newly entered clean batch. The finite page ordinal
+// remains scheduling state; every safety decision is rebuilt from fresh HEAD.
+func (c *Cleaner) ResetReachability() {
+	c.roots, c.rootsRead, c.metadata, c.chunks = nil, false, nil, nil
+}
+
 // RemovalResult advances through names examined (including live objects), not
 // merely deleted names. A failed candidate is left for the next pass to retry.
 type RemovalResult struct {
 	Names []string
 	After string
+	More  bool // control timer yielded before all supplied candidates were decided
 }
 
 // ListRetirementSkipReason reports opaque work that this binary must preserve.
@@ -92,7 +101,8 @@ func (c *Cleaner) Page(ctx context.Context, kind string, shard uint64, names []s
 		}
 		rels = append(rels, rel)
 	}
-	return c.removePlanned(ctx, rels, kind, shard)
+	c.page++
+	return c.removePlanned(maintenancePage(ctx, c.page), rels, kind, shard)
 }
 
 // removePlanned is the single mark/delete writer for all content-named objects:
@@ -111,6 +121,8 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 	// Bounded parallel tag reads finish before HEAD is read. Their original order
 	// determines the first error, independent of completion order.
 	var wg sync.WaitGroup
+	var completed atomic.Uint64
+	trackProgress := HasMaintenanceProgress(ctx)
 	jobs := make(chan int)
 	for range min(c.tagParallel, len(rels)) {
 		wg.Add(1)
@@ -118,6 +130,12 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 			defer wg.Done()
 			for i := range jobs {
 				tags[i].meta, tags[i].found, tags[i].err = c.os.Stat(ctx, rels[i])
+				// Each finite-list job is dispatched once. Request retries occur
+				// inside Stat; only its final successful return advances this
+				// phase. A slow earlier job cannot hide later completed work.
+				if trackProgress && tags[i].err == nil {
+					ReportMaintenanceStep(ctx, 1, completed.Add(1))
+				}
 			}
 		}()
 	}
@@ -146,7 +164,22 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		if err := h.holderErr(c.me); err != nil {
 			return out, err
 		}
-		if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
+		if hasCleanerBatch(ctx) {
+			batch := ctx.Value(cleanerBatchKey{}).(cleanerBatch)
+			if batch.held {
+				if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
+					return out, ErrNoSession
+				}
+				if h.Gen != batch.base.Gen {
+					return out, ErrPrecondition
+				}
+			} else if h.Activity.Kind != ActIdle {
+				return out, ErrBusy
+			}
+			if h.Gen != batch.base.Gen {
+				c.ResetReachability()
+			}
+		} else if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
 			return out, fmt.Errorf("%w: HEAD has %s(%s), not clean(%s)", ErrNoSession, h.Activity.Kind, h.Activity.Session, c.session)
 		}
 	}
@@ -171,6 +204,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 			}
 		}
 	}
+	ctx = maintenanceReads(ctx, 2)
 	live := map[string]bool{}
 	if kind == ListDir {
 		// Reserved producer chains are opaque to this binary. Do not retire
@@ -223,39 +257,51 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		live = c.metadata
 	}
-	for i, rel := range rels {
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		tag := tags[i]
-		if !tag.found || live[rel] {
+	report := func(index int) { ReportMaintenanceStep(ctx, 3, uint64(index+1)) }
+	err = runCleanerBatch(ctx, h, func(ctx context.Context) error {
+		for i, rel := range rels {
+			if cleanBatchEnded(ctx) {
+				out.More = true
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			tag := tags[i]
+			if !tag.found || live[rel] {
+				out.After = rel
+				report(i)
+				continue
+			}
+			if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
+				if errors.Is(err, ErrPrecondition) {
+					if c.intent != nil {
+						return err
+					}
+					out.After = rel
+					report(i)
+					continue
+				}
+				return fmt.Errorf("layout: mark %s: %w", rel, err)
+			}
+			if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {
+				if errors.Is(err, ErrPrecondition) {
+					if c.intent != nil {
+						return err
+					}
+					out.After = rel
+					report(i)
+					continue
+				}
+				return fmt.Errorf("layout: delete %s: %w", rel, err)
+			}
+			out.Names = append(out.Names, rel)
 			out.After = rel
-			continue
+			report(i)
 		}
-		if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
-			if errors.Is(err, ErrPrecondition) {
-				if c.intent != nil {
-					return out, err
-				}
-				out.After = rel
-				continue
-			}
-			return out, fmt.Errorf("layout: mark %s: %w", rel, err)
-		}
-		if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {
-			if errors.Is(err, ErrPrecondition) {
-				if c.intent != nil {
-					return out, err
-				}
-				out.After = rel
-				continue
-			}
-			return out, fmt.Errorf("layout: delete %s: %w", rel, err)
-		}
-		out.Names = append(out.Names, rel)
-		out.After = rel
-	}
-	return out, nil
+		return nil
+	})
+	return out, err
 }
 
 // RemoveUnreachable is the chunk-only compatibility boundary. A full pass uses

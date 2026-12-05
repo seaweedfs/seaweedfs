@@ -54,14 +54,23 @@ safe_capture() {
   "$@" >"$out" 2>&1 || true
 }
 
+# Generated blockvolume objects live in the release namespace and name their PVC
+# in annotations: list only this run's (its namespace and PVC prefix).
+list_run_blockvolume_objects() {
+  local kind="$1" selector="app=sw-blockvolume"
+  # A generated pod is labelled app=<its Deployment>; every generated object
+  # carries the volume label.
+  [[ "$kind" == "pod" ]] && selector="sw-block.seaweedfs.com/volume"
+  kubectl get "$kind" -A -l "$selector" -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.metadata.annotations.sw-block\.seaweedfs\.com/pvc-namespace}{" "}{.metadata.annotations.sw-block\.seaweedfs\.com/pvc-name}{"\n"}{end}' 2>/dev/null \
+    | awk -v ns="$NAMESPACE" -v prefix="$PVC_PREFIX" -v kind="$kind" '$2 == ns && index($3, prefix) == 1 { print kind "/" $1 }'
+}
+
 list_blockvolume_deployments() {
-  kubectl -n "$NAMESPACE" get deploy -l app=sw-blockvolume -o name 2>/dev/null \
-    | awk '/^deployment/ { print }'
+  list_run_blockvolume_objects deployment
 }
 
 list_blockvolume_pods() {
-  kubectl -n "$NAMESPACE" get pods -l app=sw-blockvolume -o name 2>/dev/null \
-    | awk '/^pod/ { print }'
+  list_run_blockvolume_objects pod
 }
 
 list_matching_pvs() {
@@ -313,7 +322,7 @@ cleanup_multi_volume() {
     deployments_gone=true
   fi
   if [[ "$deployments_gone" != "true" ]]; then
-    safe_capture "$ARTIFACT_DIR/logs/blockvolume-deployments.cleanup-timeout.txt" kubectl -n "$NAMESPACE" get deploy -l app=sw-blockvolume -o wide
+    safe_capture "$ARTIFACT_DIR/logs/blockvolume-deployments.cleanup-timeout.txt" kubectl get deploy -A -l app=sw-blockvolume -o wide
     rc=1
   fi
 
@@ -331,7 +340,7 @@ cleanup_multi_volume() {
     pods_gone=true
   fi
   if [[ "$pods_gone" != "true" ]]; then
-    safe_capture "$ARTIFACT_DIR/logs/blockvolume-pods.cleanup-timeout.txt" kubectl -n "$NAMESPACE" get pods -l app=sw-blockvolume -o wide
+    safe_capture "$ARTIFACT_DIR/logs/blockvolume-pods.cleanup-timeout.txt" kubectl get pods -A -l sw-block.seaweedfs.com/volume -o wide
     rc=1
   fi
 
@@ -384,9 +393,9 @@ capture_failure_diagnostics() {
   mkdir -p "$out"
   safe_capture "$out/pods.txt" kubectl -n "$NAMESPACE" get pods -o wide
   safe_capture "$out/pvcs.txt" kubectl -n "$NAMESPACE" get pvc -o wide
-  safe_capture "$out/blockvolume-deployments.txt" kubectl -n "$NAMESPACE" get deploy -l app=sw-blockvolume -o wide
-  safe_capture "$out/blockvolume-deployments.yaml" kubectl -n "$NAMESPACE" get deploy -l app=sw-blockvolume -o yaml
-  safe_capture "$out/blockvolume-pods.yaml" kubectl -n "$NAMESPACE" get pods -l app=sw-blockvolume -o yaml
+  safe_capture "$out/blockvolume-deployments.txt" kubectl get deploy -A -l app=sw-blockvolume -o wide
+  safe_capture "$out/blockvolume-deployments.yaml" kubectl get deploy -A -l app=sw-blockvolume -o yaml
+  safe_capture "$out/blockvolume-pods.yaml" kubectl get pods -A -l sw-block.seaweedfs.com/volume -o yaml
   safe_capture "$out/volumeattachments.txt" kubectl get volumeattachments -o wide
   safe_capture "$out/volumeattachments.yaml" kubectl get volumeattachments -o yaml
   safe_capture "$out/events.txt" kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp

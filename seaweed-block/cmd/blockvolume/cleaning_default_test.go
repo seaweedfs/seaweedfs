@@ -85,7 +85,7 @@ func TestDefaultConfigCleansAfterEachSnapshotDelete(t *testing.T) {
 			}
 		}
 		name := fmt.Sprintf("s%d", round)
-		if _, err := ctl.Snapshot(ctx, "v1", volume.ChunkSnapshotRequest{Name: name}); err != nil {
+		if _, err := dp.SnapshotVolume(ctx, "v1", name, layout.SnapshotMeta{}); err != nil {
 			t.Fatalf("round %d: snapshot: %v", round, err)
 		}
 		if prev != "" {

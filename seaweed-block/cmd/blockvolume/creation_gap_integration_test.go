@@ -22,7 +22,10 @@ import (
 // primary's ready answer would hold this volume as creating for good.
 //
 // The product loop ticks every 30 s, so the tick that binds the line and the
-// next one leave a window the test uses (and checks it did).
+// next one leave a window the test uses (and checks it did). blockmaster
+// refuses an interval above half the freshness window (a longer loop gap
+// reads as the master's own pause), so the window is 60 s: the dead
+// primary's loss then comes at most a window after its last report.
 func TestAVolumeThatServedBeforeItsFirstGateTickFailsOver(t *testing.T) {
 	bins := buildG54Binaries(t)
 	h := &plannedHandoffHarness{dir: t.TempDir(), t: t}
@@ -46,7 +49,7 @@ func TestAVolumeThatServedBeforeItsFirstGateTickFailsOver(t *testing.T) {
 	master := h.start(t, "blockmaster", bins.master,
 		"--authority-store", filepath.Join(h.dir, "master", "authority"), "--lifecycle-store", filepath.Join(h.dir, "master", "lifecycle"),
 		"--cluster-spec", spec, "--expected-slots-per-volume", "3", "--lifecycle-product-loop-interval", "30s",
-		"--freshness-window", "2s", "--launcher-replication-ack", "sync-quorum", "--listen", h.masterAddr)
+		"--freshness-window", "60s", "--launcher-replication-ack", "sync-quorum", "--listen", h.masterAddr)
 	master.waitLog(t, 30*time.Second, "blockmaster: lock acquired")
 	for _, b := range hosts {
 		lockDir := b.root + ".locks"

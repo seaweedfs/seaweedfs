@@ -280,7 +280,13 @@ func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 			} else if last["error"] != "" || last["headGenError"] != "" {
 				t.Fatalf("unexpected error: %v", last)
 			}
-			if after.Gen != before.Gen+2 || m["passesOk"] != float64(1) || last["headGen"].(float64) != float64(expectedGen) {
+			// Initial admission closes before enumeration, then roots, segments
+			// and (unless metadata-only) chunks each have their own begin/end.
+			pages := uint64(3)
+			if kind == "metadata-only" {
+				pages = 2
+			}
+			if after.Gen != before.Gen+2+2*pages || m["passesOk"] != float64(1) || last["headGen"].(float64) != float64(expectedGen) {
 				t.Fatalf("before=%d after=%d status=%v", before.Gen, after.Gen, m)
 			}
 			total, chunks := float64(3), float64(1)

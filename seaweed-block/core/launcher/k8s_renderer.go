@@ -99,13 +99,16 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 	if cfg.MasterTLSSecretPrefix != "" && cfg.ExternalStatus {
 		return nil, fmt.Errorf("launcher: external status cannot be combined with master TLS: an authenticated volume's status listener stays on loopback")
 	}
+	// Every generated Deployment lives in the launcher (release) namespace,
+	// with the node TLS Secret it mounts: node private keys never go into an
+	// application namespace, and a hostNetwork/hostPath pod is not placed
+	// where application pod security applies. The PVC is named by
+	// annotations; an ownerReference cannot cross namespaces, and the
+	// launcher's reconcile deletes a Deployment whose volume is gone.
 	namespace := cfg.Namespace
-	ownerRefs, err := ownerReferences(plan, cfg)
+	annotations, err := pvcAnnotations(plan, cfg)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.OwnerReferenceToPVC {
-		namespace = plan.PVCNamespace
 	}
 	out := make([]RenderedManifest, 0, len(plan.Replicas))
 	for _, replica := range plan.Replicas {
@@ -114,8 +117,8 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 		if err != nil {
 			return nil, err
 		}
-		volumeMounts := []volumeMount{{Name: "state", MountPath: stateMountPath}}
-		volumes := []volume{stateVolume(cfg)}
+		volumeMounts := []volumeMount{{Name: "state", MountPath: stateMountPath}, {Name: "locks", MountPath: durable.HostVolumeLockDir}}
+		volumes := []volume{stateVolume(cfg), lockVolume()}
 		if cfg.MasterTLSSecretPrefix != "" {
 			secret, err := masterTLSSecretName(cfg.MasterTLSSecretPrefix, replica.ServerID)
 			if err != nil {
@@ -149,7 +152,7 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 					"sw-block.seaweedfs.com/volume":  plan.VolumeID,
 					"sw-block.seaweedfs.com/replica": replica.ReplicaID,
 				},
-				OwnerReferences: ownerRefs,
+				Annotations: annotations,
 			},
 			Spec: deploymentSpec{
 				Replicas: intPtr(1),
@@ -160,7 +163,7 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 						"app":                            name,
 						"sw-block.seaweedfs.com/volume":  plan.VolumeID,
 						"sw-block.seaweedfs.com/replica": replica.ReplicaID,
-					}},
+					}, Annotations: annotations},
 					Spec: podSpec{
 						HostNetwork:    true,
 						DNSPolicy:      "ClusterFirstWithHostNet",
@@ -234,20 +237,25 @@ func stateVolume(cfg K8sRenderConfig) volume {
 	}}
 }
 
-func ownerReferences(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) ([]ownerReference, error) {
+// The PVC a generated Deployment serves, as annotations on the Deployment.
+const (
+	AnnotationPVCNamespace = "sw-block.seaweedfs.com/pvc-namespace"
+	AnnotationPVCName      = "sw-block.seaweedfs.com/pvc-name"
+	AnnotationPVCUID       = "sw-block.seaweedfs.com/pvc-uid"
+)
+
+func pvcAnnotations(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) (map[string]string, error) {
 	if !cfg.OwnerReferenceToPVC {
 		return nil, nil
 	}
 	if plan.PVCName == "" || plan.PVCNamespace == "" || plan.PVCUID == "" {
 		return nil, fmt.Errorf("launcher: pvc owner reference requires pvc name, namespace, and uid")
 	}
-	return []ownerReference{{
-		APIVersion: "v1",
-		Kind:       "PersistentVolumeClaim",
-		Name:       plan.PVCName,
-		UID:        plan.PVCUID,
-		Controller: boolPtr(true),
-	}}, nil
+	return map[string]string{
+		AnnotationPVCNamespace: plan.PVCNamespace,
+		AnnotationPVCName:      plan.PVCName,
+		AnnotationPVCUID:       plan.PVCUID,
+	}, nil
 }
 
 func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) ([]string, error) {
@@ -402,22 +410,47 @@ func blockVolumeStatusPort(plan lifecycle.BlockVolumeWorkloadPlan, replica lifec
 	return port, nil
 }
 
+// blockVolumeUID is the image's user (the blockvolume container runs as it
+// unless it needs privileges).
+const blockVolumeUID = "65532:65532"
+
+// lockVolume is the node's host volume lock directory: one directory per
+// node, so a second process for a volume on that node is refused whichever
+// pod runs it.
+func lockVolume() volume {
+	return volume{Name: "locks", HostPath: &hostPath{Path: durable.HostVolumeLockDir, Type: "DirectoryOrCreate"}}
+}
+
 func blockVolumeInitContainers(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) []container {
+	// The kubelet creates a missing lock directory as root; the image's user
+	// must own it to create its lock files (as the tmpfiles.d entry does on a
+	// systemd host).
+	out := []container{{
+		Name:    "lock-permissions",
+		Image:   cfg.Image,
+		Command: []string{"/bin/sh", "-c"},
+		Args:    []string{fmt.Sprintf("chown %s %q && chmod 0700 %q", blockVolumeUID, durable.HostVolumeLockDir, durable.HostVolumeLockDir)},
+		VolumeMounts: []volumeMount{{
+			Name:      "locks",
+			MountPath: durable.HostVolumeLockDir,
+		}},
+		SecurityContext: &containerSecurityContext{RunAsUser: int64Ptr(0)},
+	}}
 	if cfg.StateHostPathBase == "" {
-		return nil
+		return out
 	}
 	root := durableRoot(plan, replica, cfg)
-	return []container{{
+	return append(out, container{
 		Name:    "state-permissions",
 		Image:   cfg.Image,
 		Command: []string{"/bin/sh", "-c"},
-		Args:    []string{fmt.Sprintf("mkdir -p %q && chown -R 65532:65532 %q", root, root)},
+		Args:    []string{fmt.Sprintf("mkdir -p %q && chown -R %s %q", root, blockVolumeUID, root)},
 		VolumeMounts: []volumeMount{{
 			Name:      "state",
 			MountPath: stateMountPath,
 		}},
 		SecurityContext: &containerSecurityContext{RunAsUser: int64Ptr(0)},
-	}}
+	})
 }
 
 func durableRoot(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) string {
@@ -494,6 +527,7 @@ type metadata struct {
 	Name            string            `yaml:"name,omitempty"`
 	Namespace       string            `yaml:"namespace,omitempty"`
 	Labels          map[string]string `yaml:"labels,omitempty"`
+	Annotations     map[string]string `yaml:"annotations,omitempty"`
 	OwnerReferences []ownerReference  `yaml:"ownerReferences,omitempty"`
 }
 

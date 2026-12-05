@@ -82,11 +82,11 @@ func TestSnapshotOperationDelayedFailureCannotAnswerReusedID(t *testing.T) {
 					}
 					fresh := ChunkSnapshotRequest{Name: "replacement", RequestID: req.RequestID}
 					if outcome == "refusal" {
-						if _, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", ChunkSnapshotRequest{Name: fresh.Name}); err != nil {
+						if _, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", ChunkSnapshotRequest{Name: fresh.Name}); err != nil {
 							t.Fatal(err)
 						}
 					}
-					_, freshErr := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", fresh)
+					_, freshErr := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", fresh)
 					if (freshErr != nil) != (outcome == "refusal") {
 						t.Fatalf("replacement setup: %v", freshErr)
 					}
@@ -105,7 +105,7 @@ func TestSnapshotOperationDelayedFailureCannotAnswerReusedID(t *testing.T) {
 					}
 					return errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkLayerDetached)
 				}
-				got, err := NewChunkControl(p, cat, f.Ref).Snapshot(ctx, "v1", req)
+				got, err := snapshotNow(NewChunkControl(p, cat, f.Ref), ctx, "v1", req)
 				if !errors.Is(err, chunkstore.ErrSnapshotOperationRetired) {
 					t.Fatalf("old request answered another incarnation: got=%+v err=%v", got, err)
 				}
@@ -133,7 +133,7 @@ func TestSnapshotOperationRetiredQueuedJobCannotReadmit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil {
+	if _, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req); err != nil {
 		t.Fatal(err)
 	}
 	last := fillSnapshotOperationIndex(t, st, fp)

@@ -25,38 +25,8 @@ func snapshotOperationTerminalAnswer(op chunkstore.SnapshotOperation) (chunkstor
 	}
 	var result chunkstore.SnapshotInfo
 	err := json.Unmarshal(op.Result, &result)
+	result.Replayed = true
 	return result, err, true
-}
-
-// Legacy synchronous observation of an in-flight ID never starts another cut.
-// Changed intent still refuses deterministically; a settled result can replay
-// before the original worker removes its process-local queue entry.
-func (c *chunkControl) snapshotOperationInFlight(ctx context.Context, volume string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
-	if _, err := c.catalogVolume(volume); err != nil {
-		return chunkstore.SnapshotInfo{}, err
-	}
-	st, err := c.cat.Store(c.volume)
-	if err != nil {
-		return chunkstore.SnapshotInfo{}, err
-	}
-	op, found, err := st.ReadSnapshotOperation(ctx, req.RequestID, "create")
-	if err != nil {
-		return chunkstore.SnapshotInfo{}, err
-	}
-	if !found {
-		return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
-	}
-	fingerprint, err := snapshotOperationFingerprint(req)
-	if err != nil {
-		return chunkstore.SnapshotInfo{}, err
-	}
-	if op.Name != req.Name || op.Fingerprint != fingerprint {
-		return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationIntent
-	}
-	if result, terminalErr, terminal := snapshotOperationTerminalAnswer(op); terminal {
-		return result, terminalErr
-	}
-	return chunkstore.SnapshotInfo{}, chunkstore.ErrSnapshotOperationOwner
 }
 
 type snapshotOperationJob struct {
@@ -91,6 +61,20 @@ func snapshotOperationPublicAnswer(volume string, op chunkstore.SnapshotOperatio
 	return snapshotOperationAnswer{Handle: snapshotOperationLocation(volume, op), ID: op.ID, Target: op.VolumeID.String(), Verb: op.Verb, State: op.State, Result: result, Code: op.ErrorCode, Message: op.ErrorMessage, Status: op.ErrorStatus}
 }
 
+// Admission of an already succeeded create is a replay. Decorate only the
+// response: the retained immutable outcome stays byte-identical.
+func snapshotOperationAdmissionAnswer(volume string, op chunkstore.SnapshotOperation) snapshotOperationAnswer {
+	answer := snapshotOperationPublicAnswer(volume, op)
+	if op.Verb == "create" && op.State == "succeeded" {
+		var result map[string]json.RawMessage
+		if json.Unmarshal(op.Result, &result) == nil && result != nil {
+			result["replayed"] = json.RawMessage("true")
+			answer.Result = result
+		}
+	}
+	return answer
+}
+
 func snapshotOperationLocation(volume string, op chunkstore.SnapshotOperation) string {
 	q := url.Values{"volume": {volume}, "volume_id": {op.VolumeID.String()}, "request_id": {op.ID}, "verb": {op.Verb}, "instance": {op.Instance}, "sequence": {strconv.FormatUint(op.Sequence, 10)}}
 	return "/chunk/operations?" + q.Encode()
@@ -99,6 +83,9 @@ func snapshotOperationLocation(volume string, op chunkstore.SnapshotOperation) s
 // Admission persists intent before registering work. The request context only
 // bounds admission; the actual attempt belongs to this control's process root.
 func (c *chunkControl) startSnapshotOperation(ctx context.Context, volume string, req ChunkSnapshotRequest) (chunkstore.SnapshotOperation, error) {
+	if err := chunkstore.ValidateNewSnapshotName(req.Name); err != nil {
+		return chunkstore.SnapshotOperation{}, err
+	}
 	c.opMu.Lock()
 	closed := c.opClosed
 	c.opMu.Unlock()

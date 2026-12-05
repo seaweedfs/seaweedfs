@@ -44,6 +44,9 @@ func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdo
 	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
+		if chunkCanceled(err) || chunkTransportFailure(err) {
+			return nil, nil, chunkResult(name, nil, err, stdout, stderr)
+		}
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	fail := func(msg string) (*chunkstore.BCatalog, func() error, int) {
@@ -142,6 +145,9 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if err := refs(); err != nil {
+		if chunkCanceled(err) || chunkTransportFailure(err) {
+			return chunkResult(name, nil, err, c.stdout, c.stderr)
+		}
 		if status.Code(err) == codes.NotFound { // the master does not know the volume
 			return chunkFail(name, c.stdout, c.stderr, chunkExitFailed, "volume_not_found", err.Error(), false)
 		}
@@ -391,8 +397,6 @@ func chunkRestore(args []string, stdout, stderr io.Writer) int {
 				return chunkFail("restore", stdout, stderr, chunkExitFailed, layoutCode(layout.ErrForeignSource), err.Error(), false)
 			}
 			return chunkFail("restore", stdout, stderr, chunkExitFailed, "not_admitted", err.Error(), false)
-		case codes.Unavailable, codes.DeadlineExceeded:
-			return chunkFail("restore", stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
 		default:
 			return chunkResult("restore", nil, err, stdout, stderr)
 		}
@@ -439,6 +443,7 @@ func layoutCode(err error) string {
 		code string
 	}{
 		{layout.ErrQueueFull, chunkstore.CodeQueueFull},
+		{layout.ErrBusy, "layout_busy"},
 		{layout.ErrNoSnapshot, "snapshot_not_found"},
 		{layout.ErrSnapshotDeleteNeedsOperation, "snapshot_delete_requires_operation"},
 		{layout.ErrHasDependents, "snapshot_has_dependents"},

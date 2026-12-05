@@ -289,7 +289,7 @@ func TestSnapshotDeletePublicInitiallyAbsentIsRetainedRefusal(t *testing.T) {
 	}
 	args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "absent", "--request-id", "missing-delete", "--no-wait"})
 	code, out, _ := runChunk(args...)
-	if code != chunkExitFailed || chunkErrorOut(t, out).Code != "not_found" {
+	if code != chunkExitFailed || chunkErrorOut(t, out).Code != "snapshot_not_found" {
 		t.Fatalf("absence reported accepted: %d %s", code, out)
 	}
 	op, found, err := st.ReadSnapshotOperation(ctx, "missing-delete", "delete")

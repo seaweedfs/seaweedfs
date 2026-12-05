@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -148,9 +149,12 @@ type fakeHost struct {
 	cutMode   atomic.Value // "ok", "fail", "hang"
 	cuts      atomic.Int64
 	published atomic.Int64 // cuts the fake published although their answer was lost
+	posts     atomic.Int64 // cut admissions (POSTs)
+	polls     atomic.Int64 // observed-cut answers given
 	lastCutNs atomic.Int64
 	name      string // the volume /status names (vol-a unless a test sets it)
 	srv       *httptest.Server
+	lease     *fakeLeaseMaster
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -163,7 +167,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 		if !ready {
 			reason = "durable_admission_refused"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": h.name, "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
+		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": h.name, "ReplicaID": "r3", "Epoch": 3, "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
 	})
 	mux.HandleFunc("/status/guests", func(w http.ResponseWriter, r *http.Request) {
 		if h.noGuests.Load() {
@@ -178,10 +182,62 @@ func newFakeHost(t *testing.T) *fakeHost {
 	})
 	mux.HandleFunc("/chunk/cut", func(w http.ResponseWriter, r *http.Request) {
 		h.cuts.Add(1)
+		if r.Method == http.MethodPost {
+			h.posts.Add(1)
+		}
 		switch h.cutMode.Load().(string) {
+		case "observed": // in progress past the window, its sequence rising, then the cut
+			if seq := h.polls.Add(1); seq <= 4 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "foreign-success": // this stop's cut c1 progresses, then another cut c2 answers success
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "volumeID": "vol-a", "cutID": "c2", "cutLSN": 9, "headGen": 4})
+		case "idless-refusal-after-progress": // admitted c1, then a refusal naming no cut (a restarting holder)
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "not_primary", "message": "not the primary"})
+		case "unversioned-stalled-after-progress": // admitted c1, then an unversioned stall naming c1
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "cut_stalled", "cutID": "c1", "message": "stalled"})
+		case "null-version":
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": nil, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "unversioned-progress": // unversioned progress, then an unversioned matching success
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "unversioned-with-id": // an initial unversioned success naming a handle
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "bad-version-terminal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 9, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "bad-version-progress":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 9, "code": "in_progress", "cutID": "c1", "sequence": 1})
+		case "observed-silent": // in progress, its sequence never rising
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "in_progress", "cutID": "c1", "sequence": 1})
 		case "fail":
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "not_primary", "message": "not the primary"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 1, "code": "not_primary", "message": "not the primary"})
 		case "drop": // published (the holder confirms it), then the answer is lost
 			h.lastCutNs.Store(time.Date(2026, 11, 28, 22, 59, 0, 0, time.UTC).UnixNano())
 			h.published.Add(1)
@@ -211,6 +267,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 	})
 	h.srv = httptest.NewServer(mux)
 	t.Cleanup(h.srv.Close)
+	h.lease = newFakeLeaseMaster(t)
 	return h
 }
 
@@ -405,7 +462,7 @@ func TestVolumeStopCutsThenStopsAndSaysWhatItPromises(t *testing.T) {
 		t.Fatalf("cuts %d, calls %v", h.cuts.Load(), h.calls)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if want := "recovery point in the object store: the cut at 2026-11-28T23:00:00Z; writes after it are on this host only"; lines[len(lines)-1] != want {
+	if want := fmt.Sprintf(stopRecoveryPoint, "2026-11-28T23:00:00Z"); lines[len(lines)-1] != want {
 		t.Fatalf("last line %q; want %q", lines[len(lines)-1], want)
 	}
 	if strings.Index(out, "+ cut") > strings.Index(out, "+ systemctl stop") {
@@ -631,15 +688,23 @@ func TestVolumeStopKeepsItsChecksForATransitionalUnit(t *testing.T) {
 		if code, _, errs := runStop(denv, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 2 || d.called("stop ") != 0 {
 			t.Fatalf("%s, holder down: %d %s; want a refusal", st, code, errs)
 		}
-		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 0 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") {
+		// The unit stops, but with the holder down nothing releases the
+		// lease: the stop says so and does not exit 0.
+		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 1 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") || !strings.Contains(out, "release not confirmed: the running holder's status could not be read") {
 			t.Fatalf("%s, holder down, --force --no-cut: %d %s %s", st, code, out, errs)
 		}
 	}
 	for _, st := range []string{"inactive", "failed"} {
 		h, env := startedHost(t, true)
 		_, _ = h.systemctl(context.Background(), "set-state", st)
-		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") {
-			t.Fatalf("%s: %d %s; want nothing to stop", st, code, out)
+		// Nothing to cut or stop; the lease record decides the answer, and
+		// the stopped unit's holder is never revoked.
+		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 1 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") || !strings.Contains(out, "not released: the unit is stopped") || len(h.lease.revoked()) != 0 {
+			t.Fatalf("%s: %d %s; want nothing to stop, not released", st, code, out)
+		}
+		h.lease.set(func(m *fakeLeaseMaster) { m.revoking, m.acked = true, true })
+		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || !strings.Contains(out, "released: the master recorded") {
+			t.Fatalf("%s, released: %d %s", st, code, out)
 		}
 	}
 }
@@ -774,7 +839,7 @@ func TestVolumeStopGuestConnectingAfterTheRead(t *testing.T) {
 		return nil
 	}
 	code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-	if code != 0 || !strings.Contains(out, "none connected (as counted") || !strings.Contains(out, "writes after it are on this host only") {
+	if code != 0 || !strings.Contains(out, "none connected (as counted") || !strings.Contains(out, "a write acknowledged after the cut (only from a guest that connected after the check) is on this host's disk only") {
 		t.Fatalf("guest after the read: %d %s %s", code, out, errs)
 	}
 }
@@ -807,5 +872,109 @@ func TestTheUnitOnlyFlagsAreListed(t *testing.T) {
 		if _, ok := mini[f]; ok {
 			t.Errorf("--%s is listed as unit-only but mini passes it", f)
 		}
+	}
+}
+
+// The stop's cut is observed (CutTime r7): one admission, then the cut is
+// read by its id while it progresses past the window, and the stop waits
+// for it instead of giving up at the window.
+func TestVolumeStopObservesALongCutByItsID(t *testing.T) {
+	h, env := startedHost(t, true)
+	env.Poll = 10 * time.Millisecond
+	h.cutMode.Store("observed")
+	code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 30 * time.Millisecond})
+	if code != 0 || h.posts.Load() != 1 || h.polls.Load() != 5 || h.called("stop sw-blockvolume@vol-a.service") != 1 {
+		t.Fatalf("stop over a progressing cut: %d %s (posts %d, answers %d)", code, errs, h.posts.Load(), h.polls.Load())
+	}
+}
+
+// A cut whose sequence stops rising is an unknown outcome once the window
+// and its slack pass: the stop refuses and leaves the unit running.
+func TestVolumeStopGivesUpUnknownWhenItsCutStopsProgressing(t *testing.T) {
+	prev := volumeCutSlack
+	volumeCutSlack = 50 * time.Millisecond
+	t.Cleanup(func() { volumeCutSlack = prev })
+	h, env := startedHost(t, true)
+	env.Poll = 10 * time.Millisecond
+	h.cutMode.Store("observed-silent")
+	code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 50 * time.Millisecond})
+	if code == 0 || !strings.Contains(errs, "unknown") || h.posts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 0 {
+		t.Fatalf("stop over a silent cut: %d %s (posts %d), want an unknown outcome with the unit left running", code, errs, h.posts.Load())
+	}
+}
+
+// The stop stops the unit only on its own cut's success in the protocol it
+// speaks: another cut's success after this stop's cut was admitted, or an
+// answer in an unsupported cut API version, is an unknown outcome and the
+// unit keeps running.
+func TestVolumeStopAcceptsOnlyItsOwnCutInItsProtocol(t *testing.T) {
+	for _, mode := range []string{"foreign-success", "bad-version-terminal", "bad-version-progress", "null-version", "unversioned-progress", "unversioned-with-id", "idless-refusal-after-progress", "unversioned-stalled-after-progress"} {
+		t.Run(mode, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			env.Poll = 5 * time.Millisecond
+			h.cutMode.Store(mode)
+			code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 100 * time.Millisecond})
+			if code == 0 || !strings.Contains(errs, "outcome is unknown") || strings.Contains(errs, "was refused") || h.posts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 0 {
+				t.Fatalf("%s: %d %s (posts %d), want unknown with the unit left running", mode, code, errs, h.posts.Load())
+			}
+		})
+	}
+}
+
+func TestVolumeStopDisablesBootStartAndStartEnablesItAgain(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	enabled := false
+	env.Systemctl = func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "enable" {
+			enabled = true
+		}
+		if args[0] == "disable" {
+			enabled = false
+		}
+		return h.systemctl(ctx, args...)
+	}
+	v := h.spec(false)
+	if c, _, er := runStart(env, v, startOpts{Wait: time.Second}); c != 0 || !enabled {
+		t.Fatalf("start=%d enabled=%v %s", c, enabled, er)
+	}
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 0 || enabled {
+		t.Fatalf("stop=%d enabled=%v %s", c, enabled, er)
+	}
+	enabled = true // An already inactive but enabled unit must also be disabled.
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 0 || enabled {
+		t.Fatalf("inactive stop=%d enabled=%v %s", c, enabled, er)
+	}
+	// Reboot starts only enabled units. The stop must have removed that setting.
+	if enabled {
+		t.Fatal("stopped unit would restart at boot")
+	}
+	if c, _, er := runStart(env, v, startOpts{Wait: time.Second}); c != 0 || !enabled {
+		t.Fatalf("restart=%d enabled=%v %s", c, enabled, er)
+	}
+}
+
+func TestVolumeStopReportsDisableFailureAndRerunRepairsIt(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	v := h.spec(false)
+	if c, _, er := runStart(env, v, startOpts{Wait: time.Second}); c != 0 {
+		t.Fatal(c, er)
+	}
+	fail := true
+	env.Systemctl = func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "disable" && fail {
+			return "denied", errors.New("disable failed")
+		}
+		return h.systemctl(ctx, args...)
+	}
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 1 || !strings.Contains(er, "stopped but could not disable boot start") {
+		t.Fatalf("disable failure=%d %s", c, er)
+	}
+	fail = false
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 0 || h.called("disable") != 1 {
+		t.Fatalf("repair=%d %s", c, er)
 	}
 }

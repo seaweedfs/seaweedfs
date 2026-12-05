@@ -179,7 +179,7 @@ func (l *chunkLayerImpl) precopyDetach(ctx context.Context, prepare func(context
 	pending := l.pending != nil
 	l.stMu.Unlock()
 	if externallyFrozen && !pending {
-		if err := l.admit(); err != nil {
+		if err := l.admit(ctx); err != nil {
 			return ChunkCutResult{}, err
 		}
 		tail := l.candidateTail()
@@ -493,7 +493,9 @@ func (l *chunkLayerImpl) lockPrecopy(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if l.capMu.TryLock() {
+	preempt := capturePreempt(ctx)
+	if l.capMu.tryLockPreemptible(preempt) {
+		CutCaptureAdmitted(ctx)
 		return nil
 	}
 	tick := time.NewTicker(10 * time.Millisecond)
@@ -503,7 +505,8 @@ func (l *chunkLayerImpl) lockPrecopy(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			if l.capMu.TryLock() {
+			if l.capMu.tryLockPreemptible(preempt) {
+				CutCaptureAdmitted(ctx)
 				return nil
 			}
 		}

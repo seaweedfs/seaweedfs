@@ -15,7 +15,8 @@ test, see [write test (scratch host only)](#write-test-scratch-host-only).
 
 ## Upgrade order
 
-Upgrade `blockmaster` first, then `blockvolume`. Assignments and workspace
+Upgrade the `sw-block` CLI first: it works with holders of its own version and one older, not the reverse. Then
+upgrade `blockmaster`, then `blockvolume`. Assignments and workspace
 lease requests require the assigned server id. A new volume against an older
 pre-release master stays not serving until the master is upgraded; an older
 volume must also be upgraded to gain the assignment guard. Do not use endpoint
@@ -512,18 +513,26 @@ mini uses the commands of the sections below; the steps there remain the way to 
 - It starts an **existing volume**: one already in blockmaster's cluster spec. Creating a volume from this command comes later; until then, for a new volume add it to the cluster spec and restart blockmaster (see "Required setup" above), then run `volume start`.
 - It writes `/etc/sw-block/volumes/<volume>.env` (the keys of `deploy/config/blockvolume.env`), resolves the volume's layout id at `--master` (with `--chunk-filer`: walstore-chunk), runs `systemctl enable --now`, waits until `/status` reports the volume Healthy (`--wait`, default 2m), and prints the connect command.
 - The unit's volume id is its instance name; the local data goes to `/var/lib/sw-block-volume/<volume>` unless `--durable-root` says otherwise.
+- Before starting a walstore-chunk unit, it reads blockmaster's current-holder fact, resolved from the authority line and committed placement. A successful reply from the preceding master version omits the current-holder, never-published and owner-unreadable markers; start and stop then use the legacy path, with no new revoke or move, preserving CLI-first upgrades. A new master reports an unreadable owner explicitly while preserving the full query status; automatic start/release still refuse. START never guesses ownership from bindings. Bindings reserve targets; they do not prove ownership. An unknown/inconsistent current holder or a volume served elsewhere is refused without force advice. With this host's binding, a clean release (ACK for this server/replica at the current epoch) issues a same-host clean move to epoch+1 using the retained binding, with no admin step. Its request id comes from the volume and released epoch; a lost-answer rerun starts directly once the issued grant is visible. A revoked bound line without that ACK is refused with exit 2, even after expiry; only a proven local owner gets the exact `ops workspace force-move ... --confirm-forced` command and possible-loss warning. Start never forces automatically. Without this host's binding, start follows the existing-line path after checking the master-reported owner, including an unrevoked first-grant line with no move or ACK.
 - The same command again is safe. Other settings over an existing file are refused unless `--replace`, and `--replace` is refused while the unit runs.
+- With `--iscsi-listen` on a port other than 3260, label the port for SELinux on each initiator host that logs in (EL9, enforcing): `sudo semanage port -a -t iscsi_port_t -p tcp <port>` (`semanage` is in `policycoreutils-python-utils`). Without it, `iscsiadm` discovery or login fails and the audit log shows an AVC denial for `iscsid` on that port. 3260 is labelled already. Each volume has its own iSCSI port, so label each one.
+- The unit is ordered after `sw-blockmaster.service` when both run on the host, but does not start it: a master you stopped stays stopped when a volume starts or restarts.
 
 **`sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]`**
 1. **Guests.** It refuses while a guest is connected (`/status/guests`: NVMe/TCP hosts and iSCSI sessions), unless `--force`. This protects a connected guest from I/O errors; it is not a completeness guarantee. A host that vanished (a killed VM, a partitioned host) still counts until its TCP connection closes: when you know nothing uses the volume, `--force` stops it. ublk and NVMe/RDMA guests are not counted.
 2. **Cut.** It takes a cut (walstore-chunk). When the cut fails or its outcome is unknown, it refuses and stops nothing: the local data is safe on this host, and the message gives the age of the object store's recovery point (from the holder's last cut; "age unknown (since restart)" after a restart). A cut that timed out keeps what it uploaded, so running the same command again continues from it. `--no-cut` stops without a cut. The time in the closing line is taken before the cut's request, so the cut covers every write before it.
-3. **Unit.** It runs `systemctl stop`. Only an `inactive` or `failed` unit is "nothing to stop". A unit in a transitional state (`activating`, `deactivating`, `reloading`) may still have a live holder, so the guest read and the cut stay; if the holder is down they refuse, and `--force --no-cut` stops the unit. The unit stays enabled, so it starts again at boot; `volume start` with the same flags starts it now.
+3. **Release mode.** It reads the master's bindings and prints the selected mode. If this host has no live binding for the volume, it uses the v1.1.0 path: cut, unit stop, no revoke. With this host's binding, it revokes the running holder's own epoch and waits, bounded by one lease, for the recorded clean release. The ACK retains the binding for the next same-host epoch+1 start; no admin preparation is needed. Only the recorded ACK reads `released`, never the unit's exit status. A moved volume prints `not released`; an unreadable record/status, refused or unanswered revoke, or missing ACK prints `release not confirmed`; either way the unit stops and exits 1. A stopped unit's rerun only reads the record. A revoked bound line without an ACK is refused by start; unknown or elsewhere ownership never receives force advice.
+4. **Unit.** It runs `systemctl stop`. Only an `inactive` or `failed` unit is "nothing to stop". A unit in a transitional state (`activating`, `deactivating`, `reloading`) may still have a live holder, so the guest read and the cut stay; if the holder is down they refuse, and `--force --no-cut` stops the unit. It then disables the unit, including an already inactive unit, so stop persists across reboot. A direct restart of a cleanly released epoch is refused by the holder (exit 79). Use `volume start` with the same flags to obtain the clean epoch+1 grant before starting it again.
 
 Its output ends with what it promises, and only that:
 
 ```text
-recovery point in the object store: the cut at <time>; writes after it are on this host only
+recovery point in the object store: the cut at <time>; the unit is stopped, and a write acknowledged after the cut (only from a guest that connected after the check) is on this host's disk only
 ```
+
+The line is printed after the unit stopped, so it speaks of the writes between the cut and the stop: with no guest counted at the check, only a guest that connected after it can have made one. A stop that went on with a guest connected or uncounted (`--force`) says so in the same place, and a `--no-cut` stop names the last confirmed cut instead.
+
+The commands print their own hints with the absolute path `/usr/local/bin/sw-block`: `sudo` on EL9 resets `PATH` to its `secure_path`, which has no `/usr/local/bin`, so a bare `sudo sw-block` is not found there. Run the commands of this page the same way on such a host.
 
 A walstore volume (no `--chunk-filer`) has no object store; its stop says so. `sw-block mini` stays a foreground trial with its own children; a mini and a unit cannot both serve one volume on a host (the host volume lock, and the store's lock on its root).
 
@@ -698,7 +707,7 @@ and symptoms: [volume lifecycle](volume-lifecycle.md).
 
 For an RF1 chunk volume with a workspace lease, inspect the current logical
 holder with `sw-block ops workspace show --master MASTER --volume V`. Copy the
-replica and epoch exactly. The view prints the master's lease state, recorded
+replica and epoch exactly. The view prints the master's current-holder fact, lease state, recorded
 revocation ACK (including its HEAD generation), move records and bindings. It
 does not infer a physical holder from the binding list; a binding is not proof
 of a current assignment. Reported validity is a snapshot, not permission to
@@ -948,7 +957,7 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 
    Restart blockmaster to read it (it reads the cluster spec only at start). Volumes already serving keep serving through a short restart: each holder renews every 10 s or less and may serve until 20 s after its last renewal (the 30 s lease less half the 20 s clock-skew margin, with defaults), so a blockmaster that answers again within 10 s interrupts nothing (`TestPhase0BaselineMasterKilledAndRestartedUnderWrites`: killed and back after 5 s, no guest write fails). A longer restart is fail-closed: a holder whose lease ends stops I/O, exits 75 (`reason=lease_expired`), is started again by the unit and waits, and serves again once blockmaster is back and its barrier has passed, at least 50 s after the restart (`TestPhase0BaselineMasterDown60sOneVolume`, `TestUnitSurvivesTenMinuteMasterOutage`). Add restore targets ahead of time, several at once, to restart less often.
 
-   An entry without `size_bytes` creates no volume record; the restore creates it, with the snapshot's geometry. An entry with `size_bytes` creates an ordinary empty volume, and the restore into it is then refused with `target_exists` (`v2 is bound to another restore request`).
+   An entry without `size_bytes` creates no volume record; the restore creates it, with the snapshot's geometry. An entry with `size_bytes` creates an ordinary empty volume, and the restore into it is then refused with `target_exists` (`v2 already exists as a volume (for example a cluster-spec entry with size_bytes, which creates it empty)`). An entry missing altogether is refused with `not_admitted` (`volume "v2" is not in the static topology and the lifecycle product loop is off`): add the entry without `size_bytes` and restart blockmaster.
 2. **Create the restore:**
 
    ```bash

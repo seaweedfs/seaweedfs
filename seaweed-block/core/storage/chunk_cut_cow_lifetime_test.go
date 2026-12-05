@@ -440,7 +440,7 @@ func TestCutCOWV3_TwoWritersOneSaveAndCloseJoinsSavedReader(t *testing.T) {
 func TestCutCOWV3_ObservedFenceAbortsAndWakesWriters(t *testing.T) {
 	s, l, f, gate := cowFixture(t)
 	var fenced atomic.Bool
-	l.cfg.CaptureAllowed = func() error {
+	l.cfg.CaptureAllowed = func(context.Context) error {
 		if fenced.Load() {
 			return errChunkLayerFenced
 		}

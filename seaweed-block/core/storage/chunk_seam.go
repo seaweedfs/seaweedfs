@@ -226,8 +226,9 @@ func chunkHeadIsDetached(h chunkHead) bool { return h.State == chunkHeadDetached
 // exists, or once existed, fails with errChunkKeyExists and never replaces
 // stored bytes. CASHead installs next only when the stored HEAD matches
 // expected and returns the new generation; a mismatch fails with
-// errChunkHeadPrecondition. Any other CASHead error leaves the outcome
-// unknown: the caller re-reads HEAD after every such result before any
+// errChunkHeadPrecondition. errChunkHeadWriteRefused proves this call made
+// no conditional write and preserves its typed refusal. Any other CASHead
+// error leaves the outcome unknown: the caller re-reads HEAD before any
 // further CAS, never retries blindly, and reports no success or frontier
 // advance while it is unresolved.
 //
@@ -352,8 +353,11 @@ type chunkLayerConfig struct {
 	// that last check and the CAS. Publication safety across a demotion
 	// rests on the epoch: a new primary's takeover raises the HEAD epoch, so
 	// the old primary's CAS fails and it fences (C6). Nil allows capture.
-	// COW workers may call this concurrently, between chunk claims.
-	CaptureAllowed func() error
+	// COW workers may call this concurrently, between chunk claims. ctx is
+	// the cut's: the check is made with the capture lock held, so a wait in it
+	// (the owner's own locks) must end when ctx does, and the cut then ends
+	// with ctx's error instead of holding the capture.
+	CaptureAllowed func(ctx context.Context) error
 	// ReadMissTimeout bounds one OnReadMiss remote fetch.
 	ReadMissTimeout time.Duration
 	// HydrationWorkers bounds layer-owned fetches (0 defaults to 2).
@@ -463,8 +467,9 @@ type chunkCutStats struct {
 	COWSaveNs          int64
 	COWWaitNs          int64
 	// BarrierPauseNs is the guest pause: from the capture barrier's Lock
-	// request until it is released. LockWaitNs is its first part, the wait for
-	// writers already holding the capture barrier shared.
+	// request to the start of its Unlock (BarrierReleaseNs below is the rest).
+	// LockWaitNs is its first part, the wait for writers already holding the
+	// capture barrier shared.
 	BarrierPauseNs  int64
 	LockWaitNs      int64
 	DrainNs         int64
@@ -473,6 +478,8 @@ type chunkCutStats struct {
 	SyncNs          int64
 	CopyNs          int64
 	CandidateChunks int
+	// UploadedChunks and UploadedBytes describe this attempt only; payloads
+	// retained from previous attempts are reported by StagedChunksUsed.
 	UploadedChunks  int
 	UploadedBytes   int64
 	ZeroedChunks    int
@@ -482,6 +489,12 @@ type chunkCutStats struct {
 	MapPersistNs    int64
 	CASResult       string
 	TotalNs         int64
+
+	// BarrierReleaseNs is the barrier's release, outside the guest pause: the
+	// Unlock (which wakes each guest writer parked on the barrier), releasing
+	// the flusher hold and waking the flusher. A failed sync's exit splits the
+	// same way.
+	BarrierReleaseNs int64
 	// Pre-copy (staging by the copy-on-write side budget, M5 Stage):
 	// StageRounds staging rounds staged StagedChunks chunks outside the
 	// barrier; StagedChunksUsed of the uploads in HEAD came from staging.
@@ -689,6 +702,7 @@ var (
 	errChunkLayerNotImplemented = errors.New("storage: chunk layer not implemented")
 	errChunkKeyExists           = errors.New("storage: chunk key already exists")
 	errChunkHeadPrecondition    = errors.New("storage: chunk HEAD precondition failed")
+	errChunkHeadWriteRefused    = errors.New("storage: chunk HEAD write refused before publication")
 	errChunkHeadDeleted         = errors.New("storage: chunk HEAD is being deleted or deleted")
 	errChunkLayerFenced         = errors.New("storage: chunk layer fenced")
 	errChunkEvictRefused        = errors.New("storage: chunk eviction refused")

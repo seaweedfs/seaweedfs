@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -27,7 +28,7 @@ func heldReproposalSchedule(t *testing.T, releaseWhileRefused bool) {
 	f := newFakeChunkRemote()
 	var refuse atomic.Bool
 	cfg := ctConfig(1)
-	cfg.CaptureAllowed = func() error {
+	cfg.CaptureAllowed = func(context.Context) error {
 		if refuse.Load() {
 			return errTestDemoted
 		}

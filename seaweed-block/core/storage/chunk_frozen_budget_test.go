@@ -110,7 +110,7 @@ func TestFrozenFinalOverrideKeepsAuthorityAndCloseGuards(t *testing.T) {
 				}
 				want = ErrChunkLayerClosed
 			} else {
-				l.cfg.CaptureAllowed = func() error { return ErrChunkLayerFenced }
+				l.cfg.CaptureAllowed = func(context.Context) error { return ErrChunkLayerFenced }
 			}
 			_, err := l.PrecopyDetach(frozenContext(t, time.Minute, true), func() bool { t.Fatal("override bypassed gate"); return true })
 			after := f.stats()

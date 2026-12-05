@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Refuses internal names in what a pull request makes public: the lines it
 # adds, its commit messages, its title and its description. This repository is
-# public; internal seat names and internal file-share paths do not belong in it.
+# public; internal names, machine paths and raw run artifacts do not belong in it.
 #
 # Usage: public-text-check.sh MERGE_BASE HEAD TITLE_FILE BODY_FILE
 # Exit 0: clean. Exit 1: at least one hit (each printed). Exit 2: usage.
@@ -18,8 +18,9 @@ git rev-parse -q --verify "$mb^{commit}" >/dev/null && git rev-parse -q --verify
   { echo "public-text: unknown commit $mb or $head" >&2; exit 2; }
 # match: a grep error fails the check instead of reading as "no hit".
 match() { local rc=0; grep -E -i -- "$pat" "$@" || rc=$?; [ "$rc" -le 1 ] || { echo "public-text: grep failed ($rc)" >&2; exit 2; }; }
-pat='(claude|codex)0[0-9]|share[/\]rdma|V:[/\]share|diskstation'
-out=$(mktemp); trap 'rm -f "$out"' EXIT
+pat='(claude|codex)0[0-9]|share[/\]rdma|V:[/\]share|diskstation|/home/[^/[:space:]]+/|(^|[^[:alnum:]_])pid[[:space:]]*[:=][[:space:]]*[0-9]+|[0-9]+[[:space:]]+cores[[:space:]]+with[[:space:]]+[0-9]+([.][0-9]+)?[[:space:]]*(KB|MB|GB|KiB|MiB|GiB)?[[:space:]]+heap|docs/spec/([^/[:space:]]+/)*recorded-[^/[:space:]]+'
+out=$(mktemp); paths=; trap 'rm -f "$out" "$paths"' EXIT
+paths=$(mktemp)
 report() { # report WHERE < matching lines
   local where=$1 line
   while IFS= read -r line; do
@@ -27,6 +28,17 @@ report() { # report WHERE < matching lines
 ' "$where" "${line:0:160}" >>"$out"
   done
 }
+# Raw run artifacts are not public specs, even with scrubbed contents.
+# Allow deletions so existing artifacts can be removed.
+if ! git diff --name-only -z --no-renames --diff-filter=ACMT "$mb" "$head" -- docs/spec/ >"$paths"; then
+  echo 'public-text: cannot enumerate artifact paths' >&2
+  exit 2
+fi
+while IFS= read -r -d '' path; do
+  if [[ $path =~ ^docs/spec/(.*/)?recorded-[^/]+(/|$) ]]; then
+    printf '%s\n' "$path" | report "artifact path"
+  fi
+done <"$paths"
 # Added lines of the diff, with file and line number.
 git diff --no-color --no-renames -U0 "$mb" "$head" -- . \
   ':(exclude).github/scripts/public-text-check.sh' ':(exclude).github/scripts/public-text-check-test.sh' |

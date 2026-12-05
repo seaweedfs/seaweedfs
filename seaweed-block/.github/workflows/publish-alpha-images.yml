@@ -7,7 +7,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 env:
@@ -72,11 +72,16 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Release asset controls
+        run: python3 -I .github/scripts/release-binary-assets-test.py
+
       - name: Build and push block image
+        id: block
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/k8s/g15b/Dockerfile.sw-block
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.tags.outputs.block_tags }}
 
@@ -87,3 +92,13 @@ jobs:
           file: deploy/k8s/g15b/Dockerfile.blockcsi
           push: true
           tags: ${{ steps.tags.outputs.csi_tags }}
+
+      - name: Attach matching Linux binaries to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BLOCK_DIGEST: ${{ steps.block.outputs.digest }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          bash .github/scripts/release-binary-assets.sh "${BLOCK_IMAGE}@${BLOCK_DIGEST}" \
+            "$revision" "$GITHUB_REF_NAME" "$RUNNER_TEMP/block-release"

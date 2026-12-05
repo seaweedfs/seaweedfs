@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -118,6 +119,9 @@ func TestUploadPacingRefusalSendsNoChunk(t *testing.T) {
 	budget := &pacingCounter{}
 	p := fixture.provider(t, t.TempDir(), v1View(), "s/r1", func(cfg *durable.ProviderConfig) {
 		cfg.ChunkBudget = budget
+		// The persistent pacing refusal retries until the silence window;
+		// its cause and zero-upload assertion do not need five real minutes.
+		cfg.ChunkCutTimeout = time.Second
 	})
 	s := openRecovered(t, p)
 	if _, err := s.Write(1, block(0x6B)); err != nil {

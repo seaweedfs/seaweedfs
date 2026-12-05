@@ -42,8 +42,8 @@ func TestMasterAuthorizationTableCoversEveryMethod(t *testing.T) {
 	}
 	// SubscribeProbeRounds and AnswerProbe (the promotion probe round) are
 	// node-only, each for the caller's own server id.
-	if len(registered) != 32 {
-		t.Fatalf("%d registered methods; the table was written for 32 (FinalizeFormat and RetireHost added, admin and strict; FormatLevel added, a viewer's read): review the new ones", len(registered))
+	if len(registered) != 33 {
+		t.Fatalf("%d registered methods; the table was written for 33 (FinalizeFormat and RetireHost added, admin and strict; FormatLevel added, a viewer's read; GetReplicaStore added, node-only for the caller's own server id): review the new ones", len(registered))
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1074,6 +1075,7 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 	fs.StringVar(&claimProfile, "claim-profile", "", "promotion-readiness claim profile for live evidence")
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
+	masterTLS := evidenceMasterTLSFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
@@ -1090,7 +1092,7 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 	} else if masterAPIAddr != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		cluster, err = readMasterClusterEvidence(ctx, masterAPIAddr)
+		cluster, err = readMasterClusterEvidenceWithTLS(ctx, masterAPIAddr, masterTLS)
 	} else {
 		if productRevision == "" {
 			productRevision = buildinfo.Version("sw-block")
@@ -1190,16 +1192,7 @@ func liveNodeEvidenceNamespace(namespace string) string {
 }
 
 func readMasterClusterEvidence(ctx context.Context, masterAddr string) (ops.ClusterEvidence, error) {
-	conn, err := link.DialMasterFromEnv(masterAddr)
-	if err != nil {
-		return ops.ClusterEvidence{}, err
-	}
-	defer conn.Close()
-	resp, err := control.NewClusterEvidenceServiceClient(conn).GetClusterStatus(ctx, &control.GetClusterStatusRequest{})
-	if err != nil {
-		return ops.ClusterEvidence{}, err
-	}
-	return clusterEvidenceFromWire(resp), nil
+	return readMasterClusterEvidenceWithTLS(ctx, masterAddr, nil)
 }
 
 func clusterEvidenceFromWire(resp *control.ClusterStatusResponse) ops.ClusterEvidence {
@@ -1425,6 +1418,7 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&claimProfile, "claim-profile", "", "promotion-readiness claim profile for live evidence")
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
+	masterTLS := evidenceMasterTLSFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return ops.VolumeStatusExitInvalid
 	}
@@ -1447,7 +1441,7 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 	case masterAPIAddr != "":
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		cluster, err = readMasterClusterEvidence(ctx, masterAPIAddr)
+		cluster, err = readMasterClusterEvidenceWithTLS(ctx, masterAPIAddr, masterTLS)
 	default:
 		if productRevision == "" {
 			productRevision = buildinfo.Version("sw-block")
@@ -1531,6 +1525,7 @@ func runOpsDashboard(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
 	fs.DurationVar(&serveDuration, "serve-duration", 0, "optional test duration; 0 serves until interrupted")
+	masterTLS := evidenceMasterTLSFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return ops.VolumeStatusExitInvalid
 	}
@@ -1545,6 +1540,7 @@ func runOpsDashboard(args []string, stdout, stderr io.Writer) int {
 		Namespace:         namespace,
 		MasterAddr:        masterAddr,
 		MasterAPIAddr:     masterAPIAddr,
+		MasterTLS:         masterTLS,
 		EvidenceOutDir:    evidenceOutDir,
 		ProductRevision:   productRevision,
 		ClaimProfile:      claimProfile,
@@ -1617,6 +1613,7 @@ type dashboardClusterOptions struct {
 	Namespace         string
 	MasterAddr        string
 	MasterAPIAddr     string
+	MasterTLS         *link.TLSFiles
 	EvidenceOutDir    string
 	ProductRevision   string
 	ClaimProfile      string
@@ -1636,7 +1633,7 @@ func loadDashboardCluster(options dashboardClusterOptions) (ops.ClusterEvidence,
 	case options.MasterAPIAddr != "":
 		ctx, cancel := context.WithTimeout(context.Background(), options.Timeout)
 		defer cancel()
-		cluster, err = readMasterClusterEvidence(ctx, options.MasterAPIAddr)
+		cluster, err = readMasterClusterEvidenceWithTLS(ctx, options.MasterAPIAddr, options.MasterTLS)
 		live = true
 	default:
 		productRevision := options.ProductRevision
@@ -1696,7 +1693,10 @@ type helmValuesImage struct {
 }
 
 type helmValuesBlockmaster struct {
-	StateHostPath string `yaml:"stateHostPath,omitempty"`
+	// StateHostPath is written even when empty (ephemeral), so the chart's
+	// hostpath default is never inherited silently.
+	StateHostPath *string           `yaml:"stateHostPath,omitempty"`
+	NodeSelector  map[string]string `yaml:"nodeSelector,omitempty"`
 }
 
 type helmValuesRestart struct {
@@ -1802,8 +1802,8 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&chapUsername, "chap-username", "sw-block", "iSCSI CHAP username")
 	fs.StringVar(&chapSecret, "chap-secret", "", "iSCSI CHAP shared secret; generated when needed and omitted")
 	fs.BoolVar(&stage2Multipath, "stage2-multipath", false, "enable Stage 2 multipath chart values")
-	fs.StringVar(&restartPersistence, "restart-persistence", "ephemeral", "restart persistence mode: ephemeral or hostpath")
-	fs.StringVar(&stateHostPath, "state-hostpath", "/var/lib/sw-block", "hostPath base used when --restart-persistence=hostpath")
+	fs.StringVar(&restartPersistence, "restart-persistence", "hostpath", "restart persistence mode: hostpath (default) or ephemeral (ephemeral restart persistence loses all data whenever a holder pod restarts)")
+	fs.StringVar(&stateHostPath, "state-hostpath", "/var/lib/sw-block/k8s", "hostPath base used when --restart-persistence=hostpath")
 	fs.StringVar(&frontendIPMapRaw, "frontend-ip-map", "", "optional comma-separated Kubernetes node to frontend/data-plane IP map, for example m01=10.0.0.181,m02=10.0.0.184")
 	fs.StringVar(&frontendClass, "frontend-network-class", "", "network class for --frontend-ip-map values: management_lan, 100gbe_tcp, or 100gbe_roce")
 	fs.DurationVar(&timeout, "timeout", 10*time.Second, "kubectl discovery timeout")
@@ -1933,8 +1933,15 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	}
 	values.Restart = &helmValuesRestart{Mode: restartPersistence}
 	if restartPersistence == "hostpath" {
-		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: stateHostPath}
-		values.Restart.StateHostPath = stateHostPath
+		// blockmaster's stores live on one node: pin it to the first selected one.
+		// Its stores and the volumes' state get separate paths under the base,
+		// so a holder pod never mounts blockmaster's stores.
+		masterPath := path.Join(stateHostPath, "master")
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &masterPath, NodeSelector: map[string]string{"kubernetes.io/hostname": selected[0].Name}}
+		values.Restart.StateHostPath = path.Join(stateHostPath, "volumes")
+	} else {
+		ephemeral := ""
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &ephemeral}
 	}
 	for i, node := range selected {
 		ip := node.InternalIP
@@ -2003,6 +2010,10 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "restart_persistence_mode=%s\n", restartPersistence)
 	if restartPersistence == "hostpath" {
 		fmt.Fprintf(stdout, "state_hostpath=%s\n", stateHostPath)
+		fmt.Fprintf(stdout, "master_state_hostpath=%s\n", path.Join(stateHostPath, "master"))
+		fmt.Fprintf(stdout, "volume_state_hostpath=%s\n", path.Join(stateHostPath, "volumes"))
+	} else {
+		fmt.Fprintln(stdout, "warning=ephemeral restart persistence loses all data whenever a holder pod restarts")
 	}
 	return ops.VolumeStatusExitOK
 }

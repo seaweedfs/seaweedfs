@@ -17,7 +17,7 @@ func TestWorkspaceBindingCallReconcilesItsVolumeAndRetries(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires the binding store's supported directory fsync")
 	}
-	want := []bindingRetirement{{"recover", "node-a", 1}, {"recover", "node-b", 2}, {"recover", "node-c", 4}}
+	want := []bindingRetirement{{"recover", "node-a", 1}, {"recover", "node-b", 2}}
 
 	h := bindingReconcileHistory(t, false)
 	rec := &interruptedBindingStore{workspaceBindingStore: h.lifecycle.WorkspaceBindings}
@@ -55,7 +55,13 @@ func TestWorkspaceBindingCallReconcilesItsVolumeAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range got {
-		epoch := map[string]uint64{"node-a": 1, "node-b": 2, "node-c": 4}[b.ServerID]
+		if b.ServerID == "node-c" {
+			if b.Retired {
+				t.Fatalf("ACK retired restart reservation: %+v", b)
+			}
+			continue
+		}
+		epoch := map[string]uint64{"node-a": 1, "node-b": 2}[b.ServerID]
 		if !b.Retired || b.RetiredEpoch != epoch {
 			t.Fatalf("the next call did not finish the interrupted volume's retirements: %+v", got)
 		}

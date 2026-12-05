@@ -98,3 +98,20 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
   secret:
     secretName: {{ . }}
 {{- end -}}
+
+{{/*
+The generated blockvolume pods' state path on each node: restartPersistence.stateHostPath when set; empty, the
+volumes directory beside blockmaster's when blockmaster's path ends in /master (this release's layout); otherwise
+blockmaster's own path (the shared layout of a v1.1.0 install). "" with ephemeral state.
+*/}}
+{{- define "seaweed-block.volumeStatePath" -}}
+{{- $master := .Values.blockmaster.stateHostPath | default "" -}}
+{{- if not $master -}}
+{{- else if .Values.restartPersistence.stateHostPath -}}
+{{- clean .Values.restartPersistence.stateHostPath -}}
+{{- else if eq (base (clean $master)) "master" -}}
+{{- printf "%s/volumes" (dir (clean $master)) | clean -}}
+{{- else -}}
+{{- clean $master -}}
+{{- end -}}
+{{- end -}}

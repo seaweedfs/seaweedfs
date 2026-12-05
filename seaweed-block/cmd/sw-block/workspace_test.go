@@ -56,6 +56,11 @@ func (f *fakeWorkspace) total() int {
 	return n
 }
 
+func (f *fakeWorkspace) RegisterWorkspaceBinding(_ context.Context, q *control.WorkspaceBinding) (*control.WorkspaceBinding, error) {
+	f.count("RegisterWorkspaceBinding")
+	return q, nil
+}
+
 func (f *fakeWorkspace) QueryWorkspace(context.Context, *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
 	f.count("QueryWorkspace")
 	return f.status, nil

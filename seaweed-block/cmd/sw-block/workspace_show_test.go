@@ -91,7 +91,7 @@ func TestWorkspaceShowOrdersOperatorIdentityWithoutInventingAHost(t *testing.T) 
 		}
 		last = at
 	}
-	if !strings.Contains(out, "host: unknown (not recorded by the master)") {
+	if !strings.Contains(out, "host: unknown (not proven by the master's current-holder projection)") {
 		t.Fatalf("physical host must remain unknown: %q", out)
 	}
 }
@@ -110,5 +110,14 @@ func TestWorkspaceShowRefusesBadUsageAndClassifiesRPCFailure(t *testing.T) {
 	code, out, errOut := runCLI([]string{"ops", "workspace", "show", "--master", "master:19090", "--volume", "vol"})
 	if code != wsExitUnknown || out != "" || !strings.Contains(errOut, "query unavailable") || len(r.requests) != 1 {
 		t.Fatalf("exit=%d out=%q err=%q requests=%d", code, out, errOut, len(r.requests))
+	}
+}
+
+func TestWorkspaceShowUsesTheRecordedCurrentHolderInsteadOfPreparedTargets(t *testing.T) {
+	r := &workspaceShowRecorder{reply: &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: "vol", ReplicaId: "r1", Epoch: 1}, CurrentHolder: &control.WorkspaceIdentity{VolumeId: "vol", ReplicaId: "r1", Epoch: 1, ServerId: "node-a"}, Bindings: []*control.WorkspaceBinding{{VolumeId: "vol", ServerId: "node-b"}}}}
+	installShowRecorder(t, r)
+	code, out, errs := runCLI([]string{"ops", "workspace", "show", "--master", "master:19090", "--volume", "vol"})
+	if code != 0 || !strings.Contains(out, "host: node-a (master's current authority holder)") || strings.Contains(out, "host: unknown") {
+		t.Fatalf("code=%d %s %s", code, out, errs)
 	}
 }

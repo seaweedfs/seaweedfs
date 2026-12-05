@@ -1,6 +1,6 @@
 //go:build unix
 
-package main_test
+package weedtest
 
 import (
 	"errors"
@@ -32,11 +32,11 @@ func testPortClaimDir() string {
 	return "/tmp/swblock-test-port-claims"
 }
 
-// claimHostPort takes port p for this process, host-wide; false when another
+// Claim takes port p for this process, host-wide; false when another
 // process holds it. Only "would block" means held: any other error (the
 // directory or file cannot be opened) is reported once, with its path, and
 // the port is left to the caller's listen probe, as without claims.
-func claimHostPort(p int) bool {
+func Claim(p int) bool {
 	hostPortClaims.Lock()
 	defer hostPortClaims.Unlock()
 	if hostPortClaims.files == nil {

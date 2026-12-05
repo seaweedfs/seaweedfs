@@ -3,6 +3,7 @@ Machine/INV: <kind> / <INV rows>
 Model: <Module.Action; OtherModule.Action, or NONE (pure function of Module) for mapped files>
 Red-first: <commit + test that failed on the base, or NONE: reason>
 Simplest: <the simplest version, and what this PR did not add>
+Time bounds: <none, or each fixed time bound this PR adds or changes, with its class and model row as listed in docs/time-bounds.tsv>
 
 Five questions, answered in plain words before review:
 Serves: <which statement of the specification or the docs this change serves>

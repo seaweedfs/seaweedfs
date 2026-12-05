@@ -4,11 +4,10 @@ name: post-merge-review paths
 # every changed file is allowed by .github/post-merge-review-allow.txt.
 # This check fails such a PR otherwise; without the label it passes.
 #
-# pull_request_target: the workflow, the allow list and the script all come
-# from the base branch, so a PR cannot change its own check. The PR's code is
-# never checked out or run: only its commit is fetched, for the file list.
+# A read-only pull_request run executes validators and the allow list from
+# a separate base-commit checkout. The PR head is inspected only as objects.
 on:
-  pull_request_target:
+  pull_request:
     # edited: a retarget changes the base, and with it the diff.
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
@@ -22,11 +21,7 @@ concurrency:
 jobs:
   paths:
     name: post-merge-review paths
-    # GitHub-hosted: on the self-hosted runners this job ended in 'Set up
-    # job' with no log on every runner (2026-11-29), while spec trace, on the
-    # same runners, passes. Unlabelled PRs only echo here, so the hosted
-    # queue costs little; the merge gate does not wait for it unless the PR
-    # is labelled.
+    # Forks and same-repository PRs use the same disposable runner.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -39,10 +34,12 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-base
           fetch-depth: 0
           persist-credentials: false
 
       - name: Check changed paths
+        working-directory: trusted-base
         if: ${{ contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
         env:
           BASE: ${{ github.event.pull_request.base.sha }}

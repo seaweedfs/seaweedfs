@@ -345,7 +345,7 @@ func TestChunkLayer_C4_WritesDuringUploadAndBaseAreCapturedNext(t *testing.T) {
 	f := newFakeChunkRemote()
 	var gate atomic.Value // error or nil
 	cfg := ctConfig(1)
-	cfg.CaptureAllowed = func() error {
+	cfg.CaptureAllowed = func(context.Context) error {
 		if e, _ := gate.Load().(error); e != nil {
 			return e
 		}
@@ -731,7 +731,7 @@ func TestChunkLayer_C6_DemotedBeforeFinalCheckDoesNotPublish(t *testing.T) {
 	f := newFakeChunkRemote()
 	var demoted atomic.Bool
 	cfg := ctConfig(1)
-	cfg.CaptureAllowed = func() error {
+	cfg.CaptureAllowed = func(context.Context) error {
 		if demoted.Load() {
 			return errors.New("not a healthy primary")
 		}

@@ -18,7 +18,11 @@ type ChunkPeriodicCutter interface {
 var _ ChunkPeriodicCutter = (*chunkLayerImpl)(nil)
 
 func (l *chunkLayerImpl) CutUnlessCutSince(ctx context.Context, seq uint64) (chunkCutResult, bool, error) {
-	l.capMu.Lock()
+	ctx, stop := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stop()
+	if err := l.lockPrecopy(ctx); err != nil {
+		return chunkCutResult{}, false, CutWindowError(ctx, err)
+	}
 	defer l.unlockCap() // delivers the cut's OnPublishSettled report after the lock
 	l.stMu.Lock()
 	cur := l.stats.CutSeq

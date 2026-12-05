@@ -213,7 +213,11 @@ func (h *SCSIHandler) HandleCommand(ctx context.Context, cdb [16]byte, dataOut [
 			return *r
 		}
 		log.Printf("iscsi: SCSI SYNCHRONIZE_CACHE handler entry opcode=0x%02x", cdb[0])
-		if err := h.backend.Sync(ctx); err != nil {
+		// Profiled like NVMe/TCP and ublk flushes (WriteProfile.DurabilityLatency.Frontend).
+		syncCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, "flush")
+		err := h.backend.Sync(syncCtx)
+		trace.Finish(err != nil)
+		if err != nil {
 			log.Printf("iscsi: SCSI SYNCHRONIZE_CACHE backend.Sync FAILED: %v", err)
 			return mapBackendError(ctx, err, "sync")
 		}
@@ -302,7 +306,10 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 			expectedBytes, len(dataOut))
 		return illegalRequest(ASCInvalidFieldInCDB, 0x00, "dataOut shorter than expected")
 	}
-	_, err := h.backend.Write(ctx, int64(lba)*int64(h.blockSize), dataOut[:expectedBytes])
+	// Profiled like NVMe/TCP and ublk writes (WriteProfile.DurabilityLatency.Frontend).
+	writeCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, "write")
+	_, err := h.backend.Write(writeCtx, int64(lba)*int64(h.blockSize), dataOut[:expectedBytes])
+	trace.Finish(err != nil)
 	if err != nil {
 		log.Printf("iscsi: SCSI WRITE backend.Write FAILED lba=%d: %v", lba, err)
 		return mapBackendError(ctx, err, "write")

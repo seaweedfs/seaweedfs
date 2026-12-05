@@ -27,6 +27,7 @@ type OwnProgress struct {
 // call picks again from the current HEAD.
 func (l *chunkLayerImpl) OwnBatch(ctx context.Context, n int, foreign func(key string) bool) (OwnProgress, error) {
 	l.capMu.Lock()
+	CutCaptureAdmitted(ctx) // a held (queued) owner's window starts at its admission
 	defer l.capMu.Unlock()
 	l.stMu.Lock()
 	var picked []uint64

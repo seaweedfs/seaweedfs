@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math/rand"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,93 +17,20 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 )
 
 // The B arm uses a real filer so the child and parent observe the same HEAD.
 // Run with CHUNKSTORE_WEED=/path/to/weed and -tags chunkstore_integration.
+// A start that fails (a server cannot bind a port another process took) is
+// started again on fresh ports.
 func qd1LayoutWeed(t *testing.T) string {
 	t.Helper()
 	weed := os.Getenv("CHUNKSTORE_WEED")
 	if weed == "" {
 		t.Skip("CHUNKSTORE_WEED not set")
 	}
-	dir := t.TempDir()
-	used := map[int]bool{}
-	port := func() int {
-		t.Helper()
-		for i := 0; i < 200; i++ {
-			p := 20000 + rand.Intn(20000)
-			if used[p] || used[p+10000] {
-				continue
-			}
-			ok := true
-			for _, n := range []int{p, p + 10000} {
-				l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", n))
-				if err != nil {
-					ok = false
-					break
-				}
-				l.Close()
-			}
-			if ok {
-				used[p], used[p+10000] = true, true
-				return p
-			}
-		}
-		t.Fatal("no free local port pair")
-		return 0
-	}
-	mp, vp, fp := port(), port(), port()
-	run := func(name string, args ...string) {
-		t.Helper()
-		f, err := os.Create(filepath.Join(dir, name+".log"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(weed, args...)
-		cmd.Dir, cmd.Stdout, cmd.Stderr = dir, f, f
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-			_ = f.Close()
-			if t.Failed() {
-				b, _ := os.ReadFile(f.Name())
-				if len(b) > 4000 {
-					b = b[len(b)-4000:]
-				}
-				t.Logf("%s log tail:\n%s", name, b)
-			}
-		})
-	}
-	wait := func(addr string) {
-		t.Helper()
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-			if err == nil {
-				_ = c.Close()
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		t.Fatalf("%s did not start", addr)
-	}
-	for _, name := range []string{"m", "v", "f"} {
-		if err := os.Mkdir(filepath.Join(dir, name), 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	master := fmt.Sprintf("127.0.0.1:%d", mp)
-	run("master", "master", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", mp), "-mdir="+filepath.Join(dir, "m"), "-volumeSizeLimitMB=256", "-defaultReplication=000")
-	wait(master)
-	run("volume", "volume", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+master, "-max=32")
-	run("filer", "filer", "-ip=127.0.0.1", fmt.Sprintf("-port=%d", fp), "-master="+master, "-defaultStoreDir="+filepath.Join(dir, "f"))
-	grpc := fmt.Sprintf("127.0.0.1:%d", fp+10000)
-	wait(grpc)
-	return grpc
+	return weedtest.Start(t, weed, t.TempDir(), weedtest.Options{SizeMB: 256, Max: 32}).FilerGRPC
 }
 
 func qd1LayoutProvider(t *testing.T, root, grpc, base, idText string) (*durable.DurableProvider, *durable.StorageBackend) {

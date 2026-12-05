@@ -132,7 +132,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Closed` | bool | the backend was closed |
 | `Volumes[].WriteProfile` | object | write-path counters since start |
 | `Volumes[].WriteProfile.DurabilityLatency` | object | latency distributions of writes, flushes and syncs |
-| `Volumes[].WriteProfile.DurabilityLatency.Frontend` | object | per-request latency at the frontend, by stage |
+| `Volumes[].WriteProfile.DurabilityLatency.Frontend` | object | per-request latency at the frontend (NVMe/TCP, iSCSI and ublk), by stage |
 | `Volumes[].WriteProfile.DurabilityLatency.Frontend.WriteTotal` | object | end-to-end latency of writes |
 | `Volumes[].WriteProfile.DurabilityLatency.Frontend.WriteTotal.Count` | uint64 | samples observed |
 | `Volumes[].WriteProfile.DurabilityLatency.Frontend.WriteTotal.SumNanos` | uint64 | their total nanoseconds |
@@ -275,6 +275,8 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.inProgress` | bool | a maintenance callback is running |
 | `Volumes[].Chunk.Maintenance.currentStartNs` | int64 | unix ns start of the running pass; zero when idle |
 | `Volumes[].Chunk.Maintenance.lastPass` | object | absent until a pass ends (omitted when empty) |
+| `Volumes[].Chunk.Maintenance.lastPass.processed` | int64 | strict completed-work cursor advances in this pass |
+| `Volumes[].Chunk.Maintenance.lastPass.errorCode` | string | no_progress when the inactivity window ends (omitted when empty) |
 | `Volumes[].Chunk.Maintenance.lastPass.skipReason` | ListRetirementSkipReason (string) | conservative list-page retirement skip; never changes serving or the pass outcome (omitted when empty) |
 | `Volumes[].Chunk.Maintenance.lastPass.atNs` | int64 | unix ns when the pass ended |
 | `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | all objects considered for removal |
@@ -347,23 +349,24 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.LastCut.COWSavedChunks` | int | (group of `COWWALReadAttempts`) Local validated WAL attempts and local copy duration, including savers. |
 | `Volumes[].Chunk.Stats.LastCut.COWSaveNs` | int64 | (group of `COWWALReadAttempts`) Local validated WAL attempts and local copy duration, including savers. |
 | `Volumes[].Chunk.Stats.LastCut.COWWaitNs` | int64 | (group of `COWWALReadAttempts`) Local validated WAL attempts and local copy duration, including savers. |
-| `Volumes[].Chunk.Stats.LastCut.BarrierPauseNs` | int64 | BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.LockWaitNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.DrainNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.CASWriteNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.HeadReadbackNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.SyncNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.CopyNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.CandidateChunks` | int | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.UploadedChunks` | int | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.UploadedBytes` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.ZeroedChunks` | int | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.UnchangedChunks` | int | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.UploadNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.CASNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.MapPersistNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.CASResult` | string | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
-| `Volumes[].Chunk.Stats.LastCut.TotalNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request until it is released. LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.BarrierPauseNs` | int64 | BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.LockWaitNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.DrainNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.CASWriteNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.HeadReadbackNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.SyncNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.CopyNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.CandidateChunks` | int | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
+| `Volumes[].Chunk.Stats.LastCut.UploadedChunks` | int | UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.UploadedBytes` | int64 | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.ZeroedChunks` | int | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.UnchangedChunks` | int | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.UploadNs` | int64 | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.CASNs` | int64 | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.MapPersistNs` | int64 | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.CASResult` | string | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.TotalNs` | int64 | (group of `UploadedChunks`) UploadedChunks and UploadedBytes describe this attempt only; payloads retained from previous attempts are reported by StagedChunksUsed. |
+| `Volumes[].Chunk.Stats.LastCut.BarrierReleaseNs` | int64 | BarrierReleaseNs is the barrier's release, outside the guest pause: the Unlock (which wakes each guest writer parked on the barrier), releasing the flusher hold and waking the flusher. A failed sync's exit splits the same way. |
 | `Volumes[].Chunk.Stats.LastCut.StageRounds` | int | Pre-copy (staging by the copy-on-write side budget, M5 Stage): StageRounds staging rounds staged StagedChunks chunks outside the barrier; StagedChunksUsed of the uploads in HEAD came from staging. BarrierCopyChunks were copied under the barrier. BarrierOverBound: more than the legacy fixture BarrierBound; always false in production, where that bound is zero. |
 | `Volumes[].Chunk.Stats.LastCut.StagedChunks` | int | (group of `StageRounds`) Pre-copy (staging by the copy-on-write side budget, M5 Stage): StageRounds staging rounds staged StagedChunks chunks outside the barrier; StagedChunksUsed of the uploads in HEAD came from staging. BarrierCopyChunks were copied under the barrier. BarrierOverBound: more than the legacy fixture BarrierBound; always false in production, where that bound is zero. |
 | `Volumes[].Chunk.Stats.LastCut.StagedChunksUsed` | int | (group of `StageRounds`) Pre-copy (staging by the copy-on-write side budget, M5 Stage): StageRounds staging rounds staged StagedChunks chunks outside the barrier; StagedChunksUsed of the uploads in HEAD came from staging. BarrierCopyChunks were copied under the barrier. BarrierOverBound: more than the legacy fixture BarrierBound; always false in production, where that bound is zero. |
@@ -550,3 +553,17 @@ The frontends this host can serve. Go type `volume.FrontendCapabilitiesStatus`.
 | `frontendTransports[].preflight[].detail` | string | extra detail, such as the path probed (omitted when empty) |
 
 <!-- END GENERATED -->
+
+## Snapshot control responses
+
+The optional chunk-control routes are separate from the generated `GET /status/*`
+tables above. In v1.1.1, `POST /chunk/snapshot` success bodies, newly recorded
+snapshot-create operation results, and entries from `GET /chunk/snapshots` omit
+`chunkCount`. The field previously always contained an uncomputed `0`, even
+after data was written; omission does not mean the snapshot is empty.
+
+An older retained snapshot operation result is replayed without rewriting its
+bytes and may still contain `chunkCount: 0`; treat that value as unknown.
+No full manifest scan is added to creation or listing responses. The `verify`
+report counts references across all distinct roots named by HEAD, not the
+distinct chunks of one snapshot.

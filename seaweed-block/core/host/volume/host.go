@@ -864,7 +864,6 @@ type storeRequirer interface {
 	RequireAttestedStores()
 }
 
-
 // storeAttestation is this node's attestation of its write-ACK set while it
 // holds the primary role (admitted, at its current epoch): its own store and
 // every Healthy peer's last barrier store. nil on a replica, before the
@@ -1059,9 +1058,11 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 	}
 	// The cluster's format level, from every fact no older than the newest
 	// seen, before anything below can attach a store (a late replay of an
-	// older fact never changes it).
+	// older fact never changes it). Raise-only: the cluster level never falls
+	// after a finalize, so a re-delivered fact still carrying the grant's
+	// level never undoes a level adopted at a lease renewal.
 	if fact.GetEpoch() >= h.factEpochSeen {
-		h.formatLevel.Store(fact.GetFormatLevel())
+		h.raiseFormatLevel(fact.GetFormatLevel())
 	}
 	h.selfFenceMu.Unlock()
 	// INV-AUTH-HOLDER-IDENTITY-001: matching r1 and loopback endpoints do not identify a host.
@@ -1324,4 +1325,11 @@ func (h *Host) emitSupportingReadyMarker(info adapter.AssignmentInfo) {
 	case h.cfg.ReadyMarker <- info:
 	default:
 	}
+}
+
+// ReplicaStoreRecord asks the master for this replica's store record
+// (LifecycleService.GetReplicaStore) before the local store is opened.
+func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStoreResponse, error) {
+	return control.NewLifecycleServiceClient(h.conn).GetReplicaStore(ctx, &control.GetReplicaStoreRequest{
+		ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID})
 }

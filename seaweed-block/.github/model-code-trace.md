@@ -8,6 +8,17 @@ path and `Module.Action`. Repeat a path to list alternative actions that
 cover it. Paths are case-sensitive; directories and glob patterns are not
 expanded. Missing, empty or malformed mappings refuse the check.
 
+Source line numbers are not part of this file-wide mapping. Moving a function
+or test within its file does not change its model obligations or rewrite the
+table. The time-bound registry separately keys individual bounds by file,
+function, bound kind and occurrence; CI scans current source locations for
+diagnostics rather than committing those locations.
+
+Git uses its built-in union merge for this table so concurrent row additions
+are retained. After a merge, sort and deduplicate the non-comment rows; the
+checker refuses unsorted or duplicate rows. Review removals explicitly: a
+union merge does not decide whether an old mapping should be removed.
+
 The reviewed map uses the neutral public module names: `SnapshotRemoval`,
 `RestoreTarget`, `HolderInterface`, `EngineAdapter`, `StopAndRestart`,
 `MoveAdmission`, `Promotion`, `ProbeRound`, `FencingRound`, `VolumeCreate`,
