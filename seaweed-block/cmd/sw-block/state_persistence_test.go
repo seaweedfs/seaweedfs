@@ -49,7 +49,7 @@ func TestEphemeralStateIsAnOptInThatSaysItLosesData(t *testing.T) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
 		path := filepath.Join(t.TempDir(), "values.yaml")
-		args := append([]string{"ops", "generate-helm-values", "--out", path, "--target-node", "m02", "--node-limit", "1",
+		args := append([]string{"ops", "generate-helm-values", "--out", path, "--target-node", "node-b", "--node-limit", "1",
 			"--image", "ghcr.io/seaweedfs/seaweed-block:sha-test", "--csi-image", "ghcr.io/seaweedfs/seaweed-block-csi:sha-test"}, extra...)
 		if code := run(args, &stdout, &stderr); code != ops.VolumeStatusExitOK {
 			t.Fatalf("generate %v: %d %s", extra, code, stderr.String())
@@ -64,7 +64,7 @@ func TestEphemeralStateIsAnOptInThatSaysItLosesData(t *testing.T) {
 	if !strings.Contains(out, "restart_persistence_mode=hostpath") || !strings.Contains(out, "master_state_hostpath=/var/lib/sw-block/k8s/master") || !strings.Contains(out, "volume_state_hostpath=/var/lib/sw-block/k8s/volumes") || strings.Contains(out, sentence) {
 		t.Fatalf("default generate output:\n%s", out)
 	}
-	if !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s/master") || !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s/volumes") || !strings.Contains(vals, "kubernetes.io/hostname: m02") {
+	if !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s/master") || !strings.Contains(vals, "stateHostPath: /var/lib/sw-block/k8s/volumes") || !strings.Contains(vals, "kubernetes.io/hostname: node-b") {
 		t.Fatalf("default values do not pin blockmaster with its state path:\n%s", vals)
 	}
 	out, vals = gen("--restart-persistence", "ephemeral")
