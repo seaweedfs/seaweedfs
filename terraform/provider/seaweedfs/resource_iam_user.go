@@ -105,14 +105,23 @@ func (r *iamUserResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	var user getUserResponse
+	attempts := 0
 	err := r.data.withUserLock(plan.Name.ValueString(), func() error {
 		return retryIAMEventuallyConsistent(ctx, 8, func() error {
+			attempts++
 			var innerErr error
 			user, innerErr = r.client.CreateUser(ctx, plan.Name.ValueString(), plan.Path.ValueString())
 			return innerErr
 		})
 	})
 	if err != nil {
+		if isEntityAlreadyExistsError(err) && attempts == 1 {
+			resp.Diagnostics.AddError(
+				"IAM user already exists",
+				fmt.Sprintf("IAM user %q already exists. Import it with `terraform import` to manage it.", plan.Name.ValueString()),
+			)
+			return
+		}
 		if isEntityAlreadyExistsError(err) {
 			readErr := retryIAMEventuallyConsistent(ctx, 6, func() error {
 				var innerErr error
