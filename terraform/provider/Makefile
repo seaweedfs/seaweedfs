@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: fmt test test-race build docs check lint vuln hooks
+.PHONY: fmt test test-race build docs check lint vuln
 
 fmt:
 	go fmt ./...
@@ -25,7 +25,3 @@ lint:
 
 vuln:
 	govulncheck ./...
-
-hooks:
-	git config core.hooksPath .githooks
-	pre-commit install --install-hooks --hook-dir .githooks

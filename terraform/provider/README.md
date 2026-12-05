@@ -4,6 +4,10 @@ Terraform and OpenTofu provider for SeaweedFS S3, IAM, and S3 Tables APIs. The
 provider targets SeaweedFS 4.51 API behavior and supports importing every
 managed resource; each resource's documentation lists its import identifier.
 
+Originally written by Luís Costa as
+[terraform-provider-seaweedfs](https://github.com/luiscosta18/terraform-provider-seaweedfs)
+and licensed under the MIT license in [LICENSE](LICENSE).
+
 ## Managed resources
 
 - **S3 buckets:** bucket lifecycle and tags, CORS, lifecycle rules, versioning,
@@ -45,7 +49,7 @@ and configuration you intend to use before relying on IAM resources.
 ## Build
 
 ```bash
-go mod tidy
+cd terraform/provider
 go build -o terraform-provider-seaweedfs
 ```
 
@@ -99,16 +103,15 @@ resource "seaweedfs_iam_user" "example" {
 `true`/`false` and defaults to `false`. Explicit provider configuration takes
 precedence over environment variables.
 
-## CI and Release
+## Tests
 
-- CI: `.github/workflows/ci.yml` — runs on every push and pull request.
-- Release: `.github/workflows/release.yml` — runs on every push to `main`.
-  Parses conventional commits since the last tag and creates a new `vMAJOR.MINOR.PATCH`
-  tag and GitHub release automatically. No manual tagging required.
-  `GITHUB_TOKEN` is provided automatically by GitHub Actions; no additional secrets are needed.
-- GoReleaser config: `.goreleaser.yml`
-- Install pre-commit and Conventional Commit hooks with `make hooks`
-  (requires the `pre-commit` CLI).
+```sh
+make test-race
+make lint
+```
+
+The `terraform: validate and test modules` workflow builds, vets and
+unit-tests this module on every change under `terraform/`.
 
 ## Local SeaweedFS integration smoke test
 
