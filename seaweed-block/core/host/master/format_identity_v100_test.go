@@ -1,7 +1,9 @@
 package master
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -65,12 +67,31 @@ func TestAV100HeartbeatSupersedesTheCachedReportSoItsRenewalsAreRefused(t *testi
 					t.Fatalf("finalize: level %d, %v", r.m.formatLevel(), err)
 				}
 			case "finalize-intent":
-				// The intent without its durable raise: admission follows level 1.
-				r.m.formatFinalizing.Store(true)
-				t.Cleanup(func() { r.m.formatFinalizing.Store(false) })
-				r.m.Publisher().RequireFormatReadProofs()
-				if r.m.admissionFormatLevel() != 1 {
-					t.Fatalf("admission level %d during the intent, want 1", r.m.admissionFormatLevel())
+				// A real finalize, held at its durable barrier: the intent is
+				// open (the publisher's own flag set by BeginFormatFinalize),
+				// the level still 0 on disk.
+				entered, release := make(chan struct{}), make(chan struct{})
+				releaseOnce := sync.OnceFunc(func() { close(release) })
+				previous := syncAttestationDir
+				syncAttestationDir = func(dir string) error { close(entered); <-release; return previous(dir) }
+				t.Cleanup(func() { syncAttestationDir = previous })
+				finalized := make(chan error, 1)
+				go func() { _, _, err := r.m.FinalizeFormat(1); finalized <- err }()
+				t.Cleanup(func() {
+					releaseOnce()
+					select {
+					case <-finalized:
+					case <-time.After(10 * time.Second):
+						t.Error("finalize did not finish")
+					}
+				})
+				select {
+				case <-entered:
+				case <-r.ctx.Done():
+					t.Fatal("finalize never reached its durable barrier")
+				}
+				if r.m.formatLevel() != 0 || !r.m.formatFinalizing.Load() {
+					t.Fatalf("not in the intent: level %d finalizing %v", r.m.formatLevel(), r.m.formatFinalizing.Load())
 				}
 			}
 			if err := renew(); err != nil {
