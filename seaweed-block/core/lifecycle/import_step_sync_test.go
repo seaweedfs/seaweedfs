@@ -39,6 +39,8 @@ func TestImportStepSyncChild(t *testing.T) {
 	var apply func(bool) error
 	var snapshot func() any
 	var reopen func() any
+	var values func() []string
+	var wantValues []string
 	if kind == "nodes" {
 		store, err := OpenNodeInventoryStore(dir)
 		if err != nil {
@@ -61,6 +63,15 @@ func TestImportStepSyncChild(t *testing.T) {
 			}
 			return got
 		}
+		values = func() []string {
+			var got []string
+			for _, node := range nodes {
+				r, _ := store.GetNodeSnapshot(node.ServerID)
+				got = append(got, r.Addr)
+			}
+			return got
+		}
+		wantValues = []string{"127.0.0.1:19002", "127.0.0.1:19002", "127.0.0.1:19001"}
 		reopen = func() any {
 			s, err := OpenNodeInventoryStore(dir)
 			if err != nil {
@@ -98,6 +109,18 @@ func TestImportStepSyncChild(t *testing.T) {
 			}
 			return got
 		}
+		values = func() []string {
+			var got []string
+			for _, p := range plans {
+				r, _ := store.GetPlacementSnapshot(p.VolumeID)
+				if len(r.Slots) != 1 {
+					return nil
+				}
+				got = append(got, r.Slots[0].ReplicaID)
+			}
+			return got
+		}
+		wantValues = []string{"r2", "r2", "r1"}
 		reopen = func() any {
 			s, err := OpenPlacementIntentStore(dir)
 			if err != nil {
@@ -168,10 +191,16 @@ func TestImportStepSyncChild(t *testing.T) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
+	if got := values(); !reflect.DeepEqual(got, wantValues) {
+		t.Fatalf("completed import published %v want %v", got, wantValues)
+	}
 	completed := snapshot()
 	durableRecordHooksForTest.Store(nil)
 	if !reflect.DeepEqual(reopen(), completed) {
 		t.Fatal("completed import did not survive reopen")
+	}
+	if got := values(); !reflect.DeepEqual(got, wantValues) {
+		t.Fatalf("reopened store holds %v want %v", got, wantValues)
 	}
 	events = nil
 	durableRecordHooksForTest.Store(&durableRecordHooks{fileSync: func(*os.File) error { return fmt.Errorf("unchanged file synced") }, dirSync: func(string) error { return fmt.Errorf("unchanged directory synced") }})
