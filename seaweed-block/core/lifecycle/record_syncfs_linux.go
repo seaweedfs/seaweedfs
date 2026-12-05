@@ -23,7 +23,11 @@ func recordBatchSyncfsSupported(dir string) bool {
 	if unix.Statfs(dir, &st) != nil {
 		return false
 	}
-	return filesystemReportsSyncfsErrors(uint32(st.Type))
+	fsType := uint32(st.Type)
+	if hooks := durableRecordHooksForTest.Load(); hooks != nil && hooks.statfsType != nil {
+		fsType = hooks.statfsType(dir, fsType)
+	}
+	return filesystemReportsSyncfsErrors(fsType)
 }
 
 func filesystemReportsSyncfsErrors(fsType uint32) bool {

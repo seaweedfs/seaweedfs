@@ -369,8 +369,9 @@ type Usage struct {
 	// MetadataGuard names the protection of the volume's metadata changes:
 	// filer_chunk_condition (the startup probe saw the filer enforce the
 	// chunk condition) or page_reread_only (enforcement was not established
-	// at startup; delete intent pages are re-read).
-	MetadataGuard string `json:"metadata_guard"`
+	// at startup; delete intent pages are re-read). Absent when the catalog
+	// ran no probe.
+	MetadataGuard string `json:"metadata_guard,omitempty"`
 }
 
 // Usage reads the volume's usage from its HEAD and current root.

@@ -117,7 +117,25 @@ systemd and root access.
 
 ## 1. Install the binaries and units
 
-After creating and mounting a dedicated blockmaster state filesystem, run `sync` before starting blockmaster. This commits the installer's mount-point entry on its parent filesystem. Startup syncs the state filesystem through its mount root; it does not commit mount-point entries on another filesystem. See [directory recovery](design/lifecycle-directory-sync.md).
+**Plan blockmaster's state storage before starting it.** Keep the holders' local data off blockmaster's state
+filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`, including the authority and
+lifecycle stores. A different directory on the same filesystem is not enough.
+
+v1.1.2 stops the startup's ancestor sync at the state filesystem's boundary, so a dedicated state filesystem
+isolates the startup syncs; run `sync` after creating and mounting it. This commits the installer's mount-point
+entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
+[directory recovery](design/lifecycle-directory-sync.md).
+
+Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
+filesystem journal. In v1.1.2, startup also runs a `syncfs` for each store with changed import records on ext4, XFS,
+btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including any holders'
+data there. Starts took from about 20 seconds to over 150 seconds in our shared-filesystem tests (one start was not
+ready after 2 minutes); this is not an upper bound. A volume whose lease expires stops serving until blockmaster is
+back; it is then granted again on the same holder, with its data. A forced move during that time can lose writes
+after the last published HEAD (see [forced move](volume-lifecycle.md#after-a-crash)). Restart blockmaster at low
+write load on the state filesystem, including when the cluster spec has not changed. v1.1.1 still syncs ancestors
+through `/`; its [restart known issue](releases/v1.1.1.md#known-issue-blockmaster-restart-can-stall-on-a-busy-filesystem)
+retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
@@ -242,7 +260,8 @@ with its size and home placement. A volume's record comes from the cluster spec:
    ```
 
 blockmaster reads the cluster spec only when it starts. After editing the spec, run
-`sudo systemctl restart sw-blockmaster`. Serving volumes keep serving across that restart.
+`sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
+follow the state-storage and low-write-load guidance in section 1 before restarting.
 
 blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
 or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
@@ -581,7 +600,9 @@ writing the v1.0 format until you finalize. Until then you can go back.
    sw-block cluster format-level --master 127.0.0.1:9180      # format level 0
    ```
 
-   Volumes keep serving.
+   Volumes keep serving only if the restart completes before their leases expire; otherwise they fence.
+   Follow the [state-storage and low-write-load restart guidance](#1-install-the-binaries-and-units), including
+   during upgrades.
 
 4. **Each holder.** Install the new binary once per host, then restart each volume on that host:
 
