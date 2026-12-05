@@ -340,6 +340,12 @@ func (c *TopologyController) processSupportedVolumeLocked(
 			c.outcome[vol.VolumeID] = fmt.Sprintf("already desired since %s: %s %s (%s)", since, ask.Intent, ask.ReplicaID, prev.Reason)
 			return
 		}
+		// Not pending also after the publisher published it since the line
+		// was read: lost only while the line is still the one decided against.
+		if line, ok := c.reader.VolumeAuthorityLine(vol.VolumeID); ok != hasLine || line != currentLine {
+			c.outcome[vol.VolumeID] = fmt.Sprintf("no ask: the line moved to %s@%d while deciding against %s@%d", line.ReplicaID, line.Epoch, currentLine.ReplicaID, currentLine.Epoch)
+			return
+		}
 		c.queue.enqueue(ask)
 		c.outcome[vol.VolumeID] = fmt.Sprintf("enqueued again %s %s (%s): desired since %s, its last ask ended without a publication", ask.Intent, ask.ReplicaID, prev.Reason, since)
 		applyProjectedMove(projectedLoad, vol, currentLine, hasLine, ask)
