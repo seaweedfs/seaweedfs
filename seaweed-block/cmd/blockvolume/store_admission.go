@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"errors"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"google.golang.org/grpc/codes"
@@ -20,18 +20,19 @@ const replicaStoreQueryTimeout = 10 * time.Second
 var replicaStoreRetryEvery = 2 * time.Second
 
 // readReplicaStore reads the master's record of this replica's store. While
-// blockmaster gives no reply (Unavailable, DeadlineExceeded, Canceled: no
-// contact, as the master wait classes them) the process waits and reads
-// again, with no bound, so a start during a master outage does not exit and
-// burn the unit's start limit. Nothing is written meanwhile. Any answer, a
-// credentials refusal, or ctx's end returns the last result.
+// blockmaster gives no reply (volume.MasterCallClass: neither contact nor a
+// credentials refusal) the process waits and reads again, with no bound, so
+// a start during a master outage does not exit and burn the unit's start
+// limit. Nothing is written meanwhile. Any answer, a credentials refusal, or
+// ctx's end returns the last result.
 func readReplicaStore(ctx context.Context, read func(context.Context) (*control.GetReplicaStoreResponse, error), logf func(string, ...any)) (*control.GetReplicaStoreResponse, error) {
 	var since time.Time
 	for {
 		qctx, cancel := context.WithTimeout(ctx, replicaStoreQueryTimeout)
 		rec, err := read(qctx)
 		cancel()
-		if err == nil || !storeRecordNoReply(err) || ctx.Err() != nil {
+		contact, credentials := volume.MasterCallClass(err)
+		if contact || credentials || ctx.Err() != nil {
 			if !since.IsZero() && ctx.Err() == nil {
 				logf("blockvolume: the master answered this replica's store record after %s", time.Since(since).Round(time.Second))
 			}
@@ -47,18 +48,6 @@ func readReplicaStore(ctx context.Context, read func(context.Context) (*control.
 		case <-time.After(replicaStoreRetryEvery):
 		}
 	}
-}
-
-// storeRecordNoReply says whether err is no reply from blockmaster.
-func storeRecordNoReply(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
-		return true
-	}
-	return false
 }
 
 // storeAdmission is how the durable open may treat the local store: with

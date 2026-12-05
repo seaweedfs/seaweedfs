@@ -65,11 +65,11 @@ func newMasterWait(now func() time.Time, logf func(string, ...any)) *masterWait 
 	return &masterWait{now: now, logf: logf}
 }
 
-// masterCallClass sorts a call result: a reply produced by blockmaster's
+// MasterCallClass sorts a call result: a reply produced by blockmaster's
 // handler (any status but the transport codes) is contact; Unavailable,
 // DeadlineExceeded and Canceled are no reply; Unauthenticated and
 // PermissionDenied are a credentials refusal.
-func masterCallClass(err error) (contact, credentials bool) {
+func MasterCallClass(err error) (contact, credentials bool) {
 	if err == nil {
 		return true, false
 	}
@@ -95,7 +95,7 @@ func masterCallClass(err error) (contact, credentials bool) {
 // assignment to accept). The heartbeat does not check identity, so its
 // answers alone do not end it sooner.
 func (w *masterWait) call(err error) {
-	contact, credentials := masterCallClass(err)
+	contact, credentials := MasterCallClass(err)
 	identity := ""
 	r := leaseRefusalDetail(err)
 	if r != nil && r.GetKind() == control.WorkspaceLeaseRefusal_IDENTITY {
