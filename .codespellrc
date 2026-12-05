@@ -24,6 +24,7 @@ ignore-regex = \b[a-z]+[A-Z]\w*\b|\b[A-Z][a-z]+[A-Z]\w*\b
 # aer: NVMe Asynchronous Event Request (spec term, seaweed-block NVMe/TCP target)
 # aas: iSCSI ALUA Access State; dout: iSCSI Data-Out PDU (seaweed-block iSCSI target)
 # nd, readds, wonce, abd, delet, re-declare: identifiers and test fixture literals in seaweed-block
-ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer,aas,dout,nd,readds,wonce,abd,delet,re-declare
+# lits: Go AST literal slices in seaweed-block tests (internal/timebound/scan_test.go)
+ignore-words-list = visibles,fo,te,ser,bject,unparseable,keep-alives,tread,anc,ue,auther,thirdparty,unknwon,atleast,sme,nin,aer,aas,dout,nd,readds,wonce,abd,delet,re-declare,lits
 # poligon: Yandex Disk API sandbox URL path (https://yandex.ru/dev/disk/poligon/)
 uri-ignore-words-list = poligon
