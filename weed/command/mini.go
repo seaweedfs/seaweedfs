@@ -606,6 +606,20 @@ func miniMqBrokerAddress() string {
 	return util.JoinHostPort(*miniIp, *miniMqBrokerOptions.port)
 }
 
+// setMiniExpectedReporter mirrors a single-master weed server: the embedded
+// volume server's first clean inventory collapses the post-mint allocation
+// hold to a confirm pulse, while volume servers started later against this
+// master are still admitted. Multi-master minis keep the regular hold.
+// Re-derived on every run: the package-level options survive in-process
+// reruns, so a multi-master mini after a single-master one must not inherit
+// the expected reporter.
+func setMiniExpectedReporter() {
+	miniMasterOptions.expectedReporterAddr = ""
+	if isSingleMasterMode(*miniMasterOptions.peers) {
+		miniMasterOptions.expectedReporterAddr = util.JoinHostPort(*miniIp, *miniOptions.v.port)
+	}
+}
+
 // initMiniWebDAVFlags initializes WebDAV server flag options
 func initMiniWebDAVFlags() {
 	miniWebDavOptions.port = cmdMini.Flag.Int("webdav.port", 7333, "webdav server http listen port")
@@ -1698,19 +1712,8 @@ func runMini(cmd *Command, args []string) bool {
 	// tear those services down too. On Ctrl+C they rely on their own
 	// OnInterrupt hooks (see grace's LIFO ordering).
 	miniMasterOptions.shutdownCtx = MiniClusterCtx
-	// Mirror a single-master weed server: the embedded volume server's first
-	// clean inventory collapses the post-mint allocation hold to a confirm
-	// pulse, while volume servers started later against this master are
-	// still admitted. Multi-master minis keep the regular hold.
-	// Re-derived on every run: the package-level options survive in-process
-	// reruns, so a multi-master mini after a single-master one must not
-	// inherit the expected reporter.
-	singleMaster := isSingleMasterMode(*miniMasterOptions.peers)
-	miniMasterOptions.expectedReporterAddr = ""
-	miniFilerOptions.skipEmptyMembershipConfirm = singleMaster
-	if singleMaster {
-		miniMasterOptions.expectedReporterAddr = util.JoinHostPort(*miniIp, *miniOptions.v.port)
-	}
+	setMiniExpectedReporter()
+	miniFilerOptions.skipEmptyMembershipConfirm = isSingleMasterMode(*miniMasterOptions.peers)
 	miniOptions.v.shutdownCtx = MiniClusterCtx
 	miniFilerOptions.shutdownCtx = MiniClusterCtx
 	// Mini is a small/dev setup with short-lived RPCs; cap the filer's
