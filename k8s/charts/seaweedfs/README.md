@@ -722,6 +722,38 @@ The chart does not enable `runAsNonRoot` by default because its default `hostPat
 
 Security contexts configured for a component also apply to the chart-managed helper containers for that component. User-provided init containers and sidecars must define their own container security context and writable mounts.
 
+### Run as a non-root user with PVC storage
+
+The standard SeaweedFS image creates a `seaweed` user and group with UID/GID `1000`. When using PVCs, configure the pod security context so kubelet gives that user access to the mounted volumes:
+
+```yaml
+master:
+  podSecurityContext:
+    enabled: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+
+volume:
+  podSecurityContext:
+    enabled: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+
+filer:
+  podSecurityContext:
+    enabled: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+```
+
+Apply the same settings to every other enabled workload, such as `s3`, `admin`, `worker`, or `sftp`; for an all-in-one deployment, use the `allInOne` values key. If you use a custom image with a different UID/GID, replace `1000` with the values for that image. `hostPath` volumes and storage classes that do not support `fsGroup` may need permissions adjusted on the host or storage backend.
+
 ## OpenShift Support
 
 SeaweedFS can be deployed on OpenShift or any cluster enforcing the Kubernetes "restricted" Pod Security Standard. By default, OpenShift blocks containers that run as root or use `hostPath` volumes.
