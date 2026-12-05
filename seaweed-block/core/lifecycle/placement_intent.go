@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -36,10 +37,20 @@ type PlacementIntent struct {
 
 // PlacementIntentStore persists one placement intent per volume.
 type PlacementIntentStore struct {
-	mu        sync.Mutex
-	dir       string
-	records   map[string]PlacementIntent
-	published sync.Map // committed immutable PlacementIntent values; renewal never takes mu
+	mu                   sync.Mutex
+	dir                  string
+	writeErr             error // failed persistence requires reopen before another mutation
+	onPersistenceFailure PersistenceFailureHandler
+	records              map[string]PlacementIntent
+	published            sync.Map // committed immutable PlacementIntent values; renewal never takes mu
+}
+
+// SetPersistenceFailureHandler installs the process host policy before serving.
+// The callback runs under the writer mutex and must not reenter the store.
+func (s *PlacementIntentStore) SetPersistenceFailureHandler(handler PersistenceFailureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPersistenceFailure = handler
 }
 
 // OpenPlacementIntentStore opens or creates a placement intent store.
@@ -72,6 +83,11 @@ func OpenPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
+	// Loaded names may come from a failed rename/barrier attempt. Establish
+	// their durability before exposing them or taking an equality shortcut.
+	if err := syncRecordDirectory(dir); err != nil {
+		return nil, &RecordPersistenceError{Store: dir, Record: "<recovery>", Err: err}
+	}
 	for volume, rec := range s.records {
 		s.published.Store(volume, copyPlacementIntent(rec))
 	}
@@ -81,32 +97,21 @@ func OpenPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 // ApplyPlan records placement intent from a sufficient plan. Insufficient
 // plans are rejected rather than persisted as partial authority-shaped state.
 func (s *PlacementIntentStore) ApplyPlan(plan PlacementPlan) (PlacementIntent, error) {
-	if !plan.EnoughCandidates() {
-		return PlacementIntent{}, ErrInsufficientPlacementCandidates
-	}
-	intent := PlacementIntent{
-		VolumeID:  plan.VolumeID,
-		DesiredRF: plan.DesiredRF,
-		Slots:     make([]PlacementSlotIntent, 0, plan.DesiredRF),
-	}
-	for _, candidate := range plan.Candidates[:plan.DesiredRF] {
-		intent.Slots = append(intent.Slots, PlacementSlotIntent{
-			ServerID:        candidate.ServerID,
-			PoolID:          candidate.PoolID,
-			ReplicaID:       candidate.ReplicaID,
-			Source:          candidate.Source,
-			DataAddr:        candidate.DataAddr,
-			CtrlAddr:        candidate.CtrlAddr,
-			ISCSIListenPort: candidate.ISCSIListenPort,
-			NVMeListenPort:  candidate.NVMeListenPort,
-		})
-	}
-	if err := validatePlacementIntent(intent); err != nil {
+	intent, err := placementIntentFromPlan(plan)
+	if err != nil {
 		return PlacementIntent{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return PlacementIntent{}, err
+	}
+	// Equal input already has a durable record; preserve it on restart.
+	if old, ok := s.records[intent.VolumeID]; ok && old.DesiredRF == intent.DesiredRF && slices.Equal(old.Slots, intent.Slots) {
+		return copyPlacementIntent(old), nil
+	}
 	if err := s.putLocked(intent); err != nil {
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 		return PlacementIntent{}, err
 	}
 	s.records[intent.VolumeID] = intent
@@ -122,6 +127,9 @@ func (s *PlacementIntentStore) DeletePlacement(volumeID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
 	if err := os.Remove(s.path(volumeID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove placement intent %s: %w", volumeID, err)
 	}
@@ -261,4 +269,84 @@ func copyPlacementIntent(in PlacementIntent) PlacementIntent {
 	out := in
 	out.Slots = append([]PlacementSlotIntent(nil), in.Slots...)
 	return out
+}
+
+// ImportPlans replays one startup placement step and publishes only after
+// the changed files and their shared directory barrier have completed.
+func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
+	changed := make(map[string]PlacementIntent)
+	seen := make(map[string]bool)
+	order := make([]string, 0, len(plans))
+	for _, plan := range plans {
+		intent, err := placementIntentFromPlan(plan)
+		if err != nil {
+			return fmt.Errorf("lifecycle: import placement intent %s: %w", plan.VolumeID, err)
+		}
+		old, ok := s.records[intent.VolumeID]
+		if !seen[intent.VolumeID] {
+			order = append(order, intent.VolumeID)
+			seen[intent.VolumeID] = true
+		}
+		if ok && old.DesiredRF == intent.DesiredRF && slices.Equal(old.Slots, intent.Slots) {
+			delete(changed, intent.VolumeID)
+			continue
+		}
+		changed[intent.VolumeID] = intent
+	}
+	writes := make([]recordWrite, 0, len(order))
+	for _, id := range order {
+		if _, ok := changed[id]; !ok {
+			continue
+		}
+		raw, err := json.MarshalIndent(changed[id], "", "  ")
+		if err != nil {
+			return fmt.Errorf("lifecycle: marshal placement intent %s: %w", id, err)
+		}
+		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
+	}
+	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
+		return err
+	}
+	for _, id := range order {
+		if _, ok := changed[id]; !ok {
+			continue
+		}
+		intent := changed[id]
+		s.records[id] = intent
+		s.published.Store(id, copyPlacementIntent(intent))
+	}
+	return nil
+}
+
+func placementIntentFromPlan(plan PlacementPlan) (PlacementIntent, error) {
+	if !plan.EnoughCandidates() {
+		return PlacementIntent{}, ErrInsufficientPlacementCandidates
+	}
+	intent := PlacementIntent{
+		VolumeID:  plan.VolumeID,
+		DesiredRF: plan.DesiredRF,
+		Slots:     make([]PlacementSlotIntent, 0, plan.DesiredRF),
+	}
+	for _, candidate := range plan.Candidates[:plan.DesiredRF] {
+		intent.Slots = append(intent.Slots, PlacementSlotIntent{
+			ServerID:        candidate.ServerID,
+			PoolID:          candidate.PoolID,
+			ReplicaID:       candidate.ReplicaID,
+			Source:          candidate.Source,
+			DataAddr:        candidate.DataAddr,
+			CtrlAddr:        candidate.CtrlAddr,
+			ISCSIListenPort: candidate.ISCSIListenPort,
+			NVMeListenPort:  candidate.NVMeListenPort,
+		})
+	}
+	if err := validatePlacementIntent(intent); err != nil {
+		return PlacementIntent{}, err
+	}
+	return intent, nil
 }

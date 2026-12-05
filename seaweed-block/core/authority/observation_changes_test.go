@@ -106,6 +106,35 @@ func TestObservationHostRebuildsAtAnExpiryWithNoHeartbeat(t *testing.T) {
 	waitFor("the expiry's build", func(b BuildResult) bool { return len(b.Snapshot.Servers) == 0 && b.BuiltAt.Equal(clk.Now()) })
 }
 
+// A clock swapped while the host runs is the one its next build uses; under
+// -race the swap does not race the host reading the clock for its deadline.
+func TestObservationHostClockSwappedWhileRunning(t *testing.T) {
+	start := time.Now()
+	host := NewObservationHost(ObservationHostConfig{
+		Freshness: FreshnessConfig{FreshnessWindow: time.Hour},
+		Topology:  AcceptedTopology{Volumes: []VolumeExpected{threeSlotVolume("v1")}},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	host.Start(ctx)
+	defer host.Stop()
+	_ = host.IngestHeartbeat(serverObs("s1", start, healthySlot("v1", "r1")))
+	time.Sleep(50 * time.Millisecond) // the host is waiting on s1's expiry
+
+	clk := newFakeClock(start.Add(2 * time.Hour))
+	host.SetNowForTest(clk.Now)
+	host.Wake()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, have := host.LastBuild(); have && len(b.Snapshot.Servers) == 0 && b.BuiltAt.Equal(clk.Now()) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b, _ := host.LastBuild()
+	t.Fatalf("s1 not expired on the swapped clock: last build at %v with %d servers", b.BuiltAt, len(b.Snapshot.Servers))
+}
+
 // normalizedBuild is a build with its stamps cleared: when it was built, the
 // store revision, and the timestamps the evidence carries.
 func normalizedBuild(b BuildResult) BuildResult {
