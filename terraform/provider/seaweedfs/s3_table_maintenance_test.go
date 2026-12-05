@@ -153,6 +153,14 @@ func TestS3TableMaintenanceResourceValue(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected unsupported compaction strategy to be rejected")
 	}
+	_, err = compaction.value(s3TableMaintenanceResourceModel{
+		Type:     types.StringValue(s3TableMaintenanceCompaction),
+		Status:   types.StringValue("enabled"),
+		Strategy: types.StringValue(""),
+	})
+	if err == nil {
+		t.Fatal("expected an explicitly empty compaction strategy to be rejected")
+	}
 }
 
 func TestParseTableMaintenanceImportID(t *testing.T) {

@@ -377,6 +377,9 @@ func (r *s3TableMaintenanceResource) value(model s3TableMaintenanceResourceModel
 				return s3TableMaintenanceValue{}, fmt.Errorf("snapshot management settings cannot be used with %s", model.Type.ValueString())
 			}
 			strategy := model.Strategy.ValueString()
+			if !model.Strategy.IsNull() && !model.Strategy.IsUnknown() && strategy == "" {
+				return s3TableMaintenanceValue{}, fmt.Errorf("strategy must be auto, binpack, or sort; omit it to use the server default")
+			}
 			if strategy != "" && strategy != "auto" && strategy != "binpack" && strategy != "sort" {
 				return s3TableMaintenanceValue{}, fmt.Errorf("strategy must be auto, binpack, or sort")
 			}
