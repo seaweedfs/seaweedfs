@@ -20,6 +20,25 @@ const (
 	unflushedMetaLogPartSize = 64 * 1024
 )
 
+// unflushedMetaLogKey scopes the kept log by address only once a peer has been
+// seen on this filer's store: a store of its own stays this filer's under
+// whatever address it restarts with.
+func (f *Filer) unflushedMetaLogKey() string {
+	if f.MetaAggregator != nil && f.MetaAggregator.storeShared.Load() {
+		if key := f.scopedUnflushedMetaLogKey(); key != "" {
+			return key
+		}
+	}
+	return KvKeyUnflushedMetaLog
+}
+
+func (f *Filer) scopedUnflushedMetaLogKey() string {
+	if f.Dlm == nil || f.Dlm.Host == "" {
+		return ""
+	}
+	return KvKeyUnflushedMetaLog + "." + f.Dlm.Host.ToHttpAddress()
+}
+
 func unflushedMetaLogPartKey(key string, part int) []byte {
 	return []byte(fmt.Sprintf("%s.part.%05d", key, part))
 }
@@ -40,7 +59,7 @@ func (f *Filer) keepUnflushedMetaLog(buf []byte) error {
 		return fmt.Errorf("no filer store")
 	}
 	ctx := context.Background()
-	key := KvKeyUnflushedMetaLog
+	key := f.unflushedMetaLogKey()
 	parts, err := f.unflushedMetaLogParts(ctx, key)
 	if errors.Is(err, ErrKvNotFound) {
 		parts, err = 0, nil
@@ -94,6 +113,9 @@ func (f *Filer) deleteUnflushedMetaLog(ctx context.Context, key string, parts in
 func (f *Filer) replayUnflushedMetaLog() {
 	ctx := context.Background()
 	keys := []string{KvKeyUnflushedMetaLog}
+	if scoped := f.scopedUnflushedMetaLogKey(); scoped != "" {
+		keys = append(keys, scoped)
+	}
 	var entries []*filer_pb.LogEntry
 	read := make(map[string]int)
 	for _, key := range keys {

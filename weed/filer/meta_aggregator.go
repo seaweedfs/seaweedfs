@@ -58,6 +58,8 @@ type MetaAggregator struct {
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
+	// storeShared stays set once any followed peer has shared this store.
+	storeShared atomic.Bool
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
 	// on deliveryAdvanced and flushAdvanced, each closed and replaced when its
 	// own minimum rises. Held readers park on the one that bounds them:
@@ -219,6 +221,9 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 	defer ma.peerChansLock.Unlock()
 	if ma.peerChans[peer] == stopChan {
 		ma.peerSharesStore[peer] = sharesStore
+		if sharesStore {
+			ma.storeShared.Store(true)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -78,6 +79,24 @@ func TestShutdownKeepsUnflushedMetaLogForNextStart(t *testing.T) {
 		if strings.HasPrefix(key, KvKeyUnflushedMetaLog) {
 			t.Errorf("restored log left %s behind", key)
 		}
+	}
+}
+
+func TestUnflushedMetaLogStaysWithItsFilerOnSharedStore(t *testing.T) {
+	store := newStubFilerStore()
+	wrapped := NewFilerStoreWrapper(store)
+	shared := &Filer{Store: wrapped, Dlm: lock_manager.NewDistributedLockManager("10.0.0.1:8888"), MetaAggregator: &MetaAggregator{}}
+	shared.MetaAggregator.storeShared.Store(true)
+	record := encodeLogRecord(t, &filer_pb.LogEntry{TsNs: 7, Key: []byte("/dir"), Data: []byte("event")})
+	if err := shared.keepUnflushedMetaLog(record); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, stop := restartOnStore(t, store, "10.0.0.2:8888"); len(stop()) != 0 {
+		t.Error("a peer on the shared store restored another filer's log")
+	}
+	if _, stop := restartOnStore(t, store, "10.0.0.1:8888"); len(stop()) != 1 {
+		t.Error("the filer did not restore its own log")
 	}
 }
 
