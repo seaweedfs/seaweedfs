@@ -181,14 +181,18 @@ func validateEncryptionCompatibility(headers http.Header) error {
 
 // ValidateRequestEncryption rejects PutObject or CreateMultipartUpload
 // encryption headers that no single method can honor, with the InvalidArgument
-// codes S3 returns for them. Under fips140=only it also refuses SSE-C,
-// including the CopyObject copy-source headers.
+// codes S3 returns for them, and a malformed SSE-KMS key ID with
+// KMS.NotFoundException. Under fips140=only it also refuses SSE-C, including
+// the CopyObject copy-source headers.
 func ValidateRequestEncryption(headers http.Header) s3err.ErrorCode {
 	if fips140Enforced() && (hasSSECHeaders(headers) || hasSSECCopyHeaders(headers)) {
 		return s3err.ErrNotImplemented
 	}
 	err := validateEncryptionCompatibility(headers)
 	if err == nil {
+		if keyID := headers.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId); keyID != "" && !isValidKMSKeyID(keyID) {
+			return s3err.ErrKMSKeyNotFound
+		}
 		return s3err.ErrNone
 	}
 	var validationErr *CopyValidationError
