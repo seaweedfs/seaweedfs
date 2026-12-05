@@ -63,7 +63,7 @@ func (store *UniversalRedis3Store) RollbackTransaction(ctx context.Context) erro
 
 func (store *UniversalRedis3Store) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	if _, err = store.doInsertEntry(ctx, entry); err != nil {
+	if _, _, err = store.doInsertEntry(ctx, entry); err != nil {
 		return err
 	}
 	return store.insertIntoParent(ctx, entry.FullPath)
@@ -89,10 +89,17 @@ else
 end
 return existed`
 
-func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *filer.Entry) (existed bool, err error) {
-	value, err := entry.EncodeAttributesAndChunks()
+// deleteEntryScript deletes an entry's value if it is still the given one.
+const deleteEntryScript = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+	return redis.call('DEL', KEYS[1])
+end
+return 0`
+
+func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *filer.Entry) (value []byte, existed bool, err error) {
+	value, err = entry.EncodeAttributesAndChunks()
 	if err != nil {
-		return false, fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
+		return nil, false, fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
 	}
 
 	if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
@@ -101,20 +108,26 @@ func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *fil
 
 	n, err := store.Client.Eval(ctx, setEntryScript, []string{store.getKey(string(entry.FullPath))}, value, entry.TtlSec).Int()
 	if err != nil {
-		return false, fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+		return nil, false, fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
-	return n != 0, nil
+	return value, n != 0, nil
 }
 
 func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	existed, err := store.doInsertEntry(ctx, entry)
+	value, existed, err := store.doInsertEntry(ctx, entry)
 	if err != nil || existed {
 		return err
 	}
 	// The value expired since the caller read it, and a lookup or listing may
 	// have taken its name out of the directory since.
-	return store.insertIntoParent(ctx, entry.FullPath)
+	if err = store.insertIntoParent(ctx, entry.FullPath); err != nil {
+		// leave the value missing, so that a retry lists the name again
+		if delErr := store.Client.Eval(ctx, deleteEntryScript, []string{store.getKey(string(entry.FullPath))}, value).Err(); delErr != nil {
+			glog.WarningfCtx(ctx, "update %s: take back the value: %v", entry.FullPath, delErr)
+		}
+	}
+	return err
 }
 
 func (store *UniversalRedis3Store) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {

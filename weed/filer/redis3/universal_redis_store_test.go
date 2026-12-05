@@ -355,3 +355,42 @@ func TestUpdateEntryOfAnExpiredValueListsItAgain(t *testing.T) {
 		t.Fatalf("TTL = %v, %v; want the update's 2h", ttl, err)
 	}
 }
+
+// An update that writes an expired value again and then fails to list the name
+// takes the value back, so that its retry lists the name.
+func TestUpdateEntryFailingToListTheNameRetries(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	path := dir.Child("updated")
+	insertTestEntry(t, store, path, now, 3600)
+	if err := store.Client.Del(ctx, store.getKey(string(path))).Err(); err != nil {
+		t.Fatalf("del: %v", err)
+	}
+	if removed, err := store.RemoveExpiredLeftover(ctx, path); err != nil || !removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v", removed, err)
+	}
+
+	update := &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 7200},
+	}
+	// the list lock is taken with SET NX
+	failing := &failingCommands{name: "set"}
+	store.Client.AddHook(failing)
+	failing.left.Store(1 << 20)
+	if err := store.UpdateEntry(ctx, update); err == nil {
+		t.Fatalf("UpdateEntry succeeded although the list lock failed")
+	}
+	failing.left.Store(0)
+	if n, err := store.Client.Exists(ctx, store.getKey(string(path))).Result(); err != nil || n != 0 {
+		t.Fatalf("value exists = %d, %v; want it taken back", n, err)
+	}
+
+	if err := store.UpdateEntry(ctx, update); err != nil {
+		t.Fatalf("UpdateEntry retry: %v", err)
+	}
+	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "updated" {
+		t.Fatalf("listed %v, want [updated]", names)
+	}
+}
