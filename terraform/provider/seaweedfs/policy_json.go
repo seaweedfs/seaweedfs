@@ -3,12 +3,26 @@ package seaweedfs
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 )
 
-func normalizeJSONString(raw string) (string, error) {
+func decodeJSONValue(raw string) (any, error) {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
 	var value any
-	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("invalid JSON: unexpected data after the top-level value")
+	}
+	return value, nil
+}
+
+func normalizeJSONString(raw string) (string, error) {
+	value, err := decodeJSONValue(raw)
+	if err != nil {
 		return "", err
 	}
 
@@ -31,8 +45,8 @@ func policiesSemanticallyEqual(a string, b string) bool {
 }
 
 func normalizePolicyDocument(raw string) (string, error) {
-	var value any
-	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+	value, err := decodeJSONValue(raw)
+	if err != nil {
 		return "", err
 	}
 

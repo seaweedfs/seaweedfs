@@ -503,3 +503,22 @@ func TestIAMErrorHelpers(t *testing.T) {
 		t.Fatalf("expected ServiceFailure to be retryable")
 	}
 }
+
+func TestJSONNormalizersPreserveLargeNumbers(t *testing.T) {
+	t.Parallel()
+
+	raw := `{"current-snapshot-id":9007199254740993}`
+	normalized, err := normalizeJSONString(raw)
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if normalized != raw {
+		t.Fatalf("normalized = %s, want %s", normalized, raw)
+	}
+	if policiesSemanticallyEqual(raw, `{"current-snapshot-id":9007199254740992}`) {
+		t.Fatal("expected distinct integers to compare different")
+	}
+	if _, err := normalizeJSONString(`{"a":1} {"b":2}`); err == nil {
+		t.Fatal("expected trailing JSON to be rejected")
+	}
+}
