@@ -1,10 +1,14 @@
 package seaweedfs
 
 import (
+	"context"
 	"net/url"
 	"testing"
 
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestDecodeBucketConfiguration(t *testing.T) {
@@ -136,5 +140,39 @@ func TestBucketQuotaURL(t *testing.T) {
 	}
 	if parsed.Query().Get("seaweedfs-quota") != "" || !parsed.Query().Has("seaweedfs-quota") {
 		t.Errorf("query = %q, want seaweedfs-quota selector", parsed.RawQuery)
+	}
+}
+
+func TestBucketConfigurationCreateReportsUnappliedSettings(t *testing.T) {
+	ctx := context.Background()
+	stored := ""
+	r := &bucketConfigurationResource{
+		data: &providerData{},
+		ops: bucketConfigurationOperations{
+			normalize: normalizeBucketConfiguration[s3types.VersioningConfiguration],
+			put: func(_ context.Context, _ *iamClient, _ string, configuration string) error {
+				stored = `{"Status":"Enabled"}`
+				return nil
+			},
+			get: func(context.Context, *iamClient, string) (string, error) { return stored, nil },
+		},
+	}
+	var schemaResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+	objectType := schemaResp.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: tftypes.NewValue(objectType, map[string]tftypes.Value{
+		"id":            tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"bucket":        tftypes.NewValue(tftypes.String, "b1"),
+		"configuration": tftypes.NewValue(tftypes.String, `{"Status":"Enabled","MFADelete":"Enabled"}`),
+	})}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: tftypes.NewValue(objectType, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected a diagnostic for the setting SeaweedFS did not store")
+	}
+	var state bucketConfigurationModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &state)...)
+	if got := state.Configuration.ValueString(); got != `{"MFADelete":"","Status":"Enabled"}` {
+		t.Fatalf("state configuration = %s, want the stored document", got)
 	}
 }

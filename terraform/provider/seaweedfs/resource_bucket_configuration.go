@@ -189,7 +189,11 @@ func (r *bucketConfigurationResource) Create(ctx context.Context, req resource.C
 		}
 		return
 	}
-	state.Configuration = plan.Configuration
+	if state.Configuration.ValueString() != plan.Configuration.ValueString() {
+		resp.Diagnostics.AddError("Bucket configuration not fully applied", fmt.Sprintf("SeaweedFS stored %s, which differs from the configured document.", state.Configuration.ValueString()))
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -236,7 +240,11 @@ func (r *bucketConfigurationResource) Update(ctx context.Context, req resource.U
 		}
 		return
 	}
-	state.Configuration = plan.Configuration
+	if state.Configuration.ValueString() != plan.Configuration.ValueString() {
+		resp.Diagnostics.AddError("Bucket configuration not fully applied", fmt.Sprintf("SeaweedFS stored %s, which differs from the configured document.", state.Configuration.ValueString()))
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
