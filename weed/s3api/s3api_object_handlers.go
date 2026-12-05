@@ -3265,7 +3265,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 				glog.V(4).Infof("Decrypting SSE-KMS chunk %s with KeyID=%s", fileId, kmsKey.KeyID)
 				dec, decErr := CreateSSEKMSDecryptedReader(raw, kmsKey)
 				if decErr != nil {
-					return nil, fmt.Errorf("failed to decrypt chunk: %v", decErr)
+					return nil, fmt.Errorf("failed to decrypt chunk: %w", decErr)
 				}
 				return dec, nil
 			},
