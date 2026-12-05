@@ -83,14 +83,6 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 			h.log.Printf("blockmaster: deletion retirement skipped volume=%q reason=%s error=%v", id, reason, err)
 		}
 	}
-	if h.log != nil {
-		h.log.Printf("blockmaster: deletion retirement pass start=%s", started.UTC().Format(time.RFC3339Nano))
-	}
-	defer func() {
-		if h.log != nil {
-			h.log.Printf("blockmaster: deletion retirement pass start=%s end=%s eligible=%d reads=%d timeouts=%d retired=%d skips=%v", started.UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), eligible, reads, timeouts, retired, reasons)
-		}
-	}()
 	records := stores.Volumes.ListVolumes()
 	if h.retirementNext == nil {
 		h.retirementNext = map[string]time.Time{}
@@ -118,6 +110,13 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 		if stores.Deletions.CommittedSnapshot(id) && !terminalKept {
 			eligible++
 		}
+	}
+	// An idle inventory stays silent; a pass with pending records reports.
+	if h.log != nil && eligible > 0 {
+		h.log.Printf("blockmaster: deletion retirement pass start=%s", started.UTC().Format(time.RFC3339Nano))
+		defer func() {
+			h.log.Printf("blockmaster: deletion retirement pass start=%s end=%s eligible=%d reads=%d timeouts=%d retired=%d skips=%v", started.UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), eligible, reads, timeouts, retired, reasons)
+		}()
 	}
 	// Volume records are sorted; the cursor is constant-size and wraps.
 	start := sort.Search(len(records), func(i int) bool { return records[i].Spec.VolumeID > h.retirementAfter })
