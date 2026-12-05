@@ -204,12 +204,13 @@ type StatusProjection struct {
 	// primary, its local durable backend admits I/O, and it may serve guest
 	// I/O (INV-FE-PRIMARY-READY-OPERATIONAL-001).
 	FrontendPrimaryReady bool
-	// NotReadyReason says why FrontendPrimaryReady is false, first match: a
-	// workspace primary holds no granted lease now (NotReadyLeaseNotHeld); the
-	// local durable backend admits no I/O (its evidence: attach pending,
-	// fenced, detached) or has no status for the volume; the frontend target
-	// is not listening yet; this replica is not the healthy primary. Empty
-	// when ready.
+	// NotReadyReason says why FrontendPrimaryReady is false, first match: the
+	// start waits for blockmaster to answer before it opens the volume's
+	// store (NotReadyWaitingForMaster); a workspace primary holds no granted
+	// lease now (NotReadyLeaseNotHeld); the local durable backend admits no
+	// I/O (its evidence: attach pending, fenced, detached) or has no status
+	// for the volume; the frontend target is not listening yet; this replica
+	// is not the healthy primary. Empty when ready.
 	NotReadyReason string `json:",omitempty"`
 	// AuthorityRole is primary, superseded or unknown.
 	AuthorityRole string
