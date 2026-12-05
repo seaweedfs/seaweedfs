@@ -99,6 +99,11 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 		return ssecErr
 	}
 
+	var validationErr *CopyValidationError
+	if errors.As(err, &validationErr) {
+		return validationErr.Code
+	}
+
 	// Default to internal error for unknown errors
 	return s3err.ErrInternalError
 }

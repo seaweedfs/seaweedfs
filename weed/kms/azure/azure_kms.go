@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -445,6 +446,15 @@ func (p *AzureKMSProvider) Close() error {
 func (p *AzureKMSProvider) convertAzureError(err error, keyID string) error {
 	// Azure SDK uses different error types, need to check for specific conditions
 	errMsg := err.Error()
+
+	var respErr *azcore.ResponseError
+	if errors.As(err, &respErr) && (respErr.StatusCode >= http.StatusInternalServerError || respErr.StatusCode == http.StatusTooManyRequests) {
+		return &seaweedkms.KMSError{
+			Code:    seaweedkms.ErrCodeKMSInternalFailure,
+			Message: fmt.Sprintf("Azure Key Vault error: %v", err),
+			KeyID:   keyID,
+		}
+	}
 
 	if strings.Contains(errMsg, "not found") || strings.Contains(errMsg, "NotFound") {
 		return &seaweedkms.KMSError{

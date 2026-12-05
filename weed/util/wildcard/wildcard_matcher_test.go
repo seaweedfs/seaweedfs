@@ -1,6 +1,9 @@
 package wildcard
 
-import "testing"
+import (
+	"regexp"
+	"testing"
+)
 
 func TestMatchesWildcard(t *testing.T) {
 	tests := []struct {
@@ -213,5 +216,40 @@ func BenchmarkMatchesWildcard(b *testing.B) {
 func BenchmarkFastMatchesWildcard(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		FastMatchesWildcard("s3:Get*", "s3:GetObject")
+	}
+}
+
+func TestMatchesExpandedWildcard(t *testing.T) {
+	vars := regexp.MustCompile(`\$\{([^}]+)\}`)
+	values := map[string]string{"${user}": "", "${star}": "*", "${q}": "?lice", "${mixed}": "Al*"}
+	expand := func(v string) string {
+		if s, ok := values[v]; ok {
+			return s
+		}
+		return v
+	}
+	tests := []struct {
+		pattern    string
+		str        string
+		ignoreCase bool
+		want       bool
+	}{
+		{"home/${star}/*", "home/alice/secret", false, false},
+		{"home/${star}/*", "home/*/own", false, true},
+		{"${star}", "anything", false, false},
+		{"${star}", "*", false, true},
+		{"home/${q}/*", "home/alice/x", false, false},
+		{"home/${q}/*", "home/?lice/x", false, true},
+		{"home/${user}*", "home/anyone", false, true},
+		{"home/${unset}/*", "home/${unset}/x", false, true},
+		{"home/${unset}/*", "home/alice/x", false, false},
+		{"Home/${mixed}/?", "home/al*/x", true, true},
+		{"Home/${mixed}/?", "home/alice/x", true, false},
+		{"plain*", "plain-text", false, true},
+	}
+	for _, tt := range tests {
+		if got := MatchesExpandedWildcard(tt.pattern, vars, expand, tt.str, tt.ignoreCase); got != tt.want {
+			t.Errorf("MatchesExpandedWildcard(%q, %q, ignoreCase=%v) = %v, want %v", tt.pattern, tt.str, tt.ignoreCase, got, tt.want)
+		}
 	}
 }

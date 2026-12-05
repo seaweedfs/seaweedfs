@@ -36,6 +36,9 @@ type LayoutStore struct {
 	b                    Blobs
 	root                 string
 	id                   layout.VolumeID
+	// chunkGuard: the filer enforces IF_CHUNKS_EQUAL (the startup probe said
+	// so), and metadata changes send the looked-up entry's chunk fids with it.
+	chunkGuard bool
 }
 
 func NewLayoutStore(f Filer, b Blobs, root string, id layout.VolumeID) (*LayoutStore, error) {
@@ -362,8 +365,27 @@ func (s *LayoutStore) changeMeta(ctx context.Context, rel string, expect layout.
 	e.Extended[layoutMark] = []byte(mark)
 	// Preserve the original FileChunks: an UpdateEntry dropping them
 	// would tell the filer to delete the object's immutable data.
+	//
+	// The update writes the whole looked-up entry back, chunks included, and
+	// its tags alone do not tell this object from one deleted and created
+	// again with the same tags since the lookup: written over that one, the
+	// update would put the deleted object's chunks on it and the filer would
+	// free the new chunks. A re-created object always has new chunks, so the
+	// filer's chunk condition refuses that write. Without it (a filer that
+	// does not enforce the condition), delete intent publication re-reads
+	// each adopted page instead (layout.RunDeleteSnapshotWithIntent).
+	if cf, ok := s.f.(ChunkConditionFiler); ok && s.chunkGuard {
+		return layoutError(cf.UpdateEntryIfChunks(ctx, dir, e, objectExpected(expect), entryFids(e)))
+	}
 	return layoutError(s.f.UpdateEntry(ctx, dir, e, objectExpected(expect)))
 }
+
+// SetChunkGuard turns the filer chunk condition on or off for this store's
+// metadata changes; BCatalog sets it from its startup probe.
+func (s *LayoutStore) SetChunkGuard(on bool) { s.chunkGuard = on }
+
+// ChunkGuard reports whether metadata changes send the chunk condition.
+func (s *LayoutStore) ChunkGuard() bool { return s.chunkGuard }
 
 func (s *LayoutStore) Reuse(ctx context.Context, rel string, expect layout.ObjectMeta, session string) error {
 	if session == "" {

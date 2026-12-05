@@ -738,7 +738,7 @@ func TestChmodOfAFileThatKeepsMovingGivesUp(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		waitQueued(path)
 		next := util.FullPath(fmt.Sprintf("/checkpoints/f%d", i))
-		wfs.inodeToPath.MovePath(path, next)
+		wfs.inodeToPath.MovePath(path, next, 0)
 		nextHeld := table.AcquireLock("test", next, util.SharedLock)
 		table.ReleaseLock(path, held)
 		path, held = next, nextHeld

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	kms "cloud.google.com/go/kms/apiv1"
 	"cloud.google.com/go/kms/apiv1/kmspb"
@@ -315,6 +317,15 @@ func (p *GCPKMSProvider) encryptionContextToAAD(context map[string]string) strin
 func (p *GCPKMSProvider) convertGCPError(err error, keyID string) error {
 	// Google Cloud SDK uses gRPC status codes
 	errMsg := err.Error()
+
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.ResourceExhausted:
+		return &seaweedkms.KMSError{
+			Code:    seaweedkms.ErrCodeKMSInternalFailure,
+			Message: fmt.Sprintf("Google Cloud KMS error: %v", err),
+			KeyID:   keyID,
+		}
+	}
 
 	if strings.Contains(errMsg, "not found") || strings.Contains(errMsg, "NotFound") {
 		return &seaweedkms.KMSError{

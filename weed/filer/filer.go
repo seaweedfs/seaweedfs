@@ -105,6 +105,7 @@ type Filer struct {
 	manifestRetryQueue            *DeletionRetryQueue
 	persistedLogCache             *persistedLogCache
 	metaLogInflight               metaLogInflight
+	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta
@@ -488,6 +489,7 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	f.Store = wrapper
 
 	isFresh = f.setOrLoadFilerStoreSignature(store)
+	f.replayUnflushedMetaLog()
 
 	// Recover deletions that were pending when a previous process died, and keep
 	// the durable ledger snapshotted while running (see filer_deletion_persist.go).

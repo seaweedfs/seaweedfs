@@ -35,6 +35,49 @@ type Filer interface {
 	DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error
 }
 
+// ChunkConditionFiler is a Filer that can also send the filer's
+// IF_CHUNKS_EQUAL write condition: UpdateEntryIfChunks applies e only if every
+// expected extended key still holds its value AND the stored entry's chunk
+// fids still equal fids as a multiset; otherwise ErrPrecondition. A filer
+// that predates the condition drops it and applies the write unguarded, which
+// only a probe can tell (BCatalog.checkConditionalHead); a wrapper that does
+// not forward this method is treated the same way.
+type ChunkConditionFiler interface {
+	UpdateEntryIfChunks(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte, fids []string) error
+}
+
+// chunksEqual is the filer write condition that the stored chunk fids equal
+// fids as a multiset (no fids: the entry has no chunks).
+func chunksEqual(fids []string) *filerpb.WriteCondition {
+	return &filerpb.WriteCondition{Clauses: []*filerpb.WriteCondition_Clause{{Kind: filerpb.WriteCondition_IF_CHUNKS_EQUAL, Fids: fids}}}
+}
+
+// entryFids is the multiset of e's chunk fids, in its order.
+func entryFids(e *filerpb.Entry) []string {
+	fids := make([]string, 0, len(e.GetChunks()))
+	for _, c := range e.GetChunks() {
+		fids = append(fids, c.GetFileId())
+	}
+	return fids
+}
+
+// fidsEqual compares two fid lists as multisets, as the filer does.
+func fidsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	n := make(map[string]int, len(a))
+	for _, f := range a {
+		n[f]++
+	}
+	for _, f := range b {
+		if n[f]--; n[f] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Blobs stores immutable chunk payloads as SeaweedFS needles.
 type Blobs interface {
 	// Put stores data as a new needle and returns its fid. A fid is never

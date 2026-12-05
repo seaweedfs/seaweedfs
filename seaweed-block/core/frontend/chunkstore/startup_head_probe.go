@@ -152,5 +152,34 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	if err != nil || !bytes.Equal(before, after) {
 		return fmt.Errorf("%w: wrong-generation update changed %s", ErrConditionalHead, root)
 	}
+	c.chunkGuard = probeChunkCondition(ctx, c.f, root)
+	log.Printf("chunkstore: metadata change guard: %s", c.MetadataGuard())
 	return nil
+}
+
+// probeChunkCondition asks the filer to rewrite the disposable probe HEAD
+// only if it holds a chunk it does not have. A filer that enforces
+// IF_CHUNKS_EQUAL refuses; one that predates it drops the unknown field and
+// applies the write (the same entry, in a directory nothing else reads).
+// Only a definite refusal turns the guard on; anything else leaves the
+// page re-read as the only check. No version string is consulted.
+func probeChunkCondition(ctx context.Context, f Filer, root string) bool {
+	cf, ok := f.(ChunkConditionFiler)
+	if !ok {
+		return false
+	}
+	e, err := f.LookupEntry(ctx, root, layout.HeadName)
+	if err != nil {
+		log.Printf("chunkstore: WARNING chunk condition probe: read %s: %v", root, err)
+		return false
+	}
+	absent := append(entryFids(e), "0,"+strings.TrimPrefix(path.Base(root), startupProbePrefix))
+	err = cf.UpdateEntryIfChunks(ctx, root, e, nil, absent)
+	if errors.Is(err, ErrPrecondition) {
+		return true
+	}
+	if err != nil {
+		log.Printf("chunkstore: WARNING chunk condition probe: update %s: %v", root, err)
+	}
+	return false
 }
