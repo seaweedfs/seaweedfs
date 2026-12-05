@@ -302,7 +302,7 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 			line.Epoch == expected.Epoch && line.ReplicaID == expected.ReplicaID &&
 			line.DataAddr == ask.DataAddr && line.CtrlAddr == ask.CtrlAddr &&
 			line.DataAddr == expected.DataAddr && line.CtrlAddr == expected.CtrlAddr &&
-			h.workspaceLineOwner(line, ask.VolumeID, ask.ReplicaID, line.Epoch) == placeServer {
+			h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, line.Epoch) == placeServer {
 			reads, reported := h.reads.entry(placeServer, ask.VolumeID, h.servedBy(placeServer))
 			why = ""
 			if reported && reads < h.admissionFormatLevel() {
