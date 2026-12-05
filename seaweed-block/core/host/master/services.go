@@ -555,7 +555,7 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	// The format gate: the reporting process's read level is recorded and
-	// the heartbeat accepted whatever it reads (r2.881). An old binary is
+	// the heartbeat accepted whatever it reads. An old binary is
 	// refused where it matters: placement skips a host known to read a
 	// lower level, and the grant (publication) refuses a holder process
 	// whose own report is below the cluster's level, typed binary_too_old.

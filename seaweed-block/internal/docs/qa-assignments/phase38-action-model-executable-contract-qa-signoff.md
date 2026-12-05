@@ -16,8 +16,8 @@ evidence gate`, `2ad2447 add dry-run action evidence gate`; branch
 `phase33-testops-failure-hardening`)
 
 Environment: k3s `v1.34.4+k3s1`; from-bundle replays + a live write-mode install
-(operator-status pinned to m02). Note: tp01 was `NotReady`/unreachable during
-this run — see non-blocking findings; all gates were validated on m02/m01.
+(operator-status pinned to node-b). Note: node-c was `NotReady`/unreachable during
+this run — see non-blocking findings; all gates were validated on node-b/node-a.
 
 ## G1 — Local Contract Tests — PASS
 
@@ -129,12 +129,12 @@ None. The action-model executable contract holds end to end.
 
 ## Non-Blocking Findings
 
-1. **Lab infra: tp01 is `NotReady`/unreachable.** During this run the image build
+1. **Lab infra: node-c is `NotReady`/unreachable.** During this run the image build
    failed importing to `192.168.1.188` with "No route to host", and
-   `kubectl get nodes` shows tp01 `NotReady` (m01/m02 `Ready`). I cannot reach tp01
+   `kubectl get nodes` shows node-c `NotReady` (node-a/node-b `Ready`). I cannot reach node-c
    to recover it (no SSH route). This is a lab-infrastructure issue, not a Phase
-   38 defect — all gates were validated on m02/m01. Flag for the lab admin to
-   bring tp01 back (and re-run any multi-node scenario that needs 3 nodes).
+   38 defect — all gates were validated on node-b/node-a. Flag for the lab admin to
+   bring node-c back (and re-run any multi-node scenario that needs 3 nodes).
 2. **`authority.request_promotion` is contract-only (intentional, worth noting).**
    It is a defined contract entry but is not surfaced on any live volume state, so
    it is exercised only by the evaluator (G2). This is the correct fail-closed
@@ -148,4 +148,4 @@ None. The action-model executable contract holds end to end.
   and surfaced with camelCase CRD vocabulary aligned across report, explain,
   dashboard, operator-snapshot, and CRD status — with no mutation power added.
 - Proceed to **Phase 39 (finalizer/delete safety)** as planned. Recommend the lab
-  admin restore tp01 before any Phase 39 multi-node delete-safety scenarios.
+  admin restore node-c before any Phase 39 multi-node delete-safety scenarios.

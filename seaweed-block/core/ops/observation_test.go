@@ -13,8 +13,8 @@ func TestObservation_RenderHealthyVolumeTextAndJSON(t *testing.T) {
 	text := RenderVolumeEvidenceText(volume)
 	for _, want := range []string{
 		"volume pvc-healthy status=ok rf=3 ack=sync-quorum",
-		"primary r1 on m01 frontend=192.168.1.181:3260",
-		"r2 m02 unknown replica_ready durable_lsn=44 candidate_ready=true",
+		"primary r1 on node-a frontend=192.168.1.181:3260",
+		"r2 node-b unknown replica_ready durable_lsn=44 candidate_ready=true",
 		"next action: none",
 	} {
 		if !strings.Contains(text, want) {
@@ -50,14 +50,14 @@ func TestObservation_RenderRecoveringNodeLossStory(t *testing.T) {
 		Status:            ObservationStatusRecovering,
 		Reason:            ReasonPrimaryNodeLost,
 		PrimaryReplica:    "r2",
-		PrimaryNode:       "m02",
+		PrimaryNode:       "node-b",
 		PublishTarget:     "192.168.1.184:3260",
 		Epoch:             2,
 		EndpointVersion:   1,
 		Replicas: []ReplicaEvidence{
 			{
 				ReplicaID:          "r1",
-				KubernetesNode:     "m01",
+				KubernetesNode:     "node-a",
 				Role:               "unavailable",
 				ReplicationRole:    "unavailable",
 				StalePrimaryFenced: true,
@@ -71,7 +71,7 @@ func TestObservation_RenderRecoveringNodeLossStory(t *testing.T) {
 			},
 			{
 				ReplicaID:            "r2",
-				KubernetesNode:       "m02",
+				KubernetesNode:       "node-b",
 				Role:                 "primary",
 				ReplicationRole:      "none",
 				DurableFrontierKnown: true,
@@ -91,8 +91,8 @@ func TestObservation_RenderRecoveringNodeLossStory(t *testing.T) {
 	text := RenderVolumeEvidenceText(volume)
 	for _, want := range []string{
 		"volume pvc-recovering status=recovering rf=3 ack=sync-quorum reason=primary_node_lost",
-		"primary r2 on m02 frontend=192.168.1.184:3260",
-		"r1 m01 unavailable unavailable stale_primary_fenced=true",
+		"primary r2 on node-b frontend=192.168.1.184:3260",
+		"r1 node-a unavailable unavailable stale_primary_fenced=true",
 		"condition Recovery severity=info reason=primary_node_lost CSI target changed 192.168.1.181:3260 -> 192.168.1.184:3260",
 		"next action: wait for app pod readiness, then collect support bundle if stuck",
 	} {
@@ -106,8 +106,8 @@ func TestObservation_RenderBlockedImagePullStory(t *testing.T) {
 	cluster := NewClusterEvidence(time.Date(2026, 5, 16, 16, 3, 6, 0, time.UTC))
 	cluster.Status = ObservationStatusBlocked
 	cluster.Nodes = []NodeEvidence{{
-		NodeName:       "m02",
-		KubernetesNode: "m02",
+		NodeName:       "node-b",
+		KubernetesNode: "node-b",
 		InternalIP:     "192.168.1.184",
 		Schedulable:    true,
 		Ready:          true,
@@ -118,7 +118,7 @@ func TestObservation_RenderBlockedImagePullStory(t *testing.T) {
 			Status:   "false",
 			Reason:   ReasonImageMissingOnNode,
 			Severity: "error",
-			Message:  "node m02 missing image sw-block-csi:local",
+			Message:  "node node-b missing image sw-block-csi:local",
 		}},
 	}}
 	cluster.Volumes = []VolumeEvidence{{
@@ -135,7 +135,7 @@ func TestObservation_RenderBlockedImagePullStory(t *testing.T) {
 			Severity: "error",
 			Message:  "pod kube-system/sw-block-csi-node-abc waiting=ImagePullBackOff",
 		}},
-		NextActions: []string{"import the image to m02 or use a registry reachable by all nodes"},
+		NextActions: []string{"import the image to node-b or use a registry reachable by all nodes"},
 	}}
 
 	text := RenderClusterEvidenceText(cluster)
@@ -143,7 +143,7 @@ func TestObservation_RenderBlockedImagePullStory(t *testing.T) {
 		"cluster status=blocked volumes=1 nodes=1",
 		"volume pvc-blocked status=blocked rf=3 reason=csi_node_image_pull_failed",
 		"condition Attach severity=error reason=csi_node_image_pull_failed pod kube-system/sw-block-csi-node-abc waiting=ImagePullBackOff",
-		"next action: import the image to m02 or use a registry reachable by all nodes",
+		"next action: import the image to node-b or use a registry reachable by all nodes",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("text missing %q:\n%s", want, text)
@@ -202,14 +202,14 @@ func healthyObservationVolume() VolumeEvidence {
 		ObservedReplicas:  3,
 		Status:            ObservationStatusOK,
 		PrimaryReplica:    "r1",
-		PrimaryNode:       "m01",
+		PrimaryNode:       "node-a",
 		PublishTarget:     "192.168.1.181:3260",
 		Epoch:             1,
 		EndpointVersion:   1,
 		Replicas: []ReplicaEvidence{
 			{
 				ReplicaID:            "r1",
-				KubernetesNode:       "m01",
+				KubernetesNode:       "node-a",
 				Role:                 "primary",
 				ReplicationRole:      "none",
 				DurableFrontierKnown: true,
@@ -217,7 +217,7 @@ func healthyObservationVolume() VolumeEvidence {
 			},
 			{
 				ReplicaID:            "r2",
-				KubernetesNode:       "m02",
+				KubernetesNode:       "node-b",
 				Role:                 "unknown",
 				ReplicationRole:      "replica_ready",
 				DurableFrontierKnown: true,
@@ -227,7 +227,7 @@ func healthyObservationVolume() VolumeEvidence {
 			},
 			{
 				ReplicaID:            "r3",
-				KubernetesNode:       "tp01",
+				KubernetesNode:       "node-c",
 				Role:                 "unknown",
 				ReplicationRole:      "replica_ready",
 				DurableFrontierKnown: true,

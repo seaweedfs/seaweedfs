@@ -12,8 +12,8 @@ Date: 2026-06-16
 Source: branch `phase41-lifecycle-owner-foundation` @ `8669d4a phase44: project
 live delete safety status`
 Images: fresh `sw-block:local` **and** `sw-block-csi:local` built from `8669d4a`,
-imported to m01+m02.
-Environment: m02 k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
+imported to node-a+node-b.
+Environment: node-b k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
 Install: `--set operatorStatus.create=true --set operatorStatus.dryRun=false
 --set lifecycleOwner.create=true --set lifecycleOwner.dryRun=false`.
 
@@ -131,7 +131,7 @@ executed cleanup or mutated PVC/PV/workload/storage.
    but a deleted-CR-for-still-managed-volume should be skipped rather than abort
    the reconcile.
 3. New CSI CR-registration + delete-safety bridge require publishing both
-   candidate images together. tp01 `NotReady` — unrelated to this single-node gate.
+   candidate images together. node-c `NotReady` — unrelated to this single-node gate.
 
 ## Recommendation
 

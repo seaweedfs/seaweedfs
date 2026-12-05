@@ -326,7 +326,7 @@ func New(cfg Config) (*Host, error) {
 		_ = boot.Close()
 		return nil, fmt.Errorf("master.New: lifecycle stores: %w", err)
 	}
-	// A new cluster starts at the current level (r2.869): with no prior
+	// A new cluster starts at the current level: with no prior
 	// state in any master store (no authority record reloaded or skipped, no
 	// attestation file, no volume, node, placement or deletion in the
 	// lifecycle stores), the master writes the level-1 envelope durably now,

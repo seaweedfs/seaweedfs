@@ -12,8 +12,8 @@ Source: branch `phase41-lifecycle-owner-foundation` @ `1244285 phase43: add
 lifecycle owner finalizer path`
 Image: fresh local build from `1244285` (`sw-block:local` — the `ops
 lifecycle-owner` subcommand is new in this commit; published images predate it),
-imported to m01+m02 k3s.
-Environment: m02 k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
+imported to node-a+node-b k3s.
+Environment: node-b k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
 Install: `helm install ... -f day1.yaml --set operatorStatus.create=true
 --set operatorStatus.dryRun=false --set lifecycleOwner.create=true
 --set lifecycleOwner.dryRun=false --set lifecycleOwner.interval=15s` (all pods —
@@ -120,7 +120,7 @@ mutation; the finalizer add changes no other field; repeated reconcile is bounde
 2. The `ops lifecycle-owner` subcommand is new in `1244285`, so a fresh image
    build was required (published `sha-*` images predate it). Publish a candidate
    image before any release that enables `lifecycleOwner.create=true`.
-3. tp01 `NotReady` — unrelated to this single-node gate.
+3. node-c `NotReady` — unrelated to this single-node gate.
 
 ## Recommendation
 

@@ -216,7 +216,7 @@ func TestNVMePairedFlushCrashRecovery(t *testing.T) {
 	}
 }
 
-// Opt-in serial tp04 proxy; neither a guest filesystem benchmark nor a gate.
+// Opt-in serial lab-host proxy; neither a guest filesystem benchmark nor a gate.
 func TestNVMePairedFlushLatency(t *testing.T) {
 	if os.Getenv("SW_BLOCK_SYNC_PERF") != "1" {
 		t.Skip("opt-in file-backed latency characterization")

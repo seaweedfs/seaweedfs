@@ -171,7 +171,7 @@ as placeholders:
 
 ```bash
 NODES=$(awk '/^blockNodes:/{f=1; next} f && /^[^ -]/{f=0} f && /^ *- name:/{print $3}' values.day1.yaml)
-echo $NODES                                   # your node names, for example az1-c4a az1-c4b az1-c4c
+echo $NODES                                   # your node names, for example node-a node-b node-c
 bash scripts/k8s-alpha-certs.sh kube-system ~/.sw-block-alpha-tls $NODES
 ```
 

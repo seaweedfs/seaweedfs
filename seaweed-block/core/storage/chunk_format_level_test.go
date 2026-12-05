@@ -326,7 +326,7 @@ func TestAFreshStoreAtLevelOneRunsNoUpgradePass(t *testing.T) {
 	}
 }
 
-// A store created at level 1 is born v1.1 (r2.882): its compare record is
+// A store created at level 1 is born v1.1: its compare record is
 // written as done, so a restart before its first cut (no longer created
 // this start) runs no pass either and its first cut is not held.
 func TestAStoreCreatedAtLevelOneNeverRunsTheUpgradePass(t *testing.T) {

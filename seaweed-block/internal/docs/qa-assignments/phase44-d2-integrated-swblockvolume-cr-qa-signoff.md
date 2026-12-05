@@ -20,8 +20,8 @@ Source: branch `phase41-lifecycle-owner-foundation` @ `e56b844 phase44: register
 swblockvolume from csi create`
 Images: fresh `sw-block:local` **and** `sw-block-csi:local` built from `e56b844`
 (the CSI image now carries `--swblockvolume-cr-namespace`; older CSI images do
-not), imported to m01+m02.
-Environment: m02 k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
+not), imported to node-a+node-b.
+Environment: node-b k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
 Install: `--set operatorStatus.create=true --set operatorStatus.dryRun=false
 --set lifecycleOwner.create=true --set lifecycleOwner.dryRun=false`.
 
@@ -117,7 +117,7 @@ lifecycle-owner.
    (the `--swblockvolume-cr-namespace` flag is new in `e56b844`); publish both
    images together before any release that enables the operator/lifecycle
    surfaces.
-3. tp01 `NotReady` — unrelated to this single-node gate.
+3. node-c `NotReady` — unrelated to this single-node gate.
 
 ## Recommendation
 

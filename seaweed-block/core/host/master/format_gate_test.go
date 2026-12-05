@@ -47,7 +47,7 @@ func binaryTooOld(err error) bool {
 }
 
 // Every binary's heartbeat is taken and its read level recorded, at level 0
-// and at level 1 alike (r2.881: the refusal is at the grant, never at the
+// and at level 1 alike (the refusal is at the grant, never at the
 // heartbeat); at level 1 a host whose process reads only level 0 is then
 // known old, so placement skips it (its grant is refused at the publication
 // boundary: TestThePublicationBoundaryRefusesAnAskForAnOldServer).
@@ -95,7 +95,7 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 					TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"})
 				if level == 0 || !reported {
 					// level 0, or an unknown (silent) host at level 1: placeable
-					// (r2.875: placement refuses only a known-old report; the
+					// (placement refuses only a known-old report; the
 					// grant needs the holder's report).
 					if placeErr != nil {
 						t.Fatalf("%s: placement refused: %v", name, placeErr)
@@ -142,7 +142,7 @@ func TestFormatGateRefusesPlacementAndMoveOntoAnOldHost(t *testing.T) {
 
 // At level 1 the product loop never places a new volume on a host known to
 // read a lower level, and does on one that reads it, or that has not
-// reported yet (r2.875: unknown is placeable; the grant waits for its report).
+// reported yet (unknown is placeable; the grant waits for its report).
 func TestFormatGateProductLoopPlacesOnlyOnHostsThatReadTheLevel(t *testing.T) {
 	const silent = ^uint32(0)
 	for _, reads := range []uint32{0, 1, silent} {

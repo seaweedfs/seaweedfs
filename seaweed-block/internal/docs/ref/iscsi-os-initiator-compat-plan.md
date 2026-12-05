@@ -265,8 +265,8 @@ Implementation status:
 ```text
 Run ID: 20260504T052809Z
 Tree: fix/iscsi-os-initiator-compat@1f13f8f
-Host: M02 Linux 6.17 / open-iscsi
-Artifacts: V:\share\iscsi-p1\runs\20260504T052809Z\
+Host: node-b Linux 6.17 / open-iscsi
+Artifacts: the run directory 20260504T052809Z on the lab share
 
 Result:
   iscsiadm discovery/login: PASS
@@ -287,7 +287,7 @@ Server-side evidence:
 Harness note:
 
 ```text
-V:\share\iscsi-p1\run-p1-iscsi-os.sh
+the lab copy of run-p1-iscsi-os.sh
 scripts/run-iscsi-os-smoke.sh
 ```
 

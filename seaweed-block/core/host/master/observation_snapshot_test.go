@@ -15,7 +15,7 @@ func TestMasterObservationSnapshot_RF3HealthyReadOnly(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -66,17 +66,17 @@ func TestMasterObservationSnapshot_SeparatesManagementAndFrontendNodeAddress(t *
 	h := newTestMaster(t, t.TempDir())
 	defer closeTestMaster(t, h)
 	if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{
-		ServerID: "m01",
+		ServerID: "node-a",
 		DataAddr: "10.0.0.181:19101",
 		CtrlAddr: "192.168.1.181:19102",
 		Labels: map[string]string{
-			lifecycle.KubernetesNodeNameLabel:   "m01",
+			lifecycle.KubernetesNodeNameLabel:   "node-a",
 			lifecycle.ManagementIPLabel:         "192.168.1.181",
 			lifecycle.FrontendIPLabel:           "10.0.0.181",
 			lifecycle.FrontendNetworkClassLabel: "100gbe_tcp",
 		},
 		Pools: []lifecycle.StoragePool{{
-			PoolID:     "pool-m01",
+			PoolID:     "pool-node-a",
 			TotalBytes: 1 << 30,
 			FreeBytes:  1 << 30,
 			BlockSize:  4096,
@@ -104,7 +104,7 @@ func TestMasterObservationSnapshot_MissingReplicaIsDegraded(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, false)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -139,7 +139,7 @@ func TestMasterObservationSnapshot_PrimaryMustConfirmReadiness(t *testing.T) {
 	})
 	defer closeTestMaster(t, h)
 	seedObservationSnapshotVolume(t, h)
-	seedRF3PlacementForServers(t, h, "pvc-a", "m01", "m02", "tp01")
+	seedRF3PlacementForServers(t, h, "pvc-a", "node-a", "node-b", "node-c")
 	ingestObservationSnapshotRF3(t, h, true, true, true)
 
 	if _, err := h.RunLifecycleProductTick(); err != nil {
@@ -203,7 +203,7 @@ func TestMasterObservationSnapshot_PreservesNVMeFrontendIdentityInVolumeEvidence
 		DesiredRF: 1,
 		Candidates: []lifecycle.PlacementCandidate{{
 			VolumeID:  "pvc-nvme",
-			ServerID:  "m01",
+			ServerID:  "node-a",
 			ReplicaID: "r1",
 			Source:    lifecycle.PlacementSourceExistingReplica,
 		}},
@@ -211,7 +211,7 @@ func TestMasterObservationSnapshot_PreservesNVMeFrontendIdentityInVolumeEvidence
 		t.Fatalf("apply placement: %v", err)
 	}
 	if err := ingestV11(h, authority.Observation{
-		ServerID:   "m01",
+		ServerID:   "node-a",
 		ObservedAt: time.Now().UTC(),
 		Server:     authority.ServerFact{Reachable: true, Eligible: true},
 		Slots: []authority.SlotFact{{
@@ -264,9 +264,9 @@ func seedObservationSnapshotVolume(t *testing.T, h *Host) {
 		serverID string
 		ip       string
 	}{
-		{serverID: "m01", ip: "192.168.1.181"},
-		{serverID: "m02", ip: "192.168.1.184"},
-		{serverID: "tp01", ip: "192.168.1.188"},
+		{serverID: "node-a", ip: "192.168.1.181"},
+		{serverID: "node-b", ip: "192.168.1.184"},
+		{serverID: "node-c", ip: "192.168.1.188"},
 	} {
 		if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{
 			ServerID: node.serverID,
@@ -312,9 +312,9 @@ func ingestObservationSnapshotReplica(t *testing.T, h *Host, replica string, rea
 		ip       string
 		score    uint64
 	}{
-		"r1": {serverID: "m01", ip: "192.168.1.181", score: 30},
-		"r2": {serverID: "m02", ip: "192.168.1.184", score: 29},
-		"r3": {serverID: "tp01", ip: "192.168.1.188", score: 28},
+		"r1": {serverID: "node-a", ip: "192.168.1.181", score: 30},
+		"r2": {serverID: "node-b", ip: "192.168.1.184", score: 29},
+		"r3": {serverID: "node-c", ip: "192.168.1.188", score: 28},
 	}[replica]
 	if !ok {
 		t.Fatalf("unknown replica %s", replica)

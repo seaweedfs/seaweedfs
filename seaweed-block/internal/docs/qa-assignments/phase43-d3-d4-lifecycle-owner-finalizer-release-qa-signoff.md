@@ -11,8 +11,8 @@ lifecycle (add + release) is complete.
 Date: 2026-06-15
 Source: branch `phase41-lifecycle-owner-foundation` @ `252ec35 phase43: gate
 finalizer release on delete safety`
-Image: fresh local build from `252ec35` (`sw-block:local`), imported to m01+m02.
-Environment: m02 k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
+Image: fresh local build from `252ec35` (`sw-block:local`), imported to node-a+node-b.
+Environment: node-b k3s **v1.34.4+k3s1** (ValidatingAdmissionPolicy enforced).
 Install: `helm install ... --set operatorStatus.create=true
 --set operatorStatus.dryRun=false --set lifecycleOwner.create=true
 --set lifecycleOwner.dryRun=false --set lifecycleOwner.interval=15s` (pods 1/1).
@@ -110,7 +110,7 @@ lifecycle-owner gained no workload/storage mutation power.
    is projected by operator-status from real cleanup evidence. The end-to-end
    path (real residue → operator-status projects blocked/releasable →
    lifecycle-owner holds/releases) is the natural Phase 44 close-gate scenario.
-3. tp01 `NotReady` — unrelated to this single-node gate.
+3. node-c `NotReady` — unrelated to this single-node gate.
 
 ## Recommendation
 

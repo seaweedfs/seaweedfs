@@ -31,7 +31,7 @@ SwBlockCluster.status.readyVolumeCount=1 volumeCount=1
 operator-snapshot.json: status=ready ; summary.txt: managed_volume=… status=ready reason=first_volume_verified
 dashboard /operator-snapshot.json: first_volume_verified, status=ready
 Event: Normal / first_volume_verified  (name d5-vol-normal-first-volume-verified)
-writer/reader: pod 1/1 Running, log "D5_DATA" (wrote + read back on m02)
+writer/reader: pod 1/1 Running, log "D5_DATA" (wrote + read back on node-b)
 ```
 
 All surfaces agree; the consuming pod actually writes+reads (after the two
@@ -126,22 +126,22 @@ failure_count=0`. Pass criterion met.
 
 ### F1 — build-alpha-images.sh does not import the CSI image into the build host's k3s (recurring; masked by status)
 
-`sw-block-csi:local` was present on m01/tp01 (imported via
-`SW_BLOCK_IMPORT_K3S_NODES`) but **absent from m02's k3s containerd** — only
-present in m02's *docker*. The build host (m02) imports `sw-block:local` locally
+`sw-block-csi:local` was present on node-a/node-c (imported via
+`SW_BLOCK_IMPORT_K3S_NODES`) but **absent from node-b's k3s containerd** — only
+present in node-b's *docker*. The build host (node-b) imports `sw-block:local` locally
 but not `sw-block-csi:local`. Result on the default install: `sw-block-csi-node`
-on m02 is `Init:ErrImageNeverPull`, `CSINode m02` lists no driver, and any pod
-scheduled on m02 fails `AttachVolume` with
-`CSINode m02 does not contain driver block.csi.seaweedfs.com`.
+on node-b is `Init:ErrImageNeverPull`, `CSINode node-b` lists no driver, and any pod
+scheduled on node-b fails `AttachVolume` with
+`CSINode node-b does not contain driver block.csi.seaweedfs.com`.
 
 This is **recurring** — it is almost certainly the same condition I previously
 mis-attributed to "iSCSI mount latency" in the Phase 35 D3 live first-volume
 (its pod never reached Running either). Worked around by
-`docker save sw-block-csi:local | k3s ctr -n k8s.io images import -` on m02 +
-restarting the m02 csi-node, after which the driver registered.
+`docker save sw-block-csi:local | k3s ctr -n k8s.io images import -` on node-b +
+restarting the node-b csi-node, after which the driver registered.
 
 Crucially, the status surface showed the volume `ready/first_volume_verified`
-and node m02 `ready/node_ready` the whole time — a live instance of the **D2
+and node node-b `ready/node_ready` the whole time — a live instance of the **D2
 node-evidence gap** (live node evidence hardcodes ready/schedulable and does not
 detect a missing CSI image). Recommend: (a) fix the build to import the CSI image
 into the build host's k3s; (b) the D2 live-node follow-up (detect
@@ -150,13 +150,13 @@ missing-image/CSINode-unregistered) so this is not masked.
 ### F2 — default single-node install uses a loopback publish target (cross-node unusable)
 
 The default chart `blockNodes[0].internalIP=127.0.0.1`, so the iSCSI target
-publishes on `127.0.0.1:3260`. A consumer pod on any node other than m02 attaches
+publishes on `127.0.0.1:3260`. A consumer pod on any node other than node-b attaches
 but fails to mount: `iscsiadm: cannot make connection to 127.0.0.1: Connection
-refused`. The volume is only usable by pods pinned to m02. The product already
+refused`. The volume is only usable by pods pinned to node-b. The product already
 has a `publish_target_loopback_cross_node` reason for this class; the default
-install simply ships the loopback value. Pinning `d5-rw` to m02 made it mount and
+install simply ships the loopback value. Pinning `d5-rw` to node-b made it mount and
 write/read cleanly. Non-blocking for D5, but worth a note in the default-install
-docs (single-node default = m02-local consumers only).
+docs (single-node default = node-b-local consumers only).
 
 ### F3 — force-deleting a pod with a mounted volume leaves a stale iSCSI node DB record
 
@@ -183,7 +183,7 @@ removed; final verifier `cleanup_status=ok`; 0 sw-block pods, 0 CRDs.
   create Events. Final cleanup verifier `cleanup_status=ok`.
 - **Three environment/build findings**, none a surface disagreement: F1
   (CSI image not imported to build-host k3s — recurring, masked by the D2 gap),
-  F2 (default loopback publish target = m02-local only), F3 (force-delete leaves a
+  F2 (default loopback publish target = node-b-local only), F3 (force-delete leaves a
   stale iSCSI node record). F1 is the most actionable — it has been silently
   failing live consumer pods since at least Phase 35 D3.
 - **D5 can close.** Recommend filing F1 (build import) and re-confirming the D2

@@ -42,9 +42,9 @@ cat >"${ARTIFACT_DIR}/bin/kubectl" <<'SH'
 set -euo pipefail
 if [[ "$*" == "get nodes -o wide --no-headers" ]]; then
   cat <<'EOF'
-m01    Ready    worker    10d   v1.34.4+k3s1   192.168.1.181   <none>   Ubuntu   6.8.0   containerd://2.0.0
-m02    Ready    worker    10d   v1.34.4+k3s1   192.168.1.184   <none>   Ubuntu   6.8.0   containerd://2.0.0
-tp01   Ready    worker    10d   v1.34.4+k3s1   192.168.1.188   <none>   Ubuntu   6.8.0   containerd://2.0.0
+node-a Ready    worker    10d   v1.34.4+k3s1   192.168.1.181   <none>   Ubuntu   6.8.0   containerd://2.0.0
+node-b Ready    worker    10d   v1.34.4+k3s1   192.168.1.184   <none>   Ubuntu   6.8.0   containerd://2.0.0
+node-c Ready    worker    10d   v1.34.4+k3s1   192.168.1.188   <none>   Ubuntu   6.8.0   containerd://2.0.0
 EOF
   exit 0
 fi
@@ -57,13 +57,13 @@ PATH="${ARTIFACT_DIR}/bin:${PATH}" "${ARTIFACT_DIR}/bin/sw-block" ops generate-h
   --out "${ARTIFACT_DIR}/values/values.phase121.yaml" \
   --replication-factor 3 \
   --protocol nvme \
-  --frontend-ip-map "m01=10.0.0.181,m02=10.0.0.184,tp01=10.0.0.188" \
+  --frontend-ip-map "node-a=10.0.0.181,node-b=10.0.0.184,node-c=10.0.0.188" \
   --frontend-network-class 100gbe_tcp \
   >"${ARTIFACT_DIR}/values/generate.stdout.txt" \
   2>"${ARTIFACT_DIR}/values/generate.stderr.txt"
 
 grep -q '^network_mode=external-nvme$' "${ARTIFACT_DIR}/values/generate.stdout.txt"
-grep -q '^frontend_ip_map=m01=10.0.0.181,m02=10.0.0.184,tp01=10.0.0.188$' "${ARTIFACT_DIR}/values/generate.stdout.txt"
+grep -q '^frontend_ip_map=node-a=10.0.0.181,node-b=10.0.0.184,node-c=10.0.0.188$' "${ARTIFACT_DIR}/values/generate.stdout.txt"
 grep -q '^frontend_network_class=100gbe_tcp$' "${ARTIFACT_DIR}/values/generate.stdout.txt"
 
 grep -q 'internalIP: 192.168.1.181' "${ARTIFACT_DIR}/values/values.phase121.yaml"

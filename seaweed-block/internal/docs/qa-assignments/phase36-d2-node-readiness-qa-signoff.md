@@ -11,18 +11,18 @@ Date: 2026-06-05
 Source commit: `9900be5 phase36: project node readiness status`
 (branch `phase33-testops-failure-hardening`)
 
-Environment: 3-node k3s `v1.34.4+k3s1` (m01/m02/tp01), write-mode operator-status
+Environment: 3-node k3s `v1.34.4+k3s1` (node-a/node-b/node-c), write-mode operator-status
 (`operatorStatus.create=true, dryRun=false`), fresh `9900be5` images on all nodes.
 
 ## G1 — Healthy 1-Node Lab — PASS
 
-Default chart (single `blockNodes` entry, m02). Deployed controller patched
+Default chart (single `blockNodes` entry, node-b). Deployed controller patched
 `SwBlockCluster.status` live from blockmaster (`--master-api`):
 
 ```text
 SwBlockCluster.status.nodeCount=1
-node name=m02 k8s=m02 status=ready reason=node_ready ready=true schedulable=true
-operator-snapshot.json: node_count=1, nodes[0]={name:m02, status:ready, reason_code:node_ready, Ready=True}
+node name=node-b k8s=node-b status=ready reason=node_ready ready=true schedulable=true
+operator-snapshot.json: node_count=1, nodes[0]={name:node-b, status:ready, reason_code:node_ready, Ready=True}
 ```
 
 CRD status and operator-snapshot agree. PASS.
@@ -34,10 +34,10 @@ nodes, real InternalIPs). All three launchers registered with blockmaster:
 
 ```text
 SwBlockCluster.status.nodeCount=3
-node=m01 k8s=m01 status=ready reason=node_ready ready=true
-node=m02 k8s=m02 status=ready reason=node_ready ready=true
-node=tp01 k8s=tp01 status=ready reason=node_ready ready=true
-operator-snapshot.json: node_count=3, names m01/m02/tp01 all status=ready
+node=node-a k8s=node-a status=ready reason=node_ready ready=true
+node=node-b k8s=node-b status=ready reason=node_ready ready=true
+node=node-c k8s=node-c status=ready reason=node_ready ready=true
+operator-snapshot.json: node_count=3, names node-a/node-b/node-c all status=ready
 ```
 
 One entry per observed k3s node; all ready/schedulable show
@@ -61,7 +61,7 @@ Driven via a crafted `cluster-evidence.json` node with
 so the live controller's `sw-block` writes don't race it):
 
 ```text
-node=m02 status=blocked reason=image_missing_on_node ready=true
+node=node-b status=blocked reason=image_missing_on_node ready=true
          missingImages=["sw-block-csi:local"]
 node conditions: Ready=False (image_missing_on_node), Blocked=True (image_missing_on_node)
 cluster: readyVolumeCount=0, blockedVolumeCount=0, volumeCount=0, Ready=True conditions=0

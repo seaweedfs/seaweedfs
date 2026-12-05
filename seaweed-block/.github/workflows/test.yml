@@ -34,7 +34,7 @@ jobs:
     # Draft PR skips it; its author tests locally until the PR is ready.
     if: github.event_name == 'push' || !github.event.pull_request.draft
     # Pull requests run on GitHub-hosted runners (free for this public repo, many
-    # jobs in parallel); pushes to main keep the team's tp04 runner (seaweed.slice,
+    # jobs in parallel); pushes to main keep the team's self-hosted runner (seaweed.slice,
     # capped at 8 cores / 8 GiB) as the self-hosted signal. A train PR (branch
     # train/* of this repository, a few a day) also runs on the team's runners:
     # it is the merge gate, and the organization's shared GitHub-hosted queue held

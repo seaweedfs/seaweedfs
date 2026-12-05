@@ -355,7 +355,7 @@ normalization only. Those are prior author runs, not a claim that this PR reran
 TLC. This is an abstraction: physical fsync success, byte layout, crash recovery,
 both-slot retirement, timing and multiple writers remain covered by their other
 models and actual Go controls. Do not treat finite liveness checking as an
-end-to-end wall-clock latency guarantee. Keep long model runs off tp04.
+end-to-end wall-clock latency guarantee. Keep long model runs off the shared CI runner.
 
 ## HostBudget
 

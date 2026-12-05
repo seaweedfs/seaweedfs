@@ -31,21 +31,21 @@ and no 422 (G1/G2/G4/G5). Two issues remained on `6c5105d` (G3 precedence, B2
 incomplete) and are fixed on `052b321` — see Re-Validation.
 
 Environment: 3-node k3s `v1.34.4+k3s1`, `values.day1.yaml` 3-node install,
-write-mode operator-status, fresh `6c5105d` images (CSI imported to m02 to work
-around the open F1 build gap). Faults induced on tp01 (least-critical agent),
+write-mode operator-status, fresh `6c5105d` images (CSI imported to node-b to work
+around the open F1 build gap). Faults induced on node-c (least-critical agent),
 restored between gates; final verifier `cleanup_status=ok`.
 
 ## G1 — Healthy Live Node Path — PASS
 
-`nodeCount=3`; m01/m02/tp01 all `status=ready reason=node_ready ready=true
+`nodeCount=3`; node-a/node-b/node-c all `status=ready reason=node_ready ready=true
 schedulable=true`; CRD and operator-snapshot agree.
 
 ## G2 — SchedulingDisabled — PASS (B1 fixed)
 
-`kubectl cordon tp01` →
+`kubectl cordon node-c` →
 
 ```text
-CRD tp01: status=blocked reason=node_scheduling_disabled schedulable=false ready=true
+CRD node-c: status=blocked reason=node_scheduling_disabled schedulable=false ready=true
 conditions: Blocked=True/node_scheduling_disabled  Ready=False/node_scheduling_disabled
 ```
 
@@ -54,12 +54,12 @@ CRD-valid condition types (`Ready`/`Blocked`), no 422. The exact scenario that
 
 ## G3 — NotReady — PARTIAL (precedence)
 
-Stopped `k3s-agent` on tp01; the node Ready condition flipped to `Unknown` at
+Stopped `k3s-agent` on node-c; the node Ready condition flipped to `Unknown` at
 ~60s. The enrichment correctly detected it (`ready=false`), and there is **no
 false `node_ready`** — but the headline is wrong:
 
 ```text
-CRD tp01: status=blocked reason=csi_node_pod_not_ready ready=false
+CRD node-c: status=blocked reason=csi_node_pod_not_ready ready=false
 conditions: Ready=Unknown/node_not_ready   <-- root cause, present but outranked
             Ready=False/csi_node_pod_not_ready
             Blocked=True/csi_node_pod_not_ready
@@ -80,11 +80,11 @@ keeps a healthy CSI pod — G2 is clean.)
 
 ## G4 — CSI Registration Blocker — PASS (B1 fixed; closes my F1 scenario)
 
-Removed `sw-block-csi:local` from tp01's k3s and restarted its csi-node →
-`Init:ErrImagePull`, `CSINode tp01` lost its driver →
+Removed `sw-block-csi:local` from node-c's k3s and restarted its csi-node →
+`Init:ErrImagePull`, `CSINode node-c` lost its driver →
 
 ```text
-CRD tp01: status=blocked reason=csi_driver_not_registered
+CRD node-c: status=blocked reason=csi_driver_not_registered
 conditions: Ready=False/csi_driver_not_registered
             Ready=False/csi_node_pod_not_ready
             Blocked=True/csi_driver_not_registered
@@ -120,8 +120,8 @@ The enricher (`EnrichNodeEvidence`) is invoked **only** inside
 via `readMasterClusterEvidence` / `BuildObservationFromBundle` and **do not
 enrich**.
 
-Confirmed live: with tp01 cordoned, `ops report --master-api` showed
-`node=tp01 ... status=ready reason=node_ready schedulable=true` while the CRD
+Confirmed live: with node-c cordoned, `ops report --master-api` showed
+`node=node-c ... status=ready reason=node_ready schedulable=true` while the CRD
 correctly showed `blocked/node_scheduling_disabled`. So report/dashboard/explain
 disagree with the CRD for any non-healthy node — the G4 "CRD, report, dashboard,
 explain agree" requirement is not met.
@@ -133,7 +133,7 @@ facts.
 
 ## Final Cleanup Verifier — cleanup_status=ok
 
-`cleanup_status=ok`, all residue counters 0; tp01 uncordoned, agent restarted and
+`cleanup_status=ok`, all residue counters 0; node-c uncordoned, agent restarted and
 `Ready`, CSI restored. Pass criterion met.
 
 ## Bottom Line
@@ -164,7 +164,7 @@ facts.
 ## RE-VALIDATION (`052b321`) — PASS
 
 Re-ran G3 and B2 live on `052b321` (fresh 3-node `values.day1.yaml` install,
-write-mode operator-status, faults on tp01, restored between gates).
+write-mode operator-status, faults on node-c, restored between gates).
 
 ### The fixes (verified in code)
 
@@ -182,11 +182,11 @@ write-mode operator-status, faults on tp01, restored between gates).
 
 | Check | Result | Evidence |
 |---|---|---|
-| G3 NotReady → root cause | **PASS** | stopped `k3s-agent` on tp01 (Ready→Unknown): CRD `status=unknown reason=node_not_ready ready=false`; conditions `Ready=Unknown/node_not_ready`, `EvidenceStale=True/node_not_ready` — was `blocked/csi_node_pod_not_ready` on `6c5105d` |
+| G3 NotReady → root cause | **PASS** | stopped `k3s-agent` on node-c (Ready→Unknown): CRD `status=unknown reason=node_not_ready ready=false`; conditions `Ready=Unknown/node_not_ready`, `EvidenceStale=True/node_not_ready` — was `blocked/csi_node_pod_not_ready` on `6c5105d` |
 | G3 no false node_ready | **PASS** | `ready=false`, no `Ready=True` condition |
-| B2 report agrees with CRD | **PASS** | cordon tp01: CRD `blocked/node_scheduling_disabled`; `ops report --master-api` → `node=tp01 status=blocked reason=node_scheduling_disabled` |
-| B2 dashboard agrees | **PASS** | dashboard `/operator-snapshot.json` → `tp01` + `node_scheduling_disabled` |
-| Final cleanup verifier | **PASS** | `cleanup_status=ok`, all residue 0; tp01 `Ready`, agent restarted, CSI intact |
+| B2 report agrees with CRD | **PASS** | cordon node-c: CRD `blocked/node_scheduling_disabled`; `ops report --master-api` → `node=node-c status=blocked reason=node_scheduling_disabled` |
+| B2 dashboard agrees | **PASS** | dashboard `/operator-snapshot.json` → `node-c` + `node_scheduling_disabled` |
+| Final cleanup verifier | **PASS** | `cleanup_status=ok`, all residue 0; node-c `Ready`, agent restarted, CSI intact |
 
 ### Full D2 gate status (across the fix chain)
 
