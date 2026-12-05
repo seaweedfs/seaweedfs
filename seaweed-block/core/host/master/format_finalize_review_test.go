@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
 func formatReviewLineRig(t *testing.T) *isolationRig {
@@ -72,6 +73,42 @@ func TestFormatRefreshUsesItsOwnReportDespiteAnOldSibling(t *testing.T) {
 	}
 	if err := r.m.admitWorkspacePublicationNow(ask, func() error { t.Error("old refresh admitted"); return nil }); err == nil {
 		t.Fatal("refresh ignored its own old report")
+	}
+}
+
+// A heal of the current holder and a failover to a replica's committed
+// holder give no new placement to their server: an old sibling process there
+// does not refuse them; the volume's own old process does.
+func TestFormatReassignUsesItsOwnReportDespiteAnOldSibling(t *testing.T) {
+	if !finalizeServingChild(t) {
+		return
+	}
+	r := formatReviewLineRig(t)
+	if _, err := r.m.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "v", DesiredRF: 2, Candidates: []lifecycle.PlacementCandidate{
+		{VolumeID: "v", ServerID: "node-b", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica},
+		{VolumeID: "v", ServerID: "node-c", ReplicaID: "r2", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, ask := range map[string]authority.AssignmentAsk{
+		"heal":     {VolumeID: "v", ReplicaID: "r1", DataAddr: hbPorts["node-b"][0], CtrlAddr: hbPorts["node-b"][1], Intent: authority.IntentReassign},
+		"failover": {VolumeID: "v", ReplicaID: "r2", DataAddr: hbPorts["node-c"][0], CtrlAddr: hbPorts["node-c"][1], Intent: authority.IntentReassign},
+	} {
+		server := map[string]string{"r1": "node-b", "r2": "node-c"}[ask.ReplicaID]
+		if err := r.fgProcessHeartbeat(server, "old-sibling", "sibling", 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.fgProcessHeartbeat(server, "new-v", "v", 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.m.admitWorkspacePublicationNow(ask, func() error { return nil }); err != nil {
+			t.Fatalf("%s of a capable holder refused by its old sibling: %v", name, err)
+		}
+		if err := r.fgProcessHeartbeat(server, "old-v", "v", 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.m.admitWorkspacePublicationNow(ask, func() error { t.Errorf("%s by an old process admitted", name); return nil }); err == nil {
+			t.Fatalf("%s ignored its own old report", name)
+		}
 	}
 }
 

@@ -292,22 +292,26 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 		placeServer = server
 	}
 	why := h.placementTooOld(placeServer)
-	// A same-owner endpoint refresh gives no new placement to this server.
+	// A same-owner endpoint refresh, or a reassign (heal, failover) to the
+	// replica's committed holder, gives no new placement to this server.
 	// Judge this volume's process rather than an unrelated sibling process.
 	// Publisher still checks ExpectCurrent atomically before changing the line.
+	line, ok := h.Publisher().VolumeAuthorityLine(ask.VolumeID)
+	held := ok && line.Assigned && h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, line.Epoch) == placeServer
 	if ask.Intent == authority.IntentRefreshEndpoint && ask.ExpectCurrent != nil {
-		line, ok := h.Publisher().VolumeAuthorityLine(ask.VolumeID)
 		expected := ask.ExpectCurrent
-		if ok && line.Assigned && line.ReplicaID == ask.ReplicaID &&
+		held = held && line.ReplicaID == ask.ReplicaID &&
 			line.Epoch == expected.Epoch && line.ReplicaID == expected.ReplicaID &&
 			line.DataAddr == ask.DataAddr && line.CtrlAddr == ask.CtrlAddr &&
-			line.DataAddr == expected.DataAddr && line.CtrlAddr == expected.CtrlAddr &&
-			h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, line.Epoch) == placeServer {
-			reads, reported := h.reads.entry(placeServer, ask.VolumeID, h.servedBy(placeServer))
-			why = ""
-			if reported && reads < h.admissionFormatLevel() {
-				why = fmt.Sprintf("node %q's process for volume %q reads format level %d (binary_too_old)", placeServer, ask.VolumeID, reads)
-			}
+			line.DataAddr == expected.DataAddr && line.CtrlAddr == expected.CtrlAddr
+	} else if ask.Intent != authority.IntentReassign {
+		held = false
+	}
+	if held {
+		reads, reported := h.reads.entry(placeServer, ask.VolumeID, h.servedBy(placeServer))
+		why = ""
+		if reported && reads < h.admissionFormatLevel() {
+			why = fmt.Sprintf("node %q's process for volume %q reads format level %d (binary_too_old)", placeServer, ask.VolumeID, reads)
 		}
 	}
 	if why != "" {
