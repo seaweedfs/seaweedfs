@@ -158,10 +158,11 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 }
 
 // ProbeChunkGuard runs the startup probe for a catalog NewBCatalog opened
-// (the sw-block commands that change metadata), so its stores send the chunk
-// condition as DialBCatalog's do. A failed probe leaves the guard off; it
-// refuses nothing.
+// (the sw-block commands that change metadata), so the stores it opens next
+// send the chunk condition as DialBCatalog's do; a store takes the guard when
+// it is opened. A failed probe leaves the guard off; it refuses nothing.
 func (c *BCatalog) ProbeChunkGuard(ctx context.Context) {
+	c.chunkGuard = false
 	if _, ok := c.f.(ChunkConditionFiler); !ok {
 		return
 	}

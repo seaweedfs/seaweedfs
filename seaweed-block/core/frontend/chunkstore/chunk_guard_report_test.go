@@ -1,6 +1,8 @@
 package chunkstore
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -29,5 +31,24 @@ func TestChunkGuardReportsOnlyAConditionTheFilerCanCarry(t *testing.T) {
 		if got := st.ChunkGuard(); got != tc.want {
 			t.Fatalf("%s: ChunkGuard()=%v after SetChunkGuard(true), want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// A probe that fails leaves the guard off even after an earlier probe of the
+// same catalog turned it on.
+func TestAFailedChunkGuardProbeLeavesTheGuardOff(t *testing.T) {
+	f := newFakeFiler()
+	cat, err := NewBCatalog(f, newFakeBlobs(), "/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.ProbeChunkGuard(context.Background())
+	if got := cat.MetadataGuard(); got != MetadataGuardChunks {
+		t.Fatalf("first probe: guard %q, want %q", got, MetadataGuardChunks)
+	}
+	f.failCreate = func(string) error { return errors.New("transport: lost answer") }
+	cat.ProbeChunkGuard(context.Background())
+	if got := cat.MetadataGuard(); got != MetadataGuardReread {
+		t.Fatalf("failed probe: guard %q, want %q", got, MetadataGuardReread)
 	}
 }
