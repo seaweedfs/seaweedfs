@@ -255,3 +255,60 @@ func TestRenameOfAFileTheTableKnowsByAnotherNumberStillMoves(t *testing.T) {
 		t.Fatalf("renamed file answers to %q, want /dir/0100.json", got)
 	}
 }
+
+// A peer's file can take the name with an older creation time than the open
+// file's: renamed in from another name, or created on a host whose clock runs
+// behind. The name must stop resolving to the replaced file's inode.
+func TestPeerOlderFileTakesTheOpenName(t *testing.T) {
+	const heldInode, peerInode = uint64(9000000000000000100), uint64(9000000000000000007)
+	const heldCrt, peerCrt = int64(1796392778), int64(1796390000)
+	peerSigs := []int32{5}
+	moveIn := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1796392790000000001, EventNotification: &filer_pb.EventNotification{
+		OldEntry: staleEntry("backup", peerInode, peerCrt, 10, "3,old"), NewEntry: staleEntry("current", peerInode, peerCrt, 10, "3,old"), NewParentPath: "/dir", Signatures: peerSigs}}
+	create := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1796392790000000001, EventNotification: &filer_pb.EventNotification{
+		NewEntry: staleEntry("current", peerInode, peerCrt, 10, "3,old"), Signatures: peerSigs}}
+	targetDelete := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1796392790000000000, EventNotification: &filer_pb.EventNotification{
+		OldEntry: staleEntry("current", heldInode, heldCrt, 10, "3,new"), Signatures: peerSigs}}
+	for _, tc := range []struct {
+		name   string
+		events []*filer_pb.SubscribeMetadataResponse
+	}{
+		{"rename over after a delete", []*filer_pb.SubscribeMetadataResponse{targetDelete, moveIn}},
+		{"rename over in place", []*filer_pb.SubscribeMetadataResponse{moveIn}},
+		{"create after a delete", []*filer_pb.SubscribeMetadataResponse{targetDelete, create}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			cur := util.FullPath("/dir/current")
+			wfs.inodeToPath.Lookup(cur, heldCrt, false, false, heldInode, true)
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, heldInode, staleEntry("current", heldInode, heldCrt, 10, "3,new"), staleLaterTsNs, staleOtherFiler)
+			fh.RememberPath(cur)
+			for _, event := range tc.events {
+				applySubscribed(t, wfs, event)
+			}
+			if got, found := wfs.inodeToPath.GetInode(cur); found && got == heldInode {
+				t.Fatalf("%s still resolves to the replaced file's inode (handle deleted=%v)", cur, fh.isDeleted)
+			}
+		})
+	}
+}
+
+// Two mounts that create one path within the same second store the same inode
+// number, and the later file gets the next number here. A peer's rename of it
+// still moves it.
+func TestPeerRenameOfFileWithCollidingInodeMoves(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/dir/a", staleEarlierCrt, false, false, staleEarlierInode, true)
+	local := wfs.inodeToPath.Lookup("/dir/tmp", staleEarlierCrt, false, false, staleEarlierInode, true)
+	if local == staleEarlierInode {
+		t.Fatalf("colliding file got the stored number %d", local)
+	}
+	moved := staleEntry("b", staleEarlierInode, staleEarlierCrt, 10, "3,peer")
+	left := proto.Clone(moved).(*filer_pb.Entry)
+	left.Name = "tmp"
+	applySubscribed(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1796392790000000001, EventNotification: &filer_pb.EventNotification{
+		OldEntry: left, NewEntry: moved, NewParentPath: "/dir", Signatures: []int32{5}}})
+	if got, _ := wfs.inodeToPath.GetPath(local); got != "/dir/b" {
+		t.Fatalf("renamed file answers to %q, want /dir/b", got)
+	}
+}

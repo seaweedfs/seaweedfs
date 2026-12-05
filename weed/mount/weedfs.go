@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1228,8 +1229,14 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// open.
 	handled, replacedInode, detached := wfs.invalidateOpenFileHandle(invalidation)
 	if !handled && invalidation.RenamedTo != "" {
-		// Only the file the rename moved: a later file at the old name stays.
-		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, invalidation.FileInode())
+		// Only the file this mount's own rename moved: a later file at the old
+		// name stays. A peer's rename names a file by a number another file
+		// here may hold, so it moves the source as before.
+		fileInode := uint64(0)
+		if wfs.ownEvent(invalidation) {
+			fileInode = invalidation.FileInode()
+		}
+		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. A
 		// newer stored entry means something has taken the name since.
@@ -1324,6 +1331,14 @@ func (wfs *WFS) MountRoot() util.FullPath {
 	return util.FullPath(wfs.option.FilerMountRootPath)
 }
 
+// ownEvent reports an event this mount caused, which reaches it after the
+// local apply. Creation times compare only within this mount's clock: a
+// peer's file, or one moved in from another name, may be older and still
+// take the name.
+func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
+	return slices.Contains(invalidation.Signatures, wfs.signature)
+}
+
 // invalidateOpenFileHandle applies one event to the handle that has the entry
 // open, reporting whether it found one: a handle owns its inode's rename
 // bookkeeping, and the caller moves the table only for inodes without one. Any
@@ -1363,14 +1378,14 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// mount's own included, finds the next one here: moving it to the earlier
 	// file's new name, or giving the name up to the earlier file, left its
 	// flush publishing under the wrong name or not at all. A rename names the
-	// file it moved; any other event is skipped only for an earlier file
-	// (another inode number, created before the one held), so a later file a
-	// peer put at the name still reaches the handle.
+	// file it moved; any other event is skipped only when it is this mount's
+	// own and about an earlier file (another inode number, created before the
+	// one held), so a file a peer put at the name still reaches the handle.
 	if invalidation.RenamedTo != "" {
 		if fh.holdsAnotherFileThan(invalidation) {
 			return
 		}
-	} else if fh.holdsLaterFileThan(invalidation) {
+	} else if wfs.ownEvent(invalidation) && fh.holdsLaterFileThan(invalidation) {
 		return
 	}
 
