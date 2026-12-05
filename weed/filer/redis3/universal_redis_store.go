@@ -19,9 +19,20 @@ const (
 )
 
 type UniversalRedis3Store struct {
-	Client    redis.UniversalClient
-	redsync   *redsync.Redsync
-	keyPrefix string
+	Client redis.UniversalClient
+	// set when Client reads from replicas
+	masterClient redis.UniversalClient
+	redsync      *redsync.Redsync
+	keyPrefix    string
+}
+
+// onMaster returns a client that reads every key from its master. A list change
+// decided on a lagging replica's read can drop names the master holds.
+func (store *UniversalRedis3Store) onMaster() redis.UniversalClient {
+	if store.masterClient != nil {
+		return store.masterClient
+	}
+	return store.Client
 }
 
 func (store *UniversalRedis3Store) getKey(key string) string {
@@ -308,11 +319,10 @@ func (store *UniversalRedis3Store) removeOrphanedDirectoryListMember(ctx context
 	return removed, nil
 }
 
-// existsOnMaster runs EXISTS as a script, which always runs on the key's master:
-// with replica reads (useReadOnly, routeByLatency) a plain EXISTS can hit a lagging
-// replica and misread a live value as absent.
+// existsOnMaster checks the key's master: a lagging replica can misread a live
+// value as absent.
 func (store *UniversalRedis3Store) existsOnMaster(ctx context.Context, key string) (int64, error) {
-	return store.Client.Eval(ctx, "return redis.call('EXISTS', KEYS[1])", []string{key}).Int64()
+	return store.onMaster().Exists(ctx, key).Result()
 }
 
 func isLogicallyExpired(entry *filer.Entry) bool {
@@ -360,4 +370,7 @@ func genDirectoryListKey(dir string) (dirList string) {
 
 func (store *UniversalRedis3Store) Shutdown() {
 	store.Client.Close()
+	if store.masterClient != nil {
+		store.masterClient.Close()
+	}
 }

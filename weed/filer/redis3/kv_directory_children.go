@@ -21,7 +21,7 @@ func insertChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 		mutex.Unlock()
 	}()
 
-	client := redisStore.Client
+	client := redisStore.onMaster()
 	data, err := client.Get(ctx, key).Result()
 	if err != nil {
 		if err != redis.Nil {
@@ -65,7 +65,7 @@ func removeChild(ctx context.Context, redisStore *UniversalRedis3Store, key stri
 		}
 	}
 
-	client := redisStore.Client
+	client := redisStore.onMaster()
 	data, err := client.Get(ctx, key).Result()
 	if err != nil {
 		if err != redis.Nil {
@@ -110,7 +110,7 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 	}
 	defer mutex.Unlock()
 
-	client := redisStore.Client
+	client := redisStore.onMaster()
 	data, err := client.Get(ctx, key).Result()
 	if err != nil {
 		if err != redis.Nil {

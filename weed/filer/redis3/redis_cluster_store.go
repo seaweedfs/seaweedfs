@@ -59,6 +59,11 @@ func (store *RedisCluster3Store) initialize(addresses []string, username string,
 		TLSConfig:      tlsConfig,
 	}
 	settings.ApplyToCluster(options)
+	if readOnly || routeByLatency {
+		masterOptions := *options
+		masterOptions.ReadOnly, masterOptions.RouteByLatency = false, false
+		store.masterClient = redis.NewClusterClient(&masterOptions)
+	}
 	store.Client = redis.NewClusterClient(options)
 	store.redsync = redsync.New(goredis.NewPool(store.Client))
 	store.keyPrefix = keyPrefix
