@@ -71,3 +71,56 @@ func TestALostReassignIsEnqueuedAgainOnTheNextIntake(t *testing.T) {
 		}
 	})
 }
+
+// A Reassign lost again and again keeps its first DesiredAt across every
+// re-enqueue, so it still becomes Stuck once the retry window passes from
+// that first desire: a retry that re-anchored DesiredAt would never report
+// the volume stuck however long its asks keep failing.
+func TestARepeatedlyLostReassignKeepsItsDesiredAtAndBecomesStuck(t *testing.T) {
+	const window = 10 * time.Second
+	reader := newFakeBasisReader()
+	line := AuthorityBasis{Assigned: true, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "d1", CtrlAddr: "c1"}
+	reader.Set("v1", "r1", line)
+	ctrl := NewTopologyController(TopologyControllerConfig{RetryWindow: window}, reader)
+	clk := newFakeClock(time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC))
+	ctrl.SetNowForTest(clk.Now)
+	r1 := candidate("r1", "s1", "d1", "c1", 10)
+	r1.Reachable = false
+	snap := ClusterSnapshot{
+		CollectedRevision: 2,
+		Servers: []ServerObservation{
+			{ServerID: "s1", Reachable: true, Eligible: true},
+			{ServerID: "s2", Reachable: true, Eligible: true},
+			{ServerID: "s3", Reachable: true, Eligible: true},
+		},
+		Volumes: []VolumeTopologySnapshot{clusterVolume("v1", line, r1, candidate("r2", "s2", "d2", "c2", 20), candidate("r3", "s3", "d3", "c3", 10))},
+	}
+	first := clk.Now()
+	ended, cancel := context.WithCancel(context.Background())
+	cancel() // the publisher's next call after an apply that published nothing
+	for cycle := 0; cycle < 4; cycle++ {
+		if err := ctrl.SubmitClusterSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+		if cycle > 0 && !strings.HasPrefix(ctrl.LastOutcome("v1"), "enqueued again Reassign r2") {
+			t.Fatalf("cycle %d: outcome %q, want the lost ask enqueued again", cycle, ctrl.LastOutcome("v1"))
+		}
+		if d, ok := ctrl.DesiredFor("v1"); !ok || !d.DesiredAt.Equal(first) {
+			t.Fatalf("cycle %d at +%v: desired %+v (ok=%v), want DesiredAt kept at the first desire %v", cycle, clk.Now().Sub(first), d, ok, first)
+		}
+		if ask := nextAskOrFail(t, ctrl); ask.Intent != IntentReassign || ask.ReplicaID != "r2" {
+			t.Fatalf("cycle %d: took %+v, want Reassign r2", cycle, ask)
+		}
+		_, _ = ctrl.Next(ended) // the apply ended without a publication: the ask is lost
+		clk.Advance(4 * time.Second)
+	}
+	// +16 s since the first desire, past the 10 s window: the latest intake
+	// (+12 s) found the desire unconfirmed past the window.
+	ev, stuck := ctrl.LastConvergenceStuck("v1")
+	if !stuck {
+		t.Fatalf("a Reassign lost on every apply for %v is not reported stuck (window %v)", clk.Now().Sub(first), window)
+	}
+	if !ev.DesiredAt.Equal(first) || ev.Ask.ReplicaID != "r2" {
+		t.Fatalf("stuck evidence %+v, want the first desire (%v) of Reassign r2", ev, first)
+	}
+}
