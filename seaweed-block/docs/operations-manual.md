@@ -140,6 +140,8 @@ To migrate an existing installation:
 3. Verify the copy against the stopped source, run `sync`, then unmount the temporary location. Retain the original state
    until the migration has been verified; do not initialize an empty replacement store.
 4. With the old state directory unmounted, move it aside to an unused backup path outside the mount point.
+   If the old state directory is itself a mount point, unmount that filesystem and keep it intact as the backup,
+   and remove its persistent mount configuration: the directory left beneath it holds no state.
    Create an empty directory at the original state path. Do not leave the old stores under the mount: a missing
    mount at boot must not expose stale state as a usable fallback.
 5. Configure the new filesystem's persistent mount, for example in `/etc/fstab`. While blockmaster is still
@@ -161,7 +163,7 @@ To migrate an existing installation:
    If verification fails, stop it with `sudo systemctl disable --now sw-blockmaster`, keep it stopped, and correct
    the mount or copy before retrying.
    Once it verifies, start any volumes stopped in step 1 again.
-   Remove the moved original only after this successful startup and state verification.
+   Remove the moved original, or the old state filesystem, only after this successful startup and state verification.
 
 Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
 filesystem journal. In v1.1.2, startup also runs a `syncfs` for each store with changed import records on ext4, XFS,
