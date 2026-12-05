@@ -596,6 +596,14 @@ func isBucketAlreadyExistsError(err error) bool {
 	return false
 }
 
+func isBucketTakenError(err error) bool {
+	var apiErr iamError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == "BucketAlreadyExists"
+	}
+	return false
+}
+
 func isNoSuchTagSetError(err error) bool {
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {

@@ -92,6 +92,13 @@ func (r *bucketResource) Create(ctx context.Context, req resource.CreateRequest,
 	defer lock.Unlock()
 
 	if err := r.client.CreateBucket(ctx, plan.Bucket.ValueString()); err != nil {
+		if isBucketTakenError(err) {
+			resp.Diagnostics.AddError(
+				"Bucket already exists",
+				fmt.Sprintf("Bucket %q already exists. SeaweedFS reports this for a bucket owned by another identity, and also for a bucket of yours that has an ACL. If the bucket is yours, import it with `terraform import` to manage it.", plan.Bucket.ValueString()),
+			)
+			return
+		}
 		if !isBucketAlreadyExistsError(err) {
 			resp.Diagnostics.AddError("Failed to create bucket", err.Error())
 			return
