@@ -468,6 +468,7 @@ Chunk store usage of a walstore-chunk volume (only with --chunk-control-endpoint
 | `dependents` | int | — |
 | `own_chunks` | int | — |
 | `foreign_chunks` | int | — |
+| `metadata_guard` | string | MetadataGuard names the protection of the volume's metadata changes: filer_chunk_condition (the startup probe saw the filer enforce the chunk condition) or page_reread_only (enforcement was not established at startup; delete intent pages are re-read). |
 
 ### `GET /status/nvme`
 
