@@ -30,10 +30,15 @@ func (e *RecordPersistenceError) Unwrap() error { return e.Err }
 // poisoned a store. It must not reenter a store; production exits the process.
 type PersistenceFailureHandler func(*RecordPersistenceError)
 
+// Only a write that may have touched disk poisons the store; a marshal error
+// happens before any I/O, so the caller can correct the input and retry.
 func latchPersistenceFailure(err error, prior *error, handler PersistenceFailureHandler) {
-	*prior = err
 	var failure *RecordPersistenceError
-	if handler != nil && errors.As(err, &failure) {
+	if !errors.As(err, &failure) {
+		return
+	}
+	*prior = err
+	if handler != nil {
 		handler(failure)
 	}
 }

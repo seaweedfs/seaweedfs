@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
@@ -81,5 +82,25 @@ func TestFailedRemoveKeepsRecordForRetry(t *testing.T) {
 				t.Fatalf("record file survived successful retry: %v", err)
 			}
 		})
+	}
+}
+
+func TestNodeMarshalErrorDoesNotRequireRecovery(t *testing.T) {
+	s, err := OpenNodeInventoryStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latched []*RecordPersistenceError
+	s.SetPersistenceFailureHandler(func(f *RecordPersistenceError) { latched = append(latched, f) })
+	reg := NodeRegistration{ServerID: "n", Addr: "127.0.0.1:19001", SeenAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
+	if _, err := s.RegisterNode(reg); err == nil {
+		t.Fatal("unencodable SeenAt was accepted")
+	}
+	reg.SeenAt = time.Now().UTC()
+	if _, err := s.RegisterNode(reg); err != nil {
+		t.Fatalf("corrected registration after a marshal error: %v", err)
+	}
+	if len(latched) != 0 {
+		t.Fatalf("marshal error reached the persistence policy: %v", latched)
 	}
 }
