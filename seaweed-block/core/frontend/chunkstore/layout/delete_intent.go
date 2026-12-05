@@ -177,7 +177,8 @@ func RunDeleteSnapshotWithIntent(ctx context.Context, st ListChainStore, base ui
 			// the read above and the adoption, putting a deleted page's data
 			// reference on this entry; once this run's tag is on it, no such
 			// update passes. An intent published over a page whose data is
-			// gone could never be consumed.
+			// gone could never be consumed. The filer frees chunks from a
+			// deletion queue, so this sees only data already freed.
 			again := c
 			again.Ref = ref
 			if _, err := readListPage(ctx, st, h.VolumeID, again); err != nil {
