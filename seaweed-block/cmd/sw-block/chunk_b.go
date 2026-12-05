@@ -358,7 +358,9 @@ func chunkUsage(args []string, stdout, stderr io.Writer) int {
 	c.bindVolume(&vol, "volume", "volume")
 	var ref chunkstore.VolumeRef
 	return c.run(args, false, func() (err error) { ref, err = vol.ref("volume"); return err }, func(ctx context.Context, cat *chunkstore.BCatalog) (any, error) {
-		return cat.Usage(ctx, ref)
+		u, err := cat.Usage(ctx, ref)
+		u.MetadataGuard = ""
+		return u, err
 	})
 }
 
