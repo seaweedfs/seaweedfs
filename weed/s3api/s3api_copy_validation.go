@@ -300,15 +300,14 @@ func hasSSECHeaders(headers http.Header) bool {
 		s3_constants.AmzServerSideEncryptionCustomerKeyMD5)
 }
 
-// validateEncryptionContext validates the encryption context header format
+// validateEncryptionContext applies the checks the destination KMS call
+// would apply to the context header.
 func validateEncryptionContext(contextHeader string) error {
-	// This would validate base64 encoding and JSON format
-	// Implementation would decode base64 and parse JSON
-	// For now, just check it's not empty
 	if contextHeader == "" {
 		return fmt.Errorf("encryption context cannot be empty")
 	}
-	return nil
+	_, err := buildRequestEncryptionContext("", "", false, contextHeader)
+	return err
 }
 
 // ValidateCopySource validates the copy source path.
