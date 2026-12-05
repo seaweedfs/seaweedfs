@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -51,6 +52,30 @@ func TestSSEKMSPutWithAnUnknownKeyIsKMSKeyNotFound(t *testing.T) {
 		r = mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "o"})
 		_, code, _ := s3a.putToFiler(r, "/buckets/"+bucket+"/o", strings.NewReader("data"), bucket, "o", 1, 0, nil, false, "")
 		require.Equal(t, s3err.ErrKMSKeyNotFound, code, bucket)
+	}
+}
+
+func TestSSEKMSPutWithAMalformedKeyIsKMSKeyNotFound(t *testing.T) {
+	setupKMSWithoutOnDemandKeys(t)
+	util_http.InitGlobalHttpClient()
+	filer := &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	for name, baseIV := range map[string]string{
+		"single put":     "",
+		"multipart part": base64.StdEncoding.EncodeToString(make([]byte, s3_constants.AESBlockSize)),
+	} {
+		for _, keyID := range []string{"bad key", " k", "k\t"} {
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			r.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
+			r.Header.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, keyID)
+			if baseIV != "" {
+				r.Header.Set(s3_constants.SeaweedFSSSEKMSBaseIVHeader, baseIV)
+			}
+			r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "o"})
+			_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader("data"), "b", "o", 1, 0, nil, false, "")
+			require.Equal(t, s3err.ErrKMSKeyNotFound, code, "%s with key ID %q", name, keyID)
+		}
 	}
 }
 
