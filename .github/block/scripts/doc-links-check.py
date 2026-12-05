@@ -41,15 +41,18 @@ def mask_code_spans(text):
         # Keep columns and non-whitespace line context as well as line numbers.
         for pos in range(start, runs[closing].end()):
             if text[pos] != "\n":
-                masked[pos] = "x"
+                masked[pos] = "\0"
         i = closing + 1
     return "".join(masked)
 
 
 def paragraph_targets(first, lines):
     # A link label may wrap, so links are matched per paragraph.
-    text = mask_code_spans("\n".join(lines))
-    found = [(m.start(), m.group(1)) for regex in (INLINE_LINK, REFERENCE) for m in regex.finditer(text)]
+    original = "\n".join(lines)
+    text = mask_code_spans(original)
+    # Masked bytes are context only, never a synthetic filesystem destination.
+    found = [(m.start(), original[m.start(1):m.end(1)])
+             for regex in (INLINE_LINK, REFERENCE) for m in regex.finditer(text)]
     for pos, target in sorted(found):
         yield first + text.count("\n", 0, pos), target
 
