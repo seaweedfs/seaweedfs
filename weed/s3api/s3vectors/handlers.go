@@ -719,33 +719,15 @@ func stripVectorActions(raw string) (string, bool) {
 // identity for the authorization lookup; nothing reaches the caller until
 // the permission check below it passes.
 func (s *Server) vectorBucket(ctx context.Context, bucket string) (*s3tables.GetTableBucketResponse, error) {
-	var resp s3tables.GetTableBucketResponse
-	if err := s.internalCatalog(ctx, "GetTableBucket",
-		&s3tables.GetTableBucketRequest{TableBucketARN: s.s3tablesArn(bucket)}, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	record, _, err := s.vectorBucketEntry(ctx, bucket)
+	return record, err
 }
 
-// vectorPolicy reads the bucket's stored s3vectors policy and its tags. A
-// bucket written before the dedicated key carried the raw document in the
-// shared policy slot; one that still names vector actions keeps working until
-// the next vector policy write migrates it out.
-func (s *Server) vectorPolicy(ctx context.Context, bucket string) (policy string, tags map[string]string, err error) {
-	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
-	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if err != nil {
-			return err
-		}
-		policy = vectorPolicyFromExt(resp.Entry.Extended)
-		tags, err = tagsFromExt(resp.Entry.Extended)
-		return err
-	})
-	return policy, tags, err
+// vectorBucketEntry is vectorBucket plus the attributes of the bucket entry
+// the record was read from: its policy and tags, with no second lookup.
+func (s *Server) vectorBucketEntry(ctx context.Context, bucket string) (*s3tables.GetTableBucketResponse, map[string][]byte, error) {
+	return s.internal.GetTableBucketEntry(ctx, s.filerClient,
+		&s3tables.GetTableBucketRequest{TableBucketARN: s.s3tablesArn(bucket)}, "")
 }
 
 // indexTags reads an index's tags; one not created yet has none.
@@ -949,35 +931,44 @@ func (s *Server) authorizeVector(ctx context.Context, r *http.Request, action, b
 // authorizeVectorTags is authorizeVector for a request that sets or removes
 // tags.
 func (s *Server) authorizeVectorTags(ctx context.Context, r *http.Request, action, bucket, index string, req tagRequest) (*s3tables.GetTableBucketResponse, error) {
+	record, _, err := s.authorizeVectorPolicy(ctx, r, action, bucket, index, req)
+	return record, err
+}
+
+// authorizeVectorPolicy is authorizeVectorTags that also returns the
+// s3vectors policy the request was granted under. The record, the policy and
+// the tags all come from one read of the bucket entry.
+func (s *Server) authorizeVectorPolicy(ctx context.Context, r *http.Request, action, bucket, index string, req tagRequest) (*s3tables.GetTableBucketResponse, string, error) {
 	setRequestTarget(r, bucket, index)
-	record, err := s.vectorBucket(ctx, bucket)
+	record, ext, err := s.vectorBucketEntry(ctx, bucket)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	policy, bucketTags, err := s.vectorPolicy(ctx, bucket)
+	policy := vectorPolicyFromExt(ext)
+	bucketTags, err := tagsFromExt(ext)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	resourceARN, resourceTags := s.vectorBucketArn(bucket), bucketTags
 	if index != "" {
 		resourceARN, resourceTags = s.indexArn(bucket, index), nil
 		if _, usesIAM := s.authenticator.(IAMAuthorizer); readsResourceTags(policy) || usesIAM {
 			if resourceTags, err = s.indexTags(ctx, bucket, index); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 		}
 	}
 	principal := s.tables.PrincipalFor(r)
 	if !s.checkPermission(r, action, principal, record.OwnerAccountID, policy, resourceARN,
 		s.policyContext(r, bucket, bucketTags, resourceTags, req)) {
-		return nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
+		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
 	}
 	if !isVectorBucket(record) {
-		return nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchBucket,
+		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchBucket,
 			Message: fmt.Sprintf("vector bucket %s not found", bucket)}
 	}
 	authorizeRequest(r, bucket, index)
-	return record, nil
+	return record, policy, nil
 }
 
 func (s *Server) handlePutVectorBucketPolicy(w http.ResponseWriter, r *http.Request) {
@@ -1039,11 +1030,8 @@ func (s *Server) handleGetVectorBucketPolicy(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectorBucketPolicy", arns.bucket, ""); err != nil {
-		catalogErr(w, err)
-		return
-	}
-	policy, _, err := s.vectorPolicy(r.Context(), arns.bucket)
+	// The policy returned is the one the request was granted under.
+	_, policy, err := s.authorizeVectorPolicy(r.Context(), r, "s3vectors:GetVectorBucketPolicy", arns.bucket, "", tagRequest{})
 	if err != nil {
 		catalogErr(w, err)
 		return

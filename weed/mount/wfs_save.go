@@ -15,7 +15,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.Status) {
+// saveEntry stores entry at path on the filer, retrying a failed update. A
+// bestEffort update, whose outcome changes nothing for its caller, is tried
+// once and its failure logged at V(1).
+func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry, bestEffort bool) (code fuse.Status) {
 
 	parentDir, _ := path.DirAndName()
 
@@ -31,14 +34,20 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.
 	glog.V(1).Infof("save entry %s", path)
 
 	var resp *filer_pb.UpdateEntryResponse
-	err := retryMetadataFlushIf(context.Background(), func() error {
+	update := func() error {
 		var callErr error
 		resp, callErr = wfs.streamUpdateEntry(context.Background(), request)
 		return callErr
-	}, isRetryableFilerError, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
-		glog.Warningf("saveEntry %s: retrying UpdateEntry (attempt %d/%d) after %v: %v",
-			path, nextAttempt, totalAttempts, backoff, err)
-	})
+	}
+	var err error
+	if bestEffort {
+		err = update()
+	} else {
+		err = retryMetadataFlushIf(context.Background(), update, isRetryableFilerError, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
+			glog.Warningf("saveEntry %s: retrying UpdateEntry (attempt %d/%d) after %v: %v",
+				path, nextAttempt, totalAttempts, backoff, err)
+		})
+	}
 
 	if err != nil {
 		// Wrap with %w so grpcErrorToFuseStatus can still unwrap the gRPC status
@@ -46,7 +55,9 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.
 		// status.FromError would fall through to the default EIO.
 		err = fmt.Errorf("UpdateEntry dir %s: %w", path, err)
 		fuseStatus := grpcErrorToFuseStatus(err)
-		if fuseStatus == fuse.EIO {
+		if bestEffort {
+			glog.V(1).Infof("saveEntry %s: %v (best effort, not retried)", path, err)
+		} else if fuseStatus == fuse.EIO {
 			glog.Errorf("saveEntry failed for %s: %v (returning EIO)", path, err)
 		} else {
 			glog.V(1).Infof("saveEntry failed for %s: %v (returning %v)", path, err, fuseStatus)

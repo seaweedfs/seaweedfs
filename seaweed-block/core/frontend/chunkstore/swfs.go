@@ -160,8 +160,19 @@ func (c *SWFS) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oE
 // FailedPrecondition. Any other error is ambiguous (the write may or may not
 // have applied) and is returned unwrapped from the sentinels.
 func (c *SWFS) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	return c.updateEntry(ctx, dir, e, expected, nil)
+}
+
+// UpdateEntryIfChunks implements ChunkConditionFiler: UpdateEntry that also
+// sends the filer's IF_CHUNKS_EQUAL condition with fids. A failed condition
+// comes back as gRPC FailedPrecondition, like a failed expected_extended.
+func (c *SWFS) UpdateEntryIfChunks(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte, fids []string) error {
+	return c.updateEntry(ctx, dir, e, expected, chunksEqual(fids))
+}
+
+func (c *SWFS) updateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte, cond *filerpb.WriteCondition) error {
 	return maintenanceError(ctx, func(ctx context.Context) error {
-		_, err := c.fc.UpdateEntry(ctx, &filerpb.UpdateEntryRequest{Directory: dir, Entry: e, ExpectedExtended: expected})
+		_, err := c.fc.UpdateEntry(ctx, &filerpb.UpdateEntryRequest{Directory: dir, Entry: e, ExpectedExtended: expected, Condition: cond})
 		if err == nil {
 			return nil
 		}

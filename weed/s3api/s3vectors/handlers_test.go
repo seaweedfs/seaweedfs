@@ -833,7 +833,7 @@ func TestValidateVectorPolicy(t *testing.T) {
 
 // postJSONAs runs the handler under a named identity: empty resolves to the
 // account the catalog would charge, a name is a non-owner principal.
-func postJSONAs(t *testing.T, identity string, handler http.HandlerFunc, payload interface{}) *httptest.ResponseRecorder {
+func postJSONAs(t testing.TB, identity string, handler http.HandlerFunc, payload interface{}) *httptest.ResponseRecorder {
 	t.Helper()
 	body, err := json.Marshal(payload)
 	if err != nil {

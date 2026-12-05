@@ -88,25 +88,27 @@ Default output:
 Validate a product-owned scenario:
 
 ```bash
-swblock validate testops/scenarios/csi-rf1-durable-restart-chain.yaml
+swblock validate testops/scenarios/nvme-p5-protocol-component-gate.yaml
 ```
 
-Run a product-owned scenario against m02:
+Run a product-owned scenario against a test node (every setting is required;
+testops/README.md lists them):
 
 ```bash
-swblock run testops/scenarios/csi-rf1-durable-restart-chain.yaml \
-  --env product_root=/tmp/seaweed_block \
-  --env ssh_key=C:/work/dev_server/testdev_key
+swblock run testops/scenarios/nvme-p5-protocol-component-gate.yaml \
+  --env product_root=/path/to/seaweed-block \
+  --env node_host=<node address> \
+  --env node_user=<ssh user> \
+  --env ssh_key=/path/to/key \
+  --env artifact_root=/path/to/shared/artifacts
 ```
 
-Run the full protocol release gate:
+Run the full protocol release gate (the four protocol chains in order):
 
 ```bash
-swblock suite \
-  --results-dir <evidence-store>/g15d-k8s/testops-runs/protocol-release-gate-native \
-  --env product_root=/tmp/seaweed-block-nvme-p4l \
-  --env ssh_key=C:/work/dev_server/testdev_key \
-  C:/work/seaweed_block/testops/suites/protocol-release-gate.yaml
+SW_BLOCK_SSH_KEY=/path/to/key SW_BLOCK_NODE_HOST=<node address> \
+SW_BLOCK_NODE_USER=<ssh user> SW_BLOCK_NODE_ARTIFACT_ROOT=/path/to/shared/artifacts \
+  bash scripts/testops-run-protocol-release-gate.sh
 ```
 
 Validate a finished protocol release gate bundle:

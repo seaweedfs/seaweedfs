@@ -3,77 +3,81 @@ timeout: 35m
 
 env:
   product_root: "/tmp/seaweed_block"
-  ssh_key: "C:\\work\\dev_server\\testdev_key"
+  ssh_key: ""        # private key for node_user; set with -env ssh_key=<path>
+  node_host: ""      # address of the test node; set with -env node_host=<address>
+  node_user: ""      # ssh user on the test node; set with -env node_user=<user>
+  artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
 
 topology:
   nodes:
-    m02:
-      host: 192.168.1.184
-      user: testdev
+    node-a:
+      host: "{{ node_host }}"
+      user: "{{ node_user }}"
       key: "{{ ssh_key }}"
 
 phases:
   - name: pre_clean
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,blockcsi,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: exec
-        node: m02
-        cmd: "rm -rf /mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface && mkdir -p /mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate"
+        node: node-a
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
 
   - name: live_path_loss_source
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 20m
         cmd: "cd {{ product_root }} && bash scripts/run-nvme-mounted-failover-smoke.sh {{ product_root }}"
-        env.SW_BLOCK_ARTIFACT_DIR: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^phase101_nvme_path_failure_status=ok$"
         save_as: live_path_loss_ok
       - action: assert_greater
         actual: "{{ live_path_loss_ok }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^before_path_count=2$"
         save_as: before_two_paths
       - action: assert_greater
         actual: "{{ before_two_paths }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^after_path_count=1$"
         save_as: after_one_path
       - action: assert_greater
         actual: "{{ after_one_path }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^after_nvme_reason=nvme_multipath_path_missing$"
         save_as: live_missing_path_reason
       - action: assert_greater
         actual: "{{ live_missing_path_reason }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^after_ready_true=false$"
         save_as: live_no_false_ready
       - action: assert_greater
         actual: "{{ live_no_false_ready }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^final_nvme_residue_count=0$"
         save_as: live_nvme_clean
       - action: assert_greater
@@ -83,11 +87,11 @@ phases:
   - name: support_surface_replay
     actions:
       - action: exec
-        node: m02
+        node: node-a
         timeout: 5m
         cmd: |
           set -eu
-          ROOT=/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface
+          ROOT={{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface
           GATE="$ROOT/gate"
           BUNDLE="$ROOT/replay-bundle"
           SURFACES="$ROOT/surfaces"
@@ -116,7 +120,7 @@ phases:
           python3 - <<'PY'
           import json
           from pathlib import Path
-          root = Path('/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface')
+          root = Path('{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface')
           gate_summary = (root / 'gate/phase101-nvme-path-failure-summary.txt').read_text()
           report_summary = (root / 'surfaces/report/summary.txt').read_text()
           explain = (root / 'surfaces/explain/v1.txt').read_text()
@@ -197,16 +201,16 @@ phases:
           ]) + '\n')
           PY
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/asserts/phase110-surface-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/asserts/phase110-surface-summary.txt"
         pattern: "^phase110_nvme_tcp_path_loss_status_surface_status=ok$"
         save_as: surface_ok
       - action: assert_greater
         actual: "{{ surface_ok }}"
         threshold: "0"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/asserts/phase110-surface-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/asserts/phase110-surface-summary.txt"
         pattern: "^surface_ready_true_count=0$"
         save_as: no_false_ready_surface
       - action: assert_greater
@@ -217,18 +221,18 @@ phases:
     always: true
     actions:
       - action: pre_run_cleanup
-        node: m02
+        node: node-a
         kill_patterns: "blockmaster,blockvolume,blockcsi,iscsi-target"
         nvme_disconnect: "true"
         iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
       - action: grep_log
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface/gate/phase101-nvme-path-failure-summary.txt"
         pattern: "^final_nvme_residue_count=0$"
         save_as: nvme_clean
         ignore_error: true
       - action: collect_path
-        node: m02
-        path: "/mnt/smb/work/share/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface"
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-phase110-nvme-path-loss-surface"
         name: "remote-phases"
         ignore_error: true
