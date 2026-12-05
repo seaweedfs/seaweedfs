@@ -31,6 +31,9 @@ type BCatalog struct {
 	base       string
 	cleanMu    sync.Mutex
 	cursors    map[VolumeRef]*cleanCursor
+	// chunkGuard: the startup probe saw the filer refuse a mismatched
+	// IF_CHUNKS_EQUAL update; every store it opens sends the condition.
+	chunkGuard bool
 }
 
 // NewBCatalog returns the catalog of the volumes under base.
@@ -49,7 +52,23 @@ func (c *BCatalog) Store(v VolumeRef) (*LayoutStore, error) {
 	}
 	counts, _ := c.headWrites.LoadOrStore(v.Dir(), s.headWrites)
 	s.headWrites = counts.(*headWriteCounters)
+	s.chunkGuard = c.chunkGuard
 	return s, nil
+}
+
+// Metadata change protections, as /status and the startup log name them.
+const (
+	MetadataGuardChunks = "filer_chunk_condition" // IF_CHUNKS_EQUAL enforced; the page re-read stays as well
+	MetadataGuardReread = "page_reread_only"      // the filer ignores the condition; the re-read is the only check
+)
+
+// MetadataGuard names the protection this catalog's metadata changes run
+// under, decided once by the startup probe.
+func (c *BCatalog) MetadataGuard() string {
+	if c.chunkGuard {
+		return MetadataGuardChunks
+	}
+	return MetadataGuardReread
 }
 
 func (c *BCatalog) open(v VolumeRef) (*LayoutStore, *layout.Reader, error) {
@@ -343,6 +362,10 @@ type Usage struct {
 	Dependents    int `json:"dependents"`
 	OwnChunks     int `json:"own_chunks"`
 	ForeignChunks int `json:"foreign_chunks"`
+	// MetadataGuard names the protection of the volume's metadata changes:
+	// filer_chunk_condition (the filer enforces the chunk condition) or
+	// page_reread_only (it does not; delete intent pages are re-read).
+	MetadataGuard string `json:"metadata_guard"`
 }
 
 // Usage reads the volume's usage from its HEAD and current root.
@@ -358,7 +381,7 @@ func (c *BCatalog) Usage(ctx context.Context, v VolumeRef) (Usage, error) {
 	if !found {
 		return Usage{}, layout.ErrHeadAbsent
 	}
-	u := Usage{Snapshots: len(h.Snapshots)}
+	u := Usage{Snapshots: len(h.Snapshots), MetadataGuard: c.MetadataGuard()}
 	for _, sn := range h.Snapshots {
 		u.Dependents += len(sn.Dependents)
 	}

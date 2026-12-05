@@ -36,6 +36,9 @@ type LayoutStore struct {
 	b                    Blobs
 	root                 string
 	id                   layout.VolumeID
+	// chunkGuard: the filer enforces IF_CHUNKS_EQUAL (the startup probe said
+	// so), and metadata changes send the looked-up entry's chunk fids with it.
+	chunkGuard bool
 }
 
 func NewLayoutStore(f Filer, b Blobs, root string, id layout.VolumeID) (*LayoutStore, error) {
@@ -364,6 +367,13 @@ func (s *LayoutStore) changeMeta(ctx context.Context, rel string, expect layout.
 	// would tell the filer to delete the object's immutable data.
 	return layoutError(s.f.UpdateEntry(ctx, dir, e, objectExpected(expect)))
 }
+
+// SetChunkGuard turns the filer chunk condition on or off for this store's
+// metadata changes; BCatalog sets it from its startup probe.
+func (s *LayoutStore) SetChunkGuard(on bool) { s.chunkGuard = on }
+
+// ChunkGuard reports whether metadata changes send the chunk condition.
+func (s *LayoutStore) ChunkGuard() bool { return s.chunkGuard }
 
 func (s *LayoutStore) Reuse(ctx context.Context, rel string, expect layout.ObjectMeta, session string) error {
 	if session == "" {

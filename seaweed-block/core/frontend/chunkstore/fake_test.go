@@ -64,6 +64,9 @@ type fakeFiler struct {
 	// (lookups overlap) and bounded by ctx, as a remote filer's.
 	slowLookup      func(p string) time.Duration
 	deferredCreates []deferredCreate
+	// ignoreChunkCondition makes UpdateEntryIfChunks ignore its condition,
+	// as a filer that predates IF_CHUNKS_EQUAL drops the unknown field.
+	ignoreChunkCondition bool
 }
 
 func newFakeFiler() *fakeFiler { return &fakeFiler{entries: map[string]*filerpb.Entry{}} }
@@ -137,6 +140,19 @@ func (f *fakeFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entr
 }
 
 func (f *fakeFiler) UpdateEntry(_ context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	return f.updateEntry(dir, e, expected, nil)
+}
+
+// UpdateEntryIfChunks evaluates IF_CHUNKS_EQUAL as the filer does (stored
+// chunk fids equal fids as a multiset), unless ignoreChunkCondition.
+func (f *fakeFiler) UpdateEntryIfChunks(_ context.Context, dir string, e *filerpb.Entry, expected map[string][]byte, fids []string) error {
+	if fids == nil {
+		fids = []string{}
+	}
+	return f.updateEntry(dir, e, expected, fids)
+}
+
+func (f *fakeFiler) updateEntry(dir string, e *filerpb.Entry, expected map[string][]byte, fids []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := path.Join(dir, e.Name)
@@ -154,6 +170,9 @@ func (f *fakeFiler) UpdateEntry(_ context.Context, dir string, e *filerpb.Entry,
 		if has && !bytes.Equal(got, want) || !has && len(want) > 0 {
 			return fmt.Errorf("%w: extended %q changed", ErrPrecondition, k)
 		}
+	}
+	if fids != nil && !f.ignoreChunkCondition && !fidsEqual(entryFids(cur), fids) {
+		return fmt.Errorf("%w: chunks of %s changed", ErrPrecondition, p)
 	}
 	f.entries[p] = proto.Clone(e).(*filerpb.Entry)
 	f.written = append(f.written, proto.Clone(e).(*filerpb.Entry))

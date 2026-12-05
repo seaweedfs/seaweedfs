@@ -23,8 +23,12 @@ type conditionalProbeServer struct {
 	configFiler
 	store   *fakeFiler
 	mode    string
-	updates int
-	creates []*filerpb.CreateEntryRequest
+	updates int // updates without a write condition: the wrong-generation exchange
+	// chunkProbes counts updates carrying a write condition: the chunk
+	// condition probe. Only mode conditional-chunk-filer enforces it; the
+	// other modes drop it, as a filer that predates it does.
+	chunkProbes int
+	creates     []*filerpb.CreateEntryRequest
 }
 
 func (f *conditionalProbeServer) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
@@ -38,9 +42,29 @@ func (f *conditionalProbeServer) CreateEntry(ctx context.Context, r *filerpb.Cre
 }
 func (f *conditionalProbeServer) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequest) (*filerpb.UpdateEntryResponse, error) {
 	f.mu.Lock()
-	f.updates++
+	if r.GetCondition() != nil {
+		f.chunkProbes++
+	} else {
+		f.updates++
+	}
 	mode := f.mode
 	f.mu.Unlock()
+	if mode == "conditional-chunk-filer" && r.GetCondition() != nil {
+		var fids []string
+		for _, c := range r.GetCondition().GetClauses() {
+			if c.GetKind() != filerpb.WriteCondition_IF_CHUNKS_EQUAL {
+				return nil, status.Error(codes.InvalidArgument, "unexpected clause")
+			}
+			fids = append(fids, c.GetFids()...)
+		}
+		if err := f.store.UpdateEntryIfChunks(ctx, r.Directory, r.Entry, r.ExpectedExtended, fids); err != nil {
+			if errors.Is(err, ErrPrecondition) {
+				return nil, status.Error(codes.FailedPrecondition, err.Error())
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		return &filerpb.UpdateEntryResponse{}, nil
+	}
 	if mode == "not-found" {
 		return nil, status.Error(codes.NotFound, "update target absent")
 	}
@@ -95,7 +119,7 @@ func (f *conditionalProbeServer) DeleteEntry(ctx context.Context, r *filerpb.Del
 	return &filerpb.DeleteEntryResponse{}, nil
 }
 func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
-	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "not-found", "conditional-filer", "cleanup-head-error", "cleanup-dir-error"} {
+	for _, mode := range []string{"ignores-conditions", "mutates-then-refuses", "transport-error", "not-found", "conditional-filer", "conditional-chunk-filer", "cleanup-head-error", "cleanup-dir-error"} {
 		t.Run(mode, func(t *testing.T) {
 			var logs bytes.Buffer
 			previous := log.Writer()
@@ -120,7 +144,8 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 			if client != nil {
 				defer client.Close()
 			}
-			if mode != "conditional-filer" && !strings.HasPrefix(mode, "cleanup-") {
+			admitted := mode == "conditional-filer" || mode == "conditional-chunk-filer" || strings.HasPrefix(mode, "cleanup-")
+			if !admitted {
 				if !errors.Is(err, ErrConditionalHead) || cat != nil || !strings.Contains(err.Error(), "conditional HEAD") {
 					t.Fatalf("broken conditional startup: cat=%v err=%v", cat, err)
 				}
@@ -131,9 +156,27 @@ func TestCatalogStartupRequiresWrongGenerationHeadRefusal(t *testing.T) {
 				t.Fatalf("cleanup warning missing: %s", logs.String())
 			}
 			f.mu.Lock()
-			updates := f.updates
+			updates, chunkProbes := f.updates, f.chunkProbes
 			creates := append([]*filerpb.CreateEntryRequest(nil), f.creates...)
 			f.mu.Unlock()
+			// An admitted startup sends one chunk condition probe, over the
+			// real client, and keeps the guard on only if the filer refused it.
+			wantProbes, wantGuard := 0, ""
+			if admitted {
+				wantProbes, wantGuard = 1, MetadataGuardReread
+				if mode == "conditional-chunk-filer" {
+					wantGuard = MetadataGuardChunks
+				}
+			}
+			if chunkProbes != wantProbes {
+				t.Fatalf("chunk condition probes=%d want %d", chunkProbes, wantProbes)
+			}
+			if admitted && cat.MetadataGuard() != wantGuard {
+				t.Fatalf("metadata guard %q want %q", cat.MetadataGuard(), wantGuard)
+			}
+			if admitted && !strings.Contains(logs.String(), "metadata change guard: "+wantGuard) {
+				t.Fatalf("the startup log does not name the guard %q: %s", wantGuard, logs.String())
+			}
 			// This mint is a disposable HEAD label, not an alternate volume
 			// creator. No VOLUME, lifecycle identity or real volume root is used.
 			if len(creates) != 1 {

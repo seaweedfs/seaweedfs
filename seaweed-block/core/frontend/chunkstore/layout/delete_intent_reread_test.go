@@ -15,8 +15,9 @@ import (
 // tag and decides what a later read of the page returns (mode). The backend
 // mechanism itself, a tag-conditional whole-entry update writing a deleted
 // object's chunk reference over a re-created one, is exercised on the real
-// store by TestAStaleMetadataChangeOverwritesARecreatedObject in package
-// chunkstore.
+// store in package chunkstore: refused with the filer's chunk condition
+// (TestAStaleMetadataChangeDoesNotOverwriteARecreatedObject), and landing
+// without it (TestWithoutTheChunkGuardAStaleMetadataChangeOverwritesARecreatedObject).
 type staleUpdateBeforeAdoption struct {
 	*chainStore
 	rel      string
