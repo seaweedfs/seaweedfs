@@ -58,6 +58,7 @@ type durableRecordHooks struct {
 	dirSync     func(string) error
 	batchSyncfs *bool
 	fsSync      func(*os.File) error
+	statfsType  func(dir string, fsType uint32) uint32
 }
 
 var durableRecordHooksForTest atomic.Pointer[durableRecordHooks]

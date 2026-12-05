@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -375,5 +376,63 @@ func TestSyncfsFilesystemGate(t *testing.T) {
 	}
 	if recordBatchSyncfsSupported(filepath.Join(t.TempDir(), "missing")) {
 		t.Error("an unreadable records directory selected syncfs")
+	}
+}
+
+func TestImportBatchSelectsSyncfsByFilesystem(t *testing.T) {
+	for _, fs := range []string{"overlay", "ext4"} {
+		t.Run(fs, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestImportBatchSelectChild$", "-test.timeout=8s")
+			cmd.Env = append(os.Environ(), "IMPORT_BATCH_SELECT_FS="+fs)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("selector control: %v context=%v\n%s", err, ctx.Err(), out)
+			}
+		})
+	}
+}
+
+func TestImportBatchSelectChild(t *testing.T) {
+	fs := os.Getenv("IMPORT_BATCH_SELECT_FS")
+	if fs == "" {
+		t.Skip("isolated filesystem hooks")
+	}
+	if !recordKernelSyncfsErrors {
+		t.Skip("kernel does not report writeback errors through syncfs")
+	}
+	magic, wantSyncfs := uint32(unix.OVERLAYFS_SUPER_MAGIC), false
+	if fs == "ext4" {
+		magic, wantSyncfs = unix.EXT4_SUPER_MAGIC, true
+	}
+	dir := t.TempDir()
+	s, err := OpenNodeInventoryStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var syncfsCalls, fileSyncs int
+	durableRecordHooksForTest.Store(&durableRecordHooks{
+		statfsType: func(string, uint32) uint32 { return magic },
+		fsSync: func(f *os.File) error {
+			syncfsCalls++
+			return syncRecordFilesystem(f)
+		},
+		fileSync: func(f *os.File) error {
+			fileSyncs++
+			return f.Sync()
+		},
+	})
+	defer durableRecordHooksForTest.Store(nil)
+	if mode := ImportDurabilityMode(dir); strings.HasPrefix(mode, "syncfs") != wantSyncfs {
+		t.Fatalf("%s reports %q", fs, mode)
+	}
+	if err := s.ImportNodes([]NodeRegistration{{ServerID: "a", Addr: "127.0.0.1:19001"}, {ServerID: "b", Addr: "127.0.0.1:19002"}}); err != nil {
+		t.Fatal(err)
+	}
+	if wantSyncfs && (syncfsCalls != 1 || fileSyncs != 0) || !wantSyncfs && (syncfsCalls != 0 || fileSyncs != 2) {
+		t.Fatalf("%s import: %d syncfs, %d file syncs", fs, syncfsCalls, fileSyncs)
+	}
+	if len(s.ListNodes()) != 2 {
+		t.Fatalf("imported %d nodes", len(s.ListNodes()))
 	}
 }
