@@ -325,7 +325,8 @@ func (store *UniversalRedis3Store) existsOnMaster(ctx context.Context, key strin
 }
 
 func isLogicallyExpired(entry *filer.Entry) bool {
-	return entry.TtlSec > 0 && entry.Attr.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // deletes the value only when it still holds exactly the bytes the expiry decision was made on;
