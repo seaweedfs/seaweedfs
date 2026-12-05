@@ -103,7 +103,7 @@ cmd/sw-block/volume_release.go	releaseLease	context.WithTimeout	1	per-call	NONE:
 cmd/sw-block/volume_release.go	releaseLease	context.WithTimeout	2	availability-contract	NONE: no model row maps this file yet	the wait for the recorded release: one lease validity plus slack, since the holder acknowledges at its next renewal within the lease
 cmd/sw-block/volume_release.go	releaseLease	time.After	1	control-timer	NONE: no model row maps this file yet	lease record poll during the release wait
 cmd/sw-block/volume_resolve.go	runOpsVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/volume_start_release.go	prepareVolumeStart	context.WithTimeout	1	availability-contract	StopAndRestart.IssueClean; StopAndRestart.ReadClean; StopAndRestart.SameEpochReopen	lease-query/clean-move setup (10 s), before enabling the unit; no volume data is processed
+cmd/sw-block/volume_start_release.go	prepareVolumeStart	context.WithTimeout	1	availability-contract	StopAndRestart.IssueClean; StopAndRestart.ReadClean; StopAndRestart.CrashRestart	lease-query/clean-move setup (10 s), before enabling the unit; no volume data is processed
 cmd/sw-block/volume_verbs.go	runVolume	http.Client.Timeout	1	per-call	CutTime.Poll	one HTTP request
 cmd/sw-block/volume_verbs.go	volumeStart	time.Now().Add	1	per-call	CutTime.Poll	volume start: the operator's --wait for it to serve
 cmd/sw-block/volume_verbs.go	volumeStart	time.After	1	control-timer	CutTime.Poll	volume start poll
