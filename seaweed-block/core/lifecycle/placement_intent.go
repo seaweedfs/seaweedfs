@@ -285,7 +285,7 @@ func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
 	for _, plan := range plans {
 		intent, err := placementIntentFromPlan(plan)
 		if err != nil {
-			return err
+			return fmt.Errorf("lifecycle: import placement intent %s: %w", plan.VolumeID, err)
 		}
 		old, ok := s.records[intent.VolumeID]
 		if !seen[intent.VolumeID] {

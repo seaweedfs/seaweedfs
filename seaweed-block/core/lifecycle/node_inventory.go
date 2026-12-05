@@ -365,7 +365,7 @@ func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
 	order := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		if err := validateNodeRegistration(node); err != nil {
-			return err
+			return fmt.Errorf("lifecycle: import node %s: %w", node.ServerID, err)
 		}
 		reg, differs := s.registrationLocked(node)
 		if !seen[reg.ServerID] {
