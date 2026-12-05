@@ -66,28 +66,14 @@ jobs:
           go-version-file: seaweed-block/go.mod
           cache: false
 
+      - name: Known-bug verdict controls
+        run: bash .github/scripts/known-bugs-test.sh
+
       - name: Each reproduction still fails
         run: |
-          set -u
-          ok=1
-          while read -r issue pkg test; do
-            [ -n "$issue" ] || continue
-            if go test -count=1 -run "^${test}\$" "$pkg" > "out-${test}.txt" 2>&1; then
-              echo "::error::${test} (${pkg}) now PASSES: ${issue} looks fixed, remove its skip"
-              ok=0
-            elif grep -q "^--- FAIL: ${test} " "out-${test}.txt"; then
-              echo "${test} (${issue}) still fails, as expected"
-            else
-              echo "::error::${test} (${pkg}) did not run or failed to build:"; tail -20 "out-${test}.txt"
-              ok=0
-            fi
-          done <<'LIST'
+          bash .github/scripts/known-bugs.sh <<'LIST'
           #186 ./cmd/blockmaster/ TestChartOptInLoopbackFlagIsAcceptedByBlockmaster
-          #187 ./cmd/blockmaster/ TestChartDefaultAuthorityStateSurvivesPodReplacement
-          #188 ./core/ops/ TestDeleteSafety_UntimedCleanupCannotProveFreshness
-          #189 ./core/storage/ TestMultiBlockRecordsRequireDistinctOnDiskImplVersion
           LIST
-          [ "$ok" = 1 ]
 
       - name: Clean job workspace
         # Hosted runners are disposable; their setup-go cache upload runs in

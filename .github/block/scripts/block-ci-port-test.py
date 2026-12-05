@@ -46,6 +46,17 @@ class PortTests(unittest.TestCase):
         post = (ROOT / ".github/workflows/block-post-merge-review.yml").read_text()
         self.assertIn("working-directory: ${{ github.workspace }}", post)
 
+    def test_known_bugs_use_the_module_verdict_helper(self):
+        text = (ROOT / ".github/workflows/block-known-bugs.yml").read_text()
+        self.assertIn("bash .github/scripts/known-bugs-test.sh", text)
+        self.assertIn("bash .github/scripts/known-bugs.sh <<'LIST'", text)
+        rows = text.split("<<'LIST'\n", 1)[1].split("\n          LIST", 1)[0].split("\n")
+        self.assertTrue(rows)
+        for row in rows:
+            issue, pkg, test = row.split()
+            sources = (ROOT / "seaweed-block" / pkg).glob("*_test.go")
+            self.assertTrue(any("func " + test + "(" in s.read_text() for s in sources), row)
+
     def test_release_tag_namespace_and_artifact_identity(self):
         text = (ROOT / ".github/workflows/block-release.yml").read_text()
         self.assertIn('"seaweed-block/v*"', text)
