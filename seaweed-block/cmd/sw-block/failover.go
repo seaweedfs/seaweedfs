@@ -51,9 +51,10 @@ SW_BLOCK_TLS_CA, all three; without them the command refuses before dialing.
 
 Exit: 0 moved; 1 definite precondition refusal, caller cancellation before
 sending, or the line did not move; 2 bad arguments or a server argument
-refusal; 3 outcome unknown (or an unsent connection failure): read the current
-line with sw-block ops volumes before another move; 4 unproven integrity
-readout; 5 authentication rejection; 78 local credential/configuration error.
+refusal; 3 outcome unknown (or an unsent connection failure or caller
+deadline): read the current line with sw-block ops volumes before another
+move; 4 unproven integrity readout; 5 authentication rejection; 78 local
+credential/configuration error.
 `
 
 func runOpsFailover(args []string, stdout, stderr io.Writer) int {

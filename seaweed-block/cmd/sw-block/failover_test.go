@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,6 +168,42 @@ func TestOpsFailoverReportsAnUnknownOutcome(t *testing.T) {
 				t.Fatalf("rc=%d stdout=%q; want 3 and result=unknown", rc, out.String())
 			}
 		})
+	}
+}
+
+// A master that never answers the handshake leaves the call unsent when the
+// caller's deadline passes; the operator must still read the line first.
+func TestOpsFailoverUnsentCallerDeadlineIsUnknown(t *testing.T) {
+	cert, key, ca := writeClientIdentity(t, t.TempDir())
+	t.Setenv(link.EnvTLSCert, cert)
+	t.Setenv(link.EnvTLSKey, key)
+	t.Setenv(link.EnvTLSCA, ca)
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan net.Conn, 16)
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				close(held)
+				return
+			}
+			held <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		silent.Close()
+		for conn := range held {
+			conn.Close()
+		}
+	})
+	args := failoverArgs("--timeout", "300ms")
+	args[3] = silent.Addr().String()
+	var out, errb bytes.Buffer
+	if rc := run(args, &out, &errb); rc != 3 || !strings.Contains(out.String(), "result=unknown") {
+		t.Fatalf("rc=%d stdout=%q stderr=%q; want 3 and result=unknown", rc, out.String(), errb.String())
 	}
 }
 

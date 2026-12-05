@@ -48,7 +48,7 @@ func TestCanonicalExitProjectionGrid(t *testing.T) {
 				if contract == answer.ChunkVerify && row.name == "unknown" {
 					want = 1
 				}
-				if contract == answer.Failover && row.name == "unsent" {
+				if contract == answer.Failover && (row.name == "unsent" || row.name == "caller-deadline") {
 					want = 3
 				}
 				if (contract == answer.VolumeCreate || contract == answer.VolumeResolve) && row.name == "unknown" {
@@ -69,6 +69,8 @@ func TestCanonicalExitProjectionGrid(t *testing.T) {
 }
 
 func TestEveryLegacyExitHasADocumentedGridRow(t *testing.T) {
+	expired, cancel := context.WithTimeout(context.Background(), -time.Second)
+	defer cancel()
 	expected := []struct {
 		contract answer.Contract
 		err      error
@@ -76,6 +78,7 @@ func TestEveryLegacyExitHasADocumentedGridRow(t *testing.T) {
 		exit     int
 	}{
 		{answer.Failover, answer.Record(answer.Unsent, refusedDial(t)), answer.Unsent, 3},
+		{answer.Failover, answer.RecordContext(expired, answer.Unsent, expired.Err()), answer.Unsent, 3},
 		{answer.ChunkVerify, resetConnection(t), answer.PossiblyAdmitted, 1},
 		{answer.VolumeCreate, status.Error(codes.InvalidArgument, "server refused"), answer.PossiblyAdmitted, 78},
 		{answer.VolumeResolve, status.Error(codes.InvalidArgument, "server refused"), answer.PossiblyAdmitted, 78},
