@@ -3,6 +3,7 @@ package volume
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -111,5 +112,50 @@ func TestAHolderRenewsOnlyAfterItsFirstHeartbeatWithItsIncarnation(t *testing.T)
 	}
 	if events[0] != "heartbeat incarnation="+h.incarnation || h.incarnation == "" {
 		t.Fatalf("the first heartbeat %q does not name this process's incarnation %q", events[0], h.incarnation)
+	}
+}
+
+// A holder whose first heartbeat is never answered does not renew and does
+// not serve: once the wait passes one lease validity, the lease runtime
+// installs its guard fenced (the safe direction) and returns.
+func TestAHolderWhoseHeartbeatIsNeverAnsweredFencesRatherThanServes(t *testing.T) {
+	previous := firstHeartbeatWait
+	firstHeartbeatWait = 300 * time.Millisecond
+	t.Cleanup(func() { firstHeartbeatWait = previous })
+	s := &orderServer{release: make(chan struct{})} // never released
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	control.RegisterObservationServiceServer(srv, s)
+	control.RegisterWorkspaceServiceServer(srv, s)
+	go srv.Serve(ln)
+	t.Cleanup(srv.Stop)
+
+	h := workspaceRuntimeHost(t, ln.Addr().String(), true)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.Start()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.RunWorkspaceLease(ctx, func(context.Context, *control.WorkspaceIdentity) (uint64, error) { return 0, nil })
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease runtime kept waiting past the bound instead of fencing")
+	}
+	for _, e := range s.snapshot() {
+		if e == "renewal" {
+			t.Fatalf("a holder with no answered heartbeat renewed: %v", s.snapshot())
+		}
+	}
+	guard := h.view.workspaceGuard.Load()
+	if guard == nil || !strings.Contains(guard.FenceCause(), "no heartbeat of this process answered") {
+		t.Fatalf("the guard was not installed fenced with the unanswered-heartbeat cause: %v", guard)
+	}
+	if h.ProjectionView().Projection().Healthy {
+		t.Fatal("a holder with no answered heartbeat serves")
 	}
 }

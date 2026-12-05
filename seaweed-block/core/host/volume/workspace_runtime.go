@@ -26,12 +26,25 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
+	var heartbeatWaitStart time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		p := h.view.Projection()
-		if p.Epoch > 0 && h.firstHeartbeatAnswered() {
+		// The first renewal waits for this process's first answered heartbeat,
+		// at most one lease validity: past that the guard is installed fenced
+		// (no renewal, no serving) rather than waiting for ever.
+		unanswered := ""
+		if p.Epoch > 0 && !h.firstHeartbeatAnswered() {
+			if heartbeatWaitStart.IsZero() {
+				heartbeatWaitStart = time.Now()
+			}
+			if time.Since(heartbeatWaitStart) >= firstHeartbeatWait {
+				unanswered = fmt.Sprintf("no heartbeat of this process answered within %s; a renewal would be judged on another process's report", firstHeartbeatWait)
+			}
+		}
+		if p.Epoch > 0 && (unanswered != "" || h.firstHeartbeatAnswered()) {
 			id := &control.WorkspaceIdentity{VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID, ServerId: h.cfg.ServerID, Epoch: p.Epoch}
 			guard, err := NewWorkspaceLeaseGuard(h.view, control.NewWorkspaceServiceClient(h.conn), id, func(c context.Context) (uint64, error) { return stop(c, id) }, nil)
 			if err != nil {
@@ -52,6 +65,9 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			if ctx.Err() != nil {
 				guard.fenceLocked("shutdown requested (context cancelled)")
 			}
+			if unanswered != "" {
+				guard.fenceLocked(unanswered)
+			}
 			guard.stopPending = h.workspaceStopPending
 			h.view.workspaceGuard.Store(guard)
 			h.workspaceLeaseMu.Unlock()
@@ -64,6 +80,11 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 		}
 	}
 }
+
+// firstHeartbeatWait bounds the wait for the first answered heartbeat: the
+// longest lease validity a renewal reply may carry (Refresh refuses more).
+// Tests shorten it.
+var firstHeartbeatWait = 30 * time.Second
 
 // firstHeartbeatAnswered reports whether the lease runtime may renew: the
 // master has answered this process's first heartbeat (with its incarnation),
