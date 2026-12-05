@@ -124,7 +124,7 @@ server argument refusals remain distinct from credential validation.
 `LegacyExits()` is the complete exception inventory. The documented
 `ops volume create` and read-only `ops volume resolve` exceptions retain
 75 for UNKNOWN and 78 for definite refusal. Cluster finalize/retire typed
-precondition refusal retains 2. Incomplete verify UNKNOWN retains 1 (3 means completed findings); failover unsent remote failure retains 3 with read-before-another-move recovery. Every exception is removed in v1.2. Typed non-retryable remote-unavailable answers are definite refusals, never exit 75.
+precondition refusal retains 2. Incomplete verify UNKNOWN retains 1 (3 means completed findings); failover unsent remote failure and caller deadline before send retain 3 with read-before-another-move recovery. Every exception is removed in v1.2. Typed non-retryable remote-unavailable answers are definite refusals, never exit 75.
 
 The create exception is safe only for identical name, geometry and placement:
 `FileStore.CreateVolume` returns the existing compatible record and layout
