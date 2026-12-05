@@ -99,9 +99,9 @@ func (p *ownedMini) stopGroup(t *testing.T) {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	deadline := time.Now().Add(2 * time.Second)
-	for len(miniGroupLive(t, pgid)) != 0 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	_ = p.join(t, 5*time.Second)
