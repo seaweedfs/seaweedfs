@@ -36,26 +36,32 @@ safe_capture() {
   "$@" >"$out" 2>&1 || true
 }
 
+# A node's InternalIP, read from the cluster.
 node_ip_for_name() {
-  case "$1" in
-    m01) echo "192.168.1.181" ;;
-    m02|"") echo "192.168.1.184" ;;
-    tp01) echo "192.168.1.188" ;;
-    *) return 1 ;;
-  esac
+  local ip
+  ip="$(kubectl get node "$1" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null)" || return 1
+  [[ -n "$ip" ]] || return 1
+  echo "$ip"
 }
 
+# Runs stdin on a node: locally for this host, otherwise over ssh as
+# SW_BLOCK_NODE_SSH_USER, with SW_BLOCK_NODE_SSH_KEY when it is set.
 run_on_node() {
   local node="${1:-}"
   local local_node
   local_node="$(hostname -s 2>/dev/null || hostname)"
-  if [[ -z "$node" || "$node" == "$local_node" || "$node" == "m02" ]]; then
+  if [[ -z "$node" || "$node" == "$local_node" ]]; then
     bash -s
     return
   fi
   local ip
-  ip="$(node_ip_for_name "$node")"
-  ssh -i /opt/work/testdev_key -o StrictHostKeyChecking=no "testdev@${ip}" bash -s
+  ip="$(node_ip_for_name "$node")" || { echo "no InternalIP for node $node" >&2; return 1; }
+  local user="${SW_BLOCK_NODE_SSH_USER:?set SW_BLOCK_NODE_SSH_USER to reach node $node over ssh}"
+  local key_args=()
+  if [[ -n "${SW_BLOCK_NODE_SSH_KEY:-}" ]]; then
+    key_args=(-i "$SW_BLOCK_NODE_SSH_KEY")
+  fi
+  ssh "${key_args[@]}" -o StrictHostKeyChecking=no "${user}@${ip}" bash -s
 }
 
 sw_block_cmd() {

@@ -32,7 +32,6 @@ This directory contains developer and QA helper scripts.
 | `run-g15b-k8s-static.sh` | Historical static PV Kubernetes harness. |
 | `run-g15d-k8s-dynamic.sh` | Historical dynamic PVC harness used by compatibility scenarios. |
 | `iterate-m01-nvme.sh` | Lab iteration helper for NVMe work. |
-| `iterate-m01-replicated-write.sh` | Lab iteration helper for replicated write tests. |
 | `genproto.sh` | Protocol/code generation helper. |
 
 ## Design Rules
