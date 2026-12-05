@@ -64,6 +64,8 @@ func TestAnnounceGateDelaysRegistration(t *testing.T) {
 	}
 }
 
+// fakeFollowerServer answers once release is closed. With no leader set it
+// answers as the leader and keeps the stream open.
 type fakeFollowerServer struct {
 	master_pb.UnimplementedSeaweedServer
 	leader     pb.ServerAddress
@@ -84,7 +86,11 @@ func (s *fakeFollowerServer) KeepConnected(stream master_pb.Seaweed_KeepConnecte
 	case <-stream.Context().Done():
 		return stream.Context().Err()
 	}
-	return stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{Leader: string(s.leader)}})
+	if err := stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{Leader: string(s.leader)}}); err != nil || s.leader != "" {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
 }
 
 // A client without an announce gate, or one that already announced (e.g.
@@ -136,5 +142,50 @@ func TestGetMasterWaitsForLeaderAnswer(t *testing.T) {
 				t.Fatalf("GetMaster = %q, want leader %q", m, leader)
 			}
 		})
+	}
+}
+
+// A filer that reached a follower behind its announce gate must stop handing
+// it out once the follower redirects, until the leader answers.
+func TestGetMasterDropsRedirectingFollower(t *testing.T) {
+	leaderSrv := &fakeFollowerServer{registered: make(chan struct{}, 1), release: make(chan struct{})}
+	leader := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, leaderSrv)), ":0.", ":1.", 1))
+	follower := &fakeFollowerServer{leader: leader, registered: make(chan struct{}, 1), release: make(chan struct{})}
+	close(follower.release)
+	followerAddr := pb.ServerAddress(strings.Replace(string(startFakeMasterServer(t, follower)), ":0.", ":2.", 1))
+	mc := NewMasterClient(
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		"", "filer", "filer1:18888", "", "",
+		*pb.NewServiceDiscoveryFromMap(map[string]pb.ServerAddress{"m": followerAddr}),
+	)
+	gate := make(chan struct{})
+	mc.SetAnnounceCh(gate)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go mc.KeepConnectedToMaster(ctx)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != followerAddr {
+		t.Fatalf("GetMaster behind the gate = %q, want %q", m, followerAddr)
+	}
+
+	close(gate)
+	select {
+	case <-leaderSrv.registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader received no KeepConnected registration")
+	}
+	waitCtx, waitCancel = context.WithTimeout(ctx, 500*time.Millisecond)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != "" {
+		t.Fatalf("GetMaster = %q after the follower redirected, before the leader answered", m)
+	}
+
+	close(leaderSrv.release)
+	waitCtx, waitCancel = context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+	if m := mc.GetMaster(waitCtx); m != leader {
+		t.Fatalf("GetMaster = %q, want leader %q", m, leader)
 	}
 }

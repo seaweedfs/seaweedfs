@@ -340,6 +340,8 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 				return
 			default:
 				target := nextHintedLeader
+				// the redirecting master cannot serve leader-only calls
+				mc.setCurrentMaster("")
 				nextHintedLeader = mc.tryConnectToMaster(ctx, target)
 				if nextHintedLeader == "" {
 					// connection to target failed; remember it so we skip
