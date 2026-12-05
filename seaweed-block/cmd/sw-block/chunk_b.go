@@ -37,8 +37,8 @@ var restoreCreateRPC = func(ctx context.Context, master string, req *control.Cre
 
 // bCatalog dials the filer and opens the volume catalog; a command that
 // writes first passes the single-filer start check, then runs the chunk
-// condition probe. It returns exit -1 on success, else the exit code after
-// reporting.
+// condition probe; each runs within timeout. It returns exit -1 on success,
+// else the exit code after reporting.
 func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdout, stderr io.Writer) (*chunkstore.BCatalog, func() error, int) {
 	if filer == "" {
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--chunk-filer is required", false)
@@ -69,7 +69,9 @@ func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdo
 		return fail(err.Error())
 	}
 	if writes {
-		cat.ProbeChunkGuard(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		cat.ProbeChunkGuard(ctx)
+		cancel()
 	}
 	return cat, closeFn, -1
 }
