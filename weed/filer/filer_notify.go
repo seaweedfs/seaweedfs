@@ -412,6 +412,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	whole := buf
 	for len(buf) > 0 {
 		piece := nextLogPiece(buf, limit)
 		if err := f.appendToFile(ctx, targetFile, piece); err != nil {
@@ -424,7 +425,12 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 			select {
 			case <-ctx.Done():
 				logBuffer.NoteFlushDropped(len(buf))
-				glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v", len(buf), targetFile, ctx.Err())
+				unflushed := whole[lastLogRecordEnd(whole, len(whole)-len(buf)):]
+				if keepErr := f.keepUnflushedMetaLog(unflushed); keepErr != nil {
+					glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v; not kept: %v", len(unflushed), targetFile, ctx.Err(), keepErr)
+				} else {
+					glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes for %s kept for the next start", len(unflushed), targetFile)
+				}
 				return
 			case <-time.After(737 * time.Millisecond):
 			}
