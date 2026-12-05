@@ -251,7 +251,7 @@ jobs:
             exit 1
           fi
 
-          # The dispatched workflow pins seaweedfs with `go get -u ...@latest`, so
+          # The dispatched workflow pins seaweedfs with `go get ...@latest`, so
           # wait until the proxy serves the release commit as the tip. Asking for
           # the commit by name is what makes the proxy fetch it. The proxy can
           # take longer than five minutes to refresh @latest after a new tag.
