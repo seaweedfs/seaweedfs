@@ -241,7 +241,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// setting. Surface them as headers so every downstream parse sees them.
 	// This runs after the ACL check above: it re-authenticates the request, and
 	// these headers are not in the client's SignedHeaders.
-	if !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
+	requestsEncryption := IsSSECRequest(r) || r.Header.Get(s3_constants.AmzServerSideEncryption) != ""
+	if !requestsEncryption {
 		encryptionConfig, encErr := s3a.GetBucketEncryptionConfig(dstBucket)
 		switch {
 		case encErr == nil:
@@ -285,7 +286,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
 	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored.
-	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass) && srcVersioningState != s3_constants.VersioningEnabled {
+	// A self-copy that asks for encryption is how an object is re-encrypted in place;
+	// the bucket's default encryption doesn't count as asking.
+	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption) && srcVersioningState != s3_constants.VersioningEnabled {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}
