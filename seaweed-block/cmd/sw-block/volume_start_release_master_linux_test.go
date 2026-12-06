@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -18,14 +21,26 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // The real master issues the move and reports the current holder. Only the unit and holder
 // process are fixtures: enabling the unit renews the real assigned epoch;
 // the holder's stop ACK goes through the real detached-HEAD check.
 func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
-	for _, loseAnswer := range []bool{false, true} {
-		t.Run(fmt.Sprintf("lost-answer-%v", loseAnswer), func(t *testing.T) {
+	if os.Getenv("VOLUME_START_MASTER_CHILD") != t.Name() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "VOLUME_START_MASTER_CHILD="+t.Name())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bounded master stop/restart/start child: %v\n%s", err, out)
+		}
+		return
+	}
+	for _, tc := range []struct{ loseAnswer, restartMaster bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		loseAnswer := tc.loseAnswer
+		t.Run(fmt.Sprintf("lost-answer-%v/master-restart-%v", loseAnswer, tc.restartMaster), func(t *testing.T) {
 			for _, key := range []string{"SW_BLOCK_TLS_CERT", "SW_BLOCK_TLS_KEY", "SW_BLOCK_TLS_CA"} {
 				t.Setenv(key, "")
 			}
@@ -42,6 +57,7 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			}
 			defer conn.Close()
 			rpc := control.NewWorkspaceServiceClient(conn)
+			observations := control.NewObservationServiceClient(conn)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			h := newFakeHost(t)
@@ -66,6 +82,12 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			exited79 := false
 			env.Systemctl = func(ctx context.Context, args ...string) (string, error) {
 				if args[0] == "enable" {
+					// A real newly enabled holder reports before it can receive its
+					// first serving deadline; a move record alone grants no I/O.
+					if _, err := observations.ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+						Slots: []*control.HeartbeatSlot{{VolumeId: "vol-f", ReplicaId: "r1", DataAddr: "127.0.0.1:19200", CtrlAddr: "127.0.0.1:19100"}}}); err != nil {
+						return "report", err
+					}
 					ws, err := rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-f"})
 					if err != nil {
 						return "query", err
@@ -108,6 +130,22 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			}
 			if code, out, errs := runStop(env, stopOpts{Volume: "vol-f", NoCut: true, Timeout: time.Second}); code != 0 {
 				t.Fatalf("stop=%d %s %s", code, out, errs)
+			}
+			if tc.restartMaster {
+				// Keep the configured endpoint while losing all memory-only reports.
+				cfg.Listen = mh.Addr()
+				stop()
+				_ = conn.Close()
+				restarted, restartStop := startDeleteMaster(t, cfg)
+				defer restartStop()
+				restartedConn, err := grpc.NewClient(restarted.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer restartedConn.Close()
+				rpc = control.NewWorkspaceServiceClient(restartedConn)
+				observations = control.NewObservationServiceClient(restartedConn)
+				recorder.WorkspaceServiceClient = rpc
 			}
 			code, out, errs := runStart(env, v, startOpts{Wait: time.Second})
 			if loseAnswer {

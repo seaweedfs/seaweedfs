@@ -26,6 +26,7 @@ func TestWorkspaceLineOwnerIssuedAndHistorical(t *testing.T) {
 	if _, err := ws.RegisterWorkspaceBinding(ctx, target); err != nil {
 		t.Fatal(err)
 	}
+	h.reads.note("node-b", "v", "", 1) // target report before the move grant
 	grant, err := ws.MoveWorkspace(ctx, &control.WorkspaceMove{RequestId: "owner-move", VolumeId: "v", ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: target.DataAddr, TargetCtrlAddr: target.CtrlAddr, Kind: "clean"})
 	if err != nil {
 		t.Fatal(err)

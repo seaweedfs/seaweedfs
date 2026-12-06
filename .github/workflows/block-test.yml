@@ -98,6 +98,10 @@ jobs:
           python3 -B ../.github/block/scripts/doc-links-check-test.py
           python3 -I ../.github/block/scripts/doc-links-check.py .
 
+      - name: Release binary archive contract
+        if: matrix.suite == 'unit'
+        run: python3 -I .github/scripts/release-binary-assets-test.py
+
       - name: Runner disk is NVMe
         # A self-hosted runner whose work, temp or Go cache directory sits on a
         # SATA system disk times the process-level tests out under disk load;

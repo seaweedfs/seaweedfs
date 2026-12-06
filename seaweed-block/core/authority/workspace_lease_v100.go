@@ -58,6 +58,7 @@ func (p *Publisher) FinalizeFormatLevel() {
 	p.leaseMu.Lock()
 	defer p.leaseMu.Unlock()
 	p.formatLevel = 1
+	p.formatFinalizing = false
 }
 
 // envelopeVersionLocked is the record envelope version the level writes:
