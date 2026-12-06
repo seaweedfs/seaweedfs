@@ -153,15 +153,18 @@ sw-block has not been tested with SeaweedFS erasure coding. Keep erasure coding 
 sw-block's chunks (`--chunk-collection`, or the filer's default collection when it is empty). A SeaweedFS admin server
 with a maintenance worker erasure-codes full volumes that have had no writes for an hour by default, on clusters with
 at least four volume servers. Turn it off in the admin server (job type `erasure_coding`), or through its API on the
-admin port (12535 by default):
+admin port (12535 by default) with this script. Save it as `ec-off.sh` and run `sh ec-off.sh`: it prints
+`erasure coding is off`, or stops at the first failed step with a non-zero exit status.
 
+    set -eu
     A=http://ADMIN-HOST:12535/api/plugin/job-types/erasure_coding/config
-    curl -fsS "$A" -o ec.json &&
-      jq -e '.admin_runtime' ec.json >/dev/null &&
-      jq '.admin_runtime.enabled = false' ec.json > ec-off.json &&
-      curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @ec-off.json "$A" >/dev/null &&
-      curl -fsS "$A" | jq -e '.admin_runtime.enabled == false' >/dev/null &&
-      echo "erasure coding is off" || echo "FAILED: erasure coding is not confirmed off"
+    curl -fsS "$A" -o ec.json
+    jq -e '.admin_runtime | type == "object"' ec.json >/dev/null
+    jq '.admin_runtime.enabled = false' ec.json > ec-off.json
+    curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @ec-off.json "$A" -o /dev/null
+    curl -fsS "$A" -o ec-after.json
+    jq -e '.admin_runtime.enabled == false' ec-after.json >/dev/null
+    echo "erasure coding is off"
 
 or set the job type's `collection_filter` to the collections that may be erasure coded. `sw-block mini` runs one
 volume server, where SeaweedFS does not erasure code.
