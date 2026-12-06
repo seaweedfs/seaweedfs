@@ -786,3 +786,31 @@ func TestQuarantineSurvivesServerMarkingItWritable(t *testing.T) {
 	topo.SetVolumeWritable(vl, dn1, v.Id)
 	require.True(t, isWritable(t, topo, v))
 }
+
+func TestEcShardsQuarantineSurvivesReleaseBeforeRegistration(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	var released atomic.Bool
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		// a release pass for the id, finishing some other check, runs while
+		// the first mark is in flight
+		if readOnly && released.CompareAndSwap(false, true) {
+			topo.releaseResolvedQuarantine(vid)
+		}
+		return recorder.push(dn, vid, readOnly)
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+
+	require.True(t, released.Load())
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+	require.False(t, isWritable(t, topo, v), "the copy must stay quarantined")
+	requireOnlyMarked(t, recorder.to(dn1))
+}

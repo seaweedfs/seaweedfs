@@ -305,17 +305,8 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	t.quarantineLock.Lock()
 	v, ok := t.quarantinedVolumeIds.Load(q)
 	if !ok {
-		ecCollection, held := t.ecShardsHeld(vi.Id)
-		if !held {
-			t.quarantineLock.Unlock()
-			return vi
-		}
-		// Recorded before the copy registers, so it never reaches the
-		// writable list.
-		v = quarantinedVolumeState{}
-		t.quarantinedVolumeIds.Store(q, v)
-		ownKey := volumeLayoutKey(vi.Collection, vi.ReplicaPlacement, vi.Ttl, types.ToDiskType(vi.DiskType))
-		defer logEcShardConflict(vi, dn, ownKey, duplicateHit{collection: ecCollection}.layoutKey())
+		t.quarantineLock.Unlock()
+		return vi
 	}
 	if t.takeQuarantineRetryLocked(q) {
 		// A failed writable push re-armed this record; hand the release pass
@@ -1082,15 +1073,7 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	diskType := types.ToDiskType(v.DiskType)
 	for {
 		vl := t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)
-		// RegisterVolume reads the quarantine record and marks under
-		// accessLock; holding quarantineLock keeps that pair serialized with
-		// releaseResolvedQuarantine's clear-and-delete.
-		t.quarantineLock.Lock()
-		registered := vl.RegisterVolume(&v, dn, func(n *DataNode) bool {
-			return t.isQuarantined(n, v.Id)
-		})
-		t.quarantineLock.Unlock()
-		if registered {
+		if t.registerVolume(vl, &v, dn) {
 			// RegisterVolume rebuilds only the read-only flags, so a
 			// location list recreated flagless would pass the writable
 			// check before the next heartbeat re-measures the volume.
@@ -1105,6 +1088,32 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 		}
 		// Dropped with its collection; the next lookup creates a fresh one.
 	}
+}
+
+// registerVolume records dn's copy of v in vl with the quarantine marks folded
+// in. A copy registering beside EC shards of its id is quarantined in the
+// same step, so it never reaches the writable list and no release pass can
+// see its record before the copy is in a layout.
+func (t *Topology) registerVolume(vl *VolumeLayout, v *storage.VolumeInfo, dn *DataNode) bool {
+	var ecKey string
+	// RegisterVolume reads the quarantine record and marks under accessLock;
+	// holding quarantineLock keeps that pair serialized with
+	// releaseResolvedQuarantine's clear-and-delete.
+	t.quarantineLock.Lock()
+	if !t.isQuarantined(dn, v.Id) {
+		if collection, held := t.ecShardsHeld(v.Id); held {
+			t.quarantinedVolumeIds.Store(quarantinedVolume{dn.Id(), v.Id}, quarantinedVolumeState{reported: v.ReadOnly})
+			ecKey = duplicateHit{collection: collection}.layoutKey()
+		}
+	}
+	registered := vl.RegisterVolume(v, dn, func(n *DataNode) bool {
+		return t.isQuarantined(n, v.Id)
+	})
+	t.quarantineLock.Unlock()
+	if ecKey != "" {
+		logEcShardConflict(*v, dn, volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), ecKey)
+	}
+	return registered
 }
 
 func (t *Topology) flagDuplicateVolumeIdAsync(v storage.VolumeInfo, dn *DataNode) {
@@ -1623,12 +1632,7 @@ func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformati
 		// LookupVolume returns "volume id not found".
 		if !vl.HasDataNode(v.Id, dn) {
 			for {
-				t.quarantineLock.Lock()
-				registered := vl.RegisterVolume(&v, dn, func(n *DataNode) bool {
-					return t.isQuarantined(n, v.Id)
-				})
-				t.quarantineLock.Unlock()
-				if registered {
+				if t.registerVolume(vl, &v, dn) {
 					break
 				}
 				// Dropped with its collection; the next lookup creates a fresh
@@ -1737,12 +1741,7 @@ func (t *Topology) ApplyVolumeChanges(changed []*master_pb.VolumeInformationMess
 		// concerned: they were told it went when the node dropped out.
 		becameServable := !vl.HasDataNode(vi.Id, dn)
 		for becameServable {
-			t.quarantineLock.Lock()
-			registered := vl.RegisterVolume(&vi, dn, func(n *DataNode) bool {
-				return t.isQuarantined(n, vi.Id)
-			})
-			t.quarantineLock.Unlock()
-			if registered {
+			if t.registerVolume(vl, &vi, dn) {
 				break
 			}
 			// Dropped with its collection; the next lookup creates a fresh one.
