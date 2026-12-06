@@ -634,14 +634,14 @@ writing the v1.0 format until you finalize. Until then you can go back.
    for pid in $(pgrep -x blockvolume); do printf '%s ' "$pid"; sudo /proc/"$pid"/exe --version; done
    # 2. The binary each unit would start on a restart: every blockvolume unit and instance, loaded or not (an
    #    enabled but stopped unit is not loaded, so a systemctl glob alone would skip it). Instances come from the
-   #    loaded list, the enabled links, and instance drop-in directories (an instance-only override, such as
-   #    sw-blockvolume@v1.service.d/override.conf, can set its own ExecStart); systemctl cat <instance> shows the
-   #    template with that instance's drop-ins.
+   #    loaded list, and from the enabled links and instance drop-in directories in every unit path (an
+   #    instance-only override, such as sw-blockvolume@v1.service.d/override.conf, can set its own ExecStart);
+   #    systemctl cat <instance> shows the template with that instance's drop-ins.
    units=$( { systemctl list-unit-files 'sw-blockvolume*' --no-legend | cut -d' ' -f1
               systemctl list-units --all 'sw-blockvolume@*' --no-legend --plain | cut -d' ' -f1
-              ls /etc/systemd/system/*.wants/ /run/systemd/system/*.wants/ 2>/dev/null | grep '^sw-blockvolume'
-              for d in /etc/systemd/system/sw-blockvolume*.service.d /run/systemd/system/sw-blockvolume*.service.d; do
-                [ -d "$d" ] && basename "$d" .d
+              for p in $(systemd-analyze unit-paths); do
+                ls "$p"/*.wants/ "$p"/*.requires/ 2>/dev/null | grep '^sw-blockvolume'
+                for d in "$p"/sw-blockvolume*.service.d; do [ -d "$d" ] && basename "$d" .d; done
               done; } | sort -u)
    for b in $(for u in $units; do systemctl cat "$u"; done | sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' | sort -u); do
      printf '%s ' "$b"; "$b" --version
