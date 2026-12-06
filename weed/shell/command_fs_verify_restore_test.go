@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -407,6 +408,56 @@ func TestFsVerifyRestoreBesideUnreadableNestedManifest(t *testing.T) {
 	}
 	if len(m.Chunks) != 2 || m.Chunks[0].Fid.FileKey != 101 || !proto.Equal(m.Chunks[1], unreadable) {
 		t.Fatalf("rewritten parent holds %v", m.Chunks)
+	}
+}
+
+// An entry without a TTL under a path rule with one is not restored: the
+// update and the new needles would take the rule's TTL.
+func TestFsVerifyRestoreSkipsEntryWithoutTtlUnderTtlRule(t *testing.T) {
+	data := []byte("kept forever")
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+	v.write(1, 0x11, data, false)
+	v.close()
+
+	conf := filer.NewFilerConf()
+	if err := conf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/", Ttl: "7d"}); err != nil {
+		t.Fatal(err)
+	}
+	var confText bytes.Buffer
+	if err := conf.ToText(&confText); err != nil {
+		t.Fatal(err)
+	}
+	lost := testChunk(7, 1, 0x11, 0, len(data), etagOf(data))
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-30 * 24 * time.Hour).Unix()}
+	confPath := util.NewFullPath(filer.DirectoryEtcSeaweedFS, filer.FilerConfName)
+	for _, tc := range []struct {
+		name    string
+		path    util.FullPath
+		ttlSec  int32
+		restore bool
+	}{
+		{"no TTL under a TTL rule", "/buckets/b/file", 0, false},
+		{"own TTL under a TTL rule", "/buckets/b/file", 3600, true},
+		{"no TTL outside the rule", "/buckets/c/file", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entryAttr := proto.Clone(attr).(*filer_pb.FuseAttributes)
+			entryAttr.TtlSec = tc.ttlSec
+			testFiler := &restoreTestFiler{stubFilerServer: stubFilerServer{entries: map[string]*filer_pb.Entry{
+				string(tc.path):  {Name: tc.path.Name(), Attributes: entryAttr, Chunks: []*filer_pb.FileChunk{lost}},
+				string(confPath): {Name: filer.FilerConfName, Content: confText.Bytes()},
+			}}}
+			c, output, uploads := newRestoreTestCommand(t, testFiler, dir)
+
+			restored, isRestorable := c.restoreEntry(tc.path, entryAttr, []*filer_pb.FileChunk{lost}, []*filer_pb.FileChunk{lost})
+			if restored != tc.restore || !isRestorable || (len(*uploads) > 0) != tc.restore {
+				t.Fatalf("restored=%v restorable=%v uploads=%d, want restored=%v\n%s", restored, isRestorable, len(*uploads), tc.restore, output)
+			}
+			if !tc.restore && !strings.Contains(output.String(), "skip restoring "+string(tc.path)+": the entry has no TTL") {
+				t.Errorf("output:\n%s", output)
+			}
+		})
 	}
 }
 

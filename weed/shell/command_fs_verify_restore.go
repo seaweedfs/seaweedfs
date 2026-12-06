@@ -89,6 +89,18 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 	}
 
 	ttlSec := current.GetAttributes().GetTtlSec()
+	if ttlSec == 0 {
+		// the filer gives an entry and needles without a TTL the path rule's
+		ruleTtlSec, err := c.pathRuleTtlSec(path)
+		if err != nil {
+			fmt.Fprintf(c.writer, "restore %s failed: %v\n", path, err)
+			return false, true
+		}
+		if ruleTtlSec > 0 {
+			fmt.Fprintf(c.writer, "skip restoring %s: the entry has no TTL, but its path rule would give the restored entry and needles one\n", path)
+			return false, true
+		}
+	}
 	newFileIds := make(map[string]string)
 	var uploaded []orphanedNeedle
 	for _, r := range ready {
@@ -177,6 +189,17 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		}
 	}
 	return true, true
+}
+
+// pathRuleTtlSec is the TTL the filer.conf rule for path sets, as the filer
+// reads it.
+func (c *commandFsVerify) pathRuleTtlSec(path util.FullPath) (int32, error) {
+	fc, err := filer.ReadFilerConfFromClient(context.Background(), c.env, c.env.MasterClient)
+	if err != nil {
+		return 0, err
+	}
+	ttl, _ := needle.ReadTTL(fc.MatchStorageRule(string(path)).GetTtl())
+	return int32(ttl.Minutes()) * 60, nil
 }
 
 // readRestorableNeedle reads a missing chunk's needle from the restore source
