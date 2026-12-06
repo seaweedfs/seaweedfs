@@ -2,8 +2,6 @@ package master
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log"
 	"runtime"
 	"slices"
@@ -148,35 +146,17 @@ func TestStandaloneRestartRetriesSpecRetirementAfterLeaseFloor(t *testing.T) {
 	if _, err := control.NewLifecycleServiceClient(freshConn).RetireHost(ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); err != nil {
 		t.Fatalf("retired volume still blocks retire-host: %v", err)
 	}
-	for _, reason := range []string{"reason=lease_not_proven_ended", "reason=not_reserved"} {
+	for _, reason := range []string{"lease_not_proven_ended:", "not_reserved:"} {
 		if !strings.Contains(logs.String(), reason) {
 			t.Fatalf("startup silently skipped work: missing %s in %s", reason, logs.String())
 		}
 	}
 }
 
-func TestRetirementLeaseBarrierIsOnlyASchedulingHint(t *testing.T) {
-	at := time.Now().Add(time.Minute).UTC()
-	for _, tc := range []struct {
-		err  error
-		want bool
-	}{
-		{fmt.Errorf("workspace delete: live until %s: lease expiry plus clock-skew margin has not elapsed", at.Format(time.RFC3339Nano)), true},
-		{errors.New("workspace delete: authority records were skipped during recovery; lease absence is unknown"), false},
-		{errors.New("workspace delete: lease persistence uncertain; restart required"), false},
-		{errors.New("workspace delete: live until invalid: invalid hint"), false},
-	} {
-		got, ok := retirementLeaseBarrier(tc.err)
-		if ok != tc.want || (ok && !got.Equal(at)) {
-			t.Fatalf("%v -> %s, %v; want scheduling hint=%v", tc.err, got, ok, tc.want)
-		}
-	}
-}
-
-func TestPostFloorRetirementTimerJoinsOnCancellation(t *testing.T) {
+func TestRetirementWorkerTimerJoinsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	h := &Host{specDesired: map[string]bool{}, retirementRetryAt: time.Now().Add(time.Hour), log: log.New(&syncBuffer{}, "", 0)}
-	h.startPostFloorRetirement(ctx)
+	h := &Host{specDesired: map[string]bool{}, log: log.New(&syncBuffer{}, "", 0), cfg: Config{LayoutReadHead: func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) { return layout.Head{}, nil }}}
+	h.startRetirementWorker(ctx)
 	cancel()
 	done := make(chan struct{})
 	go func() { h.wg.Wait(); close(done) }()

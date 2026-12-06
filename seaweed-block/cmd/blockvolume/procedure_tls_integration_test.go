@@ -169,6 +169,21 @@ func TestProcedureTLSPlaintextClientIsRefusedWithTheCure(t *testing.T) {
 	}
 }
 
+func TestRunCLIPreservesTheHarnessTLSIdentity(t *testing.T) {
+	env := startTLSEnv(t, 1, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if out, errOut, code, err := runCLI(ctx, env.h, env.show...); err != nil || code != 0 {
+		t.Fatalf("CLI with the harness identity: exit %d, error %v:\n%s\n%s", code, err, out, errOut)
+	}
+	admin := env.h.cliEnv
+	defer func() { env.h.cliEnv = admin }()
+	env.h.cliEnv = []string{"SW_BLOCK_TLS_CERT=", "SW_BLOCK_TLS_KEY=", "SW_BLOCK_TLS_CA="}
+	if _, errOut, code, err := runCLI(ctx, env.h, env.show...); err != nil || code != 5 {
+		t.Fatalf("CLI with the identity explicitly cleared: exit %d, error %v, stderr %q; want 5", code, err, errOut)
+	}
+}
+
 // fencedHolderThenForcedMove is T6/T7's flow: s1 serves and publishes block 0
 // (seal), then lose() takes its certificate away. s1 fences and exits; when
 // operatorFirst, an operator's forced move is refused as not authorized; the

@@ -71,3 +71,19 @@ func layoutTargetCreator(cat *chunkstore.BCatalog) func(context.Context, lifecyc
 		return err
 	}
 }
+
+// newRetirementHeadReader opens only a read transport. The serving catalog has
+// already validated the endpoint; retirement must not repeat its write probes
+// or start another probe-cleanup worker.
+func newRetirementHeadReader(cfg chunkstore.SWFSConfig) (func(context.Context, lifecycle.VolumeSpec) (layout.Head, error), *chunkstore.SWFS, error) {
+	client, err := chunkstore.DialSWFS(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	cat, err := chunkstore.NewBCatalog(client, client, cfg.AssignPath)
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
+	return layoutHeadReader(cat), client, nil
+}
