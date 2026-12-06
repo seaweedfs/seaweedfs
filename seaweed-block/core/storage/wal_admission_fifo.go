@@ -117,7 +117,7 @@ func (a *walAdmission) waitForTicket(ctx context.Context, deadline *time.Timer, 
 			} else {
 				hold.endWait()
 			}
-			if err := hold.check(); err != nil {
+			if err := hold.checkFreed(a.belowHard(func() (float64, error) { return a.walUsed(), nil })); err != nil {
 				return err
 			}
 		}

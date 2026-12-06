@@ -32,6 +32,12 @@ func (s *WALStore) writeAdmissionDeadline(ctx context.Context) time.Time {
 }
 
 func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time) error {
+	return s.writeBudgetErrorFreed(ctx, deadline, nil)
+}
+
+// writeBudgetErrorFreed is writeBudgetError with the hold's last look at the
+// freed space (walWriteHold.checkFreed).
+func (s *WALStore) writeBudgetErrorFreed(ctx context.Context, deadline time.Time, freed func() bool) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
@@ -39,7 +45,7 @@ func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time) err
 		return context.Canceled
 	}
 	if h := holdFor(ctx, s); h != nil {
-		if err := h.check(); err != nil {
+		if err := h.checkFreed(freed); err != nil {
 			return err
 		}
 	}
@@ -95,27 +101,36 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 		// checked once they are held.
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		if err := s.writeBudgetError(ctx, deadline); err != nil {
+		// The space is read before the budget answers: a stall is not answered
+		// while the WAL is already below the hard mark (walWriteHold.checkFreed).
+		freed := func() bool { return s.admission != nil && s.walPressureRLocked() < s.admission.hardMark }
+		if err := s.writeBudgetErrorFreed(ctx, deadline, freed); err != nil {
 			return 0, err
 		}
 		if s.closed {
 			return 0, errVolumeClosed
 		}
-		v := s.v3
-		w := v.w
-		if w == nil {
-			return 0, nil
-		} // append still refuses the missing binding
-		p := v.pub
-		p.descMu.Lock()
-		floor, valid := p.reuseFloorLocked()
-		d := p.cur
-		p.descMu.Unlock() // preserve snapshot ordering: no descriptor -> writer edge
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {
-			return 0, nil
-		}
-		return float64(w.head-floor) / float64(d.WALSize), nil
+		return s.walPressureRLocked(), nil
 	}
+}
+
+// walPressureRLocked is the V3 WAL fill fraction; s.mu is read-locked. A
+// missing binding or an inconsistent snapshot reads 0 (append still refuses it).
+func (s *WALStore) walPressureRLocked() float64 {
+	v := s.v3
+	w := v.w
+	if w == nil {
+		return 0
+	}
+	p := v.pub
+	p.descMu.Lock()
+	floor, valid := p.reuseFloorLocked()
+	d := p.cur
+	p.descMu.Unlock() // preserve snapshot ordering: no descriptor -> writer edge
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {
+		return 0
+	}
+	return float64(w.head-floor) / float64(d.WALSize)
 }
