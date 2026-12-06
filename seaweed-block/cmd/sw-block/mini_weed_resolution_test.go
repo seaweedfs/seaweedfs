@@ -79,3 +79,23 @@ func TestMiniWeedSymlinkParentKeepsSelectedExecutable(t *testing.T) {
 		check(t, weed)
 	})
 }
+
+func TestMiniRefusesWeedFoundThroughDotInPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix PATH lookup")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "weed"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", ".")
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	code, err := mini(context.Background(), c, io.Discard, io.Discard)
+	if code == 0 || err == nil || !strings.Contains(err.Error(), "current directory") {
+		t.Fatalf("weed found only through . in PATH: code %d err %v; want a refusal", code, err)
+	}
+	if _, err := os.Stat(c.Dir); !os.IsNotExist(err) {
+		t.Fatalf("refused start created %s: %v", c.Dir, err)
+	}
+}

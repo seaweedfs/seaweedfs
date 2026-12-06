@@ -477,7 +477,10 @@ func runMini(args []string, stdout, stderr io.Writer) int {
 func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, error) {
 	weed := cfg.Weed
 	if weed == "" {
-		weed, _ = exec.LookPath("weed")
+		var err error
+		if weed, err = exec.LookPath("weed"); errors.Is(err, exec.ErrDot) {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("weed on PATH is in the current directory (%v); pass --weed ./%s to use it", err, weed)
+		}
 	} else if st, err := os.Stat(weed); err != nil || st.IsDir() {
 		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
 	}
