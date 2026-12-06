@@ -544,7 +544,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	}
 	defer s.lifecycleMu.RUnlock()
 
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return 0, err
 	}
 	fastLocked, err := s.lockFastWALAppend(ctx, deadline, 1)
@@ -583,7 +583,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 		s.mu.Unlock()
 		return 0, err
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		s.mu.Unlock()
 		return 0, err
 	}
@@ -592,7 +592,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	appendStart := time.Now()
 	var walRelOff uint64
 
-	walRelOff, err = s.appendWriteV3(lba, data, lsn, func() error { return s.writeBudgetError(ctx, deadline) })
+	walRelOff, err = s.appendWriteV3(lba, data, lsn, func() error { return s.writeBudgetError(ctx, deadline, nil) })
 
 	s.instr.appendLatency.Observe(time.Since(appendStart))
 	// A failed pwrite may still leave complete records or padding in the file.
@@ -653,7 +653,7 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	}
 	defer s.lifecycleMu.RUnlock()
 
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return nil, err
 	}
 	fastLocked, err := s.lockFastWALAppend(ctx, deadline, len(blocks))
@@ -690,14 +690,14 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		s.mu.Unlock()
 		return nil, err
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
 	firstLSN := s.nextLSN
 	{
 
-		lsns, err := s.writeBatchV3Locked(startLBA, blocks, firstLSN, func() error { return s.writeBudgetError(ctx, deadline) })
+		lsns, err := s.writeBatchV3Locked(startLBA, blocks, firstLSN, func() error { return s.writeBudgetError(ctx, deadline, nil) })
 		s.mu.Unlock()
 		return lsns, err
 	}

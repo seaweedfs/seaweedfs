@@ -31,13 +31,9 @@ func (s *WALStore) writeAdmissionDeadline(ctx context.Context) time.Time {
 	return time.Time{} // preserve legacy admission policy
 }
 
-func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time) error {
-	return s.writeBudgetErrorFreed(ctx, deadline, nil)
-}
-
-// writeBudgetErrorFreed is writeBudgetError with the hold's last look at the
-// freed space (walWriteHold.check).
-func (s *WALStore) writeBudgetErrorFreed(ctx context.Context, deadline time.Time, freed func() bool) error {
+// freed is the hold's look at the freed space at its stall boundary
+// (walWriteHold.check); nil when the caller has no WAL sample of its own.
+func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time, freed func() bool) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
@@ -66,7 +62,7 @@ func (s *WALStore) acquireWriteLock(ctx context.Context, deadline time.Time, try
 		lock()
 		return nil
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return err
 	}
 	if try() {
@@ -75,7 +71,7 @@ func (s *WALStore) acquireWriteLock(ctx context.Context, deadline time.Time, try
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		if err := s.writeBudgetError(ctx, deadline); err != nil {
+		if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 			return err
 		}
 		if try() {
@@ -83,7 +79,7 @@ func (s *WALStore) acquireWriteLock(ctx context.Context, deadline time.Time, try
 		}
 		select {
 		case <-ctx.Done():
-			return s.writeBudgetError(ctx, deadline)
+			return s.writeBudgetError(ctx, deadline, nil)
 		case <-tick.C:
 		}
 	}
@@ -104,7 +100,7 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 		// The space is read before the budget answers: a stall is not answered
 		// while the WAL is already below the hard mark (walWriteHold.check).
 		freed := func() bool { return s.admission != nil && s.walPressureRLocked() < s.admission.hardMark }
-		if err := s.writeBudgetErrorFreed(ctx, deadline, freed); err != nil {
+		if err := s.writeBudgetError(ctx, deadline, freed); err != nil {
 			return 0, err
 		}
 		if s.closed {
