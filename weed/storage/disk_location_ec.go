@@ -667,12 +667,13 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 
 	// On-disk .dat size, or -1 when absent (an empty <= superblock .dat is a
 	// stub). A transient stat error keeps the shards rather than deleting.
-	var expectedShardSize int64 = -1
+	var datSize, expectedShardSize int64 = -1, -1
 	datExists := false
 	if datFileInfo, err := os.Stat(datFileName); err == nil {
 		if datFileInfo.Size() > int64(super_block.SuperBlockSize) {
 			datExists = true
-			expectedShardSize = calculateExpectedShardSize(datFileInfo.Size(), dataShards)
+			datSize = datFileInfo.Size()
+			expectedShardSize = calculateExpectedShardSize(datSize, dataShards)
 		}
 	} else if !os.IsNotExist(err) {
 		glog.Warningf("EC volume %d: cannot stat .dat %s (%v); keeping EC shards", vid, datFileName, err)
@@ -712,6 +713,17 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	if shardCount == 0 {
 		return false
 	}
+	// Shards that are exactly the full encode of the source size the .vif
+	// records were made from that source. A .dat of any other size is not it
+	// (e.g. a replica that kept taking writes), so its size says nothing about
+	// these shards: keep them, and leave the .dat unloaded so it cannot
+	// collide with the EC volume.
+	if recorded := l.ecRecordedDatFileSize(collection, vid); recorded > 0 && datSize != recorded &&
+		actualShardSize == calculateExpectedShardSize(recorded, dataShards) {
+		glog.Warningf("EC volume %d: .dat is %d bytes but the .vif records an encode source of %d bytes; keeping the EC shards and leaving the .dat in place untouched",
+			vid, datSize, recorded)
+		return true
+	}
 	if expectedShardSize > 0 && actualShardSize > 0 && actualShardSize < expectedShardSize {
 		glog.Warningf("EC volume %d: %d shards of %d bytes are smaller than the .dat's full encode (%d bytes); reclaiming the complete .dat",
 			vid, shardCount, actualShardSize, expectedShardSize)
@@ -749,6 +761,21 @@ func (l *DiskLocation) ecDataShardsFromVif(collection string, vid needle.VolumeI
 		}
 	}
 	return erasure_coding.DataShardsCount
+}
+
+// ecRecordedDatFileSize returns the encode-source .dat size recorded in the
+// volume's .vif in the data dir or the idx dir, or 0 when none records it.
+func (l *DiskLocation) ecRecordedDatFileSize(collection string, vid needle.VolumeId) int64 {
+	for _, dir := range [2]string{l.Directory, l.IdxDirectory} {
+		vifName := erasure_coding.EcShardFileName(collection, dir, int(vid)) + ".vif"
+		if vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(vifName); found && vi.DatFileSize > 0 {
+			return vi.DatFileSize
+		}
+		if l.IdxDirectory == l.Directory {
+			break
+		}
+	}
+	return 0
 }
 
 // ecDataShardsFromVifDir returns the .vif EcShardConfig data-shard count for

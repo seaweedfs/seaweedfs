@@ -5,8 +5,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 )
 
 func writeSizedFile(t *testing.T, path string, size int64) {
@@ -99,5 +102,144 @@ func TestValidateEcVolume_TransientStatErrorKeeps(t *testing.T) {
 	// must keep (return true), never delete on a transient error.
 	if !l.validateEcVolume("", 73) {
 		t.Fatal("validateEcVolume returned delete on a transient stat error; must keep on ambiguity")
+	}
+}
+
+func writeEcVif(t *testing.T, base string, datFileSize int64) {
+	t.Helper()
+	vi := &volume_server_pb.VolumeInfo{
+		Version:     uint32(needle.GetCurrentVersion()),
+		DatFileSize: datFileSize,
+		EcShardConfig: &volume_server_pb.EcShardConfig{
+			DataShards:   uint32(erasure_coding.DataShardsCount),
+			ParityShards: uint32(erasure_coding.ParityShardsCount),
+		},
+	}
+	if err := volume_info.SaveVolumeInfo(base+".vif", vi); err != nil {
+		t.Fatalf("save .vif: %v", err)
+	}
+}
+
+// A .dat larger than the source the .vif records sits beside a full-size
+// shard of that encode: it is not the shards' source, so the shards stay, the
+// .dat is not loaded, and nothing on disk is touched.
+func TestLoadExistingVolume_ForeignDatBesideEcShardsKeepsBoth(t *testing.T) {
+	store := newTestStore(t, 1)
+	l := store.Locations[0]
+	const vid = needle.VolumeId(74)
+	mountTestVolume(t, l, vid, "")
+	l.UnloadVolume(vid)
+	base := erasure_coding.EcShardFileName("", l.Directory, int(vid))
+
+	sourceSize := int64(30 * 1024 * 1024)
+	writeEcVif(t, base, sourceSize)
+	shardSize := calculateExpectedShardSize(sourceSize, erasure_coding.DataShardsCount)
+	writeSizedFile(t, base+erasure_coding.ToExt(9), shardSize)
+	writeSizedFile(t, base+".ecx", 20)
+	writeSizedFile(t, base+".ecj", 0)
+	// Grown past the source by later writes: its full encode would be larger
+	// than the shard, which used to read as an interrupted local encode.
+	foreignSize := sourceSize + 10*1024*1024
+	if calculateExpectedShardSize(foreignSize, erasure_coding.DataShardsCount) <= shardSize {
+		t.Fatal("test setup: the foreign .dat must encode to larger shards")
+	}
+	if err := os.Truncate(base+".dat", foreignSize); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]int64{}
+	for _, ext := range []string{".dat", ".idx", ".vif", ".ecx", ".ecj", erasure_coding.ToExt(9)} {
+		fi, err := os.Stat(base + ext)
+		if err != nil {
+			t.Fatalf("stat %s: %v", ext, err)
+		}
+		want[ext] = fi.Size()
+	}
+	vifBefore, err := os.ReadFile(base + ".vif")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !l.validateEcVolume("", vid) {
+		t.Fatal("validateEcVolume would delete shards whose .vif names a different source size than the .dat beside them")
+	}
+	l.loadExistingVolume(filepath.Base(base)+".idx", NeedleMapInMemory, true, 0, 0, false)
+	if _, found := l.FindVolume(vid); found {
+		t.Fatal("a .dat that is not the encode source was loaded beside its EC shards")
+	}
+	for ext, size := range want {
+		fi, err := os.Stat(base + ext)
+		if err != nil {
+			t.Fatalf("%s is gone: %v", ext, err)
+		}
+		if fi.Size() != size {
+			t.Fatalf("%s size changed: %d -> %d", ext, size, fi.Size())
+		}
+	}
+	if vifAfter, _ := os.ReadFile(base + ".vif"); string(vifAfter) != string(vifBefore) {
+		t.Fatal(".vif was rewritten")
+	}
+}
+
+// The .dat matches the recorded source size and the shards are short of its
+// full encode: an interrupted local encode, still reclaimed.
+func TestValidateEcVolume_InterruptedEncodeWithRecordedSizeReclaims(t *testing.T) {
+	l := newTestDiskLocation(t.TempDir())
+	base := erasure_coding.EcShardFileName("", l.Directory, 75)
+
+	datSize := int64(30 * 1024 * 1024)
+	writeSizedFile(t, base+".dat", datSize)
+	writeEcVif(t, base, datSize)
+	partialShardSize := calculateExpectedShardSize(datSize, erasure_coding.DataShardsCount) / 3
+	for i := 0; i < erasure_coding.TotalShardsCount; i++ {
+		writeSizedFile(t, base+erasure_coding.ToExt(i), partialShardSize)
+	}
+
+	if l.validateEcVolume("", 75) {
+		t.Fatal("validateEcVolume kept partial shards beside the recorded source .dat")
+	}
+}
+
+// The .vif is written after the shards, so an interrupted re-encode of a
+// volume that was once EC-decoded still has the old encode's .vif. Shards that
+// are not that encode's full size are not described by it: reclaim as before.
+func TestValidateEcVolume_InterruptedReEncodeWithStaleVifReclaims(t *testing.T) {
+	l := newTestDiskLocation(t.TempDir())
+	base := erasure_coding.EcShardFileName("", l.Directory, 76)
+
+	oldSourceSize := int64(20 * 1024 * 1024)
+	datSize := int64(60 * 1024 * 1024)
+	writeSizedFile(t, base+".dat", datSize)
+	writeEcVif(t, base, oldSourceSize)
+	partialShardSize := calculateExpectedShardSize(datSize, erasure_coding.DataShardsCount) / 2
+	if partialShardSize == calculateExpectedShardSize(oldSourceSize, erasure_coding.DataShardsCount) {
+		t.Fatal("test setup: partial shards must not match the stale encode's size")
+	}
+	for i := 0; i < erasure_coding.TotalShardsCount; i++ {
+		writeSizedFile(t, base+erasure_coding.ToExt(i), partialShardSize)
+	}
+
+	if l.validateEcVolume("", 76) {
+		t.Fatal("validateEcVolume kept partial shards of an interrupted re-encode because of a stale .vif")
+	}
+}
+
+// A .vif without a recorded source size keeps the old size check against the
+// .dat, in both directions.
+func TestValidateEcVolume_NoRecordedSizeKeepsOldRule(t *testing.T) {
+	l := newTestDiskLocation(t.TempDir())
+	base := erasure_coding.EcShardFileName("", l.Directory, 77)
+
+	shardSize := calculateExpectedShardSize(30*1024*1024, erasure_coding.DataShardsCount)
+	writeEcVif(t, base, 0)
+	writeSizedFile(t, base+erasure_coding.ToExt(0), shardSize)
+
+	writeSizedFile(t, base+".dat", 40*1024*1024)
+	if l.validateEcVolume("", 77) {
+		t.Fatal("without a recorded size, shards smaller than the .dat's full encode should be reclaimable")
+	}
+	writeSizedFile(t, base+".dat", 30*1024*1024)
+	if !l.validateEcVolume("", 77) {
+		t.Fatal("without a recorded size, shards matching the .dat's full encode must be kept")
 	}
 }
