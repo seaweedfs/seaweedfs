@@ -193,7 +193,9 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 	}
 	defer resp.Body.Close()
 	responseFailure := func(cause error) int {
-		if resp.StatusCode >= http.StatusBadRequest {
+		// A409 can be a retryable HEAD race/reconciliation or a terminal
+		// refusal. Without its typed body, status alone cannot settle it.
+		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode != http.StatusConflict {
 			cause = answer.HTTPStatusFailure(resp.StatusCode, cause)
 		} else {
 			cause = answer.Rekind(answer.Record(answer.PossiblyAdmitted, cause), answer.Connection)
