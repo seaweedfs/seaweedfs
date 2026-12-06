@@ -917,6 +917,14 @@ In every v1.1.x:
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
+- **Checkpoints during a SeaweedFS rack or data center outage.** While a SeaweedFS data center or rack is down and
+  the replica placement cannot be satisfied (SeaweedFS releases up to 4.56), guest I/O continues, but checkpoints,
+  snapshots, restores and plain detach cannot complete. A cut or a plain detach answers cut_stalled (retryable)
+  after its progress window. A plain detach that stalls keeps that volume's guest I/O stopped until it settles; the
+  volume host completes it once SeaweedFS recovers, and repeating the same plain detach then finishes it. A snapshot
+  reports no_progress and resumes with the same --request-id. A restore answers outcome_unknown and leaves a pending
+  target to resume or abort. Nothing partial is published. Avoid starting a plain detach or a restore while such an
+  outage lasts.
 - **Fewer copies during a SeaweedFS topology outage.** While a data center, rack or server is down, SeaweedFS can
   grow a volume with fewer copies than `--chunk-replication` asks for (at least 2), so checkpoints taken then hold
   fewer copies until `volume.fix.replication -apply` runs: after `lock` in `weed shell`, or from the default admin
