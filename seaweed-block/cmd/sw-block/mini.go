@@ -309,7 +309,11 @@ type miniRun struct {
 
 // start prints the command, then starts it with its output in <dir>/<name>.log.
 func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
-	fmt.Fprintf(r.out, "+ %s %s\n", bin, strings.Join(args, " "))
+	words := []string{shQuote(bin)}
+	for _, a := range args {
+		words = append(words, shQuote(a))
+	}
+	fmt.Fprintf(r.out, "+ %s\n", strings.Join(words, " "))
 	lf, err := os.Create(filepath.Join(r.cfg.Dir, name+".log"))
 	if err != nil {
 		return nil, err

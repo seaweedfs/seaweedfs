@@ -143,3 +143,19 @@ func TestMiniReuseAcceptsSameWeedFromAnotherDirectory(t *testing.T) {
 		t.Fatalf("a different executable: err %v; want a refusal", err)
 	}
 }
+
+func TestMiniStartTraceQuotesPathsWithSpaces(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "my tools")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := &syncBuf{}
+	r := &miniRun{cfg: miniConfig{Dir: dir}, out: out}
+	if _, err := r.start("weed", filepath.Join(dir, "absent"), []string{"mini", "-dir=" + dir}); err == nil {
+		t.Fatal("an absent executable started")
+	}
+	want := "+ " + shQuote(filepath.Join(dir, "absent")) + " mini " + shQuote("-dir="+dir) + "\n"
+	if got := out.String(); got != want || !strings.Contains(got, "'") {
+		t.Fatalf("start trace %q; want %q", got, want)
+	}
+}
