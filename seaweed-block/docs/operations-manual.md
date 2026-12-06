@@ -262,7 +262,9 @@ follow the state-storage and low-write-load guidance in section 1 before restart
 blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
 or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
 record and error, ending with `exiting so the supervisor restarts from durable state`,
-and exits with status 1. Termination is armed before logging and occurs within one second even if the log writer or its lock is blocked; a blocked sink may lose that diagnostic. It does not remain alive with a failed store. The shipped
+and exits with status 74 (durability unknown). The best-effort log reason
+`lifecycle_persist_failed` identifies a lifecycle fault; status 74 alone does not,
+because authority-store faults use the same status. Termination is armed before logging and occurs within one second even if the log writer or its lock is blocked; a blocked sink may lose that diagnostic. It does not remain alive with a failed store. The shipped
 `sw-blockmaster.service` has `Restart=on-failure` and `RestartSec=5s`; restart reloads
 complete records through the recovery barriers before serving again.
 
