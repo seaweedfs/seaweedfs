@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="330" viewBox="0 0 780 330" role="img" aria-labelledby="t d" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">Replicated network block (preview)</title>
+<desc id="d">The guest writes over NVMe/TCP or iSCSI to the primary blockvolume on its host. The primary sends every write to replica blockvolumes on other hosts; with sync-quorum or sync-all, fsync completes once a quorum or every replica has it. Each replica keeps a local store. blockmaster issues epochs, decides failover and names the new primary. No SeaweedFS is involved and there are no snapshots, restore or moves in this mode yet.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2a78d6"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#52514e"/></marker></defs>
+<rect width="780" height="330" fill="#fcfcfb"/>
+<text x="16" y="26" font-size="15" font-weight="600" text-anchor="start" fill="#0b0b0b">Replicated network block (preview)</text>
+<text x="16" y="44" font-size="12" font-weight="400" text-anchor="start" fill="#52514e">Every write reaches the replicas; fsync waits for a quorum or for all (sync-quorum, sync-all).</text>
+<rect x="16" y="62" width="400" height="140" rx="10" fill="#f3f2ef" stroke="#b9b8b3" stroke-dasharray="4 3"/>
+<text x="28" y="82" font-size="12" font-weight="600" text-anchor="start" fill="#52514e">Host A</text>
+<rect x="36" y="96" width="130" height="70" rx="8" fill="#ffffff" stroke="#b9b8b3" stroke-width="1.5"/>
+<text x="101.0" y="118" font-size="13" font-weight="600" text-anchor="middle" fill="#0b0b0b">Guest</text>
+<text x="101.0" y="136" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">VM or container</text>
+<rect x="236" y="96" width="160" height="70" rx="8" fill="#e8f0fb" stroke="#2a78d6" stroke-width="1.5"/>
+<text x="316.0" y="118" font-size="13" font-weight="600" text-anchor="middle" fill="#0b0b0b">blockvolume</text>
+<text x="316.0" y="136" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">primary</text>
+<text x="316.0" y="151" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">local store</text>
+<line x1="166" y1="131" x2="236" y2="131" stroke="#2a78d6" stroke-width="1.6" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="201.0" y="124" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">NVMe/TCP</text>
+<text x="201" y="148" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">or iSCSI</text>
+<rect x="520" y="62" width="240" height="110" rx="10" fill="#f3f2ef" stroke="#b9b8b3" stroke-dasharray="4 3"/>
+<text x="532" y="82" font-size="12" font-weight="600" text-anchor="start" fill="#52514e">Host B</text>
+<rect x="540" y="92" width="200" height="62" rx="8" fill="#ffffff" stroke="#b9b8b3" stroke-width="1.5"/>
+<text x="640.0" y="114" font-size="13" font-weight="600" text-anchor="middle" fill="#0b0b0b">blockvolume</text>
+<text x="640.0" y="132" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">replica, local store</text>
+<rect x="520" y="186" width="240" height="110" rx="10" fill="#f3f2ef" stroke="#b9b8b3" stroke-dasharray="4 3"/>
+<text x="532" y="206" font-size="12" font-weight="600" text-anchor="start" fill="#52514e">Host C</text>
+<rect x="540" y="216" width="200" height="62" rx="8" fill="#ffffff" stroke="#b9b8b3" stroke-width="1.5"/>
+<text x="640.0" y="238" font-size="13" font-weight="600" text-anchor="middle" fill="#0b0b0b">blockvolume</text>
+<text x="640.0" y="256" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">replica, local store</text>
+<line x1="396" y1="120" x2="540" y2="123" stroke="#2a78d6" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="468.0" y="112" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">every write</text>
+<line x1="396" y1="150" x2="540" y2="245" stroke="#2a78d6" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="36" y="226" width="360" height="70" rx="8" fill="#ffffff" stroke="#b9b8b3" stroke-width="1.5"/>
+<text x="216.0" y="248" font-size="13" font-weight="600" text-anchor="middle" fill="#0b0b0b">blockmaster</text>
+<text x="216.0" y="266" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">epochs, failover: names the new primary</text>
+<text x="216.0" y="281" font-size="11" font-weight="400" text-anchor="middle" fill="#52514e">state on local files</text>
+<line x1="316" y1="226" x2="316" y2="166" stroke="#52514e" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#m)" marker-start="url(#m)"/>
+<text x="330" y="200" font-size="11" font-weight="400" text-anchor="start" fill="#52514e">epochs</text>
+</svg>

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="330" viewBox="0 0 780 330" role="img" aria-labelledby="t d" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">Checkpointed local block (supported)</title>
+<desc id="d">The guest writes over NVMe/TCP or iSCSI to blockvolume on the same host, which completes write and fsync on its local write-ahead log and extent. In the background, checkpoints send the changed 4 MiB chunks to SeaweedFS (master, filer and volume servers), which also holds the HEAD records. blockmaster issues epochs and leases to blockvolume. Snapshots, restore and planned moves use the chunks in SeaweedFS.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3987e5"/></marker><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c3c2b7"/></marker></defs>
+<rect width="780" height="330" fill="#1a1a19"/>
+<text x="16" y="26" font-size="15" font-weight="600" text-anchor="start" fill="#f0efec">Checkpointed local block (supported)</text>
+<text x="16" y="44" font-size="12" font-weight="400" text-anchor="start" fill="#c3c2b7">Writes and fsync complete on the host; changed chunks go to SeaweedFS in the background.</text>
+<rect x="16" y="62" width="400" height="250" rx="10" fill="#20201f" stroke="#5a5955" stroke-dasharray="4 3"/>
+<text x="28" y="82" font-size="12" font-weight="600" text-anchor="start" fill="#c3c2b7">Host</text>
+<rect x="36" y="96" width="130" height="70" rx="8" fill="#242423" stroke="#5a5955" stroke-width="1.5"/>
+<text x="101.0" y="118" font-size="13" font-weight="600" text-anchor="middle" fill="#f0efec">Guest</text>
+<text x="101.0" y="136" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">VM, sandbox or</text>
+<text x="101.0" y="151" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">container</text>
+<rect x="236" y="96" width="160" height="70" rx="8" fill="#1f2a3a" stroke="#3987e5" stroke-width="1.5"/>
+<text x="316.0" y="118" font-size="13" font-weight="600" text-anchor="middle" fill="#f0efec">blockvolume</text>
+<text x="316.0" y="136" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">local WAL + extent</text>
+<line x1="166" y1="131" x2="236" y2="131" stroke="#3987e5" stroke-width="1.6" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="201.0" y="124" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">NVMe/TCP</text>
+<text x="201" y="148" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">or iSCSI</text>
+<text x="316" y="190" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">write and fsync</text>
+<text x="316" y="204" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">complete here</text>
+<rect x="236" y="226" width="160" height="62" rx="8" fill="#242423" stroke="#5a5955" stroke-width="1.5"/>
+<text x="316.0" y="248" font-size="13" font-weight="600" text-anchor="middle" fill="#f0efec">sw-block</text>
+<text x="316.0" y="266" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">operator CLI</text>
+<rect x="520" y="72" width="230" height="92" rx="8" fill="#242423" stroke="#5a5955" stroke-width="1.5"/>
+<text x="635.0" y="94" font-size="13" font-weight="600" text-anchor="middle" fill="#f0efec">SeaweedFS</text>
+<text x="635.0" y="112" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">weed master, filer, volume</text>
+<text x="635.0" y="127" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">chunks and HEAD records</text>
+<text x="635.0" y="142" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">snapshots share chunks</text>
+<rect x="520" y="210" width="230" height="80" rx="8" fill="#242423" stroke="#5a5955" stroke-width="1.5"/>
+<text x="635.0" y="232" font-size="13" font-weight="600" text-anchor="middle" fill="#f0efec">blockmaster</text>
+<text x="635.0" y="250" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">epochs, leases, placement</text>
+<text x="635.0" y="265" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">state on local files</text>
+<line x1="396" y1="118" x2="520" y2="108" stroke="#3987e5" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="458.0" y="101" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">changed 4 MiB chunks</text>
+<text x="458" y="132" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">in the background</text>
+<line x1="396" y1="150" x2="520" y2="238" stroke="#c3c2b7" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#m)" marker-start="url(#m)"/>
+<text x="448" y="214" font-size="11" font-weight="400" text-anchor="end" fill="#c3c2b7">heartbeat, lease</text>
+<line x1="396" y1="262" x2="520" y2="262" stroke="#c3c2b7" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#m)"/>
+<text x="458.0" y="255" font-size="11" font-weight="400" text-anchor="middle" fill="#c3c2b7">control API</text>
+</svg>
