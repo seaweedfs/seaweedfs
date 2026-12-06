@@ -158,6 +158,11 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		deleteOrphanedNeedles(c.env, path, uploaded, true)
 		return false, true
 	}
+	if errors.Is(err, filer_pb.ErrReadOnly) {
+		fmt.Fprintf(c.writer, "skip restoring %s: path is read-only\n", path)
+		deleteOrphanedNeedles(c.env, path, uploaded, true)
+		return false, true
+	}
 	if err != nil {
 		// the update may still have landed, so the new needles stay
 		fmt.Fprintf(c.writer, "restore %s failed: %v\n", path, err)

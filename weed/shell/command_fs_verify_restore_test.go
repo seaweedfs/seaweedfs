@@ -29,9 +29,13 @@ type restoreTestFiler struct {
 	stubFilerServer
 	updates            []*filer_pb.CreateEntryRequest
 	changeBeforeUpdate bool
+	readOnly           bool
 }
 
 func (s *restoreTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if s.readOnly {
+		return &filer_pb.CreateEntryResponse{Error: "read only", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+	}
 	path := string(util.NewFullPath(req.Directory, req.Entry.Name))
 	current := s.entries[path]
 	if s.changeBeforeUpdate {
@@ -187,6 +191,22 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 			t.Fatalf("restored=%v restorable=%v updates=%d, want only restorable", restored, isRestorable, len(filer.updates))
 		}
 		if !strings.Contains(output.String(), "skip restoring /buckets/b/file: entry changed since verification") {
+			t.Errorf("output:\n%s", output)
+		}
+	})
+
+	t.Run("path turns read-only before the update", func(t *testing.T) {
+		filer := &restoreTestFiler{
+			stubFilerServer: stubFilerServer{entries: map[string]*filer_pb.Entry{string(path): newEntry()}},
+			readOnly:        true,
+		}
+		c, output, _ := newRestoreTestCommand(t, filer, dir)
+
+		restored, isRestorable := c.restoreEntry(path, attr, chunks, missing)
+		if restored || !isRestorable || len(filer.updates) != 0 {
+			t.Fatalf("restored=%v restorable=%v updates=%d, want only restorable", restored, isRestorable, len(filer.updates))
+		}
+		if !strings.Contains(output.String(), "skip restoring /buckets/b/file: path is read-only") {
 			t.Errorf("output:\n%s", output)
 		}
 	})
