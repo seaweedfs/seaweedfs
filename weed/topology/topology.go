@@ -139,8 +139,9 @@ type Topology struct {
 	growthFreezeApplyLock sync.Mutex
 
 	// quarantinedVolumeIds are (node, vid) pairs force-read-only because the
-	// vid collided across layouts. Kept separate from the reported flag so
-	// later heartbeats from the same server cannot quietly undo it.
+	// vid collided across layouts or with EC shards of the same id. Kept
+	// separate from the reported flag so later heartbeats from the same
+	// server cannot quietly undo it.
 	quarantinedVolumeIds sync.Map
 	// quarantineLock serializes each quarantine record update with the layout
 	// mark it justifies: a release pass and a heartbeat read-only flag update
@@ -304,8 +305,15 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	t.quarantineLock.Lock()
 	v, ok := t.quarantinedVolumeIds.Load(q)
 	if !ok {
-		t.quarantineLock.Unlock()
-		return vi
+		if _, held := t.ecShardsHeld(vi.Id); !held {
+			t.quarantineLock.Unlock()
+			return vi
+		}
+		// Recorded before the copy registers, so it never reaches the
+		// writable list; the duplicate check its registration starts
+		// reports it.
+		v = quarantinedVolumeState{}
+		t.quarantinedVolumeIds.Store(q, v)
 	}
 	if t.takeQuarantineRetryLocked(q) {
 		// A failed writable push re-armed this record; hand the release pass
@@ -1091,12 +1099,26 @@ func (t *Topology) flagDuplicateVolumeIdAsync(v storage.VolumeInfo, dn *DataNode
 	}()
 }
 
+// flagRegularCopiesAsync runs the duplicate check for every regular copy of
+// vid, for a conflicting holder that registers outside the volume layouts.
+func (t *Topology) flagRegularCopiesAsync(vid needle.VolumeId) {
+	for _, item := range t.collectionMap.Items() {
+		for _, vl := range item.(*Collection).GetAllVolumeLayouts() {
+			for _, n := range vl.Lookup(vid) {
+				if vi, err := n.GetVolumesById(vid); err == nil {
+					t.flagDuplicateVolumeIdAsync(vi, n)
+				}
+			}
+		}
+	}
+}
+
 // flagDuplicateVolumeId reports and quarantines v.Id when another data node
-// already serves it under a different layout key. It runs after registration
-// so a legitimate same-node move (disk type or collection change) settles
-// first and does not trip it. Every copy across the conflicting layouts is
-// quarantined: either could be the impostor, and arrival order must not
-// decide which copy stays writable.
+// already serves it under a different layout key or as EC shards. It runs
+// after registration so a legitimate same-node move (disk type or collection
+// change) settles first and does not trip it. Every regular copy across the
+// conflicting layouts is quarantined: either could be the impostor, and
+// arrival order must not decide which copy stays writable.
 func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	// Every pass ends with a release: a conflict could resolve between the
 	// scan below and the marks, and a check finding no hits is also the retry
@@ -1114,12 +1136,20 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	if own == nil || !own.HasDataNode(v.Id, dn) {
 		return
 	}
-	stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
-	var otherKeys []string
-	for _, h := range hits {
-		otherKeys = append(otherKeys, h.layoutKey())
+	ownKey := volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType))
+	if len(hits) == 1 && hits[0].vl == nil {
+		// Not an id reuse: an encode keeps its read-only source beside the
+		// new shards until it deletes it, and a decode keeps its new volume
+		// beside the shards until it deletes them.
+		glog.Warningf("volume id %d: %s reports a regular copy under %s beside its %s; marking the regular copies read-only", v.Id, dn.Id(), ownKey, hits[0].layoutKey())
+	} else {
+		stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
+		var otherKeys []string
+		for _, h := range hits {
+			otherKeys = append(otherKeys, h.layoutKey())
+		}
+		glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), ownKey, strings.Join(otherKeys, ", "))
 	}
-	glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), strings.Join(otherKeys, ", "))
 	quarantine := func(n *DataNode, vl *VolumeLayout) {
 		q := quarantinedVolume{n.Id(), v.Id}
 		reported := false
@@ -1249,7 +1279,8 @@ func (t *Topology) findQuarantinedVolume(dnId NodeId, vid needle.VolumeId) (*Dat
 }
 
 // duplicateHit is one layout that holds v.Id on data nodes other than the
-// reporter's.
+// reporter's, or, with no layout, the EC shards of v.Id. Shard holders are
+// not regular volumes, so that hit names no nodes to mark.
 type duplicateHit struct {
 	collection string
 	vl         *VolumeLayout
@@ -1257,6 +1288,9 @@ type duplicateHit struct {
 }
 
 func (h duplicateHit) layoutKey() string {
+	if h.vl == nil {
+		return fmt.Sprintf("ec shards collection=%q", h.collection)
+	}
 	return volumeLayoutKey(h.collection, h.vl.rp, h.vl.ttl, h.vl.diskType)
 }
 
@@ -1270,7 +1304,9 @@ func ttlEqual(a, b *needle.TTL) bool {
 
 // findDuplicateVolumeLayouts reports every layout that already holds v.Id on
 // data nodes other than dn. Volume ids are global, so the same id held by two
-// nodes under two layouts means the allocator reused an id.
+// nodes under two layouts means the allocator reused an id. EC shards of v.Id
+// conflict too: a read resolves to whichever holder the lookup prefers, and
+// the shards never see what the regular copy took.
 func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode) []duplicateHit {
 	if v.ReplicaPlacement == nil {
 		return nil
@@ -1297,6 +1333,9 @@ func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode
 				hits = append(hits, duplicateHit{collection: c.Name, vl: vl, nodes: others})
 			}
 		}
+	}
+	if collection, held := t.ecShardsHeld(v.Id); held {
+		hits = append(hits, duplicateHit{collection: collection})
 	}
 	return hits
 }

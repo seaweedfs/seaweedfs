@@ -137,8 +137,6 @@ func (t *Topology) RegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataN
 	t.UpAdjustMaxVolumeId(ecvi.VolumeId)
 
 	t.ecShardMapLock.Lock()
-	defer t.ecShardMapLock.Unlock()
-
 	locations, found := t.ecShardMap[ecvi.VolumeId]
 	if !found {
 		locations = NewEcShardLocations(ecvi.Collection)
@@ -147,15 +145,19 @@ func (t *Topology) RegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataN
 	for _, shardId := range ecvi.ShardsInfo.Ids() {
 		locations.AddShard(shardId, dn)
 	}
+	t.ecShardMapLock.Unlock()
+
+	// a regular copy registered before the shards must not stay writable
+	// beside them
+	t.flagRegularCopiesAsync(ecvi.VolumeId)
 }
 
 func (t *Topology) UnRegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataNode) {
 	glog.Infof("removing ec shard info:%+v", ecvi)
 	t.ecShardMapLock.Lock()
-	defer t.ecShardMapLock.Unlock()
-
 	locations, found := t.ecShardMap[ecvi.VolumeId]
 	if !found {
+		t.ecShardMapLock.Unlock()
 		return
 	}
 	for _, shardId := range ecvi.ShardsInfo.Ids() {
@@ -164,6 +166,34 @@ func (t *Topology) UnRegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *Dat
 		}
 		locations.DeleteShard(shardId, dn)
 	}
+	gone := !locations.hasShards()
+	t.ecShardMapLock.Unlock()
+
+	if gone {
+		// the regular copy a decode left behind is no longer in conflict
+		t.releaseResolvedQuarantine(ecvi.VolumeId)
+	}
+}
+
+func (loc *EcShardLocations) hasShards() bool {
+	for _, nodes := range loc.Locations {
+		if len(nodes) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ecShardsHeld reports whether some node holds a shard of vid, and under which
+// collection. Unregistering the last shard leaves the entry behind, so finding
+// it is not enough.
+func (t *Topology) ecShardsHeld(vid needle.VolumeId) (collection string, held bool) {
+	t.ecShardMapLock.RLock()
+	defer t.ecShardMapLock.RUnlock()
+	if locations, found := t.ecShardMap[vid]; found && locations.hasShards() {
+		return locations.Collection, true
+	}
+	return "", false
 }
 
 func (t *Topology) LookupEcShards(vid needle.VolumeId) (locations *EcShardLocations, found bool) {
@@ -269,8 +299,6 @@ func (t *Topology) ListEcServersByCollection(collection string) (dataNodes []pb.
 
 func (t *Topology) DeleteEcCollection(collection string) {
 	t.ecShardMapLock.Lock()
-	defer t.ecShardMapLock.Unlock()
-
 	var vids []needle.VolumeId
 	for vid, ecVolumeLocation := range t.ecShardMap {
 		if ecVolumeLocation.Collection == collection {
@@ -280,5 +308,10 @@ func (t *Topology) DeleteEcCollection(collection string) {
 
 	for _, vid := range vids {
 		delete(t.ecShardMap, vid)
+	}
+	t.ecShardMapLock.Unlock()
+
+	for _, vid := range vids {
+		t.releaseResolvedQuarantine(vid)
 	}
 }
