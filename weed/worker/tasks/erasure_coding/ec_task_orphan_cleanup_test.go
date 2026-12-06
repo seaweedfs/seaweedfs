@@ -111,6 +111,7 @@ type fakeOrphanServer struct {
 	mu      sync.Mutex
 	files   map[string][]byte
 	copyErr error
+	stall   bool
 	deleted bool
 }
 
@@ -128,6 +129,10 @@ func (f *fakeOrphanServer) VolumeDelete(context.Context, *volume_server_pb.Volum
 func (f *fakeOrphanServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream grpc.ServerStreamingServer[volume_server_pb.CopyFileResponse]) error {
 	if f.copyErr != nil {
 		return f.copyErr
+	}
+	if f.stall {
+		<-stream.Context().Done()
+		return stream.Context().Err()
 	}
 	f.mu.Lock()
 	content, found := f.files[req.GetExt()]
@@ -374,4 +379,50 @@ func TestOrphanSourceSightingResetsWhenCoexistenceEnds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, deleted)
 	require.False(t, replica.wasDeleted(), "a renewed coexistence must wait again")
+}
+
+// A holder that stalls mid-read is given up on after orphanSourceIndexReadTimeout
+// and the .ecx is read from the next holder instead.
+func TestCleanupOrphanReadsEcxPastStalledHolder(t *testing.T) {
+	const volumeID = uint32(959)
+	saved := orphanSourceIndexReadTimeout
+	orphanSourceIndexReadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { orphanSourceIndexReadTimeout = saved })
+
+	ecx := indexBytes(indexEntry{key: 1, size: 100})
+	replica := &fakeOrphanServer{files: map[string][]byte{".idx": ecx}}
+	stalled := &fakeOrphanServer{stall: true}
+	holder := &fakeOrphanServer{files: map[string][]byte{".ecx": ecx}}
+	replicaAddr := startFakeOrphanServer(t, replica)
+	half := func(addr string, bits uint32) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: addr, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+			EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: volumeID, EcIndexBits: bits, EncodeTsNs: 1}},
+		}}}
+	}
+	at := topology.NewActiveTopology(10)
+	require.NoError(t, at.UpdateTopology(&master_pb.TopologyInfo{
+		DataCenterInfos: []*master_pb.DataCenterInfo{{
+			Id: "dc1",
+			RackInfos: []*master_pb.RackInfo{{
+				Id: "rack1",
+				DataNodeInfos: []*master_pb.DataNodeInfo{
+					{Id: replicaAddr, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+						VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: volumeID}},
+					}}},
+					half(startFakeOrphanServer(t, stalled), uint32(1)<<erasure_coding.DataShardsCount-1),
+					half(startFakeOrphanServer(t, holder), (uint32(1)<<erasure_coding.TotalShardsCount-1)&^(uint32(1)<<erasure_coding.DataShardsCount-1)),
+				},
+			}},
+		}},
+	}))
+	clusterInfo := &types.ClusterInfo{
+		ActiveTopology: at,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	backdateOrphanSource(t, volumeID, "", replicaAddr)
+
+	deleted, err := cleanupOrphanSourceReplicas(context.Background(), clusterInfo, &types.VolumeHealthMetrics{VolumeID: volumeID}, erasure_coding.TotalShardsCount)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleted)
+	require.True(t, replica.wasDeleted())
 }

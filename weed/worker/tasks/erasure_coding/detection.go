@@ -40,6 +40,10 @@ const (
 	minOrphanSourceCoexistence = 30 * time.Minute
 )
 
+// orphanSourceIndexReadTimeout bounds each .idx/.ecx read of the orphan
+// cleanup, so a stalled server cannot hold up detection.
+var orphanSourceIndexReadTimeout = 5 * time.Minute
+
 // Detection implements the detection logic for erasure coding tasks.
 // It respects ctx cancellation and can stop early once maxResults is reached.
 func Detection(ctx context.Context, metrics []*types.VolumeHealthMetrics, clusterInfo *types.ClusterInfo, config base.TaskConfig, maxResults int) ([]*types.TaskDetectionResult, bool, error) {
@@ -962,6 +966,8 @@ func (r *ecxReader) read(ctx context.Context) ([]byte, error) {
 
 // readVolumeFile reads a whole volume file over the CopyFile RPC.
 func readVolumeFile(ctx context.Context, client volume_server_pb.VolumeServerClient, volumeID uint32, collection, ext string, isEcVolume bool) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, orphanSourceIndexReadTimeout)
+	defer cancel()
 	stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
 		VolumeId:           volumeID,
 		Collection:         collection,
