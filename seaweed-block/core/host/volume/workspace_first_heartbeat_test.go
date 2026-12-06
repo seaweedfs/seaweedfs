@@ -17,6 +17,8 @@ import (
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // orderServer is a master's two holder-facing services on one listener: it
@@ -260,5 +262,134 @@ func TestAHolderWhoseHeartbeatIsNeverAnsweredFencesRatherThanServes(t *testing.T
 	}
 	if h.ProjectionView().Projection().Healthy {
 		t.Fatal("a holder with no answered heartbeat serves")
+	}
+}
+
+// refusingServer is a master that refuses a holder's first heartbeats (as
+// while its store is slow or failing over: Unavailable) and answers the
+// later ones. A renewal is granted, or refused as moved when moved is set
+// (the assignment moved while the heartbeats were refused).
+type refusingServer struct {
+	control.UnimplementedObservationServiceServer
+	control.UnimplementedWorkspaceServiceServer
+	refuse   int
+	moved    bool
+	mu       sync.Mutex
+	beats    int
+	answered time.Time
+	renewals int
+}
+
+func (s *refusingServer) ReportHeartbeat(context.Context, *control.HeartbeatReport) (*control.HeartbeatAck, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beats++
+	if s.beats <= s.refuse {
+		return nil, status.Error(codes.Unavailable, "master store unavailable")
+	}
+	if s.answered.IsZero() {
+		s.answered = time.Now()
+	}
+	return &control.HeartbeatAck{}, nil
+}
+
+func (s *refusingServer) RenewWorkspaceLease(_ context.Context, id *control.WorkspaceIdentity) (*control.WorkspaceLeaseFact, error) {
+	s.mu.Lock()
+	s.renewals++
+	moved := s.moved
+	s.mu.Unlock()
+	if moved {
+		st, err := status.New(codes.FailedPrecondition, "workspace moved to holder node-b at epoch 4").WithDetails(&control.WorkspaceLeaseRefusal{Kind: control.WorkspaceLeaseRefusal_MOVED})
+		if err != nil {
+			return nil, err
+		}
+		return nil, st.Err()
+	}
+	ttl := 5 * time.Second
+	return &control.WorkspaceLeaseFact{VolumeId: id.VolumeId, ReplicaId: id.ReplicaId, Epoch: id.Epoch, ValidForNs: int64(ttl), ExpiresAtNs: time.Now().Add(ttl).UnixNano()}, nil
+}
+
+func (s *refusingServer) state() (answered time.Time, renewals int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.answered, s.renewals
+}
+
+// refusingRig starts an assigned holder (epoch 3) with a 20 ms heartbeat
+// against s, its first-heartbeat bound shortened to bound, and its lease
+// runtime. Cleanup cancels the runtime and joins it before teardown.
+func refusingRig(t *testing.T, s *refusingServer, bound time.Duration) *Host {
+	t.Helper()
+	previous := firstHeartbeatWait
+	firstHeartbeatWait = bound
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	control.RegisterObservationServiceServer(srv, s)
+	control.RegisterWorkspaceServiceServer(srv, s)
+	go srv.Serve(ln)
+	t.Cleanup(srv.Stop)
+	t.Cleanup(func() { firstHeartbeatWait = previous })
+	h := workspaceRuntimeHostEvery(t, ln.Addr().String(), true, 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	h.Start()
+	go func() {
+		defer close(done)
+		_ = h.RunWorkspaceLease(ctx, func(context.Context, *control.WorkspaceIdentity) (uint64, error) { return 0, nil })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		joinOrFailStop(done, 10*time.Second)
+	})
+	return h
+}
+
+// A holder whose first heartbeats are refused for longer than the bound (the
+// master's store failing over) neither renews nor serves while they are
+// refused, and serves once this process's own heartbeat is answered and a
+// renewal is granted: no restart. (v1.1.2 rc: the guard was installed fenced
+// at the bound, for good.)
+func TestAHolderWhoseFirstHeartbeatsAreRefusedPastTheBoundServesOnceAnswered(t *testing.T) {
+	const bound = 100 * time.Millisecond
+	s := &refusingServer{refuse: 20} // 20 rounds of 20 ms: past the bound
+	h := refusingRig(t, s, bound)
+	for {
+		answered, renewals := s.state()
+		if !answered.IsZero() {
+			break
+		}
+		if renewals > 0 || h.ProjectionView().Projection().Healthy {
+			t.Fatalf("the holder renewed (%d) or served before its first heartbeat was answered", renewals)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	runtimeAwait(t, "serving after the first answered heartbeat and a granted renewal", func() bool {
+		return h.ProjectionView().Projection().Healthy
+	})
+	if _, renewals := s.state(); renewals == 0 {
+		t.Fatal("the holder serves without a granted renewal")
+	}
+	if g := h.view.workspaceGuard.Load(); g == nil || g.FenceCause() != "" {
+		t.Fatalf("the serving holder's guard is missing or fenced: %v", g)
+	}
+}
+
+// Twin: the assignment moves while the first heartbeats are refused. The
+// late answer leads to a renewal, which the master refuses as moved: the
+// holder never serves.
+func TestAHolderWhoseAssignmentMovedWhileItsFirstHeartbeatsWereRefusedNeverServes(t *testing.T) {
+	const bound = 100 * time.Millisecond
+	s := &refusingServer{refuse: 20, moved: true}
+	h := refusingRig(t, s, bound)
+	runtimeAwait(t, "a renewal after the late answer", func() bool { _, n := s.state(); return n > 0 })
+	end := time.Now().Add(time.Second)
+	for time.Now().Before(end) {
+		if h.ProjectionView().Projection().Healthy {
+			t.Fatal("a holder whose assignment moved serves after its late first heartbeat answer")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
