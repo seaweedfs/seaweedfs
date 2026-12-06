@@ -485,3 +485,24 @@ func TestRecordedRevocationFinalRequiresTypedFailedPrecondition(t *testing.T) {
 		t.Fatal("log text became a terminal verdict")
 	}
 }
+
+// The overdue first-heartbeat wait is named only while the master replies: a
+// master that gives no reply at all is unreachable, overdue wait or not.
+func TestTheUnansweredFirstHeartbeatReasonNeedsAReplyingMaster(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	w := newMasterWait(func() time.Time { return now }, func(string, ...any) {})
+	start := now.Add(-40 * time.Second)
+	w.firstHeartbeatOverdue(start)
+	w.call(status.Error(codes.Unavailable, "master down"))
+	if got := w.snapshot(true); got.Reason != "unreachable" {
+		t.Fatalf("a master that gives no reply: reason %q, want unreachable", got.Reason)
+	}
+	w.call(status.Error(codes.Internal, "ingest error"))
+	if got := w.snapshot(true); got.Reason != "first_heartbeat_unanswered" || !got.Since.Equal(start) {
+		t.Fatalf("a replying master that refuses the first heartbeat: %+v, want first_heartbeat_unanswered since %s", got, start)
+	}
+	w.firstHeartbeatOverdue(time.Time{})
+	if got := w.snapshot(true); got.Reason == "first_heartbeat_unanswered" {
+		t.Fatalf("after the answer the reason is still %q", got.Reason)
+	}
+}

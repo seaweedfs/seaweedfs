@@ -287,13 +287,15 @@ func (w *masterWait) snapshot(assigned bool) MasterWait {
 		out = MasterWait{Reason: "credentials", Since: w.creds}
 	case !w.ident.IsZero():
 		out = MasterWait{Reason: "identity refused: " + w.identOf, Since: w.ident}
-	case !w.firstHB.IsZero():
-		out = MasterWait{Reason: "first_heartbeat_unanswered", Since: w.firstHB}
 	case w.contact.IsZero():
 		out = MasterWait{Reason: "unreachable", Since: w.down}
 		if w.down.IsZero() {
 			out.Since = now
 		}
+	case !w.firstHB.IsZero():
+		// The master replies, but has not answered this process's first
+		// heartbeat (a master that gives no reply at all is unreachable).
+		out = MasterWait{Reason: "first_heartbeat_unanswered", Since: w.firstHB}
 	case w.barrier.After(now):
 		out = MasterWait{Reason: "barrier", Since: w.contact, Until: w.barrier}
 	case w.window.IsZero():

@@ -221,7 +221,6 @@ func TestAHolderWhoseHeartbeatIsNeverAnsweredWaitsUnservedWithATypedReason(t *te
 	const bound, tolerance = 300 * time.Millisecond, 500 * time.Millisecond
 	previous, previousHook := firstHeartbeatWait, firstHeartbeatWaitStarted
 	waitStarted := make(chan time.Time, 1)
-	firstHeartbeatWait = bound
 	firstHeartbeatWaitStarted = func(at time.Time) {
 		select {
 		case waitStarted <- at:
@@ -229,13 +228,9 @@ func TestAHolderWhoseHeartbeatIsNeverAnsweredWaitsUnservedWithATypedReason(t *te
 		}
 	}
 	t.Cleanup(func() { firstHeartbeatWait, firstHeartbeatWaitStarted = previous, previousHook })
-	s := newOrderServer() // never released
-	h, _, done := firstHeartbeatRig(t, s)
-	select {
-	case <-s.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the holder's first heartbeat never reached the master")
-	}
+	// The master replies, refusing every heartbeat (an ingest error), until told.
+	s := &refusingServer{refuse: 1 << 30, code: codes.Internal}
+	h, done := refusingRigDone(t, s, bound)
 	var start time.Time
 	select {
 	case start = <-waitStarted:
@@ -268,27 +263,28 @@ func TestAHolderWhoseHeartbeatIsNeverAnsweredWaitsUnservedWithATypedReason(t *te
 		t.Fatalf("a guard was installed before the first heartbeat was answered: %v", g.FenceCause())
 	}
 	if s.renewed() {
-		t.Fatalf("a holder with no answered heartbeat renewed: %v", s.snapshot())
+		t.Fatal("a holder with no answered heartbeat renewed")
 	}
 	if h.ProjectionView().Projection().Healthy {
 		t.Fatal("a holder with no answered heartbeat serves")
 	}
-	close(s.release) // answered late: the guard is installed and renews, without a restart
+	s.answerFromNow() // answered late: the guard is installed and renews, without a restart
 	runtimeAwait(t, "a renewal after the late answer", s.renewed)
 	if overdue() {
 		t.Fatal("the wait reason stays first_heartbeat_unanswered after the answer")
 	}
 }
 
-// refusingServer is a master that refuses a holder's first heartbeats (as
-// while its store is slow or failing over: Unavailable) and answers the
-// later ones. A renewal is granted, or refused as moved when moved is set
+// refusingServer is a master that refuses a holder's first refuse heartbeats
+// with code (default Unavailable: its store slow or failing over; Internal:
+// an ingest error, which is a reply) and answers the later ones. A renewal is granted, or refused as moved when moved is set
 // (the assignment moved while the heartbeats were refused), or refused with
 // renewErr when set.
 type refusingServer struct {
 	control.UnimplementedObservationServiceServer
 	control.UnimplementedWorkspaceServiceServer
 	refuse   int
+	code     codes.Code
 	moved    bool
 	renewErr error
 	mu       sync.Mutex
@@ -302,7 +298,11 @@ func (s *refusingServer) ReportHeartbeat(context.Context, *control.HeartbeatRepo
 	defer s.mu.Unlock()
 	s.beats++
 	if s.beats <= s.refuse {
-		return nil, status.Error(codes.Unavailable, "master store unavailable")
+		code := s.code
+		if code == codes.OK {
+			code = codes.Unavailable
+		}
+		return nil, status.Error(code, "master refuses the heartbeat")
 	}
 	if s.answered.IsZero() {
 		s.answered = time.Now()
@@ -329,6 +329,15 @@ func (s *refusingServer) RenewWorkspaceLease(_ context.Context, id *control.Work
 	return &control.WorkspaceLeaseFact{VolumeId: id.VolumeId, ReplicaId: id.ReplicaId, Epoch: id.Epoch, ValidForNs: int64(ttl), ExpiresAtNs: time.Now().Add(ttl).UnixNano()}, nil
 }
 
+// answerFromNow makes the master answer every later heartbeat.
+func (s *refusingServer) answerFromNow() {
+	s.mu.Lock()
+	s.refuse = s.beats
+	s.mu.Unlock()
+}
+
+func (s *refusingServer) renewed() bool { _, n := s.state(); return n > 0 }
+
 func (s *refusingServer) state() (answered time.Time, renewals int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,6 +348,13 @@ func (s *refusingServer) state() (answered time.Time, renewals int) {
 // against s, its first-heartbeat bound shortened to bound, and its lease
 // runtime. Cleanup cancels the runtime and joins it before teardown.
 func refusingRig(t *testing.T, s *refusingServer, bound time.Duration) *Host {
+	t.Helper()
+	h, _ := refusingRigDone(t, s, bound)
+	return h
+}
+
+// refusingRigDone is refusingRig, also returning the lease runtime's done.
+func refusingRigDone(t *testing.T, s *refusingServer, bound time.Duration) (*Host, <-chan struct{}) {
 	t.Helper()
 	previous := firstHeartbeatWait
 	firstHeartbeatWait = bound
@@ -364,7 +380,7 @@ func refusingRig(t *testing.T, s *refusingServer, bound time.Duration) *Host {
 		cancel()
 		joinOrFailStop(done, 10*time.Second)
 	})
-	return h
+	return h, done
 }
 
 // A holder whose first heartbeats are refused for longer than the bound (the
@@ -419,7 +435,7 @@ func TestAHolderWhoseAssignmentMovedWhileItsFirstHeartbeatsWereRefusedNeverServe
 // busy store, not a final refusal) is reported as such.
 func TestAnAnsweredFirstHeartbeatEndsTheUnansweredWaitReason(t *testing.T) {
 	const bound = 100 * time.Millisecond
-	s := &refusingServer{refuse: 20, renewErr: status.Error(codes.Aborted, "master store busy")}
+	s := &refusingServer{refuse: 20, code: codes.Internal, renewErr: status.Error(codes.Aborted, "master store busy")}
 	h := refusingRig(t, s, bound)
 	runtimeAwait(t, "first_heartbeat_unanswered while the heartbeats are refused past the bound", func() bool {
 		w := h.MasterWaitStatus()
