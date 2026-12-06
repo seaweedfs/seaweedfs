@@ -28,17 +28,23 @@ import (
 
 // --- fakes: the holder's snapshot route and the master's restore ---
 
+type backupWireRequest struct {
+	VolumeID, Name, RequestID string
+	Labels                    map[string]string
+}
+
 // snapHolder is the holder's POST /chunk/snapshot: one snapshot per name,
 // a replay of the same request id answers the same snapshot.
 type snapHolder struct {
-	mu    sync.Mutex
-	snaps map[string]string // name -> its backup label ("" for a snapshot without one)
-	posts int
-	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async" (runs two reads), "async-stalled", "async-gone" (handle lost), "async-silent" (reads fail), "async-foreign" (another operation answers), "sync" (no operations)
-	srv   *httptest.Server
-	op    map[string]any // the asynchronous operation's result
-	opID  string         // its request id
-	reads int            // operation status reads
+	lastRequest backupWireRequest
+	mu          sync.Mutex
+	snaps       map[string]string // name -> its backup label ("" for a snapshot without one)
+	posts       int
+	mode        string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async" (runs two reads), "async-stalled", "async-gone" (handle lost), "async-silent" (reads fail), "async-foreign" (another operation answers), "sync" (no operations)
+	srv         *httptest.Server
+	op          map[string]any // the asynchronous operation's result
+	opID        string         // its request id
+	reads       int            // operation status reads
 }
 
 func newSnapHolder(t *testing.T) *snapHolder {
@@ -79,14 +85,12 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			http.NotFound(w, r)
 			return
 		}
-		var q struct {
-			VolumeID, Name, RequestID string
-			Labels                    map[string]string
-		}
+		var q backupWireRequest
 		_ = json.NewDecoder(r.Body).Decode(&q)
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.posts++
+		h.lastRequest = q
 		switch h.mode {
 		case "refuse":
 			w.WriteHeader(http.StatusServiceUnavailable)

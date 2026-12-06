@@ -93,9 +93,11 @@ func TestEveryLegacyExitHasADocumentedGridRow(t *testing.T) {
 		{answer.Cluster, status.Error(codes.FailedPrecondition, "HOST_HOLDS_WORK"), answer.PossiblyAdmitted, 2},
 	}
 	legacy := answer.LegacyExits()
-	if len(legacy) != len(expected) {
-		t.Fatalf("new legacy row needs an independent control: %d != %d", len(legacy), len(expected))
+	if len(legacy) != len(expected)+1 {
+		t.Fatalf("new legacy row needs an independent control: %d != %d", len(legacy), len(expected)+1)
 	}
+	// cut_busy is pinned separately below through its typed domain registry row.
+	legacy = legacy[1:]
 	for i, row := range legacy {
 		want := expected[i]
 		if row.Command != want.contract || row.Reason == "" || row.RemovedIn != "v1.2" {
@@ -136,6 +138,30 @@ func TestNonRetryableServerAnswerNeverInvitesTemporaryRetry(t *testing.T) {
 			if err != nil || p.Retryable || p.Exit == 75 {
 				t.Errorf("contract=%s code=%s policy=%+v error=%v", contract, code, p, err)
 			}
+		}
+	}
+}
+
+func TestCutBusyHasItsOwnLegacyExitClass(t *testing.T) {
+	found := false
+	for _, row := range answer.LegacyExits() {
+		if row.Command == answer.Chunk && row.Class == "cut_busy" && row.Exit == 4 {
+			found = true
+			if row.Reason == "" || row.RemovedIn != "v1.2" {
+				t.Fatalf("cut_busy lacks compatibility metadata: %+v", row)
+			}
+			if _, err := os.Stat(filepath.Join("..", "..", "..", filepath.FromSlash(row.Source))); err != nil {
+				t.Fatalf("cut_busy source: %v", err)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("documented cut_busy=4 needs a distinct compatibility row")
+	}
+	for _, phase := range []answer.Phase{answer.Unsent, answer.PossiblyAdmitted} {
+		p, err := answer.Lookup(phase, answer.ForContract(answer.Chunk, answer.Domain("cut_busy", true, "another cut owns the slot")))
+		if err != nil || p.Code != "cut_busy" || p.Exit != 4 || !p.Retryable || p.Retry != answer.Resend {
+			t.Fatalf("phase=%s policy=%+v err=%v", phase, p, err)
 		}
 	}
 }

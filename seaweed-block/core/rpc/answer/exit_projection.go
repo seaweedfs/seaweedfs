@@ -22,6 +22,7 @@ type LegacyExit struct {
 }
 
 var legacyExits = []LegacyExit{
+	{Chunk, "cut_busy", 4, "docs/releases/v1.1.1.md", "A cut refused before admission because its slot is busy documents exit 4; this is distinct from readout_unproven.", "v1.2"},
 	{Failover, "remote_unavailable", 3, "docs/standalone-deployment.md", "Failover requires reading the current authority line before another move even when its RPC was unsent.", "v1.2"},
 	{Failover, "deadline_exceeded", 3, "docs/standalone-deployment.md", "A caller deadline before sending also requires reading the current authority line before another move.", "v1.2"},
 	{ChunkVerify, "outcome_unknown", 1, "docs/standalone-deployment.md", "Incomplete verification must not share exit 3 with a completed scan containing findings; JSON retains the failure class.", "v1.2"},
@@ -42,6 +43,9 @@ var legacyExits = []LegacyExit{
 func LegacyExits() []LegacyExit { return append([]LegacyExit(nil), legacyExits...) }
 
 func exitClass(kind Kind, policy Policy) string {
+	if kind.Contract == Chunk && kind.Name == "server_domain" && kind.ServerCode == "cut_busy" {
+		return "cut_busy"
+	}
 	if kind.Name == "server_domain" && kind.ServerCode == "forbidden" {
 		return "not_authorized"
 	}

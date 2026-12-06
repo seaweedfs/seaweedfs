@@ -42,19 +42,26 @@ func TestAnswerEntryRestoreFailureTable(t *testing.T) {
 	for _, row := range entryRPCAnswers {
 		t.Run(row.name, func(t *testing.T) {
 			var calls atomic.Int32
+			var received atomic.Pointer[control.CreateVolumeRequest]
 			h, env, _, _ := restoreSetup(t, grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 				if strings.HasSuffix(info.FullMethod, "/CreateVolume") {
 					calls.Add(1)
+					q := req.(*control.CreateVolumeRequest)
+					received.Store(&control.CreateVolumeRequest{VolumeId: q.VolumeId, SourceVolume: q.SourceVolume, SourceSnapshot: q.SourceSnapshot, CreateRequestId: q.CreateRequestId})
 					return nil, status.Error(row.kind, "entry restore answer")
 				}
 				return next(ctx, req)
 			}))
-			code, progress, diagnostic := runRestore(env, restoreArgs(h)...)
+			code, _, diagnostic := runRestore(env, restoreArgs(h)...)
 			if code != row.exit || !strings.Contains(diagnostic, row.text) || calls.Load() != 1 || h.called("enable") != 0 {
 				t.Fatalf("exit=%d want=%d calls=%d started=%d: %s", code, row.exit, calls.Load(), h.called("enable"), diagnostic)
 			}
-			if row.exit == 3 && (!strings.Contains(progress+diagnostic, derivedID("restore", "vol-r", "vol-a", "s1")) || !strings.Contains(diagnostic, "to finish, run the same command:")) {
-				t.Fatalf("lost restore must retain its original operation and recovery: %s", diagnostic)
+			q := received.Load()
+			if q == nil || q.VolumeId != "vol-r" || q.SourceVolume != "vol-a" || q.SourceSnapshot != "s1" || q.CreateRequestId != "restore-07b3764162e18f1c4ba7faad0d8c6360" {
+				t.Fatalf("wire restore tuple/identity changed: %+v", q)
+			}
+			if row.exit == 3 && !strings.Contains(diagnostic, "to finish, run the same command:") {
+				t.Fatalf("restore recovery lost: %s", diagnostic)
 			}
 		})
 	}
@@ -97,12 +104,15 @@ func TestAnswerEntryBackupFailureTable(t *testing.T) {
 			holder := newSnapHolder(t)
 			sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(holder.srv.URL, "http://"), true)
 			holder.setMode(row.mode)
-			code, progress, diagnostic := runBackup(env, "vol-a", "--name", "n1")
+			code, _, diagnostic := runBackup(env, "vol-a", "--name", "n1")
 			if code != row.exit || !strings.Contains(diagnostic, row.text) || holder.postCount() != 1 || !strings.Contains(diagnostic, "volume backup vol-a --name n1") {
 				t.Fatalf("exit=%d want=%d posts=%d: %s", code, row.exit, holder.postCount(), diagnostic)
 			}
-			if row.exit == 3 && !strings.Contains(progress+diagnostic, derivedID("backup", "vol-a", "n1")) {
-				t.Fatalf("backup lost the original derived identity: %s", diagnostic)
+			holder.mu.Lock()
+			q := holder.lastRequest
+			holder.mu.Unlock()
+			if q.VolumeID != "vol-a" || q.Name != "n1" || q.RequestID != "backup-ba5271cb955c6497fcae4d87e745f030" {
+				t.Fatalf("wire backup tuple/identity changed: %+v", q)
 			}
 		})
 	}
@@ -174,11 +184,18 @@ func TestAnswerLegacyPublicationUnknownNamesExistingTarget(t *testing.T) {
 
 type answerEntryPublicationClient struct {
 	*lifecycleOwnerTestClient
-	failStatus bool
+	failStatus      bool
+	statusAttempts  int
+	statusFailures  int
+	attemptedRef    ops.OperatorObjectRef
+	attemptedReason string
 }
 
 func (c *answerEntryPublicationClient) WriteFrontendPublicationStatus(ctx context.Context, ref ops.OperatorObjectRef, value ops.SwBlockFrontendPublicationCRDStatus) error {
+	c.statusAttempts++
+	c.attemptedRef, c.attemptedReason = ref, value.ReasonCode
 	if c.failStatus && value.ReasonCode == "frontend_publication_runtime_failed" {
+		c.statusFailures++
 		return errors.New("status save failed")
 	}
 	return c.lifecycleOwnerTestClient.WriteFrontendPublicationStatus(ctx, ref, value)
@@ -212,5 +229,22 @@ func testAnswerPublicationUnknownTarget(t *testing.T, failStatus bool) {
 	code := run([]string{"ops", "frontend-publication-executor", "--enable-execution", "--execution-policy", "--frontend-publication-runtime-url", server.URL, "--namespace", "kube-system"}, &out, &diagnostic)
 	if code != 2 || received.Load() != 1 || !strings.Contains(diagnostic.String(), "outcome_unknown") || !strings.Contains(diagnostic.String(), target.Ref.Namespace+"/"+target.Ref.Name) || !strings.Contains(diagnostic.String(), target.Spec.VolumeID) {
 		t.Fatalf("legacy outer refusal must keep inner unknown and existing target: exit=%d received=%d out=%s diagnostic=%s", code, received.Load(), &out, &diagnostic)
+	}
+	wantSaved, wantFailures := 1, 0
+	if failStatus {
+		wantSaved, wantFailures = 0, 1
+	}
+	if client.statusAttempts != 1 || client.attemptedRef != target.Ref || client.attemptedReason != "frontend_publication_runtime_failed" || client.statusFailures != wantFailures || len(client.frontendPublicationStatusWrites) != wantSaved {
+		t.Fatalf("status branch not exercised: attempts=%d ref=%+v reason=%s failures=%d saved=%d wantFailures=%d wantSaved=%d", client.statusAttempts, client.attemptedRef, client.attemptedReason, client.statusFailures, len(client.frontendPublicationStatusWrites), wantFailures, wantSaved)
+	}
+	if failStatus {
+		if !strings.Contains(diagnostic.String(), "status save failed") {
+			t.Fatalf("status-write failure lost: %s", &diagnostic)
+		}
+	} else {
+		saved := client.frontendPublicationStatusWrites[0]
+		if saved.ref != target.Ref || saved.status.ReasonCode != "frontend_publication_runtime_failed" || strings.Contains(diagnostic.String(), "status save failed") {
+			t.Fatalf("wrong saved status: %+v diagnostic=%s", saved, &diagnostic)
+		}
 	}
 }

@@ -134,3 +134,54 @@ func TestReviewUnsafeSnapshotLocationKeepsOriginalUnknown(t *testing.T) {
 		})
 	}
 }
+
+// An observed success without a usable result does not settle the original operation.
+func TestReviewAdmittedMissingResultKeepsUnknown(t *testing.T) {
+	for _, mode := range []string{"detach", "snapshot-admission", "snapshot-poll"} {
+		t.Run(mode, func(t *testing.T) {
+			var posts, gets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				} else {
+					gets.Add(1)
+				}
+				if mode == "detach" {
+					fmt.Fprint(w, `{"apiVersion":1,"volumeID":"vol-a","headGen":0}`)
+					return
+				}
+				w.Header().Set("Location", "/operations/original")
+				if r.Method == http.MethodPost {
+					w.WriteHeader(202)
+					if mode == "snapshot-poll" {
+						fmt.Fprint(w, `{"operation_id":"original","state":"running"}`)
+						return
+					}
+				}
+				fmt.Fprint(w, `{"operation_id":"original","state":"succeeded"}`)
+			}))
+			defer srv.Close()
+			var out, diag bytes.Buffer
+			var exit int
+			if mode == "detach" {
+				exit = chunkPlainDetachPost(srv.URL, "vol-a", time.Second, time.Time{}, map[string]any{"volumeID": "vol-a"}, &out, &diag)
+			} else {
+				exit = chunkObserveSnapshot(srv.URL, time.Second, map[string]any{"requestID": "original"}, false, &out, &diag)
+			}
+			got := chunkErrorOut(t, out.String())
+			if exit != 3 || got.Code != "outcome_unknown" || !got.Retryable || posts.Load() != 1 {
+				t.Fatalf("exit=%d answer=%+v posts=%d polls=%d stderr=%s", exit, got, posts.Load(), gets.Load(), &diag)
+			}
+			if mode != "detach" && (!strings.Contains(got.Message, "original") || !strings.Contains(got.Message, "--request-id")) {
+				t.Fatalf("original recovery lost: %+v", got)
+			}
+			wantGets := int32(0)
+			if mode == "snapshot-poll" {
+				wantGets = 1
+			}
+			if gets.Load() != wantGets {
+				t.Fatalf("polls=%d want=%d", gets.Load(), wantGets)
+			}
+		})
+	}
+}

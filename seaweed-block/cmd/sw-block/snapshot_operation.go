@@ -45,9 +45,16 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 		}
 		return 0
 	}
+	// Until a handle is validated, retain only the original admission identity.
+	// An unsafe Location is never a recovery address and must not be followed.
+	recovery := "retry with --request-id " + a.Answer.ID + " against the original status address"
+	unobserved := func(err error) int {
+		err = fmt.Errorf("snapshot operation %s: %s: %w", a.Answer.ID, recovery, err)
+		return chunkResult("snapshot", nil, answer.Rekind(answer.Record(answer.PossiblyAdmitted, err), answer.Connection), stdout, stderr)
+	}
 	if a.Answer.State == "succeeded" {
 		if len(a.Answer.Result) == 0 || !json.Valid(a.Answer.Result) {
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation has no result", false)
+			return unobserved(fmt.Errorf("operation has no result"))
 		}
 		if err := writeAll(stdout, a.Answer.Result); err != nil {
 			return chunkExitFailed
@@ -57,13 +64,6 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 	base := addr
 	if !strings.Contains(base, "://") {
 		base = "http://" + base
-	}
-	// Until a handle is validated, retain only the original admission identity.
-	// An unsafe Location is never a recovery address and must not be followed.
-	recovery := "retry with --request-id " + a.Answer.ID + " against the original status address"
-	unobserved := func(err error) int {
-		err = fmt.Errorf("snapshot operation %s: %s: %w", a.Answer.ID, recovery, err)
-		return chunkResult("snapshot", nil, answer.Rekind(answer.Record(answer.PossiblyAdmitted, err), answer.Connection), stdout, stderr)
 	}
 	origin, err := url.Parse(base)
 	if err != nil {
@@ -108,7 +108,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 		switch current.State {
 		case "succeeded":
 			if len(current.Result) == 0 || !json.Valid(current.Result) {
-				return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation has no result", false)
+				return unobserved(fmt.Errorf("operation has no result"))
 			}
 			if err := writeAll(stdout, current.Result); err != nil {
 				return chunkExitFailed
