@@ -243,3 +243,31 @@ func TestValidateEcVolume_NoRecordedSizeKeepsOldRule(t *testing.T) {
 		t.Fatal("without a recorded size, shards matching the .dat's full encode must be kept")
 	}
 }
+
+// Under a shared -dir.idx the encode's .vif can sit on a sibling data disk,
+// where the mount also takes it from. The recorded source size must be read
+// from there too, or the shards fall back to the .dat size check and go.
+func TestValidateEcVolume_ForeignDatKeepsShardsWithSiblingVif(t *testing.T) {
+	root := t.TempDir()
+	dataA, dataB, idx := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "idx")
+	for _, d := range []string{dataA, dataB, idx} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := newTestDiskLocation(dataA)
+	l.IdxDirectory = idx
+	l.storeDirs = []string{dataA, dataB}
+	const vid = 78
+	baseA := erasure_coding.EcShardFileName("", dataA, vid)
+
+	sourceSize := int64(30 * 1024 * 1024)
+	writeEcVif(t, erasure_coding.EcShardFileName("", dataB, vid), sourceSize)
+	writeSizedFile(t, erasure_coding.EcShardFileName("", idx, vid)+".ecx", 0)
+	writeSizedFile(t, baseA+erasure_coding.ToExt(9), calculateExpectedShardSize(sourceSize, erasure_coding.DataShardsCount))
+	writeSizedFile(t, baseA+".dat", sourceSize+10*1024*1024)
+
+	if !l.validateEcVolume("", vid) {
+		t.Fatal("validateEcVolume ignored the sibling .vif's source size and would delete the shards")
+	}
+}
