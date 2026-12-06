@@ -216,6 +216,7 @@ core/host/master/product_loop.go	FencingRound.Decide
 core/host/master/product_loop.go	Promotion.Decide
 core/host/master/services.go	FormatGate.Report
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
+core/host/master/spec_retirement.go	DeleteRetire.RetirePlace
 core/host/master/store_attestation.go	FormatGate.Finalize
 core/host/master/store_attestation.go	ReplicationPeer.Attest
 core/host/master/workspace_binding.go	FormatGate.Place
