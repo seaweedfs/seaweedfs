@@ -285,6 +285,9 @@ type refusingServer struct {
 	control.UnimplementedWorkspaceServiceServer
 	refuse   int
 	code     codes.Code
+	// waitStarted receives when the lease runtime began waiting for the first
+	// answered heartbeat (the rig's firstHeartbeatWaitStarted hook).
+	waitStarted chan time.Time
 	moved    bool
 	renewErr error
 	mu       sync.Mutex
@@ -344,14 +347,21 @@ func (s *refusingServer) state() (answered time.Time, renewals int) {
 	return s.answered, s.renewals
 }
 
-// refuseThenAnswer lets s refuse every heartbeat for three bounds, checking
-// that the holder neither renews nor serves (the projection is read before
-// the server state, which cannot change: nothing is answered yet), then makes
-// s answer from now on. The answer comes after the bound by construction, not
-// by the heartbeat cadence.
+// refuseThenAnswer waits (bounded) for the lease runtime to report the start
+// of its first-heartbeat wait, then lets s refuse every heartbeat until three
+// bounds past that start, checking that the holder neither renews nor serves
+// (the projection is read before the server state, which cannot change:
+// nothing is answered yet), then makes s answer from now on. The answer comes
+// after the runtime's own bound, whenever the runtime started.
 func refuseThenAnswer(t *testing.T, h *Host, s *refusingServer, bound time.Duration) {
 	t.Helper()
-	for end := time.Now().Add(3 * bound); time.Now().Before(end); time.Sleep(time.Millisecond) {
+	var start time.Time
+	select {
+	case start = <-s.waitStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease runtime never started waiting for the first answered heartbeat")
+	}
+	for end := start.Add(3 * bound); time.Now().Before(end); time.Sleep(time.Millisecond) {
 		healthy := h.ProjectionView().Projection().Healthy
 		if answered, renewals := s.state(); !answered.IsZero() || renewals > 0 || healthy {
 			t.Fatalf("before any answer: answered=%v renewals=%d healthy=%v", !answered.IsZero(), renewals, healthy)
@@ -384,6 +394,20 @@ func refusingRigDone(t *testing.T, s *refusingServer, bound time.Duration) (*Hos
 	go srv.Serve(ln)
 	t.Cleanup(srv.Stop)
 	t.Cleanup(func() { firstHeartbeatWait = previous })
+	// Record the runtime's wait start for refuseThenAnswer, after any hook the
+	// test installed (both are told).
+	s.waitStarted = make(chan time.Time, 1)
+	previousHook := firstHeartbeatWaitStarted
+	firstHeartbeatWaitStarted = func(at time.Time) {
+		if previousHook != nil {
+			previousHook(at)
+		}
+		select {
+		case s.waitStarted <- at:
+		default:
+		}
+	}
+	t.Cleanup(func() { firstHeartbeatWaitStarted = previousHook })
 	h := workspaceRuntimeHostEvery(t, ln.Addr().String(), true, 20*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
