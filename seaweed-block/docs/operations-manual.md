@@ -963,14 +963,16 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    the removal below would stop there. Unmount anything else mounted below these directories first, bind mounts
    included. `-xdev` and `--one-file-system` stop only at another filesystem: a bind mount from the same
    filesystem looks like a plain directory to them, and its source's contents would be deleted. Both commands
-   below print nested mounts and remove nothing while one remains; `findmnt` lists the mounts. The final
+   below print nested mounts and remove nothing while one remains; `findmnt` lists the mounts, under their resolved
+   paths, so the commands compare against each directory's `realpath`. The final
    removal also refuses mounts at the operand roots themselves. The empty-and-unmount step intentionally
    allows blockmaster's state mount itself so it can empty and unmount that filesystem first.
 
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
-     ! printf '%s\n' "$mounts" | grep -E '^/(var/lib/sw-block-(volume|master)|etc/sw-block)/' &&
+     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block | paste -sd'|') &&
+     ! printf '%s\n' "$mounts" | grep -E "^($roots)/" &&
      mountpoint -q /var/lib/sw-block-master &&
      sudo find /var/lib/sw-block-master -xdev -mindepth 1 -delete && sudo umount /var/lib/sw-block-master
    ```
@@ -980,7 +982,8 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
-     ! printf '%s\n' "$mounts" | grep -E '^/(var/lib/sw-block-(volume|master)|etc/sw-block)(/|$)' &&
+     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block | paste -sd'|') &&
+     ! printf '%s\n' "$mounts" | grep -E "^($roots)(/|$)" &&
      sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
