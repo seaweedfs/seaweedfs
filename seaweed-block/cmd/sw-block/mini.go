@@ -494,7 +494,7 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 		var err error
 		if weed, err = exec.LookPath("weed"); errors.Is(err, exec.ErrDot) {
 			if !cfg.Reuse {
-				return ops.VolumeStatusExitInvalid, fmt.Errorf("weed on PATH is in the current directory (%v); pass --weed ./%s to use it", err, weed)
+				return ops.VolumeStatusExitInvalid, fmt.Errorf("weed on PATH is in the current directory (%v); pass --weed %s to use it", err, shQuote("./"+weed))
 			}
 			weed = ""
 		}

@@ -192,3 +192,28 @@ func TestMiniReuseIgnoresWeedFoundThroughDotInPath(t *testing.T) {
 		})
 	}
 }
+
+// The refusal's hint is a pastable shell word: a relative PATH entry with a
+// space ("my tools") prints its --weed path quoted, as mini's other printed
+// commands are.
+func TestMiniDotWeedHintQuotesAPathWithASpace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix PATH lookup")
+	}
+	dir := t.TempDir()
+	tools := filepath.Join(dir, "my tools")
+	if err := os.MkdirAll(tools, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nl := string(rune(10))
+	if err := os.WriteFile(filepath.Join(tools, "weed"), []byte("#!/bin/sh"+nl+"exit 0"+nl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", "my tools")
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	_, err := mini(context.Background(), c, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "pass --weed './my tools/weed' to use it") {
+		t.Fatalf("weed found through a relative PATH entry with a space: %v; want the quoted --weed hint", err)
+	}
+}
