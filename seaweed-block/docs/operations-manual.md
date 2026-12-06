@@ -170,7 +170,8 @@ To migrate an existing installation:
 7. Enable and start blockmaster with `sudo systemctl enable --now sw-blockmaster` and verify that it opens the
    copied stores and reloads the existing records before considering the migration complete.
    If verification fails, stop it with `sudo systemctl disable --now sw-blockmaster`, keep it stopped, and correct
-   the mount or copy before retrying.
+   the mount or copy before retrying. Once it has started, the copied stores can already hold grants issued to
+   reconnecting holders: keep them, correct the copy in place, and do not overwrite it from the retained original.
    Once it verifies, start any volumes stopped in step 1 again with `volume start`, which enables their units.
    Remove the moved original, or the old state filesystem, only after this successful startup and state verification.
 
