@@ -917,3 +917,14 @@ func TestMiniOnlyInvocationIDDoesNotLeak(t *testing.T) {
 	os.Clearenv()
 	TestMiniChildrenStartWithoutInvocationID(t)
 }
+
+// Assert the actual weed-hint call site, not only the quoting helper. This
+// stays sensitive if formatting is correct but the hint stops calling it.
+func TestMiniProductionWeedHintQuotesItsExecutable(t *testing.T) {
+	var out bytes.Buffer
+	miniNextSteps(&out, miniConfig{WeedPath: "/tmp/weed's tools/weed"}, true)
+	const want = `SeaweedFS itself: '/tmp/weed'\''s tools/weed' shell -master=`
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("production weed hint lacks %q:\n%s", want, out.String())
+	}
+}

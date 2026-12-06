@@ -29,6 +29,14 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The real startup/output assertion must exercise the production hint,
+	// even when CI supplied an ordinary path. Both spaces and apostrophes need
+	// POSIX quoting; exec still receives the path as one argument.
+	quotedWeed := filepath.Join(t.TempDir(), "weed's tools")
+	if err := os.Symlink(weed, quotedWeed); err != nil {
+		t.Fatal(err)
+	}
+	weed = quotedWeed
 	bins := os.Getenv("SWBLOCK_TEST_BINS")
 	if bins == "" {
 		bins = t.TempDir()
@@ -176,17 +184,5 @@ func TestMiniLockProofRequiresContention(t *testing.T) {
 	}
 	if err := miniLockConflict(path); err != nil {
 		t.Fatalf("held lock failed proof: %v", err)
-	}
-}
-
-func TestMiniHintWordsQuoteSpacesAndQuotes(t *testing.T) {
-	for _, row := range []struct{ path, want string }{
-		{"/tmp/bin/sw-block", "/tmp/bin/sw-block"},
-		{"/tmp/bin with space/sw-block", "'/tmp/bin with space/sw-block'"},
-		{"/tmp/it's/weed", `'/tmp/it'\''s/weed'`},
-	} {
-		if got := miniHintWord(row.path); got != row.want {
-			t.Fatalf("%q: got %q want %q", row.path, got, row.want)
-		}
 	}
 }
