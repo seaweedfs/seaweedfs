@@ -32,10 +32,13 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			return err
 		}
 		p := h.view.Projection()
-		// The first renewal waits for this process's first answered heartbeat,
-		// at most one lease validity: past that the guard is installed fenced
-		// (no renewal, no serving) rather than waiting for ever.
-		unanswered := ""
+		// The first renewal waits for this process's first answered heartbeat:
+		// before it the master holds only a predecessor's report. No guard is
+		// installed while it waits, so the view stays gated (no renewal, no
+		// serving). Past one lease validity the wait is a typed master-wait
+		// reason; it is not a fence, so a later answer (the master's store
+		// back, the host re-registered) still installs the guard without a
+		// restart.
 		if p.Epoch > 0 && !h.firstHeartbeatAnswered() {
 			if heartbeatWaitStart.IsZero() {
 				heartbeatWaitStart = time.Now()
@@ -44,10 +47,11 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 				}
 			}
 			if time.Since(heartbeatWaitStart) >= firstHeartbeatWait {
-				unanswered = fmt.Sprintf("no heartbeat of this process answered within %s; a renewal would be judged on another process's report", firstHeartbeatWait)
+				h.mw.firstHeartbeatOverdue(heartbeatWaitStart)
 			}
 		}
-		if p.Epoch > 0 && (unanswered != "" || h.firstHeartbeatAnswered()) {
+		if p.Epoch > 0 && h.firstHeartbeatAnswered() {
+			h.mw.firstHeartbeatOverdue(time.Time{})
 			id := &control.WorkspaceIdentity{VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID, ServerId: h.cfg.ServerID, Epoch: p.Epoch}
 			guard, err := NewWorkspaceLeaseGuard(h.view, control.NewWorkspaceServiceClient(h.conn), id, func(c context.Context) (uint64, error) { return stop(c, id) }, nil)
 			if err != nil {
@@ -68,9 +72,6 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			if ctx.Err() != nil {
 				guard.fenceLocked("shutdown requested (context cancelled)")
 			}
-			if unanswered != "" {
-				guard.fenceLocked(unanswered)
-			}
 			guard.stopPending = h.workspaceStopPending
 			h.view.workspaceGuard.Store(guard)
 			h.workspaceLeaseMu.Unlock()
@@ -84,8 +85,10 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 	}
 }
 
-// firstHeartbeatWait bounds the wait for the first answered heartbeat at one
-// lease validity. Tests shorten it.
+// firstHeartbeatWait is how long the wait for the first answered heartbeat
+// lasts before it is reported as the master-wait reason
+// first_heartbeat_unanswered (one lease validity). The wait itself has no
+// bound. Tests shorten it.
 var firstHeartbeatWait = maxRenewalValidity
 
 // firstHeartbeatWaitStarted, when set (tests only), is told when the lease

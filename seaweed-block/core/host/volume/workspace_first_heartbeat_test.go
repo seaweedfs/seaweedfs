@@ -212,12 +212,12 @@ func TestAHolderRenewsOnlyAfterItsFirstHeartbeatWithItsIncarnation(t *testing.T)
 }
 
 // A holder whose first heartbeat is never answered does not renew and does
-// not serve: the lease runtime waits the configured bound (one lease
-// validity; shortened here), no less and not much more, then installs its
-// guard fenced and returns. The wait is measured from its own start (a test
-// hook), to its return; the tolerance covers the runtime's 50 ms poll and
-// the fenced guard's install and drain.
-func TestAHolderWhoseHeartbeatIsNeverAnsweredFencesRatherThanServes(t *testing.T) {
+// not serve, and keeps waiting: no guard is installed, so nothing fences it
+// for good. Past the bound (one lease validity; shortened here), no sooner
+// and not much later, /status names the wait first_heartbeat_unanswered.
+// The wait is measured from its own start (a test hook); the tolerance covers
+// the runtime's 50 ms poll.
+func TestAHolderWhoseHeartbeatIsNeverAnsweredWaitsUnservedWithATypedReason(t *testing.T) {
 	const bound, tolerance = 300 * time.Millisecond, 500 * time.Millisecond
 	previous, previousHook := firstHeartbeatWait, firstHeartbeatWaitStarted
 	waitStarted := make(chan time.Time, 1)
@@ -242,26 +242,41 @@ func TestAHolderWhoseHeartbeatIsNeverAnsweredFencesRatherThanServes(t *testing.T
 	case <-time.After(5 * time.Second):
 		t.Fatal("the lease runtime never started waiting for the first answered heartbeat")
 	}
-	select { // suite protection only; the bound is checked below
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the lease runtime kept waiting past the bound instead of fencing")
+	overdue := func() bool {
+		w := h.MasterWaitStatus()
+		return w != nil && w.Reason == "first_heartbeat_unanswered"
 	}
-	switch waited := time.Since(start); {
-	case waited < bound:
-		t.Fatalf("the lease runtime fenced after %s, before its %s bound", waited, bound)
-	case waited > bound+tolerance:
-		t.Fatalf("the lease runtime fenced after %s, past its %s bound plus %s", waited, bound, tolerance)
+	for !overdue() {
+		if time.Since(start) > bound+tolerance {
+			t.Fatalf("no first_heartbeat_unanswered wait reason %s after the wait began (bound %s): %+v", time.Since(start), bound, h.MasterWaitStatus())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if waited := time.Since(start); waited < bound {
+		t.Fatalf("the wait was reported overdue after %s, before its %s bound", waited, bound)
+	}
+	if w := h.MasterWaitStatus(); !w.Since.Equal(start) {
+		t.Fatalf("the overdue wait reports since %s, want the wait's start %s", w.Since, start)
+	}
+	time.Sleep(2 * bound) // well past the bound: still waiting, nothing installed
+	select {
+	case <-done:
+		t.Fatal("the lease runtime returned instead of waiting for the first answered heartbeat")
+	default:
+	}
+	if g := h.view.workspaceGuard.Load(); g != nil {
+		t.Fatalf("a guard was installed before the first heartbeat was answered: %v", g.FenceCause())
 	}
 	if s.renewed() {
 		t.Fatalf("a holder with no answered heartbeat renewed: %v", s.snapshot())
 	}
-	guard := h.view.workspaceGuard.Load()
-	if guard == nil || !strings.Contains(guard.FenceCause(), "no heartbeat of this process answered within "+bound.String()) {
-		t.Fatalf("the guard was not installed fenced with the unanswered-heartbeat cause and its bound: %v", guard)
-	}
 	if h.ProjectionView().Projection().Healthy {
 		t.Fatal("a holder with no answered heartbeat serves")
+	}
+	close(s.release) // answered late: the guard is installed and renews, without a restart
+	runtimeAwait(t, "a renewal after the late answer", s.renewed)
+	if overdue() {
+		t.Fatal("the wait reason stays first_heartbeat_unanswered after the answer")
 	}
 }
 
