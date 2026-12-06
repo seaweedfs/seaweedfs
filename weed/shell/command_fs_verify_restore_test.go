@@ -47,6 +47,7 @@ func (s *restoreTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEn
 
 type restoreTestUpload struct {
 	collection string
+	ttlSec     int32
 	data       []byte
 	gzipped    bool
 }
@@ -73,8 +74,8 @@ func newRestoreTestCommand(t *testing.T, filer *restoreTestFiler, restoreDir str
 	t.Cleanup(source.Close)
 	c.restore = source
 	uploads := &[]restoreTestUpload{}
-	c.uploadRestored = func(_ util.FullPath, collection string, data []byte, gzipped bool, _ string) (string, error) {
-		*uploads = append(*uploads, restoreTestUpload{collection: collection, data: append([]byte(nil), data...), gzipped: gzipped})
+	c.uploadRestored = func(target restoreTarget, data []byte, gzipped bool, _ string) (string, error) {
+		*uploads = append(*uploads, restoreTestUpload{collection: target.collection, ttlSec: target.ttlSec, data: append([]byte(nil), data...), gzipped: gzipped})
 		return needle.NewFileId(9, uint64(100+len(*uploads)), 0xabcd).String(), nil
 	}
 	return c, output, uploads
@@ -95,7 +96,7 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 	v.close()
 
 	mtime := time.Now().Add(-time.Hour).Unix()
-	attr := &filer_pb.FuseAttributes{Mtime: mtime, Md5: []byte("md5")}
+	attr := &filer_pb.FuseAttributes{Mtime: mtime, Md5: []byte("md5"), TtlSec: 86400}
 	restorable := testChunk(7, 1, 0x11, 0, len(plain), etagOf(plain))
 	healthy := testChunk(7, 3, 0x33, int64(len(plain)), 10, "")
 	compressed := testChunk(7, 2, 0x22, int64(len(plain))+10, len(text), etagOf(text))
@@ -123,7 +124,8 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 		if len(*uploads) != 2 {
 			t.Fatalf("%d uploads, want 2", len(*uploads))
 		}
-		if u := (*uploads)[0]; !bytes.Equal(u.data, plain) || u.gzipped || u.collection != "pics" {
+		// the new needle is assigned with the entry's lifetime
+		if u := (*uploads)[0]; !bytes.Equal(u.data, plain) || u.gzipped || u.collection != "pics" || u.ttlSec != 86400 {
 			t.Errorf("plain upload = %+v", u)
 		}
 		// the stored gzip bytes go up as they are, marked gzipped
@@ -226,7 +228,7 @@ func TestFsVerifyRestoreChunkInsideManifest(t *testing.T) {
 	manifest := testChunk(8, 1, 0x88, 0, len(data)+100, "manifest-etag")
 	manifest.IsChunkManifest = true
 	path := util.NewFullPath("/dir", "file")
-	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()}
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix(), TtlSec: 3600}
 	filer := &restoreTestFiler{stubFilerServer: stubFilerServer{
 		entries:    map[string]*filer_pb.Entry{string(path): {Name: "file", Attributes: attr, Chunks: []*filer_pb.FileChunk{manifest}}},
 		volumeUrls: map[string]string{"8": startStubManifestVolume(t, map[*filer_pb.FileChunk][]*filer_pb.FileChunk{manifest: held})},
@@ -236,6 +238,9 @@ func TestFsVerifyRestoreChunkInsideManifest(t *testing.T) {
 	restored, _ := c.restoreEntry(path, attr, []*filer_pb.FileChunk{manifest}, held[:1])
 	if !restored || len(filer.updates) != 1 || len(*uploads) != 2 {
 		t.Fatalf("restored=%v updates=%d uploads=%d\n%s", restored, len(filer.updates), len(*uploads), output)
+	}
+	if (*uploads)[1].ttlSec != 3600 {
+		t.Errorf("manifest assigned with ttl %d, want the entry's 3600", (*uploads)[1].ttlSec)
 	}
 	m := &filer_pb.FileChunkManifest{}
 	if err := proto.Unmarshal((*uploads)[1].data, m); err != nil {

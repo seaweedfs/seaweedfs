@@ -24,7 +24,15 @@ import (
 
 // restoreUploadFn stores data under a new file id; gzipped says data is
 // already gzip-compressed and must be stored that way.
-type restoreUploadFn func(path util.FullPath, collection string, data []byte, gzipped bool, mimeType string) (fileId string, err error)
+type restoreUploadFn func(target restoreTarget, data []byte, gzipped bool, mimeType string) (fileId string, err error)
+
+// restoreTarget is where a restored needle is assigned: the entry's path and
+// lifetime, so the new needle expires with the entry, and the collection.
+type restoreTarget struct {
+	path       util.FullPath
+	collection string
+	ttlSec     int32
+}
 
 type restorableChunk struct {
 	fileId     string
@@ -79,10 +87,11 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		return false, true
 	}
 
+	ttlSec := current.GetAttributes().GetTtlSec()
 	newFileIds := make(map[string]string)
 	var uploaded []orphanedNeedle
 	for _, r := range ready {
-		fileId, err := c.uploadRestored(path, r.collection, r.needle.Data, r.needle.IsCompressed(), restoreMimeType(r.needle))
+		fileId, err := c.uploadRestored(restoreTarget{path, r.collection, ttlSec}, r.needle.Data, r.needle.IsCompressed(), restoreMimeType(r.needle))
 		if err != nil {
 			fmt.Fprintf(c.writer, "not restored %s chunk %s: %v\n", path, r.fileId, err)
 			continue
@@ -113,7 +122,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 			if !chunk.IsChunkManifest || applied[chunk.GetFileIdString()] != "" {
 				continue
 			}
-			rewritten, manifestUploads, err := c.rewriteRestoredManifest(path, ready[0].collection, chunk, newFileIds, applied)
+			rewritten, manifestUploads, err := c.rewriteRestoredManifest(restoreTarget{path, ready[0].collection, ttlSec}, chunk, newFileIds, applied)
 			if err != nil {
 				fmt.Fprintf(c.writer, "restore %s: rewrite manifest %s: %v\n", path, chunk.GetFileIdString(), err)
 				continue
@@ -259,7 +268,7 @@ func newOrphanedNeedle(fileId string) orphanedNeedle {
 // manifests included, and stores the result as a new manifest needle. It
 // returns nil when the manifest holds none of newFileIds, and the manifest
 // needles it uploaded otherwise.
-func (c *commandFsVerify) rewriteRestoredManifest(path util.FullPath, collection string, manifest *filer_pb.FileChunk, newFileIds, applied map[string]string) (*filer_pb.FileChunk, []orphanedNeedle, error) {
+func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest *filer_pb.FileChunk, newFileIds, applied map[string]string) (*filer_pb.FileChunk, []orphanedNeedle, error) {
 	if len(manifest.CipherKey) > 0 {
 		return nil, nil, errors.New("encrypted manifest")
 	}
@@ -270,7 +279,7 @@ func (c *commandFsVerify) rewriteRestoredManifest(path util.FullPath, collection
 	repointed := make(map[string]string)
 	var uploaded []orphanedNeedle
 	fail := func(err error) (*filer_pb.FileChunk, []orphanedNeedle, error) {
-		deleteOrphanedNeedles(c.env, path, uploaded, true)
+		deleteOrphanedNeedles(c.env, target.path, uploaded, true)
 		return nil, nil, err
 	}
 	for i, chunk := range held {
@@ -279,7 +288,7 @@ func (c *commandFsVerify) rewriteRestoredManifest(path util.FullPath, collection
 			held[i] = withFileId(chunk, fileId)
 			repointed[oldFileId] = fileId
 		} else if chunk.IsChunkManifest {
-			nested, nestedUploads, err := c.rewriteRestoredManifest(path, collection, chunk, newFileIds, repointed)
+			nested, nestedUploads, err := c.rewriteRestoredManifest(target, chunk, newFileIds, repointed)
 			if err != nil {
 				return fail(err)
 			}
@@ -297,7 +306,7 @@ func (c *commandFsVerify) rewriteRestoredManifest(path util.FullPath, collection
 	if err != nil {
 		return fail(err)
 	}
-	fileId, err := c.uploadRestored(path, collection, blob, false, "")
+	fileId, err := c.uploadRestored(target, blob, false, "")
 	if err != nil {
 		return fail(err)
 	}
@@ -311,13 +320,14 @@ func (c *commandFsVerify) rewriteRestoredManifest(path util.FullPath, collection
 // uploadRestoredBytes assigns a file id through the filer, uploads data in
 // the given stored form, and reads it back: the restore only counts when the
 // volume server holds exactly these bytes, gzipped exactly when asked.
-func (c *commandFsVerify) uploadRestoredBytes(path util.FullPath, collection string, data []byte, gzipped bool, mimeType string) (string, error) {
+func (c *commandFsVerify) uploadRestoredBytes(target restoreTarget, data []byte, gzipped bool, mimeType string) (string, error) {
 	var assign *filer_pb.AssignVolumeResponse
 	err := c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.AssignVolume(context.Background(), &filer_pb.AssignVolumeRequest{
 			Count:            1,
-			Collection:       collection,
-			Path:             path.Sanitized(),
+			Collection:       target.collection,
+			TtlSec:           target.ttlSec,
+			Path:             target.path.Sanitized(),
 			ExpectedDataSize: uint64(len(data)),
 		})
 		if err != nil {
@@ -360,7 +370,7 @@ func (c *commandFsVerify) uploadRestoredBytes(path util.FullPath, collection str
 		err = readBackRestored(url, assign.FileId, data, gzipped)
 	}
 	if err != nil {
-		deleteOrphanedNeedles(c.env, path, []orphanedNeedle{newOrphanedNeedle(assign.FileId)}, true)
+		deleteOrphanedNeedles(c.env, target.path, []orphanedNeedle{newOrphanedNeedle(assign.FileId)}, true)
 		return "", fmt.Errorf("upload %s: %w", assign.FileId, err)
 	}
 	return assign.FileId, nil
