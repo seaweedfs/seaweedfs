@@ -64,7 +64,7 @@ func etagOf(data []byte) string {
 }
 
 func testChunk(vid uint32, key uint64, cookie uint32, offset int64, size int, etag string) *filer_pb.FileChunk {
-	return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: vid, FileKey: key, Cookie: cookie}, Offset: offset, Size: uint64(size), ETag: etag}
+	return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: vid, FileKey: key, Cookie: cookie}, Offset: offset, Size: uint64(size), ETag: etag, ModifiedTsNs: 1_700_000_000_000_000_000 + int64(key)}
 }
 
 func newRestoreTestCommand(t *testing.T, filer *restoreTestFiler, restoreDir string) (*commandFsVerify, *bytes.Buffer, *[]restoreTestUpload) {
@@ -140,11 +140,16 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 			t.Errorf("compressed upload gzipped=%v, same bytes=%v", u.gzipped, bytes.Equal(u.data, gzipped))
 		}
 
+		repointed := func(chunk *filer_pb.FileChunk, key uint64) *filer_pb.FileChunk {
+			want := proto.Clone(chunk).(*filer_pb.FileChunk)
+			want.Fid = &filer_pb.FileId{VolumeId: 9, FileKey: key, Cookie: 0xabcd}
+			return want
+		}
 		got := filer.updates[0].Entry.Chunks
 		for i, want := range []*filer_pb.FileChunk{
-			withFileId(restorable, needle.NewFileId(9, 101, 0xabcd).String()),
+			repointed(restorable, 101),
 			healthy,
-			withFileId(compressed, needle.NewFileId(9, 102, 0xabcd).String()),
+			repointed(compressed, 102),
 			lost,
 			wrongContent,
 		} {

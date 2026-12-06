@@ -210,7 +210,7 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		}
 	})
 
-	t.Run("healthy on one of two locations", func(t *testing.T) {
+	t.Run("healthy on both locations", func(t *testing.T) {
 		commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t,
 			&fsVerifyTestFilerServer{},
 			&fsVerifyTestVolumeServer{})
@@ -218,8 +218,25 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc, loc)
 
 		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
-		if !verified {
-			t.Error("needle present on one location should not fail verification")
+		if !verified || len(missing) != 0 {
+			t.Errorf("verified=%v missing=%d, want verified and none missing", verified, len(missing))
+		}
+	})
+
+	t.Run("healthy on one of two locations", func(t *testing.T) {
+		commandEnv, healthyLoc, cleanup := newFsVerifyTestCommandEnv(t,
+			&fsVerifyTestFilerServer{},
+			&fsVerifyTestVolumeServer{})
+		defer cleanup()
+		_, missingLoc, missingCleanup := newFsVerifyTestCommandEnv(t,
+			&fsVerifyTestFilerServer{},
+			&fsVerifyTestVolumeServer{missingNeedles: map[uint64]bool{42: true}})
+		defer missingCleanup()
+		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, missingLoc, healthyLoc)
+
+		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		if verified {
+			t.Error("a replica missing the needle must fail verification")
 		}
 		if len(missing) != 0 {
 			t.Error("needle present somewhere must not be prunable")
