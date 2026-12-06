@@ -149,10 +149,6 @@ Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`
 - Required: write every `-locationPrefix` for sw-block without a trailing slash, as `/swblock/chunks`. sw-block asks
   for chunk space under the path `/swblock/chunks` itself, so a rule written as `/swblock/chunks/` covers the volume's
   records but not its chunk uploads. That holds for the collection, replication and fsync rules alike.
-- Recommended: stop the master from handing out a file id twice at all. In `master.toml` on every master, set
-  `type = "snowflake"` under `[master.sequencer]`, and a `sequencer_snowflake_id` from 1 to 1023 that differs on each
-  master. sw-block's own deletes check the stored data and are not exposed. The setting stops the reuse for every
-  client of the cluster. Its ids are time-based, so keep the masters' clocks from stepping backwards.
 
 Evidence level: measured for the filer, on SeaweedFS 4.56 with the default filer store. A power loss of the filer host
 right after a HEAD update rolled the volume's HEAD back in 10 of 10 cuts without the fsync rule, and lost the
