@@ -1095,7 +1095,7 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 // same step, so it never reaches the writable list and no release pass can
 // see its record before the copy is in a layout.
 func (t *Topology) registerVolume(vl *VolumeLayout, v *storage.VolumeInfo, dn *DataNode) bool {
-	var ecKey string
+	ecCollection, conflict := "", false
 	// RegisterVolume reads the quarantine record and marks under accessLock;
 	// holding quarantineLock keeps that pair serialized with
 	// releaseResolvedQuarantine's clear-and-delete.
@@ -1103,15 +1103,15 @@ func (t *Topology) registerVolume(vl *VolumeLayout, v *storage.VolumeInfo, dn *D
 	if !t.isQuarantined(dn, v.Id) {
 		if collection, held := t.ecShardsHeld(v.Id); held {
 			t.quarantinedVolumeIds.Store(quarantinedVolume{dn.Id(), v.Id}, quarantinedVolumeState{reported: v.ReadOnly})
-			ecKey = duplicateHit{collection: collection}.layoutKey()
+			ecCollection, conflict = collection, true
 		}
 	}
 	registered := vl.RegisterVolume(v, dn, func(n *DataNode) bool {
 		return t.isQuarantined(n, v.Id)
 	})
 	t.quarantineLock.Unlock()
-	if ecKey != "" {
-		logEcShardConflict(*v, dn, volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), ecKey)
+	if conflict {
+		logEcShardConflict(*v, dn, ecCollection)
 	}
 	return registered
 }
@@ -1161,7 +1161,6 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	if own == nil || !own.HasDataNode(v.Id, dn) {
 		return
 	}
-	ownKey := volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType))
 	ecOnly := len(hits) == 1 && hits[0].vl == nil
 	if !ecOnly {
 		stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
@@ -1169,7 +1168,7 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 		for _, h := range hits {
 			otherKeys = append(otherKeys, h.layoutKey())
 		}
-		glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), ownKey, strings.Join(otherKeys, ", "))
+		glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), strings.Join(otherKeys, ", "))
 	}
 	quarantine := func(n *DataNode, vl *VolumeLayout) {
 		q := quarantinedVolume{n.Id(), v.Id}
@@ -1185,7 +1184,7 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 		t.quarantineLock.Unlock()
 		// every shard registration rechecks; report the record's creation only
 		if ecOnly && !loaded {
-			logEcShardConflict(v, n, ownKey, hits[0].layoutKey())
+			logEcShardConflict(v, n, hits[0].collection)
 		}
 		if t.QuarantineVolumeFn == nil || reported {
 			// enforceQuarantine pushes once the server reports it writable
@@ -1222,12 +1221,12 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 // logEcShardConflict reports a regular copy newly quarantined beside EC shards
 // of its id. Only a writable copy could have taken writes the shards lack; a
 // read-only one is what an encode holds until it deletes its source.
-func logEcShardConflict(v storage.VolumeInfo, dn *DataNode, ownKey, ecKey string) {
+func logEcShardConflict(v storage.VolumeInfo, dn *DataNode, ecCollection string) {
 	if v.ReadOnly {
-		glog.V(1).Infof("volume id %d: %s holds a read-only regular copy under %s beside its %s; keeping it read-only", v.Id, dn.Id(), ownKey, ecKey)
+		glog.V(1).Infof("volume id %d: %s holds a read-only regular copy in collection %q beside EC shards in collection %q; keeping it read-only", v.Id, dn.Id(), v.Collection, ecCollection)
 		return
 	}
-	glog.Warningf("volume id %d: %s reports a writable regular copy under %s beside its %s; marking it read-only", v.Id, dn.Id(), ownKey, ecKey)
+	glog.Warningf("volume id %d: %s reports a writable regular copy in collection %q beside EC shards in collection %q; marking it read-only", v.Id, dn.Id(), v.Collection, ecCollection)
 }
 
 // releaseResolvedQuarantine lifts read-only marks once the conflicting copy
