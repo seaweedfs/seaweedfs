@@ -1,6 +1,9 @@
 package answer_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"testing"
@@ -47,5 +50,40 @@ func TestCertificatePoolSkipsUnparseableAlternatives(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A header-bearing current certificate must not make an otherwise expired
+// loadable bundle pass local date validation: AppendCertsFromPEM ignores it.
+func TestCertificatePoolHeaderDoesNotMakeExpiredRootsCurrent(t *testing.T) {
+	now := time.Now()
+	good := authtest.NewCA(t, "current-header-only")
+	block, _ := pem.Decode(good.PEM)
+	block.Headers = map[string]string{"Ignored": "header"}
+	header := pem.EncodeToMemory(block)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := *good.Cert
+	expired.PublicKey = &key.PublicKey
+	expired.NotBefore, expired.NotAfter = now.Add(-2*time.Hour), now.Add(-time.Hour)
+	der, err := x509.CreateCertificate(rand.Reader, &expired, &expired, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	bundle := append(append([]byte{}, expiredPEM...), header...)
+	baseline, onlyExpired := x509.NewCertPool(), x509.NewCertPool()
+	if !baseline.AppendCertsFromPEM(bundle) || !onlyExpired.AppendCertsFromPEM(expiredPEM) || !baseline.Equal(onlyExpired) {
+		t.Fatal("fixture must load only the expired root")
+	}
+	pool, err := answer.CertificatePool(bundle, now)
+	if err == nil || pool != nil {
+		t.Fatalf("header-bearing certificate rescued expired roots: pool=%v err=%v", pool, err)
+	}
+	policy, check := answer.PolicyOf(err)
+	if check != nil || policy.Exit != 78 || policy.Retryable || policy.Retry != answer.Never {
+		t.Fatalf("policy=%+v check=%v err=%v", policy, check, err)
 	}
 }
