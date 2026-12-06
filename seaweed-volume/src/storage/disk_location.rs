@@ -487,22 +487,27 @@ impl DiskLocation {
         let base = volume_file_name(&self.directory, collection, vid);
         let dat_path = format!("{}.dat", base);
 
-        // Custom ratio comes from the volume's own .vif; the server holds no
-        // cluster EC config in memory.
-        let data_shards = ec_data_shards_from_vif(
+        // Custom ratio and source size come from the encode's own .vif; the
+        // server holds no cluster EC config in memory.
+        let Ok(encode_info) = ec_encode_vif(
             &self.directory,
             &self.idx_directory,
             &self.store_dirs,
             collection,
             vid,
-        );
-        if data_shards == 0 {
+        ) else {
             warn!(
                 volume_id = vid.0,
                 "sibling .vif files disagree on the encode; keeping EC shards"
             );
             return true;
-        }
+        };
+        let data_shards = encode_info
+            .as_ref()
+            .and_then(|vi| vi.ec_shard_config.as_ref())
+            .map(|c| c.data_shards as usize)
+            .filter(|&ds| ds > 0)
+            .unwrap_or(DATA_SHARDS_COUNT);
 
         // On-disk .dat: an empty <= superblock one is a stub; a transient stat
         // error keeps the shards rather than deleting.
@@ -573,8 +578,7 @@ impl DiskLocation {
         // it (e.g. a replica that kept taking writes), so its size says nothing
         // about these shards: keep them, and leave the .dat unloaded so it
         // cannot collide with the EC volume.
-        let recorded =
-            ec_recorded_dat_file_size(&self.directory, &self.idx_directory, collection, vid);
+        let recorded = encode_info.as_ref().map_or(0, |vi| vi.dat_file_size);
         if recorded > 0
             && dat_size != recorded
             && actual_shard_size == Some(calculate_expected_shard_size(recorded, data_shards))
@@ -1482,9 +1486,6 @@ fn calculate_expected_shard_size(dat_file_size: i64, data_shards: usize) -> i64 
     shard_size
 }
 
-/// Resolve the EC data-shard count from the volume's own `.vif` (the volume
-/// server never holds the cluster EC config in memory), checking the data dir
-/// then the idx dir. Falls back to the default ratio when no EC `.vif` is found.
 /// Remove a file, treating a missing file as success but propagating real errors
 /// (permissions, disk full). Mirrors Go's removeFileIfExists so a teardown failure
 /// surfaces instead of silently leaving stale artifacts.
@@ -1495,26 +1496,37 @@ fn rm_if_present(path: String) -> io::Result<()> {
     }
 }
 
-fn ec_data_shards_from_vif(
+/// The `.vif` describing the encode of an EC volume: the first with an EC
+/// shard config in the data dir, the idx dir, then the sibling data dir the
+/// mount takes it from under a shared idx dir. Without one it falls back to
+/// the first `.vif` found in the data or idx dir. Err when sibling `.vif`
+/// files disagree on the run. Mirrors Go's ecEncodeVolumeInfo.
+fn ec_encode_vif(
     directory: &str,
     idx_directory: &str,
     store_dirs: &[String],
     collection: &str,
     vid: VolumeId,
-) -> usize {
+) -> Result<Option<VifVolumeInfo>, ()> {
+    let has_ec_config = |vi: &VifVolumeInfo| {
+        vi.ec_shard_config
+            .as_ref()
+            .is_some_and(|c| c.data_shards > 0)
+    };
+    let mut fallback: Option<VifVolumeInfo> = None;
     for dir in [directory, idx_directory] {
         let vif = format!("{}.vif", volume_file_name(dir, collection, vid));
-        if let Some(ds) = fs::read_to_string(&vif)
+        if let Some(vi) = fs::read_to_string(&vif)
             .ok()
             .and_then(|s| serde_json::from_str::<VifVolumeInfo>(&s).ok())
-            .and_then(|vi| vi.ec_shard_config)
-            .map(|c| c.data_shards as usize)
-            && ds > 0
         {
-            return ds;
+            if has_ec_config(&vi) {
+                return Ok(Some(vi));
+            }
+            fallback.get_or_insert(vi);
         }
         if directory == idx_directory {
-            break;
+            return Ok(fallback);
         }
     }
     match crate::storage::erasure_coding::ec_volume::sibling_ec_config_vif(
@@ -1523,44 +1535,10 @@ fn ec_data_shards_from_vif(
         store_dirs,
         collection,
         vid,
-    ) {
-        Err(()) => return 0,
-        Ok(Some(vi)) => {
-            if let Some(ds) = vi.ec_shard_config.map(|c| c.data_shards as usize)
-                && ds > 0
-            {
-                return ds;
-            }
-        }
-        Ok(None) => {}
+    )? {
+        Some(vi) if has_ec_config(&vi) => Ok(Some(vi)),
+        _ => Ok(fallback),
     }
-    DATA_SHARDS_COUNT
-}
-
-/// The encode-source `.dat` size recorded in the volume's `.vif` in the data
-/// dir or the idx dir, or 0 when none records it. Mirrors Go's
-/// ecRecordedDatFileSize.
-fn ec_recorded_dat_file_size(
-    directory: &str,
-    idx_directory: &str,
-    collection: &str,
-    vid: VolumeId,
-) -> i64 {
-    for dir in [directory, idx_directory] {
-        let vif = format!("{}.vif", volume_file_name(dir, collection, vid));
-        if let Some(size) = fs::read_to_string(&vif)
-            .ok()
-            .and_then(|s| serde_json::from_str::<VifVolumeInfo>(&s).ok())
-            .map(|vi| vi.dat_file_size)
-            && size > 0
-        {
-            return size;
-        }
-        if directory == idx_directory {
-            break;
-        }
-    }
-    0
 }
 
 /// Parse a volume filename like "collection_42.dat" or "42.dat" into (collection, VolumeId).
@@ -2063,6 +2041,50 @@ mod tests {
         assert!(
             !loc.validate_ec_volume("", VolumeId(76)),
             "partial shards of an interrupted re-encode must not be kept for a stale .vif",
+        );
+    }
+
+    // Under a shared -dir.idx the encode's .vif can sit on a sibling data
+    // disk, where the mount also takes it from. The recorded source size must
+    // be read from there too, or the shards fall back to the .dat size check.
+    #[test]
+    fn test_validate_ec_volume_foreign_dat_keeps_shards_with_sibling_vif() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let (data_a, data_b, idx) = (
+            format!("{root}/a"),
+            format!("{root}/b"),
+            format!("{root}/idx"),
+        );
+        for d in [&data_a, &data_b, &idx] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let mut loc = DiskLocation::new(
+            &data_a,
+            &idx,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.store_dirs = vec![data_a.clone(), data_b.clone()];
+        let vid = VolumeId(78);
+        let base_a = volume_file_name(&data_a, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+
+        let source_size = 30 * 1024 * 1024i64;
+        write_ec_vif(&volume_file_name(&data_b, "", vid), source_size);
+        write_sized(&format!("{}.ecx", volume_file_name(&idx, "", vid)), 0);
+        write_sized(
+            &format!("{}.ec09", base_a),
+            calculate_expected_shard_size(source_size, ds),
+        );
+        write_sized(&format!("{}.dat", base_a), source_size + 10 * 1024 * 1024);
+
+        assert!(
+            loc.validate_ec_volume("", vid),
+            "the sibling .vif's source size was ignored and the shards would be deleted",
         );
     }
 
