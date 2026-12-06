@@ -305,15 +305,17 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	t.quarantineLock.Lock()
 	v, ok := t.quarantinedVolumeIds.Load(q)
 	if !ok {
-		if _, held := t.ecShardsHeld(vi.Id); !held {
+		ecCollection, held := t.ecShardsHeld(vi.Id)
+		if !held {
 			t.quarantineLock.Unlock()
 			return vi
 		}
 		// Recorded before the copy registers, so it never reaches the
-		// writable list; the duplicate check its registration starts
-		// reports it.
+		// writable list.
 		v = quarantinedVolumeState{}
 		t.quarantinedVolumeIds.Store(q, v)
+		ownKey := volumeLayoutKey(vi.Collection, vi.ReplicaPlacement, vi.Ttl, types.ToDiskType(vi.DiskType))
+		defer logEcShardConflict(vi, dn, ownKey, duplicateHit{collection: ecCollection}.layoutKey())
 	}
 	if t.takeQuarantineRetryLocked(q) {
 		// A failed writable push re-armed this record; hand the release pass
@@ -1137,12 +1139,8 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 		return
 	}
 	ownKey := volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType))
-	if len(hits) == 1 && hits[0].vl == nil {
-		// Not an id reuse: an encode keeps its read-only source beside the
-		// new shards until it deletes it, and a decode keeps its new volume
-		// beside the shards until it deletes them.
-		glog.Warningf("volume id %d: %s reports a regular copy under %s beside its %s; marking the regular copies read-only", v.Id, dn.Id(), ownKey, hits[0].layoutKey())
-	} else {
+	ecOnly := len(hits) == 1 && hits[0].vl == nil
+	if !ecOnly {
 		stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
 		var otherKeys []string
 		for _, h := range hits {
@@ -1157,11 +1155,15 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			reported = vi.ReadOnly
 		}
 		t.quarantineLock.Lock()
-		t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
+		_, loaded := t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
 		if vl != nil {
 			vl.SetVolumeQuarantined(n, v.Id)
 		}
 		t.quarantineLock.Unlock()
+		// every shard registration rechecks; report the record's creation only
+		if ecOnly && !loaded {
+			logEcShardConflict(v, n, ownKey, hits[0].layoutKey())
+		}
 		if t.QuarantineVolumeFn == nil || reported {
 			// enforceQuarantine pushes once the server reports it writable
 			return
@@ -1192,6 +1194,17 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			quarantine(n, h.vl)
 		}
 	}
+}
+
+// logEcShardConflict reports a regular copy newly quarantined beside EC shards
+// of its id. Only a writable copy could have taken writes the shards lack; a
+// read-only one is what an encode holds until it deletes its source.
+func logEcShardConflict(v storage.VolumeInfo, dn *DataNode, ownKey, ecKey string) {
+	if v.ReadOnly {
+		glog.V(1).Infof("volume id %d: %s holds a read-only regular copy under %s beside its %s; keeping it read-only", v.Id, dn.Id(), ownKey, ecKey)
+		return
+	}
+	glog.Warningf("volume id %d: %s reports a writable regular copy under %s beside its %s; marking it read-only", v.Id, dn.Id(), ownKey, ecKey)
 }
 
 // releaseResolvedQuarantine lifts read-only marks once the conflicting copy
