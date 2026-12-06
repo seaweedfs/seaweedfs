@@ -179,6 +179,7 @@ func (fh *FileHandle) entrySnapshot(dir string) *filer.Entry {
 
 func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	if entry != nil {
+		ownChunkIds(entry.Chunks)
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
 		if fh.entryChunkGroup != nil {
@@ -198,6 +199,18 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 		glog.Fatalf("setting file handle entry to nil")
 	}
 	fh.entry.SetEntry(entry)
+}
+
+// ownChunkIds gives chunks in the compact form the filer stores them in (a
+// file id object and no id string) their id string, before a handle shares
+// them. Call it only on chunks no other goroutine can reach yet. The filer
+// sends its events and acknowledgments with chunks in that form, and
+// GetFileIdString writes the string into a chunk the first time it is asked
+// for. A handle's chunks are read under different locks (reads and uploads
+// under the ChunkGroup's section locks, a flush outside the entry lock), so a
+// chunk shared without its string would be written by its readers.
+func ownChunkIds(chunks []*filer_pb.FileChunk) {
+	filer_pb.AfterEntryDeserialization(chunks)
 }
 
 // installAckedEntry installs filer-acknowledged state under the handle lock
@@ -236,6 +249,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 		inSent[contentChunkKey(c)] = true
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
+	ownChunkIds(merged.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := merged.Chunks

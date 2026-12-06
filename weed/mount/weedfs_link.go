@@ -357,6 +357,7 @@ func (fh *FileHandle) adoptLinkChangeLocked(stored *filer_pb.Entry, versionTsNs 
 		return
 	}
 	linked := proto.Clone(stored).(*filer_pb.Entry)
+	ownChunkIds(linked.Chunks)
 	fh.wfs.mapPbIdFromFilerToLocal(linked)
 	if fh.dirtyMetadata {
 		fh.UpdateEntry(func(entry *filer_pb.Entry) {
