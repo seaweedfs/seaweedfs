@@ -264,6 +264,28 @@ func TestDelayedRenameOfAForgottenEarlierFileLeavesTheNextOne(t *testing.T) {
 	}
 }
 
+// With -nfsExport the table keeps the path of a file the kernel forgot, so the
+// next tmp file can still be at its name, forgotten between its close and its
+// own rename, when the delayed rename of the earlier file arrives.
+func TestDelayedRenameOfAnEarlierFileLeavesTheNextForgottenOne(t *testing.T) {
+	wfs, _ := staleRenameRound(t, false)
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(staleLaterInode, 1, nil, nil)
+	applySubscribed(t, wfs, staleRenameEvent(staleEarlierInode, staleEarlierCrt))
+	if got, _ := wfs.inodeToPath.GetForgottenPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("round k+1's forgotten tmp file is retained at %q, want the tmp name", got)
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleEarlierInode); got != "/dir/0100.json" {
+		t.Fatalf("round k's file answers to %q, want the status name", got)
+	}
+	own := staleRenameEvent(staleLaterInode, staleLaterCrt)
+	own.TsNs++
+	applySubscribed(t, wfs, own)
+	if got, _ := wfs.inodeToPath.GetForgottenPath(staleLaterInode); got != "/dir/0100.json" {
+		t.Fatalf("round k+1's own rename left its forgotten file retained at %q, want the status name", got)
+	}
+}
+
 // A peer's rename names a file by the number its creator stored, which says
 // nothing about the numbers here, so it moves whatever the table has at the
 // source: here a file the table knows by another number.
