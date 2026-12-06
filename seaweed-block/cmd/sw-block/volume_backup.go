@@ -485,7 +485,11 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 				}
 			}
 			policy, detail := operatorAnswer(err, answer.VolumePlacement)
-			if policy.Retry == answer.Never && !policy.Retryable {
+			// Only blockmaster's own refusal settles that the volume stays
+			// unplaced. An interrupted step (Ctrl-C) or one that failed here
+			// before an answer (a credential or connection error) leaves both
+			// ways open: the same command finishes the restore.
+			if restoreStepAnswered(ctx, err) && policy.Retry == answer.Never && !policy.Retryable {
 				fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, detail, abort)
 				return policy.Exit
 			}
@@ -710,4 +714,22 @@ var workspaceBindPlace = func(ctx context.Context, master string, b *control.Wor
 	}
 	defer conn.Close()
 	return bindAndPlace(ctx, control.NewWorkspaceServiceClient(conn), b, replica)
+}
+
+// restoreStepAnswered says whether err is blockmaster's own answer to a
+// restore step, not an interruption or a failure on this side before an
+// answer (cancellation, a deadline, no connection, refused credentials).
+func restoreStepAnswered(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch st.Code() {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.Unknown, codes.Unauthenticated:
+		return false
+	}
+	return true
 }
