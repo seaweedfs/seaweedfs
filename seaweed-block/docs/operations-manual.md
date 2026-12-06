@@ -680,8 +680,11 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
      serving process refuses the finalize and names its host and volume. A clean ACKed release and a lease proven
      ended are excluded from this serving check; a placement alone is not proof of serving. During the durable
-     finalize and after level 1 commits, first serving deadlines and all renewal paths require the current process's
-     level-1 report. A replacement old process cannot extend a live lease; capable renewals remain nonblocking.
+     finalize and after level 1 commits, first serving deadlines and all renewal paths require the latest level-1
+     report blockmaster received for the volume. An old replacement's renewals are refused once blockmaster has
+     received that process's own report; the first-heartbeat wait orders a v1.1.2 process's renewals after its own
+     report but does not identify the caller. A delayed report can stand in for a newer process: the operator rule
+     above covers that until the finalize completes (see "What remains"). Capable renewals remain nonblocking.
      Moves and authority publication may place an unreported target; an issued move does not permit serving.
      The target starts, reports, and obtains a checked renewal reply before it serves.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
