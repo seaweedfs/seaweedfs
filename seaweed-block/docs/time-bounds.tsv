@@ -83,11 +83,11 @@ cmd/sw-block/main.go	runOpsGenerateHelmValues	context.WithTimeout	1	per-call	NON
 cmd/sw-block/main.go	loadObservationVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/mini.go	miniRun.ready	time.Now().Add	1	per-call	NONE: no model row maps this file yet	mini cluster start wait
 cmd/sw-block/mini.go	miniRun.ready	time.After	1	control-timer	NONE: no model row maps this file yet	start-wait poll
+cmd/sw-block/mini.go	miniRun.resolveLayoutID	time.Now().Add	1	per-call	NONE: no model row maps this file yet	mini cluster resolve wait
+cmd/sw-block/mini.go	miniRun.resolveLayoutID	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/mini.go	miniRun.resolveLayoutID	time.After	1	control-timer	NONE: no model row maps this file yet	resolve-wait poll
 cmd/sw-block/mini.go	miniRun.stop	time.After	1	per-call	NONE: no model row maps this file yet	mini cluster stop wait
-cmd/sw-block/mini.go	mini	time.Now().Add	1	per-call	NONE: no model row maps this file yet	mini cluster resolve wait
-cmd/sw-block/mini.go	mini	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/mini.go	mini	time.After	1	control-timer	NONE: no model row maps this file yet	resolve-wait poll
-cmd/sw-block/mini.go	mini	time.After	2	control-timer	NONE: no model row maps this file yet	resolve-wait poll
+cmd/sw-block/mini.go	mini	time.After	1	control-timer	NONE: no model row maps this file yet	trial child-health poll
 cmd/sw-block/shell.go	inspectionShell.execute	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/shell_check.go	inspectionShell.check	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/snapshot_operation.go	chunkObserveSnapshot	context.WithTimeout	1	per-call	SnapOps.Send	one CLI request (operator --timeout)
@@ -198,6 +198,7 @@ core/frontend/nvmerdma/target.go	providerBackend.Sync	context.WithTimeout	1	per-
 core/frontend/ublk/device_linux.go	openWhenPresent	time.Now().Add	1	per-call	NONE: no model row maps this file yet	one ublk device open wait
 core/frontend/ublk/lifecycle.go	settleQueues	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait
 core/frontend/write_budget.go	WithWriteBudget	context.WithDeadline	1	per-call	NONE: no model row maps this file yet	one guest write command's budget
+core/host/master/format_gate.go	Host.failUncertainFormatFinalize	time.AfterFunc	1	availability-contract	FormatGate.Finalize	one-second fail-stop fallback independent of a blocked diagnostic sink
 core/host/master/host.go	New	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.ReadTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.WriteTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection

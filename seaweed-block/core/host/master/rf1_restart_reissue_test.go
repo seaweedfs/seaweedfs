@@ -191,6 +191,7 @@ func TestRF1RefreshDecidedBeforeACrossHostMoveIsNotApplied(t *testing.T) {
 	if _, err = ws.RegisterWorkspaceBinding(ctx, dst); err != nil {
 		t.Fatal(err)
 	}
+	h.reads.note("node-b", "rt", "", 1) // target report precedes move grant
 	grant, err := ws.MoveWorkspace(ctx, &control.WorkspaceMove{RequestId: "clean-1", VolumeId: "rt", ExpectedReplicaId: "r1", ExpectedEpoch: line.Epoch,
 		TargetReplicaId: "r1", TargetServerId: "node-b", TargetDataAddr: dst.DataAddr, TargetCtrlAddr: dst.CtrlAddr, Kind: "clean"})
 	if err != nil || !grant.Issued {

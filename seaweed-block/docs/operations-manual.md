@@ -236,6 +236,9 @@ retains the earlier isolation guidance.
    `install`, not `mv`: with SELinux, a file moved from a home directory keeps its home label and systemd may refuse
    to run it.
 
+   blockvolume's volume locks are always in `/run/sw-block/locks` under the units. Only `sw-block mini`, a one-user
+   trial, keeps them under its own `--dir`; blockvolume refuses that override under systemd.
+
 Do **not** enable `sw-blockvolume.service`. It is the single-volume example for the `--topology` setup, which cannot
 serve a walstore-chunk volume. This manual runs each volume as the template unit `sw-blockvolume@<volume>.service`,
 which `sw-block volume start` creates (section 3). `sw-blockmaster.service` is enabled in section 2.
@@ -668,7 +671,80 @@ writing the v1.0 format until you finalize. Until then you can go back.
    **Going back** before the finalize: reinstall the v1.0.x binaries in reverse order (each holder, then
    blockmaster), restarting each the same way. The v1.1 CLI can stay.
 
-5. **Finalize** once every holder runs v1.1:
+5. **Finalize** once every holder runs v1.1.
+
+   **Hard rule: from the end of the upgrade until `sw-block cluster finalize-format` completes, no v1.0.x volume process
+   may run on any host, and none may start.**
+
+   Check it on **every host itself**. blockmaster's view cannot show it, so do not rely on it.
+
+   `blockvolume --version` prints the build's revision, not a release number:
+   `blockvolume revision=<commit> modified=<true|false|unknown>`. Compare every line with the line the v1.1.x binary
+   you installed on that host prints.
+
+   ```sh
+   # 0. The reference line: the v1.1.x blockvolume binary you installed on this host.
+   /usr/local/bin/blockvolume --version
+   # 1. Every RUNNING volume process: /proc/<pid>/exe runs the image that process is running,
+   #    even if an upgrade has since replaced the file on disk.
+   for pid in $(pgrep -x blockvolume); do printf '%s ' "$pid"; sudo /proc/"$pid"/exe --version; done
+   # 2. The binary each unit would start on a restart: every unit, loaded or not and under any name, that
+   #    mentions blockvolume. That covers a copy of the shipped unit (such as archive-volume.service), an
+   #    instance enabled by a link, and an instance-only override (such as
+   #    sw-blockvolume@v1.service.d/override.conf); an enabled but stopped unit is not loaded, so the unit
+   #    paths are searched as well as the loaded list. systemctl cat <unit> shows the unit with its drop-ins.
+   units=$( { for p in $(systemd-analyze unit-paths); do grep -RlE blockvolume "$p" 2>/dev/null; done |
+                sed -n 's#.*/\([^/]*\.service\)\(\.d/[^/]*\)\{0,1\}$#\1#p'
+              systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
+                while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
+            } | sort -u)
+   #    Every non-empty ExecStart, ExecStartPre, ExecStartPost and ExecReload value of every selected unit is
+   #    checked, including values a later drop-in overrides (systemd allows blanks around "="; an empty value
+   #    only resets that list). Only a binary
+   #    named exactly blockvolume is run, with --version. Anything else (a renamed binary, a wrapper such as env
+   #    or /bin/sh -c, a site script, no binary) is never run: its line says "NOT a blockvolume binary", which is
+   #    not the reference line, so the rule below stops on it until you have confirmed that unit by hand.
+   for u in $units; do
+     systemctl cat "$u" |
+       sed -n 's/^[[:blank:]]*Exec\(Start\|StartPre\|StartPost\|Reload\)[[:blank:]]*=[[:blank:]]*//p' |
+       while IFS= read -r v; do
+         [ -n "$v" ] || continue
+         b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
+         if [ "${b##*/}" = blockvolume ]; then
+           printf '%s %s ' "$u" "$b"; "$b" --version </dev/null
+         else
+           printf '%s %s NOT a blockvolume binary: confirm by hand\n' "$u" "${b:-<no-binary>}"
+         fi
+       done
+   done
+   ```
+
+   Every line of steps 1 and 2 must end with exactly the reference line (after the pid, or the unit and path), with
+   `modified=false`. A line with another
+   revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
+   shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
+   back while the finalize runs.
+
+   Steps 1 and 2 are helpers, not the rule. They find units by the text `blockvolume`, so a unit or script that
+   starts a renamed binary without naming it is not found. **Confirm that no other unit or script on this host
+   starts a v1.0.x volume binary** before the finalize.
+
+   **Also:** wait at least 30 seconds after the last start or restart of any volume process before running the
+   finalize. In that time a running process normally reports its read level, and the finalize refuses while the latest
+   report for a volume shows an older level, so the wait usually catches a process that was missed. A report can be
+   delayed without bound (see "What remains"), so the wait does not replace the hard rule.
+
+   **What remains (stated, not closed in v1.1.2):**
+   - The finalize judges each serving volume by the last heartbeat report blockmaster received for that volume.
+   - A report delayed in the network or inside blockmaster can arrive after a newer process's report and stand in for
+     it. No wait bounds that delay. The delayed report can come from a process that has since stopped, including an
+     old one.
+   - What keeps the finalize safe in that case is which process can still serve: with no v1.0.x process running or
+     able to start, every process that can serve a volume reads the v1.1 format, whatever report blockmaster received
+     last.
+   - v1.1.3 carries the process identity on every lease renewal and at the finalize, which removes this rule.
+
+   Then:
 
    ```sh
    sw-block cluster finalize-format --master 127.0.0.1:9180 --json
@@ -677,9 +753,20 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **Refused** (exit 2, `FORMAT_HOSTS_TOO_OLD`) while a holder still runs v1.0.x. That holder reports format
      level 0 and is named in `hosts` (for example `"reported":"volume v1 reads level 0"`). Upgrade it, or move its
      volume, and run the finalize again.
-   - **`listed`** names the hosts the master cannot confirm but that do not block the finalize: a held volume with no
-     report or a stale one, a host with no report, and an old process that holds no volume.
+   - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
+     serving process refuses the finalize and names its host and volume. A clean release or an ended lease does not
+     block. The finalize judges each volume by the last report blockmaster received (see "What remains"). A volume
+     moved to a new host is not served there until the new process starts, reports, and obtains a checked renewal
+     reply.
+   - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
+     placement with no report, a host with no work or report, a stale report at any level, or a fresh level-0 report
+     from a process that holds no volume.
+   - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
+     intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
+     ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
+     after recovery before retrying. A failure before replacement leaves level 0 and can be retried.
    - **Exit codes:** **0** finalized or already finalized; **2** typed precondition/argument refusal; **75** proven unsent remote failure; **3** unknown answer (read the current level before retrying); **5** authentication rejection; **78** local credential/configuration failure; **4** unproven integrity readout; **1** other definite failure or caller cancellation/deadline before send. An unknown answer does not prove the level unchanged.
+     After a persistence fault the recovered level may be 0 or 1.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 

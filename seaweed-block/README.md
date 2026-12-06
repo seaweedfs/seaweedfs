@@ -116,23 +116,25 @@ TAG=v1.1.1
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
-export PATH="$PWD:$PATH"     # so the sw-block commands that mini prints run as shown
+# v1.1.1 prerequisite: its child lookup uses PATH and its lock is host-wide.
+export PATH="$PWD:$PATH"
+sudo install -d -m 0755 /run/sw-block
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/sw-block/locks
 ./blockvolume --version      # must print the tag's commit
-# blockvolume keeps one lock per volume here, so only one live process serves a volume on a host:
-sudo install -d -m 0755 -o root -g root /run/sw-block
-sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /run/sw-block/locks
 ./sw-block mini --dir ./swb-mini --weed /path/to/weed
 ```
 
-A failed start leaves `--dir` behind: start again with a new `--dir`, or on the same one with `--reuse`.
+From v1.1.2 `mini` needs no `sudo` to start: it keeps the volume lock under `--dir`, prints every command with the
+absolute paths of `sw-block` and `weed`, and on a failed start prints the `--reuse` command that starts again on the
+same `--dir`. With v1.1.1, see its [known issue](docs/releases/v1.1.1.md#known-issue-sw-block-mini-as-a-non-root-user-fixed-in-v112).
 
 **What it shows today:**
 - `mini` starts `weed mini`, `blockmaster` and one `blockvolume`: volume `v1`, 256 MiB, on loopback.
 - It never runs `sudo` itself. It prints the `nvme connect` command that attaches `v1`, and the status, check and
   snapshot commands. After the connect, `sudo nvme list` shows the disk's device (for example `/dev/nvme0n1`).
-- Snapshots of `v1` work at once, through the `sw-block ops chunk snapshot` command it prints. A scheduled
-  `sched-<time>` snapshot also appears soon after the start. A restore into a new volume does not run inside `mini`
-  yet; use the standalone setup for it.
+- Snapshots of `v1` work at once, through the `sw-block ops chunk snapshot` command it prints. From v1.1.2 `mini`
+  takes no scheduled snapshot (with v1.1.1 a scheduled `sched-<time>` snapshot appears soon after the start). A
+  restore into a new volume does not run inside `mini` yet; use the standalone setup for it.
 - To stop: unmount `v1`, run the `sudo nvme disconnect` that `mini` printed, then press Ctrl-C.
 
 **Next:**

@@ -52,6 +52,7 @@ func (r *isolationRig) issueMove(t *testing.T, vol, requestID string) (*control.
 	}
 	q := &control.WorkspaceMove{RequestId: requestID, VolumeId: vol, ExpectedReplicaId: "r1", ExpectedEpoch: 1, TargetReplicaId: "r1",
 		TargetServerId: "node-b", TargetDataAddr: "127.0.0.1:19301", TargetCtrlAddr: "127.0.0.1:19302", Kind: "clean"}
+	r.m.reads.note("node-b", vol, "", 1) // the move target reports before its grant
 	grant, err := r.ws.MoveWorkspace(r.ctx, q)
 	if err != nil {
 		t.Fatal(err)
