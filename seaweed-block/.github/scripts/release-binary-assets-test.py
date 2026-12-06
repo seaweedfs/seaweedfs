@@ -1,6 +1,6 @@
 """Exercise release packaging without Docker, GitHub writes or product builds."""
 from pathlib import Path
-import json, os, subprocess, tarfile, tempfile, unittest
+import json, os, shutil, subprocess, tarfile, tempfile, unittest
 
 HERE = Path(__file__).resolve().parent
 REV = "a" * 40
@@ -8,6 +8,14 @@ DIGEST = "example.invalid/block@sha256:" + "b" * 64
 
 class ReleaseAssets(unittest.TestCase):
     def test_active_root_release_contains_tmpfiles(self):
+        self.run_active_root()
+
+    def test_active_root_release_refuses_an_archive_without_exec_bits(self):
+        # An archive whose binaries lost their exec bits (as a tar made off the
+        # Linux job does) stops the job before SHA256SUMS or any upload.
+        self.run_active_root(strip_exec=True)
+
+    def run_active_root(self, strip_exec=False):
         repo = HERE.parents[2]
         workflow = (repo / '.github/workflows/block-release.yml').read_text()
         step = workflow.split('      - name: Publish matching binary tarball\n', 1)[1]
@@ -20,6 +28,9 @@ class ReleaseAssets(unittest.TestCase):
             for name in ('blockmaster', 'blockvolume', 'sw-block'):
                 (image / name).write_bytes(('#!/bin/sh\necho '+name+' release\n').encode())
                 (image / name).chmod(0o755)
+            if strip_exec:
+                real = shutil.which('tar')
+                (tools / 'tar').write_text('#!/bin/sh\ncase "$*" in *-czf*) exec ' + real + ' --mode=a-x "$@";; esac\nexec ' + real + ' "$@"\n')
             (tools / 'docker').write_text('''#!/usr/bin/env python3
 import os,pathlib,shutil,sys
 a=sys.argv[1:]
@@ -34,8 +45,16 @@ elif a[0]=='cp': shutil.copy2(pathlib.Path(os.environ['IMAGE'])/a[1].rsplit('/',
                        GITHUB_REPOSITORY='example/block', NOTES=str(root/'notes'))
             result = subprocess.run(['bash', '-c', script], cwd=repo, env=env,
                                     capture_output=True, text=True, timeout=15)
+            if strip_exec:
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn('refusing to publish: blockmaster', result.stderr)
+                self.assertFalse((root/'block-release/SHA256SUMS').exists())
+                return
             self.assertEqual(result.returncode, 0, result.stderr)
             with tarfile.open(root/'block-release/sw-block-v1.1.2-linux-amd64.tar.gz') as tar:
+                for member in tar.getmembers():
+                    if member.name != 'sw-block.tmpfiles.conf':
+                        self.assertEqual(member.mode & 0o111, 0o111, member.name)
                 self.assertEqual(set(tar.getnames()), {'blockmaster', 'blockvolume', 'sw-block', 'sw-block.tmpfiles.conf'})
                 self.assertEqual(tar.extractfile('sw-block.tmpfiles.conf').read(),
                                  (repo/'seaweed-block/deploy/systemd/sw-block.tmpfiles.conf').read_bytes())
