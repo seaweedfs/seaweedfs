@@ -883,3 +883,28 @@ func TestQuarantineWritablePushKeepsNewerFreeze(t *testing.T) {
 	require.False(t, isWritable(t, topo, v), "the release must keep the freeze reported during the push")
 	requireOnlyMarked(t, recorder.to(dn1))
 }
+
+func TestEcReleaseFollowsServerMarkingItWritable(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	reportVolume(topo, dn1, true)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	// a failed encode reopens the source, which tells the master at once,
+	// and its shards are reported gone before the source's next heartbeat
+	vl := topo.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType))
+	topo.SetVolumeWritable(vl, dn1, v.Id)
+	deleteEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.True(t, isWritable(t, topo, v), "the release must restore the flag the server last sent")
+	require.Empty(t, recorder.to(dn1), "the master never marked the copy")
+}

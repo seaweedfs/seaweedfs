@@ -360,12 +360,16 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 
 // SetVolumeWritable applies a volume server's own word that its copy of vid
 // takes writes again, as a vacuum sends after its commit. A quarantined copy
-// keeps its layout mark; the heartbeat that repeats the flag marks the server
-// again.
+// keeps its layout mark, and a release restores the flag; the heartbeat that
+// repeats it marks the server again.
 func (t *Topology) SetVolumeWritable(vl *VolumeLayout, dn *DataNode, vid needle.VolumeId) {
 	t.quarantineLock.Lock()
 	defer t.quarantineLock.Unlock()
-	if t.isQuarantined(dn, vid) {
+	q := quarantinedVolume{dn.Id(), vid}
+	if v, ok := t.quarantinedVolumeIds.Load(q); ok {
+		state := v.(quarantinedVolumeState)
+		state.reported = false
+		t.quarantinedVolumeIds.Store(q, state)
 		dn.SetVolumeReadOnly(vid, false)
 		return
 	}
