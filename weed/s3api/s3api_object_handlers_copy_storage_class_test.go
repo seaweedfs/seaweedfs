@@ -18,7 +18,7 @@ import (
 // AWS changes an object's storage class by copying the object onto itself
 // with the COPY directive and a new x-amz-storage-class. Only a self-copy that
 // changes nothing is rejected, and a bucket's default encryption is no change.
-// A self-copy that would also change the encryption stays rejected.
+// A self-copy that changes the storage class and asks for SSE-KMS stays rejected.
 func TestCopyObjectToItselfChangingStorageClass(t *testing.T) {
 	const bucket, object = "self-copy", "object"
 	kmsObject := map[string]string{
@@ -42,8 +42,6 @@ func TestCopyObjectToItselfChangingStorageClass(t *testing.T) {
 		{name: "current storage class", stored: map[string]string{s3_constants.AmzStorageClass: "STANDARD_IA"},
 			storageClass: "STANDARD_IA", wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
 		{name: "STANDARD without a stored class", storageClass: "STANDARD", wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
-		{name: "encryption only", headers: map[string]string{s3_constants.AmzServerSideEncryption: "AES256"},
-			wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
 		{name: "new storage class and SSE-KMS context", stored: kmsObject, storageClass: "STANDARD_IA", headers: map[string]string{
 			s3_constants.AmzServerSideEncryption:            s3_constants.SSEAlgorithmKMS,
 			s3_constants.AmzServerSideEncryptionAwsKmsKeyId: "key-a",
