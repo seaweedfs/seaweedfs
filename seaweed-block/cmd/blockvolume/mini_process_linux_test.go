@@ -28,6 +28,16 @@ func assertMiniUnprivileged(t *testing.T) {
 		t.Fatal("non-root qualification must run without uid 0")
 	}
 	p := "/run/sw-block/locks"
+	// A read-only existing file can still be flocked without a directory write.
+	// Refuse qualification if it can even be opened; never mutate the host path.
+	lock, err := os.Open(filepath.Join(p, "v1.lock"))
+	if err == nil {
+		_ = lock.Close()
+		t.Fatal("existing host lock is readable; old host-lock path is usable")
+	}
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EACCES) && !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("host lock file preflight: %v", err)
+	}
 	for {
 		_, err := os.Stat(p)
 		if err == nil {
@@ -81,32 +91,47 @@ type ownedMini struct {
 	leaderKey  string
 	dispatches atomic.Int64
 	// Only the isolated fail-stop controls replace the census or its window.
-	census     func() []int
-	censusWait time.Duration
+	groupExists func() bool
+	census      func() []int
+	censusWait  time.Duration
 }
 
-// Open the leader pidfd before starting Wait: even an already-exited child is
-// still unreaped here, so its numeric PID cannot have been reused.
+const miniShutdownGrace = 35 * time.Second // three 10-second child stops plus margin
+
+// Probe before starting any workload. CLONE_PIDFD then obtains the child's
+// immutable reference atomically with creation, before a cancellation can run.
+func miniPidfdSupport() error {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.PidfdSendSignal(fd, 0, nil, 0)
+}
 func startOwnedMini(t *testing.T, ctx context.Context, bin string, args ...string) *ownedMini {
 	t.Helper()
+	if err := miniPidfdSupport(); err != nil {
+		t.Fatalf("pidfd ownership unavailable before start: %v", err)
+	}
 	p := &ownedMini{cmd: exec.CommandContext(ctx, bin, args...), done: make(chan struct{}), leaderFD: -1}
-	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, PidFD: &p.leaderFD}
 	p.cmd.Stdout, p.cmd.Stderr = &p.output, &p.output
-	p.cmd.WaitDelay = 3 * time.Second
-	p.cmd.Cancel = func() error { return p.signalLeader(unix.SIGTERM) }
+	// os/exec must not kill only the leader after a short WaitDelay. Our
+	// watchdog grants the full product shutdown window, then owns group cleanup.
+	p.cmd.Cancel = func() error { go p.stop(t); return nil }
 	p.mu.Lock() // a context cancellation cannot observe the unopened pidfd
 	if err := p.cmd.Start(); err != nil {
 		p.mu.Unlock()
 		t.Fatal(err)
 	}
-	fd, err := unix.PidfdOpen(p.cmd.Process.Pid, 0)
-	if err != nil {
-		miniFailStop(t, fmt.Sprintf("cannot own leader incarnation: %v", err))
+	if p.leaderFD < 0 {
+		p.mu.Unlock()
+		p.ownershipFailed(t, "atomic leader pidfd missing")
 	}
-	p.leaderFD = fd
 	info, err := miniProc(p.cmd.Process.Pid)
 	if err != nil {
-		miniFailStop(t, fmt.Sprintf("cannot record leader incarnation: %v", err))
+		p.mu.Unlock()
+		p.ownershipFailed(t, fmt.Sprintf("cannot record leader incarnation: %v", err))
 	}
 	p.leaderKey = info.key
 	p.mu.Unlock()
@@ -114,7 +139,26 @@ func startOwnedMini(t *testing.T, ctx context.Context, bin string, args ...strin
 	t.Cleanup(func() { p.stop(t) })
 	return p
 }
+
+// No Wait goroutine exists yet: the unreaped direct child cannot have its
+// PID recycled. Stop and reap it before failing closed with directories kept.
+func (p *ownedMini) ownershipFailed(t *testing.T, why string) {
+	_ = p.cmd.Process.Kill()
+	p.cmd.WaitDelay = time.Second
+	reaped := make(chan struct{})
+	go func() { _ = p.cmd.Wait(); close(reaped) }()
+	select {
+	case <-reaped:
+	case <-time.After(5 * time.Second):
+	}
+	miniFailStop(t, why)
+}
 func (p *ownedMini) signalFD(fd int, sig unix.Signal) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.settled {
+		return os.ErrProcessDone
+	}
 	p.dispatches.Add(1)
 	return unix.PidfdSendSignal(fd, sig, nil, 0)
 }
@@ -124,7 +168,8 @@ func (p *ownedMini) signalLeader(sig unix.Signal) error {
 	if p.settled {
 		return os.ErrProcessDone
 	}
-	return p.signalFD(p.leaderFD, sig)
+	p.dispatches.Add(1)
+	return unix.PidfdSendSignal(p.leaderFD, sig, nil, 0)
 }
 func (p *ownedMini) isSettled() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.settled }
 func (p *ownedMini) settle() {
@@ -148,7 +193,21 @@ func (p *ownedMini) join(t *testing.T, bound time.Duration) error {
 		return nil
 	}
 }
-func (p *ownedMini) stop(t *testing.T) { p.stopOnce.Do(func() { p.stopGroup(t) }) }
+func (p *ownedMini) stop(t *testing.T) {
+	p.stopOnce.Do(func() {
+		if p.isSettled() {
+			return
+		}
+		_ = p.signalLeader(unix.SIGTERM)
+		select {
+		case <-p.done:
+			p.assertStopped(t)
+			return
+		case <-time.After(miniShutdownGrace):
+		}
+		p.stopGroup(t)
+	})
+}
 
 // Never signal a numeric PGID. While the original leader is stopped, its
 // group identity cannot disappear; capture and stop each member by pidfd.
@@ -262,7 +321,17 @@ func (p *ownedMini) assertStopped(t *testing.T) {
 		} else {
 			live = miniGroupLive(t, p.cmd.Process.Pid)
 		}
-		if len(live) == 0 {
+		// A /proc listing is not atomic: a member can fork then disappear
+		// between list and stat. Signal 0 is only an existence query (never a
+		// numeric effect signal); ESRCH proves the entire group is now absent.
+		absent := false
+		if p.groupExists != nil {
+			absent = !p.groupExists()
+		} else {
+			err := unix.Kill(-p.cmd.Process.Pid, 0)
+			absent = errors.Is(err, unix.ESRCH)
+		}
+		if len(live) == 0 && absent {
 			select {
 			case <-p.done:
 				p.settle()
@@ -375,7 +444,7 @@ func TestMiniSettledCleanupDoesNotSignal(t *testing.T) {
 }
 
 func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
-	for _, mode := range []string{"join", "residue", "settled"} {
+	for _, mode := range []string{"join", "residue", "missed-member", "settled"} {
 		t.Run(mode, func(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "cleanup-ran")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -413,7 +482,7 @@ func TestMiniCleanupFailStopHelper(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	p := &ownedMini{done: make(chan struct{}), leaderFD: -1, censusWait: 10 * time.Millisecond}
+	p := &ownedMini{done: make(chan struct{}), leaderFD: -1, censusWait: 10 * time.Millisecond, groupExists: func() bool { return false }}
 	switch mode {
 	case "join":
 		p.join(t, 10*time.Millisecond)
@@ -421,11 +490,37 @@ func TestMiniCleanupFailStopHelper(t *testing.T) {
 		close(p.done)
 		p.census = func() []int { return []int{1234} }
 		p.assertStopped(t)
+	case "missed-member":
+		close(p.done)
+		p.census = func() []int { return nil }
+		p.groupExists = func() bool { return true }
+		p.assertStopped(t)
 	case "settled":
 		close(p.done)
 		p.census = func() []int { return nil }
 		p.assertStopped(t)
 	default:
 		t.Fatal("invalid control")
+	}
+}
+
+// A four-second shutdown exceeds the old WaitDelay. The context watchdog
+// must let it finish rather than kill its leader before children are stopped.
+func TestMiniContextAllowsChildShutdownGrace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := startOwnedMini(t, ctx, "/bin/sh", "-c", "trap 'sleep 4; echo graceful; exit 0' TERM; echo ready; while :; do sleep .05; done")
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(p.output.String(), "ready") {
+		if time.Now().After(deadline) {
+			t.Fatal("shutdown fixture not ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	_ = p.join(t, miniShutdownGrace+10*time.Second)
+	p.assertStopped(t)
+	if !strings.Contains(p.output.String(), "graceful") {
+		t.Fatalf("shutdown killed prematurely: %s", p.output.String())
 	}
 }

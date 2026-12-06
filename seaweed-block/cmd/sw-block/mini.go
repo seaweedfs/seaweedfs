@@ -292,6 +292,7 @@ func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = lf, lf, nil
+	cmd.Env = []string{}
 	// mini's children are not systemd units even when mini runs under one;
 	// blockvolume refuses mini's lock directory while INVOCATION_ID is set.
 	for _, kv := range os.Environ() {

@@ -24,12 +24,21 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	if weed == "" {
 		t.Fatal("CHUNKSTORE_WEED must name the pinned real SeaweedFS binary")
 	}
+	var err error
+	weed, err = filepath.Abs(weed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bins := os.Getenv("SWBLOCK_TEST_BINS")
 	if bins == "" {
 		bins = t.TempDir()
 		for _, b := range []string{"blockmaster", "blockvolume", "sw-block"} {
 			miniGoBuild(t, filepath.Join(bins, b), "github.com/seaweedfs/seaweed-block/cmd/"+b)
 		}
+	}
+	bins, err = filepath.Abs(bins)
+	if err != nil {
+		t.Fatal(err)
 	}
 	cli := filepath.Join(bins, "sw-block")
 	shift := 3000 + (os.Getpid()*13)%6000
@@ -48,7 +57,7 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	}
 	// The running line precedes the hints; await the last hint without reading
 	// a buffer concurrently with its writer.
-	for !strings.Contains(p.output.String(), weed+" shell -master=") {
+	for !strings.Contains(p.output.String(), miniHintWord(weed)+" shell -master=") {
 		select {
 		case <-p.done:
 			t.Fatalf("mini exited before its hints: %s", p.output.String())
@@ -57,7 +66,12 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	_ = p.cmd.Process.Signal(syscall.SIGINT)
+	if err := miniLockConflict(filepath.Join(dir, "locks", "v1.lock")); err != nil {
+		t.Fatalf("serving holder does not own its trial lock: %v", err)
+	}
+	if err := p.signalLeader(syscall.SIGINT); err != nil {
+		t.Fatalf("could not deliver Ctrl-C: %v", err)
+	}
 	if err := p.join(t, 40*time.Second); err != nil {
 		t.Fatalf("mini after Ctrl-C: %v\n%s", err, p.output.String())
 	}
@@ -70,7 +84,7 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	if strings.Contains(text, "+ sw-block ") || strings.Contains(text, "  sw-block ") {
 		t.Errorf("mini prints a sw-block command without its absolute path")
 	}
-	for _, want := range []string{"  " + cli + " ops workspace show", "  " + cli + " ops chunk snapshot", weed + " shell -master=", "mini takes no scheduled snapshot", cli + " mini --dir "} {
+	for _, want := range []string{"  " + miniHintWord(cli) + " ops workspace show", "  " + miniHintWord(cli) + " ops chunk snapshot", miniHintWord(weed) + " shell -master=", "mini takes no scheduled snapshot", miniHintWord(cli) + " mini --dir "} {
 		if !strings.Contains(text, want) {
 			t.Errorf("mini's output lacks %q", want)
 		}
@@ -90,10 +104,10 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel2()
 	p2 := startOwnedMini(t, ctx2, cli, "mini", "--dir", dir2, "--bin", broken, "--weed", weed, "--port-shift", fmt.Sprint(shift+1))
-	err := p2.join(t, 3*time.Minute+10*time.Second)
+	err = p2.join(t, 3*time.Minute+miniShutdownGrace+10*time.Second)
 	b2 := p2.output.String()
 	t.Logf("failed start:\n%s", b2)
-	if err == nil || !strings.Contains(b2, "start again on it with") || !strings.Contains(b2, cli+" mini --dir "+dir2+" --reuse") {
+	if err == nil || !strings.Contains(b2, "start again on it with") || !strings.Contains(b2, miniHintWord(cli)+" mini --dir "+miniHintWord(dir2)+" --reuse") {
 		t.Fatalf("a failed start: %v", err)
 	}
 	for _, binary := range []string{weed, filepath.Join(broken, "blockmaster"), filepath.Join(broken, "blockvolume")} {
@@ -110,7 +124,7 @@ func miniGoBuild(t *testing.T, out, pkg string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	p := startOwnedMini(t, ctx, "go", "build", "-o", out, pkg)
-	if err := p.join(t, 3*time.Minute+10*time.Second); err != nil {
+	if err := p.join(t, 3*time.Minute+miniShutdownGrace+10*time.Second); err != nil {
 		t.Fatalf("build %s: %v\n%s", pkg, err, p.output.String())
 	}
 	p.assertStopped(t)
@@ -120,4 +134,59 @@ func miniGoBuild(t *testing.T, out, pkg string) {
 func exists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+// Expected command words follow the printed POSIX-shell contract.
+func miniHintWord(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func miniLockConflict(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+		return nil
+	}
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return fmt.Errorf("lock was available")
+	}
+	return err
+}
+
+func TestMiniLockProofRequiresContention(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.lock")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := miniLockConflict(path); err == nil {
+		t.Fatal("unheld file passed the serving-lock proof")
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := miniLockConflict(path); err != nil {
+		t.Fatalf("held lock failed proof: %v", err)
+	}
+}
+
+func TestMiniHintWordsQuoteSpacesAndQuotes(t *testing.T) {
+	for _, row := range []struct{ path, want string }{
+		{"/tmp/bin/sw-block", "/tmp/bin/sw-block"},
+		{"/tmp/bin with space/sw-block", "'/tmp/bin with space/sw-block'"},
+		{"/tmp/it's/weed", `'/tmp/it'\''s/weed'`},
+	} {
+		if got := miniHintWord(row.path); got != row.want {
+			t.Fatalf("%q: got %q want %q", row.path, got, row.want)
+		}
+	}
 }

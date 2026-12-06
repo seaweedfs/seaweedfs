@@ -116,6 +116,10 @@ TAG=v1.1.1
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
+# v1.1.1 prerequisite: its child lookup uses PATH and its lock is host-wide.
+export PATH="$PWD:$PATH"
+sudo install -d -m 0755 /run/sw-block
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/sw-block/locks
 ./blockvolume --version      # must print the tag's commit
 ./sw-block mini --dir ./swb-mini --weed /path/to/weed
 ```
