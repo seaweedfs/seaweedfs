@@ -2,6 +2,7 @@ package topology
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -424,4 +425,123 @@ func TestFailedWritablePushRetriedOnNextReport(t *testing.T) {
 		// can pass before the retried push runs.
 		return !topo.isQuarantined(dn1, v1.Id) && isWritable(t, topo, v1) && writablePushes.Load() >= 2
 	}, 5*time.Second, time.Millisecond, "the next volume report must retry the release and its writable push")
+}
+
+type quarantinePush struct {
+	dn       NodeId
+	readOnly bool
+}
+
+type quarantinePushRecorder struct {
+	mu     sync.Mutex
+	pushes []quarantinePush
+}
+
+func (r *quarantinePushRecorder) push(dn *DataNode, _ needle.VolumeId, readOnly bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pushes = append(r.pushes, quarantinePush{dn.Id(), readOnly})
+	return nil
+}
+
+func (r *quarantinePushRecorder) to(dn *DataNode) []bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var marks []bool
+	for _, p := range r.pushes {
+		if p.dn == dn.Id() {
+			marks = append(marks, p.readOnly)
+		}
+	}
+	return marks
+}
+
+func TestQuarantineLeavesReadOnlyCopyUnpushed(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+
+	dn1 := NewDataNode("server1")
+	dn2 := NewDataNode("server2")
+	v1 := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, ReadOnly: true}
+	v2 := storage.VolumeInfo{Id: 7, Collection: "b", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+	dn1.UpdateVolumes([]storage.VolumeInfo{v1})
+	dn2.UpdateVolumes([]storage.VolumeInfo{v2})
+	topo.GetVolumeLayout(v1.Collection, v1.ReplicaPlacement, v1.Ttl, types.ToDiskType(v1.DiskType)).RegisterVolume(&v1, dn1, nil)
+	topo.GetVolumeLayout(v2.Collection, v2.ReplicaPlacement, v2.Ttl, types.ToDiskType(v2.DiskType)).RegisterVolume(&v2, dn2, nil)
+	topo.flagDuplicateVolumeId(v2, dn2)
+
+	// the mark still takes deletes, so pushing it onto a copy its server
+	// already holds read-only could only relax that copy
+	require.Empty(t, recorder.to(dn1), "a copy already read-only must not be pushed")
+	require.Equal(t, []bool{true}, recorder.to(dn2))
+
+	topo.UnRegisterVolumeLayout(v2, dn2)
+	require.False(t, topo.isQuarantined(dn1, v1.Id))
+	require.Empty(t, recorder.to(dn1), "the release must not open a copy the master never marked")
+	require.False(t, isWritable(t, topo, v1), "the survivor keeps its own read-only state")
+}
+
+func TestQuarantineReleaseFollowsWritableReportAfterMark(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+
+	dn1 := NewDataNode("server1")
+	dn2 := NewDataNode("server2")
+	v1 := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, ReadOnly: true, Version: needle.Version3}
+	v2 := storage.VolumeInfo{Id: 7, Collection: "b", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+	dn1.UpdateVolumes([]storage.VolumeInfo{v1})
+	dn2.UpdateVolumes([]storage.VolumeInfo{v2})
+	topo.GetVolumeLayout(v1.Collection, v1.ReplicaPlacement, v1.Ttl, types.ToDiskType(v1.DiskType)).RegisterVolume(&v1, dn1, nil)
+	topo.GetVolumeLayout(v2.Collection, v2.ReplicaPlacement, v2.Ttl, types.ToDiskType(v2.DiskType)).RegisterVolume(&v2, dn2, nil)
+	topo.flagDuplicateVolumeId(v2, dn2)
+
+	// whoever froze the copy reopens it while the conflict stands: the
+	// master marks it again, and the reopening is what a release restores
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", ReplicaPlacement: 0, Version: uint32(needle.Version3),
+	}}, dn1)
+	topo.duplicateFlagChecks.Wait()
+	require.Equal(t, []bool{true}, recorder.to(dn1))
+	require.False(t, isWritable(t, topo, v1), "the writable report must not lift the quarantine")
+
+	topo.UnRegisterVolumeLayout(v2, dn2)
+	require.False(t, topo.isQuarantined(dn1, v1.Id))
+	require.Equal(t, []bool{true, false}, recorder.to(dn1))
+	require.True(t, isWritable(t, topo, v1), "the release must restore the state the server last chose")
+}
+
+func TestQuarantineReleaseKeepsStricterMarkAfterMark(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+
+	dn1 := NewDataNode("server1")
+	dn2 := NewDataNode("server2")
+	v1 := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+	v2 := storage.VolumeInfo{Id: 7, Collection: "b", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+	dn1.UpdateVolumes([]storage.VolumeInfo{v1})
+	dn2.UpdateVolumes([]storage.VolumeInfo{v2})
+	topo.GetVolumeLayout(v1.Collection, v1.ReplicaPlacement, v1.Ttl, types.ToDiskType(v1.DiskType)).RegisterVolume(&v1, dn1, nil)
+	topo.GetVolumeLayout(v2.Collection, v2.ReplicaPlacement, v2.Ttl, types.ToDiskType(v2.DiskType)).RegisterVolume(&v2, dn2, nil)
+	topo.flagDuplicateVolumeId(v2, dn2)
+	require.Equal(t, []bool{true}, recorder.to(dn1))
+
+	// the mark lands, then something freezes the copy so it refuses deletes
+	// too; that is no longer the master's mark, and a release must keep it
+	for _, canDelete := range []bool{true, false} {
+		topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+			Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true, ReadOnlyCanDelete: canDelete,
+		}}, dn1)
+	}
+	topo.duplicateFlagChecks.Wait()
+
+	topo.UnRegisterVolumeLayout(v2, dn2)
+	require.False(t, topo.isQuarantined(dn1, v1.Id))
+	require.Equal(t, []bool{true}, recorder.to(dn1), "the release must not reopen a copy frozen by someone else")
+	require.False(t, isWritable(t, topo, v1))
 }

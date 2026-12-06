@@ -316,19 +316,25 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 		return vi
 	}
 	state := v.(quarantinedVolumeState)
-	if !state.enforced {
+	// Once the mark lands a report that reads like it, read-only but taking
+	// deletes, may be the mark itself. Any other report is the server's own:
+	// writable after a restart, volume.mark or a vacuum reopening the copy,
+	// or frozen harder by a mark that refuses deletes too.
+	if !state.enforced || !vi.ReadOnly || !vi.ReadOnlyCanDelete {
 		state.reported = vi.ReadOnly
 	}
-	if t.QuarantineVolumeFn == nil || (state.enforced && vi.ReadOnly) {
+	// A copy its server already holds read-only takes no writes, and the
+	// mark, which still takes deletes, would relax a stricter one.
+	if t.QuarantineVolumeFn == nil || vi.ReadOnly {
 		t.quarantinedVolumeIds.Store(q, state)
 		t.quarantineLock.Unlock()
 		return vi
 	}
 	t.quarantineLock.Unlock()
 
-	// The mark never landed on the server, or the server lost it (restart,
-	// manual unquarantine); push it while the conflict stands. The call is
-	// remote, so it runs outside the lock.
+	// The server holds the copy writable: the mark never landed, or the
+	// server lost it (restart, manual unquarantine); push it while the
+	// conflict stands. The call is remote, so it runs outside the lock.
 	pushed, err := t.pushQuarantine(dn, vi.Id, true)
 	if pushed && err == nil {
 		state.enforced = true
@@ -337,16 +343,14 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	cur, still := t.quarantinedVolumeIds.Load(q)
 	if still {
 		latest := cur.(quarantinedVolumeState)
-		if !latest.enforced {
-			latest.reported = state.reported
-		}
+		latest.reported = false
 		latest.enforced = latest.enforced || state.enforced
 		t.quarantinedVolumeIds.Store(q, latest)
 		t.quarantineLock.Unlock()
 		return vi
 	}
 	t.quarantineLock.Unlock()
-	if state.enforced && !state.reported {
+	if state.enforced {
 		// The conflict resolved while the push was in flight; leave the
 		// server consistent with the released layout.
 		t.releaseQuarantineWritable(dn, vi.Id)
@@ -1128,7 +1132,8 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			vl.SetVolumeQuarantined(n, v.Id)
 		}
 		t.quarantineLock.Unlock()
-		if t.QuarantineVolumeFn == nil {
+		if t.QuarantineVolumeFn == nil || reported {
+			// enforceQuarantine pushes once the server reports it writable
 			return
 		}
 		pushed, err := t.pushQuarantine(n, v.Id, true)
