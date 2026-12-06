@@ -163,15 +163,21 @@ func startFakeOrphanServer(t *testing.T, server *fakeOrphanServer) string {
 	return "127.0.0.1:0." + port
 }
 
+// indexEntry is one index record; an unset offset is derived from the key.
 type indexEntry struct {
-	key  uint64
-	size storagetypes.Size
+	key    uint64
+	size   storagetypes.Size
+	offset int64
 }
 
 func indexBytes(entries ...indexEntry) []byte {
 	var buf bytes.Buffer
-	for i, e := range entries {
-		buf.Write(needle_map.ToBytes(storagetypes.NeedleId(e.key), storagetypes.ToOffset(int64(i+1)*8), e.size))
+	for _, e := range entries {
+		offset := e.offset
+		if offset == 0 {
+			offset = int64(e.key) * 8
+		}
+		buf.Write(needle_map.ToBytes(storagetypes.NeedleId(e.key), storagetypes.ToOffset(offset), e.size))
 	}
 	return buf.Bytes()
 }
@@ -207,8 +213,9 @@ func buildOrphanTopology(t *testing.T, replicaAddr, holderAddr string, volumeID 
 	return at
 }
 
-// A read-only source replica is deleted only when every live needle in its
-// .idx is a key of the EC volume's .ecx, in any state there.
+// A read-only source replica is deleted only when the EC volume's .ecx accounts
+// for every live needle in its .idx: held at the same size, or deleted at the
+// same offset.
 func TestCleanupOrphanChecksSourceNeedlesAgainstEcx(t *testing.T) {
 	const volumeID = uint32(956)
 	ecx := indexBytes(
@@ -225,9 +232,22 @@ func TestCleanupOrphanChecksSourceNeedlesAgainstEcx(t *testing.T) {
 		wantErr     bool
 	}{
 		{
-			name:        "live needles all in ecx",
+			name:        "live needles held in ecx or deleted there in place",
 			idx:         indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 2, size: 100}, indexEntry{key: 3, size: 100}),
 			wantDeleted: true,
+		},
+		{
+			name:        "live needles in ecx at other offsets",
+			idx:         indexBytes(indexEntry{key: 1, size: 100, offset: 800}, indexEntry{key: 3, size: 100, offset: 808}),
+			wantDeleted: true,
+		},
+		{
+			name: "needle rewritten at another size",
+			idx:  indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 3, size: 100}, indexEntry{key: 3, size: 150, offset: 800}),
+		},
+		{
+			name: "needle deleted in ecx but rewritten in the replica",
+			idx:  indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 2, size: 100, offset: 800}),
 		},
 		{
 			name: "live needle absent from ecx",

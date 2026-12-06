@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	storagetypes "github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -801,7 +802,7 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 			continue
 		}
 		if missing > 0 {
-			glog.Warningf("EC Detection: source replica for volume %d on %s holds %d needles the EC volume lacks; keeping it", metric.VolumeID, serverAddress, missing)
+			glog.Warningf("EC Detection: source replica for volume %d on %s holds %d needles the EC volume lacks or holds differently; keeping it", metric.VolumeID, serverAddress, missing)
 			continue
 		}
 		deleted++
@@ -883,20 +884,23 @@ func pruneOrphanSourceSightings(activeTopology *topology.ActiveTopology) {
 	}
 }
 
-// needlesMissingFromEc counts the live needles in the replica's .idx whose key
-// is absent from the EC volume's .ecx. A key in the .ecx in any state existed
-// at encode time; a live key absent from it was written afterwards.
+// needlesMissingFromEc counts the live needles in the replica's .idx that the
+// EC volume's .ecx does not account for. The .ecx lists the needles live at
+// encode time with their sizes; a later delete marks its entry in place and
+// keeps the offset. A live replica needle is accounted for when the .ecx holds
+// it at the same size, or deleted at the same offset (the encoded record,
+// deleted since). Anything else may be data the EC volume never had.
 func needlesMissingFromEc(ctx context.Context, client volume_server_pb.VolumeServerClient, volumeID uint32, collection string, ecx *ecxReader) (int, error) {
 	idxBytes, err := readVolumeFile(ctx, client, volumeID, collection, ".idx", false)
 	if err != nil {
 		return 0, fmt.Errorf("read source replica .idx: %w", err)
 	}
-	live := make(map[storagetypes.NeedleId]struct{})
+	live := make(map[storagetypes.NeedleId]needle_map.NeedleValue)
 	err = idx.WalkIndexFile(bytes.NewReader(idxBytes), 0, func(key storagetypes.NeedleId, offset storagetypes.Offset, size storagetypes.Size) error {
 		if offset.IsZero() || !size.IsValid() {
 			delete(live, key)
 		} else {
-			live[key] = struct{}{}
+			live[key] = needle_map.NeedleValue{Key: key, Offset: offset, Size: size}
 		}
 		return nil
 	})
@@ -910,8 +914,10 @@ func needlesMissingFromEc(ctx context.Context, client volume_server_pb.VolumeSer
 	if err != nil {
 		return 0, err
 	}
-	err = idx.WalkIndexFile(bytes.NewReader(ecxBytes), 0, func(key storagetypes.NeedleId, _ storagetypes.Offset, _ storagetypes.Size) error {
-		delete(live, key)
+	err = idx.WalkIndexFile(bytes.NewReader(ecxBytes), 0, func(key storagetypes.NeedleId, offset storagetypes.Offset, size storagetypes.Size) error {
+		if replica, found := live[key]; found && (size == replica.Size || size.IsDeleted() && offset == replica.Offset) {
+			delete(live, key)
+		}
 		return nil
 	})
 	if err != nil {
