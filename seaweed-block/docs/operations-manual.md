@@ -917,6 +917,10 @@ In every v1.1.x:
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
+- **Fewer copies during a SeaweedFS topology outage.** While a data center or rack is down, SeaweedFS can grow a
+  volume with fewer copies than `--chunk-replication` asks for (at least 2), so checkpoints taken then hold fewer
+  copies until `volume.fix.replication` runs in `weed shell`. SeaweedFS's replica health shows these volumes.
+  A placement that fails for lack of free volume slots still fails.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
 - **The finalize is one-way** (section 7).
