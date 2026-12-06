@@ -653,13 +653,14 @@ read-only checks:
   The provider writes this only after its settlement proved non-publication
   and it resumed serving. Correlate it with the command's time and the same
   holder process; an old line or a live HEAD alone is not confirmation. Check
-  `ops workspace show` still names that holder and epoch. After this
-  confirmation, wait for the old handle's retention to expire. Immediately
-  before a new detach attempt, repeat steps 1 and 2: require `lease state:`
-  `granted` for that same holder and epoch and save its current HEAD claim.
-  Matching holder/epoch with an expired lease is not enough; do not detach
-  while the lease is expired or the assignment has changed. A `cut_busy`
-  answer still means wait, not confirmation.
+  `ops workspace show` still names that holder and epoch.
+
+After either a status-confirmed or log-confirmed abort, wait for the old
+handle's retention to expire, then immediately before a new detach repeat
+steps 1 and 2: require `lease state:` `granted` for that same holder and epoch
+and save its current HEAD claim. Matching holder/epoch with an expired lease
+is not enough; do not detach while the lease is expired or the assignment
+has changed. A `cut_busy` answer still means wait, not confirmation.
 
 If neither the sealed HEAD nor an unambiguously correlated abort is available,
 keep guest I/O stopped and preserve the diagnostics for operator investigation.
