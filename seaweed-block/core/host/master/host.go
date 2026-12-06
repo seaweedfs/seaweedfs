@@ -99,9 +99,13 @@ type Config struct {
 	LayoutCreateVolume func(context.Context, lifecycle.VolumeSpec) error
 	// Restore creation reads the source VOLUME's immutable geometry before
 	// persisting the target, then replays CreateTarget using that record.
-	LayoutReadVolume   func(context.Context, lifecycle.VolumeSpec) (layout.Volume, error)
-	LayoutReadHead     func(context.Context, lifecycle.VolumeSpec) (layout.Head, error)
-	LayoutCreateTarget func(context.Context, lifecycle.VolumeSpec, lifecycle.VolumeSpec, string) error
+	LayoutReadVolume func(context.Context, lifecycle.VolumeSpec) (layout.Volume, error)
+	LayoutReadHead   func(context.Context, lifecycle.VolumeSpec) (layout.Head, error)
+	// LayoutRetirementReadHead uses a separate transport so background outage
+	// reads cannot change the serving catalog connection's reconnect state.
+	// Embedded callers may leave it nil to reuse their injected HEAD reader.
+	LayoutRetirementReadHead func(context.Context, lifecycle.VolumeSpec) (layout.Head, error)
+	LayoutCreateTarget       func(context.Context, lifecycle.VolumeSpec, lifecycle.VolumeSpec, string) error
 
 	// FrontendPublicationRuntimeHTTP enables the frontend publication runtime
 	// HTTP surface. It is disabled by default and only confirms a post-failback
@@ -187,15 +191,12 @@ type Host struct {
 	specDesired map[string]bool
 	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.
 	noWork sync.Map
-	// retirementMu serializes the bounded background scan and startup sweep.
+	// retirementMu serializes the background worker and explicit retirement passes.
 	// Retry times are disposable pacing, never retirement evidence. Entries
 	// exist only for current reserved volume records; no retirement history.
 	retirementMu    sync.Mutex
 	retirementNext  map[string]time.Time
 	retirementAfter string
-	// One startup retry, after the latest lease barrier seen by that sweep.
-	// This is a scheduling hint; the retry rechecks every retirement guard.
-	retirementRetryAt time.Time
 	// bindingRetry: volumes whose binding reconcile failed, retried with the
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool
@@ -651,7 +652,7 @@ func (h *Host) Start() context.Context {
 	}()
 
 	h.obs.Start(ctx)
-	h.startPostFloorRetirement(ctx)
+	h.startRetirementWorker(ctx)
 
 	h.wg.Add(1)
 	go func() {
