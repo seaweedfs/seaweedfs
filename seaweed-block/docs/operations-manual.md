@@ -685,26 +685,30 @@ writing the v1.0 format until you finalize. Until then you can go back.
    # 1. Every RUNNING volume process: /proc/<pid>/exe runs the image that process is running,
    #    even if an upgrade has since replaced the file on disk.
    for pid in $(pgrep -x blockvolume); do printf '%s ' "$pid"; sudo /proc/"$pid"/exe --version; done
-   # 2. The binary each unit would start on a restart: every blockvolume unit and instance, loaded or not (an
-   #    enabled but stopped unit is not loaded, so a systemctl glob alone would skip it). Instances come from the
-   #    loaded list, and from the enabled links and instance drop-in directories in every unit path (an
-   #    instance-only override, such as sw-blockvolume@v1.service.d/override.conf, can set its own ExecStart);
-   #    systemctl cat <instance> shows the template with that instance's drop-ins.
-   units=$( { systemctl list-unit-files 'sw-blockvolume*' --no-legend | cut -d' ' -f1
-              systemctl list-units --all 'sw-blockvolume@*' --no-legend --plain | cut -d' ' -f1
-              for p in $(systemd-analyze unit-paths); do
-                ls "$p"/*.wants/ "$p"/*.requires/ 2>/dev/null | grep '^sw-blockvolume'
-                for d in "$p"/sw-blockvolume*.service.d; do [ -d "$d" ] && basename "$d" .d; done
-              done; } | sort -u)
-   #    systemd allows blanks around "=". An empty ExecStart= only resets the list; any other value that yields no
-   #    binary prints a line that is not the reference line, so the rule below stops on it.
+   # 2. The binary each unit would start on a restart: every unit, loaded or not and under any name, that
+   #    mentions blockvolume. That covers a copy of the shipped unit (such as archive-volume.service), an
+   #    instance enabled by a link, and an instance-only override (such as
+   #    sw-blockvolume@v1.service.d/override.conf); an enabled but stopped unit is not loaded, so the unit
+   #    paths are searched as well as the loaded list. systemctl cat <unit> shows the unit with its drop-ins.
+   units=$( { for p in $(systemd-analyze unit-paths); do grep -RlE blockvolume "$p" 2>/dev/null; done |
+                sed -n 's#.*/\([^/]*\.service\)\(\.d/[^/]*\)\{0,1\}$#\1#p'
+              systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
+                while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
+            } | sort -u)
+   #    systemd allows blanks around "=". An empty ExecStart= only resets the list. A value that yields no binary,
+   #    or runs blockvolume through another program, prints a line that is not the reference line, so the rule
+   #    below stops on it. Values that do not mention blockvolume are not volume processes and are skipped.
    for u in $units; do systemctl cat "$u"; done |
      sed -n 's/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*//p' | sort -u |
      while IFS= read -r v; do
        [ -n "$v" ] || continue
        b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
        if [ -z "$b" ]; then printf 'ExecStart without a binary: %s\n' "$v"; continue; fi
-       printf '%s ' "$b"; "$b" --version </dev/null
+       case "$v" in *blockvolume*) ;; *) continue ;; esac
+       case "${b##*/}" in
+         *blockvolume*) printf '%s ' "$b"; "$b" --version </dev/null ;;
+         *) printf 'ExecStart runs blockvolume through another program: %s\n' "$v" ;;
+       esac
      done
    ```
 
@@ -744,7 +748,8 @@ writing the v1.0 format until you finalize. Until then you can go back.
      moved to a new host is not served there until the new process starts, reports, and obtains a checked renewal
      reply.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
-     placement with no report, a host with no work or report, or a stale capable report.
+     placement with no report, a host with no work or report, a stale capable report, or a fresh level-0 report
+     from a process that holds no volume.
    - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
      intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
      ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
