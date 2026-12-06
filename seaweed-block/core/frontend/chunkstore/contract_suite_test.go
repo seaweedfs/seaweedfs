@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -61,34 +62,41 @@ type contractTarget struct {
 	// capped returns blobs of a separate store with a small capacity, so a
 	// few puts fill it (nil: not available).
 	capped func(t *testing.T) Blobs
-	// topology returns a separate store on volume servers in two racks
-	// (rackA: two servers, rackB: one) whose puts ask for placement 010
-	// (nil: not available).
+	// topology returns a separate store on three volume servers, one in each
+	// of rackA, rackB and rackC, whose puts ask for placement 020: one copy
+	// in each of three racks (nil: not available).
 	topology func(t *testing.T, kind topologyKind) contractTopology
 }
 
 type topologyKind int
 
 const (
-	// topologyRackLoss: free slots on every server; rackB can be stopped.
+	// topologyRackLoss: free slots on every server; rackC can be stopped.
 	topologyRackLoss topologyKind = iota
 	// topologySlotFull: the placement fits but few slots: a few puts take
 	// every slot.
 	topologySlotFull
 )
 
-// contractTopology is a store whose puts ask for one copy in each of two
-// racks (replication 010).
+// contractTopology is a store whose puts ask for one copy in each of three
+// racks (replication 020).
+//
+// Three copies, because degraded growth never goes below two copies
+// (weed/topology/volume_growth_degraded.go degradedGrowthMinCopies, and
+// degradedPlacements tries totals from copies-1 down to that minimum): a
+// placement of two copies, such as 010, can never degrade. With rackC
+// down, 020 degrades to 010 over rackA and rackB.
 type contractTopology struct {
 	blobs Blobs
-	// copyRacks names the rack of each copy of fid's volume.
-	copyRacks func(t *testing.T, fid string) []string
-	// stopRackB stops rackB's only volume server.
-	stopRackB func(t *testing.T)
-	// degradedGrowth: the store grows a volume with fewer racks (at least
-	// two copies) when the topology cannot hold the placement (SeaweedFS
-	// #13178, in no release up to 4.56). Decided by the store's ancestry,
-	// never by a version string.
+	// copyRacks names the rack of each copy of fid's volume, read until it
+	// names want copies (a replica registers by heartbeat) or a bound.
+	copyRacks func(t *testing.T, fid string, want int) []string
+	// stopRackC stops rackC's only volume server.
+	stopRackC func(t *testing.T)
+	// degradedGrowth: the store grows a volume with fewer copies (at least
+	// two) when the topology cannot hold the placement (SeaweedFS #13178,
+	// in no release up to 4.56). Decided by the store's ancestry, never by
+	// a version string.
 	degradedGrowth bool
 }
 
@@ -141,7 +149,7 @@ func memContractTarget(t *testing.T) contractTarget {
 
 // memTopology is the fake's topology mode, found by its method set.
 type memTopology interface {
-	SetTopology(racks []string, degradedGrowth bool)
+	SetTopology(racks []string, copies int, degradedGrowth bool)
 	CopyRacks(fid string) []string
 }
 
@@ -180,14 +188,14 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 		tg.topology = func(t *testing.T, kind topologyKind) contractTopology {
 			var y any = NewMemFiler()
 			mt := y.(memTopology)
-			mt.SetTopology([]string{"rackA", "rackA", "rackB"}, degradedGrowth)
+			mt.SetTopology([]string{"rackA", "rackB", "rackC"}, 3, degradedGrowth)
 			if kind == topologySlotFull {
 				y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
 			}
 			return contractTopology{
 				blobs:          y.(interface{ Blobs() Blobs }).Blobs(),
-				copyRacks:      func(_ *testing.T, fid string) []string { return mt.CopyRacks(fid) },
-				stopRackB:      func(*testing.T) { mt.SetTopology([]string{"rackA", "rackA"}, degradedGrowth) },
+				copyRacks:      func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
+				stopRackC:      func(*testing.T) { mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth) },
 				degradedGrowth: degradedGrowth,
 			}
 		}
@@ -711,13 +719,14 @@ func cellParentDirectories(t *testing.T, tg contractTarget, dir string) {
 	}
 }
 
-// E9: with rackB down, an assign asking for one copy in each of two racks
+// E9: with rackC down, an assign asking for one copy in each of three racks
 // cannot be placed. A store without degraded growth (every release up to
 // 4.56) refuses it: the cell asserts the refusal and records the typed
 // outcome the product gives (remote_full or not), never asserting which.
-// A store with degraded growth (#13178) places it with at least two copies
-// in the racks still up. The expectation flips when a pinned release
-// contains #13178.
+// A store with degraded growth (#13178) places it with exactly two copies,
+// one in rackA and one in rackB (degradedPlacements tries two copies in two
+// racks, 010, first). The expectation flips when a pinned release contains
+// #13178.
 func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 	if tg.topology == nil {
 		needMode(t, tg, "topology")
@@ -730,17 +739,18 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 	}
 	fid, err := put("whole")
 	if err != nil {
-		t.Fatalf("an assign with both racks up: %v", err)
+		t.Fatalf("an assign with every rack up: %v", err)
 	}
-	racks := tp.copyRacks(t, fid)
-	if len(racks) != 2 || racks[0] == racks[1] {
-		t.Fatalf("an assign with both racks up: copies in racks %v, want one in each of two racks", racks)
+	racks := tp.copyRacks(t, fid, 3)
+	sort.Strings(racks)
+	if strings.Join(racks, ",") != "rackA,rackB,rackC" {
+		t.Fatalf("an assign with every rack up: copies in racks %v, want one in each of rackA, rackB, rackC", racks)
 	}
-	tp.stopRackB(t)
+	tp.stopRackC(t)
 	deadline := time.Now().Add(90 * time.Second)
 	if !tp.degradedGrowth {
 		// Volumes grown before the stop leave the writable list once the
-		// master drops rackB's server: wait for three refusals in a row.
+		// master drops rackC's server: wait for three refusals in a row.
 		var last error
 		for refused := 0; refused < 3; {
 			if time.Now().After(deadline) {
@@ -762,7 +772,7 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 	var last error
 	for {
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: with degraded growth no assign succeeded after rackB stopped: %v", tg.name, last)
+			t.Fatalf("%s: with degraded growth no assign succeeded after rackC stopped: %v", tg.name, last)
 		}
 		fid, err := put("degraded")
 		if err != nil {
@@ -770,14 +780,10 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
-		racks := tp.copyRacks(t, fid)
-		if len(racks) < 2 {
-			t.Fatalf("a degraded assign: copies in racks %v, want at least two copies", racks)
-		}
-		for _, r := range racks {
-			if r == "rackB" {
-				t.Fatalf("a degraded assign: copies in racks %v include the stopped rack", racks)
-			}
+		racks := tp.copyRacks(t, fid, 2)
+		sort.Strings(racks)
+		if strings.Join(racks, ",") != "rackA,rackB" {
+			t.Fatalf("a degraded assign: copies in racks %v, want exactly two, one in rackA and one in rackB", racks)
 		}
 		t.Logf("E9 (degraded growth): placed with copies in racks %v after earlier refusal %v", racks, last)
 		return

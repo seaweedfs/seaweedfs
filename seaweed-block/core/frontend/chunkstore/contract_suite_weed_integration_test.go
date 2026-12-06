@@ -24,7 +24,7 @@ import (
 // (contract_suite_test.go) on a real filer: one cluster for the suite, each
 // cell in its own directory, reached through a deadline proxy (below) so the
 // apply-after-deadline cells run too; a separate tiny store (-max 2 volumes
-// of 1 MB) for the capacity cell; and separate three-server, two-rack stores
+// of 1 MB) for the capacity cell; and separate three-server, three-rack stores
 // for the topology cells. The weed binary is CHUNKSTORE_WEED; without it the
 // suite skips.
 //
@@ -59,25 +59,29 @@ func TestIntegration_FilerContract_Weed(t *testing.T) {
 	})
 }
 
-// weedRacks is the topology of the E9 stores: two servers in rackA, one in
-// rackB, all in one data center. rackB's server is the last.
-var weedRacks = []string{"rackA", "rackA", "rackB"}
+// weedRacks is the topology of the E9 stores: one volume server in each of
+// rackA, rackB and rackC, all in one data center. rackC's server is the
+// last.
+var weedRacks = []string{"rackA", "rackB", "rackC"}
 
-// weedTopology starts a store on weedRacks whose puts ask for 010. For
-// topologySlotFull its servers hold 1, 1 and 2 volumes of 1 MB: two
-// placements take every slot.
+// weedTopology starts a store on weedRacks whose puts ask for 020 (one copy
+// in each of the three racks). For topologyRackLoss every server holds up
+// to 8 volumes of 64 MB. For topologySlotFull every server holds one volume
+// of 1 MB: a 020 volume takes one slot on each of the three servers, so the
+// first volume (grown by the readiness probe) takes all 3 x 1 slots, and
+// once its 1 MB is filled no slot is left to grow another.
 func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contractTopology {
 	t.Helper()
 	o := weedtest.Options{SizeMB: 64}
 	maxes := []int{8, 8, 8}
 	if kind == topologySlotFull {
-		o.SizeMB, maxes = 1, []int{1, 1, 2}
+		o.SizeMB, maxes = 1, []int{1, 1, 1}
 	}
 	for i, r := range weedRacks {
 		o.Volumes = append(o.Volumes, weedtest.Volume{DataCenter: "dc1", Rack: r, Max: maxes[i]})
 	}
-	c := startWeedOptions(t, "010", o)
-	cl, err := DialSWFS(SWFSConfig{FilerGRPC: c.filerGRPC, Collection: "swblock", Replication: "010", AssignPath: "/swblock/vols/contract-topology"})
+	c := startWeedOptions(t, "020", o)
+	cl, err := DialSWFS(SWFSConfig{FilerGRPC: c.filerGRPC, Collection: "swblock", Replication: "020", AssignPath: "/swblock/vols/contract-topology"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +92,9 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 	}
 	return contractTopology{
 		blobs: cl,
-		// A fresh lookup of the fid's volume, polled until it names two
+		// A fresh lookup of the fid's volume, polled until it names want
 		// copies (a replica registers with the master by heartbeat) or 10 s.
-		copyRacks: func(t *testing.T, fid string) []string {
+		copyRacks: func(t *testing.T, fid string, want int) []string {
 			t.Helper()
 			vid, _, _ := strings.Cut(fid, ",")
 			var racks []string
@@ -102,7 +106,7 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 				if err != nil {
 					t.Fatalf("lookup volume %s: %v", vid, err)
 				}
-				racks = racks[:0]
+				racks = nil
 				for _, l := range resp.GetLocationsMap()[vid].GetLocations() {
 					r, ok := rackOf[l.GetUrl()]
 					if !ok {
@@ -110,14 +114,14 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 					}
 					racks = append(racks, r)
 				}
-				if len(racks) >= 2 || time.Now().After(deadline) {
+				if len(racks) >= want || time.Now().After(deadline) {
 					t.Logf("volume %s copies: %v", vid, racks)
 					return racks
 				}
 				time.Sleep(500 * time.Millisecond)
 			}
 		},
-		stopRackB: func(t *testing.T) {
+		stopRackC: func(t *testing.T) {
 			t.Helper()
 			if err := c.StopVolume(len(weedRacks) - 1); err != nil {
 				t.Fatal(err)

@@ -17,9 +17,10 @@ package chunkstore
 //     deadline pass (a reply lost after the filer applied the request).
 //   - SetCap: a byte or object cap; a put past it is refused with the
 //     filer's full-store text, as storage.ErrChunkRemoteFull.
-//   - SetTopology / CopyRacks: puts ask for one copy in each of two racks
-//     (replication 010) on servers in the given racks; with too few racks
-//     a put is refused, or placed with fewer racks under degraded growth.
+//   - SetTopology / CopyRacks: puts ask for a number of copies, each in its
+//     own rack, on servers in the given racks; with too few racks a put is
+//     refused, or placed with fewer copies (at least two) under degraded
+//     growth.
 //
 // As the filer, creating an entry makes its missing parent directories, and
 // a non-recursive delete of a directory with children is refused.
@@ -62,6 +63,7 @@ type MemFiler struct {
 	// topoRacks: the rack of each volume server up (nil: no placement);
 	// degradedGrowth: place with fewer racks when they are too few.
 	topoRacks      []string
+	topoCopies     int
 	degradedGrowth bool
 	copies         map[string][]string
 }
@@ -89,23 +91,30 @@ const memFullText = "assign volume: No writable volumes and no free volumes left
 
 // memUnplaceableText stands for a master's answer to an assign whose replica
 // placement the topology cannot hold, without free-slot exhaustion (the
-// master's growth reports e.g. "Only has 1 racks, not enough for 2."; the
+// master's growth reports e.g. "Only has 2 racks, not enough for 3."; the
 // exact relayed text differs by version, which the contract suite records).
-const memUnplaceableText = "assign volume: No writable volumes for {\"replication\":\"010\"}: Only has 1 racks, not enough for 2."
+const memUnplaceableText = "assign volume: No writable volumes: Only has too few racks for the replica placement"
 
 // restorableModeBits are the permission bits a made parent directory takes
 // from its child (weed/filer/filer.go).
 const restorableModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
-// SetTopology makes every later put ask for one copy in each of two racks
-// on volume servers in racks (one element per server up; nil: no placement,
-// the default). With fewer than two racks the put is refused as unplaceable
-// (not a full store), unless degradedGrowth places both copies on two
-// servers of the racks left, as a master with degraded growth does.
-func (m *MemFiler) SetTopology(racks []string, degradedGrowth bool) {
+// memDegradedMinCopies is the fewest copies degraded growth leaves
+// (weed/topology/volume_growth_degraded.go degradedGrowthMinCopies).
+const memDegradedMinCopies = 2
+
+// SetTopology makes every later put ask for copies copies, each in its own
+// rack (placement 0(copies-1)0: 010 for two, 020 for three), on volume
+// servers in racks (one element per server up; nil: no placement, the
+// default). When the racks cannot hold it the put is refused as unplaceable
+// (not a full store), unless degradedGrowth finds a placement with fewer
+// copies, never fewer than two, as a master with degraded growth does: so a
+// two-copy placement never degrades.
+func (m *MemFiler) SetTopology(racks []string, copies int, degradedGrowth bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.topoRacks = append([]string(nil), racks...)
+	m.topoCopies = copies
 	m.degradedGrowth = degradedGrowth
 }
 
@@ -116,24 +125,59 @@ func (m *MemFiler) CopyRacks(fid string) []string {
 	return append([]string(nil), m.copies[fid]...)
 }
 
-// placeLocked picks the racks of a put's two copies (nil: no topology).
+// placeLocked picks the racks of a put's copies (nil: no topology).
 func (m *MemFiler) placeLocked() ([]string, error) {
 	if len(m.topoRacks) == 0 {
 		return nil, nil
 	}
-	var distinct []string
-	seen := map[string]bool{}
+	var order []string
+	servers := map[string]int{}
 	for _, r := range m.topoRacks {
-		if !seen[r] {
-			seen[r] = true
-			distinct = append(distinct, r)
+		if servers[r] == 0 {
+			order = append(order, r)
 		}
+		servers[r]++
 	}
-	switch {
-	case len(distinct) >= 2:
-		return distinct[:2], nil
-	case m.degradedGrowth && len(m.topoRacks) >= 2:
-		return []string{m.topoRacks[0], m.topoRacks[1]}, nil
+	// place puts one copy in each of 1+otherRacks racks plus sameRack more
+	// in the first rack with room, as a placement of DiffRackCount
+	// otherRacks and SameRackCount sameRack.
+	place := func(otherRacks, sameRack int) []string {
+		if len(order) < otherRacks+1 {
+			return nil
+		}
+		for i, main := range order {
+			if servers[main] < sameRack+1 {
+				continue
+			}
+			out := make([]string, 0, otherRacks+sameRack+1)
+			for k := 0; k <= sameRack; k++ {
+				out = append(out, main)
+			}
+			for j, r := range order {
+				if len(out) == otherRacks+sameRack+1 {
+					break
+				}
+				if j != i {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
+		return nil
+	}
+	if out := place(m.topoCopies-1, 0); out != nil {
+		return out, nil
+	}
+	if m.degradedGrowth {
+		// degradedPlacements: fewer copies first by count, then the most
+		// racks, never below the minimum.
+		for total := m.topoCopies - 1; total >= memDegradedMinCopies; total-- {
+			for other := total - 1; other >= 0; other-- {
+				if out := place(other, total-1-other); out != nil {
+					return out, nil
+				}
+			}
+		}
 	}
 	return nil, assignErr("chunkstore: assign", errors.New(memUnplaceableText))
 }
