@@ -31,13 +31,9 @@ func (s *WALStore) writeAdmissionDeadline(ctx context.Context) time.Time {
 	return time.Time{} // preserve legacy admission policy
 }
 
-func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time) error {
-	return s.writeBudgetErrorFreed(ctx, deadline, nil)
-}
-
-// writeBudgetErrorFreed is writeBudgetError with the hold's last look at the
-// freed space (walWriteHold.checkFreed).
-func (s *WALStore) writeBudgetErrorFreed(ctx context.Context, deadline time.Time, freed func() bool) error {
+// freed is the hold's look at the freed space at its stall boundary
+// (walWriteHold.check); nil when the caller has no WAL sample of its own.
+func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time, freed func() bool) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
@@ -45,7 +41,7 @@ func (s *WALStore) writeBudgetErrorFreed(ctx context.Context, deadline time.Time
 		return context.Canceled
 	}
 	if h := holdFor(ctx, s); h != nil {
-		if err := h.checkFreed(freed); err != nil {
+		if err := h.check(freed); err != nil {
 			return err
 		}
 	}
@@ -66,7 +62,7 @@ func (s *WALStore) acquireWriteLock(ctx context.Context, deadline time.Time, try
 		lock()
 		return nil
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return err
 	}
 	if try() {
@@ -75,7 +71,7 @@ func (s *WALStore) acquireWriteLock(ctx context.Context, deadline time.Time, try
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		if err := s.writeBudgetError(ctx, deadline); err != nil {
+		if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 			return err
 		}
 		if try() {
@@ -83,7 +79,7 @@ func (s *WALStore) acquireWriteLock(ctx context.Context, deadline time.Time, try
 		}
 		select {
 		case <-ctx.Done():
-			return s.writeBudgetError(ctx, deadline)
+			return s.writeBudgetError(ctx, deadline, nil)
 		case <-tick.C:
 		}
 	}
@@ -102,9 +98,9 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		// The space is read before the budget answers: a stall is not answered
-		// while the WAL is already below the hard mark (walWriteHold.checkFreed).
+		// while the WAL is already below the hard mark (walWriteHold.check).
 		freed := func() bool { return s.admission != nil && s.walPressureRLocked() < s.admission.hardMark }
-		if err := s.writeBudgetErrorFreed(ctx, deadline, freed); err != nil {
+		if err := s.writeBudgetError(ctx, deadline, freed); err != nil {
 			return 0, err
 		}
 		if s.closed {
@@ -115,18 +111,14 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 }
 
 // walPressureRLocked is the V3 WAL fill fraction; s.mu is read-locked. A
-// missing binding or an inconsistent snapshot reads 0 (append still refuses it).
+// missing binding or an inconsistent snapshot reads 0: it is not a capacity
+// decision, and append's binding validation still refuses.
 func (s *WALStore) walPressureRLocked() float64 {
-	v := s.v3
-	w := v.w
+	w := s.v3.w
 	if w == nil {
 		return 0
 	}
-	p := v.pub
-	p.descMu.Lock()
-	floor, valid := p.reuseFloorLocked()
-	d := p.cur
-	p.descMu.Unlock() // preserve snapshot ordering: no descriptor -> writer edge
+	d, floor, valid := s.v3.pub.walSnapshotV3()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {
