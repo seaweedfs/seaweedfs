@@ -283,12 +283,14 @@ func TestAHolderWhoseHeartbeatIsNeverAnsweredWaitsUnservedWithATypedReason(t *te
 // refusingServer is a master that refuses a holder's first heartbeats (as
 // while its store is slow or failing over: Unavailable) and answers the
 // later ones. A renewal is granted, or refused as moved when moved is set
-// (the assignment moved while the heartbeats were refused).
+// (the assignment moved while the heartbeats were refused), or refused with
+// renewErr when set.
 type refusingServer struct {
 	control.UnimplementedObservationServiceServer
 	control.UnimplementedWorkspaceServiceServer
 	refuse   int
 	moved    bool
+	renewErr error
 	mu       sync.Mutex
 	beats    int
 	answered time.Time
@@ -311,8 +313,11 @@ func (s *refusingServer) ReportHeartbeat(context.Context, *control.HeartbeatRepo
 func (s *refusingServer) RenewWorkspaceLease(_ context.Context, id *control.WorkspaceIdentity) (*control.WorkspaceLeaseFact, error) {
 	s.mu.Lock()
 	s.renewals++
-	moved := s.moved
+	moved, renewErr := s.moved, s.renewErr
 	s.mu.Unlock()
+	if renewErr != nil {
+		return nil, renewErr
+	}
 	if moved {
 		st, err := status.New(codes.FailedPrecondition, "workspace moved to holder node-b at epoch 4").WithDetails(&control.WorkspaceLeaseRefusal{Kind: control.WorkspaceLeaseRefusal_MOVED})
 		if err != nil {
@@ -406,5 +411,25 @@ func TestAHolderWhoseAssignmentMovedWhileItsFirstHeartbeatsWereRefusedNeverServe
 			t.Fatal("a holder whose assignment moved serves after its late first heartbeat answer")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Once this process's first heartbeat is answered, the wait is no longer
+// named first_heartbeat_unanswered: a renewal the master then refuses (a
+// busy store, not a final refusal) is reported as such.
+func TestAnAnsweredFirstHeartbeatEndsTheUnansweredWaitReason(t *testing.T) {
+	const bound = 100 * time.Millisecond
+	s := &refusingServer{refuse: 20, renewErr: status.Error(codes.Aborted, "master store busy")}
+	h := refusingRig(t, s, bound)
+	runtimeAwait(t, "first_heartbeat_unanswered while the heartbeats are refused past the bound", func() bool {
+		w := h.MasterWaitStatus()
+		return w != nil && w.Reason == "first_heartbeat_unanswered"
+	})
+	runtimeAwait(t, "a renewal after the late answer", func() bool { _, n := s.state(); return n > 0 })
+	if w := h.MasterWaitStatus(); w == nil || w.Reason == "first_heartbeat_unanswered" {
+		t.Fatalf("after the answer and a refused renewal the wait reason is %+v, want the renewal's refusal", w)
+	}
+	if h.ProjectionView().Projection().Healthy {
+		t.Fatal("a holder whose renewal was refused serves")
 	}
 }
