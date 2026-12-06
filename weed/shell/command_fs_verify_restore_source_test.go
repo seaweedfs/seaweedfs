@@ -91,8 +91,8 @@ func TestRestoreSourceReadsLastLiveRecord(t *testing.T) {
 	if volume == nil || volume.collection != "pics" {
 		t.Fatalf("volume 7 = %+v, want collection pics", volume)
 	}
-	if len(volume.needles) != 4 {
-		t.Errorf("indexed %d needles, want 4", len(volume.needles))
+	if volume.needles != nil {
+		t.Errorf("index loaded before the first lookup")
 	}
 
 	for _, c := range []struct {
@@ -113,6 +113,10 @@ func TestRestoreSourceReadsLastLiveRecord(t *testing.T) {
 		if string(n.Data) != c.want {
 			t.Errorf("needle %d holds %q, want %q", c.key, n.Data, c.want)
 		}
+	}
+
+	if len(volume.needles) != 4 {
+		t.Errorf("indexed %d needles, want 4", len(volume.needles))
 	}
 
 	// the earlier record of key 2 carried another cookie
@@ -169,6 +173,30 @@ func TestRestoreSourceOpen(t *testing.T) {
 		newTestRestoreVolume(t, filepath.Join(dir, "b_7")).close()
 		if _, err := openRestoreSource(dir); err == nil || !strings.Contains(err.Error(), "volume 7") {
 			t.Fatalf("got %v, want a duplicate volume error", err)
+		}
+	})
+	t.Run("unreadable idx fails only its own lookups", func(t *testing.T) {
+		dir := t.TempDir()
+		v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+		v.write(1, 0x11, []byte("kept"), false)
+		v.close()
+		newTestRestoreVolume(t, filepath.Join(dir, "8")).close()
+		if err := os.Remove(filepath.Join(dir, "8.idx")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, "8.idx"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		source, err := openRestoreSource(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer source.Close()
+		if _, err := source.readNeedle(7, 1, 0x11); err != nil {
+			t.Errorf("volume 7: %v", err)
+		}
+		if _, err := source.readNeedle(8, 1, 0x11); err == nil || errors.Is(err, errNotInRestoreSource) {
+			t.Errorf("volume 8: got %v, want the index read error", err)
 		}
 	})
 	t.Run("idx without dat", func(t *testing.T) {

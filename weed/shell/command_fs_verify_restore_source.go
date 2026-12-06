@@ -25,12 +25,16 @@ type restoreSource struct {
 	volumes map[needle.VolumeId]*restoreVolume
 }
 
+// restoreVolume loads its .idx on the first lookup: a directory of many
+// volumes usually holds few that missing chunks name.
 type restoreVolume struct {
 	collection string
+	idxPath    string
 	datPath    string
 	dat        backend.BackendStorageFile
 	version    needle.Version
 	needles    map[types.NeedleId]restoreNeedleLocation
+	indexErr   error
 }
 
 type restoreNeedleLocation struct {
@@ -88,10 +92,6 @@ func openRestoreVolume(base string) (*restoreVolume, error) {
 	if info.BytesOffset != 0 && info.BytesOffset != types.OffsetSize {
 		return nil, fmt.Errorf("%s.vif records %d-byte offsets, this binary reads %d-byte offsets", base, info.BytesOffset, types.OffsetSize)
 	}
-	needles, err := loadRestoreIndex(base + ".idx")
-	if err != nil {
-		return nil, err
-	}
 	datFile, err := os.Open(base + ".dat")
 	if err != nil {
 		return nil, err
@@ -106,7 +106,7 @@ func openRestoreVolume(base string) (*restoreVolume, error) {
 		dat.Close()
 		return nil, fmt.Errorf("%s.dat has unsupported needle version %d", base, superBlock.Version)
 	}
-	return &restoreVolume{datPath: base + ".dat", dat: dat, version: superBlock.Version, needles: needles}, nil
+	return &restoreVolume{idxPath: base + ".idx", datPath: base + ".dat", dat: dat, version: superBlock.Version}, nil
 }
 
 // loadRestoreIndex maps each key to its last live record. A later tombstone
@@ -143,6 +143,12 @@ func (s *restoreSource) readNeedle(vid needle.VolumeId, key types.NeedleId, cook
 	v, found := s.volumes[vid]
 	if !found {
 		return nil, errNotInRestoreSource
+	}
+	if v.needles == nil && v.indexErr == nil {
+		v.needles, v.indexErr = loadRestoreIndex(v.idxPath)
+	}
+	if v.indexErr != nil {
+		return nil, v.indexErr
 	}
 	loc, found := v.needles[key]
 	if !found {
