@@ -914,6 +914,8 @@ marked "v1.1.0 only" are lifted in v1.1.1 ([v1.1.1 notes](releases/v1.1.1.md)):
 In every v1.1.x:
 
 - **Volume size** is at most 1 TiB, and start time grows with size (section 3).
+- **One snapshot delete** stages at most 16,777,216 objects: the snapshot's root, one segment per 10,000 chunks, and
+  its chunks. Every supported volume size fits: a 1 TiB volume stages 262,172.
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
