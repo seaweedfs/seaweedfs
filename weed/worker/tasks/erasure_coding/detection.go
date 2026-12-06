@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -765,7 +766,7 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 	for _, replica := range replicas {
 		serverAddress := replica.ServerID
 		sighting := orphanSourceKey{volumeID: metric.VolumeID, collection: metric.Collection, server: serverAddress}
-		if sat := now.Sub(sightOrphanSource(sighting, now)); sat < minOrphanSourceCoexistence {
+		if sat := now.Sub(sightOrphanSource(sighting, expectedShards, now)); sat < minOrphanSourceCoexistence {
 			glog.V(1).Infof("EC Detection: source replica for volume %d on %s has sat beside the EC shards for %v; waiting %v before treating it as orphaned",
 				metric.VolumeID, serverAddress, sat.Truncate(time.Second), minOrphanSourceCoexistence)
 			continue
@@ -826,24 +827,30 @@ type orphanSourceKey struct {
 	server     string
 }
 
-// orphanSourceSightings holds when detection first saw each regular replica
-// beside a complete EC shard set. It is in memory only: a restart just delays
-// cleanup.
+// orphanSourceSighting is when detection first saw a regular replica beside a
+// complete EC shard set, and the shard count that made the set complete.
+type orphanSourceSighting struct {
+	at             time.Time
+	expectedShards int
+}
+
+// orphanSourceSightings is in memory only: a restart just delays cleanup.
 var orphanSourceSightings = struct {
 	sync.Mutex
-	firstSeen map[orphanSourceKey]time.Time
-}{firstSeen: make(map[orphanSourceKey]time.Time)}
+	firstSeen map[orphanSourceKey]orphanSourceSighting
+}{firstSeen: make(map[orphanSourceKey]orphanSourceSighting)}
 
 // sightOrphanSource records a sighting and returns the first one.
-func sightOrphanSource(key orphanSourceKey, now time.Time) time.Time {
+func sightOrphanSource(key orphanSourceKey, expectedShards int, now time.Time) time.Time {
 	orphanSourceSightings.Lock()
 	defer orphanSourceSightings.Unlock()
-	firstSeen, found := orphanSourceSightings.firstSeen[key]
+	sighting, found := orphanSourceSightings.firstSeen[key]
 	if !found {
-		firstSeen = now
-		orphanSourceSightings.firstSeen[key] = now
+		sighting.at = now
 	}
-	return firstSeen
+	sighting.expectedShards = expectedShards
+	orphanSourceSightings.firstSeen[key] = sighting
+	return sighting.at
 }
 
 func forgetOrphanSource(key orphanSourceKey) {
@@ -857,23 +864,20 @@ func forgetOrphanSource(key orphanSourceKey) {
 // recurs starts its wait over.
 func pruneOrphanSourceSightings(activeTopology *topology.ActiveTopology) {
 	orphanSourceSightings.Lock()
-	sightings := make([]orphanSourceKey, 0, len(orphanSourceSightings.firstSeen))
-	for key := range orphanSourceSightings.firstSeen {
-		sightings = append(sightings, key)
-	}
+	sightings := maps.Clone(orphanSourceSightings.firstSeen)
 	orphanSourceSightings.Unlock()
 	if len(sightings) == 0 {
 		return
 	}
 
 	volumes := make(map[ec.EcVolumeKey]struct{}, len(sightings))
-	for _, key := range sightings {
+	for key := range sightings {
 		volumes[ec.EcVolumeKey{VolumeId: key.volumeID, Collection: key.collection}] = struct{}{}
 	}
 	shardCounts := ec.CountExistingEcShardsForVolumes(activeTopology.GetTopologyInfo(), volumes)
 	var ended []orphanSourceKey
-	for _, key := range sightings {
-		if shardCounts[ec.EcVolumeKey{VolumeId: key.volumeID, Collection: key.collection}] < erasure_coding.TotalShardsCount ||
+	for key, sighting := range sightings {
+		if shardCounts[ec.EcVolumeKey{VolumeId: key.volumeID, Collection: key.collection}] < sighting.expectedShards ||
 			!slices.ContainsFunc(findVolumeReplicaLocations(activeTopology, key.volumeID, key.collection), func(replica topology.VolumeReplica) bool {
 				return replica.ServerID == key.server
 			}) {

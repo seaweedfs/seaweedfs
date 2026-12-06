@@ -304,7 +304,10 @@ func backdateOrphanSource(t *testing.T, volumeID uint32, collection, server stri
 	t.Helper()
 	key := orphanSourceKey{volumeID: volumeID, collection: collection, server: server}
 	orphanSourceSightings.Lock()
-	orphanSourceSightings.firstSeen[key] = time.Now().Add(-minOrphanSourceCoexistence - time.Minute)
+	orphanSourceSightings.firstSeen[key] = orphanSourceSighting{
+		at:             time.Now().Add(-minOrphanSourceCoexistence - time.Minute),
+		expectedShards: erasure_coding.TotalShardsCount,
+	}
 	orphanSourceSightings.Unlock()
 	t.Cleanup(func() { forgetOrphanSource(key) })
 }
@@ -379,6 +382,33 @@ func TestOrphanSourceSightingResetsWhenCoexistenceEnds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, deleted)
 	require.False(t, replica.wasDeleted(), "a renewed coexistence must wait again")
+}
+
+// A collection encoded with fewer shards than the default ratio is complete at
+// its own count, so its sighting must age instead of being pruned every cycle.
+func TestOrphanSourceSightingKeepsCustomRatioShardSet(t *testing.T) {
+	const volumeID = uint32(960)
+	const customShards = 9
+	replica := &fakeOrphanServer{files: map[string][]byte{".idx": indexBytes(indexEntry{key: 1, size: 100})}}
+	holder := &fakeOrphanServer{files: map[string][]byte{".ecx": indexBytes(indexEntry{key: 1, size: 100})}}
+	replicaAddr := startFakeOrphanServer(t, replica)
+	at := buildOrphanTopology(t, replicaAddr, startFakeOrphanServer(t, holder), volumeID)
+	topologyInfo := at.GetTopologyInfo()
+	topologyInfo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[1].DiskInfos["hdd"].EcShardInfos[0].EcIndexBits = uint32(1)<<customShards - 1
+	require.NoError(t, at.UpdateTopology(topologyInfo))
+	clusterInfo := &types.ClusterInfo{
+		ActiveTopology: at,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	key := orphanSourceKey{volumeID: volumeID, server: replicaAddr}
+	t.Cleanup(func() { forgetOrphanSource(key) })
+	sightOrphanSource(key, customShards, time.Now().Add(-minOrphanSourceCoexistence-time.Minute))
+
+	pruneOrphanSourceSightings(at)
+	deleted, err := cleanupOrphanSourceReplicas(context.Background(), clusterInfo, &types.VolumeHealthMetrics{VolumeID: volumeID}, customShards)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleted)
+	require.True(t, replica.wasDeleted(), "a sighting of a complete custom-ratio shard set must survive the prune")
 }
 
 // A holder that stalls mid-read is given up on after orphanSourceIndexReadTimeout
