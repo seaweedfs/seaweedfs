@@ -195,7 +195,10 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		if filer.IsNonEmptyFolderError(err) {
 			return fuse.Status(syscall.ENOTEMPTY)
 		}
-		return fuse.ENOENT
+		// The filer answers the delete of a missing entry as done, so the
+		// directory may still be there: not ENOENT, which rm -rf takes for
+		// a directory someone else removed.
+		return fuse.EIO
 	}
 
 	event := metadataDeleteEvent(string(dirFullPath), name, true)
