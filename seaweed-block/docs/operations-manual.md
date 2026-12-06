@@ -168,7 +168,7 @@ fail; sw-block does not detect this at startup.
 ### Erasure coding
 
 sw-block has not been tested with SeaweedFS erasure coding. Keep erasure coding off for the collection that holds
-sw-block's chunks (`--chunk-collection`, or the filer's default collection when it is empty). A SeaweedFS admin server
+sw-block's chunks (the collection your collection rule sets, `swblock` in the example above). A SeaweedFS admin server
 with a maintenance worker erasure-codes full volumes that have had no writes for an hour by default, on clusters with
 at least four volume servers. Turn it off in the admin server (job type `erasure_coding`), or through its API on the
 admin port (12535 by default) with this script. Save it as `ec-off.sh` and run `sh ec-off.sh` (it needs `curl` and
