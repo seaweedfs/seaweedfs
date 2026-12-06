@@ -136,3 +136,26 @@ func TestEncryptedObjectsRefused(t *testing.T) {
 		})
 	}
 }
+
+// The filer answers a remote download with the path's current entry. If S3
+// replaced the remote-only file with an encrypted object in the meantime,
+// SFTP must refuse it instead of reading its ciphertext.
+func TestEncryptedReplacementOfRemoteOnlyRefused(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	remote := &filer_pb.RemoteEntry{RemoteSize: 6}
+	replaced := sseEntries()["sse-s3.bin"]
+	replaced.Name = "remote"
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/remote"] = &filer_pb.Entry{Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}, RemoteEntry: remote}
+	rw.fake.remote = map[string]*filer_pb.Entry{"/buckets/b/remote": replaced}
+	rw.fake.mu.Unlock()
+	f, err := rw.client.Open("/b/remote")
+	if err == nil {
+		got, _ := io.ReadAll(f)
+		_ = f.Close()
+		t.Fatalf("open succeeded and read %q, want OP_UNSUPPORTED", got)
+	}
+	if !isOpUnsupported(err) {
+		t.Fatalf("open: %v, want OP_UNSUPPORTED", err)
+	}
+}

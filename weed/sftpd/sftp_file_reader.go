@@ -51,6 +51,11 @@ func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry
 		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
 			return nil, err
 		}
+		// The filer returns the path's current entry, which S3 may have
+		// replaced with an encrypted object since the lookup.
+		if entry.SSEType() != filer_pb.SSEType_NONE {
+			return nil, errEncryptedContent
+		}
 	}
 	size := int64(entry.GetAttributes().GetFileSize())
 	if len(entry.GetChunks()) == 0 {
