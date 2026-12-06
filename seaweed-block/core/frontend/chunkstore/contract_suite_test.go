@@ -15,7 +15,8 @@ package chunkstore
 //   - E1: late chunk free; the entry is the only liveness truth;
 //   - E2: a mutation applied after its caller's deadline;
 //   - E5: a full store answers a typed capacity refusal;
-//   - E8: the IF_CHUNKS_EQUAL write condition.
+//   - E8: the IF_CHUNKS_EQUAL write condition;
+//   - E9: an assign whose replica placement the topology cannot hold.
 //
 // A cell that needs a mode the target lacks fails on a fake (a fake without
 // the mode is "fake: immediate" and proves nothing for the row) and skips on
@@ -25,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +61,35 @@ type contractTarget struct {
 	// capped returns blobs of a separate store with a small capacity, so a
 	// few puts fill it (nil: not available).
 	capped func(t *testing.T) Blobs
+	// topology returns a separate store on volume servers in two racks
+	// (rackA: two servers, rackB: one) whose puts ask for placement 010
+	// (nil: not available).
+	topology func(t *testing.T, kind topologyKind) contractTopology
+}
+
+type topologyKind int
+
+const (
+	// topologyRackLoss: free slots on every server; rackB can be stopped.
+	topologyRackLoss topologyKind = iota
+	// topologySlotFull: the placement fits but few slots: a few puts take
+	// every slot.
+	topologySlotFull
+)
+
+// contractTopology is a store whose puts ask for one copy in each of two
+// racks (replication 010).
+type contractTopology struct {
+	blobs Blobs
+	// copyRacks names the rack of each copy of fid's volume.
+	copyRacks func(t *testing.T, fid string) []string
+	// stopRackB stops rackB's only volume server.
+	stopRackB func(t *testing.T)
+	// degradedGrowth: the store grows a volume with fewer racks (at least
+	// two copies) when the topology cannot hold the placement (SeaweedFS
+	// #13178, in no release up to 4.56). Decided by the store's ancestry,
+	// never by a version string.
+	degradedGrowth bool
 }
 
 type contractCell struct {
@@ -69,6 +100,7 @@ type contractCell struct {
 // contractCells is the table. Keep each cell's name prefixed with its row.
 var contractCells = []contractCell{
 	{"C_LookupCreateList", cellLookupCreateList},
+	{"C_ParentDirectories", cellParentDirectories},
 	{"C_UpdateMissing", cellUpdateMissing},
 	{"C_DeleteMissing", cellDeleteMissing},
 	{"CAS_ExpectedExtended", cellExpectedExtended},
@@ -78,12 +110,22 @@ var contractCells = []contractCell{
 	{"E5_CapacityRefusal", cellCapacityRefusal},
 	{"E2_UpdateAppliedAfterDeadline", cellUpdateAppliedAfterDeadline},
 	{"E2_DeleteAppliedAfterDeadline", cellDeleteAppliedAfterDeadline},
+	{"E9_RackLossAssign", cellRackLossAssign},
+	{"E9_SlotCapacityTwin", cellSlotCapacityTwin},
 }
 
 // runContractSuite runs every cell on targets built by open, one target per
 // cell, each cell in its own directory.
 func runContractSuite(t *testing.T, open func(t *testing.T) contractTarget) {
+	runContractCells(t, "", open)
+}
+
+// runContractCells runs the cells whose name starts with prefix.
+func runContractCells(t *testing.T, prefix string, open func(t *testing.T) contractTarget) {
 	for _, c := range contractCells {
+		if !strings.HasPrefix(c.name, prefix) {
+			continue
+		}
 		t.Run(c.name, func(t *testing.T) {
 			tg := open(t)
 			c.run(t, tg, "/contract/"+tg.name+"/"+c.name)
@@ -94,6 +136,18 @@ func runContractSuite(t *testing.T, open func(t *testing.T) contractTarget) {
 // memContractTarget is MemFiler as a contract target. The modes are found
 // by their method sets so the suite reports a missing mode as a cell failure.
 func memContractTarget(t *testing.T) contractTarget {
+	return memContractTargetWith(t, false)
+}
+
+// memTopology is the fake's topology mode, found by its method set.
+type memTopology interface {
+	SetTopology(racks []string, degradedGrowth bool)
+	CopyRacks(fid string) []string
+}
+
+// memContractTargetWith is the mem target; degradedGrowth sets its
+// topology mode to grow with fewer racks, as a store with #13178.
+func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 	m := NewMemFiler()
 	tg := contractTarget{name: "mem", fake: true, filer: m}
 	var x any = m
@@ -122,11 +176,37 @@ func memContractTarget(t *testing.T) contractTarget {
 			return y.(interface{ Blobs() Blobs }).Blobs()
 		}
 	}
+	if _, ok := x.(memTopology); ok {
+		tg.topology = func(t *testing.T, kind topologyKind) contractTopology {
+			var y any = NewMemFiler()
+			mt := y.(memTopology)
+			mt.SetTopology([]string{"rackA", "rackA", "rackB"}, degradedGrowth)
+			if kind == topologySlotFull {
+				y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
+			}
+			return contractTopology{
+				blobs:          y.(interface{ Blobs() Blobs }).Blobs(),
+				copyRacks:      func(_ *testing.T, fid string) []string { return mt.CopyRacks(fid) },
+				stopRackB:      func(*testing.T) { mt.SetTopology([]string{"rackA", "rackA"}, degradedGrowth) },
+				degradedGrowth: degradedGrowth,
+			}
+		}
+	}
 	return tg
 }
 
 func TestFilerContract_Mem(t *testing.T) {
 	runContractSuite(t, memContractTarget)
+}
+
+// The E9 cells again on a fake that grows with fewer racks, as a store
+// built with #13178 does.
+func TestFilerContract_MemDegradedGrowth(t *testing.T) {
+	runContractCells(t, "E9_", func(t *testing.T) contractTarget {
+		tg := memContractTargetWith(t, true)
+		tg.name = "mem-degraded"
+		return tg
+	})
 }
 
 // needMode fails a fake that lacks a mode and skips a real target.
@@ -268,18 +348,10 @@ func cellLookupCreateList(t *testing.T, tg contractTarget, dir string) {
 	if got := ctLookupExt(t, tg, dir, "a", "k"); got != "2" {
 		t.Fatalf("plain create over an entry: k=%q, want 2", got)
 	}
-	files := func(es []*filerpb.Entry) []string {
-		var out []string
-		for _, e := range es {
-			if e.GetName() != "sub" { // a real filer lists the made parent too
-				out = append(out, e.GetName())
-			}
-		}
-		return out
-	}
+	// The filer made sub, the parent of y, a directory entry of dir.
 	l, err := f.ListEntries(ctx, dir, "", "", 0)
-	if got := strings.Join(files(l), ","); err != nil || got != "a,b,c,xa" {
-		t.Fatalf("list: %q %v, want a,b,c,xa (children only, name order)", got, err)
+	if got := strings.Join(ctNames(l), ","); err != nil || got != "a,b,c,sub,xa" {
+		t.Fatalf("list: %q %v, want a,b,c,sub,xa (children only, name order, the made parent included)", got, err)
 	}
 	l, err = f.ListEntries(ctx, dir, "", "a", 2)
 	if got := strings.Join(ctNames(l), ","); err != nil || got != "b,c" {
@@ -292,8 +364,8 @@ func cellLookupCreateList(t *testing.T, tg contractTarget, dir string) {
 	// The filer trims one trailing slash from the listed directory
 	// (weed/filer/filer_search.go StreamListDirectoryEntries).
 	l, err = f.ListEntries(ctx, dir+"/", "", "", 0)
-	if got := strings.Join(files(l), ","); err != nil || got != "a,b,c,xa" {
-		t.Fatalf("list %s/: %q %v, want a,b,c,xa", dir, got, err)
+	if got := strings.Join(ctNames(l), ","); err != nil || got != "a,b,c,sub,xa" {
+		t.Fatalf("list %s/: %q %v, want a,b,c,sub,xa", dir, got, err)
 	}
 }
 
@@ -523,7 +595,8 @@ func cellCapacityRefusal(t *testing.T, tg contractTarget, dir string) {
 			if ctIsDeadline(err) {
 				t.Fatalf("a full store's refusal reads as a timeout: %v", err)
 			}
-			t.Logf("full after %d objects: %v", i, err)
+			// The full text, recorded per weed version.
+			t.Logf("E5 refusal after %d objects, full text: %q", i, err.Error())
 			return
 		}
 		if len(others) < 8 {
@@ -576,5 +649,168 @@ func cellDeleteAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string)
 	}
 	if err := tg.filer.DeleteEntry(ctCtx(t), dir, "h", ctExp("gen", "1")); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("repeating the timed-out conditional delete: %v, want ErrPrecondition", err)
+	}
+}
+
+// C: creating an entry makes every missing parent directory, as the filer
+// does (weed/filer/filer.go ensureParentDirectoryEntry): a directory entry
+// with the child's permission bits plus 0111, the child's owner, and its
+// own times. A directory with children is not deleted by a non-recursive
+// delete; an empty one is, and its parent stays.
+func cellParentDirectories(t *testing.T, tg contractTarget, dir string) {
+	ctx := ctCtx(t)
+	f := tg.filer
+	child := ctEntry("f", nil)
+	child.Attributes.FileMode = 0o640
+	child.Attributes.Uid, child.Attributes.Gid = 1000, 1001
+	ctMustCreate(t, tg, dir+"/p/q", child)
+	wantMode := uint32(os.ModeDir | 0o751)
+	for _, d := range []struct{ dir, name string }{{dir + "/p", "q"}, {dir, "p"}} {
+		e, err := f.LookupEntry(ctx, d.dir, d.name)
+		if err != nil {
+			t.Fatalf("lookup of the made parent %s/%s: %v", d.dir, d.name, err)
+		}
+		a := e.GetAttributes()
+		if !e.GetIsDirectory() || a.GetFileMode() != wantMode || a.GetUid() != 1000 || a.GetGid() != 1001 || a.GetMtime() == 0 || a.GetCrtime() == 0 || len(e.GetChunks()) != 0 {
+			t.Fatalf("the made parent %s/%s: dir=%v mode=%o uid=%d gid=%d mtime=%d crtime=%d chunks=%d, want a directory, mode %o, owner 1000:1001, times set, no chunks",
+				d.dir, d.name, e.GetIsDirectory(), a.GetFileMode(), a.GetUid(), a.GetGid(), a.GetMtime(), a.GetCrtime(), len(e.GetChunks()), wantMode)
+		}
+	}
+	l, err := f.ListEntries(ctx, dir, "", "", 0)
+	if got := strings.Join(ctNames(l), ","); err != nil || got != "p" || !l[0].GetIsDirectory() {
+		t.Fatalf("list %s: %q %v, want the directory p", dir, got, err)
+	}
+	// A second child does not remake its parent.
+	other := ctEntry("g", nil)
+	other.Attributes.FileMode = 0o600
+	ctMustCreate(t, tg, dir+"/p/q", other)
+	if e, err := f.LookupEntry(ctx, dir+"/p", "q"); err != nil || e.GetAttributes().GetFileMode() != wantMode {
+		t.Fatalf("the parent after a second child: %v %v, want mode %o kept", e, err, wantMode)
+	}
+	err = f.DeleteEntry(ctx, dir+"/p", "q", nil)
+	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrPrecondition) {
+		t.Fatalf("non-recursive delete of a directory with children: %v, want a refusal", err)
+	}
+	t.Logf("non-recursive delete of a directory with children, full text: %q", err.Error())
+	if _, err := f.LookupEntry(ctx, dir+"/p", "q"); err != nil {
+		t.Fatalf("a refused directory delete removed it: %v", err)
+	}
+	for _, n := range []string{"f", "g"} {
+		if err := f.DeleteEntry(ctx, dir+"/p/q", n, nil); err != nil {
+			t.Fatalf("delete %s: %v", n, err)
+		}
+	}
+	if err := f.DeleteEntry(ctx, dir+"/p", "q", nil); err != nil {
+		t.Fatalf("delete of an empty directory: %v", err)
+	}
+	if _, err := f.LookupEntry(ctx, dir+"/p", "q"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("lookup of a deleted directory: %v, want ErrNotFound", err)
+	}
+	if e, err := f.LookupEntry(ctx, dir, "p"); err != nil || !e.GetIsDirectory() {
+		t.Fatalf("the parent of a deleted directory: %v %v, want it kept", e, err)
+	}
+}
+
+// E9: with rackB down, an assign asking for one copy in each of two racks
+// cannot be placed. A store without degraded growth (every release up to
+// 4.56) refuses it: the cell asserts the refusal and records the typed
+// outcome the product gives (remote_full or not), never asserting which.
+// A store with degraded growth (#13178) places it with at least two copies
+// in the racks still up. The expectation flips when a pinned release
+// contains #13178.
+func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
+	if tg.topology == nil {
+		needMode(t, tg, "topology")
+	}
+	tp := tg.topology(t, topologyRackLoss)
+	put := func(tag string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return tp.blobs.Put(ctx, []byte(fmt.Sprintf("%-8.8s", tag)))
+	}
+	fid, err := put("whole")
+	if err != nil {
+		t.Fatalf("an assign with both racks up: %v", err)
+	}
+	racks := tp.copyRacks(t, fid)
+	if len(racks) != 2 || racks[0] == racks[1] {
+		t.Fatalf("an assign with both racks up: copies in racks %v, want one in each of two racks", racks)
+	}
+	tp.stopRackB(t)
+	deadline := time.Now().Add(90 * time.Second)
+	if !tp.degradedGrowth {
+		// Volumes grown before the stop leave the writable list once the
+		// master drops rackB's server: wait for three refusals in a row.
+		var last error
+		for refused := 0; refused < 3; {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: an assign whose placement the topology cannot hold kept succeeding (last refusal %v); a store with degraded growth (#13178) does that, so check the binary's ancestry", tg.name, last)
+			}
+			_, err := put(fmt.Sprintf("r%d", refused))
+			if err == nil {
+				refused = 0
+				time.Sleep(500 * time.Millisecond)
+				continue
+			}
+			refused++
+			last = err
+		}
+		t.Logf("E9 (no degraded growth): the unplaceable assign is refused; remote_full=%v deadline=%v full text: %q",
+			errors.Is(last, storage.ErrChunkRemoteFull), ctIsDeadline(last), last.Error())
+		return
+	}
+	var last error
+	for {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: with degraded growth no assign succeeded after rackB stopped: %v", tg.name, last)
+		}
+		fid, err := put("degraded")
+		if err != nil {
+			last = err
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		racks := tp.copyRacks(t, fid)
+		if len(racks) < 2 {
+			t.Fatalf("a degraded assign: copies in racks %v, want at least two copies", racks)
+		}
+		for _, r := range racks {
+			if r == "rackB" {
+				t.Fatalf("a degraded assign: copies in racks %v include the stopped rack", racks)
+			}
+		}
+		t.Logf("E9 (degraded growth): placed with copies in racks %v after earlier refusal %v", racks, last)
+		return
+	}
+}
+
+// E9/E5: a placement the topology can hold but no slot is free for is a
+// full store, storage.ErrChunkRemoteFull, with or without degraded growth.
+func cellSlotCapacityTwin(t *testing.T, tg contractTarget, dir string) {
+	if tg.topology == nil {
+		needMode(t, tg, "topology")
+	}
+	tp := tg.topology(t, topologySlotFull)
+	obj := make([]byte, 256<<10)
+	deadline := time.Now().Add(2 * time.Minute)
+	var others []string
+	for i := 0; ; i++ {
+		if time.Now().After(deadline) || i > 4096 {
+			t.Fatalf("%s: the placed store never answered full after %d objects; other errors: %q", tg.name, i, others)
+		}
+		obj[0], obj[1] = byte(i), byte(i>>8)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := tp.blobs.Put(ctx, obj)
+		cancel()
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, storage.ErrChunkRemoteFull) {
+			t.Logf("E9 slot-capacity refusal after %d objects, full text: %q", i, err.Error())
+			return
+		}
+		if len(others) < 8 {
+			others = append(others, err.Error())
+		}
 	}
 }
