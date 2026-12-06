@@ -85,6 +85,9 @@ func TestMasterLinkCARotationUsesTheVerifiedChain(t *testing.T) {
 			// A transmitted chain may retain an unused alternative too.
 			// The peer builds its own chain; only our leaf is locally dated.
 			for _, path := range []string{sc, cc} {
+				if row.malformed {
+					continue // The malformed alternative belongs only in the CA bundle.
+				}
 				raw, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
