@@ -137,10 +137,15 @@ Evidence level: from the code, not yet measured.
 
 ### SeaweedFS signing keys
 
-sw-block supports a SeaweedFS write signing key (`jwt.signing.key` in `security.toml`): each chunk upload carries the
-token the filer returns with its assignment. It does not support a read signing key: leave `jwt.signing.read` unset.
-With a read key set, volume servers refuse sw-block's chunk reads, so snapshots, restores, moves and `verify` fail;
-sw-block does not detect this at startup.
+sw-block signs its chunk uploads when SeaweedFS has a write signing key (`jwt.signing.key`, the `key` of
+`[jwt.signing]` in `security.toml`): each upload carries the token the filer returns with its assignment. Its direct
+chunk deletes are not signed. sw-block deletes a chunk directly in one case only, an upload whose content turns out to
+be stored already; with a write key the volume server refuses that delete, and the duplicate copy stays on it,
+unreferenced, using space. Chunks that cleaning frees are deleted through the filer and are not affected.
+
+sw-block does not support a read signing key: leave `jwt.signing.read.key` (the `key` of `[jwt.signing.read]`)
+unset. With a read key set, volume servers refuse sw-block's chunk reads, so snapshots, restores, moves and `verify`
+fail; sw-block does not detect this at startup.
 
 ### Erasure coding
 
@@ -151,8 +156,12 @@ at least four volume servers. Turn it off in the admin server (job type `erasure
 admin port (12535 by default):
 
     A=http://ADMIN-HOST:12535/api/plugin/job-types/erasure_coding/config
-    curl -s "$A" | jq '.admin_runtime.enabled = false' | curl -s -X PUT -H 'Content-Type: application/json' --data-binary @- "$A"
-    curl -s "$A" | jq '.admin_runtime.enabled'    # prints false
+    curl -fsS "$A" -o ec.json &&
+      jq -e '.admin_runtime' ec.json >/dev/null &&
+      jq '.admin_runtime.enabled = false' ec.json > ec-off.json &&
+      curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @ec-off.json "$A" >/dev/null &&
+      curl -fsS "$A" | jq -e '.admin_runtime.enabled == false' >/dev/null &&
+      echo "erasure coding is off" || echo "FAILED: erasure coding is not confirmed off"
 
 or set the job type's `collection_filter` to the collections that may be erasure coded. `sw-block mini` runs one
 volume server, where SeaweedFS does not erasure code.
