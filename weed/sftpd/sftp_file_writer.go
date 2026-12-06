@@ -322,7 +322,7 @@ func (w *SeaweedSftpFileWriter) keepDropped(size int64) (string, error) {
 		// stored equals w.opened, so only the attributes change; they apply
 		// only while the path still holds what was checked above.
 		dir, _ := util.FullPath(w.absPath).DirAndName()
-		if err := w.fs.updateEntryIf(dir, stored, w.opened); errors.Is(err, errEntryChanged) {
+		if err := w.fs.updateEntry(dir, stored, w.opened); errors.Is(err, errEntryChanged) {
 			return fmt.Sprintf("the file changed since the open (%v), keeping nothing", err), nil
 		} else if err != nil {
 			return "keeping the file's content as it was, but not the attributes set on the handle", err

@@ -84,36 +84,28 @@ func isNotExistError(err error) bool {
 		err == os.ErrNotExist
 }
 
-// updateEntry sends an UpdateEntryRequest for the given entry.
-func (fs *SftpServer) updateEntry(dir string, entry *filer_pb.Entry) error {
-	return fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry, ExpectedExtended: s3_objectlock.ObjectLockState(entry)})
-		return err
-	})
-}
-
-// errEntryChanged reports that updateEntryIf found the path no longer
-// holding the expected entry.
+// errEntryChanged reports that the path no longer holds the entry an
+// update expected.
 var errEntryChanged = errors.New("the entry changed")
 
-// updateEntryIf is updateEntry, applied only while the path still holds
-// expected. The filer compares the two under the path's lock, as S3's
-// conditional updates do, so a write that lands in between fails with
-// errEntryChanged instead of being overwritten.
-func (fs *SftpServer) updateEntryIf(dir string, entry, expected *filer_pb.Entry) error {
+// updateEntry sends an UpdateEntryRequest for the given entry. With expected
+// set, the filer applies it only while the path still holds expected, under
+// the path's lock, and it fails with errEntryChanged otherwise.
+func (fs *SftpServer) updateEntry(dir string, entry, expected *filer_pb.Entry) error {
+	req := &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry, ExpectedExtended: s3_objectlock.ObjectLockState(entry)}
+	if expected != nil {
+		req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+			ExpectedEntry: expected,
+		}}}
+	}
 	return fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-			Directory:        dir,
-			Entry:            entry,
-			ExpectedExtended: s3_objectlock.ObjectLockState(entry),
-			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
-				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-				ExpectedEntry: expected,
-			}}},
-		})
-		switch status.Code(err) {
-		case codes.FailedPrecondition, codes.NotFound:
-			return fmt.Errorf("%w: %v", errEntryChanged, err)
+		_, err := client.UpdateEntry(ctx, req)
+		if expected != nil {
+			switch status.Code(err) {
+			case codes.FailedPrecondition, codes.NotFound:
+				return fmt.Errorf("%w: %v", errEntryChanged, err)
+			}
 		}
 		return err
 	})
@@ -594,7 +586,7 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	}
 	dir, _ := util.FullPath(absPath).DirAndName()
 	applyFileStat(entry, flags, attrs)
-	return fs.updateEntry(dir, entry)
+	return fs.updateEntry(dir, entry, nil)
 }
 
 func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) {
