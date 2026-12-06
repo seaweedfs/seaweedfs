@@ -726,8 +726,8 @@ func findExistingECShards(activeTopology *topology.ActiveTopology, volumeID uint
 // the EC shards too; the targeted RPC used here is safe by construction.
 // A replica is deleted only once it has sat beside the shards for
 // minOrphanSourceCoexistence, only while read-only, and only when every live
-// needle in its .idx is a key of the EC volume's .ecx; one that took writes
-// after the encode is kept.
+// needle in its .idx is accounted for by the EC volume's .ecx (see
+// needlesMissingFromEc); one that took writes after the encode is kept.
 // Returns the count of replicas successfully deleted plus any error.
 func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.ClusterInfo, metric *types.VolumeHealthMetrics, expectedShards int) (int, error) {
 	if clusterInfo == nil || clusterInfo.ActiveTopology == nil {
