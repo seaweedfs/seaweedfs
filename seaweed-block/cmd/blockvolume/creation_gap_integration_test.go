@@ -26,6 +26,13 @@ import (
 // refuses an interval above half the freshness window (a longer loop gap
 // reads as the master's own pause), so the window is 60 s: the dead
 // primary's loss then comes at most a window after its last report.
+//
+// The failover is predicted within gapLoop + gapWindow + gapLoop of the
+// kill: the tick that ends creation comes at most a loop after it, the
+// loss a window after that tick's silence floor, and the tick that reads
+// the loss at most a loop later. The test waits twice that.
+const gapLoop, gapWindow = 30 * time.Second, 60 * time.Second
+
 func TestAVolumeThatServedBeforeItsFirstGateTickFailsOver(t *testing.T) {
 	bins := buildG54Binaries(t)
 	h := &plannedHandoffHarness{dir: t.TempDir(), t: t}
@@ -48,8 +55,8 @@ func TestAVolumeThatServedBeforeItsFirstGateTickFailsOver(t *testing.T) {
 	}
 	master := h.start(t, "blockmaster", bins.master,
 		"--authority-store", filepath.Join(h.dir, "master", "authority"), "--lifecycle-store", filepath.Join(h.dir, "master", "lifecycle"),
-		"--cluster-spec", spec, "--expected-slots-per-volume", "3", "--lifecycle-product-loop-interval", "30s",
-		"--freshness-window", "60s", "--launcher-replication-ack", "sync-quorum", "--listen", h.masterAddr)
+		"--cluster-spec", spec, "--expected-slots-per-volume", "3", "--lifecycle-product-loop-interval", gapLoop.String(),
+		"--freshness-window", gapWindow.String(), "--launcher-replication-ack", "sync-quorum", "--listen", h.masterAddr)
 	master.waitLog(t, 30*time.Second, "blockmaster: lock acquired")
 	for _, b := range hosts {
 		lockDir := b.root + ".locks"
@@ -84,7 +91,8 @@ func TestAVolumeThatServedBeforeItsFirstGateTickFailsOver(t *testing.T) {
 	// 3. The next tick reads the survivors' write: creation ended, and the
 	// gate fails the volume over.
 	var p2 *host
-	poll(t, 120*time.Second, "no survivor became primary at epoch 2 (the volume held as creating?)", func() bool {
+	predicted := gapLoop + gapWindow + gapLoop
+	poll(t, 2*predicted, fmt.Sprintf("no survivor became primary at epoch 2 within %v, twice the predicted %v (the volume held as creating, or the gate's replace not acted on: see the master's 'decision=replace' lines)", 2*predicted, predicted), func() bool {
 		for _, b := range survivors {
 			if statusIsPrimaryAt(b.status, 2) {
 				p2 = b

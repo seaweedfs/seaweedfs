@@ -263,6 +263,7 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 	receipts := h.obs.Store().Snapshot()
 	build := authority.BuildSnapshot(receipts, topology, h.Publisher())
 	h.notePrimaryLosses(receipts, &build.Snapshot)
+	h.takeGateReplaces() // only this tick's decisions are reported
 	probeCount, blockedCount, directAsks := h.applyPromotionEvidenceGate(&build.Snapshot)
 	supported := supportedSnapshotVolumes(build.Snapshot)
 	unsupportedProbeCount, unsupportedBlockedCount, unsupportedDirectAsks := h.applyUnsupportedPromotionEvidenceGate(placements, build.Report, supported)
@@ -275,13 +276,16 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 	defer h.workspaceMu.Unlock()
 	if !reflect.DeepEqual(captured, h.lifecycle.Placements.ListPlacements()) {
 		h.noteGate(gateNoteTick, "decisions not submitted: the placements changed during the probe")
+		h.reportReplaces("not submitted: the placements changed during the probe", nil, nil)
 		return false, probeCount, blockedCount, nil, nil
 	}
 	for _, p := range placements {
 		if _, bound, err := h.lifecycle.WorkspaceBindings.Get(p.VolumeID); err != nil {
+			h.reportReplaces("not submitted: the workspace bindings could not be read after the probe: "+err.Error(), nil, nil)
 			return false, probeCount, blockedCount, nil, err
 		} else if bound {
 			h.noteGate(gateNoteTick, "decisions not submitted: volume "+p.VolumeID+" got a workspace binding during the probe")
+			h.reportReplaces("not submitted: volume "+p.VolumeID+" got a workspace binding during the probe", nil, nil)
 			return false, probeCount, blockedCount, nil, nil
 		}
 	}
@@ -289,12 +293,58 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 		for _, slot := range v.Slots {
 			if err := h.lifecycle.WorkspaceBindings.CheckAvailable(lifecycle.WorkspaceBinding{VolumeID: v.VolumeID, DataAddr: slot.DataAddr, CtrlAddr: slot.CtrlAddr}); err != nil {
 				h.noteGate(gateNoteTick, fmt.Sprintf("decisions not submitted: volume %s replica %s endpoints are bound elsewhere: %v", v.VolumeID, slot.ReplicaID, err))
+				h.reportReplaces(fmt.Sprintf("not submitted: volume %s replica %s endpoints are bound elsewhere", v.VolumeID, slot.ReplicaID), nil, nil)
 				return false, probeCount, blockedCount, nil, nil
 			}
 		}
 	}
 	h.noteGate(gateNoteTick, "")
-	return true, probeCount, blockedCount, directAsks, h.ctrl.SubmitObservedState(build.Snapshot, build.Report)
+	// The outcomes are this submission's own, read under the controller's
+	// lock: the background observation host may submit right after it.
+	outcomes, err := h.ctrl.SubmitObservedStateOutcomes(build.Snapshot, build.Report)
+	h.reportReplaces("", err, outcomes)
+	return true, probeCount, blockedCount, directAsks, err
+}
+
+// gateReplace is one replace decision of a tick's promotion gate.
+type gateReplace struct{ volumeID, decision string }
+
+func (h *Host) noteGateReplace(volumeID, decision string) {
+	h.gateNoteMu.Lock()
+	h.gateReplaces = append(h.gateReplaces, gateReplace{volumeID, decision})
+	h.gateNoteMu.Unlock()
+}
+
+func (h *Host) takeGateReplaces() []gateReplace {
+	h.gateNoteMu.Lock()
+	defer h.gateNoteMu.Unlock()
+	out := h.gateReplaces
+	h.gateReplaces = nil
+	return out
+}
+
+// reportReplaces logs what became of each replace decision of this tick:
+// not submitted (notSubmitted says why), a failed submit, or what the
+// controller did with the volume (an enqueued ask, or why none). A decision
+// the controller does not act on is otherwise silent until the volume is
+// seen not to fail over.
+func (h *Host) reportReplaces(notSubmitted string, submitErr error, outcomes map[string]string) {
+	for _, d := range h.takeGateReplaces() {
+		outcome := ""
+		switch {
+		case notSubmitted != "":
+			outcome = notSubmitted
+		case submitErr != nil:
+			outcome = "submit failed: " + submitErr.Error()
+		default:
+			if o, ok := outcomes[d.volumeID]; ok {
+				outcome = "controller: " + o
+			} else {
+				outcome = "controller: no outcome (the submission did not carry the volume)"
+			}
+		}
+		h.log.Printf("blockmaster: promotion gate volume=%s decision=%s %s", d.volumeID, d.decision, outcome)
+	}
 }
 
 func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int, int, []authority.AssignmentAsk) {
@@ -376,6 +426,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// decision names, on the gate's line, the branch this tick took, so a
 		// volume that keeps a lost primary says why.
 		decision := ""
+		replaceDecided := false // the gate decided to replace the primary (reported after the submit)
 		switch {
 		case !replaceWanted:
 			decision = "keep_current(" + gateAcceptance(vol.Slots[currentIdx], serverIndex, h.placementEligible(vol.Slots[currentIdx].ServerID)) + ")"
@@ -402,6 +453,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		} else if (len(allowed) > 0 || emptyVolumeSurvivors(result, ok)) && replacing {
 			result, allowed = h.fencedDecision(vol.VolumeID, vol.Authority, result, len(candidates))
 			fencedReplace = len(allowed) > 0
+			replaceDecided = true
 			decision = fmt.Sprintf("replace(fenced_at=%d)", vol.Authority.Epoch+1)
 			if len(allowed) == 0 {
 				decision = "replace(fencing_round_published_nothing)"
@@ -417,7 +469,11 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			}
 		}
 		if decision == "" && replacing {
+			replaceDecided = true
 			decision = "replace(no_candidate_to_fence)"
+		}
+		if replaceDecided {
+			h.noteGateReplace(vol.VolumeID, decision)
 		}
 		if ok {
 			h.log.Printf("blockmaster: promotion gate volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v primary_lost=%t decision=%s",
@@ -957,12 +1013,18 @@ func (h *Host) recordVolumeBlockedEvent(volumeID, reason string) {
 }
 
 func (h *Host) recordAuthorityPublishedEvent(event authority.PublishEvent) {
-	if h == nil || h.events == nil {
+	if h == nil {
 		return
 	}
 	message := fmt.Sprintf("authority published replica %s epoch=%d endpoint_version=%d", event.Info.ReplicaID, event.Info.Epoch, event.Info.EndpointVersion)
 	if event.Ask.Intent == authority.IntentReassign {
 		message = fmt.Sprintf("authority reassigned to replica %s epoch=%d endpoint_version=%d", event.Info.ReplicaID, event.Info.Epoch, event.Info.EndpointVersion)
+	}
+	if h.log != nil {
+		h.log.Printf("blockmaster: volume=%s %s (%s)", event.Info.VolumeID, message, event.Ask.Intent)
+	}
+	if h.events == nil {
+		return
 	}
 	h.events.append(ops.ClusterEvent{
 		VolumeID:        event.Info.VolumeID,
