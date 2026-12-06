@@ -122,7 +122,7 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 		t.Fatalf("a failed start: %v", err)
 	}
 	for _, binary := range []string{weed, filepath.Join(broken, "blockmaster"), filepath.Join(broken, "blockvolume")} {
-		if !strings.Contains(b2, "+ "+binary+" ") {
+		if !strings.Contains(b2, "+ "+miniHintWord(binary)+" ") {
 			t.Fatalf("failed-start path did not reach %s: %s", binary, b2)
 		}
 	}
