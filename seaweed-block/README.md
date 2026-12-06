@@ -4,8 +4,10 @@
 [![CI](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml/badge.svg)](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
 [![License](https://img.shields.io/github/license/seaweedfs/seaweed-block)](LICENSE)
+[![Status: Beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
 
-**Block storage for [SeaweedFS](https://github.com/seaweedfs/seaweedfs), in two modes.**
+**Block storage for [SeaweedFS](https://github.com/seaweedfs/seaweedfs), in two modes.** **Beta:** v1.1.x is a
+test release.
 
 Seaweed Block gives a VM, sandbox or container a plain block device over NVMe/TCP or iSCSI. Either the disk lives on
 the host and its changed data is checkpointed to your SeaweedFS, or every write is copied to replicas on other hosts.
@@ -23,7 +25,7 @@ Its first use case is agent workspaces: disks that must outlive the sandbox that
 
 | | Checkpointed local block | Replicated network block |
 |---|---|---|
-| Status in v1.1.x | **Supported** | **Preview**, with [known limits](docs/releases/replicated-volumes-preview.md) |
+| Status in v1.1.x (Beta) | **Supported** within the Beta | **Preview** inside the Beta, with [known limits](docs/releases/replicated-volumes-preview.md) |
 | Where the guest's disk is | A local write-ahead log and extent on the host | A primary on the guest's host, with replicas on other hosts |
 | When `fsync` completes | Once the data is on the host's local disk | With `sync-quorum` or `sync-all`, once a quorum or every replica has it (the default `best-effort` waits for none) |
 | What leaves the host | The changed 4 MiB chunks, checkpointed to SeaweedFS in the background | Every write, to the replicas |
@@ -175,7 +177,10 @@ For the checkpointed mode:
 
 ## Project status
 
-| Capability | v1.1.x |
+Seaweed Block v1.1.x is a **Beta**: a test release. "Supported" below means the configuration this Beta is built
+and tested for; "Preview" has the stated limits. No production SLO is claimed.
+
+| Capability | v1.1.x (Beta) |
 |---|---|
 | Checkpointed local volumes (`walstore-chunk`) | Supported |
 | NVMe/TCP and iSCSI | Supported; in a standalone setup the guest runs on the holder's host |
