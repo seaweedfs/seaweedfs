@@ -129,6 +129,12 @@ func loadRestoreIndex(idxPath string) (map[types.NeedleId]restoreNeedleLocation,
 		return nil, err
 	}
 	defer idxFile.Close()
+	// a cut-short last record would read as a key the volume never held
+	if info, err := idxFile.Stat(); err != nil {
+		return nil, err
+	} else if info.Size()%types.NeedleMapEntrySize != 0 {
+		return nil, fmt.Errorf("read %s: size %d is not a multiple of %d", idxPath, info.Size(), types.NeedleMapEntrySize)
+	}
 	needles := make(map[types.NeedleId]restoreNeedleLocation)
 	err = idx.WalkIndexFile(idxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
 		if !offset.IsZero() && size.IsValid() {

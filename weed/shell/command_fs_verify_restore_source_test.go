@@ -210,3 +210,29 @@ func TestRestoreSourceOpen(t *testing.T) {
 		}
 	})
 }
+
+func TestRestoreSourceKeepsKeysOfACutShortIndex(t *testing.T) {
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "pics_7"))
+	v.write(1, 0x11, []byte("first"), false)
+	v.write(2, 0x22, []byte("second"), false)
+	v.close()
+	idxPath := filepath.Join(dir, "pics_7.idx")
+	info, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(idxPath, info.Size()-3); err != nil {
+		t.Fatal(err)
+	}
+
+	source, err := openRestoreSource(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	_, err = source.readNeedle(7, 2, 0x22)
+	if !restoreSourceMayHold(err) {
+		t.Fatalf("readNeedle = %v, want a may-hold error for a key the cut record held", err)
+	}
+}
