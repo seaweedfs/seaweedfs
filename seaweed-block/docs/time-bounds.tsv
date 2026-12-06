@@ -206,7 +206,7 @@ core/host/master/lifecycle_failure.go	lifecycleFailStop	time.AfterFunc	1	availab
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
 core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	per-call	FormatGate.Report	one RPC or request
 core/host/master/spec_retirement.go	Host.reconcileDeletedSpecVolumes	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one fresh HEAD read after the no-live-lease barrier
-core/host/master/spec_retirement.go	Host.startRetirementWorker	time.NewTimer	1	control-timer	DeleteRetire.ReadOK; DeleteRetire.RetireLine; DeleteRetire.RetirePlace	one host-owned worker timer between passes; every lease and HEAD guard is rechecked
+core/host/master/spec_retirement.go	Host.startRetirementWorker	time.NewTimer	1	control-timer	DeleteRetire.ReadOK; DeleteRetire.RetireLine; DeleteRetire.RetirePlace	one host-owned worker timer between passes; each attempt checks the lease barrier and reads HEAD fresh only once no lease is live
 core/host/master/spec_retirement.go	Host.refreshHostDeletionProofs	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one post-lease HEAD read for a requested host candidate; error retains work
 core/host/master/workspace_service.go	services.AckWorkspaceRevoked	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
