@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/host/master"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
@@ -49,11 +50,11 @@ func TestMasterImportPersistenceFailureExitsAndRecovers(t *testing.T) {
 	cmd.Env = append(os.Environ(), guardHelperEnv+"="+strings.Join(args, guardHelperSep))
 	out, runErr := cmd.CombinedOutput()
 	var exit *exec.ExitError
-	if ctx.Err() != nil || !errors.As(runErr, &exit) || exit.ExitCode() != 1 {
-		t.Fatalf("master did not fail-stop with exit1: %v context=%v\n%s", runErr, ctx.Err(), out)
+	if ctx.Err() != nil || !errors.As(runErr, &exit) || exit.ExitCode() != authority.ExitDurabilityUnknown {
+		t.Fatalf("master did not fail-stop with exit74: %v context=%v\n%s", runErr, ctx.Err(), out)
 	}
 	text := string(out)
-	if strings.Count(text, "exiting so the supervisor restarts from durable state") != 1 || !strings.Contains(text, "ERROR") || !strings.Contains(text, "new.json") || !strings.Contains(text, nodeDir) {
+	if strings.Count(text, "exiting so the supervisor restarts from durable state") != 1 || !strings.Contains(text, "ERROR") || !strings.Contains(text, "reason=lifecycle_persist_failed") || !strings.Contains(text, "new.json") || !strings.Contains(text, nodeDir) {
 		t.Fatalf("missing single persistence ERROR: %s", text)
 	}
 	oldRaw, err := json.Marshal(old)
