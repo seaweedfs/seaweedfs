@@ -247,6 +247,20 @@ holder is not supported. (The v1.0.2 notes' "CLI last" applied to upgrades withi
 **Authentication.** For production, set up mutual TLS for the control API ([authenticate the control
 API](operator-guide.md#authenticate-the-control-api)). The examples here run on loopback without it.
 
+**Network trust.** blockmaster's control API authenticates callers with mutual TLS and authorizes them by role
+(viewer, operator, admin, node) when `--tls-cert`, `--tls-key`, `--tls-client-ca` and `--role-file` are all set;
+without them it accepts only loopback connections. Nothing else has authentication or encryption of its own:
+- the volume host's status and chunk control HTTP endpoints, which listen on loopback unless
+  `--allow-external-status-bind` is set;
+- the replication channel between replicas (replicated volumes, preview);
+- the connection to the SeaweedFS filer and volume servers: anyone who can reach the filer can read or change any
+  volume's metadata and chunks, which are stored unencrypted;
+- the NVMe/TCP target, which listens on loopback unless `--allow-external-nvme-bind` is set. The iSCSI target needs
+  CHAP (`--iscsi-chap-username`, `--iscsi-chap-secret`) to listen off loopback; its traffic is not encrypted.
+
+Run these on a trusted network only, and keep blockmaster's key files, role file and audit log readable only by its
+service user.
+
 ## 2. Cluster spec and blockmaster
 
 blockmaster needs two things: a cluster spec and a lifecycle store. The cluster spec lists the nodes, and each volume
