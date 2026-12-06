@@ -30,6 +30,8 @@ func TestDroppedSessionKeepsOnlyWhatCannotLoseData(t *testing.T) {
 		// another client stores (or, with gone, removes) the file before
 		// the drop
 		appears, gone bool
+		// another client stores the file while the drop updates it
+		storedAtUpdate bool
 	}{
 		{name: "new file", path: "/b/new.txt", flags: os.O_WRONLY | os.O_CREATE | os.O_TRUNC,
 			writes: []write{{0, "abc"}, {3, "def"}}, want: []string{"abcdef"}},
@@ -63,6 +65,8 @@ func TestDroppedSessionKeepsOnlyWhatCannotLoseData(t *testing.T) {
 			writes: []write{{0, "abc"}}, chmod: 0o600},
 		{name: "chmod, overwrite discarded", path: "/b/rw.txt", flags: os.O_WRONLY | os.O_TRUNC,
 			writes: []write{{0, "xy"}}, chmod: 0o600, mode: 0o600},
+		{name: "chmod not applied over a file stored during the drop", path: "/b/rw.txt", flags: os.O_RDWR,
+			chmod: 0o600, storedAtUpdate: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rw := newRWTest(t, PermAll)
@@ -93,6 +97,9 @@ func TestDroppedSessionKeepsOnlyWhatCannotLoseData(t *testing.T) {
 			if c.gone {
 				delete(rw.fake.entries, "/buckets"+c.path)
 			}
+			if c.storedAtUpdate {
+				rw.fake.beforeUpdate = func() { rw.fake.entries["/buckets"+c.path] = theirs }
+			}
 			placeholder := rw.fake.entries["/buckets"+c.path]
 			rw.fake.lastUpdate = nil
 			rw.fake.mu.Unlock()
@@ -107,6 +114,10 @@ func TestDroppedSessionKeepsOnlyWhatCannotLoseData(t *testing.T) {
 			case c.want != nil:
 				if got := string(stored.GetContent()); got != c.want[len(c.want)-1] {
 					t.Fatalf("file after the drop = %q, want %q", got, c.want[len(c.want)-1])
+				}
+			case c.storedAtUpdate:
+				if stored != theirs || rw.fake.lastUpdate != nil {
+					t.Fatalf("file after the drop = %v, updated %v; want the one stored during it, no update", stored, rw.fake.lastUpdate)
 				}
 			case c.appears || c.gone || c.flags&os.O_EXCL != 0:
 				if stored != placeholder {
@@ -149,6 +160,22 @@ func TestNoteWriteBoundsWritesPastAGap(t *testing.T) {
 	w.noteWrite(0, 3)
 	if w.prefixEnd != 5 || len(w.ahead) != maxAhead-1 {
 		t.Fatalf("prefix ends at %d with %d writes past it, want 5 and %d", w.prefixEnd, len(w.ahead), maxAhead-1)
+	}
+}
+
+// A cut keeps what lies before it, including the part of a write past a gap
+// that the cut goes through.
+func TestNoteTruncateKeepsWhatIsBeforeTheCut(t *testing.T) {
+	w := &SeaweedSftpFileWriter{}
+	w.noteWrite(3, 3) // def at 3: past a gap
+	w.noteWrite(8, 2) // past another
+	w.noteTruncate(5) // cuts through def, drops the write at 8
+	if len(w.ahead) != 1 || w.ahead[0] != (span{3, 5}) {
+		t.Fatalf("writes past the gap after the cut = %v, want [{3 5}]", w.ahead)
+	}
+	w.noteWrite(0, 3) // abc fills the gap
+	if w.prefixEnd != 5 || len(w.ahead) != 0 {
+		t.Fatalf("prefix ends at %d with %v past it, want 5 and none", w.prefixEnd, w.ahead)
 	}
 }
 

@@ -3,6 +3,7 @@ package sftpd
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -157,10 +158,7 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 		}
 		w.appendFrom = min(w.appendFrom, int64(attrs.Size))
 		w.dataEnd = min(w.dataEnd, int64(attrs.Size))
-		w.dropUnsafe = w.dropUnsafe || int64(attrs.Size) < w.keepFrom
-		size := int64(attrs.Size)
-		w.prefixEnd = min(w.prefixEnd, size)
-		w.ahead = slices.DeleteFunc(w.ahead, func(s span) bool { return s.end > size })
+		w.noteTruncate(int64(attrs.Size))
 		flags.Size = false
 	}
 	w.changed = true // the upload on close applies it
@@ -233,6 +231,17 @@ func (w *SeaweedSftpFileWriter) noteWrite(off, n int64) {
 		w.prefixEnd = max(w.prefixEnd, w.ahead[i].end)
 	}
 	w.ahead = slices.Delete(w.ahead, 0, i)
+}
+
+// noteTruncate records a cut of the buffered bytes to size: what lay past it
+// is gone, what lies before it stays. Called with mu held.
+func (w *SeaweedSftpFileWriter) noteTruncate(size int64) {
+	w.dropUnsafe = w.dropUnsafe || size < w.keepFrom
+	w.prefixEnd = min(w.prefixEnd, size)
+	w.ahead = slices.DeleteFunc(w.ahead, func(s span) bool { return s.off >= size })
+	if n := len(w.ahead); n > 0 {
+		w.ahead[n-1].end = min(w.ahead[n-1].end, size)
+	}
 }
 
 // TransferError implements pkg/sftp's TransferError: the session ended with
@@ -310,8 +319,12 @@ func (w *SeaweedSftpFileWriter) keepDropped(size int64) (string, error) {
 		for _, st := range stats {
 			applyFileStat(stored, st.flags, st.attrs)
 		}
+		// stored equals w.opened, so only the attributes change; they apply
+		// only while the path still holds what was checked above.
 		dir, _ := util.FullPath(w.absPath).DirAndName()
-		if err := w.fs.updateEntry(dir, stored); err != nil {
+		if err := w.fs.updateEntryIf(dir, stored, w.opened); errors.Is(err, errEntryChanged) {
+			return fmt.Sprintf("the file changed since the open (%v), keeping nothing", err), nil
+		} else if err != nil {
 			return "keeping the file's content as it was, but not the attributes set on the handle", err
 		}
 		return "keeping the file's content as it was", nil
