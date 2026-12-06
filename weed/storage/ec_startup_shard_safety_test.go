@@ -279,8 +279,13 @@ func TestValidateEcVolume_ForeignDatKeepsShardsWithSiblingVif(t *testing.T) {
 // current-version .dat.
 func writeEcxEndingAt(t *testing.T, base string, end int64) {
 	t.Helper()
+	writeEcxEndingAtVersion(t, base, end, needle.GetCurrentVersion())
+}
+
+func writeEcxEndingAtVersion(t *testing.T, base string, end int64, version needle.Version) {
+	t.Helper()
 	size := types.Size(1000)
-	offset := end - needle.GetActualSize(size, needle.GetCurrentVersion())
+	offset := end - needle.GetActualSize(size, version)
 	entry := needle_map.ToBytes(1, types.ToOffset(offset), size)
 	if err := os.WriteFile(base+".ecx", entry, 0o644); err != nil {
 		t.Fatalf("write .ecx: %v", err)
@@ -368,5 +373,35 @@ func TestValidateEcVolume_ChecksTheEcxTheMountOpens(t *testing.T) {
 	}
 	if l.validateEcVolume("", vid) {
 		t.Fatal("the shared .ecx the mount opens was not checked")
+	}
+}
+
+// The .ecx extent is sized with the needle version the encode's .vif records,
+// as the mount reads it, not the version of the foreign .dat beside it.
+func TestValidateEcVolume_SizesTheEcxWithTheEncodeVersion(t *testing.T) {
+	l := newTestDiskLocation(t.TempDir())
+	const vid = 81
+	base := erasure_coding.EcShardFileName("", l.Directory, vid)
+
+	sourceSize := int64(30 * 1024 * 1024)
+	vi := &volume_server_pb.VolumeInfo{
+		Version:     uint32(needle.Version2),
+		DatFileSize: sourceSize,
+		EcShardConfig: &volume_server_pb.EcShardConfig{
+			DataShards:   uint32(erasure_coding.DataShardsCount),
+			ParityShards: uint32(erasure_coding.ParityShardsCount),
+		},
+	}
+	if err := volume_info.SaveVolumeInfo(base+".vif", vi); err != nil {
+		t.Fatal(err)
+	}
+	// Ends exactly at the source under version 2; version 3 would put it
+	// 8 bytes past.
+	writeEcxEndingAtVersion(t, base, sourceSize, needle.Version2)
+	writeSizedFile(t, base+erasure_coding.ToExt(9), calculateExpectedShardSize(sourceSize, erasure_coding.DataShardsCount))
+	writeSizedDat(t, base+".dat", sourceSize+10*1024*1024)
+
+	if !l.validateEcVolume("", vid) {
+		t.Fatal("the .ecx was sized with the foreign .dat's needle version, not the encode's")
 	}
 }

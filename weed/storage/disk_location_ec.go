@@ -727,7 +727,7 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	// encode's .vif: it writes the .ecx of the grown .dat before the shards.
 	if recorded := encodeInfo.GetDatFileSize(); recorded > 0 && datSize != recorded &&
 		actualShardSize == calculateExpectedShardSize(recorded, dataShards) &&
-		!l.ecxIndexesPast(collection, vid, datFileName, recorded) {
+		!l.ecxIndexesPast(collection, vid, encodeNeedleVersion(encodeInfo), recorded) {
 		glog.Warningf("EC volume %d: .dat is %d bytes but the .vif records an encode source of %d bytes; keeping the EC shards and leaving the .dat in place untouched",
 			vid, datSize, recorded)
 		return true
@@ -742,21 +742,9 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 
 // ecxIndexesPast reports whether the .ecx the mount would open for
 // (collection, vid) -- the data dir's when non-empty, else the idx dir's --
-// indexes a live needle ending past size, sized with the needle version of
-// the .dat beside it. A missing or unreadable file reports false: a doubt
-// keeps the shards.
-func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, datFileName string, size int64) bool {
-	f, err := os.Open(datFileName)
-	if err != nil {
-		return false
-	}
-	var versionByte [1]byte
-	_, err = f.ReadAt(versionByte[:], 0)
-	f.Close()
-	if err != nil {
-		return false
-	}
-	version := needle.Version(versionByte[0])
+// indexes a live needle ending past size. A missing or unreadable file
+// reports false: a doubt keeps the shards.
+func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, version needle.Version, size int64) bool {
 	ecxBase := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
 	if fi, err := os.Stat(ecxBase + ".ecx"); (err != nil || fi.Size() == 0) && l.IdxDirectory != l.Directory {
 		ecxBase = erasure_coding.EcShardFileName(collection, l.IdxDirectory, int(vid))
@@ -764,6 +752,15 @@ func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, da
 	// A torn tail still reports the whole entries before it.
 	extent, _ := erasure_coding.EcxNeedleExtent(ecxBase, version)
 	return extent > size
+}
+
+// encodeNeedleVersion is the needle version the encode's .vif records, as the
+// mount reads it, defaulting to the current version when unset.
+func encodeNeedleVersion(info *volume_server_pb.VolumeInfo) needle.Version {
+	if v := info.GetVersion(); v > 0 {
+		return needle.Version(v)
+	}
+	return needle.GetCurrentVersion()
 }
 
 // ecEncodeVolumeInfo returns the .vif describing the encode of an EC volume:
