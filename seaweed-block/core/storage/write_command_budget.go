@@ -111,18 +111,14 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 }
 
 // walPressureRLocked is the V3 WAL fill fraction; s.mu is read-locked. A
-// missing binding or an inconsistent snapshot reads 0 (append still refuses it).
+// missing binding or an inconsistent snapshot reads 0: it is not a capacity
+// decision, and append's binding validation still refuses.
 func (s *WALStore) walPressureRLocked() float64 {
-	v := s.v3
-	w := v.w
+	w := s.v3.w
 	if w == nil {
 		return 0
 	}
-	p := v.pub
-	p.descMu.Lock()
-	floor, valid := p.reuseFloorLocked()
-	d := p.cur
-	p.descMu.Unlock() // preserve snapshot ordering: no descriptor -> writer edge
+	d, floor, valid := s.v3.pub.walSnapshotV3()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {

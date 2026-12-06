@@ -327,20 +327,7 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 func (s *WALStore) walUsedFraction() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	w := s.v3.w
-	if w == nil {
-		// Not a capacity decision: append must retain its typed binding refusal
-		// without waiting for pressure that cannot be relieved before Recover.
-		return 0
-	}
-	d, floor, valid := s.v3.pub.walSnapshotV3()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {
-		return 0 // append's binding validation still refuses; this grants no reuse
-	}
-	return float64(w.head-floor) / float64(d.WALSize)
+	return s.walPressureRLocked()
 }
 
 func retainedLSNFromCheckpoint(checkpointLSN uint64) uint64 {
