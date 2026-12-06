@@ -48,6 +48,8 @@ func TestMiniWeedSymlinkParentKeepsSelectedExecutable(t *testing.T) {
 		}
 	}
 	t.Run("fresh", func(t *testing.T) {
+		ran := filepath.Join(t.TempDir(), "ran")
+		t.Setenv("SWB_MINI_FAKE_RAN", ran)
 		c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: bin, Weed: rel, NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -64,6 +66,9 @@ func TestMiniWeedSymlinkParentKeepsSelectedExecutable(t *testing.T) {
 		check(t, record.Weed)
 		if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
 			t.Fatalf("selected executable was not launched: %s", out.String())
+		}
+		if _, err := os.Stat(ran); err != nil {
+			t.Fatalf("the selected weed did not run: %v", err)
 		}
 	})
 	t.Run("legacy", func(t *testing.T) {

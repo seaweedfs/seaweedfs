@@ -58,6 +58,9 @@ func fakeMiniChild(mode string) int {
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
 	if mode == "die-"+name {
+		if marker := os.Getenv("SWB_MINI_FAKE_RAN"); marker != "" {
+			_ = os.WriteFile(marker, []byte(name), 0o644)
+		}
 		time.Sleep(500 * time.Millisecond)
 		return 9
 	}
@@ -591,6 +594,8 @@ func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
 		t.Skip("signals and listening children: Linux")
 	}
 	t.Setenv("SWB_MINI_FAKE_CHILD", "die-weed")
+	ran := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("SWB_MINI_FAKE_RAN", ran)
 	bin := fakeBin(t)
 	abs := filepath.Join(bin, "weed")
 	cwd, err := os.Getwd()
@@ -624,6 +629,9 @@ func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
 		t.Errorf("relative weed command: %s", out.String())
+	}
+	if _, err := os.Stat(ran); err != nil {
+		t.Errorf("the selected weed did not run: %v", err)
 	}
 }
 
