@@ -424,3 +424,27 @@ func TestFsVerifyIgnoresChunksPastAManifestSpan(t *testing.T) {
 		t.Fatalf("verified=%v missing=%d, want the needle past the span ignored", verified, len(missing))
 	}
 }
+
+// A missing manifest under a readable one fails the whole resolution, so the
+// readable levels are walked and the missing manifest is reported like any
+// other lost needle; a chunk past the parent's span is still ignored.
+func TestFsVerifyFindsMissingNestedManifest(t *testing.T) {
+	chunk := func(key uint64, offset int64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: key, Cookie: 1}, Offset: offset, Size: 100}
+	}
+	nested := chunk(3, 100)
+	nested.IsChunkManifest = true
+	parent := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1, Cookie: 1}, Size: 200, IsChunkManifest: true}
+	filerServer := &stubFilerServer{volumeUrls: map[string]string{"7": startStubManifestVolume(t, map[*filer_pb.FileChunk][]*filer_pb.FileChunk{
+		parent: {chunk(2, 0), nested, chunk(4, 200)},
+	})}}
+	commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t, filerServer, &fsVerifyTestVolumeServer{missingNeedles: map[uint64]bool{3: true, 4: true}})
+	defer cleanup()
+	commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
+	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
+
+	verified, missing := c.resolveAndVerify("/buckets/b/file", []*filer_pb.FileChunk{parent}, atomic.NewUint64(0), &sync.WaitGroup{})
+	if verified || len(missing) != 1 || missing[0].GetFileIdString() != nested.GetFileIdString() {
+		t.Fatalf("verified=%v missing=%v, want only the nested manifest missing", verified, missing)
+	}
+}

@@ -38,6 +38,7 @@ type restorableChunk struct {
 	fileId     string
 	needle     *needle.Needle
 	collection string
+	manifest   bool
 }
 
 // restoreEntry copies the restorable missing chunks of an entry from the
@@ -58,7 +59,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 			fmt.Fprintf(c.writer, "not restorable %s chunk %s: %v\n", path, fileId, err)
 			continue
 		}
-		ready = append(ready, restorableChunk{fileId: fileId, needle: n, collection: collection})
+		ready = append(ready, restorableChunk{fileId: fileId, needle: n, collection: collection, manifest: chunk.IsChunkManifest})
 	}
 	if len(ready) == 0 {
 		return false, false
@@ -105,15 +106,11 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 
 	updated := proto.Clone(current).(*filer_pb.Entry)
 	applied := make(map[string]string)
-	var restoredManifests []string
 	for i, chunk := range updated.Chunks {
 		oldFileId := chunk.GetFileIdString()
 		if fileId, found := newFileIds[oldFileId]; found {
 			updated.Chunks[i] = withFileId(chunk, fileId)
 			applied[oldFileId] = fileId
-			if chunk.IsChunkManifest {
-				restoredManifests = append(restoredManifests, oldFileId)
-			}
 		}
 	}
 	if len(applied) < len(newFileIds) {
@@ -170,8 +167,10 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 	for _, oldFileId := range slices.Sorted(maps.Keys(applied)) {
 		fmt.Fprintf(c.writer, "restored %s chunk %s -> %s\n", path, oldFileId, applied[oldFileId])
 	}
-	for _, manifest := range restoredManifests {
-		fmt.Fprintf(c.writer, "restored %s manifest %s: run fs.verify again to check the chunks it holds\n", path, manifest)
+	for _, r := range ready {
+		if _, found := applied[r.fileId]; found && r.manifest {
+			fmt.Fprintf(c.writer, "restored %s manifest %s: run fs.verify again to check the chunks it holds\n", path, r.fileId)
+		}
 	}
 	return true, true
 }

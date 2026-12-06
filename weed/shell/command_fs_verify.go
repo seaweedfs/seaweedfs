@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"go.uber.org/atomic"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -199,7 +200,7 @@ type ItemEntry struct {
 	rawChunks []*filer_pb.FileChunk
 	path      util.FullPath
 	attr      *filer_pb.FuseAttributes
-	// a manifest could not be resolved, so chunks are the raw chunks
+	// a manifest could not be resolved, so chunks are the readable ones
 	manifestUnresolved bool
 }
 
@@ -236,7 +237,8 @@ func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAtt
 // resolveAndVerify expands chunk manifests, cut to their spans since chunks
 // past a shortened manifest are never read, and verifies the entry's needles.
 // An unresolvable manifest is an entry-level failure even when raw chunks are
-// healthy; raw chunks are still checked so a missing manifest needle can be pruned.
+// healthy; the readable chunks are still checked so a missing manifest needle
+// can be pruned.
 func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.FileChunk, errorChunksCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk) {
 	dataChunks := chunks
 	manifestResolveFailed := false
@@ -244,7 +246,8 @@ func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.
 		dataChunks = append(resolved, manifestChunks...)
 	} else {
 		manifestResolveFailed = true
-		fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying raw chunks\n", entryPath, resolveErr)
+		fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying readable chunks\n", entryPath, resolveErr)
+		dataChunks = readableChunks(filer.LookupFn(c.env), chunks, math.MaxInt64)
 	}
 	verified, missingChunks = c.verifyEntry(entryPath, dataChunks, errorChunksCount, wg)
 	if manifestResolveFailed && verified {
@@ -314,6 +317,28 @@ func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup)
 	}
 	err = pb.FollowMetadata(c.env.FilerAddress(), c.env.option.GrpcDialOption, metadataFollowOption, processEventFn)
 	return counts, err
+}
+
+// readableChunks expands the manifests it can read, one level at a time and
+// cut to their spans like ResolveChunkManifest, and keeps each one it cannot
+// read as a chunk to verify, so a missing manifest at any depth is checked
+// like any other needle. Chunks starting at or past end are never read.
+func readableChunks(lookupFn wdclient.LookupFileIdFunctionType, chunks []*filer_pb.FileChunk, end int64) (readable []*filer_pb.FileChunk) {
+	for _, chunk := range chunks {
+		if chunk.Offset >= end {
+			continue
+		}
+		readable = append(readable, chunk)
+		if !chunk.IsChunkManifest {
+			continue
+		}
+		held, err := filer.ResolveOneChunkManifest(context.Background(), lookupFn, chunk, nil)
+		if err != nil {
+			continue
+		}
+		readable = append(readable, readableChunks(lookupFn, held, min(end, chunk.Offset+int64(chunk.Size)))...)
+	}
+	return readable
 }
 
 // isNeedleMissingError reports whether a VolumeNeedleStatus error means the
@@ -565,8 +590,8 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 					return fmt.Errorf("failed to ResolveChunkManifest: %+v", resolveErr)
 				}
 				// a missing manifest needle may be restorable
-				fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying raw chunks\n", entryPath, resolveErr)
-				dataChunks, manifestChunks, manifestUnresolved = entry.Entry.GetChunks(), nil, true
+				fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying readable chunks\n", entryPath, resolveErr)
+				dataChunks, manifestChunks, manifestUnresolved = readableChunks(filer.LookupFn(c.env), entry.Entry.GetChunks(), math.MaxInt64), nil, true
 			}
 			dataChunks = append(dataChunks, manifestChunks...)
 			if len(dataChunks) > 0 {

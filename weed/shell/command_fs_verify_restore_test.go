@@ -307,3 +307,51 @@ func TestCheckRestoredContent(t *testing.T) {
 		t.Errorf("compressed needle: %v", err)
 	}
 }
+
+// A lost manifest held by a readable one is restored, and the parent is
+// rewritten to point at it.
+func TestFsVerifyRestoreNestedManifest(t *testing.T) {
+	inner := []*filer_pb.FileChunk{testChunk(7, 5, 0x55, 100, 100, "")}
+	blob, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: inner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+	v.write(2, 0x22, blob, false)
+	v.close()
+
+	nested := testChunk(7, 2, 0x22, 100, 100, "")
+	nested.IsChunkManifest = true
+	held := []*filer_pb.FileChunk{testChunk(7, 1, 0x11, 0, 100, ""), nested}
+	parent := testChunk(8, 1, 0x88, 0, 200, "")
+	parent.IsChunkManifest = true
+	path := util.NewFullPath("/dir", "file")
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()}
+	filer := &restoreTestFiler{stubFilerServer: stubFilerServer{
+		entries:    map[string]*filer_pb.Entry{string(path): {Name: "file", Attributes: attr, Chunks: []*filer_pb.FileChunk{parent}}},
+		volumeUrls: map[string]string{"8": startStubManifestVolume(t, map[*filer_pb.FileChunk][]*filer_pb.FileChunk{parent: held})},
+	}}
+	c, output, uploads := newRestoreTestCommand(t, filer, dir)
+
+	restored, _ := c.restoreEntry(path, attr, []*filer_pb.FileChunk{parent}, []*filer_pb.FileChunk{nested})
+	if !restored || len(filer.updates) != 1 || len(*uploads) != 2 {
+		t.Fatalf("restored=%v updates=%d uploads=%d\n%s", restored, len(filer.updates), len(*uploads), output)
+	}
+	if !bytes.Equal((*uploads)[0].data, blob) {
+		t.Error("the nested manifest was not uploaded as stored")
+	}
+	m := &filer_pb.FileChunkManifest{}
+	if err := proto.Unmarshal((*uploads)[1].data, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Chunks) != 2 || !proto.Equal(m.Chunks[0], held[0]) || m.Chunks[1].Fid.FileKey != 101 || !m.Chunks[1].IsChunkManifest {
+		t.Fatalf("rewritten parent holds %v", m.Chunks)
+	}
+	if got := filer.updates[0].Entry.Chunks[0]; got.Fid.FileKey != 102 || !got.IsChunkManifest {
+		t.Errorf("entry chunk = %v", got)
+	}
+	if !strings.Contains(output.String(), "restored /dir/file manifest "+nested.GetFileIdString()) {
+		t.Errorf("output:\n%s", output)
+	}
+}
