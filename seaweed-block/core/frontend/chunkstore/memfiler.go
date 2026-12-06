@@ -17,11 +17,18 @@ package chunkstore
 //     deadline pass (a reply lost after the filer applied the request).
 //   - SetCap: a byte or object cap; a put past it is refused with the
 //     filer's full-store text, as storage.ErrChunkRemoteFull.
+//   - SetTopology / CopyRacks: puts ask for one copy in each of two racks
+//     (replication 010) on servers in the given racks; with too few racks
+//     a put is refused, or placed with fewer racks under degraded growth.
+//
+// As the filer, creating an entry makes its missing parent directories, and
+// a non-recursive delete of a directory with children is refused.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -52,6 +59,11 @@ type MemFiler struct {
 	// capBytes, capObjects: the store's capacity (0: none).
 	capBytes   int64
 	capObjects int
+	// topoRacks: the rack of each volume server up (nil: no placement);
+	// degradedGrowth: place with fewer racks when they are too few.
+	topoRacks      []string
+	degradedGrowth bool
+	copies         map[string][]string
 }
 
 type memFree struct {
@@ -74,6 +86,57 @@ var (
 // no writable volume and no free slot to grow one (SeaweedFS master,
 // weed/server/master_grpc_server_assign.go, relayed by the filer).
 const memFullText = "assign volume: No writable volumes and no free volumes left for {\"replication\":\"000\"}"
+
+// memUnplaceableText stands for a master's answer to an assign whose replica
+// placement the topology cannot hold, without free-slot exhaustion (the
+// master's growth reports e.g. "Only has 1 racks, not enough for 2."; the
+// exact relayed text differs by version, which the contract suite records).
+const memUnplaceableText = "assign volume: No writable volumes for {\"replication\":\"010\"}: Only has 1 racks, not enough for 2."
+
+// restorableModeBits are the permission bits a made parent directory takes
+// from its child (weed/filer/filer.go).
+const restorableModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+// SetTopology makes every later put ask for one copy in each of two racks
+// on volume servers in racks (one element per server up; nil: no placement,
+// the default). With fewer than two racks the put is refused as unplaceable
+// (not a full store), unless degradedGrowth places both copies on two
+// servers of the racks left, as a master with degraded growth does.
+func (m *MemFiler) SetTopology(racks []string, degradedGrowth bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.topoRacks = append([]string(nil), racks...)
+	m.degradedGrowth = degradedGrowth
+}
+
+// CopyRacks names the rack of each copy of fid placed under SetTopology.
+func (m *MemFiler) CopyRacks(fid string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.copies[fid]...)
+}
+
+// placeLocked picks the racks of a put's two copies (nil: no topology).
+func (m *MemFiler) placeLocked() ([]string, error) {
+	if len(m.topoRacks) == 0 {
+		return nil, nil
+	}
+	var distinct []string
+	seen := map[string]bool{}
+	for _, r := range m.topoRacks {
+		if !seen[r] {
+			seen[r] = true
+			distinct = append(distinct, r)
+		}
+	}
+	switch {
+	case len(distinct) >= 2:
+		return distinct[:2], nil
+	case m.degradedGrowth && len(m.topoRacks) >= 2:
+		return []string{m.topoRacks[0], m.topoRacks[1]}, nil
+	}
+	return nil, assignErr("chunkstore: assign", errors.New(memUnplaceableText))
+}
 
 // SetFreeDelay sets when a chunk an entry drops is freed: 0 at once (the
 // default), d > 0 after d (checked on every call), d < 0 only on FlushFrees.
@@ -141,6 +204,7 @@ func (m *MemFiler) dropBlob(fid string) {
 		m.used -= int64(len(b))
 		delete(m.blobs, fid)
 	}
+	delete(m.copies, fid)
 }
 
 // dropChunksLocked queues for freeing the chunks of old that next does not
@@ -223,7 +287,27 @@ func (m *MemFiler) createLocked(dir string, e *filerpb.Entry, oExcl bool) error 
 	}
 	m.e[p] = proto.Clone(e).(*filerpb.Entry)
 	m.dropChunksLocked(old, e)
+	m.ensureParentsLocked(path.Dir(p), e)
 	return nil
+}
+
+// ensureParentsLocked makes every missing directory from d up, as the
+// filer's ensureParentDirectoryEntry: a directory entry with the child's
+// permission bits plus 0111, the child's owner and the current time.
+func (m *MemFiler) ensureParentsLocked(d string, child *filerpb.Entry) {
+	ca := child.GetAttributes()
+	now := time.Now().Unix()
+	for ; d != "/" && d != "." && d != ""; d = path.Dir(d) {
+		if _, ok := m.e[d]; ok {
+			return
+		}
+		m.e[d] = &filerpb.Entry{Name: path.Base(d), IsDirectory: true, Attributes: &filerpb.FuseAttributes{
+			Mtime: now, Crtime: now,
+			FileMode: uint32(os.ModeDir | os.FileMode(ca.GetFileMode())&restorableModeBits | 0o111),
+			Uid:      ca.GetUid(),
+			Gid:      ca.GetGid(),
+		}}
+	}
 }
 
 func (m *MemFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
@@ -321,6 +405,15 @@ func (m *MemFiler) deleteLocked(dir, name string, expected map[string][]byte) er
 	if !extendedMatch(cur, expected) {
 		return ErrPrecondition
 	}
+	if cur.GetIsDirectory() {
+		for k := range m.e {
+			if path.Dir(k) == p {
+				// The filer's answer in DeleteEntryResponse.Error, as SWFS
+				// reports it.
+				return fmt.Errorf("chunkstore: delete %s/%s: fail to delete non-empty folder: %s", dir, name, p)
+			}
+		}
+	}
 	delete(m.e, p)
 	m.dropChunksLocked(cur, nil)
 	return nil
@@ -348,12 +441,22 @@ func (b memBlobs) Put(_ context.Context, data []byte) (string, error) {
 	if (m.capObjects > 0 && len(m.blobs)+1 > m.capObjects) || (m.capBytes > 0 && m.used+int64(len(data)) > m.capBytes) {
 		return "", assignErr("chunkstore: assign", errors.New(memFullText))
 	}
+	racks, err := m.placeLocked()
+	if err != nil {
+		return "", err
+	}
 	if m.blobs == nil {
 		m.blobs = map[string][]byte{}
 	}
 	m.needle++
 	fid := fmt.Sprintf("1,%x00000000", m.needle)
 	m.blobs[fid] = append([]byte(nil), data...)
+	if racks != nil {
+		if m.copies == nil {
+			m.copies = map[string][]string{}
+		}
+		m.copies[fid] = racks
+	}
 	m.used += int64(len(data))
 	return fid, nil
 }

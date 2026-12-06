@@ -25,9 +25,17 @@ func TestMemFiler_Contract(t *testing.T) {
 	if err := m.CreateEntry(ctx, "/d/sub", ent("x", "1"), true); err != nil {
 		t.Fatal(err)
 	}
+	// The filer makes parent directory entries on create (weed/filer/filer.go
+	// ensureParentDirectoryEntry), so the create of /d/sub/x made the
+	// directory /d/sub: a child of /d. Its own child x is not.
 	list, err := m.ListEntries(ctx, "/d", "", "a", 10)
-	if err != nil || len(list) != 2 || list[0].Name != "b" || list[1].Name != "c" {
-		t.Fatalf("list after a: %v %v (children only, in name order)", list, err)
+	if err != nil || len(list) != 3 || list[0].Name != "b" || list[1].Name != "c" || list[2].Name != "sub" || !list[2].GetIsDirectory() {
+		t.Fatalf("list after a: %v %v (children only, in name order, the made directory sub included)", list, err)
+	}
+	for _, e := range list {
+		if e.Name == "x" {
+			t.Fatalf("list after a: %v lists the grandchild x", list)
+		}
 	}
 	if err := m.UpdateEntry(ctx, "/d", ent("a", "3"), map[string][]byte{"k": []byte("9")}); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("update with a wrong expectation: %v", err)
