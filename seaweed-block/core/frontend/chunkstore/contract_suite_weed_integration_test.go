@@ -1,0 +1,260 @@
+//go:build chunkstore_integration
+
+package chunkstore
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
+)
+
+// TestIntegration_FilerContract_Weed runs the filer contract suite
+// (contract_suite_test.go) on a real filer: one cluster for the suite, each
+// cell in its own directory, reached through a deadline proxy (below) so the
+// apply-after-deadline cells run too; a separate tiny store (-max 2 volumes
+// of 1 MB) for the capacity cell; and separate three-server, three-rack stores
+// for the topology cells. The weed binary is CHUNKSTORE_WEED; without it the
+// suite skips.
+//
+// CHUNKSTORE_WEED_DEGRADED_GROWTH=1 states that the binary's source contains
+// SeaweedFS #13178 (degraded volume growth; decided by git ancestry of the
+// commit the binary was built from, not by a version string). No release up
+// to 4.56 contains it, so leave it unset for a pinned release.
+func TestIntegration_FilerContract_Weed(t *testing.T) {
+	c := startWeed(t) // skips without CHUNKSTORE_WEED
+	proxy := startDeadlineProxy(t, c.filerGRPC)
+	cl, err := DialSWFS(SWFSConfig{FilerGRPC: proxy.addr, Collection: "swblock", AssignPath: "/swblock/vols/contract"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+	degraded := os.Getenv("CHUNKSTORE_WEED_DEGRADED_GROWTH") == "1"
+	runContractSuite(t, func(*testing.T) contractTarget {
+		return contractTarget{
+			name:               "weed",
+			filer:              cl,
+			cond:               cl,
+			blobs:              cl,
+			applyAfterDeadline: proxy.arm,
+			capped: func(t *testing.T) Blobs {
+				full := startWeedSized(t, "", 1, 2)
+				return full.client(t, "/swblock/vols/contract-full")
+			},
+			topology: func(t *testing.T, kind topologyKind) contractTopology {
+				return weedTopology(t, kind, degraded)
+			},
+		}
+	})
+}
+
+// weedRacks is the topology of the E9 stores: one volume server in each of
+// rackA, rackB and rackC, all in one data center. rackC's server is the
+// last.
+var weedRacks = []string{"rackA", "rackB", "rackC"}
+
+// weedTopology starts a store on weedRacks whose puts ask for 020 (one copy
+// in each of the three racks). For topologyRackLoss every server holds up
+// to 8 volumes of 64 MB. For topologySlotFull every server holds one volume
+// of 1 MB: a 020 volume takes one slot on each of the three servers, so the
+// first volume (grown by the readiness probe) takes all 3 x 1 slots, and
+// once its 1 MB is filled no slot is left to grow another.
+func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contractTopology {
+	t.Helper()
+	o := weedtest.Options{SizeMB: 64}
+	maxes := []int{8, 8, 8}
+	if kind == topologySlotFull {
+		o.SizeMB, maxes = 1, []int{1, 1, 1}
+	}
+	for i, r := range weedRacks {
+		o.Volumes = append(o.Volumes, weedtest.Volume{DataCenter: "dc1", Rack: r, Max: maxes[i]})
+	}
+	c := startWeedOptions(t, "020", o)
+	cl, err := DialSWFS(SWFSConfig{FilerGRPC: c.filerGRPC, Collection: "swblock", Replication: "020", AssignPath: "/swblock/vols/contract-topology"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+	rackOf := map[string]string{}
+	for i, u := range c.VolumeURLs {
+		rackOf[u] = weedRacks[i]
+	}
+	return contractTopology{
+		blobs: cl,
+		// A fresh lookup of the fid's volume, polled until it names want
+		// copies (a replica registers with the master by heartbeat) or 10 s.
+		copyRacks: func(t *testing.T, fid string, want int) []string {
+			t.Helper()
+			vid, _, _ := strings.Cut(fid, ",")
+			var racks []string
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				resp, err := cl.fc.LookupVolume(ctx, &filerpb.LookupVolumeRequest{VolumeIds: []string{vid}})
+				cancel()
+				if err != nil {
+					t.Fatalf("lookup volume %s: %v", vid, err)
+				}
+				racks = nil
+				for _, l := range resp.GetLocationsMap()[vid].GetLocations() {
+					r, ok := rackOf[l.GetUrl()]
+					if !ok {
+						r = "unknown:" + l.GetUrl()
+					}
+					racks = append(racks, r)
+				}
+				if len(racks) >= want || time.Now().After(deadline) {
+					t.Logf("volume %s copies: %v", vid, racks)
+					return racks
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+		},
+		stopRackC: func(t *testing.T) {
+			t.Helper()
+			if err := c.StopVolume(len(weedRacks) - 1); err != nil {
+				t.Fatal(err)
+			}
+		},
+		degradedGrowth: degradedGrowth,
+	}
+}
+
+// deadlineProxy is a filer gRPC front that forwards every call. An armed
+// mutation (create, update, delete) is forwarded under its own context, so
+// the filer applies it, and its reply is held until the caller's deadline
+// has passed: the caller sees DeadlineExceeded for a write that landed.
+// Calls are forwarded one at a time, so a read issued after the caller gave
+// up waits until the held write has landed.
+type deadlineProxy struct {
+	filerpb.UnimplementedSeaweedFilerServer
+	addr string
+	up   filerpb.SeaweedFilerClient
+
+	order sync.Mutex // one forwarded call at a time
+	armMu sync.Mutex
+	armed int
+}
+
+func startDeadlineProxy(t *testing.T, filerGRPC string) *deadlineProxy {
+	t.Helper()
+	conn, err := link.Dial(filerGRPC, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &deadlineProxy{addr: lis.Addr().String(), up: filerpb.NewSeaweedFilerClient(conn)}
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.MaxSendMsgSize(64<<20))
+	filerpb.RegisterSeaweedFilerServer(srv, p)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return p
+}
+
+// arm makes the next n mutations apply with their reply held.
+func (p *deadlineProxy) arm(n int) {
+	p.armMu.Lock()
+	defer p.armMu.Unlock()
+	p.armed = n
+}
+
+func (p *deadlineProxy) take() bool {
+	p.armMu.Lock()
+	defer p.armMu.Unlock()
+	if p.armed > 0 {
+		p.armed--
+		return true
+	}
+	return false
+}
+
+// mutate forwards one mutation; held, it is applied under a context the
+// caller cannot cancel and answered only after the caller's context ends.
+func mutate[R any](p *deadlineProxy, ctx context.Context, call func(context.Context) (R, error)) (R, error) {
+	if !p.take() {
+		p.order.Lock()
+		defer p.order.Unlock()
+		return call(ctx)
+	}
+	p.order.Lock()
+	applyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	r, err := call(applyCtx)
+	cancel()
+	p.order.Unlock()
+	<-ctx.Done()
+	return r, err
+}
+
+func forward[R any](p *deadlineProxy, ctx context.Context, call func(context.Context) (R, error)) (R, error) {
+	p.order.Lock()
+	defer p.order.Unlock()
+	return call(ctx)
+}
+
+func (p *deadlineProxy) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
+	return mutate(p, ctx, func(c context.Context) (*filerpb.CreateEntryResponse, error) { return p.up.CreateEntry(c, r) })
+}
+
+func (p *deadlineProxy) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequest) (*filerpb.UpdateEntryResponse, error) {
+	return mutate(p, ctx, func(c context.Context) (*filerpb.UpdateEntryResponse, error) { return p.up.UpdateEntry(c, r) })
+}
+
+func (p *deadlineProxy) DeleteEntry(ctx context.Context, r *filerpb.DeleteEntryRequest) (*filerpb.DeleteEntryResponse, error) {
+	return mutate(p, ctx, func(c context.Context) (*filerpb.DeleteEntryResponse, error) { return p.up.DeleteEntry(c, r) })
+}
+
+func (p *deadlineProxy) LookupDirectoryEntry(ctx context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
+	return forward(p, ctx, func(c context.Context) (*filerpb.LookupDirectoryEntryResponse, error) {
+		return p.up.LookupDirectoryEntry(c, r)
+	})
+}
+
+func (p *deadlineProxy) AssignVolume(ctx context.Context, r *filerpb.AssignVolumeRequest) (*filerpb.AssignVolumeResponse, error) {
+	return forward(p, ctx, func(c context.Context) (*filerpb.AssignVolumeResponse, error) { return p.up.AssignVolume(c, r) })
+}
+
+func (p *deadlineProxy) LookupVolume(ctx context.Context, r *filerpb.LookupVolumeRequest) (*filerpb.LookupVolumeResponse, error) {
+	return forward(p, ctx, func(c context.Context) (*filerpb.LookupVolumeResponse, error) { return p.up.LookupVolume(c, r) })
+}
+
+func (p *deadlineProxy) GetFilerConfiguration(ctx context.Context, r *filerpb.GetFilerConfigurationRequest) (*filerpb.GetFilerConfigurationResponse, error) {
+	return forward(p, ctx, func(c context.Context) (*filerpb.GetFilerConfigurationResponse, error) {
+		return p.up.GetFilerConfiguration(c, r)
+	})
+}
+
+func (p *deadlineProxy) ListEntries(r *filerpb.ListEntriesRequest, ss grpc.ServerStreamingServer[filerpb.ListEntriesResponse]) error {
+	p.order.Lock()
+	defer p.order.Unlock()
+	stream, err := p.up.ListEntries(ss.Context(), r)
+	if err != nil {
+		return err
+	}
+	for {
+		resp, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := ss.Send(resp); err != nil {
+			return err
+		}
+	}
+}

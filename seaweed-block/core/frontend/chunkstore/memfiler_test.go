@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 func TestMemFiler_Contract(t *testing.T) {
@@ -25,9 +26,17 @@ func TestMemFiler_Contract(t *testing.T) {
 	if err := m.CreateEntry(ctx, "/d/sub", ent("x", "1"), true); err != nil {
 		t.Fatal(err)
 	}
+	// The filer makes parent directory entries on create (weed/filer/filer.go
+	// ensureParentDirectoryEntry), so the create of /d/sub/x made the
+	// directory /d/sub: a child of /d. Its own child x is not.
 	list, err := m.ListEntries(ctx, "/d", "", "a", 10)
-	if err != nil || len(list) != 2 || list[0].Name != "b" || list[1].Name != "c" {
-		t.Fatalf("list after a: %v %v (children only, in name order)", list, err)
+	if err != nil || len(list) != 3 || list[0].Name != "b" || list[1].Name != "c" || list[2].Name != "sub" || !list[2].GetIsDirectory() {
+		t.Fatalf("list after a: %v %v (children only, in name order, the made directory sub included)", list, err)
+	}
+	for _, e := range list {
+		if e.Name == "x" {
+			t.Fatalf("list after a: %v lists the grandchild x", list)
+		}
 	}
 	if err := m.UpdateEntry(ctx, "/d", ent("a", "3"), map[string][]byte{"k": []byte("9")}); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("update with a wrong expectation: %v", err)
@@ -46,5 +55,35 @@ func TestMemFiler_Contract(t *testing.T) {
 	}
 	if _, err := m.LookupEntry(ctx, "/d", "a"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("lookup after delete: %v", err)
+	}
+}
+
+// Degraded growth never goes below two copies (degradedGrowthMinCopies in
+// weed/topology/volume_growth_degraded.go; degradedPlacements tries totals
+// from copies-1 down to it), so a two-copy placement such as 010 never
+// degrades: with a rack down it is refused even with degraded growth on.
+// A three-copy placement (020) with a rack down degrades to two copies in
+// the racks left.
+func TestMemFiler_TwoCopyPlacementNeverDegrades(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemFiler()
+	b := m.Blobs()
+	m.SetTopology([]string{"rackA", "rackA", "rackB"}, 2, true)
+	fid, err := b.Put(ctx, []byte("x"))
+	if got := m.CopyRacks(fid); err != nil || len(got) != 2 || got[0] == got[1] {
+		t.Fatalf("010 with two racks up: %v %v, want one copy in each rack", got, err)
+	}
+	m.SetTopology([]string{"rackA", "rackA"}, 2, true)
+	if fid, err := b.Put(ctx, []byte("x")); err == nil || errors.Is(err, storage.ErrChunkRemoteFull) {
+		t.Fatalf("010 with one rack up and degraded growth on: fid %q err %v, want an unplaceable refusal (no degradation below two copies)", fid, err)
+	}
+	m.SetTopology([]string{"rackA", "rackB"}, 3, true)
+	fid, err = b.Put(ctx, []byte("x"))
+	if got := m.CopyRacks(fid); err != nil || len(got) != 2 || got[0] != "rackA" || got[1] != "rackB" {
+		t.Fatalf("020 with rackC down and degraded growth on: %v %v, want [rackA rackB]", got, err)
+	}
+	m.SetTopology([]string{"rackA", "rackB"}, 3, false)
+	if _, err := b.Put(ctx, []byte("x")); err == nil {
+		t.Fatal("020 with rackC down, no degraded growth: placed, want refused")
 	}
 }
