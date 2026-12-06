@@ -249,7 +249,7 @@ core/ops/frontend_publication_runtime_http.go	NewHTTPFrontendPublicationRuntime	
 core/ops/frontend_publication_runtime_http.go	HTTPFrontendPublicationRuntime.ExecuteFrontendPublication	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/k8s_inventory.go	statusAddressForKubernetesInventory	time.After	1	per-call	NONE: no model row maps this file yet	one status address lookup
 core/ops/k8s_inventory.go	waitInventoryTCPReady	time.Now().Add	1	per-call	NONE: no model row maps this file yet	one TCP readiness wait
-core/ops/kubernetes_status_writer.go	NewInClusterKubernetesStatusClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
+core/ops/kubernetes_status_writer.go	newKubernetesStatusClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/live_sources.go	NewLiveVolumeStatusReportCollector	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/server.go	NewServer	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	per-call	NONE: no model row maps this file yet	component test cluster: one catch-up wait

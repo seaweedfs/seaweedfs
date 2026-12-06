@@ -409,7 +409,12 @@ func TestRetiredLeaderClosesItsFollowerOnlyWhenAllIsStored(t *testing.T) {
 		lp := topic.NewLocalPartition(fenceTestPartition, 3600, flush, nil)
 		lp.Replica = startReplica(t, addr)
 		manager.AddLocalPartition(fenceTestTopic, lp)
-		if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		offset, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// as before a publish is acked; a stream closed before it is sent never reaches the follower
+		if err := lp.Replica.WaitAcked(offset); err != nil {
 			t.Fatal(err)
 		}
 		manager.RemoveLocalPartition(fenceTestTopic, lp)

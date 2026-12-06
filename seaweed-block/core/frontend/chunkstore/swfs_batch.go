@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"math"
 	"net"
@@ -207,7 +208,7 @@ func (c *SWFS) probe(ctx context.Context, r blobRange, i int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.http.Do(req)
+	resp, err := answer.DoHTTP(c.http, req, answer.Unsent)
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: probe %s: %w", fid, err)
 	}
@@ -218,7 +219,7 @@ func (c *SWFS) probe(ctx context.Context, r blobRange, i int) ([]byte, error) {
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("%w %s", errBlobAbsent, fid)
 	}
-	return nil, fmt.Errorf("chunkstore: probe %s: http %d", fid, resp.StatusCode)
+	return nil, answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("chunkstore: probe %s: http %d", fid, resp.StatusCode))
 }
 
 // upload POSTs data raw to fid on the volume server at host.
@@ -235,14 +236,14 @@ func (c *SWFS) upload(ctx context.Context, host, fid, auth string, fsync bool, d
 	if auth != "" {
 		req.Header.Set("Authorization", "BEARER "+auth)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := answer.DoHTTP(c.http, req, answer.Unsent)
 	if err != nil {
 		return fmt.Errorf("chunkstore: upload %s: %w", fid, err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode/100 != 2 {
-		err := fmt.Errorf("chunkstore: upload %s: http %d: %s", fid, resp.StatusCode, strings.TrimSpace(string(body)))
+		err := answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("chunkstore: upload %s: http %d: %s", fid, resp.StatusCode, strings.TrimSpace(string(body))))
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized:
 			return errors.Join(errRangeAuth, err)

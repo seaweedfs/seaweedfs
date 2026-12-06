@@ -20,6 +20,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 type configFiler struct {
@@ -818,5 +819,23 @@ func TestCheckSingleFilerValidatesAllMasterAddressesBeforeCensus(t *testing.T) {
 	}
 	if !errors.Is(err, ErrNotSingleFiler) || errors.Is(err, ErrSingleFilerWindowExpired) || status.Code(err) == codes.Unavailable || !strings.Contains(err.Error(), "m1:9333.notaport") || !strings.Contains(err.Error(), "rerun when they answer") {
 		t.Fatalf("invalid configured master must refuse before census: %v", err)
+	}
+}
+
+func TestSingleFilerReviewPreservesDefiniteAndCallerWinner(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrSingleFilerWindowExpired)
+	got := singleFilerContextError(ctx, answer.Record(answer.PossiblyAdmitted, status.Error(codes.Unimplemented, "wrong service")))
+	p, check := answer.PolicyOf(got)
+	if check != nil || p.Code != "unsupported" || p.Retryable {
+		t.Errorf("definite refusal lost: %+v %v", p, check)
+	}
+	ctx, cancel = context.WithCancelCause(context.Background())
+	custom := errors.New("caller canceled census")
+	cancel(custom)
+	got = singleFilerContextError(ctx, answer.Record(answer.Unsent, status.Error(codes.Unavailable, "earlier network error")))
+	p, check = answer.PolicyOf(got)
+	if check != nil || p.Code != "canceled" || !errors.Is(got, custom) {
+		t.Errorf("caller winner lost: %+v %v %v", p, check, got)
 	}
 }

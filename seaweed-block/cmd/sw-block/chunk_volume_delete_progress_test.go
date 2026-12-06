@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -40,7 +41,11 @@ func (f *transientDeleteFiler) DeleteEntry(ctx context.Context, dir, name string
 				return err
 			}
 		}
-		return status.Error(f.code, "object deadline")
+		phase := answer.Unsent // this fixture refuses before applying any delete
+		if f.lost {
+			phase = answer.PossiblyAdmitted
+		}
+		return answer.Record(phase, status.Error(f.code, "object deadline"))
 	}
 	return f.memChunkStore.DeleteEntry(ctx, dir, name, expected)
 }
@@ -119,7 +124,7 @@ func (f *waitingDeleteFiler) DeleteEntry(ctx context.Context, dir, name string, 
 		return err
 	}
 	if f.stall {
-		return status.Error(codes.Unavailable, "stalled after first removal")
+		return answer.Record(answer.Unsent, status.Error(codes.Unavailable, "stalled after first removal"))
 	}
 	if !f.waited {
 		f.waited = true

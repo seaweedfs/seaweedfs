@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 const cutObservationSlack = 5 * time.Second
@@ -84,15 +83,16 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 		if method == http.MethodPost {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client.Do(req)
+		phase := answer.Unsent
+		if id != "" {
+			phase = answer.PossiblyAdmitted
+		}
+		resp, err := answer.DoHTTP(&client, req, phase)
 		var raw []byte
 		if err != nil && id == "" {
 			cancel()
-			// A failed dial sent no admission request. Other transport
-			// failures may have lost an applied request's answer.
-			var network *net.OpError
-			if errors.As(err, &network) && network.Op == "dial" && chunkTransportFailure(err) {
-				return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, "blockvolume not reachable: "+err.Error(), true)
+			if policy, check := answer.PolicyOf(err, answer.Chunk); check == nil {
+				return chunkWriteFailure(name, stdout, stderr, policy.Exit, policy.Code, err.Error()+"; "+policy.Cure, policy.Retryable)
 			}
 			return unknown(name + " admission answer was not received (" + err.Error() + "); no second one was started")
 		}

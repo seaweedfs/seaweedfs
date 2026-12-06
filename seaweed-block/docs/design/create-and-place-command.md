@@ -52,9 +52,7 @@ These are control-plane tests, not guest-I/O acceptance.
 
 The default protocol is `nvme` with `tcp`, the supported guest path.
 Success prints one JSON object with `status: "placement_recorded"`, `volume`,
-`layout_id`, `server_id` and `replica_id`. Exit 2 means invalid arguments or
-connection configuration, 78 means a definite refusal, and 75 means an unknown
-RPC outcome or a not-ready store. On an error, the command stops before the
+`layout_id`, `server_id` and `replica_id`. Exit 2 means local invalid arguments; 78 means local credential/configuration failure or a definite server refusal (including authentication); 75 means an unknown RPC outcome, a proven unsent outage or a not-ready store; 4 means unproven integrity readout; 1 means caller cancellation/deadline before send. On an error, the command stops before the
 next step. Earlier acknowledged steps remain recorded; retry the same name,
 geometry and placement. There is no automatic retry or rollback.
 

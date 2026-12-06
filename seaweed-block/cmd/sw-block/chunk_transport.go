@@ -5,7 +5,7 @@ import (
 	"errors"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"net"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -29,17 +29,9 @@ func chunkTransportFailure(err error) bool {
 	if layoutCode(err) != "" && !errors.Is(err, layout.ErrHolderActive) {
 		return false
 	}
-	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded:
-		return true
-	}
-	var address *net.AddrError
-	var syntax *net.ParseError
-	if errors.As(err, &address) || errors.As(err, &syntax) {
-		return false
-	}
-	var network net.Error
-	return errors.As(err, &network)
+	kind, listed := answer.ErrorKind(err)
+	return listed && (kind == answer.Connection || kind == answer.PlaintextConnection || kind == answer.DNS || kind == answer.Timeout)
+
 }
 
 // gRPC cancellation does not wrap context.Canceled. Keep it distinct from an
@@ -53,4 +45,11 @@ func chunkCanceled(err error) bool {
 		return false
 	}
 	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// Routing only: known error facts go to the shared policy; unknown local
+// argument errors remain with the command's validation path.
+func knownChunkFailure(err error) bool {
+	_, listed := answer.ErrorKind(err)
+	return listed
 }

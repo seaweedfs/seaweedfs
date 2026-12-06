@@ -11,14 +11,14 @@ import (
 func (c *Client) Show(ctx context.Context, volume string) (*control.WorkspaceStatus, error) {
 	const op = "workspace show"
 	if volume == "" {
-		return nil, &Error{Outcome: OutcomeRefusedLocally, Op: op, Err: errors.New("volume is required")}
+		return nil, classifyLocal(op, "bad_request", errors.New("volume is required"))
 	}
 	view, err := c.rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: volume})
 	if err != nil {
 		return nil, classify(op, err)
 	}
 	if view == nil {
-		return nil, &Error{Outcome: OutcomeUnknown, Op: op, Err: errors.New("missing workspace reply")}
+		return nil, classifyLocal(op, "outcome_unknown", errors.New("missing workspace reply"))
 	}
 	return view, nil
 }
