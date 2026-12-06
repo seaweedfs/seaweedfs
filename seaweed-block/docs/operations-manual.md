@@ -935,6 +935,8 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
+| `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
+| `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
@@ -956,9 +958,22 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
-  request id until it answers. The answer settles what happened. This can take several minutes. Do not repeat an
+  request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Do not repeat an
   interrupted `snapshot-delete` by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot
   delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)).
+- **Snapshots with `--expires`:** re-running that relative duration computes a new absolute
+  `expiresAtNs`, so even the same request id can be refused as a changed fingerprint. For a replay, replace
+  `--expires` with `--expires-at-ns N`, using the original absolute value and all the other original parameters.
+  If it was not recorded, use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER --chunk-path CHUNK_PATH`
+  to read the named entry under `head.Snapshots`. Only when its `Meta.Operation.id` matches the original request id
+  may you take its `Meta.ExpiresNs` as that request's expiry. A successful original receipt/result, if already available,
+  also contains `expiresAtNs`. The `ops chunk snapshots` name list does not expose the expiry. If the matching published
+  entry/result is absent and the absolute value was not saved, do not invent one or repeat `--expires`: preserve the
+  request id and diagnostics for investigation. A missing list entry does not prove non-admission. For future commands
+  that may need replay, choose and record `--expires-at-ns` before the first attempt.
+- **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
+  inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
+  outcome; if neither outcome can be established, preserve diagnostics for investigation.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds

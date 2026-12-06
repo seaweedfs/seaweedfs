@@ -271,11 +271,13 @@ Exit 0: stdout is JSON with `volumeID`, `cutLSN`, `headGen`, `headEpoch` and
 `lastWrittenLSN`; stderr has `sealed HEAD generation: G`. Copy `G`. From now on
 the volume refuses I/O on this host. Do not go on after any other answer (see
 the table below). After a confirmed successful seal, repeating the command
-answers from the sealed HEAD. After `outcome_unknown`, do not repeat it to
-discover what happened; follow [Recover an unknown plain detach](#recover-an-unknown-plain-detach).
-For a malformed seal result, the CLI may say `retry the same plain detach to
-settle it`. Do not follow that diagnostic: a new POST can start another
-detach after the old handle expires. Use the recovery procedure instead.
+answers from the sealed HEAD. For a malformed seal result, the CLI may say
+`retry the same plain detach to settle it`: this is allowed to complete the
+intended final detach only if the operator has stopped and keeps the guest
+writer stopped and authority is unchanged. It does not establish what the
+first attempt did; inspect `ops chunk show` for the resulting seal. See
+[Recover an unknown plain detach](#recover-an-unknown-plain-detach) for the
+preconditions and the separate read-only investigation of the first outcome.
 
 To check: `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH` shows
 `head.State` `detached`, `head.Holder` `s1/R`, `head.Epoch` E, a nonempty
@@ -627,10 +629,26 @@ admission. Permanent and lineage errors are not converted to retryable errors.
 ## Recover an unknown plain detach
 
 Keep the guest or writer stopped and leave the original holder running so it
-can settle its outstanding HEAD write. Do not revoke, move, restart the holder,
-or issue another detach to discover the original outcome. A retry can return
-`cut_busy` while the old handle is retained; after expiry it can start a new
-detach. Neither answer identifies the original outcome.
+can settle its outstanding HEAD write. Do not revoke, move or restart the
+holder during this recovery.
+
+To complete the intended final detach after a malformed seal result, the
+operator may repeat the same plain detach only while keeping the guest writer
+stopped throughout and authority unchanged. Before repeating, require the
+same holder and epoch with a granted lease (step 1) and the same HEAD claim
+`C` recorded before the first attempt (step 2). `plain_detach_busy` is not
+proof that the writer is stopped; the operator must stop it independently.
+If the volume already sealed, the repeat publishes nothing and answers that
+sealed HEAD from a fresh read; otherwise it can complete the intended seal.
+A retained handle may first return `cut_busy`; wait for its retention to
+expire and recheck the preconditions. Check the resulting seal with
+`ops chunk show` before proceeding to revoke.
+
+The repeat completes the intended operation but does not establish what the
+first attempt did. To investigate that original outcome, use the read-only
+checks below. To prove the first outcome from HEAD, observe it before any
+repeat; a HEAD read after repeating proves only the resulting final seal.
+A new detach answer is not evidence of the earlier attempt.
 
 If the CLI printed a cut id, query that original handle promptly using the
 [read-only status query](releases/v1.1.1.md#known-issue-plain-detach-can-abort-during-a-periodic-checkpoint).
@@ -646,8 +664,11 @@ the CLI output and the original holder's logs for this attempt and use these
 read-only checks:
 
 - Run `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH`.
-  A detached HEAD matching the holder, epoch and claim `C` saved in step 2 is the seal proof;
-  record its generation and position as in step 3 before continuing to revoke.
+  A detached HEAD matching the holder, epoch and claim `C` saved in step 2
+  proves the first attempt sealed only if observed before any repeat. A matching
+  HEAD observed after a repeat proves the intended final seal, not which attempt
+  produced it. Record its generation and position as in step 3 before continuing
+  to revoke.
 - To confirm an abort, find the original holder's log for this volume and
   attempt: `durable: detach of volume=v1 aborted, nothing published; serving resumed:`.
   The provider writes this only after its settlement proved non-publication
@@ -662,8 +683,12 @@ and save its current HEAD claim. Matching holder/epoch with an expired lease
 is not enough; do not detach while the lease is expired or the assignment
 has changed. A `cut_busy` answer still means wait, not confirmation.
 
-If neither the sealed HEAD nor an unambiguously correlated abort is available,
-keep guest I/O stopped and preserve the diagnostics for operator investigation.
+If you need to establish the first outcome and neither a matching detached
+HEAD observed before any repeat, a valid `detach_aborted` status on the original
+handle, nor an abort log unambiguously correlated with the original attempt
+is available, keep guest I/O stopped and
+preserve the diagnostics for operator investigation; this is separate from
+the conditional intended-final-detach repeat above.
 If the original claim was not recorded before this attempt, a current HEAD
 alone cannot establish that it matches the original claim; do not substitute
 a claim read after the unknown answer.
