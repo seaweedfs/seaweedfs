@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -535,6 +536,9 @@ func (env *handoffEnv) hydrate(t *testing.T, target string) {
 func runCLI(ctx context.Context, h *plannedHandoffHarness, args ...string) (string, string, int, error) {
 	cmd := exec.CommandContext(ctx, h.cli, args...)
 	cmd.Dir = h.dir
+	if len(h.cliEnv) > 0 {
+		cmd.Env = append(os.Environ(), h.cliEnv...)
+	}
 	cmd.WaitDelay = 5 * time.Second
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

@@ -206,7 +206,7 @@ core/host/master/lifecycle_failure.go	lifecycleFailStop	time.AfterFunc	1	availab
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
 core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	per-call	FormatGate.Report	one RPC or request
 core/host/master/spec_retirement.go	Host.reconcileDeletedSpecVolumes	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one fresh HEAD read after the no-live-lease barrier
-core/host/master/spec_retirement.go	Host.startPostFloorRetirement	time.NewTimer	1	control-timer	DeleteRetire.ReadOK; DeleteRetire.RetireLine	one startup retry at the latest authority lease barrier; every guard is rechecked
+core/host/master/spec_retirement.go	Host.startRetirementWorker	time.NewTimer	1	control-timer	DeleteRetire.ReadOK; DeleteRetire.RetireLine; DeleteRetire.RetirePlace	one host-owned worker timer between passes; each attempt checks the lease barrier and reads HEAD fresh only once no lease is live
 core/host/master/spec_retirement.go	Host.refreshHostDeletionProofs	context.WithTimeout	1	per-call	DeleteRetire.ReadOK	one post-lease HEAD read for a requested host candidate; error retains work
 core/host/master/workspace_service.go	services.AckWorkspaceRevoked	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout	1	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
@@ -249,7 +249,7 @@ core/ops/frontend_publication_runtime_http.go	NewHTTPFrontendPublicationRuntime	
 core/ops/frontend_publication_runtime_http.go	HTTPFrontendPublicationRuntime.ExecuteFrontendPublication	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/k8s_inventory.go	statusAddressForKubernetesInventory	time.After	1	per-call	NONE: no model row maps this file yet	one status address lookup
 core/ops/k8s_inventory.go	waitInventoryTCPReady	time.Now().Add	1	per-call	NONE: no model row maps this file yet	one TCP readiness wait
-core/ops/kubernetes_status_writer.go	NewInClusterKubernetesStatusClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
+core/ops/kubernetes_status_writer.go	newKubernetesStatusClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/live_sources.go	NewLiveVolumeStatusReportCollector	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/server.go	NewServer	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	per-call	NONE: no model row maps this file yet	component test cluster: one catch-up wait

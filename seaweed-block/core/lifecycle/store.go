@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -120,15 +119,7 @@ func OpenFileStore(dir string) (*FileStore, error) {
 		return nil, fmt.Errorf("lifecycle: mkdir %q: %w", dir, err)
 	}
 	// INV-LIFECYCLE-STORE-DURABLE-001: existence does not prove durability.
-	// Every open syncs the full ancestor chain, also after a failed first open.
-	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
-		if err := syncBindingParent(parent); err != nil {
-			log.Printf("lifecycle: could not sync %s (%v): the store directory entry may not survive a crash right after its creation", parent, err)
-		}
-		if parent == filepath.Dir(parent) {
-			break
-		}
-	}
+	syncStoreAncestors(dir)
 
 	s := &FileStore{
 		dir:     dir,

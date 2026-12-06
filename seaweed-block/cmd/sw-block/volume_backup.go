@@ -19,8 +19,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
-	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -130,8 +130,9 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 		return refuse("snapshot", fmt.Sprintf("%s; a cut that timed out keeps what it uploaded; after correcting the refusal, run the same command (it resumes the same request and reuses completed uploads): %s", text, again))
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a cut that timed out keeps what it uploaded; to finish, run the same command (it resumes the same request and reuses completed uploads): %s\n", err, again)
-		return 1
+		policy, detail := operatorAnswer(err, answer.VolumeJob)
+		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a cut that timed out keeps what it uploaded; to finish, run the same command (it resumes the same request and reuses completed uploads): %s\n", detail, again)
+		return policy.Exit
 	}
 	fmt.Fprintf(stdout, "sw-block volume backup: snapshot %s of %s: head generation %d, cut LSN %d, at %s\n",
 		shQuote(a.Name), o.Volume, *a.HeadGen, *a.CutLSN, time.Unix(0, *a.CreatedNs).UTC().Format(time.RFC3339))
@@ -163,8 +164,13 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 	client := *env.HTTP
 	client.Timeout = timeout + 5*time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	unknown := func(why string) (snapshotAnswer, *snapshotRefusal, error) {
-		return snapshotAnswer{}, nil, fmt.Errorf("the snapshot's outcome is unknown (%s)", why)
+	unknown := func(why string, causes ...error) (snapshotAnswer, *snapshotRefusal, error) {
+		cause := error(errors.New(why))
+		if len(causes) == 1 {
+			cause = fmt.Errorf("%s: %w", why, causes[0])
+		}
+		_, detail := operatorAnswer(cause, answer.VolumeJob)
+		return snapshotAnswer{}, nil, detail
 	}
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, "http://"+status+"/chunk/snapshot", bytes.NewReader(body))
@@ -174,16 +180,16 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Prefer", "respond-async")
-	resp, err := client.Do(req)
+	resp, err := answer.DoHTTP(&client, req, answer.Unsent)
 	if err != nil {
 		cancel()
-		return unknown(err.Error())
+		return unknown("snapshot admission answer not received", err)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
 	cancel()
 	if err != nil {
-		return unknown("answer unreadable: " + err.Error())
+		return unknown("snapshot answer unreadable", err)
 	}
 	if resp.StatusCode == http.StatusAccepted {
 		var adm snapshotOperationIdentity
@@ -191,7 +197,7 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 			return unknown("the admission answer does not identify this backup's operation")
 		}
 		if b, err = observeSnapshotOperation(ctx, env, client, status, adm, timeout); err != nil {
-			return unknown(err.Error())
+			return unknown("snapshot observation failed", err)
 		}
 		var op struct {
 			State   string          `json:"state"`
@@ -272,7 +278,7 @@ func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Clie
 			cancel()
 			return nil, err
 		}
-		resp, err := client.Do(req)
+		resp, err := answer.DoHTTP(&client, req, answer.PossiblyAdmitted)
 		var b []byte
 		if err == nil {
 			b, err = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -402,8 +408,9 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 		return ops.VolumeStatusExitInvalid
 	}
 	unknown := func(step string, err error) int {
-		fmt.Fprintf(stderr, "sw-block volume restore: %s: %v; %s\n", step, err, ways)
-		return 1
+		policy, detail := operatorAnswer(err, answer.VolumeJob)
+		fmt.Fprintf(stderr, "sw-block volume restore: %s: %v; %s\n", step, detail, ways)
+		return policy.Exit
 	}
 	src, err := readEnvFile(filepath.Join(env.EtcDir, o.Source+".env"))
 	if err != nil {
@@ -425,10 +432,11 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 	resp, err := restoreCreateRPC(rctx, master, &control.CreateVolumeRequest{VolumeId: v.VolumeID, SourceVolume: o.Source, SourceSnapshot: o.Snapshot, CreateRequestId: id})
 	cancel()
 	if err != nil {
-		if code := restoreRefusal(err); code != "" {
-			return refuse("restore", code+": "+err.Error())
+		if policy, detail := operatorAnswer(err, answer.VolumeJob); !policy.Retryable {
+			fmt.Fprintf(stderr, "sw-block volume restore: restore: %v\n", detail)
+			return policy.Exit
 		}
-		return unknown("restore", fmt.Errorf("the outcome is unknown (%v)", err))
+		return unknown("restore", err)
 	}
 	if resp.GetVolumeId() != v.VolumeID || !resp.GetStoreReady() {
 		return unknown("restore", errors.New("the master did not confirm the new volume store-ready"))
@@ -476,10 +484,10 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 					break
 				}
 			}
-			switch status.Code(err) {
-			case codes.FailedPrecondition, codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied:
-				fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, err, abort)
-				return ops.VolumeStatusExitInvalid
+			policy, detail := operatorAnswer(err, answer.VolumePlacement)
+			if policy.Retry == answer.Never && !policy.Retryable {
+				fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, detail, abort)
+				return policy.Exit
 			}
 			return unknown(step, err)
 		}
@@ -630,25 +638,6 @@ var (
 	runOpsVolumeDelete = chunkVolumeDelete
 	runOpsRelease      = chunkRelease
 )
-
-// restoreRefusal maps a refused restore create to its JSON code (the codes
-// ops chunk restore reports); "" for an outcome a re-run may change.
-func restoreRefusal(err error) string {
-	if lifecycleclient.Reason(err) == lifecycleclient.ReasonRestoreSourceNotOwn {
-		return "restore_source_not_own"
-	}
-	switch status.Code(err) {
-	case codes.NotFound:
-		return "snapshot_not_found"
-	case codes.AlreadyExists:
-		return "target_exists"
-	case codes.InvalidArgument:
-		return codeBadRequestCLI
-	case codes.FailedPrecondition:
-		return "not_admitted"
-	}
-	return ""
-}
 
 // restorePlaced reads the volume's published authority line at the master
 // (QueryVolumeStatus: the publisher's line itself, which exists before any

@@ -296,8 +296,8 @@ func run(f flags) int {
 		return 1
 	}
 	cfg.Auth, cfg.ServerOptions = authn, serverOpts
-	// The layout catalog is the master's one HEAD source (create, restore and
-	// the workspace reader all read through it).
+	// Foreground catalog operations share their serving connection. Retirement
+	// owns a separate connection so outage reads do not alter its backoff.
 	var layoutCat *chunkstore.BCatalog
 	if f.workspaceRPC {
 		cat, client, err := chunkstore.DialBCatalog(context.Background(), chunkstore.SWFSConfig{
@@ -312,6 +312,17 @@ func run(f flags) int {
 		cfg.LayoutCreateVolume = layoutVolumeCreator(cat)
 		cfg.LayoutReadVolume = layoutVolumeReader(cat)
 		cfg.LayoutReadHead = layoutHeadReader(cat)
+		retirementRead, retirementClient, err := newRetirementHeadReader(chunkstore.SWFSConfig{
+			FilerGRPC: f.chunkFiler, Collection: f.chunkCollection,
+			Replication: f.chunkReplication, AssignPath: f.chunkPath,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "blockmaster: retirement filer:", err)
+			return 1
+		}
+		// Host.Close cancels and joins retirement before these clients close.
+		defer retirementClient.Close()
+		cfg.LayoutRetirementReadHead = retirementRead
 		cfg.LayoutCreateTarget = layoutTargetCreator(cat)
 		layoutCat = cat
 	}
@@ -391,12 +402,6 @@ func run(f flags) int {
 			_ = h.Close(context.Background())
 			return 1
 		}
-	}
-
-	if err := h.ReconcileDeletedSpecVolumes(context.Background()); err != nil {
-		fmt.Fprintln(os.Stderr, "blockmaster:", err)
-		_ = h.Close(context.Background())
-		return 1
 	}
 
 	if f.printReadyLine {

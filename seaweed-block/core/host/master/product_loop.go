@@ -1,11 +1,9 @@
 package master
 
 import (
-	"context"
 	"fmt"
 	"reflect"
 	"strings"
-	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 
@@ -100,9 +98,6 @@ func (h *Host) SetPromotionEvidenceProvider(p PromotionEvidenceProvider) {
 // directive queue. It never calls Publisher.apply; Publisher remains the only
 // authority minter through its normal Run loop.
 func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
-	if err := h.reconcileDeletedSpecVolumes(context.Background(), true, time.Now()); err != nil {
-		return LifecycleProductTickResult{}, err
-	}
 	h.workspaceMu.Lock()
 	stores := h.Lifecycle()
 	if stores == nil {
@@ -500,12 +495,15 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				slot.PlannedMoveAllowed = false
 			}
 		}
-		// A fenced replacement of a lost primary reaches the controller as
-		// a failover: its slot no longer reads acceptable, so the controller
-		// publishes the fenced target with its fenced evidence (the line is
-		// minted only at the fenced epoch), never keeping the old line nor
+		// A fenced replacement reaches the controller as a failover,
+		// whatever the gate's reason (a recorded loss, or a primary only
+		// the gate reads as unacceptable, such as one on a node below the
+		// cluster's format level): its slot no longer reads acceptable, so
+		// the controller publishes the fenced target with its fenced
+		// evidence (the line is minted only at the fenced epoch), never
+		// keeping the old line by its own acceptability predicate nor
 		// routing the target as a planned rebalance without that epoch.
-		if lost && fencedReplace {
+		if fencedReplace {
 			current := &vol.Slots[currentIdx]
 			current.Reachable, current.ReadyForPrimary = false, false
 		}

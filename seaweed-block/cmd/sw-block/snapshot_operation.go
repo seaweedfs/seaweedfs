@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"net/url"
@@ -44,9 +45,16 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 		}
 		return 0
 	}
+	// Until a handle is validated, retain only the original admission identity.
+	// An unsafe Location is never a recovery address and must not be followed.
+	recovery := "retry with --request-id " + a.Answer.ID + " against the original status address"
+	unobserved := func(err error) int {
+		err = fmt.Errorf("snapshot operation %s: %s: %w", a.Answer.ID, recovery, err)
+		return chunkResult("snapshot", nil, answer.Rekind(answer.Record(answer.PossiblyAdmitted, err), answer.Connection), stdout, stderr)
+	}
 	if a.Answer.State == "succeeded" {
 		if len(a.Answer.Result) == 0 || !json.Valid(a.Answer.Result) {
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation has no result", false)
+			return unobserved(fmt.Errorf("operation has no result"))
 		}
 		if err := writeAll(stdout, a.Answer.Result); err != nil {
 			return chunkExitFailed
@@ -59,16 +67,19 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 	}
 	origin, err := url.Parse(base)
 	if err != nil {
-		return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeBadRequestCLI, err.Error(), false)
+		return unobserved(fmt.Errorf("invalid original operation origin"))
 	}
 	loc, err := url.Parse(a.Location)
 	if err != nil {
-		return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "invalid operation handle URI", false)
+		return unobserved(fmt.Errorf("invalid operation handle URI"))
 	}
 	handle := origin.ResolveReference(loc)
 	if handle.Scheme != origin.Scheme || handle.Host != origin.Host || handle.User != nil {
-		return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation handle changed origin", false)
+		return unobserved(fmt.Errorf("operation handle changed origin"))
 	}
+	recovery = "status at " + handle.String() + "; " + recovery
+	// A failed handle read says nothing definite about the admitted POST.
+	// Keep its identity and recovery contract even for a definite GET refusal.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	for {
@@ -76,32 +87,28 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 		req, err := http.NewRequestWithContext(callCtx, http.MethodGet, handle.String(), nil)
 		if err != nil {
 			cancel()
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
+			return unobserved(fmt.Errorf("invalid operation status request"))
 		}
-		resp, err := chunkHTTPClient.Do(req)
+		resp, err := answer.DoHTTP(chunkHTTPClient, req, answer.PossiblyAdmitted)
 		var current snapshotCLIAnswer
 		if err == nil {
 			err = json.NewDecoder(io.LimitReader(resp.Body, chunkResponseLimit+1)).Decode(&current)
 			_ = resp.Body.Close()
 			if resp.StatusCode != 200 {
-				err = fmt.Errorf("operation status HTTP %d", resp.StatusCode)
+				err = answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("operation status HTTP %d", resp.StatusCode))
 			}
 		}
 		cancel()
-		if ctx.Err() != nil {
-			fmt.Fprintf(stderr, "snapshot observation interrupted; resume with --request-id %s\n", a.Answer.ID)
-			return chunkExitFailed
-		}
 		if err != nil {
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
+			return unobserved(err)
 		}
 		if current.ID != a.Answer.ID {
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation status changed identity", false)
+			return unobserved(fmt.Errorf("operation status changed identity"))
 		}
 		switch current.State {
 		case "succeeded":
 			if len(current.Result) == 0 || !json.Valid(current.Result) {
-				return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "operation has no result", false)
+				return unobserved(fmt.Errorf("operation has no result"))
 			}
 			if err := writeAll(stdout, current.Result); err != nil {
 				return chunkExitFailed
@@ -117,7 +124,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, "no_progress", "snapshot stalled; repeat with --request-id "+a.Answer.ID, true)
 		case "accepted", "running":
 		default:
-			return chunkFail("snapshot", stdout, stderr, chunkExitFailed, codeInternalCLI, "unknown operation state", false)
+			return unobserved(fmt.Errorf("unknown operation state"))
 		}
 		timer := time.NewTimer(100 * time.Millisecond)
 		select {
@@ -125,7 +132,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			if !timer.Stop() {
 				<-timer.C
 			}
-			return chunkExitFailed
+			return unobserved(ctx.Err())
 		case <-timer.C:
 		}
 	}

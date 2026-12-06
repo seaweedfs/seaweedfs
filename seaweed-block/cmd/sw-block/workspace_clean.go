@@ -54,7 +54,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "workspace move: refused locally, nothing sent: %v\n", err)
-		return wsExitRefusedLocally
+		return workspaceErrorExit(err)
 	}
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -66,7 +66,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
 			fmt.Fprintf(stderr, "workspace move: outcome unknown; rerun with the SAME --request-id %s\n", q.RequestId)
 		}
-		return workspaceExit(wsclient.OutcomeOf(err))
+		return workspaceErrorExit(err)
 	}
 	answer.Issued, answer.MoveID, answer.NewHost, answer.NewReplica = true, g.GetRequestId(), g.GetNewHost(), g.GetNewReplicaId()
 	epoch := g.GetNewEpoch()

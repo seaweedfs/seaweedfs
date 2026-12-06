@@ -327,12 +327,28 @@ func (c *TopologyController) processSupportedVolumeLocked(
 		c.outcome[vol.VolumeID] = "no ask: " + reason
 		return
 	}
-	// Same-ask dedupe: if the identical ask is already the current
-	// desired, do not re-enqueue. Without this guard, repeated
-	// identical supported feeds would mint a new Reassign epoch
-	// each iteration — authority churn.
+	// Same-ask dedupe: while the identical ask is pending (queued, or
+	// taken by the publisher and still being applied), do not
+	// re-enqueue. Without this guard, repeated identical supported
+	// feeds would mint a new Reassign epoch each iteration —
+	// authority churn. An identical ask that is no longer pending
+	// ended without a publication (lost): enqueue it again, keeping
+	// its DesiredAt so a repeatedly lost ask still reports Stuck.
 	if prev, ok := c.desired[vol.VolumeID]; ok && sameAsk(prev.Ask, ask) {
-		c.outcome[vol.VolumeID] = fmt.Sprintf("already desired since %s: %s %s (%s)", prev.DesiredAt.UTC().Format(time.RFC3339Nano), ask.Intent, ask.ReplicaID, prev.Reason)
+		since := prev.DesiredAt.UTC().Format(time.RFC3339Nano)
+		if c.queue.pending(vol.VolumeID) {
+			c.outcome[vol.VolumeID] = fmt.Sprintf("already desired since %s: %s %s (%s)", since, ask.Intent, ask.ReplicaID, prev.Reason)
+			return
+		}
+		// Not pending also after the publisher published it since the line
+		// was read: lost only while the line is still the one decided against.
+		if line, ok := c.reader.VolumeAuthorityLine(vol.VolumeID); ok != hasLine || line != currentLine {
+			c.outcome[vol.VolumeID] = fmt.Sprintf("no ask: the line moved to %s@%d while deciding against %s@%d", line.ReplicaID, line.Epoch, currentLine.ReplicaID, currentLine.Epoch)
+			return
+		}
+		c.queue.enqueue(ask)
+		c.outcome[vol.VolumeID] = fmt.Sprintf("enqueued again %s %s (%s): desired since %s, its last ask ended without a publication", ask.Intent, ask.ReplicaID, prev.Reason, since)
+		applyProjectedMove(projectedLoad, vol, currentLine, hasLine, ask)
 		return
 	}
 
@@ -550,13 +566,14 @@ func (c *TopologyController) decideVolume(
 				return AssignmentAsk{}, "the current primary is acceptable; rebalance target " + target.ReplicaID + " has no planned-move evidence", false
 			}
 			return AssignmentAsk{
-				VolumeID:    vol.VolumeID,
-				ReplicaID:   target.ReplicaID,
-				DataAddr:    target.DataAddr,
-				CtrlAddr:    target.CtrlAddr,
-				Intent:      IntentReassign,
-				Evidence:    plannedEvidence(target.PromotionEvidence),
-				Incarnation: target.Incarnation,
+				VolumeID:      vol.VolumeID,
+				ReplicaID:     target.ReplicaID,
+				DataAddr:      target.DataAddr,
+				CtrlAddr:      target.CtrlAddr,
+				Intent:        IntentReassign,
+				Evidence:      plannedEvidence(target.PromotionEvidence),
+				Incarnation:   target.Incarnation,
+				ExpectCurrent: expectedLineOf(currentLine),
 			}, "rebalance", true
 		}
 		return AssignmentAsk{}, "the current primary is acceptable", false
@@ -583,13 +600,14 @@ func (c *TopologyController) decideVolume(
 		// its target (one decider): no evidence, no promotion.
 		if best.PromotionEvidence.Kind == adapter.PrimaryKindPromotion {
 			return AssignmentAsk{
-				VolumeID:    vol.VolumeID,
-				ReplicaID:   best.ReplicaID,
-				DataAddr:    best.DataAddr,
-				CtrlAddr:    best.CtrlAddr,
-				Intent:      IntentReassign,
-				Evidence:    best.PromotionEvidence,
-				Incarnation: best.Incarnation,
+				VolumeID:      vol.VolumeID,
+				ReplicaID:     best.ReplicaID,
+				DataAddr:      best.DataAddr,
+				CtrlAddr:      best.CtrlAddr,
+				Intent:        IntentReassign,
+				Evidence:      best.PromotionEvidence,
+				Incarnation:   best.Incarnation,
+				ExpectCurrent: expectedLineOf(currentLine),
 			}, "failover", true
 		}
 		why = "failover target " + best.ReplicaID + " has no promotion evidence"
@@ -623,8 +641,15 @@ func refreshAsk(volumeID string, current ReplicaCandidate, line AuthorityBasis) 
 		CtrlAddr:      current.CtrlAddr,
 		Intent:        IntentRefreshEndpoint,
 		Incarnation:   current.Incarnation,
-		ExpectCurrent: &ExpectedLine{ReplicaID: line.ReplicaID, Epoch: line.Epoch, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr},
+		ExpectCurrent: expectedLineOf(line),
 	}
+}
+
+// expectedLineOf conditions an ask on the line it was decided against: a
+// publication that lands while the ask waits in the queue (an operator's
+// failback) refuses it instead of being overwritten.
+func expectedLineOf(line AuthorityBasis) *ExpectedLine {
+	return &ExpectedLine{ReplicaID: line.ReplicaID, Epoch: line.Epoch, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr}
 }
 
 func volumeIncludesReplica(vol VolumeTopologySnapshot, replicaID string) bool {

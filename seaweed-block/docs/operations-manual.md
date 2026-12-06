@@ -117,21 +117,74 @@ systemd and root access.
 
 ## 1. Install the binaries and units
 
-**Plan blockmaster's state storage before starting it.** Keep the holders' local data off both the state
-directory's filesystem and the filesystem holding its ancestors. In practice, put the holders' data on its own
-filesystem, not the root filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`,
-including the authority and lifecycle stores. A different directory on the same filesystem is not enough. A
-dedicated state-directory mount alone does not isolate every startup sync: opening the store also syncs ancestor
-directories up to `/`, including `/var/lib` and `/var` with this layout. Keep write load low on those filesystems
-when restarting too. Under heavy writes, an `fsync` when blockmaster opens its state directory can wait for the
+**Plan blockmaster's state storage before starting it.** Keep the holders' local data off blockmaster's state
+filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`, including the authority
+store and any lifecycle store. A different directory on the same filesystem is not enough.
+
+In v1.1.2, with the state directory on its own filesystem, blockmaster's start no longer syncs any directory on
+the shared filesystem. Run `sync` after creating and mounting the state filesystem. This commits the installer's
+mount-point entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
+[directory recovery](design/lifecycle-directory-sync.md).
+
+Under one buffered-write load, three starts per case measured shared-filesystem warm/cold medians of
+31.3/122.9 seconds, versus 1.6/2.5 seconds on a dedicated state filesystem; the dedicated warm maximum was
+13.2 seconds. The warm startup directory-fsync count fell from 30 to 15, with shared root-filesystem directory
+fsyncs falling from 30 to 0. These are measurements under that load, not a start-time promise.
+
+**Do not mount an empty filesystem over existing blockmaster state.** It hides the existing stores
+beneath the mount, and starting blockmaster there can create a separate state history. For a new install,
+install the units (step 2 below), then create and mount the state filesystem and configure its persistent mount
+and the unit's mount dependency as migration step 5 shows, all before the first start in
+[section 2](#2-cluster-spec-and-blockmaster).
+Migrating existing state stops service: volumes fence once blockmaster's downtime outlasts their leases.
+To migrate an existing installation:
+
+1. Stop and disable blockmaster with `sudo systemctl disable --now sw-blockmaster`, so a reboot does not start it,
+   and keep it stopped throughout the migration. With v1.1.0 volume units on this host, stop those volumes first
+   ([section 4](#4-stop-a-volume)) and disable each with `sudo systemctl disable sw-blockvolume@<volume>`: their
+   restart or their start at boot starts blockmaster again, and a v1.1.0 `volume stop` leaves the unit enabled.
+2. Mount the new filesystem at a temporary location. Copy the entire existing state directory onto it,
+   preserving file contents, ownership, permissions and directory structure, including hidden files.
+3. Verify the copy against the stopped source, run `sync`, then unmount the temporary location. Retain the original state
+   until the migration has been verified; do not initialize an empty replacement store.
+4. With the old state directory unmounted, move it aside to an unused backup path outside the mount point.
+   If the old state directory is itself a mount point, unmount that filesystem and keep it intact as the backup,
+   and remove its persistent mount configuration. The directory it uncovers is not the backup, but it can hold
+   older files the mount hid: move it aside as well, to a separate path.
+   Create an empty directory at the original state path. Do not leave the old stores under the mount: a missing
+   mount at boot must not expose stale state as a usable fallback.
+5. Configure the new filesystem's persistent mount, for example in `/etc/fstab`. While blockmaster is still
+   stopped, run `sudo systemctl edit sw-blockmaster` and add the following drop-in for the shipped state path:
+
+   ```ini
+   [Unit]
+   RequiresMountsFor=/var/lib/sw-block-master
+   AssertPathIsMountPoint=/var/lib/sw-block-master
+   ```
+
+   If the state path differs, change both paths to the actual mount point. Run `sudo systemctl daemon-reload`.
+   The dependency orders the service after its mount; the assertion refuses startup if the mount is absent,
+   including if its configuration is lost. Keep these protections installed after the migration.
+6. Mount the copied filesystem at the configured state directory, verify that it contains the copied authority
+   store, the lifecycle store if `--lifecycle-store` is set, and their permissions, and run `sync`.
+7. Enable and start blockmaster with `sudo systemctl enable --now sw-blockmaster` and verify that it opens the
+   copied stores and reloads the existing records before considering the migration complete.
+   If verification fails, stop it with `sudo systemctl disable --now sw-blockmaster`, keep it stopped, and correct
+   the mount or copy before retrying. Once it has started, the copied stores can already hold grants issued to
+   reconnecting holders: keep them, correct the copy in place, and do not overwrite it from the retained original.
+   Once it verifies, start any volumes stopped in step 1 again with `volume start`, which enables their units.
+   Remove the moved original, or the old state filesystem, only after this successful startup and state verification.
+
+Under heavy writes on the state filesystem, an `fsync` when blockmaster opens its state directory can wait for the
 filesystem journal. In v1.1.2, startup also runs a `syncfs` for each store with changed import records on ext4, XFS,
-btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including the holders'
-data. Starts took from about 20 seconds to over 150 seconds in our tests (one start was not ready after 2 minutes);
-this is not an upper bound. A volume whose lease expires stops serving until blockmaster is back; it is then
-granted again on the same holder, with its data. A forced move during that time can lose writes after the last
-published HEAD (see [forced move](volume-lifecycle.md#after-a-crash)).
-Restart blockmaster at low write load, including when the cluster spec has not changed. See the
-[restart known issue](releases/v1.1.1.md#known-issue-blockmaster-restart-can-stall-on-a-busy-filesystem).
+btrfs or tmpfs (Linux 5.8 or later), which waits for every pending write on that filesystem, including any holders'
+data there. Starts took from about 20 seconds to over 150 seconds in our shared-filesystem tests (one start was not
+ready after 2 minutes); this is not an upper bound. A volume whose lease expires stops serving until blockmaster is
+back; it is then granted again on the same holder, with its data. A forced move during that time can lose writes
+after the last published HEAD (see [forced move](volume-lifecycle.md#after-a-crash)). Restart blockmaster at low
+write load on the state filesystem, including when the cluster spec has not changed. v1.1.1 still syncs ancestors
+through `/`; its [restart known issue](releases/v1.1.1.md#known-issue-blockmaster-restart-can-stall-on-a-busy-filesystem)
+retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
@@ -456,7 +509,7 @@ sw-block ops chunk verify --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.
 sw-block ops chunk verify --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.0.0.1:18888 --depth data --timeout 10m
 ```
 
-- **Exit codes:** 0 clean; 3 completed with findings; 1 could not complete (the answer says why); 2 usage.
+- **Exit codes:** 0 complete and clean; 3 complete with findings; 1 incomplete operational/unknown answer; 2 usage or server argument refusal; 4 unproven integrity readout; 5 authentication rejection; 75 unsent/retryable remote failure; 78 local credential/configuration failure. An incomplete scan never exits 3. A failed walk may discard earlier findings and may return no partial `verify` result. A failed final HEAD confirmation instead returns the ordinary incomplete result, possibly without a `code` field; it exits 1 even when that confirmation failed with an authentication error. Inspect the output shape and rerun verification after resolving the failure.
 - **`--depth data`** needs `--timeout`.
 - **`--timeout` and `--deadline`.** `--timeout` is a no-progress window: each completed read renews it.
   `--deadline` optionally bounds the whole pass.
@@ -629,8 +682,7 @@ writing the v1.0 format until you finalize. Until then you can go back.
      volume, and run the finalize again.
    - **`listed`** names the hosts the master cannot confirm but that do not block the finalize: a held volume with no
      report or a stale one, a host with no report, and an old process that holds no volume.
-   - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**
-     any other failure (the level is unchanged).
+   - **Exit codes:** **0** finalized or already finalized; **2** typed precondition/argument refusal; **75** proven unsent remote failure; **3** unknown answer (read the current level before retrying); **5** authentication rejection; **78** local credential/configuration failure; **4** unproven integrity readout; **1** other definite failure or caller cancellation/deadline before send. An unknown answer does not prove the level unchanged.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 
@@ -786,8 +838,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 
-`sw-block` commands. The JSON answer carries a typed `code` or `reason`. `ops chunk` refusals exit 1 unless the row
-says otherwise.
+`sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#cli-answer-classification).
 
 | Code or reason | Seen from | Meaning | What to do |
 |---|---|---|---|
@@ -796,7 +847,7 @@ says otherwise.
 | `BINARY_TOO_OLD` | move preview | The move target runs an older binary. | Upgrade the target, or choose another. |
 | `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 7), or use a smaller volume. (From the cluster spec, this is a blockmaster log line, section 3.) |
 | `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
-| `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | The filer or master could not be reached. From v1.1.1 the CLI exits 75. | Retry once it is reachable, with the same request id. |
+| `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | Proven unsent failure, or a definite server answer that permits retry: exit 75. A possibly admitted failure is `outcome_unknown`, exit 3 (incomplete verify: 1); a non-retryable typed `remote_unavailable` exits 1. | Restore connectivity. For an unknown answer, replay the original request id or poll/read the original operation; never start another non-idempotent operation. |
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
@@ -909,16 +960,43 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```
 
 3. **Remove sw-block.** The removal runs only after the same check succeeds in the same command. A failed query
-   removes nothing:
+   removes nothing. If section 1 put blockmaster's state on its own filesystem, empty and unmount it first, then
+   delete its persistent mount configuration (its `/etc/fstab` line): `rm -rf` cannot remove a mount point, so
+   the removal below would stop there. Unmount anything else mounted below these directories first, bind mounts
+   included. `-xdev` and `--one-file-system` stop only at another filesystem: a bind mount from the same
+   filesystem looks like a plain directory to them, and its source's contents would be deleted. Both commands
+   below print nested mounts and remove nothing while one remains; `findmnt` lists the mounts, under their resolved
+   paths. The commands decode the raw output's hex escapes once before comparing each directory's `realpath`;
+   encoded line breaks refuse removal because the comparison is line-based. The final removal checks every directory
+   it deletes, and also refuses mounts at those directories themselves. The empty-and-unmount step intentionally
+   allows blockmaster's state mount itself so it can empty and unmount that filesystem first.
 
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
-     test -z "$units" &&
-     sudo rm -rf /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
+     test -z "$units" && mounts=$(findmnt -rno TARGET) &&
+     printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
+     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block) &&
+     /usr/bin/printf '%b\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
+       { for (i = 1; i <= n; i++) if (index($0, d[i] "/") == 1) { print; f = 1 } } END { exit f }' &&
+     mountpoint -q /var/lib/sw-block-master &&
+     sudo find /var/lib/sw-block-master -xdev -mindepth 1 -delete && sudo umount /var/lib/sw-block-master
+   ```
+
+   Then remove everything else:
+
+   ```sh
+   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+     test -z "$units" && mounts=$(findmnt -rno TARGET) &&
+     printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
+     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /run/sw-block \
+       /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d) &&
+     /usr/bin/printf '%b\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
+       { for (i = 1; i <= n; i++) if ($0 == d[i] || index($0, d[i] "/") == 1) { print; f = 1 } } END { exit f }' &&
+     sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
        /etc/tmpfiles.d/sw-block.conf /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block &&
-     sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /run/sw-block &&
+     sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d /run/sw-block &&
      sudo systemctl daemon-reload && sudo userdel sw-block
    sudo rmdir /mnt/v1 /mnt/v2 2>/dev/null || true   # the guest mount points (section 5's restore target too), if empty
    ```

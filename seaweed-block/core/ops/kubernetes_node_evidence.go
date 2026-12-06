@@ -3,7 +3,9 @@ package ops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"sort"
@@ -116,7 +118,7 @@ func (c *KubernetesStatusClient) getJSON(ctx context.Context, path string, out a
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := answer.DoForContract(client, req, answer.Unsent, answer.Ops)
 	if err != nil {
 		return err
 	}
@@ -125,7 +127,7 @@ func (c *KubernetesStatusClient) getJSON(ctx context.Context, path string, out a
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return kubernetesAPIError{StatusCode: resp.StatusCode, Body: string(raw)}
+	return answer.Present(answer.HTTPStatusFailure(resp.StatusCode, kubernetesAPIError{StatusCode: resp.StatusCode, Body: string(raw)}), answer.Ops)
 }
 
 func (c *KubernetesStatusClient) apiURL(path string) string {
@@ -229,8 +231,8 @@ func mergeNodeCSIEvidence(conditions []ObservationCondition, namespace, nodeName
 }
 
 func isKubernetesNotFound(err error) bool {
-	apiErr, ok := err.(kubernetesAPIError)
-	return ok && apiErr.StatusCode == http.StatusNotFound
+	var apiErr kubernetesAPIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
 type kubernetesAPIError struct {

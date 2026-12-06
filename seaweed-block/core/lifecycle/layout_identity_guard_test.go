@@ -32,11 +32,6 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/host/master/services.go CreateVolume":                       true,
 		"core/host/master/services.go createLifecycleVolume":              true,
 		"core/host/master/workspace_layout_head.go WorkspaceLayoutVolume": true,
-		// Logs the existing record's immutable LayoutID only when a fresh
-		// post-lease HEAD read fails; never mints or changes the identity.
-		// TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof
-		// covers the deferred read, and the fresh-Host witness pins its record.
-		"core/host/master/spec_retirement.go reconcileDeletedSpecVolumes": true,
 		"core/launcher/k8s_renderer.go blockVolumeArgs":                   true,
 		"core/launcher/k8s_renderer.go durableRoot":                       true,
 		"cmd/blockvolume/main.go runVolume":                               true,
