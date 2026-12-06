@@ -695,18 +695,21 @@ writing the v1.0 format until you finalize. Until then you can go back.
               systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
                 while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
             } | sort -u)
-   #    Every non-empty ExecStart value of every selected unit is run with --version, whatever its name, including
-   #    values a later drop-in overrides (systemd allows blanks around "="; an empty ExecStart= only resets the
-   #    list). A renamed binary, a wrapper such as env, or a value with no binary prints a line that is not the
-   #    reference line, so the rule below stops on it. A unit selected only because it refers to a volume unit
-   #    also prints its own binary: that stops the check too, until you have confirmed it runs no volume process.
+   #    Every non-empty ExecStart value of every selected unit is checked, including values a later drop-in
+   #    overrides (systemd allows blanks around "="; an empty ExecStart= only resets the list). Only a binary
+   #    named exactly blockvolume is run, with --version. Anything else (a renamed binary, a wrapper such as env
+   #    or /bin/sh -c, a site script, no binary) is never run: its line says "NOT a blockvolume binary", which is
+   #    not the reference line, so the rule below stops on it until you have confirmed that unit by hand.
    for u in $units; do
      systemctl cat "$u" | sed -n 's/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*//p' |
        while IFS= read -r v; do
          [ -n "$v" ] || continue
          b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
-         printf '%s %s ' "$u" "${b:-<no-binary>}"
-         if [ -n "$b" ]; then "$b" --version </dev/null; else echo; fi
+         if [ "${b##*/}" = blockvolume ]; then
+           printf '%s %s ' "$u" "$b"; "$b" --version </dev/null
+         else
+           printf '%s %s NOT a blockvolume binary: confirm by hand\n' "$u" "${b:-<no-binary>}"
+         fi
        done
    done
    ```
