@@ -695,13 +695,15 @@ writing the v1.0 format until you finalize. Until then you can go back.
               systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
                 while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
             } | sort -u)
-   #    Every non-empty ExecStart value of every selected unit is checked, including values a later drop-in
-   #    overrides (systemd allows blanks around "="; an empty ExecStart= only resets the list). Only a binary
+   #    Every non-empty ExecStart, ExecStartPre, ExecStartPost and ExecReload value of every selected unit is
+   #    checked, including values a later drop-in overrides (systemd allows blanks around "="; an empty value
+   #    only resets that list). Only a binary
    #    named exactly blockvolume is run, with --version. Anything else (a renamed binary, a wrapper such as env
    #    or /bin/sh -c, a site script, no binary) is never run: its line says "NOT a blockvolume binary", which is
    #    not the reference line, so the rule below stops on it until you have confirmed that unit by hand.
    for u in $units; do
-     systemctl cat "$u" | sed -n 's/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*//p' |
+     systemctl cat "$u" |
+       sed -n 's/^[[:blank:]]*Exec\(Start\|StartPre\|StartPost\|Reload\)[[:blank:]]*=[[:blank:]]*//p' |
        while IFS= read -r v; do
          [ -n "$v" ] || continue
          b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
@@ -719,6 +721,10 @@ writing the v1.0 format until you finalize. Until then you can go back.
    revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
    shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
    back while the finalize runs.
+
+   Steps 1 and 2 are helpers, not the rule. They find units by the text `blockvolume`, so a unit or script that
+   starts a renamed binary without naming it is not found. **Confirm that no other unit or script on this host
+   starts a v1.0.x volume binary** before the finalize.
 
    **Also:** wait at least 30 seconds after the last start or restart of any volume process before running the
    finalize. In that time a running process normally reports its read level, and the finalize refuses while the latest
@@ -750,7 +756,7 @@ writing the v1.0 format until you finalize. Until then you can go back.
      moved to a new host is not served there until the new process starts, reports, and obtains a checked renewal
      reply.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
-     placement with no report, a host with no work or report, a stale capable report, or a fresh level-0 report
+     placement with no report, a host with no work or report, a stale report at any level, or a fresh level-0 report
      from a process that holds no volume.
    - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
      intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
