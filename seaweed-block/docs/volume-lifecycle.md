@@ -646,7 +646,9 @@ expire and recheck the preconditions. Check the resulting seal with
 
 The repeat completes the intended operation but does not establish what the
 first attempt did. To investigate that original outcome, use the read-only
-checks below; a new detach answer is not evidence of the earlier attempt.
+checks below. To prove the first outcome from HEAD, observe it before any
+repeat; a HEAD read after repeating proves only the resulting final seal.
+A new detach answer is not evidence of the earlier attempt.
 
 If the CLI printed a cut id, query that original handle promptly using the
 [read-only status query](releases/v1.1.1.md#known-issue-plain-detach-can-abort-during-a-periodic-checkpoint).
@@ -662,8 +664,11 @@ the CLI output and the original holder's logs for this attempt and use these
 read-only checks:
 
 - Run `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH`.
-  A detached HEAD matching the holder, epoch and claim `C` saved in step 2 is the seal proof;
-  record its generation and position as in step 3 before continuing to revoke.
+  A detached HEAD matching the holder, epoch and claim `C` saved in step 2
+  proves the first attempt sealed only if observed before any repeat. A matching
+  HEAD observed after a repeat proves the intended final seal, not which attempt
+  produced it. Record its generation and position as in step 3 before continuing
+  to revoke.
 - To confirm an abort, find the original holder's log for this volume and
   attempt: `durable: detach of volume=v1 aborted, nothing published; serving resumed:`.
   The provider writes this only after its settlement proved non-publication
@@ -678,8 +683,9 @@ and save its current HEAD claim. Matching holder/epoch with an expired lease
 is not enough; do not detach while the lease is expired or the assignment
 has changed. A `cut_busy` answer still means wait, not confirmation.
 
-If you need to establish the first outcome and neither the sealed HEAD nor
-an unambiguously correlated abort is available, keep guest I/O stopped and
+If you need to establish the first outcome and neither a matching detached
+HEAD observed before any repeat nor an abort log unambiguously correlated
+with the original attempt is available, keep guest I/O stopped and
 preserve the diagnostics for operator investigation; this is separate from
 the conditional intended-final-detach repeat above.
 If the original claim was not recorded before this attempt, a current HEAD
