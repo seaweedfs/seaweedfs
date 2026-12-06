@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"strings"
@@ -44,14 +45,14 @@ func (r *HTTPFrontendPublicationRuntime) ExecuteFrontendPublication(ctx context.
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
-	resp, err := client.Do(httpReq)
+	resp, err := answer.DoForContract(client, httpReq, answer.Unsent, answer.Ops)
 	if err != nil {
 		return FrontendPublicationRuntimeResult{}, fmt.Errorf("post frontend publication runtime request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return FrontendPublicationRuntimeResult{}, fmt.Errorf("frontend publication runtime returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(payload)))
+		return FrontendPublicationRuntimeResult{}, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("frontend publication runtime returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(payload)))), answer.Ops)
 	}
 	var result FrontendPublicationRuntimeResult
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {

@@ -8,13 +8,13 @@ v1.0.1 gives two refusals a code of their own:
   refusal with a typed reason, which the CLI maps; other refusals of the same kind stay `not_admitted`.
 - **A volume the master does not know** (catalog commands such as `ops chunk snapshots --volume NAME`):
   `"code":"volume_not_found"`, **exit 1**. It was `"code":"bad_request"` with **exit 2**. This is a contract change
-  for scripts that check the exit status: exit 2 now means only a malformed command or another resolve failure.
+  for scripts that check the exit status: in v1.0.1 exit 2 meant a malformed command or another resolve failure; the later policy below distinguishes those failures.
 
 See [restore a snapshot into a new volume](../standalone-deployment.md#restoring-a-snapshot-into-a-new-volume).
 
 ## v1.1.1 corrections: retry advice and snapshot replay
 
-For every `ops chunk` command, a remote transport outage answers
+In v1.1.1, every `ops chunk` command mapped a remote transport outage to
 `remote_unavailable`, `retryable: true`, exit **75** (temporary failure).
 The message advises repeating the same operation after the remote is reachable;
 keep the same request ID when the operation has one. This includes a filer
@@ -46,4 +46,8 @@ the original operation retains its original result; it is not a new admission.
 The manual cut observation protocol keeps its own `outcome_unknown`, `cut_busy`
 and `cut_stalled` answers; this correction does not change that admission or
 observation protocol. HTTP snapshot/detach error bodies are relayed unchanged;
-the temporary exit code and retry advice on stderr follow the same rule.
+v1.1.1 temporary exit code and retry advice on stderr follow the same rule.
+
+## v1.1.2 admission-aware correction
+
+The v1.1.1 table above is historical. In v1.1.2 a proven unsent outage remains `remote_unavailable`, retryable, exit 75; a possibly admitted request is `outcome_unknown`, exit 3, with replay-key/poll recovery. Incomplete verify uses exit 1 for that class; 3 always means completed with findings. A typed server `remote_unavailable` with `retryable: false` exits 1. Caller cancellation/deadline before send exits 1; after possible admission it uses UNKNOWN. Authentication rejection exits 5, local credential/configuration failure 78, server argument refusal 2 and unproven integrity readout 4. Dated delete lease-barrier advice and stop-first refusal remain distinct. The full [per-family old-to-new inventory](v1.1.2.md) also lists the compatibility exceptions; never infer safe resend from exit status alone.

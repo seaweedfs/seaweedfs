@@ -14,6 +14,10 @@ type assignmentQueue struct {
 	items map[string]AssignmentAsk
 	order []string
 	wake  chan struct{}
+	// taken is the volume of the ask the publisher took last and is still
+	// applying: it is cleared when the publisher asks for its next one (the
+	// publisher applies one ask at a time, between two calls of next).
+	taken string
 }
 
 func newAssignmentQueue() *assignmentQueue {
@@ -42,7 +46,19 @@ func (q *assignmentQueue) discard(volumeID string) {
 	delete(q.items, volumeID)
 }
 
+// pending reports whether volumeID's ask is queued or still being applied.
+// A desired ask that is neither ended without a publication (lost).
+func (q *assignmentQueue) pending(volumeID string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, queued := q.items[volumeID]
+	return queued || q.taken == volumeID
+}
+
 func (q *assignmentQueue) next(ctx context.Context) (AssignmentAsk, error) {
+	q.mu.Lock()
+	q.taken = "" // the publisher is done with the ask it took last
+	q.mu.Unlock()
 	for {
 		q.mu.Lock()
 		if len(q.order) > 0 {
@@ -54,6 +70,7 @@ func (q *assignmentQueue) next(ctx context.Context) (AssignmentAsk, error) {
 				continue
 			}
 			delete(q.items, vid)
+			q.taken = vid
 			q.mu.Unlock()
 			return ask, nil
 		}

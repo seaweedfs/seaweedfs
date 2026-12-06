@@ -152,6 +152,7 @@ func (r FrontendPublicationExecutorReconciler) executeTarget(ctx context.Context
 	}
 	runtimeResult, err := runtime.ExecuteFrontendPublication(ctx, frontendPublicationRuntimeRequest(target))
 	if err != nil {
+		err = fmt.Errorf("existing target %s/%s volume %s: %w", target.Ref.Namespace, target.Ref.Name, target.Spec.VolumeID, err)
 		status.ReasonCode = "frontend_publication_runtime_failed"
 		if writeErr := r.Client.WriteFrontendPublicationStatus(ctx, target.Ref, status); writeErr != nil {
 			return fmt.Errorf("write failed frontend publication status after runtime error %v: %w", err, writeErr)

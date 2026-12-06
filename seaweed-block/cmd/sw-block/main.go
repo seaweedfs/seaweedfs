@@ -2340,7 +2340,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  sw-block ops chunk snapshots|snapshot-delete --volume <id> [--name <name>] --chunk-filer <host:port> [--chunk-path /swblock/chunks]")
 	fmt.Fprintln(w, "  sw-block ops chunk show --volume <id> --chunk-filer <host:port> [--chunk-path /swblock/chunks]")
 	fmt.Fprintln(w, "  sw-block ops chunk verify --volume <id> --chunk-filer <host:port> [--chunk-path /swblock/chunks] [--depth meta|bindings|data] [--orphans] [--timeout <d>]")
-	fmt.Fprintln(w, "      (read-only; every root HEAD names is checked; exit 0 clean, 3 findings, 1 incomplete; --depth data needs --timeout)")
+	fmt.Fprintln(w, "      (read-only; every root HEAD names is checked; exit 0 clean, 3 completed findings; incomplete: 1 operational/unknown, 2 usage/server arguments, 4 unproven readout, 5 auth, 75 unsent/retryable remote, 78 local config; --depth data needs --timeout)")
 	fmt.Fprintln(w, "  sw-block ops volume resolve --master <addr> [--timeout 10s] <name>   (prints the master layout id)")
 	fmt.Fprintln(w, "  sw-block ops volume-unheld --path <volume-file>   (exit 0: no process on this host holds it; local filesystems only)")
 	fmt.Fprintln(w, "  sw-block ops failover --master <addr> --volume <id> --target <replica> --target-data <addr> --target-ctrl <addr> --expect-current <replica>@<epoch> --confirm-old-node-off <volume>")
