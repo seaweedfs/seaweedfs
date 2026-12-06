@@ -99,5 +99,12 @@ func projectDomain(policy Policy, kind Kind) Policy {
 	if kind.ServerCode == "not_admitted" && kind.ServerRetryable && kind.Contract == Chunk {
 		policy.Retry = Recover
 	}
+	if kind.Contract == Failover && kind.ServerRetryable {
+		policy.Retry = Recover
+		recovery := registry[key{Unsent, ForContract(Failover, Connection)}].Cure
+		if !strings.HasSuffix(policy.Cure, recovery) {
+			policy.Cure += "; " + recovery
+		}
+	}
 	return policy
 }

@@ -782,7 +782,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 
-`sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules.
+`sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#cli-answer-classification).
 
 | Code or reason | Seen from | Meaning | What to do |
 |---|---|---|---|

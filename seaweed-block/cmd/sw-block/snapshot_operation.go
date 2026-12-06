@@ -95,10 +95,6 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			}
 		}
 		cancel()
-		if ctx.Err() != nil {
-			fmt.Fprintf(stderr, "snapshot observation interrupted; resume with --request-id %s\n", a.Answer.ID)
-			return chunkExitFailed
-		}
 		if err != nil {
 			return unobserved(err)
 		}
@@ -132,7 +128,7 @@ func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]an
 			if !timer.Stop() {
 				<-timer.C
 			}
-			return chunkExitFailed
+			return unobserved(ctx.Err())
 		case <-timer.C:
 		}
 	}

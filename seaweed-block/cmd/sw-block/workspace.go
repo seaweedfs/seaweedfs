@@ -236,7 +236,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 			answer.Until = wsclient.FormatTime(at.UnixNano())
 			fmt.Fprintf(stderr, "%s: admissible at %s, master clock (the lease horizon plus clock skew); wait, there is no bypass\n", workspaceForceMoveName, wsclient.FormatTime(at.UnixNano()))
 		}
-		return wsExitRefused
+		return workspaceErrorExit(err)
 	case wsclient.OutcomeUnsent:
 		fmt.Fprintf(stderr, "%s: nothing sent: %v\n", workspaceForceMoveName, err)
 		return workspaceErrorExit(err)

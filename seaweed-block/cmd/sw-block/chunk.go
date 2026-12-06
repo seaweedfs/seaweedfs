@@ -194,6 +194,9 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 	defer resp.Body.Close()
 	out, err := io.ReadAll(io.LimitReader(resp.Body, chunkResponseLimit+1))
 	if err != nil {
+		if resp.StatusCode >= http.StatusBadRequest {
+			err = answer.HTTPStatusFailure(resp.StatusCode, err)
+		}
 		return chunkResult(name, nil, err, stdout, stderr)
 	}
 	if int64(len(out)) > chunkResponseLimit {
