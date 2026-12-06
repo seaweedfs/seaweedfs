@@ -30,10 +30,14 @@ Snapshots, retention and restore are in
 
 ## The three records, and what each proves
 
+In the HEAD commands below, `CHUNK_PATH` is the volume's configured
+`--chunk-path` (`SWB_CHUNK_PATH` with the example unit). Use that same path
+for the pre-detach record and recovery; do not assume `/swblock/chunks`.
+
 | Record | How to read it | What it proves |
 |---|---|---|
 | The lease | `sw-block ops workspace show --master MASTER --volume v1`: `replica:`, `epoch:`, `lease state:`, `holder: r1@E` | Which holder blockmaster lets serve. `granted`, `revoking` or `expired` is the host validity at query time, not permission to move |
-| HEAD | `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER`: `head.Gen`, `head.Epoch`, `head.Holder`, `head.ClaimID`, `head.Position`, `head.State`, `head.Current` | The committed image through `Position`. `State` `detached` names the holder's stopped image; there is no separate `detachedBy` field |
+| HEAD | `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH`: `head.Gen`, `head.Epoch`, `head.Holder`, `head.ClaimID`, `head.Position`, `head.State`, `head.Current` | The committed image through `Position`. `State` `detached` names the holder's stopped image; there is no separate `detachedBy` field |
 | The ACK | the same `show`: `recorded ACK: r1@E HEAD generation G` | The old holder drained and closed after reading the sealed HEAD G. A clean move needs it |
 
 `ops chunk show` prints JSON with `volume` and `head` objects. The HEAD view
@@ -248,7 +252,7 @@ I/O is in flight. Leave `blockvolume` running: the seal runs inside it.
 Before detach, save the current HEAD:
 
 ```bash
-sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER
+sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH
 ```
 
 Record `head.Holder`, `head.Epoch` and the nonempty `head.ClaimID` (`C`).
@@ -269,8 +273,11 @@ the volume refuses I/O on this host. Do not go on after any other answer (see
 the table below). After a confirmed successful seal, repeating the command
 answers from the sealed HEAD. After `outcome_unknown`, do not repeat it to
 discover what happened; follow [Recover an unknown plain detach](#recover-an-unknown-plain-detach).
+For a malformed seal result, the CLI may say `retry the same plain detach to
+settle it`. Do not follow that diagnostic: a new POST can start another
+detach after the old handle expires. Use the recovery procedure instead.
 
-To check: `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER` shows
+To check: `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH` shows
 `head.State` `detached`, `head.Holder` `s1/R`, `head.Epoch` E, a nonempty
 `head.ClaimID` equal to C, `head.Gen` G and a non-null `head.Current`. Its `head.Position`
 is the sealed position L; the HEAD itself is the stop proof, with no `detachedBy`.
@@ -544,7 +551,7 @@ continues. If the no-progress window expires, the answer has `code: remote_unava
 `retryable: true`, and the progress, blocked object and cause. Already-absent
 objects count as done. Permanent refusals retain their existing codes.
 Keep the `--request-id` and use the same one if you have to run the command again.
-Afterwards `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER` shows
+Afterwards `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH` shows
 `head.State` `deleted`. The HEAD view has no `chunkCount` field; use the
 volume's object listing or verification report to check its remaining objects.
 
@@ -638,7 +645,7 @@ expired or unidentified handle. In that case, or if the query fails, preserve
 the CLI output and the original holder's logs for this attempt and use these
 read-only checks:
 
-- Run `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER`.
+- Run `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER --chunk-path CHUNK_PATH`.
   A detached HEAD matching the holder, epoch and claim `C` saved in step 2 is the seal proof;
   record its generation and position as in step 3 before continuing to revoke.
 - To confirm an abort, find the original holder's log for this volume and
@@ -646,9 +653,13 @@ read-only checks:
   The provider writes this only after its settlement proved non-publication
   and it resumed serving. Correlate it with the command's time and the same
   holder process; an old line or a live HEAD alone is not confirmation. Check
-  `ops workspace show` still names that holder and epoch. Only after this
-  confirmation may you wait for the old handle's retention to expire and make
-  a new detach attempt. A `cut_busy` answer still means wait, not confirmation.
+  `ops workspace show` still names that holder and epoch. After this
+  confirmation, wait for the old handle's retention to expire. Immediately
+  before a new detach attempt, repeat steps 1 and 2: require `lease state:`
+  `granted` for that same holder and epoch and save its current HEAD claim.
+  Matching holder/epoch with an expired lease is not enough; do not detach
+  while the lease is expired or the assignment has changed. A `cut_busy`
+  answer still means wait, not confirmation.
 
 If neither the sealed HEAD nor an unambiguously correlated abort is available,
 keep guest I/O stopped and preserve the diagnostics for operator investigation.
