@@ -192,23 +192,27 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkResult(name, nil, err, stdout, stderr)
 	}
 	defer resp.Body.Close()
+	responseFailure := func(cause error) int {
+		if resp.StatusCode >= http.StatusBadRequest {
+			cause = answer.HTTPStatusFailure(resp.StatusCode, cause)
+		} else {
+			cause = answer.Rekind(answer.Record(answer.PossiblyAdmitted, cause), answer.Connection)
+		}
+		return chunkResult(name, nil, cause, stdout, stderr)
+	}
 	out, err := io.ReadAll(io.LimitReader(resp.Body, chunkResponseLimit+1))
 	if err != nil {
-		if resp.StatusCode >= http.StatusBadRequest {
-			err = answer.HTTPStatusFailure(resp.StatusCode, err)
-		}
-		return chunkResult(name, nil, err, stdout, stderr)
+		return responseFailure(err)
 	}
 	if int64(len(out)) > chunkResponseLimit {
 		// Refuse rather than relay a truncated body; the operation may have
 		// happened, and its result is what would be lost.
-		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI,
-			fmt.Sprintf("HTTP %d response exceeds %d bytes; not relaying a truncated body", resp.StatusCode, chunkResponseLimit), false)
+		return responseFailure(fmt.Errorf("HTTP %d response exceeds %d bytes; not relaying a truncated body", resp.StatusCode, chunkResponseLimit))
 	}
 	if resp.StatusCode == http.StatusAccepted && len(admission) == 1 && admission[0] != nil {
 		a := admission[0]
 		if err := json.Unmarshal(out, &a.Answer); err != nil || a.Answer.ID != body["requestID"] || resp.Header.Get("Location") == "" {
-			return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, "invalid snapshot operation admission", false)
+			return responseFailure(fmt.Errorf("snapshot request %v: invalid operation admission; retry with the same --request-id against the original status address", body["requestID"]))
 		}
 		a.Raw = append([]byte(nil), out...)
 		a.Location = resp.Header.Get("Location")
@@ -229,7 +233,7 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 	}
 	var e chunkErrBody
 	if json.Unmarshal(out, &e) != nil || e.Code == "" {
-		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))), false)
+		return responseFailure(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))))
 	}
 	// The route's error body is already the CLI's error body: relay it.
 	policy, check := answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(answer.Chunk, answer.Domain(e.Code, e.Retryable, e.Message)))
