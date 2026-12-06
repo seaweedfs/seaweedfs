@@ -27,22 +27,34 @@ import (
 // chunk upload is refused while the guest keeps writing to its local WAL.
 //
 // Every outcome is the product's typed answer: guest I/O over NVMe/TCP, the
-// holder's /chunk/cut and /chunk/detach HTTP status and answer code, HEAD as
-// "ops chunk show" reads it, and orphans as "ops chunk verify --orphans"
-// reports them. Asserted (the model's hard claims): the cut asked for during
-// the outage does not succeed; the plain detach during the outage does not
-// succeed and answers a typed detach answer; HEAD's committed image (current
-// root and position) is unchanged from the last successful cut. Recorded,
-// one grep-able "E9-OUTAGE step N" line per step: guest write and flush
-// latency before and during the outage, the cut's and the detach's answer
-// and time to it, HEAD, and the orphan count.
+// holder's /chunk/cut, /chunk/snapshot (an operation read by its handle) and
+// /chunk/detach HTTP status and answer code, the restore's answer as
+// "ops chunk restore" prints it, HEAD as "ops chunk show" reads it, the
+// snapshot list as "ops chunk snapshots" prints it, and orphans as
+// "ops chunk verify --orphans" reports them. The master writes a restore
+// target's objects, so it asks for 020 too.
+//
+// Order: a baseline cut and a snapshot with every rack up; guest load; the
+// outage; guest load; then, during the outage, a cut, a snapshot, a restore
+// of the pre-outage snapshot into a new volume, and a plain detach last.
+//
+// Asserted (the model's hard claims): during the outage the cut, the
+// snapshot, the restore and the plain detach each answer within the bound
+// and none succeeds; the detach answers a typed detach answer; HEAD's
+// committed image (current root and position) and the pre-outage
+// snapshot's root are unchanged. Recorded, one grep-able "E9-OUTAGE step N"
+// line per step: guest write and flush latency before and during the
+// outage, each answer and the time to it, HEAD, the snapshot list and the
+// orphan count.
 //
 // The cut and the detach run with a 90 s no-progress window (timeoutMs on
 // the request, as "ops chunk cut --timeout 90s" sends it), not the 5 min
-// default. Per-attempt upload timing (the 30 s CutRequestTimeout of each
-// chunk upload) has no typed surface; only the final answer is observed.
+// default. A snapshot's timeoutMs bounds only its admission; the snapshot
+// operation itself runs under the product's default cut window (5 min).
+// Per-attempt upload timing (the 30 s CutRequestTimeout of each chunk
+// upload) has no typed surface; only the final answer is observed.
 //
-// About 6-9 minutes: go test -timeout 30m.
+// About 10-16 minutes, at most about 35: go test -timeout 45m.
 const (
 	e9Window      = 90 * time.Second
 	e9IOBound     = 20 * time.Second // one guest command's answer bound
@@ -75,7 +87,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	_ = probe.Close()
 	// No mutual TLS: the test speaks to the holder's chunk control over HTTP.
-	env := startHandoffEnvOnCluster(t, 1, nil, nil, false, cluster)
+	env := startHandoffEnvOnCluster(t, 1, []string{"v2"}, nil, false, cluster, "--chunk-replication", "020")
 	env.volExtra = []string{"--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off", "--chunk-replication", "020"}
 	holder := env.start(t, "blockvolume-e9", "s1")
 	env.adopt(t, holder, "s1")
@@ -91,19 +103,42 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	image := func(h layoutHeadRecord) string { return fmt.Sprintf("%s@%d", h.Current, h.Position) }
 
-	// 1. A volume with a committed image: baseline written, one cut.
+	snapList := func() string {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		list, err := env.listSnapshots(ctx, "v1", "")
+		if err != nil {
+			return "unreadable: " + firstLine(err.Error())
+		}
+		var parts []string
+		for _, s := range list {
+			parts = append(parts, fmt.Sprintf("%s root=%s dependents=%v", s.Name, s.Root, s.Dependents))
+		}
+		return fmt.Sprintf("%d [%s]", len(list), strings.Join(parts, "; "))
+	}
+	const baseSnap = "e9-base"
+
+	// 1. A volume with a committed image: baseline written, one cut, one
+	// snapshot (the restore source).
 	env.writeCutCrashImage(t, 'A')
+	snaps0 := snapList()
 	baseCut := e9Handle(t, status, "/chunk/cut", map[string]any{"volumeID": "v1", "timeoutMs": e9Window.Milliseconds()})
 	if baseCut.status != http.StatusOK {
 		t.Fatalf("baseline cut with every rack up: HTTP %d %s: %s", baseCut.status, baseCut.code, baseCut.message)
+	}
+	baseSnapshot := e9Snapshot(t, status, baseSnap)
+	if baseSnapshot.status != http.StatusOK {
+		t.Fatalf("baseline snapshot with every rack up: HTTP %d %s: %s", baseSnapshot.status, baseSnapshot.code, baseSnapshot.message)
 	}
 	h1 := head()
 	if h1.State != "" || len(h1.Current) == 0 || string(h1.Current) == "null" {
 		t.Fatalf("baseline HEAD %+v: want a live HEAD with a committed image", h1)
 	}
+	baseRoot := e9SnapshotRoot(t, env, baseSnap)
 	orphans1 := e9Orphans(t, env)
-	t.Logf("E9-OUTAGE step 1 baseline cut HTTP %d in %s; HEAD gen=%d epoch=%d position=%d state=%q image=%s; orphans=%s",
-		baseCut.status, baseCut.at.Round(time.Millisecond), h1.Gen, h1.Epoch, h1.Position, h1.State, image(h1), orphans1)
+	t.Logf("E9-OUTAGE step 1 baseline cut HTTP %d in %s; snapshot %s HTTP %d in %s root=%s; HEAD gen=%d epoch=%d position=%d state=%q image=%s; orphans=%s; snapshots before=%s after=%s",
+		baseCut.status, baseCut.at.Round(time.Millisecond), baseSnap, baseSnapshot.status, baseSnapshot.at.Round(time.Millisecond), baseRoot,
+		h1.Gen, h1.Epoch, h1.Position, h1.State, image(h1), orphans1, snaps0, snapList())
 
 	// 2. Guest write latency with every rack up.
 	before := e9GuestLoad(t, env, 20*time.Second, 'B')
@@ -116,9 +151,10 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	t.Logf("E9-OUTAGE step 3 rackC down %s", during)
 
 	// 4. A cut during the outage.
+	snaps4 := snapList()
 	cut := e9Handle(t, status, "/chunk/cut", map[string]any{"volumeID": "v1", "timeoutMs": e9Window.Milliseconds()})
-	t.Logf("E9-OUTAGE step 4 cut window=%s: HTTP %d code=%q retryable=%v after %s (outage age %s): %s",
-		e9Window, cut.status, cut.code, cut.retryable, cut.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(cut.message))
+	t.Logf("E9-OUTAGE step 4 cut window=%s: HTTP %d code=%q retryable=%v after %s (outage age %s): %s; snapshots before=%s after=%s",
+		e9Window, cut.status, cut.code, cut.retryable, cut.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(cut.message), snaps4, snapList())
 	if cut.status == http.StatusOK {
 		t.Fatalf("step 4: a cut succeeded while no 020 placement can be written (HEAD gen %v)", cut.headGen)
 	}
@@ -126,27 +162,205 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		t.Fatalf("step 4: the cut gave no typed answer within %s", e9AnswerBound)
 	}
 
-	// 5. A plain detach during the outage.
-	detach := e9Handle(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()})
-	t.Logf("E9-OUTAGE step 5 plain detach window=%s: HTTP %d code=%q retryable=%v after %s: %s",
-		e9Window, detach.status, detach.code, detach.retryable, detach.at.Round(time.Millisecond), firstLine(detach.message))
-	switch {
-	case detach.status == http.StatusOK:
-		t.Fatalf("step 5: a plain detach succeeded while no 020 placement can be written (HEAD gen %v)", detach.headGen)
-	case detach.status == 0:
-		t.Fatalf("step 5: the plain detach gave no typed answer within %s", e9AnswerBound)
-	case detach.code != "detach_aborted" && detach.code != "outcome_unknown" && detach.code != "plain_detach_busy":
-		t.Fatalf("step 5: the plain detach answered HTTP %d %q, not a typed detach answer (detach_aborted, outcome_unknown, plain_detach_busy)", detach.status, detach.code)
+	// 5. A snapshot during the outage.
+	snaps5 := snapList()
+	snap := e9Snapshot(t, status, "e9-outage")
+	t.Logf("E9-OUTAGE step 5 snapshot: HTTP %d code=%q state=%q after %s (outage age %s): %s; snapshots before=%s after=%s",
+		snap.status, snap.code, snap.state, snap.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(snap.message), snaps5, snapList())
+	if snap.status == http.StatusOK {
+		t.Fatalf("step 5: a snapshot succeeded while no 020 placement can be written")
+	}
+	if snap.status == 0 {
+		t.Fatalf("step 5: the snapshot gave no typed answer within %s (state %q)", e9AnswerBound, snap.state)
 	}
 
-	// 6. HEAD's committed image is the baseline's; orphans recorded.
-	h6 := head()
-	orphans6 := e9Orphans(t, env)
-	t.Logf("E9-OUTAGE step 6 HEAD gen=%d epoch=%d position=%d state=%q image=%s (baseline gen=%d image=%s); orphans=%s (baseline %s)",
-		h6.Gen, h6.Epoch, h6.Position, h6.State, image(h6), h1.Gen, image(h1), orphans6, orphans1)
-	if image(h6) != image(h1) {
-		t.Fatalf("step 6: HEAD's committed image moved during the outage: %s -> %s", image(h1), image(h6))
+	// 6. A restore of the pre-outage snapshot into a new volume during the
+	// outage (the product restores into a new volume, never in place).
+	snaps6 := snapList()
+	restore := e9Restore(t, env, baseSnap, "v2")
+	t.Logf("E9-OUTAGE step 6 restore %s -> v2: exit %d code=%q retryable=%v after %s (outage age %s): %s; snapshots before=%s after=%s",
+		baseSnap, restore.exit, restore.code, restore.retryable, restore.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(restore.message), snaps6, snapList())
+	if restore.exit == 0 {
+		t.Fatalf("step 6: a restore succeeded while no 020 placement can be written: %s", restore.message)
 	}
+	if restore.exit < 0 {
+		t.Fatalf("step 6: the restore gave no answer within %s: %s", e9AnswerBound, restore.message)
+	}
+
+	// 7. A plain detach during the outage, last.
+	snaps7 := snapList()
+	detach := e9Handle(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()})
+	t.Logf("E9-OUTAGE step 7 plain detach window=%s: HTTP %d code=%q retryable=%v after %s: %s; snapshots before=%s after=%s",
+		e9Window, detach.status, detach.code, detach.retryable, detach.at.Round(time.Millisecond), firstLine(detach.message), snaps7, snapList())
+	switch {
+	case detach.status == http.StatusOK:
+		t.Fatalf("step 7: a plain detach succeeded while no 020 placement can be written (HEAD gen %v)", detach.headGen)
+	case detach.status == 0:
+		t.Fatalf("step 7: the plain detach gave no typed answer within %s", e9AnswerBound)
+	case detach.code != "detach_aborted" && detach.code != "outcome_unknown" && detach.code != "plain_detach_busy":
+		t.Fatalf("step 7: the plain detach answered HTTP %d %q, not a typed detach answer (detach_aborted, outcome_unknown, plain_detach_busy)", detach.status, detach.code)
+	}
+
+	// 8. HEAD's committed image is the baseline's and the pre-outage
+	// snapshot names the same root; orphans recorded.
+	h8 := head()
+	root8 := e9SnapshotRoot(t, env, baseSnap)
+	orphans8 := e9Orphans(t, env)
+	t.Logf("E9-OUTAGE step 8 HEAD gen=%d epoch=%d position=%d state=%q image=%s (baseline gen=%d image=%s); snapshot %s root=%s (baseline %s); orphans=%s (baseline %s); snapshots=%s",
+		h8.Gen, h8.Epoch, h8.Position, h8.State, image(h8), h1.Gen, image(h1), baseSnap, root8, baseRoot, orphans8, orphans1, snapList())
+	if image(h8) != image(h1) {
+		t.Fatalf("step 8: HEAD's committed image moved during the outage: %s -> %s", image(h1), image(h8))
+	}
+	if root8 != baseRoot {
+		t.Fatalf("step 8: snapshot %s's root moved during the outage: %s -> %s", baseSnap, baseRoot, root8)
+	}
+}
+
+// e9SnapshotRoot is the root "ops chunk snapshots" lists for v1's snapshot
+// name; the test fails when the list is unreadable or lacks it.
+func e9SnapshotRoot(t *testing.T, env *handoffEnv, name string) string {
+	t.Helper()
+	for _, s := range env.snapshots(t, "v1", name) {
+		if s.Name == name {
+			return s.Root
+		}
+	}
+	t.Fatalf("snapshot %s is not listed for v1", name)
+	return ""
+}
+
+// e9SnapAnswer is a snapshot operation's final answer: 200 when it
+// succeeded, else the refusal's HTTP status (the admission's, or the one
+// the operation records), 0 when none came within e9AnswerBound.
+type e9SnapAnswer struct {
+	status  int
+	code    string
+	state   string
+	message string
+	at      time.Duration
+}
+
+// e9Snapshot asks the holder for a snapshot of v1 as an operation
+// (Prefer: respond-async) and reads its handle until it succeeds or is
+// refused, as "ops chunk snapshot" does.
+func e9Snapshot(t *testing.T, addr, name string) e9SnapAnswer {
+	t.Helper()
+	start := time.Now()
+	payload, err := json.Marshal(map[string]any{"volumeID": "v1", "name": name, "requestID": "e9-" + name, "timeoutMs": e9Window.Milliseconds()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: e9Window + time.Minute}
+	type reply struct {
+		Handle  string `json:"handle"`
+		State   string `json:"state"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Status  int    `json:"status"`
+	}
+	read := func(resp *http.Response) (reply, error) {
+		defer resp.Body.Close()
+		var r reply
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return r, err
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return r, fmt.Errorf("HTTP %d answer is not JSON: %q", resp.StatusCode, b)
+		}
+		return r, nil
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/chunk/snapshot", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Prefer", "respond-async")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("snapshot %s admission: %v", name, err)
+	}
+	httpStatus := resp.StatusCode
+	location := resp.Header.Get("Location")
+	r, err := read(resp)
+	if err != nil {
+		t.Fatalf("snapshot %s admission: %v", name, err)
+	}
+	if httpStatus != http.StatusAccepted && httpStatus != http.StatusOK {
+		return e9SnapAnswer{status: httpStatus, code: r.Code, state: "admission refused", message: r.Message, at: time.Since(start)}
+	}
+	if location == "" {
+		location = r.Handle
+	}
+	for r.State != "succeeded" && r.State != "refused" {
+		if location == "" {
+			t.Fatalf("snapshot %s: state %q without a handle", name, r.State)
+		}
+		if time.Since(start) > e9AnswerBound {
+			return e9SnapAnswer{code: "no_answer", state: r.State, message: "still " + r.State, at: time.Since(start)}
+		}
+		time.Sleep(time.Second)
+		resp, err := client.Get("http://" + addr + location)
+		if err != nil {
+			t.Fatalf("snapshot %s: read handle: %v", name, err)
+		}
+		httpStatus = resp.StatusCode
+		if r, err = read(resp); err != nil {
+			t.Fatalf("snapshot %s: read handle: %v", name, err)
+		}
+		if httpStatus != http.StatusOK {
+			return e9SnapAnswer{status: httpStatus, code: r.Code, state: "handle refused", message: r.Message, at: time.Since(start)}
+		}
+	}
+	a := e9SnapAnswer{status: http.StatusOK, code: "ok", state: r.State, message: r.Message, at: time.Since(start)}
+	if r.State == "refused" {
+		a.status, a.code = r.Status, r.Code
+		if a.status == 0 {
+			a.status = http.StatusConflict // a refusal recorded without its status is still not a success
+		}
+	}
+	return a
+}
+
+// e9RestoreAnswer is "ops chunk restore"'s answer: its exit status (-1:
+// none within e9AnswerBound) and, on failure, the typed code it prints.
+type e9RestoreAnswer struct {
+	exit      int
+	code      string
+	message   string
+	retryable bool
+	at        time.Duration
+}
+
+// e9Restore restores v1's snapshot snap into the new volume target through
+// the master, as an operator does.
+func e9Restore(t *testing.T, env *handoffEnv, snap, target string) e9RestoreAnswer {
+	t.Helper()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), e9AnswerBound)
+	defer cancel()
+	out, errOut, rc, err := runCLI(ctx, env.h, "ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", "v1", "--snapshot", snap, "--target", target,
+		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath)
+	if ctx.Err() != nil {
+		return e9RestoreAnswer{exit: -1, code: "no_answer", message: fmt.Sprintf("%v %s", err, firstLine(strings.TrimSpace(errOut))), at: time.Since(start)}
+	}
+	if err != nil {
+		t.Fatalf("restore %s -> %s: %v", snap, target, err)
+	}
+	a := e9RestoreAnswer{exit: rc, message: strings.TrimSpace(out), at: time.Since(start)}
+	var body struct {
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		Retryable bool   `json:"retryable"`
+	}
+	if rc != 0 {
+		if json.Unmarshal([]byte(out), &body) == nil && body.Code != "" {
+			a.code, a.message, a.retryable = body.Code, body.Message, body.Retryable
+		} else {
+			a.message = fmt.Sprintf("%s %s", strings.TrimSpace(out), firstLine(strings.TrimSpace(errOut)))
+		}
+	}
+	return a
 }
 
 // e9Answer is the holder's final answer to one handle (a cut or a plain
