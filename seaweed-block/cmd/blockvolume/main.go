@@ -129,8 +129,8 @@ type flags struct {
 	durableBlockSize                     uint
 	durableWALMultiBlockRecords          bool
 	durableWALRecoveryTestDisableFlusher bool
-	// volumeLockDirTestOnly replaces durable.HostVolumeLockDir (hidden,
-	// test-only; refused under systemd).
+	// volumeLockDirTestOnly replaces durable.HostVolumeLockDir (hidden, for
+	// tests and sw-block mini's one-user trial; refused under systemd).
 	volumeLockDirTestOnly string
 
 	// WAL retention window past checkpoint LSN. Zero = strict
@@ -333,7 +333,7 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 		return flags{}, err
 	}
 	if f.volumeLockDirTestOnly != "" && os.Getenv("INVOCATION_ID") != "" {
-		return flags{}, fmt.Errorf("--%s is test-only and refused under systemd (INVOCATION_ID is set): the one-process-per-host guarantee needs %s", volumeLockDirTestOnlyFlag, durable.HostVolumeLockDir)
+		return flags{}, fmt.Errorf("--%s is for tests and trial runs and refused under systemd (INVOCATION_ID is set): the one-process-per-host guarantee needs %s", volumeLockDirTestOnlyFlag, durable.HostVolumeLockDir)
 	}
 	if f.recoveryMode != "legacy" && f.recoveryMode != "dual-lane" {
 		return flags{}, fmt.Errorf("--recovery-mode=%q invalid; want \"legacy\" or \"dual-lane\"", f.recoveryMode)
@@ -757,7 +757,7 @@ func runVolume(f flags, exits *processExit) int {
 			VolumeLockDirTestOnly: f.volumeLockDirTestOnly,
 		}
 		if f.volumeLockDirTestOnly != "" {
-			fmt.Fprintf(os.Stderr, "blockvolume: volume lock directory %s is a test override: the one-process-per-host guarantee does not hold\n", f.volumeLockDirTestOnly)
+			fmt.Fprintf(os.Stderr, "blockvolume: volume lock directory %s is an override: one process per volume is enforced only among processes using it\n", f.volumeLockDirTestOnly)
 		}
 		var chunkErr error
 		var chunk chunkWiring
