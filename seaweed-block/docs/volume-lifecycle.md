@@ -684,8 +684,9 @@ is not enough; do not detach while the lease is expired or the assignment
 has changed. A `cut_busy` answer still means wait, not confirmation.
 
 If you need to establish the first outcome and neither a matching detached
-HEAD observed before any repeat nor an abort log unambiguously correlated
-with the original attempt is available, keep guest I/O stopped and
+HEAD observed before any repeat, a valid `detach_aborted` status on the original
+handle, nor an abort log unambiguously correlated with the original attempt
+is available, keep guest I/O stopped and
 preserve the diagnostics for operator investigation; this is separate from
 the conditional intended-final-detach repeat above.
 If the original claim was not recorded before this attempt, a current HEAD
