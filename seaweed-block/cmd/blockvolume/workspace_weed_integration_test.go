@@ -95,6 +95,21 @@ type w4WeedOpts struct {
 	// The one real filer binds a private loopback address; no second filer is registered.
 	FilerBind  string
 	FilerFront func(*w4WeedCluster)
+	// Volumes, when set, replaces the one volume server with one per
+	// element, each in its data center and rack with its own -max
+	// (VolumeMax is then unused). Their process names are w4VolumeProc(i):
+	// the first stays "volume".
+	Volumes []weedtest.Volume
+}
+
+// w4VolumeProc is the process name of the i-th volume server of a cluster
+// started with w4WeedOpts.Volumes ("volume" for the first, as a cluster with
+// one volume server has always named it).
+func w4VolumeProc(i int) string {
+	if i == 0 {
+		return "volume"
+	}
+	return fmt.Sprintf("volume%d", i)
 }
 
 // weedStarts is how many times a cluster that does not start (a server
@@ -192,7 +207,15 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 		})
 		registerWeedReport(t, &c.reported, func() bool { return c.discarded }, c.servers)
 	}
-	for _, d := range []string{"m", "v", "f"} {
+	vols := o.Volumes
+	if len(vols) == 0 {
+		vols = []weedtest.Volume{{Max: o.VolumeMax}}
+	}
+	dirs := []string{"m", "f"}
+	for i := range vols {
+		dirs = append(dirs, w4VolumeDir(i))
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -204,8 +227,17 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 	if err := c.exitedEarly("master"); err != nil {
 		return c, err
 	}
-	vp := w4PickPortPair(t, used, "volume")
-	run("volume", "volume", "-ip="+testListenHost(), fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.master, fmt.Sprintf("-max=%d", o.VolumeMax))
+	for i, v := range vols {
+		vp := w4PickPortPair(t, used, "volume")
+		args := []string{"volume", "-ip=" + testListenHost(), fmt.Sprintf("-port=%d", vp), "-dir=" + filepath.Join(dir, w4VolumeDir(i)), "-master=" + c.master, fmt.Sprintf("-max=%d", v.Max)}
+		if v.DataCenter != "" {
+			args = append(args, "-dataCenter="+v.DataCenter)
+		}
+		if v.Rack != "" {
+			args = append(args, "-rack="+v.Rack)
+		}
+		run(w4VolumeProc(i), args...)
+	}
 	fp := w4PickPortPair(t, used, "filer")
 	c.filerHTTP = fmt.Sprintf("%s:%d", testListenHost(), fp)
 	c.filerGRPC = fmt.Sprintf("%s:%d", testListenHost(), fp+10000)
@@ -249,6 +281,15 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 		return c, err
 	}
 	return c, nil
+}
+
+// w4VolumeDir is the i-th volume server's data directory ("v" for the
+// first, as before).
+func w4VolumeDir(i int) string {
+	if i == 0 {
+		return "v"
+	}
+	return fmt.Sprintf("v%d", i)
 }
 
 // exitedEarly reports a server of this start that has already exited: its
