@@ -197,6 +197,49 @@ func TestRetirementWorkerServingWithOneHundredSlowHeads(t *testing.T) {
 	}
 }
 
+func TestRetirementWorkerJoinsBeforeStoresClose(t *testing.T) {
+	if !retirementWorkerChild(t) {
+		return
+	}
+	original, _ := retirementScanHost(t, "gone")
+	cfg := original.cfg
+	closeTestMaster(t, original)
+	var h *Host
+	entered := make(chan struct{})
+	storeErr := make(chan error, 1)
+	cfg.LayoutReadHead = func(ctx context.Context, _ lifecycle.VolumeSpec) (layout.Head, error) {
+		close(entered)
+		<-ctx.Done()
+		time.Sleep(200 * time.Millisecond)
+		_, err := h.boot.Store.Load()
+		storeErr <- err
+		return layout.Head{}, ctx.Err()
+	}
+	var err error
+	h, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PruneUnusedSpecPlacements(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	h.Start()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retirement worker did not start its read")
+	}
+	closeTestMaster(t, h)
+	select {
+	case err := <-storeErr:
+		if err != nil {
+			t.Fatalf("held read saw a closed store: %v", err)
+		}
+	default:
+		t.Fatal("Close returned before the held read finished")
+	}
+}
+
 func TestRetirementPassReportsOnlyPendingRecords(t *testing.T) {
 	original, _ := retirementScanHost(t, "kept")
 	cfg := original.cfg
