@@ -345,13 +345,14 @@ func (p *ownedMini) assertStopped(t *testing.T) {
 		wait = 5 * time.Second
 	}
 	deadline := time.Now().Add(wait)
-	for {
-		var live []int
+	census := func() []int {
 		if p.census != nil {
-			live = p.census()
-		} else {
-			live = miniGroupLive(t, p.cmd.Process.Pid)
+			return p.census()
 		}
+		return miniGroupLive(t, p.cmd.Process.Pid)
+	}
+	for {
+		live := census()
 		// A /proc listing is not atomic: a member can fork then disappear
 		// between list and stat. Signal 0 is only an existence query (never a
 		// numeric effect signal); ESRCH proves the entire group is now absent.
@@ -361,6 +362,11 @@ func (p *ownedMini) assertStopped(t *testing.T) {
 		} else {
 			err := unix.Kill(-p.cmd.Process.Pid, 0)
 			absent = errors.Is(err, unix.ESRCH)
+		}
+		// A member counted before ESRCH may have exited in between: count
+		// again, so only a member still listed holds the settlement.
+		if len(live) != 0 && absent {
+			live = census()
 		}
 		if len(live) == 0 && absent {
 			select {
@@ -475,7 +481,7 @@ func TestMiniSettledCleanupDoesNotSignal(t *testing.T) {
 }
 
 func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
-	for _, mode := range []string{"join", "residue", "missed-member", "settled", "capture-settled", "capture-residue", "capture-expired-settled", "capture-expired-residue", "natural", "watchdog"} {
+	for _, mode := range []string{"join", "residue", "missed-member", "settled", "late-exit-settled", "capture-settled", "capture-residue", "capture-expired-settled", "capture-expired-residue", "natural", "watchdog"} {
 		t.Run(mode, func(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "cleanup-ran")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -490,7 +496,7 @@ func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
 			err = p.join(t, 3*time.Second)
 			p.assertStopped(t)
 			_, statErr := os.Stat(marker)
-			if mode == "settled" || mode == "capture-settled" || mode == "capture-expired-settled" || mode == "natural" {
+			if mode == "settled" || mode == "late-exit-settled" || mode == "capture-settled" || mode == "capture-expired-settled" || mode == "natural" {
 				if err != nil || statErr != nil {
 					t.Fatalf("positive cleanup twin: err=%v marker=%v", err, statErr)
 				}
@@ -534,6 +540,18 @@ func TestMiniCleanupFailStopHelper(t *testing.T) {
 	case "settled":
 		close(p.done)
 		p.census = func() []int { return nil }
+		p.assertStopped(t)
+	case "late-exit-settled":
+		close(p.done)
+		counted := false
+		p.census = func() []int {
+			if counted {
+				return nil
+			}
+			counted = true
+			time.Sleep(2 * p.censusWait) // the member exits as the window closes
+			return []int{1234}
+		}
 		p.assertStopped(t)
 	case "capture-settled", "capture-residue", "capture-expired-settled", "capture-expired-residue":
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
