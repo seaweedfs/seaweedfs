@@ -242,6 +242,28 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 	})
 }
 
+// With a restore source, a chunk on a volume the cluster does not know does
+// not hide a later missing chunk that may be restorable.
+func TestFsVerifyRestoreChecksChunksPastAnUnknownVolume(t *testing.T) {
+	unknown := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 99, FileKey: 1}}
+	lost := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 42}}
+	commandEnv, loc, cleanup := newFsVerifyTestCommandEnv(t,
+		&fsVerifyTestFilerServer{},
+		&fsVerifyTestVolumeServer{missingNeedles: map[uint64]bool{42: true}})
+	defer cleanup()
+	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
+
+	verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
+	if verified || len(missing) != 0 {
+		t.Fatalf("without a restore source: verified=%v missing=%d, want the scan to stop", verified, len(missing))
+	}
+	c.restore = &restoreSource{}
+	verified, missing = c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
+	if verified || len(missing) != 1 || missing[0] != lost {
+		t.Fatalf("with a restore source: verified=%v missing=%v, want the lost chunk", verified, missing)
+	}
+}
+
 // Pruning must only delete the entry when it did not change since the
 // verification pass — a re-upload fixes the file and must survive.
 func TestFsVerifyPruneEntryGuards(t *testing.T) {

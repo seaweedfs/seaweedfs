@@ -449,7 +449,9 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 				itemIsVerifed.Store(false)
 				errorCount.Add(1)
 			}
-			break
+			if c.restore == nil {
+				break
+			}
 		}
 	}
 	return itemIsVerifed.Load(), missingChunks
