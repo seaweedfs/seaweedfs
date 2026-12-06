@@ -156,8 +156,9 @@ type Host struct {
 	attest              *storeAttestations // primaries' attested write-ACK stores
 	healthMu            sync.Mutex         // orders replica health events with their accepted heartbeats (#128 rule 6)
 	log                 *log.Logger
-	gateNoteMu          sync.Mutex        // guards gateNoteLast
+	gateNoteMu          sync.Mutex        // guards gateNoteLast and gateReplaces
 	gateNoteLast        map[string]string // per kind, the last skip or drop a product-loop tick logged (noteGate)
+	gateReplaces        []gateReplace     // this tick's replace decisions, reported after the submit (reportReplaces)
 	primaryLossMu       sync.Mutex        // guards primaryLoss
 	primaryLoss         primaryLosses     // per volume, the recorded loss of the current primary (primary_loss.go)
 	boot                *bootstrap.DurableAuthorityBootstrap
