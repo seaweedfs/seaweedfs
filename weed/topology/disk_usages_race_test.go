@@ -1,0 +1,50 @@
+package topology
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+)
+
+// Heartbeat-style writes insert disk types and adjust counters atomically, so
+// readers must hold the read lock over the usages map and snapshot counters.
+func TestDiskUsageReadsAgainstConcurrentWrites(t *testing.T) {
+	dn := NewDataNode("dn1")
+	disk := dn.getOrCreateDiskWithLock("ssd0")
+	parent := NewDataNode("parent")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			dn.ToInfo()
+			disk.ToMap()
+			dn.diskUsages.GetMaxVolumeCount()
+			dn.diskUsages.negative()
+			parent.LinkChildNode(dn)
+			parent.UnlinkChildNode(dn.Id())
+		}
+	}()
+
+	const writes = 2000
+	for i := 0; i < writes; i++ {
+		dt := types.DiskType(fmt.Sprintf("hdd%d", i%4))
+		dn.UpAdjustDiskUsageDelta(dt, &DiskUsageCounts{volumeCount: 1, maxVolumeCount: 1})
+	}
+	close(stop)
+	wg.Wait()
+
+	info := dn.ToInfo()
+	if info.Volumes != writes || info.Max != writes {
+		t.Fatalf("after %d writes: Volumes=%d Max=%d, want %d/%d", writes, info.Volumes, info.Max, writes, writes)
+	}
+}

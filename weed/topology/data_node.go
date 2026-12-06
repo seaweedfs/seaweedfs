@@ -408,11 +408,14 @@ func (dn *DataNode) ToInfo() (info DataNodeInfo) {
 	// aggregated volume info
 	var volumeCount, ecShardCount, maxVolumeCount int64
 	var volumeIds string
+	dn.diskUsages.RLock()
 	for _, diskUsage := range dn.diskUsages.usages {
-		volumeCount += diskUsage.volumeCount
-		ecShardCount += diskUsage.ecShardCount
-		maxVolumeCount += diskUsage.maxVolumeCount
+		usage := diskUsage.snapshot()
+		volumeCount += usage.volumeCount
+		ecShardCount += usage.ecShardCount
+		maxVolumeCount += usage.maxVolumeCount
 	}
+	dn.diskUsages.RUnlock()
 
 	for _, disk := range dn.Children() {
 		d := disk.(*Disk)
