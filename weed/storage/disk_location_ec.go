@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -657,22 +660,27 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	baseFileName := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
 	datFileName := baseFileName + ".dat"
 
-	// Custom ratio comes from the volume's own .vif; the server holds no
-	// cluster EC config in memory.
-	dataShards := l.ecDataShardsFromVif(collection, vid)
-	if dataShards == 0 {
+	// Custom ratio and source size come from the encode's own .vif; the
+	// server holds no cluster EC config in memory.
+	encodeInfo, ambiguous := l.ecEncodeVolumeInfo(collection, vid)
+	if ambiguous {
 		glog.Warningf("EC volume %d: sibling .vif files disagree on the encode; keeping EC shards", vid)
 		return true
+	}
+	dataShards := erasure_coding.DataShardsCount
+	if ds := encodeInfo.GetEcShardConfig().GetDataShards(); ds > 0 {
+		dataShards = int(ds)
 	}
 
 	// On-disk .dat size, or -1 when absent (an empty <= superblock .dat is a
 	// stub). A transient stat error keeps the shards rather than deleting.
-	var expectedShardSize int64 = -1
+	var datSize, expectedShardSize int64 = -1, -1
 	datExists := false
 	if datFileInfo, err := os.Stat(datFileName); err == nil {
 		if datFileInfo.Size() > int64(super_block.SuperBlockSize) {
 			datExists = true
-			expectedShardSize = calculateExpectedShardSize(datFileInfo.Size(), dataShards)
+			datSize = datFileInfo.Size()
+			expectedShardSize = calculateExpectedShardSize(datSize, dataShards)
 		}
 	} else if !os.IsNotExist(err) {
 		glog.Warningf("EC volume %d: cannot stat .dat %s (%v); keeping EC shards", vid, datFileName, err)
@@ -712,6 +720,20 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	if shardCount == 0 {
 		return false
 	}
+	// Shards that are exactly the full encode of the source size the .vif
+	// records, under an .ecx indexing nothing past that size, were made from
+	// that source. A .dat of any other size is not it (e.g. a replica that
+	// kept taking writes), so its size says nothing about these shards: keep
+	// them, and leave the .dat unloaded so it cannot collide with the EC
+	// volume. The .ecx check catches a re-encode interrupted under an earlier
+	// encode's .vif: it writes the .ecx of the grown .dat before the shards.
+	if recorded := encodeInfo.GetDatFileSize(); recorded > 0 && datSize != recorded &&
+		actualShardSize == calculateExpectedShardSize(recorded, dataShards) &&
+		!l.ecxIndexesPast(collection, vid, encodeNeedleVersion(encodeInfo), recorded) {
+		glog.Warningf("EC volume %d: .dat is %d bytes but the .vif records an encode source of %d bytes; keeping the EC shards and leaving the .dat in place untouched",
+			vid, datSize, recorded)
+		return true
+	}
 	if expectedShardSize > 0 && actualShardSize > 0 && actualShardSize < expectedShardSize {
 		glog.Warningf("EC volume %d: %d shards of %d bytes are smaller than the .dat's full encode (%d bytes); reclaiming the complete .dat",
 			vid, shardCount, actualShardSize, expectedShardSize)
@@ -720,52 +742,72 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	return true
 }
 
-// ecDataShardsFromVif resolves the data-shard count for an EC volume from
-// its own .vif (EcShardConfig), checking the data dir, the idx dir, then the
-// sibling data dir the mount takes the .vif from under a shared idx dir. The
-// .vif is the source of truth for custom ratios on the volume server, which
-// never holds the cluster EC config in memory. Falls back to the default
-// ratio when the .vif carries no EC shard config.
-func (l *DiskLocation) ecDataShardsFromVif(collection string, vid needle.VolumeId) int {
-	// At most two dirs to check; avoid slice/map allocations on this
-	// per-volume startup path.
+// ecxIndexesPast reports whether the .ecx the mount would open for
+// (collection, vid) -- the data dir's when non-empty, else the idx dir's --
+// indexes a live needle ending past size. A missing or unreadable file
+// reports false: a doubt keeps the shards. A torn tail is what an
+// interrupted write leaves, so the whole entries before it still count.
+func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, version needle.Version, size int64) bool {
+	ecxBase := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
+	if fi, err := os.Stat(ecxBase + ".ecx"); (err != nil || fi.Size() == 0) && l.IdxDirectory != l.Directory {
+		ecxBase = erasure_coding.EcShardFileName(collection, l.IdxDirectory, int(vid))
+	}
+	extent, err := erasure_coding.EcxNeedleExtent(ecxBase, version)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	return extent > size
+}
+
+// encodeNeedleVersion is the needle version the encode's .vif records, as the
+// mount reads it, defaulting to the current version when unset.
+func encodeNeedleVersion(info *volume_server_pb.VolumeInfo) needle.Version {
+	if v := info.GetVersion(); v > 0 {
+		return needle.Version(v)
+	}
+	return needle.GetCurrentVersion()
+}
+
+// ecEncodeVolumeInfo returns the .vif describing the encode of an EC volume:
+// the first with an EC shard config in the data dir, the idx dir, then the
+// sibling data dir the mount takes it from under a shared idx dir. Without
+// one it falls back to the first .vif found in the data or idx dir, which
+// may be nil. ambiguous is set when sibling .vif files disagree on the run.
+func (l *DiskLocation) ecEncodeVolumeInfo(collection string, vid needle.VolumeId) (info *volume_server_pb.VolumeInfo, ambiguous bool) {
+	var fallback *volume_server_pb.VolumeInfo
+	load := func(vifName string) *volume_server_pb.VolumeInfo {
+		vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(vifName)
+		if !found {
+			return nil
+		}
+		if fallback == nil {
+			fallback = vi
+		}
+		if vi.GetEcShardConfig().GetDataShards() > 0 {
+			return vi
+		}
+		return nil
+	}
 	if l.Directory != "" {
-		if ds := ecDataShardsFromVifDir(collection, l.Directory, vid); ds > 0 {
-			return ds
+		if vi := load(erasure_coding.EcShardFileName(collection, l.Directory, int(vid)) + ".vif"); vi != nil {
+			return vi, false
 		}
 	}
 	if l.IdxDirectory != "" && l.IdxDirectory != l.Directory {
-		if ds := ecDataShardsFromVifDir(collection, l.IdxDirectory, vid); ds > 0 {
-			return ds
+		if vi := load(erasure_coding.EcShardFileName(collection, l.IdxDirectory, int(vid)) + ".vif"); vi != nil {
+			return vi, false
 		}
 		vif, ambiguous := erasure_coding.SiblingEcConfigVif(collection, vid, l.Directory, l.IdxDirectory, l.storeDirs)
 		if ambiguous {
-			return 0
+			return nil, true
 		}
 		if vif != "" {
-			if ds := ecDataShardsFromVifPath(vif); ds > 0 {
-				return ds
+			if vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(vif); found && vi.GetEcShardConfig().GetDataShards() > 0 {
+				return vi, false
 			}
 		}
 	}
-	return erasure_coding.DataShardsCount
-}
-
-// ecDataShardsFromVifDir returns the .vif EcShardConfig data-shard count for
-// (collection, vid) under dir, or 0 when absent / not custom.
-func ecDataShardsFromVifDir(collection, dir string, vid needle.VolumeId) int {
-	return ecDataShardsFromVifPath(erasure_coding.EcShardFileName(collection, dir, int(vid)) + ".vif")
-}
-
-// ecDataShardsFromVifPath returns the EcShardConfig data-shard count recorded
-// in one .vif, or 0 when absent / not custom.
-func ecDataShardsFromVifPath(vifName string) int {
-	if vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(vifName); found && vi.EcShardConfig != nil {
-		if ds := int(vi.EcShardConfig.DataShards); ds > 0 {
-			return ds
-		}
-	}
-	return 0
+	return fallback, false
 }
 
 // removeEcVolumeFiles removes all EC-related files for a volume
