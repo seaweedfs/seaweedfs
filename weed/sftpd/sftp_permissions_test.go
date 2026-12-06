@@ -822,3 +822,45 @@ func TestReadSymlinkFails(t *testing.T) {
 		t.Fatalf("reading a symlink: got %v, want OP_UNSUPPORTED", err)
 	}
 }
+
+// Clients such as rclone tell a refusal from a transient failure by the
+// status code, so every permission denial has to reach them as
+// PERMISSION_DENIED.
+func TestPermissionDenialsAnswerPermissionDenied(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		perms string
+		op    func(*sftp.Client) error
+	}{
+		{"remove", PermRead, func(c *sftp.Client) error { return c.Remove("/b/rw.txt") }},
+		{"mkdir", PermRead, func(c *sftp.Client) error { return c.Mkdir("/b/dir") }},
+		{"rename", PermRead, func(c *sftp.Client) error { return c.Rename("/b/rw.txt", "/b/moved.txt") }},
+		{"chmod", PermRead, func(c *sftp.Client) error { return c.Chmod("/b/rw.txt", 0o600) }},
+		{"create", PermRead, func(c *sftp.Client) error {
+			_, err := c.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE)
+			return err
+		}},
+		{"open for read", PermWrite, func(c *sftp.Client) error {
+			_, err := c.Open("/b/rw.txt")
+			return err
+		}},
+		{"read on a read-write handle", PermWrite, func(c *sftp.Client) error {
+			f, err := c.OpenFile("/b/rw.txt", os.O_RDWR)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = f.ReadAt(make([]byte, 2), 0)
+			return err
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rw := newRWTest(t, c.perms)
+			// The client reports PERMISSION_DENIED as os.ErrPermission and
+			// any other status as a *sftp.StatusError.
+			if err := c.op(rw.client); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("got %#v, want PERMISSION_DENIED", err)
+			}
+		})
+	}
+}
