@@ -230,3 +230,12 @@ completion and its opaque caller cause. No census request starts. The owned
 verify-silence sentinel retains its documented deadline mapping.
 `TestChunkCensusPreflightPreservesOpaqueContextCause` covers custom cancellation
 and deadline causes with zero census calls.
+
+## Local certificate dates during rotation
+
+CA bundles may retain unused expired or not-yet-valid certificates when the
+bundle also contains a certificate valid at the current time. Local key-pair
+loading checks the identity leaf's dates; unused supplied chain alternatives
+do not block it. TLS still validates the chain it selects. A CA bundle with
+no currently valid certificate, or an expired local identity leaf, is a local
+configuration refusal (exit 78).
