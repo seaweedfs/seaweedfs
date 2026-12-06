@@ -487,7 +487,8 @@ func TestRecordedRevocationFinalRequiresTypedFailedPrecondition(t *testing.T) {
 }
 
 // The overdue first-heartbeat wait is named only while the master replies: a
-// master that gives no reply at all is unreachable, overdue wait or not.
+// master that gives no reply at all is unreachable, overdue wait or not. It
+// reports the startup wait's bound, which still runs on refused heartbeats.
 func TestTheUnansweredFirstHeartbeatReasonNeedsAReplyingMaster(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	w := newMasterWait(func() time.Time { return now }, func(string, ...any) {})
@@ -497,9 +498,19 @@ func TestTheUnansweredFirstHeartbeatReasonNeedsAReplyingMaster(t *testing.T) {
 	if got := w.snapshot(true); got.Reason != "unreachable" {
 		t.Fatalf("a master that gives no reply: reason %q, want unreachable", got.Reason)
 	}
+	if got := w.snapshot(true); !got.Until.IsZero() {
+		t.Fatalf("no reply yet: the startup wait has no bound, got until %s", got.Until)
+	}
+	w.begin(now.Add(-time.Second)) // the startup wait began; its window opens at the first reply after it
 	w.call(status.Error(codes.Internal, "ingest error"))
-	if got := w.snapshot(true); got.Reason != "first_heartbeat_unanswered" || !got.Since.Equal(start) {
+	got := w.snapshot(true)
+	if got.Reason != "first_heartbeat_unanswered" || !got.Since.Equal(start) {
 		t.Fatalf("a replying master that refuses the first heartbeat: %+v, want first_heartbeat_unanswered since %s", got, start)
+	}
+	// A refused heartbeat is still a reply: the startup wait's bound runs, and
+	// the reason reports it rather than claiming none.
+	if want := now.Add(MasterWaitLimit); !got.Until.Equal(want) {
+		t.Fatalf("the overdue first-heartbeat wait reports until %s, want the startup wait's bound %s", got.Until, want)
 	}
 	w.firstHeartbeatOverdue(time.Time{})
 	if got := w.snapshot(true); got.Reason == "first_heartbeat_unanswered" {

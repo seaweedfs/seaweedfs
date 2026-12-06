@@ -24,7 +24,7 @@ const masterWaitLogEvery = 10 * time.Minute
 // Reason is unreachable (no reply), credentials (the master refused the
 // node's credentials), first_heartbeat_unanswered (assigned, but the master
 // has not answered this process's first heartbeat within one lease
-// validity), barrier (Until is the master's barrier time),
+// validity; Until is the startup wait's bound when it has one), barrier (Until is the master's barrier time),
 // no_assignment, refused, moved or deleted. Until is zero while the wait
 // has no bound.
 type MasterWait struct {
@@ -155,7 +155,8 @@ func (w *masterWait) call(err error) {
 // firstHeartbeatOverdue records that the lease runtime has waited past its
 // bound for the master to answer this process's first heartbeat, since the
 // wait began at since; zero clears it (the heartbeat was answered). An
-// observation only: it names the wait, and changes no bound or decision.
+// observation only: it names the wait, and changes no bound or decision (the
+// startup wait's bound, when it has one, is reported with it).
 func (w *masterWait) firstHeartbeatOverdue(since time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -294,8 +295,9 @@ func (w *masterWait) snapshot(assigned bool) MasterWait {
 		}
 	case !w.firstHB.IsZero():
 		// The master replies, but has not answered this process's first
-		// heartbeat (a master that gives no reply at all is unreachable).
-		out = MasterWait{Reason: "first_heartbeat_unanswered", Since: w.firstHB}
+		// heartbeat (a master that gives no reply at all is unreachable). The
+		// startup wait's bound, when it has one, still applies and is shown.
+		out = MasterWait{Reason: "first_heartbeat_unanswered", Since: w.firstHB, Until: w.deadlineLocked()}
 	case w.barrier.After(now):
 		out = MasterWait{Reason: "barrier", Since: w.contact, Until: w.barrier}
 	case w.window.IsZero():

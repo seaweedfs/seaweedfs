@@ -392,10 +392,13 @@ func TestAHolderWhoseFirstHeartbeatsAreRefusedPastTheBoundServesOnceAnswered(t *
 	const bound = 100 * time.Millisecond
 	s := &refusingServer{refuse: 20} // 20 rounds of 20 ms: past the bound
 	h := refusingRig(t, s, bound)
-	for {
+	for deadline := time.Now().Add(10 * time.Second); ; {
 		answered, renewals := s.state()
 		if !answered.IsZero() {
 			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the master never answered a heartbeat within 10 s")
 		}
 		if renewals > 0 || h.ProjectionView().Projection().Healthy {
 			t.Fatalf("the holder renewed (%d) or served before its first heartbeat was answered", renewals)
@@ -431,8 +434,9 @@ func TestAHolderWhoseAssignmentMovedWhileItsFirstHeartbeatsWereRefusedNeverServe
 }
 
 // Once this process's first heartbeat is answered, the wait is no longer
-// named first_heartbeat_unanswered: a renewal the master then refuses (a
-// busy store, not a final refusal) is reported as such.
+// named first_heartbeat_unanswered, also while the renewal that follows is
+// refused (a busy store, not a final refusal). The renewal counter shows the
+// renewal reached the master; the check is only that the old reason is gone.
 func TestAnAnsweredFirstHeartbeatEndsTheUnansweredWaitReason(t *testing.T) {
 	const bound = 100 * time.Millisecond
 	s := &refusingServer{refuse: 20, code: codes.Internal, renewErr: status.Error(codes.Aborted, "master store busy")}
@@ -443,7 +447,7 @@ func TestAnAnsweredFirstHeartbeatEndsTheUnansweredWaitReason(t *testing.T) {
 	})
 	runtimeAwait(t, "a renewal after the late answer", func() bool { _, n := s.state(); return n > 0 })
 	if w := h.MasterWaitStatus(); w == nil || w.Reason == "first_heartbeat_unanswered" {
-		t.Fatalf("after the answer and a refused renewal the wait reason is %+v, want the renewal's refusal", w)
+		t.Fatalf("after the answer the wait reason is %+v, want it no longer first_heartbeat_unanswered", w)
 	}
 	if h.ProjectionView().Projection().Healthy {
 		t.Fatal("a holder whose renewal was refused serves")

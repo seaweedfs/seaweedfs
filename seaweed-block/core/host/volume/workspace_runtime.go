@@ -87,8 +87,10 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 
 // firstHeartbeatWait is how long the wait for the first answered heartbeat
 // lasts before it is reported as the master-wait reason
-// first_heartbeat_unanswered (one lease validity). The wait itself has no
-// bound. Tests shorten it.
+// first_heartbeat_unanswered (one lease validity). The lease runtime's wait
+// has no bound of its own and never fences or exits; the chunk startup wait
+// keeps its own bound (MasterWaitLimit after the first reply), which the
+// reason reports as Until. Tests shorten it.
 var firstHeartbeatWait = maxRenewalValidity
 
 // firstHeartbeatWaitStarted, when set (tests only), is told when the lease
