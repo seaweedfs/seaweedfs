@@ -39,6 +39,9 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 		if p.Epoch > 0 && !h.firstHeartbeatAnswered() {
 			if heartbeatWaitStart.IsZero() {
 				heartbeatWaitStart = time.Now()
+				if hook := firstHeartbeatWaitStarted; hook != nil {
+					hook(heartbeatWaitStart)
+				}
 			}
 			if time.Since(heartbeatWaitStart) >= firstHeartbeatWait {
 				unanswered = fmt.Sprintf("no heartbeat of this process answered within %s; a renewal would be judged on another process's report", firstHeartbeatWait)
@@ -85,6 +88,10 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 // longest lease validity a renewal reply may carry (Refresh refuses more).
 // Tests shorten it.
 var firstHeartbeatWait = 30 * time.Second
+
+// firstHeartbeatWaitStarted, when set (tests only), is told when the lease
+// runtime starts waiting for the first answered heartbeat.
+var firstHeartbeatWaitStarted func(time.Time)
 
 // firstHeartbeatAnswered reports whether the lease runtime may renew: the
 // master has answered this process's first heartbeat (with its incarnation),
