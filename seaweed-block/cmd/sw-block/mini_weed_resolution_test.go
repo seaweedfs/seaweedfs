@@ -1,0 +1,81 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMiniWeedSymlinkParentKeepsSelectedExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink and child-process fixture")
+	}
+	t.Setenv("SWB_MINI_FAKE_CHILD", "die-weed")
+	bin := fakeBin(t)
+	root := t.TempDir()
+	for _, dir := range []string{"tools", "releases/v2"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selected := filepath.Join(root, "releases", "weed")
+	if err := os.Symlink(filepath.Join(bin, "weed"), selected); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tools", "weed"), []byte("wrong executable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "releases", "v2"), filepath.Join(root, "tools", "current")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	rel := "tools/current/../weed"
+	want, err := os.Stat(selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, path string) {
+		t.Helper()
+		got, err := os.Stat(path)
+		if err != nil || !filepath.IsAbs(path) || !os.SameFile(want, got) {
+			t.Fatalf("selected executable changed: path=%q stat=%v", path, err)
+		}
+	}
+	t.Run("fresh", func(t *testing.T) {
+		c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: bin, Weed: rel, NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		out := &syncBuf{}
+		_, _ = mini(ctx, c, out, io.Discard)
+		data, err := os.ReadFile(filepath.Join(c.Dir, miniRecordFile))
+		if err != nil {
+			t.Fatalf("did not reach record publication: %v; %s", err, out.String())
+		}
+		var record miniRecord
+		if err := json.Unmarshal(data, &record); err != nil {
+			t.Fatal(err)
+		}
+		check(t, record.Weed)
+		if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
+			t.Fatalf("selected executable was not launched: %s", out.String())
+		}
+	})
+	t.Run("legacy", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := writeMiniRecord(dir, miniRecord{Weed: rel, Bin: bin, SizeBytes: 1 << 20, NQN: "n"}); err != nil {
+			t.Fatal(err)
+		}
+		c := miniConfig{Dir: dir}
+		weed, err := reuseMiniRecord(&c, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, weed)
+	})
+}

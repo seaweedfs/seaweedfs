@@ -609,9 +609,6 @@ func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
 	if code == 0 || err == nil {
 		t.Fatalf("fixture must reach the dying weed: code=%d err=%v", code, err)
 	}
-	if !strings.Contains(out.String(), "+ "+abs+" ") {
-		t.Errorf("relative weed command: %s", out.String())
-	}
 	b, err := os.ReadFile(filepath.Join(c.Dir, miniRecordFile))
 	if err != nil {
 		t.Fatal(err)
@@ -620,8 +617,13 @@ func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
 	if err := json.Unmarshal(b, &record); err != nil {
 		t.Fatal(err)
 	}
-	if record.Weed != abs {
-		t.Errorf("record weed=%q, want %q", record.Weed, abs)
+	selected, selectedErr := os.Stat(abs)
+	recorded, recordedErr := os.Stat(record.Weed)
+	if selectedErr != nil || recordedErr != nil || !filepath.IsAbs(record.Weed) || !os.SameFile(selected, recorded) {
+		t.Errorf("record weed=%q changed selected executable %q", record.Weed, abs)
+	}
+	if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
+		t.Errorf("relative weed command: %s", out.String())
 	}
 }
 

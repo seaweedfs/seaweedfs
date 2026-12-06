@@ -90,10 +90,12 @@ type ownedMini struct {
 	leaderFD   int
 	leaderKey  string
 	dispatches atomic.Int64
+	watchdog   atomic.Bool
 	// Only the isolated fail-stop controls replace the census or its window.
-	groupExists func() bool
-	census      func() []int
-	censusWait  time.Duration
+	groupExists   func() bool
+	census        func() []int
+	censusWait    time.Duration
+	captureLeader func(int) (miniProcInfo, error)
 }
 
 const miniShutdownGrace = 35 * time.Second // three 10-second child stops plus margin
@@ -118,7 +120,7 @@ func startOwnedMini(t *testing.T, ctx context.Context, bin string, args ...strin
 	p.cmd.Stdout, p.cmd.Stderr = &p.output, &p.output
 	// os/exec must not kill only the leader after a short WaitDelay. Our
 	// watchdog grants the full product shutdown window, then owns group cleanup.
-	p.cmd.Cancel = func() error { go p.stop(t); return nil }
+	p.cmd.Cancel = func() error { p.watchdog.Store(true); go p.stop(t); return nil }
 	p.mu.Lock() // a context cancellation cannot observe the unopened pidfd
 	if err := p.cmd.Start(); err != nil {
 		p.mu.Unlock()
@@ -193,6 +195,12 @@ func (p *ownedMini) join(t *testing.T, bound time.Duration) error {
 		return nil
 	}
 }
+func (p *ownedMini) assertNaturalExit(t *testing.T) {
+	t.Helper()
+	if p.watchdog.Load() {
+		t.Fatal("watchdog intervened; failed-start cleanup was not completed by mini")
+	}
+}
 func (p *ownedMini) stop(t *testing.T) {
 	p.stopOnce.Do(func() {
 		if p.isSettled() {
@@ -246,7 +254,17 @@ func (p *ownedMini) stopGroup(t *testing.T) {
 	}()
 	deadline := time.Now().Add(time.Second)
 	for {
-		leader, err := miniProc(pgid)
+		select {
+		case <-p.done:
+			p.assertStopped(t)
+			return
+		default:
+		}
+		readLeader := miniProc
+		if p.captureLeader != nil {
+			readLeader = p.captureLeader
+		}
+		leader, err := readLeader(pgid)
 		if err != nil || leader.key != p.leaderKey || (leader.state != "T" && leader.state != "t") || unix.PidfdSendSignal(leaderFD, 0, nil, 0) != nil {
 			if time.Now().After(deadline) {
 				miniFailStop(t, "leader incarnation not held during member capture")
@@ -444,7 +462,7 @@ func TestMiniSettledCleanupDoesNotSignal(t *testing.T) {
 }
 
 func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
-	for _, mode := range []string{"join", "residue", "missed-member", "settled"} {
+	for _, mode := range []string{"join", "residue", "missed-member", "settled", "capture-settled", "capture-residue", "natural", "watchdog"} {
 		t.Run(mode, func(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "cleanup-ran")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -459,9 +477,14 @@ func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
 			err = p.join(t, 3*time.Second)
 			p.assertStopped(t)
 			_, statErr := os.Stat(marker)
-			if mode == "settled" {
+			if mode == "settled" || mode == "capture-settled" || mode == "natural" {
 				if err != nil || statErr != nil {
 					t.Fatalf("positive cleanup twin: err=%v marker=%v", err, statErr)
+				}
+			} else if mode == "watchdog" {
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(p.output.String(), "watchdog intervened") || statErr != nil {
+					t.Fatalf("watchdog cannot prove natural cleanup: err=%v marker=%v output=%s", err, statErr, p.output.String())
 				}
 			} else {
 				var exit *exec.ExitError
@@ -499,6 +522,35 @@ func TestMiniCleanupFailStopHelper(t *testing.T) {
 		close(p.done)
 		p.census = func() []int { return nil }
 		p.assertStopped(t)
+	case "capture-settled", "capture-residue":
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		p := startOwnedMini(t, ctx, "/bin/sleep", "60")
+		p.censusWait = 10 * time.Millisecond
+		if mode == "capture-residue" {
+			p.census = func() []int { return []int{1234} }
+			p.groupExists = func() bool { return true }
+		}
+		p.captureLeader = func(int) (miniProcInfo, error) {
+			_ = p.signalLeader(unix.SIGKILL)
+			_ = p.join(t, time.Second)
+			return miniProcInfo{}, os.ErrNotExist
+		}
+		p.stopGroup(t)
+	case "natural", "watchdog":
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		bin, args := "/bin/false", []string{}
+		if mode == "watchdog" {
+			bin, args = "/bin/sleep", []string{"60"}
+		}
+		p := startOwnedMini(t, ctx, bin, args...)
+		if mode == "watchdog" {
+			cancel()
+		}
+		_ = p.join(t, time.Second)
+		p.assertStopped(t)
+		p.assertNaturalExit(t)
 	default:
 		t.Fatal("invalid control")
 	}

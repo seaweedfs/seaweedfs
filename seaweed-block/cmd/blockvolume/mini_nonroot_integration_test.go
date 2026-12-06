@@ -115,6 +115,7 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 	defer cancel2()
 	p2 := startOwnedMini(t, ctx2, cli, "mini", "--dir", dir2, "--bin", broken, "--weed", weed, "--port-shift", fmt.Sprint(miniPortShift(t)))
 	err = p2.join(t, 3*time.Minute+miniShutdownGrace+10*time.Second)
+	p2.assertNaturalExit(t)
 	b2 := p2.output.String()
 	t.Logf("failed start:\n%s", b2)
 	if err == nil || !strings.Contains(b2, "start again on it with") || !strings.Contains(b2, miniHintWord(cli)+" mini --dir "+miniHintWord(dir2)+" --reuse") {

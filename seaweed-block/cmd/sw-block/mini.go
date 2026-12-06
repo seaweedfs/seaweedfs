@@ -101,6 +101,23 @@ type miniRecord struct {
 
 const miniRecordFile = "mini.json"
 
+// Make an executable path absolute without collapsing symlink/.. components.
+func miniExecutablePath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	volume := filepath.VolumeName(path)
+	base, err := filepath.Abs(volume + ".")
+	if err != nil {
+		return "", err
+	}
+	relative := strings.TrimPrefix(path, volume)
+	if len(relative) > 0 && os.IsPathSeparator(relative[0]) {
+		return filepath.VolumeName(base) + relative, nil
+	}
+	return base + string(os.PathSeparator) + relative, nil
+}
+
 func writeMiniRecord(dir string, r miniRecord) error {
 	b, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -122,7 +139,7 @@ func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
 		return "", fmt.Errorf("--reuse: %s/%s: %w", c.Dir, miniRecordFile, err)
 	}
 	if r.Weed != "" {
-		abs, err := filepath.Abs(r.Weed)
+		abs, err := miniExecutablePath(r.Weed)
 		if err != nil {
 			return "", fmt.Errorf("--reuse: resolve weed path: %w", err)
 		}
@@ -465,7 +482,7 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
 	}
 	if weed != "" {
-		abs, err := filepath.Abs(weed)
+		abs, err := miniExecutablePath(weed)
 		if err != nil {
 			return ops.VolumeStatusExitInvalid, fmt.Errorf("resolve weed path: %w", err)
 		}
