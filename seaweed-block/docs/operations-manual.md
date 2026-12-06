@@ -130,7 +130,9 @@ Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`
   `fs.configure -locationPrefix=/swblock/chunks -replication=010 -apply` (one more copy on another rack), or
   `--chunk-replication`. Choose a replication your cluster can place: when it cannot, chunk uploads wait for a volume
   and every cut fails with `cut_stalled`. The rule applies to chunks uploaded after it is set: chunks already written
-  keep the copies they were written with, so set it before the first volume is created.
+  keep the copies they were written with, so set it before the first volume is created. A non-empty
+  `--chunk-replication` is sent with every upload and takes precedence over the path rule, so leave it empty when you
+  use the rule.
 - A sync on every write under the chunk path: `fs.configure -locationPrefix=/swblock/chunks -fsync -apply`. Volume
   servers then sync each chunk upload, and on SeaweedFS 4.49 and later the filer syncs each metadata record before it
   answers when its store is one of the leveldb stores (the default store is one). This lowers write throughput. With
@@ -173,6 +175,12 @@ or set the job type's `collection_filter` to the collections that may be erasure
 stops new erasure-coding jobs. It does not stop a job that is already running, and it does not turn erasure-coded
 volumes back into normal volumes, so turn it off before sw-block writes its first chunk. `sw-block mini` runs one
 volume server, where SeaweedFS does not erasure code.
+
+Check the master as well. When `master.toml` sets `scripts` under `[master.maintenance]`, the master runs them while
+no admin server is connected, and a connected admin server uses them as the default script of its `admin_script` job.
+The list that `weed scaffold -config=master` writes includes `ec.encode -fullPercent=95 -quietFor=1h`, which
+erasure-codes the collection with no name. Remove that line, or give it a `-collection` that does not match sw-block's
+chunk collection.
 
 ## 1. Install the binaries and units
 
