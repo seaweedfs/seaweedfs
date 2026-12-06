@@ -1472,10 +1472,10 @@ func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volume
 	return best
 }
 
-// LargestEcGenerationHolders returns the nodes holding shards of the
-// generation CountExistingEcShardsForVolume counts, or nil when no generation
-// is strictly largest and so none can be named the EC volume.
-func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) []string {
+// LargestEcGenerationHolders returns the addresses of the nodes holding shards
+// of the generation CountExistingEcShardsForVolume counts, or nil when no
+// generation is strictly largest and so none can be named the EC volume.
+func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) []pb.ServerAddress {
 	var largest *ecShardGeneration
 	tied := false
 	for _, gen := range ecShardGenerations(topologyInfo, volumeID, collection) {
@@ -1494,7 +1494,7 @@ func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID u
 
 type ecShardGeneration struct {
 	bits    erasure_coding.ShardBits
-	holders []string
+	holders []pb.ServerAddress
 }
 
 // ecShardGenerations groups the (volumeID, collection) shards in the topology
@@ -1525,8 +1525,8 @@ func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumeID uint32, c
 						}
 						bits := erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
 						gen.bits |= bits
-						if bits.Count() > 0 && !slices.Contains(gen.holders, node.Id) {
-							gen.holders = append(gen.holders, node.Id)
+						if holder := pb.NewServerAddressFromDataNode(node); bits.Count() > 0 && !slices.Contains(gen.holders, holder) {
+							gen.holders = append(gen.holders, holder)
 						}
 					}
 				}

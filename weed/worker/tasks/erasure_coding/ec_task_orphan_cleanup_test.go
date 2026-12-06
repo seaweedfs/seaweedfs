@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -175,9 +177,12 @@ func indexBytes(entries ...indexEntry) []byte {
 }
 
 // buildOrphanTopology places the regular replica on replicaAddr and the full
-// EC shard set on holderAddr.
+// EC shard set on holderAddr. The holder reports its gRPC port in GrpcPort
+// rather than in its id, so it is reachable only through that port.
 func buildOrphanTopology(t *testing.T, replicaAddr, holderAddr string, volumeID uint32) *topology.ActiveTopology {
 	t.Helper()
+	grpcPort, err := strconv.Atoi(holderAddr[strings.LastIndex(holderAddr, ".")+1:])
+	require.NoError(t, err)
 	at := topology.NewActiveTopology(10)
 	require.NoError(t, at.UpdateTopology(&master_pb.TopologyInfo{
 		DataCenterInfos: []*master_pb.DataCenterInfo{{
@@ -188,7 +193,7 @@ func buildOrphanTopology(t *testing.T, replicaAddr, holderAddr string, volumeID 
 					{Id: replicaAddr, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
 						VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: volumeID}},
 					}}},
-					{Id: holderAddr, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+					{Id: "ec-holder", Address: "127.0.0.1:1", GrpcPort: uint32(grpcPort), DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
 						EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{
 							Id:          volumeID,
 							EcIndexBits: uint32(1)<<erasure_coding.TotalShardsCount - 1,

@@ -910,7 +910,7 @@ func needlesMissingFromEc(ctx context.Context, client volume_server_pb.VolumeSer
 
 // ecxReader fetches the EC volume's .ecx from one of its shard holders, once.
 type ecxReader struct {
-	holders    []string
+	holders    []pb.ServerAddress
 	volumeID   uint32
 	collection string
 	dialOption grpc.DialOption
@@ -927,7 +927,7 @@ func (r *ecxReader) read(ctx context.Context) ([]byte, error) {
 	}
 	var errs []string
 	for _, holder := range r.holders {
-		err := operation.WithVolumeServerClient(false, pb.ServerAddress(holder), r.dialOption,
+		err := operation.WithVolumeServerClient(false, holder, r.dialOption,
 			func(client volume_server_pb.VolumeServerClient) error {
 				content, readErr := readVolumeFile(ctx, client, r.volumeID, r.collection, ".ecx", true)
 				r.content = content

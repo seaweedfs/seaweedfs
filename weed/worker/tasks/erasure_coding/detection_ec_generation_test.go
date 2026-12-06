@@ -6,6 +6,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/topology"
 	"github.com/seaweedfs/seaweedfs/weed/ec"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/stretchr/testify/require"
 )
@@ -102,7 +103,7 @@ func TestLargestEcGenerationHolders(t *testing.T) {
 		{bits: ecBits(0, 1, 2, 3, 4, 5, 6), encodeTsNs: 2},
 		{bits: ecBits(7, 8, 9, 10, 11, 12, 13), encodeTsNs: 2},
 	})
-	require.Equal(t, []string{"10.0.0.2:8080", "10.0.0.3:8080"}, ec.LargestEcGenerationHolders(at.GetTopologyInfo(), vid, ""))
+	require.Equal(t, []pb.ServerAddress{"10.0.0.2:8080", "10.0.0.3:8080"}, ec.LargestEcGenerationHolders(at.GetTopologyInfo(), vid, ""))
 
 	tied := buildEcTopology(t, vid, "", []ecShardSet{
 		{bits: ecBits(0, 1, 2), encodeTsNs: 1},
