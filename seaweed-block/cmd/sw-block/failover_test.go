@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -169,6 +171,42 @@ func TestOpsFailoverReportsAnUnknownOutcome(t *testing.T) {
 	}
 }
 
+// A master that never answers the handshake leaves the call unsent when the
+// caller's deadline passes; the operator must still read the line first.
+func TestOpsFailoverUnsentCallerDeadlineIsUnknown(t *testing.T) {
+	cert, key, ca := writeClientIdentity(t, t.TempDir())
+	t.Setenv(link.EnvTLSCert, cert)
+	t.Setenv(link.EnvTLSKey, key)
+	t.Setenv(link.EnvTLSCA, ca)
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan net.Conn, 16)
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				close(held)
+				return
+			}
+			held <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		silent.Close()
+		for conn := range held {
+			conn.Close()
+		}
+	})
+	args := failoverArgs("--timeout", "300ms")
+	args[3] = silent.Addr().String()
+	var out, errb bytes.Buffer
+	if rc := run(args, &out, &errb); rc != 3 || !strings.Contains(out.String(), "result=unknown") {
+		t.Fatalf("rc=%d stdout=%q stderr=%q; want 3 and result=unknown", rc, out.String(), errb.String())
+	}
+}
+
 // The admin command never dials without a complete, valid client identity:
 // unset, partial or unreadable TLS settings are refused locally (exit 2, no
 // call); a valid identity makes the call.
@@ -202,8 +240,8 @@ func TestOpsFailoverRequiresAClientIdentity(t *testing.T) {
 			if len(f.calls) != c.calls {
 				t.Fatalf("calls=%d; want %d (rc=%d stderr %q)", len(f.calls), c.calls, rc, errb.String())
 			}
-			if c.calls == 0 && rc != 2 {
-				t.Fatalf("rc=%d; want 2", rc)
+			if c.calls == 0 && rc != 78 {
+				t.Fatalf("rc=%d; want 78", rc)
 			}
 			if c.calls == 1 && rc != 0 {
 				t.Fatalf("rc=%d stderr %q; want 0", rc, errb.String())
@@ -286,5 +324,29 @@ func TestAlphaFailbackExecutorRendersTheSelectedImage(t *testing.T) {
 	r := string(b)
 	if !strings.Contains(r, "image: "+image) || !strings.Contains(r, "imagePullPolicy: IfNotPresent") || strings.Contains(r, "sw-block:local") || strings.Contains(r, "imagePullPolicy: Never") {
 		t.Fatalf("rendered executor does not run the selected image: %s", r)
+	}
+}
+
+func TestOpsFailoverUsesSharedDefiniteExitProjection(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		err  error
+		exit int
+	}{
+		{"certificate", status.Error(codes.Unauthenticated, "certificate rejected"), 5},
+		{"role", status.Error(codes.PermissionDenied, "admin required"), 5},
+		{"integrity", status.Error(codes.DataLoss, "line readout unproven"), 4},
+		{"arguments", status.Error(codes.InvalidArgument, "invalid target"), 2},
+		{"precondition", status.Error(codes.FailedPrecondition, "target not ready"), 1},
+		{"unknown", status.Error(codes.Unavailable, "answer lost"), 3},
+		{"unsent", answer.Record(answer.Unsent, status.Error(codes.Unavailable, "connection unavailable")), 3},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withFailoverRuntime(t, &fakeFailoverRuntime{err: row.err})
+			var out, diag bytes.Buffer
+			if exit := run(failoverArgs(), &out, &diag); exit != row.exit {
+				t.Fatalf("exit=%d want=%d out=%s diag=%s", exit, row.exit, out.String(), diag.String())
+			}
+		})
 	}
 }

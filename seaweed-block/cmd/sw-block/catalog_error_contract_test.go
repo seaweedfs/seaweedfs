@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -18,7 +19,7 @@ import (
 type unavailableCatalogRead struct{ *memChunkStore }
 
 func (s unavailableCatalogRead) LookupEntry(context.Context, string, string) (*filerpb.Entry, error) {
-	return nil, fmt.Errorf("chunkstore: lookup HEAD: %w", status.Error(codes.Unavailable, "connection refused"))
+	return nil, fmt.Errorf("chunkstore: lookup HEAD: %w", answer.Record(answer.Unsent, status.Error(codes.Unavailable, "connection refused")))
 }
 
 func TestOpsChunkCatalogUnavailableIsTyped(t *testing.T) {
@@ -97,14 +98,14 @@ func TestCatalogTransportClassificationKeepsDefiniteAnswers(t *testing.T) {
 		code  string
 		retry bool
 	}{
-		{"wrapped", fmt.Errorf("lookup: %w", unavailable), "remote_unavailable", true},
-		{"deadline", errors.Join(context.DeadlineExceeded, unavailable), "deadline_exceeded", true},
-		{"caller cancellation", errors.Join(context.Canceled, unavailable), "canceled", false},
+		{"wrapped", fmt.Errorf("lookup: %w", unavailable), "outcome_unknown", true},
+		{"deadline", errors.Join(context.DeadlineExceeded, unavailable), "outcome_unknown", true},
+		{"caller cancellation", errors.Join(context.Canceled, unavailable), "outcome_unknown", true},
 		{"identity", errors.Join(layout.ErrIdentity, unavailable), "identity_mismatch", false},
 		{"catalog", &chunkstore.CatalogError{Code: "outcome_unknown", Retryable: true, Err: unavailable}, "outcome_unknown", true},
-		{"permission", status.Error(codes.PermissionDenied, "refused"), "internal", false},
+		{"permission", status.Error(codes.PermissionDenied, "refused"), "not_authorized", false},
 		{"unknown", errors.New("unexpected implementation error"), "internal", false},
-		{"address syntax", &net.AddrError{Err: "missing port", Addr: "filer"}, "internal", false},
+		{"address syntax", &net.AddrError{Err: "missing port", Addr: "filer"}, "bad_request", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, diag bytes.Buffer
@@ -113,6 +114,15 @@ func TestCatalogTransportClassificationKeepsDefiniteAnswers(t *testing.T) {
 			wantExit := chunkExitFailed
 			if tc.code == codeUnavailableCLI {
 				wantExit = 75
+			}
+			if tc.code == "outcome_unknown" {
+				wantExit = 3
+			}
+			if tc.code == "bad_request" {
+				wantExit = 78
+			}
+			if tc.code == "not_authorized" {
+				wantExit = 5
 			}
 			if exit != wantExit || e.Code != tc.code || e.Retryable != tc.retry {
 				t.Fatalf("exit=%d answer=%+v", exit, e)

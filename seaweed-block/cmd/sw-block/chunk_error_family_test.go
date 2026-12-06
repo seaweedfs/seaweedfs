@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -32,7 +33,7 @@ func TestChunkErrorFamilyAnswerTable(t *testing.T) {
 			advice string
 			only   string
 		}{
-			{"remote", status.Error(codes.Unavailable, "connection refused"), "remote_unavailable", 75, true, "rpc error: code = Unavailable desc = connection refused; retry the same operation when the remote is reachable", ""},
+			{"remote", answer.Record(answer.Unsent, status.Error(codes.Unavailable, "connection refused")), "remote_unavailable", 75, true, "rpc error: code = Unavailable desc = connection refused; retry the same operation when the remote is reachable", ""},
 			{"caller timeout", context.DeadlineExceeded, "deadline_exceeded", 1, true, context.DeadlineExceeded.Error(), ""},
 			{"caller cancel", context.Canceled, "canceled", 1, false, "operation interrupted by its caller", ""},
 			{"dependents", layout.ErrHasDependents, "snapshot_has_dependents", 1, false, layout.ErrHasDependents.Error(), ""},
@@ -156,7 +157,7 @@ func TestSnapshotDeleteWorkTransportUsesSharedClassifier(t *testing.T) {
 		return status.Error(codes.Unavailable, "filer stopped after admission")
 	}, false, &out, &diag)
 	answer := chunkErrorOut(t, out.String())
-	if exit != 75 || answer.Code != "remote_unavailable" || !answer.Retryable {
+	if exit != 3 || answer.Code != "outcome_unknown" || !answer.Retryable {
 		t.Fatalf("exit=%d answer=%+v", exit, answer)
 	}
 	retained, err := st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence)
@@ -176,8 +177,20 @@ func TestVerifyIncompleteTransportPreservesPartialProgress(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &answer); err != nil {
 		t.Fatal(err)
 	}
-	const message = "rpc error: code = Unavailable desc = filer stopped; retry the same operation when the remote is reachable"
-	if exit != 75 || answer.Code != "remote_unavailable" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: remote_unavailable: "+message+" (incomplete)\n" {
+	const message = "rpc error: code = Unavailable desc = filer stopped; verification is read-only; after resolving the failure, run verification again; do not treat the incomplete scan as a clean result"
+	if exit != 1 || answer.Code != "outcome_unknown" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: outcome_unknown: "+message+" (incomplete)\n" {
 		t.Fatalf("exit=%d answer=%+v stderr=%q", exit, answer, diag.String())
+	}
+}
+
+func TestVerifyStartCheckLostAnswerNeverLooksLikeFindings(t *testing.T) {
+	useMemChunkStore(t, newMemChunkStore())
+	checkSingleFiler = func(context.Context, chunkstore.Filer) error {
+		return answer.Record(answer.PossiblyAdmitted, status.Error(codes.Unavailable, "census answer lost"))
+	}
+	exit, out, diag := runChunk("verify", "--volume", "verify-00112233", "--chunk-filer", "fake:18888")
+	body := chunkErrorOut(t, out)
+	if exit != 1 || body.Code != "outcome_unknown" {
+		t.Fatalf("exit=%d body=%+v diag=%s", exit, body, diag)
 	}
 }

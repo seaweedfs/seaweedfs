@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // sw-block mini starts the single-host configuration in one command, after
@@ -292,6 +293,7 @@ func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
 // ready waits until every port listens, while c is alive, bounded.
 func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 	deadline := time.Now().Add(miniStartWait)
+	var lastErr error
 	for {
 		if d := r.dead(); d != nil {
 			return fmt.Errorf("%s exited during startup: %v (see %s.log)", d.name, d.err, d.name)
@@ -300,6 +302,7 @@ func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 		for _, p := range ports {
 			conn, err := net.DialTimeout("tcp", loopback(p), 200*time.Millisecond)
 			if err != nil {
+				lastErr = answer.Record(answer.Unsent, err) // TCP probe writes no application request
 				up = false
 				break
 			}
@@ -309,11 +312,11 @@ func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s not ready within %s (ports %v; see %s.log)", c.name, miniStartWait, ports, c.name)
+			return fmt.Errorf("%s not ready within %s (ports %v; see %s.log): %w", c.name, miniStartWait, ports, c.name, answer.Present(lastErr, answer.Ops))
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return answer.Present(answer.RecordContext(ctx, answer.Unsent, ctx.Err()), answer.Ops)
 		case <-time.After(250 * time.Millisecond):
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -58,24 +57,36 @@ func (h *Host) PruneUnusedSpecPlacements(ctx context.Context, desired []string) 
 	return nil
 }
 
-// ReconcileDeletedSpecVolumes is the startup sweep. Retirement always checks
+// ReconcileDeletedSpecVolumes performs an explicit pass. Retirement always checks
 // the lease barrier before a fresh HEAD read. A kept in-spec record reuses its
 // terminal NoWork proof under the permanent tombstone; restart loses it.
 func (h *Host) ReconcileDeletedSpecVolumes(ctx context.Context) error {
 	return h.reconcileDeletedSpecVolumes(ctx, false, time.Now())
 }
 
-// The product tick processes at most one eligible volume, rotating fairly.
+// A background pass snapshots the inventory once and visits it in cursor order.
 // Nonterminal/error reads and failed local removals retry no faster than the
 // configured observation freshness window. This is pacing, not a validity TTL.
-func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, now time.Time) error {
+func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now time.Time) error {
 	stores := h.Lifecycle()
-	if stores == nil || h.cfg.LayoutReadHead == nil {
-		h.logRetirementSkip(limited, "", "retirement_reader_unavailable", nil)
+	readHead := h.cfg.LayoutRetirementReadHead
+	if readHead == nil {
+		readHead = h.cfg.LayoutReadHead
+	}
+	if stores == nil || readHead == nil {
 		return nil
 	}
 	h.retirementMu.Lock()
 	defer h.retirementMu.Unlock()
+	started := time.Now()
+	eligible, reads, timeouts, retired := 0, 0, 0, 0
+	reasons := map[string]int{}
+	skip := func(id, reason string, err error) {
+		reasons[reason]++
+		if h.log != nil && (reason == "head_read_failed" || reason == "metadata_removal_failed") {
+			h.log.Printf("blockmaster: deletion retirement skipped volume=%q reason=%s error=%v", id, reason, err)
+		}
+	}
 	records := stores.Volumes.ListVolumes()
 	if h.retirementNext == nil {
 		h.retirementNext = map[string]time.Time{}
@@ -95,9 +106,24 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 		}
 		return true
 	})
+	// Count the pass's pending inventory even if cancellation stops its visits.
+	for _, rec := range records {
+		id := rec.Spec.VolumeID
+		proof, known := h.noWork.Load(id)
+		terminalKept := known && proof == layout.StateDeleted && (h.specDesired == nil || h.specDesired[id])
+		if stores.Deletions.CommittedSnapshot(id) && !terminalKept {
+			eligible++
+		}
+	}
+	// An idle inventory stays silent; a pass with pending records reports.
+	if h.log != nil && eligible > 0 {
+		h.log.Printf("blockmaster: deletion retirement pass start=%s", started.UTC().Format(time.RFC3339Nano))
+		defer func() {
+			h.log.Printf("blockmaster: deletion retirement pass start=%s end=%s eligible=%d reads=%d timeouts=%d retired=%d skips=%v", started.UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), eligible, reads, timeouts, retired, reasons)
+		}()
+	}
 	// Volume records are sorted; the cursor is constant-size and wraps.
 	start := sort.Search(len(records), func(i int) bool { return records[i].Spec.VolumeID > h.retirementAfter })
-	attempted := false
 	for i := 0; i < len(records); i++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -105,7 +131,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 		rec := records[(start+i)%len(records)]
 		id := rec.Spec.VolumeID
 		if !stores.Deletions.CommittedSnapshot(id) {
-			h.logRetirementSkip(limited, id, "not_reserved", nil)
+			skip(id, "not_reserved", nil)
 			continue
 		}
 		proof, terminal := h.noWork.Load(id)
@@ -113,34 +139,33 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 		// Kept records cannot retire; their terminal NoWork proof never
 		// changes under a permanent tombstone, so there is no remote polling.
 		if terminal && (h.specDesired == nil || h.specDesired[id]) {
-			h.logRetirementSkip(limited, id, "in_spec_terminal", nil)
+			skip(id, "in_spec_terminal", nil)
 			continue
 		}
-		if limited && (attempted || now.Before(h.retirementNext[id])) {
+		if paced && now.Before(h.retirementNext[id]) {
+			skip(id, "paced", nil)
 			continue
 		}
 		if err := h.Publisher().NoLiveWorkspaceLease(ctx, id); err != nil {
-			h.logRetirementSkip(limited, id, "lease_not_proven_ended", err)
-			if !limited {
-				if at, ok := retirementLeaseBarrier(err); ok && at.After(h.retirementRetryAt) {
-					h.retirementRetryAt = at
-				}
-			}
+			skip(id, "lease_not_proven_ended", err)
 			continue
 		}
-		attempted = true
 		h.retirementAfter = id
 		h.retirementNext[id] = now.Add(h.cfg.Freshness.EffectiveFreshnessWindow())
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		head, readErr := h.cfg.LayoutReadHead(readCtx, rec.Spec)
+		reads++
+		head, readErr := readHead(readCtx, rec.Spec)
 		ended := readCtx.Err()
 		cancel()
+		if errors.Is(ended, context.DeadlineExceeded) || errors.Is(readErr, context.DeadlineExceeded) {
+			timeouts++
+		}
 		if ended != nil {
-			h.logRetirementSkip(limited, id, "head_read_cancelled", ended)
+			skip(id, "head_read_cancelled", ended)
 			continue
 		}
 		if readErr != nil && !errors.Is(readErr, layout.ErrHeadAbsent) {
-			h.log.Printf("blockmaster: deletion HEAD read deferred volume=%q layout_id=%q reason=head_read_failed error=%v", id, rec.Spec.LayoutID, readErr)
+			skip(id, "head_read_failed", readErr)
 			continue
 		}
 		state := head.State
@@ -149,7 +174,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 		}
 		var err error
 		if state != layout.StateDeleting && state != layout.StateDeleted {
-			h.logRetirementSkip(limited, id, "head_not_deleting_or_deleted", fmt.Errorf("HEAD state=%q", state))
+			skip(id, "head_not_deleting_or_deleted", fmt.Errorf("HEAD state=%q", state))
 			continue
 		}
 		h.noWork.Store(id, state)
@@ -160,7 +185,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 			// writers. Remote HEAD is monotone after the lease barrier/reservation.
 			if !stores.Deletions.CommittedSnapshot(id) {
 				h.workspaceMu.Unlock()
-				h.logRetirementSkip(limited, id, "reservation_changed", nil)
+				skip(id, "reservation_changed", nil)
 				continue
 			}
 			err = h.Publisher().RetireDeletedWorkspace(ctx, id)
@@ -174,73 +199,47 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, limited bool, no
 				err = stores.Volumes.DeleteVolume(id)
 			}
 			if err == nil {
+				retired++
 				h.noWork.Delete(id)
 				delete(h.retirementNext, id)
 				h.log.Printf("blockmaster: retired spec-removed volume metadata volume=%q head_state=%s reservation=committed", id, state)
 			}
 		} else if state == layout.StateDeleting {
-			h.logRetirementSkip(limited, id, "delete_in_progress", nil)
+			skip(id, "delete_in_progress", nil)
 		} else {
-			h.logRetirementSkip(limited, id, "kept_by_spec", nil)
+			skip(id, "kept_by_spec", nil)
 		}
 		h.workspaceMu.Unlock()
 		if err != nil {
-			h.log.Printf("blockmaster: deletion metadata retirement deferred volume=%q reason=metadata_removal_failed error=%v", id, err)
+			skip(id, "metadata_removal_failed", err)
 		}
 	}
 	return nil
 }
 
-// The authority's dated refusal is used only to schedule a second startup
-// pass, never to prove a lease ended. A missing or changed hint fails closed;
-// the actual pass always calls NoLiveWorkspaceLease again before reading HEAD.
-func retirementLeaseBarrier(err error) (time.Time, bool) {
-	_, rest, ok := strings.Cut(err.Error(), "workspace delete: live until ")
-	if !ok {
-		return time.Time{}, false
-	}
-	stamp, _, ok := strings.Cut(rest, ": ")
-	if !ok {
-		return time.Time{}, false
-	}
-	at, parseErr := time.Parse(time.RFC3339Nano, stamp)
-	return at, parseErr == nil
-}
-
-// Full startup passes report every skipped volume. The paced product scan
-// retains its existing error logs without printing the whole inventory per tick.
-func (h *Host) logRetirementSkip(limited bool, id, reason string, err error) {
-	if !limited && h.log != nil {
-		h.log.Printf("blockmaster: deletion retirement skipped volume=%q reason=%s error=%v", id, reason, err)
-	}
-}
-
-// startPostFloorRetirement runs one more full pass even without the lifecycle
-// product loop. Start owns this goroutine; Close cancels its timer and joins it
-// before closing the stores. No retirement or lease guard is bypassed.
-func (h *Host) startPostFloorRetirement(ctx context.Context) {
-	h.retirementMu.Lock()
-	at := h.retirementRetryAt
-	h.retirementMu.Unlock()
-	if at.IsZero() || h.specDesired == nil {
+// startRetirementWorker is the sole background retirement driver, even when
+// the product loop is disabled. A pass has no total time limit: each HEAD call
+// has its own bound. Close cancels and joins this worker before closing stores.
+func (h *Host) startRetirementWorker(ctx context.Context) {
+	if h.cfg.LayoutRetirementReadHead == nil && h.cfg.LayoutReadHead == nil {
 		return
 	}
 	h.wg.Add(1)
 	go func() {
 		defer h.wg.Done()
-		timer := time.NewTimer(max(0, time.Until(at)))
+		timer := time.NewTimer(0)
 		defer timer.Stop()
-		h.log.Printf("blockmaster: post-floor deletion retirement scheduled retry_at=%s", at.UTC().Format(time.RFC3339Nano))
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if err := h.reconcileDeletedSpecVolumes(ctx, true, time.Now()); err != nil {
+				return
+			}
+			timer.Reset(h.cfg.Freshness.EffectiveFreshnessWindow())
 		}
-		if err := h.ReconcileDeletedSpecVolumes(ctx); err != nil {
-			h.log.Printf("blockmaster: post-floor deletion retirement stopped error=%v", err)
-			return
-		}
-		h.log.Printf("blockmaster: post-floor deletion retirement pass finished")
 	}()
 }
 
