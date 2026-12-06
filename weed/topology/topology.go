@@ -324,14 +324,14 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	if !state.enforced || !vi.ReadOnly || !vi.ReadOnlyCanDelete {
 		state.reported = vi.ReadOnly
 	}
+	// stored before any push: a report arriving while it runs is newer
+	t.quarantinedVolumeIds.Store(q, state)
+	t.quarantineLock.Unlock()
 	// A copy its server already holds read-only takes no writes, and the
 	// mark, which still takes deletes, would relax a stricter one.
 	if t.QuarantineVolumeFn == nil || vi.ReadOnly {
-		t.quarantinedVolumeIds.Store(q, state)
-		t.quarantineLock.Unlock()
 		return vi
 	}
-	t.quarantineLock.Unlock()
 
 	// The server holds the copy writable: the mark never landed, or the
 	// server lost it (restart, manual unquarantine); push it while the
@@ -344,7 +344,6 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	cur, still := t.quarantinedVolumeIds.Load(q)
 	if still {
 		latest := cur.(quarantinedVolumeState)
-		latest.reported = false
 		latest.enforced = latest.enforced || state.enforced
 		t.quarantinedVolumeIds.Store(q, latest)
 		t.quarantineLock.Unlock()

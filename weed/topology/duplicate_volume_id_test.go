@@ -848,3 +848,38 @@ func TestEcShardsQuarantineSurvivesHolderDisconnect(t *testing.T) {
 	require.True(t, isWritable(t, topo, v))
 	requireReleasedLast(t, recorder.to(dn1))
 }
+
+func TestQuarantineWritablePushKeepsNewerFreeze(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	var armed, froze atomic.Bool
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		// a freeze reaches the master while the mark for an older writable
+		// report is still in flight
+		if readOnly && armed.Load() && froze.CompareAndSwap(false, true) {
+			topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+				Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true,
+			}}, dn)
+		}
+		return recorder.push(dn, vid, readOnly)
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	requireOnlyMarked(t, recorder.to(dn1))
+
+	armed.Store(true)
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, froze.Load())
+
+	deleteEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.False(t, isWritable(t, topo, v), "the release must keep the freeze reported during the push")
+	requireOnlyMarked(t, recorder.to(dn1))
+}
