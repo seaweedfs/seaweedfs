@@ -31,7 +31,7 @@ func TestObservationReportsACleanlyStoppedVolumeStopped(t *testing.T) {
 	h, c, ctx := reviewBindingHost(t)
 	reviewLegacyBind(t, h, c, ctx, "vs")
 	p := h.Publisher()
-	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1); err != nil {
+	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1, h.formatReadProof("vs", "r1", "node-a", 1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.BeginWorkspaceRevocation(ctx, "vs", "r1", 1); err != nil {
@@ -58,6 +58,7 @@ func TestObservationReportsACleanlyStoppedVolumeStopped(t *testing.T) {
 	if err := h.lifecycle.WorkspaceBindings.Register(target); err != nil {
 		t.Fatal(err)
 	}
+	h.reads.note("node-b", "vs", "", 1) // capable target process, before move grant
 	moved, err := p.MoveWorkspace(ctx, authority.WorkspaceMoveRequest{RequestID: "move-1", VolumeID: "vs", ExpectedReplicaID: "r1", ExpectedHost: "node-a", ExpectedEpoch: 1, TargetReplicaID: "r1", TargetHost: target.ServerID, TargetDataAddr: target.DataAddr, TargetCtrlAddr: target.CtrlAddr, Kind: "clean"}, head)
 	if err != nil || !moved.Issued {
 		t.Fatalf("move: %+v %v", moved, err)
@@ -79,7 +80,7 @@ func TestObservationDeletionOutranksStoppedAndRetiredTopology(t *testing.T) {
 	})
 	reviewLegacyBind(t, h, c, ctx, "vs")
 	p := h.Publisher()
-	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1); err != nil {
+	if _, err := p.RenewWorkspaceLease(ctx, "vs", "r1", 1, h.formatReadProof("vs", "r1", "node-a", 1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.BeginWorkspaceRevocation(ctx, "vs", "r1", 1); err != nil {

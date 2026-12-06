@@ -240,6 +240,9 @@ func (g *WorkspaceLeaseGuard) heldLocked() bool {
 	return !g.fenced && !g.until.IsZero()
 }
 
+// maxRenewalValidity is the longest validity Refresh accepts in a reply.
+const maxRenewalValidity = 30 * time.Second
+
 // Refresh anchors validity to the request START. Reply latency can only shorten
 // the client's usable lease, never extend it past the master's grant window.
 // ValidForNs already excludes half the master-configured clock-skew margin;
@@ -293,7 +296,7 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 		}
 		return err
 	}
-	if reply.GetVolumeId() != g.id.VolumeId || reply.GetReplicaId() != g.id.ReplicaId || reply.GetEpoch() != g.id.Epoch || reply.GetValidForNs() <= 0 || reply.GetValidForNs() > int64(30*time.Second) {
+	if reply.GetVolumeId() != g.id.VolumeId || reply.GetReplicaId() != g.id.ReplicaId || reply.GetEpoch() != g.id.Epoch || reply.GetValidForNs() <= 0 || reply.GetValidForNs() > int64(maxRenewalValidity) {
 		g.mu.Lock()
 		g.fenceLocked(fmt.Sprintf("invalid lease reply (volume=%q replica=%q epoch=%d validForNs=%d)", reply.GetVolumeId(), reply.GetReplicaId(), reply.GetEpoch(), reply.GetValidForNs()))
 		g.mu.Unlock()

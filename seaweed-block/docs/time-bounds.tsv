@@ -198,6 +198,7 @@ core/frontend/nvmerdma/target.go	providerBackend.Sync	context.WithTimeout	1	per-
 core/frontend/ublk/device_linux.go	openWhenPresent	time.Now().Add	1	per-call	NONE: no model row maps this file yet	one ublk device open wait
 core/frontend/ublk/lifecycle.go	settleQueues	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait
 core/frontend/write_budget.go	WithWriteBudget	context.WithDeadline	1	per-call	NONE: no model row maps this file yet	one guest write command's budget
+core/host/master/format_gate.go	Host.failUncertainFormatFinalize	time.AfterFunc	1	availability-contract	FormatGate.Finalize	one-second fail-stop fallback independent of a blocked diagnostic sink
 core/host/master/host.go	New	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.ReadTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.WriteTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
