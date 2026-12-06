@@ -37,8 +37,12 @@ func TestDiskUsageReadsAgainstConcurrentWrites(t *testing.T) {
 
 	const writes = 2000
 	for i := 0; i < writes; i++ {
-		dt := types.DiskType(fmt.Sprintf("hdd%d", i%4))
-		dn.UpAdjustDiskUsageDelta(dt, &DiskUsageCounts{volumeCount: 1, maxVolumeCount: 1})
+		if i%2 == 0 {
+			dt := types.DiskType(fmt.Sprintf("hdd%d", i%4))
+			dn.UpAdjustDiskUsageDelta(dt, &DiskUsageCounts{volumeCount: 1, maxVolumeCount: 1})
+		} else {
+			disk.UpAdjustDiskUsageDelta(types.DiskType("ssd0"), &DiskUsageCounts{volumeCount: 1, maxVolumeCount: 1})
+		}
 	}
 	close(stop)
 	wg.Wait()
@@ -46,5 +50,8 @@ func TestDiskUsageReadsAgainstConcurrentWrites(t *testing.T) {
 	info := dn.ToInfo()
 	if info.Volumes != writes || info.Max != writes {
 		t.Fatalf("after %d writes: Volumes=%d Max=%d, want %d/%d", writes, info.Volumes, info.Max, writes, writes)
+	}
+	if got := disk.ToMap().(map[string]interface{})["Volumes"]; got != int64(writes/2) {
+		t.Fatalf("disk Volumes = %v, want %d", got, writes/2)
 	}
 }
