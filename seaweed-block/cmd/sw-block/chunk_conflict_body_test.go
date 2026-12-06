@@ -29,7 +29,7 @@ func TestChunkUnusableConflictAnswerIsRetryableRefusal(t *testing.T) {
 			var admission snapshotCLIAdmission
 			exit := chunkPost("snapshot", srv.URL, "/chunk/snapshot", time.Second, map[string]any{"volumeID": "v1", "name": "s1", "requestID": "original"}, &out, &diag, &admission)
 			got := chunkErrorOut(t, out.String())
-			if exit != 75 || got.Code != "not_admitted" || !got.Retryable || admission.Accepted || !strings.Contains(got.Message, "nothing applied; retry the same operation") || strings.Contains(got.Message, "recover") {
+			if exit != 75 || got.Code != "not_admitted" || !got.Retryable || admission.Accepted || !strings.Contains(got.Message, "nothing applied; retry the same operation") || strings.Contains(got.Message, "recover") || !strings.Contains(got.Message, "HTTP 409 refusal body is unusable") {
 				t.Fatalf("exit=%d answer=%+v accepted=%v stderr=%s", exit, got, admission.Accepted, &diag)
 			}
 		})

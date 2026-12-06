@@ -196,6 +196,7 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		// The chunk route's409 proves refusal, but its unusable body
 		// cannot distinguish a retryable HEAD race from a terminal refusal.
 		if resp.StatusCode == http.StatusConflict {
+			cause = fmt.Errorf("HTTP 409 refusal body is unusable: %w", cause)
 			cause = answer.Rekind(answer.Record(answer.PossiblyAdmitted, cause), answer.ChunkConflictRefusal)
 		} else if resp.StatusCode >= http.StatusBadRequest {
 			cause = answer.HTTPStatusFailure(resp.StatusCode, cause)
