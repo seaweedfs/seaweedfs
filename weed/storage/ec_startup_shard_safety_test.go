@@ -332,3 +332,41 @@ func TestValidateEcVolume_InterruptedReEncodeMatchingStaleLengthReclaims(t *test
 		t.Fatal("validateEcVolume dropped shards whose .ecx and length match the recorded source")
 	}
 }
+
+// Only the .ecx the mount opens speaks for the shards: a non-empty data-dir
+// .ecx within the recorded size wins over an older shared-idx .ecx pointing
+// past it, and the shards stay.
+func TestValidateEcVolume_ChecksTheEcxTheMountOpens(t *testing.T) {
+	root := t.TempDir()
+	data, idx := filepath.Join(root, "data"), filepath.Join(root, "idx")
+	for _, d := range []string{data, idx} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := newTestDiskLocation(data)
+	l.IdxDirectory = idx
+	const vid = 80
+	base := erasure_coding.EcShardFileName("", data, vid)
+	idxBase := erasure_coding.EcShardFileName("", idx, vid)
+
+	sourceSize := int64(30 * 1024 * 1024)
+	writeEcVif(t, base, sourceSize)
+	writeEcxEndingAt(t, base, sourceSize)
+	writeEcxEndingAt(t, idxBase, sourceSize+20*1024*1024)
+	writeSizedFile(t, base+erasure_coding.ToExt(9), calculateExpectedShardSize(sourceSize, erasure_coding.DataShardsCount))
+	writeSizedDat(t, base+".dat", sourceSize+10*1024*1024)
+
+	if !l.validateEcVolume("", vid) {
+		t.Fatal("an .ecx the mount ignores decided against the shards")
+	}
+
+	// With no data-dir .ecx the mount opens the shared one, which indexes
+	// past the recorded size: the old rule applies and reclaims.
+	if err := os.Remove(base + ".ecx"); err != nil {
+		t.Fatal(err)
+	}
+	if l.validateEcVolume("", vid) {
+		t.Fatal("the shared .ecx the mount opens was not checked")
+	}
+}

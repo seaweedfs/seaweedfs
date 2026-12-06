@@ -740,10 +740,11 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 	return true
 }
 
-// ecxIndexesPast reports whether an .ecx of (collection, vid) in the data or
-// idx dir indexes a live needle ending past size, sized with the needle
-// version of the .dat beside it. A missing or unreadable file reports false:
-// a doubt keeps the shards.
+// ecxIndexesPast reports whether the .ecx the mount would open for
+// (collection, vid) -- the data dir's when non-empty, else the idx dir's --
+// indexes a live needle ending past size, sized with the needle version of
+// the .dat beside it. A missing or unreadable file reports false: a doubt
+// keeps the shards.
 func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, datFileName string, size int64) bool {
 	f, err := os.Open(datFileName)
 	if err != nil {
@@ -756,16 +757,13 @@ func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, da
 		return false
 	}
 	version := needle.Version(versionByte[0])
-	for _, dir := range [2]string{l.Directory, l.IdxDirectory} {
-		// A torn tail still reports the whole entries before it.
-		if extent, _ := erasure_coding.EcxNeedleExtent(erasure_coding.EcShardFileName(collection, dir, int(vid)), version); extent > size {
-			return true
-		}
-		if l.IdxDirectory == l.Directory {
-			break
-		}
+	ecxBase := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
+	if fi, err := os.Stat(ecxBase + ".ecx"); (err != nil || fi.Size() == 0) && l.IdxDirectory != l.Directory {
+		ecxBase = erasure_coding.EcShardFileName(collection, l.IdxDirectory, int(vid))
 	}
-	return false
+	// A torn tail still reports the whole entries before it.
+	extent, _ := erasure_coding.EcxNeedleExtent(ecxBase, version)
+	return extent > size
 }
 
 // ecEncodeVolumeInfo returns the .vif describing the encode of an EC volume:
