@@ -135,8 +135,9 @@ jobs:
             docker cp "$container:/usr/local/bin/$binary" "$out/bin/$binary"
           done
           bash seaweed-block/scripts/refuse-lab-binary.sh "$out/bin/"*
+          cp seaweed-block/deploy/systemd/sw-block.tmpfiles.conf "$out/bin/sw-block.tmpfiles.conf"
           asset="sw-block-${version}-linux-amd64.tar.gz"
-          tar -C "$out/bin" -czf "$out/$asset" blockmaster blockvolume sw-block
+          tar -C "$out/bin" -czf "$out/$asset" blockmaster blockvolume sw-block sw-block.tmpfiles.conf
           (cd "$out" && sha256sum "$asset" >SHA256SUMS)
           prerelease=false
           if [[ "$version" == *-* ]]; then prerelease=true; fi

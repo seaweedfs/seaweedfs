@@ -33,9 +33,11 @@ for binary in blockmaster blockvolume sw-block; do
     exit 1
   fi
 done
+# The tmpfiles.d entry that creates the host volume lock directory for the units.
+cp -- "$(dirname -- "$0")/../../deploy/systemd/sw-block.tmpfiles.conf" "$work/bin/sw-block.tmpfiles.conf"
 mkdir -p "$out"
 asset="sw-block-${tag}-linux-amd64.tar.gz"
-tar -C "$work/bin" -czf "$out/$asset" blockmaster blockvolume sw-block
+tar -C "$work/bin" -czf "$out/$asset" blockmaster blockvolume sw-block sw-block.tmpfiles.conf
 (cd "$out" && sha256sum "$asset" >SHA256SUMS)
 prerelease=false
 if [[ "$tag" == *-* ]]; then prerelease=true; fi

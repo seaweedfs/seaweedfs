@@ -245,6 +245,18 @@ Copy `replica:` (`R`) and `epoch:` (`E`). `lease state:` must be `granted`.
 **2. Stop the writer.** Stop the guest or unmount the file system, so that no
 I/O is in flight. Leave `blockvolume` running: the seal runs inside it.
 
+Before detach, save the current HEAD:
+
+```bash
+sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER
+```
+
+Record `head.Holder`, `head.Epoch` and the nonempty `head.ClaimID` (`C`).
+The HEAD must be live (`head.State` is `""`) and name the holder and epoch
+read in step 1. If it does not, stop and inspect the changed assignment.
+Keep this output with the detach's CLI output; it identifies the original
+claim if the detach's outcome later becomes unknown.
+
 **3. Seal (plain detach)**, while the lease is granted:
 
 ```bash
@@ -260,7 +272,7 @@ discover what happened; follow [Recover an unknown plain detach](#recover-an-unk
 
 To check: `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER` shows
 `head.State` `detached`, `head.Holder` `s1/R`, `head.Epoch` E, a nonempty
-`head.ClaimID`, `head.Gen` G and a non-null `head.Current`. Its `head.Position`
+`head.ClaimID` equal to C, `head.Gen` G and a non-null `head.Current`. Its `head.Position`
 is the sealed position L; the HEAD itself is the stop proof, with no `detachedBy`.
 
 **4. Revoke**, giving the generation you copied:
@@ -615,13 +627,19 @@ detach. Neither answer identifies the original outcome.
 
 If the CLI printed a cut id, query that original handle promptly using the
 [read-only status query](releases/v1.1.1.md#known-issue-plain-detach-can-abort-during-a-periodic-checkpoint).
+HTTP 200 with version 1, the same `cutID` and a valid detach result means the
+detach completed: verify the detached HEAD against the original holder,
+epoch and claim `C` saved in step 2, record its generation and position as in
+step 3, and then continue the hand-over. HTTP 202 with version 1, the same
+`cutID` and `code: "in_progress"` means it is still running: keep guest I/O
+stopped and query that handle again later, without another detach POST.
 A fast abort may print no id; the CLI has no supported way to look up that
 expired or unidentified handle. In that case, or if the query fails, preserve
 the CLI output and the original holder's logs for this attempt and use these
 read-only checks:
 
 - Run `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER`.
-  A detached HEAD with the original holder, epoch and claim is the seal proof;
+  A detached HEAD matching the holder, epoch and claim `C` saved in step 2 is the seal proof;
   record its generation and position as in step 3 before continuing to revoke.
 - To confirm an abort, find the original holder's log for this volume and
   attempt: `durable: detach of volume=v1 aborted, nothing published; serving resumed:`.
@@ -634,6 +652,9 @@ read-only checks:
 
 If neither the sealed HEAD nor an unambiguously correlated abort is available,
 keep guest I/O stopped and preserve the diagnostics for operator investigation.
+If the original claim was not recorded before this attempt, a current HEAD
+alone cannot establish that it matches the original claim; do not substitute
+a claim read after the unknown answer.
 Do not infer the outcome from elapsed time, handle expiry, a live HEAD, or a
 new detach's answer. The holder retries unresolved settlement while it remains
 running; restore filer connectivity if its logs say it is waiting for the filer.
