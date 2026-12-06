@@ -272,8 +272,16 @@ classes never authorize a non-admission inference from status alone.
 A failed HTTP response whose status has no registry row does not prove the
 origin refused the operation. The shared HTTP boundary retains the received
 status and cause and selects the existing possibly-admitted unknown policy.
-Chunk and failover answers are `outcome_unknown`, retryable, exit 3; recover
-the original operation by its replay key or existing handle. Documented
-contract-specific legacy exits remain in the single exit projection.
+Snapshot/non-plain-detach POST and failover answers are `outcome_unknown`,
+retryable, exit 3. Recovery depends on the operation:
+
+- Snapshot: recover the original request with its replay key and unchanged
+  parameters, or poll an already obtained handle.
+- Non-plain detach has no replay key or handle: keep the writer stopped and
+  inspect the original holder's HEAD/logs for a confirmed seal or abort.
+  Preserve diagnostics and investigate if the outcome remains unproven.
+- Failover: read the current authority line before another move.
+
+Documented contract-specific legacy exits remain in the single exit projection.
 Listed statuses retain their existing policies, including 401/403 auth
 refusals and 501 unsupported. A typed domain reply remains authoritative.
