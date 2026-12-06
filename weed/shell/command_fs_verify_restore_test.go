@@ -354,6 +354,42 @@ func TestFsVerifyRestoreChunkDirectAndInsideManifest(t *testing.T) {
 	}
 }
 
+// An unreadable nested manifest stays referenced as it was, and the parent
+// is still rewritten for the restored chunk it holds.
+func TestFsVerifyRestoreBesideUnreadableNestedManifest(t *testing.T) {
+	data := []byte("chunk beside a lost manifest")
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+	v.write(1, 0x11, data, false)
+	v.close()
+
+	lost := testChunk(7, 1, 0x11, 0, len(data), etagOf(data))
+	unreadable := testChunk(8, 2, 0x99, int64(len(data)), 100, "")
+	unreadable.IsChunkManifest = true
+	held := []*filer_pb.FileChunk{lost, unreadable}
+	parent := testChunk(8, 1, 0x88, 0, len(data)+100, "")
+	parent.IsChunkManifest = true
+	path := util.NewFullPath("/dir", "file")
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()}
+	filer := &restoreTestFiler{stubFilerServer: stubFilerServer{
+		entries:    map[string]*filer_pb.Entry{string(path): {Name: "file", Attributes: attr, Chunks: []*filer_pb.FileChunk{parent}}},
+		volumeUrls: map[string]string{"8": startStubManifestVolume(t, map[*filer_pb.FileChunk][]*filer_pb.FileChunk{parent: held})},
+	}}
+	c, output, uploads := newRestoreTestCommand(t, filer, dir)
+
+	restored, _ := c.restoreEntry(path, attr, []*filer_pb.FileChunk{parent}, []*filer_pb.FileChunk{lost})
+	if !restored || len(filer.updates) != 1 || len(*uploads) != 2 {
+		t.Fatalf("restored=%v updates=%d uploads=%d\n%s", restored, len(filer.updates), len(*uploads), output)
+	}
+	m := &filer_pb.FileChunkManifest{}
+	if err := proto.Unmarshal((*uploads)[1].data, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Chunks) != 2 || m.Chunks[0].Fid.FileKey != 101 || !proto.Equal(m.Chunks[1], unreadable) {
+		t.Fatalf("rewritten parent holds %v", m.Chunks)
+	}
+}
+
 func TestCheckRestoredContent(t *testing.T) {
 	data := []byte("0123456789")
 	n := &needle.Needle{Data: data}

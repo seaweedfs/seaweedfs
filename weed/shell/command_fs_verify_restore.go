@@ -293,7 +293,9 @@ func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest
 		} else if chunk.IsChunkManifest {
 			nested, nestedUploads, err := c.rewriteRestoredManifest(target, chunk, newFileIds, repointed)
 			if err != nil {
-				return fail(err)
+				// the parent keeps referencing it as before
+				fmt.Fprintf(c.writer, "restore %s: rewrite manifest %s: %v\n", target.path, oldFileId, err)
+				continue
 			}
 			if nested != nil {
 				held[i] = nested
