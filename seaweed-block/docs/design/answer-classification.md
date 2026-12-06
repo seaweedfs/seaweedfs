@@ -233,6 +233,11 @@ and deadline causes with zero census calls.
 
 ## Local certificate dates during rotation
 
+CA bundle loading follows `x509.CertPool.AppendCertsFromPEM`: skip blocks
+that are not header-free, parseable certificates and retain usable roots.
+An unusable alternative does not reject the entire bundle. If no certificate
+loads, credential construction refuses locally with exit 78.
+
 CA bundles may retain unused expired or not-yet-valid certificates when the
 bundle also contains a certificate valid at the current time. Local key-pair
 loading checks the identity leaf's dates; unused supplied chain alternatives

@@ -19,12 +19,14 @@ func CertificatePool(raw []byte, now time.Time) (*x509.CertPool, error) {
 			break
 		}
 		rest = remaining
-		if block.Type != "CERTIFICATE" {
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
 			continue
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, LocalCredential(err)
+			// Match AppendCertsFromPEM: an unusable alternative does not
+			// invalidate the certificates that the pool can actually load.
+			continue
 		}
 		if err := ValidateCertificate(cert, now); err != nil {
 			if dateErr == nil {
