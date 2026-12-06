@@ -344,6 +344,22 @@ func (s *refusingServer) state() (answered time.Time, renewals int) {
 	return s.answered, s.renewals
 }
 
+// refuseThenAnswer lets s refuse every heartbeat for three bounds, checking
+// that the holder neither renews nor serves (the projection is read before
+// the server state, which cannot change: nothing is answered yet), then makes
+// s answer from now on. The answer comes after the bound by construction, not
+// by the heartbeat cadence.
+func refuseThenAnswer(t *testing.T, h *Host, s *refusingServer, bound time.Duration) {
+	t.Helper()
+	for end := time.Now().Add(3 * bound); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		healthy := h.ProjectionView().Projection().Healthy
+		if answered, renewals := s.state(); !answered.IsZero() || renewals > 0 || healthy {
+			t.Fatalf("before any answer: answered=%v renewals=%d healthy=%v", !answered.IsZero(), renewals, healthy)
+		}
+	}
+	s.answerFromNow()
+}
+
 // refusingRig starts an assigned holder (epoch 3) with a 20 ms heartbeat
 // against s, its first-heartbeat bound shortened to bound, and its lease
 // runtime. Cleanup cancels the runtime and joins it before teardown.
@@ -390,24 +406,9 @@ func refusingRigDone(t *testing.T, s *refusingServer, bound time.Duration) (*Hos
 // at the bound, for good.)
 func TestAHolderWhoseFirstHeartbeatsAreRefusedPastTheBoundServesOnceAnswered(t *testing.T) {
 	const bound = 100 * time.Millisecond
-	s := &refusingServer{refuse: 20} // 20 rounds of 20 ms: past the bound
+	s := &refusingServer{refuse: 1 << 30} // Unavailable until told
 	h := refusingRig(t, s, bound)
-	for deadline := time.Now().Add(10 * time.Second); ; {
-		// The projection is read first: if the master has still not answered
-		// after it, it was read before any answer and must not serve.
-		healthy := h.ProjectionView().Projection().Healthy
-		answered, renewals := s.state()
-		if !answered.IsZero() {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the master never answered a heartbeat within 10 s")
-		}
-		if renewals > 0 || healthy {
-			t.Fatalf("the holder renewed (%d) or served before its first heartbeat was answered", renewals)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	refuseThenAnswer(t, h, s, bound)
 	runtimeAwait(t, "serving after the first answered heartbeat and a granted renewal", func() bool {
 		return h.ProjectionView().Projection().Healthy
 	})
@@ -424,8 +425,9 @@ func TestAHolderWhoseFirstHeartbeatsAreRefusedPastTheBoundServesOnceAnswered(t *
 // holder never serves.
 func TestAHolderWhoseAssignmentMovedWhileItsFirstHeartbeatsWereRefusedNeverServes(t *testing.T) {
 	const bound = 100 * time.Millisecond
-	s := &refusingServer{refuse: 20, moved: true}
+	s := &refusingServer{refuse: 1 << 30, moved: true}
 	h := refusingRig(t, s, bound)
+	refuseThenAnswer(t, h, s, bound)
 	runtimeAwait(t, "a renewal after the late answer", func() bool { _, n := s.state(); return n > 0 })
 	end := time.Now().Add(time.Second)
 	for time.Now().Before(end) {
@@ -442,12 +444,13 @@ func TestAHolderWhoseAssignmentMovedWhileItsFirstHeartbeatsWereRefusedNeverServe
 // renewal reached the master; the check is only that the old reason is gone.
 func TestAnAnsweredFirstHeartbeatEndsTheUnansweredWaitReason(t *testing.T) {
 	const bound = 100 * time.Millisecond
-	s := &refusingServer{refuse: 20, code: codes.Internal, renewErr: status.Error(codes.Aborted, "master store busy")}
+	s := &refusingServer{refuse: 1 << 30, code: codes.Internal, renewErr: status.Error(codes.Aborted, "master store busy")}
 	h := refusingRig(t, s, bound)
 	runtimeAwait(t, "first_heartbeat_unanswered while the heartbeats are refused past the bound", func() bool {
 		w := h.MasterWaitStatus()
 		return w != nil && w.Reason == "first_heartbeat_unanswered"
 	})
+	s.answerFromNow() // only after the reason was seen
 	runtimeAwait(t, "a renewal after the late answer", func() bool { _, n := s.state(); return n > 0 })
 	if w := h.MasterWaitStatus(); w == nil || w.Reason == "first_heartbeat_unanswered" {
 		t.Fatalf("after the answer the wait reason is %+v, want it no longer first_heartbeat_unanswered", w)
