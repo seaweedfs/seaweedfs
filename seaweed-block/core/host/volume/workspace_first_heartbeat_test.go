@@ -151,9 +151,18 @@ func TestAFailedRuntimeJoinFailStopsBeforeTeardown(t *testing.T) {
 	}
 	for _, joined := range []bool{false, true} {
 		marker := filepath.Join(t.TempDir(), "teardown-ran")
-		cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1")
+		// The child is bounded: a join that hangs is killed at the deadline
+		// and fails here as a timeout, never as the expected exit 3.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.timeout=20s")
+		cmd.WaitDelay = 5 * time.Second
 		cmd.Env = append(os.Environ(), "JOIN_FAILSTOP_MARKER="+marker, "JOIN_FAILSTOP_JOINED="+strconv.FormatBool(joined))
-		out, err := cmd.CombinedOutput()
+		out, err := cmd.CombinedOutput() // returns only after the child is reaped (killed at the deadline if need be)
+		timedOut := ctx.Err() != nil
+		cancel()
+		if timedOut {
+			t.Fatalf("joined=%v: the child did not finish within 30s (killed): %v\n%s", joined, err, out)
+		}
 		_, statErr := os.Stat(marker)
 		var exit *exec.ExitError
 		switch {
