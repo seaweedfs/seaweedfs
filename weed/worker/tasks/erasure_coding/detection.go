@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -851,24 +852,35 @@ func forgetOrphanSource(key orphanSourceKey) {
 // recurs starts its wait over.
 func pruneOrphanSourceSightings(activeTopology *topology.ActiveTopology) {
 	orphanSourceSightings.Lock()
-	defer orphanSourceSightings.Unlock()
+	sightings := make([]orphanSourceKey, 0, len(orphanSourceSightings.firstSeen))
 	for key := range orphanSourceSightings.firstSeen {
-		if !orphanSourceCoexists(activeTopology, key) {
-			delete(orphanSourceSightings.firstSeen, key)
-		}
+		sightings = append(sightings, key)
 	}
-}
+	orphanSourceSightings.Unlock()
+	if len(sightings) == 0 {
+		return
+	}
 
-func orphanSourceCoexists(activeTopology *topology.ActiveTopology, key orphanSourceKey) bool {
-	if countExistingEcShardsForVolume(activeTopology, key.volumeID, key.collection) < erasure_coding.TotalShardsCount {
-		return false
+	volumes := make(map[ec.EcVolumeKey]struct{}, len(sightings))
+	for _, key := range sightings {
+		volumes[ec.EcVolumeKey{VolumeId: key.volumeID, Collection: key.collection}] = struct{}{}
 	}
-	for _, replica := range findVolumeReplicaLocations(activeTopology, key.volumeID, key.collection) {
-		if replica.ServerID == key.server {
-			return true
+	shardCounts := ec.CountExistingEcShardsForVolumes(activeTopology.GetTopologyInfo(), volumes)
+	var ended []orphanSourceKey
+	for _, key := range sightings {
+		if shardCounts[ec.EcVolumeKey{VolumeId: key.volumeID, Collection: key.collection}] < erasure_coding.TotalShardsCount ||
+			!slices.ContainsFunc(findVolumeReplicaLocations(activeTopology, key.volumeID, key.collection), func(replica topology.VolumeReplica) bool {
+				return replica.ServerID == key.server
+			}) {
+			ended = append(ended, key)
 		}
 	}
-	return false
+
+	orphanSourceSightings.Lock()
+	defer orphanSourceSightings.Unlock()
+	for _, key := range ended {
+		delete(orphanSourceSightings.firstSeen, key)
+	}
 }
 
 // needlesMissingFromEc counts the live needles in the replica's .idx whose key

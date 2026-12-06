@@ -1463,22 +1463,38 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 // separates generations living on different disks; same-disk mixing is prevented
 // upstream by the pre-encode artifact wipe and the cross-run read guard.
 func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) int {
-	best := 0
-	for _, gen := range ecShardGenerations(topologyInfo, volumeID, collection) {
-		if c := gen.bits.Count(); c > best {
-			best = c
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	return CountExistingEcShardsForVolumes(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key]
+}
+
+// EcVolumeKey names an EC volume by id and collection.
+type EcVolumeKey struct {
+	VolumeId   uint32
+	Collection string
+}
+
+// CountExistingEcShardsForVolumes is CountExistingEcShardsForVolume for many
+// volumes in one topology walk.
+func CountExistingEcShardsForVolumes(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]int {
+	counts := make(map[EcVolumeKey]int, len(volumes))
+	for key, generations := range ecShardGenerations(topologyInfo, volumes) {
+		for _, gen := range generations {
+			if c := gen.bits.Count(); c > counts[key] {
+				counts[key] = c
+			}
 		}
 	}
-	return best
+	return counts
 }
 
 // LargestEcGenerationHolders returns the addresses of the nodes holding shards
 // of the generation CountExistingEcShardsForVolume counts, or nil when no
 // generation is strictly largest and so none can be named the EC volume.
 func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) []pb.ServerAddress {
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
 	var largest *ecShardGeneration
 	tied := false
-	for _, gen := range ecShardGenerations(topologyInfo, volumeID, collection) {
+	for _, gen := range ecShardGenerations(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key] {
 		switch {
 		case largest == nil || gen.bits.Count() > largest.bits.Count():
 			largest, tied = gen, false
@@ -1497,13 +1513,13 @@ type ecShardGeneration struct {
 	holders []pb.ServerAddress
 }
 
-// ecShardGenerations groups the (volumeID, collection) shards in the topology
+// ecShardGenerations groups the shards of the given volumes in the topology
 // by encode generation, recording each generation's shard bits and holders.
-func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) map[int64]*ecShardGeneration {
-	if topologyInfo == nil {
+func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]map[int64]*ecShardGeneration {
+	if topologyInfo == nil || len(volumes) == 0 {
 		return nil
 	}
-	perGeneration := make(map[int64]*ecShardGeneration)
+	found := make(map[EcVolumeKey]map[int64]*ecShardGeneration)
 	for _, dc := range topologyInfo.DataCenterInfos {
 		for _, rack := range dc.RackInfos {
 			for _, node := range rack.DataNodeInfos {
@@ -1515,8 +1531,14 @@ func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumeID uint32, c
 						if ecShardInfo == nil {
 							continue
 						}
-						if ecShardInfo.Id != volumeID || ecShardInfo.Collection != collection {
+						key := EcVolumeKey{VolumeId: ecShardInfo.Id, Collection: ecShardInfo.Collection}
+						if _, want := volumes[key]; !want {
 							continue
+						}
+						perGeneration := found[key]
+						if perGeneration == nil {
+							perGeneration = make(map[int64]*ecShardGeneration)
+							found[key] = perGeneration
 						}
 						gen := perGeneration[ecShardInfo.EncodeTsNs]
 						if gen == nil {
@@ -1533,7 +1555,7 @@ func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumeID uint32, c
 			}
 		}
 	}
-	return perGeneration
+	return found
 }
 
 // ParseVolumeIdsFlag parses a comma-separated -volumeIds flag value, dropping

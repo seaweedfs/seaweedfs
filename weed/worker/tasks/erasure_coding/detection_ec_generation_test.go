@@ -112,3 +112,30 @@ func TestLargestEcGenerationHolders(t *testing.T) {
 	require.Nil(t, ec.LargestEcGenerationHolders(tied.GetTopologyInfo(), vid, ""))
 	require.Nil(t, ec.LargestEcGenerationHolders(nil, vid, ""))
 }
+
+// One walk counts each requested volume as CountExistingEcShardsForVolume does,
+// keeping generations and collections apart and skipping unrequested volumes.
+func TestCountExistingEcShardsForVolumes(t *testing.T) {
+	shards := func(vid uint32, collection string, bits uint32, encodeTsNs int64) *master_pb.VolumeEcShardInformationMessage {
+		return &master_pb.VolumeEcShardInformationMessage{Id: vid, Collection: collection, EcIndexBits: bits, EncodeTsNs: encodeTsNs}
+	}
+	node := func(id string, infos ...*master_pb.VolumeEcShardInformationMessage) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {EcShardInfos: infos}}}
+	}
+	topologyInfo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		Id: "dc1",
+		RackInfos: []*master_pb.RackInfo{{Id: "rack1", DataNodeInfos: []*master_pb.DataNodeInfo{
+			node("10.0.0.1:8080", shards(1, "", ecBits(0, 1, 2, 3, 4, 5, 6), 7), shards(2, "", ecBits(0, 1, 2), 1)),
+			node("10.0.0.2:8080", shards(1, "", ecBits(7, 8, 9, 10, 11, 12, 13), 7), shards(2, "", ecBits(3, 4), 2), shards(2, "other", ecBits(5, 6, 7, 8), 1)),
+			node("10.0.0.3:8080", shards(3, "", ecBits(0, 1), 1)),
+		}}},
+	}}}
+	counts := ec.CountExistingEcShardsForVolumes(topologyInfo, map[ec.EcVolumeKey]struct{}{
+		{VolumeId: 1}: {},
+		{VolumeId: 2}: {},
+		{VolumeId: 4}: {},
+	})
+	require.Equal(t, map[ec.EcVolumeKey]int{{VolumeId: 1}: 14, {VolumeId: 2}: 3}, counts)
+	require.Equal(t, 14, ec.CountExistingEcShardsForVolume(topologyInfo, 1, ""))
+	require.Equal(t, 4, ec.CountExistingEcShardsForVolume(topologyInfo, 2, "other"))
+}

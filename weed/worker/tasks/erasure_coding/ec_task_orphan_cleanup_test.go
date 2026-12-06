@@ -333,12 +333,16 @@ func TestOrphanSourceSightingResetsWhenCoexistenceEnds(t *testing.T) {
 	metric := &types.VolumeHealthMetrics{VolumeID: volumeID}
 	key := orphanSourceKey{volumeID: volumeID, server: replicaAddr}
 	backdateOrphanSource(t, volumeID, "", replicaAddr)
+	goneKey := orphanSourceKey{volumeID: volumeID, server: "127.0.0.1:0.1"}
+	backdateOrphanSource(t, volumeID, "", goneKey.server)
 
 	pruneOrphanSourceSightings(fullTopology)
 	orphanSourceSightings.Lock()
 	_, kept := orphanSourceSightings.firstSeen[key]
+	_, goneKept := orphanSourceSightings.firstSeen[goneKey]
 	orphanSourceSightings.Unlock()
 	require.True(t, kept, "a sighting must survive while the coexistence lasts")
+	require.False(t, goneKept, "a sighting of a server no longer holding the replica must be forgotten")
 
 	pruneOrphanSourceSightings(buildSingleNodeTopology(t, replicaAddr, volumeID))
 	orphanSourceSightings.Lock()
