@@ -236,6 +236,9 @@ retains the earlier isolation guidance.
    `install`, not `mv`: with SELinux, a file moved from a home directory keeps its home label and systemd may refuse
    to run it.
 
+   blockvolume's volume locks are always in `/run/sw-block/locks` under the units. Only `sw-block mini`, a one-user
+   trial, keeps them under its own `--dir`; blockvolume refuses that override under systemd.
+
 Do **not** enable `sw-blockvolume.service`. It is the single-volume example for the `--topology` setup, which cannot
 serve a walstore-chunk volume. This manual runs each volume as the template unit `sw-blockvolume@<volume>.service`,
 which `sw-block volume start` creates (section 3). `sw-blockmaster.service` is enabled in section 2.
@@ -689,7 +692,80 @@ writing the v1.0 format until you finalize. Until then you can go back.
    **Going back** before the finalize: reinstall the v1.0.x binaries in reverse order (each holder, then
    blockmaster), restarting each the same way. The v1.1 CLI can stay.
 
-5. **Finalize** once every holder runs v1.1:
+5. **Finalize** once every holder runs v1.1.
+
+   **Hard rule: from the end of the upgrade until `sw-block cluster finalize-format` completes, no v1.0.x volume process
+   may run on any host, and none may start.**
+
+   Check it on **every host itself**. blockmaster's view cannot show it, so do not rely on it.
+
+   `blockvolume --version` prints the build's revision, not a release number:
+   `blockvolume revision=<commit> modified=<true|false|unknown>`. Compare every line with the line the v1.1.x binary
+   you installed on that host prints.
+
+   ```sh
+   # 0. The reference line: the v1.1.x blockvolume binary you installed on this host.
+   /usr/local/bin/blockvolume --version
+   # 1. Every RUNNING volume process: /proc/<pid>/exe runs the image that process is running,
+   #    even if an upgrade has since replaced the file on disk.
+   for pid in $(pgrep -x blockvolume); do printf '%s ' "$pid"; sudo /proc/"$pid"/exe --version; done
+   # 2. The binary each unit would start on a restart: every unit, loaded or not and under any name, that
+   #    mentions blockvolume. That covers a copy of the shipped unit (such as archive-volume.service), an
+   #    instance enabled by a link, and an instance-only override (such as
+   #    sw-blockvolume@v1.service.d/override.conf); an enabled but stopped unit is not loaded, so the unit
+   #    paths are searched as well as the loaded list. systemctl cat <unit> shows the unit with its drop-ins.
+   units=$( { for p in $(systemd-analyze unit-paths); do grep -RlE blockvolume "$p" 2>/dev/null; done |
+                sed -n 's#.*/\([^/]*\.service\)\(\.d/[^/]*\)\{0,1\}$#\1#p'
+              systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
+                while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
+            } | sort -u)
+   #    Every non-empty ExecStart, ExecStartPre, ExecStartPost and ExecReload value of every selected unit is
+   #    checked, including values a later drop-in overrides (systemd allows blanks around "="; an empty value
+   #    only resets that list). Only a binary
+   #    named exactly blockvolume is run, with --version. Anything else (a renamed binary, a wrapper such as env
+   #    or /bin/sh -c, a site script, no binary) is never run: its line says "NOT a blockvolume binary", which is
+   #    not the reference line, so the rule below stops on it until you have confirmed that unit by hand.
+   for u in $units; do
+     systemctl cat "$u" |
+       sed -n 's/^[[:blank:]]*Exec\(Start\|StartPre\|StartPost\|Reload\)[[:blank:]]*=[[:blank:]]*//p' |
+       while IFS= read -r v; do
+         [ -n "$v" ] || continue
+         b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
+         if [ "${b##*/}" = blockvolume ]; then
+           printf '%s %s ' "$u" "$b"; "$b" --version </dev/null
+         else
+           printf '%s %s NOT a blockvolume binary: confirm by hand\n' "$u" "${b:-<no-binary>}"
+         fi
+       done
+   done
+   ```
+
+   Every line of steps 1 and 2 must end with exactly the reference line (after the pid, or the unit and path), with
+   `modified=false`. A line with another
+   revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
+   shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
+   back while the finalize runs.
+
+   Steps 1 and 2 are helpers, not the rule. They find units by the text `blockvolume`, so a unit or script that
+   starts a renamed binary without naming it is not found. **Confirm that no other unit or script on this host
+   starts a v1.0.x volume binary** before the finalize.
+
+   **Also:** wait at least 30 seconds after the last start or restart of any volume process before running the
+   finalize. In that time a running process normally reports its read level, and the finalize refuses while the latest
+   report for a volume shows an older level, so the wait usually catches a process that was missed. A report can be
+   delayed without bound (see "What remains"), so the wait does not replace the hard rule.
+
+   **What remains (stated, not closed in v1.1.2):**
+   - The finalize judges each serving volume by the last heartbeat report blockmaster received for that volume.
+   - A report delayed in the network or inside blockmaster can arrive after a newer process's report and stand in for
+     it. No wait bounds that delay. The delayed report can come from a process that has since stopped, including an
+     old one.
+   - What keeps the finalize safe in that case is which process can still serve: with no v1.0.x process running or
+     able to start, every process that can serve a volume reads the v1.1 format, whatever report blockmaster received
+     last.
+   - v1.1.3 carries the process identity on every lease renewal and at the finalize, which removes this rule.
+
+   Then:
 
    ```sh
    sw-block cluster finalize-format --master 127.0.0.1:9180 --json
@@ -698,9 +774,20 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **Refused** (exit 2, `FORMAT_HOSTS_TOO_OLD`) while a holder still runs v1.0.x. That holder reports format
      level 0 and is named in `hosts` (for example `"reported":"volume v1 reads level 0"`). Upgrade it, or move its
      volume, and run the finalize again.
-   - **`listed`** names the hosts the master cannot confirm but that do not block the finalize: a held volume with no
-     report or a stale one, a host with no report, and an old process that holds no volume.
+   - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
+     serving process refuses the finalize and names its host and volume. A clean release or an ended lease does not
+     block. The finalize judges each volume by the last report blockmaster received (see "What remains"). A volume
+     moved to a new host is not served there until the new process starts, reports, and obtains a checked renewal
+     reply.
+   - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
+     placement with no report, a host with no work or report, a stale report at any level, or a fresh level-0 report
+     from a process that holds no volume.
+   - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
+     intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
+     ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
+     after recovery before retrying. A failure before replacement leaves level 0 and can be retried.
    - **Exit codes:** **0** finalized or already finalized; **2** typed precondition/argument refusal; **75** proven unsent remote failure; **3** unknown answer (read the current level before retrying); **5** authentication rejection; **78** local credential/configuration failure; **4** unproven integrity readout; **1** other definite failure or caller cancellation/deadline before send. An unknown answer does not prove the level unchanged.
+     After a persistence fault the recovered level may be 0 or 1.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 
@@ -869,6 +956,8 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
+| `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
+| `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
@@ -890,9 +979,22 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
-  request id until it answers. The answer settles what happened. This can take several minutes. Do not repeat an
+  request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Do not repeat an
   interrupted `snapshot-delete` by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot
   delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)).
+- **Snapshots with `--expires`:** re-running that relative duration computes a new absolute
+  `expiresAtNs`, so even the same request id can be refused as a changed fingerprint. For a replay, replace
+  `--expires` with `--expires-at-ns N`, using the original absolute value and all the other original parameters.
+  If it was not recorded, use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER --chunk-path CHUNK_PATH`
+  to read the named entry under `head.Snapshots`. Only when its `Meta.Operation.id` matches the original request id
+  may you take its `Meta.ExpiresNs` as that request's expiry. A successful original receipt/result, if already available,
+  also contains `expiresAtNs`. The `ops chunk snapshots` name list does not expose the expiry. If the matching published
+  entry/result is absent and the absolute value was not saved, do not invent one or repeat `--expires`: preserve the
+  request id and diagnostics for investigation. A missing list entry does not prove non-admission. For future commands
+  that may need replay, choose and record `--expires-at-ns` before the first attempt.
+- **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
+  inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
+  outcome; if neither outcome can be established, preserve diagnostics for investigation.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds

@@ -18,6 +18,7 @@ var ErrWorkspaceRevoked = errors.New("workspace lease: revocation ACK is recorde
 type leaseDerived struct {
 	bound         bool // an authority line exists for the volume
 	replica       string
+	incarnation   string // current line's process identity; renewal reads only leaseMu
 	epoch         uint64
 	ownerFromMove bool
 	issuedHost    string // NewHost of the issued move that minted the line; "" if none
@@ -48,6 +49,7 @@ func (p *Publisher) deriveLeaseLocked(volume string) leaseDerived {
 	d := leaseDerived{uncertain: p.workspaceUncertain[volume], storeless: p.store == nil, maxSkewNS: int64(p.workspaceSkew(nil))}
 	if _, line, ok := p.workspaceLineLocked(volume); ok {
 		d.bound, d.replica, d.epoch = true, line.info.ReplicaID, line.info.Epoch
+		d.incarnation = line.info.Incarnation
 		d.issuedHost, d.ownerFromMove = line.info.ServerID, line.info.OwnerFromMove
 	}
 	if s := p.workspace[volume]; s != nil {
@@ -241,9 +243,13 @@ func (p *Publisher) PublishedAuthorityLines() map[string]PublishedLine {
 // holder only once its restart floor (deadline restart + TTL, set at load)
 // plus the skew bound has passed, so no durable horizon is needed. A first grant and an
 // expired re-grant after the shared move barrier write synchronously.
-func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder string, epoch uint64) (WorkspaceLease, error) {
+func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder string, epoch uint64, proofs ...FormatReadProof) (WorkspaceLease, error) {
 	if err := ctx.Err(); err != nil {
 		return WorkspaceLease{}, err
+	}
+	var proof FormatReadProof
+	if len(proofs) > 0 {
+		proof = proofs[0]
 	}
 	p.beforeWorkspaceGrantLock("renewal")
 	p.leaseMu.Lock()
@@ -268,7 +274,7 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	}
 	if !lv.d.leasePresent {
 		unlock() // never re-enter p.mu while holding the leaf
-		return p.firstWorkspaceGrant(ctx, volume, holder, epoch)
+		return p.firstWorkspaceGrant(ctx, volume, holder, epoch, proof)
 	}
 	if lv.d.revoking { // tell the host to drain; never extend
 		l := lv.d.lease
@@ -278,13 +284,20 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 	}
 	if !now.Before(lv.deadline) || (p.formatLevel == 0 && now.UnixNano() >= lv.d.horizon) {
 		unlock()
-		return p.regrantWorkspaceLease(ctx, volume, holder, epoch)
+		return p.regrantWorkspaceLease(ctx, volume, holder, epoch, proof)
 	}
 	// Where the synchronous write used to refuse (persistWorkspaceLocked):
 	// a renewal never bypasses uncertainty (INV-AUTH-UNCERTAIN-001).
 	if lv.d.storeless || lv.d.uncertain {
 		unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace durable store unavailable or uncertain")
+	}
+	// A live deadline does not prove that the caller is the capable process
+	// checked by finalize: a replacement may already have reported level 0.
+	// Validate its current report under this leaf lock, without I/O or mu.
+	if err := p.formatReadProofError(proof, holder, epoch, lv.d.incarnation); err != nil {
+		unlock()
+		return WorkspaceLease{}, err
 	}
 	if p.formatLevel == 0 {
 		return p.renewV100Locked(volume, holder, epoch, lv, now) // releases leaseMu
@@ -314,7 +327,7 @@ func (p *Publisher) RenewWorkspaceLease(ctx context.Context, volume, holder stri
 // its holder's lease. A host whose first renewal fails does not fence: it has
 // no deadline yet and retries. The record's ExpiresAtNS is now+1.5*TTL, the
 // form v1.0.x reads; this process's deadline is now+TTL.
-func (p *Publisher) firstWorkspaceGrant(ctx context.Context, volume, holder string, epoch uint64) (WorkspaceLease, error) {
+func (p *Publisher) firstWorkspaceGrant(ctx context.Context, volume, holder string, epoch uint64, proof FormatReadProof) (WorkspaceLease, error) {
 	p.beforeWorkspaceGrantLock("first grant")
 	p.mu.Lock()
 	if p.deleteReserved[volume] {
@@ -325,6 +338,10 @@ func (p *Publisher) firstWorkspaceGrant(ctx context.Context, volume, holder stri
 	if !ok || line.info.ReplicaID != holder || line.info.Epoch != epoch {
 		p.mu.Unlock()
 		return WorkspaceLease{}, fmt.Errorf("workspace lease: stale authority")
+	}
+	if err := p.formatReadProofError(proof, holder, epoch, line.info.Incarnation); err != nil {
+		p.mu.Unlock()
+		return WorkspaceLease{}, err
 	}
 	s := cloneWorkspace(p.workspace[volume])
 	if s == nil {
@@ -356,7 +373,7 @@ func (p *Publisher) firstWorkspaceGrant(ctx context.Context, volume, holder stri
 // INV-WS-LEASE-REGRANT-001: serialize an expired re-grant with move issue,
 // reusing the forced-move barrier so the old process's validity is past.
 // The live renewal path releases leaseMu before entering this writer.
-func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder string, epoch uint64) (WorkspaceLease, error) {
+func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder string, epoch uint64, proof FormatReadProof) (WorkspaceLease, error) {
 	p.beforeWorkspaceGrantLock("regrant")
 	// INV-WS-RENEW-NONBLOCKING-001: a held writer refuses this attempt;
 	// a returning process can retry after that writer has settled.
@@ -375,6 +392,9 @@ func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder st
 	if !ok || line.info.ReplicaID != holder || line.info.Epoch != epoch || s == nil || s.Lease == nil ||
 		s.Lease.ReplicaID != holder || s.Lease.Epoch != epoch {
 		return WorkspaceLease{}, fmt.Errorf("workspace lease: stale authority")
+	}
+	if err := p.formatReadProofError(proof, holder, epoch, line.info.Incarnation); err != nil {
+		return WorkspaceLease{}, err
 	}
 	if s.Lease.Revoking || s.Ack != nil || (len(s.Moves) > 0 && !s.Moves[len(s.Moves)-1].Issued) {
 		return WorkspaceLease{}, fmt.Errorf("workspace lease: revocation or move pending")

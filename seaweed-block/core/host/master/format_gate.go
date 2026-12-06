@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -36,9 +38,10 @@ type readsLevels struct {
 }
 
 type procLevel struct {
-	level   uint32
-	process string
-	seen    time.Time
+	level    uint32
+	process  string
+	seen     time.Time
+	revision *atomic.Uint64
 }
 
 func newReadsLevels(window time.Duration) *readsLevels {
@@ -52,13 +55,26 @@ func (r *readsLevels) note(server, volume, process string, level uint32) {
 	if r.procs[server] == nil {
 		r.procs[server] = map[string]procLevel{}
 	}
-	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now()}
+	previous, known := r.procs[server][volume]
+	revision := previous.revision
+	if revision == nil {
+		revision = &atomic.Uint64{}
+	}
+	if !known || previous.level != level || previous.process != process {
+		revision.Add(1)
+	}
+	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now(), revision: revision}
 }
 
 // forget drops every entry of server (a retired host).
 func (r *readsLevels) forget(server string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, e := range r.procs[server] {
+		if e.revision != nil {
+			e.revision.Add(1)
+		}
+	}
 	delete(r.procs, server)
 }
 
@@ -69,6 +85,9 @@ func (r *readsLevels) liveLocked(server string, served map[string]bool) map[stri
 	cutoff := r.now().Add(-r.window)
 	for v, e := range r.procs[server] {
 		if e.seen.Before(cutoff) && !served[v] {
+			if e.revision != nil {
+				e.revision.Add(1)
+			}
 			delete(r.procs[server], v)
 		}
 	}
@@ -171,12 +190,21 @@ type formatLevelState struct{ v atomic.Uint32 }
 // finalizes the v1.1 format.
 func (h *Host) formatLevel() uint32 { return h.format.v.Load() }
 
+// Admission follows the target level during the in-flight finalize; replies
+// and persisted data still use the durable format level until it commits.
+func (h *Host) admissionFormatLevel() uint32 {
+	if h.formatFinalizing.Load() {
+		return 1
+	}
+	return h.formatLevel()
+}
+
 // formatEligible reports whether server may be GRANTED work (an authority
 // line published to it, and with it its lease) at the cluster's format
 // level: its own report says its binary reads that level; no report means
 // no grant (NoStrand holds at the grant). At level 0 every server is.
 func (h *Host) formatEligible(server string) bool {
-	level := h.formatLevel()
+	level := h.admissionFormatLevel()
 	if level == 0 {
 		return true
 	}
@@ -203,7 +231,7 @@ func (h *Host) grantStartupWindow() time.Duration {
 }
 
 // grantWaitEntry is a placed volume whose holder process on a server has
-// not reported (no grant before its report) and that has no line yet.
+// not reported (no serving grant before its report), even if a line was placed.
 type grantWaitEntry struct {
 	volume string
 	waited time.Duration
@@ -212,9 +240,10 @@ type grantWaitEntry struct {
 
 // grantWaits computes, once per status snapshot, the complete set of
 // (server, volume) grant waits at a level above 0: every placed slot without
-// an authority line whose own process on its server has not reported. The
+// a report from its own process on its server. A placed line is not a serving grant;
+// it waits on the line's owner only (a move leaves the placement). The
 // first-seen times are reconciled against that one set: an entry that left
-// it (granted, reported, unplaced, removed) is dropped, a new one starts
+// it (reported, moved, unplaced, removed) is dropped, a new one starts
 // now. The key is server and volume, so waits on different servers never
 // reset each other.
 func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
@@ -239,17 +268,23 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 	if h.formatLevel() > 0 {
 		window := h.grantStartupWindow()
 		for _, p := range placements {
-			if _, granted := h.Publisher().VolumeAuthorityLine(p.VolumeID); granted {
-				continue
+			var servers []string
+			if line, ok := h.Publisher().PublishedAuthorityLine(p.VolumeID); ok {
+				// A move does not rewrite the placement: a line waits on its owner.
+				servers = []string{h.workspaceLineOwner(line, p.VolumeID, line.ReplicaID, line.Epoch)}
+			} else {
+				for _, slot := range p.Slots {
+					servers = append(servers, slot.ServerID)
+				}
 			}
-			for _, slot := range p.Slots {
-				if slot.ServerID == "" {
+			for _, server := range servers {
+				if server == "" {
 					continue
 				}
-				if _, reported := h.reads.entry(slot.ServerID, p.VolumeID, h.servedBy(slot.ServerID)); reported {
+				if _, reported := h.reads.entry(server, p.VolumeID, h.servedBy(server)); reported {
 					continue
 				}
-				key := slot.ServerID + "\x00" + p.VolumeID
+				key := server + "\x00" + p.VolumeID
 				live[key] = true
 				first, seen := h.grantWait[key]
 				if !seen {
@@ -260,7 +295,7 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 				if waited < 0 { // a caller's now taken before another snapshot started this wait
 					waited = 0
 				}
-				out[slot.ServerID] = append(out[slot.ServerID], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
+				out[server] = append(out[server], grantWaitEntry{volume: p.VolumeID, waited: waited, late: waited > window})
 			}
 		}
 	}
@@ -279,9 +314,9 @@ func (h *Host) grantWaits(now time.Time) map[string][]grantWaitEntry {
 // (create, move, restore target, a failover candidate), or "" when it may:
 // only a KNOWN-old report refuses. An unknown server is placeable,
 // since with one process per volume and create-then-start a placement target
-// cannot have reported yet; the grant (formatTooOld) still needs its report.
+// cannot have reported yet; a serving deadline still needs its own report.
 func (h *Host) placementTooOld(server string) string {
-	level := h.formatLevel()
+	level := h.admissionFormatLevel()
 	if level == 0 {
 		return ""
 	}
@@ -302,26 +337,6 @@ func (h *Host) formatRefusal(prefix, server string) error {
 		return nil
 	}
 	return lifecycleclient.WithReason(status.New(codes.FailedPrecondition, prefix+why), lifecycleclient.ReasonBinaryTooOld).Err()
-}
-
-// grantTooOld names why the process that will serve volume on server may not
-// be granted its line, or "" when it may: the grant reads that process's own
-// report (the (server, volume) entry), never a sibling process's, since
-// with one process per volume a sibling's report says nothing about this
-// one's binary. No report means no grant; a lower one is binary_too_old.
-func (h *Host) grantTooOld(server, volume string) string {
-	level := h.formatLevel()
-	if level == 0 {
-		return ""
-	}
-	reads, ok := h.reads.entry(server, volume, h.servedBy(server))
-	if !ok {
-		return fmt.Sprintf("node %q has not reported the format read level of its process for volume %q; the cluster's format level is %d (no grant before that process's report)", server, volume, level)
-	}
-	if reads < level {
-		return fmt.Sprintf("node %q's process for volume %q reads format level %d; the cluster's format level is %d (binary_too_old)", server, volume, reads, level)
-	}
-	return ""
 }
 
 // formatTooOld names why server is not format-eligible, or "" when it is.
@@ -432,7 +447,7 @@ func (e errFormatHostsTooOld) Error() string {
 	for i, b := range e.hosts {
 		named[i] = fmt.Sprintf("%s (%s)", b.server, b.detail)
 	}
-	return fmt.Sprintf("format finalize refused: processes holding volumes report a level below 1: %s; upgrade each one, or move its volumes (sw-block ops workspace move)", strings.Join(named, ", "))
+	return fmt.Sprintf("format finalize refused: processes holding volumes have not reported reading level 1: %s; upgrade each named volume process to v1.1.x and let it report, or move/release its volumes, then retry", strings.Join(named, ", "))
 }
 
 // metadata keys each refused host, and each host not confirmed, for the
@@ -474,9 +489,10 @@ func (e errHostHoldsWork) metadata() map[string]string {
 }
 
 // FinalizeFormat raises the cluster's format level to 1 (FormatGate:
-// Finalize; FormatGateMaster: the one durable step). It is refused only while
-// a process that holds work reports a lower level (finalizeCheck); the hosts
-// it cannot confirm are answered, not blocking. Otherwise, in order: the
+// Finalize; FormatGateMaster: the one durable step). The existing known-old
+// work check remains; a possibly-serving current lease also needs its own
+// level-1 report. An admission intent closes level-0 grants during the store
+// write without holding either publisher grant lock. Otherwise, in order: the
 // attestation envelope is written durably (the level, and the fence against
 // v1.0.x masters, in one write); the publisher switches to level 1 under its
 // locks; then the answer. At level 1 it writes nothing (already).
@@ -484,22 +500,70 @@ func (h *Host) FinalizeFormat(level uint32) (already bool, unconfirmed []hostBel
 	if level != 1 {
 		return false, nil, fmt.Errorf("format finalize: level %d; the only level to finalize is 1", level)
 	}
+	// Match RetireHost's lock order. Wait for serialization without holding
+	// workspaceMu, so another finalize cannot block publications over this I/O.
+	// Release workspaceMu before the store
+	// write; the intent then makes every serving deadline use the level-1 gate.
 	h.finalizeMu.Lock()
 	defer h.finalizeMu.Unlock()
+	h.workspaceMu.Lock()
 	if h.formatLevel() >= 1 {
+		h.workspaceMu.Unlock()
 		return true, nil, nil
 	}
 	blocking, unconfirmed := h.finalizeCheck(1)
+	byServer := map[string][]string{}
+	for _, b := range h.Publisher().BeginFormatFinalize(h.finalizeReadProofs(), len(blocking) == 0) {
+		byServer[b.Server] = append(byServer[b.Server], b.Detail)
+	}
+	servers := make([]string, 0, len(byServer))
+	for server := range byServer {
+		servers = append(servers, server)
+	}
+	sort.Strings(servers)
+	for _, server := range servers {
+		merged := false
+		for i := range blocking {
+			if blocking[i].server == server {
+				blocking[i].detail += "; " + strings.Join(byServer[server], "; ")
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			blocking = append(blocking, hostBelow{server, strings.Join(byServer[server], "; ")})
+		}
+	}
+	sort.Slice(blocking, func(i, j int) bool { return blocking[i].server < blocking[j].server })
 	if len(blocking) > 0 {
+		h.workspaceMu.Unlock()
 		return false, unconfirmed, errFormatHostsTooOld{hosts: blocking, unconfirmed: unconfirmed}
 	}
+	h.formatFinalizing.Store(true)
+	h.workspaceMu.Unlock()
 	if _, err := h.attest.finalize(); err != nil {
+		var uncertain *attestationWriteUncertain
+		if errors.As(err, &uncertain) {
+			h.failUncertainFormatFinalize(err)
+		}
+		h.Publisher().CancelFormatFinalize()
+		h.formatFinalizing.Store(false)
 		return false, unconfirmed, fmt.Errorf("format finalize: %w", err)
 	}
 	h.Publisher().FinalizeFormatLevel()
 	h.format.v.Store(1)
+	h.formatFinalizing.Store(false)
 	h.log.Printf("blockmaster: cluster format level finalized at 1 (%d hosts unconfirmed, not blocking)", len(unconfirmed))
 	return false, unconfirmed, nil
+}
+
+// failUncertainFormatFinalize never reopens level-0 grants over a file whose
+// rename may already have raised the durable level. Arm exit before logging:
+// diagnostic delivery is best effort if the sink or its output lock is blocked.
+func (h *Host) failUncertainFormatFinalize(err error) {
+	time.AfterFunc(time.Second, func() { os.Exit(authority.ExitDurabilityUnknown) })
+	h.log.Printf("ERROR format finalize persistence failure store=%q error=%q; exiting so the supervisor restarts from durable state", h.attest.path, err)
+	os.Exit(authority.ExitDurabilityUnknown)
 }
 
 // RetireHost removes server from the node inventory, so it no longer counts
@@ -516,6 +580,8 @@ func (h *Host) RetireHost(server, confirm string) error {
 	}
 	h.finalizeMu.Lock()
 	defer h.finalizeMu.Unlock()
+	h.workspaceMu.Lock()
+	defer h.workspaceMu.Unlock()
 	if _, ok := h.lifecycle.Nodes.GetNode(server); !ok {
 		return fmt.Errorf("retire refused: host %q is not registered", server)
 	}
@@ -570,9 +636,8 @@ func (s *services) FormatLevel(ctx context.Context, _ *control.FormatLevelReques
 	return &control.FormatLevelResponse{FormatLevel: s.host.formatLevel()}, nil
 }
 
-// RetireHost is the RPC of Host.RetireHost. It holds the workspace lock, as
-// a placement does, so no placement onto the host lands between its check
-// and the removal.
+// RetireHost is the RPC of Host.RetireHost. The host method holds the workspace
+// lock across its check and removal, after acquiring finalize serialization.
 func (s *services) RetireHost(ctx context.Context, req *control.RetireHostRequest) (*control.RetireHostResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -582,8 +647,6 @@ func (s *services) RetireHost(ctx context.Context, req *control.RetireHostReques
 			return nil, workspaceError(err)
 		}
 	}
-	s.host.workspaceMu.Lock()
-	defer s.host.workspaceMu.Unlock()
 	err := s.host.RetireHost(req.GetServerId(), req.GetConfirm())
 	var holds errHostHoldsWork
 	var storage errRetireStorage
@@ -596,4 +659,34 @@ func (s *services) RetireHost(ctx context.Context, req *control.RetireHostReques
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	return &control.RetireHostResponse{ServerId: req.GetServerId()}, nil
+}
+
+// formatReadProof is captured before the publisher's grant locks. A concurrent
+// process/read-level change invalidates it through the atomic revision.
+func (h *Host) formatReadProof(volume, replica, server string, epoch uint64) authority.FormatReadProof {
+	h.reads.mu.Lock()
+	defer h.reads.mu.Unlock()
+	entry, ok := h.reads.procs[server][volume]
+	return authority.FormatReadProof{Server: server, Process: entry.process, Replica: replica, Epoch: epoch, Reads: entry.level, Reported: ok, Revision: entry.revision, Version: formatReportVersion(entry)}
+}
+
+func (h *Host) finalizeReadProofs() map[string]authority.FormatReadProof {
+	out := map[string]authority.FormatReadProof{}
+	// workspaceMu is held, so placement and line-owner changes cannot race this
+	// projection. Publisher validates the current line and lease under its locks.
+	h.reads.mu.Lock()
+	defer h.reads.mu.Unlock()
+	for volume, line := range h.Publisher().PublishedAuthorityLines() {
+		server := h.workspaceLineOwner(line, volume, line.ReplicaID, line.Epoch)
+		e, ok := h.reads.procs[server][volume]
+		out[volume] = authority.FormatReadProof{Server: server, Process: e.process, Replica: line.ReplicaID, Epoch: line.Epoch, Reads: e.level, Reported: ok, Revision: e.revision, Version: formatReportVersion(e)}
+	}
+	return out
+}
+
+func formatReportVersion(e procLevel) uint64 {
+	if e.revision == nil {
+		return 0
+	}
+	return e.revision.Load()
 }

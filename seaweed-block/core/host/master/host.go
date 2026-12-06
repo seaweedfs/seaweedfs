@@ -174,6 +174,7 @@ type Host struct {
 	grantWaitMu         sync.Mutex           // one status snapshot reads and reconciles the grant waits at a time
 	grantWait           map[string]time.Time // "server\x00volume" -> first seen waiting for its grant without its process's report (format_gate.go grantWaits)
 	format              formatLevelState     // the cluster's format level (format_gate.go)
+	formatFinalizing    atomic.Bool          // admission intent while durable format raise is in flight
 	finalizeMu          sync.Mutex           // serializes the format finalize and host retires (format_gate.go)
 	// testGrantWaitsRead, when a test sets it, runs after a status snapshot
 	// has read its placements, still holding grantWaitMu.
@@ -322,6 +323,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("master.New: Bootstrap: %w", err)
 	}
 	holder.set(boot.Publisher)
+	boot.Publisher.RequireFormatReadProofs()
 	// Bootstrap creates a fresh store directory: sample its file system only
 	// now, or a first start would compare against an unknown device forever.
 	// An unknown identity (stat error, unsupported platform) never matches.
