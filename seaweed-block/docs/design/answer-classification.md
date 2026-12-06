@@ -239,3 +239,25 @@ loading checks the identity leaf's dates; unused supplied chain alternatives
 do not block it. TLS still validates the chain it selects. A CA bundle with
 no currently valid certificate, or an expired local identity leaf, is a local
 configuration refusal (exit 78).
+
+## Unusable chunk conflict answers
+
+At the snapshot-admission and non-plain-detach `chunkPostUntil` boundary,
+an initial HTTP 409 does not establish non-admission. Its typed
+body can describe an existing operation, work already performed, or a refusal.
+If the body cannot be read or validated, the boundary records
+`PossiblyAdmitted` with the existing connection-failure policy:
+`outcome_unknown`, exit 3. A snapshot is recovered with its original request
+ID and unchanged parameters, including its original absolute expiry, or an
+already obtained handle. Non-plain detach supplies no ID or handle: keep the
+writer stopped and inspect the holder's HEAD/logs for a confirmed seal or
+abort; insufficient evidence requires investigation. The separate cut and
+plain-detach observer does not use this classification path. A supplied request ID is
+retained in the diagnostic and in any bounded same-request retry.
+Complete typed answers retain their code and retry flag.
+
+`TestChunkConflictStatusRowsHaveOutcomeClasses` inventories the direct and
+delegated 409 returns in `chunkErrorCode`. Each direct code expression needs
+an explicit outcome class; dynamic stored and catalog answers require their
+typed body. The negative control rejects an unclassified new 409 code. These
+classes never authorize a non-admission inference from status alone.
