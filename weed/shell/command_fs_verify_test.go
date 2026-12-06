@@ -201,11 +201,11 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-		verified, prunable := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("expected verification failure for missing needle")
 		}
-		if !prunable {
+		if len(missing) != 1 {
 			t.Error("needle missing on the only location must be prunable")
 		}
 	})
@@ -217,11 +217,11 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc, loc)
 
-		verified, prunable := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if !verified {
 			t.Error("needle present on one location should not fail verification")
 		}
-		if prunable {
+		if len(missing) != 0 {
 			t.Error("needle present somewhere must not be prunable")
 		}
 	})
@@ -235,9 +235,9 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		concurrency := 2
 		c.concurrency = &concurrency
 
-		verified, prunable := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
-		if verified || !prunable {
-			t.Errorf("concurrent verification = (%v, %v), want (false, true)", verified, prunable)
+		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		if verified || len(missing) != 1 {
+			t.Errorf("concurrent verification = (%v, %d missing), want (false, 1)", verified, len(missing))
 		}
 	})
 }
@@ -368,12 +368,12 @@ func TestFsVerifyManifestResolutionFailure(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-		verified, hasMissing := c.resolveAndVerify("/buckets/b/file",
+		verified, missing := c.resolveAndVerify("/buckets/b/file",
 			[]*filer_pb.FileChunk{manifestChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("entry with an unresolvable manifest must not count as verified")
 		}
-		if hasMissing {
+		if len(missing) != 0 {
 			t.Error("healthy raw manifest needle must not be classified as missing")
 		}
 	})
@@ -392,12 +392,12 @@ func TestFsVerifyManifestResolutionFailure(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-		verified, hasMissing := c.resolveAndVerify("/buckets/b/file",
+		verified, missing := c.resolveAndVerify("/buckets/b/file",
 			[]*filer_pb.FileChunk{manifestChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("entry with a missing manifest needle must not count as verified")
 		}
-		if !hasMissing {
+		if len(missing) != 1 {
 			t.Error("missing manifest needle must be classified as prunable")
 		}
 	})
@@ -418,9 +418,9 @@ func TestFsVerifyIgnoresChunksPastAManifestSpan(t *testing.T) {
 	commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
 	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-	verified, hasMissing := c.resolveAndVerify("/buckets/b/file",
+	verified, missing := c.resolveAndVerify("/buckets/b/file",
 		[]*filer_pb.FileChunk{shortened}, atomic.NewUint64(0), &sync.WaitGroup{})
-	if !verified || hasMissing {
-		t.Fatalf("verified=%v hasMissing=%v, want the needle past the span ignored", verified, hasMissing)
+	if !verified || len(missing) != 0 {
+		t.Fatalf("verified=%v missing=%d, want the needle past the span ignored", verified, len(missing))
 	}
 }
