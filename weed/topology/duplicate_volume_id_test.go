@@ -2,6 +2,7 @@ package topology
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -424,4 +426,425 @@ func TestFailedWritablePushRetriedOnNextReport(t *testing.T) {
 		// can pass before the retried push runs.
 		return !topo.isQuarantined(dn1, v1.Id) && isWritable(t, topo, v1) && writablePushes.Load() >= 2
 	}, 5*time.Second, time.Millisecond, "the next volume report must retry the release and its writable push")
+}
+
+type quarantinePush struct {
+	dn       NodeId
+	readOnly bool
+}
+
+type quarantinePushRecorder struct {
+	mu     sync.Mutex
+	pushes []quarantinePush
+}
+
+func (r *quarantinePushRecorder) push(dn *DataNode, _ needle.VolumeId, readOnly bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pushes = append(r.pushes, quarantinePush{dn.Id(), readOnly})
+	return nil
+}
+
+func (r *quarantinePushRecorder) to(dn *DataNode) []bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var marks []bool
+	for _, p := range r.pushes {
+		if p.dn == dn.Id() {
+			marks = append(marks, p.readOnly)
+		}
+	}
+	return marks
+}
+
+func TestQuarantineLeavesReadOnlyCopyUnpushed(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+
+	dn1 := NewDataNode("server1")
+	dn2 := NewDataNode("server2")
+	v1 := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, ReadOnly: true}
+	v2 := storage.VolumeInfo{Id: 7, Collection: "b", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+	dn1.UpdateVolumes([]storage.VolumeInfo{v1})
+	dn2.UpdateVolumes([]storage.VolumeInfo{v2})
+	topo.GetVolumeLayout(v1.Collection, v1.ReplicaPlacement, v1.Ttl, types.ToDiskType(v1.DiskType)).RegisterVolume(&v1, dn1, nil)
+	topo.GetVolumeLayout(v2.Collection, v2.ReplicaPlacement, v2.Ttl, types.ToDiskType(v2.DiskType)).RegisterVolume(&v2, dn2, nil)
+	topo.flagDuplicateVolumeId(v2, dn2)
+
+	// the mark still takes deletes, so pushing it onto a copy its server
+	// already holds read-only could only relax that copy
+	require.Empty(t, recorder.to(dn1), "a copy already read-only must not be pushed")
+	require.Equal(t, []bool{true}, recorder.to(dn2))
+
+	topo.UnRegisterVolumeLayout(v2, dn2)
+	require.False(t, topo.isQuarantined(dn1, v1.Id))
+	require.Empty(t, recorder.to(dn1), "the release must not open a copy the master never marked")
+	require.False(t, isWritable(t, topo, v1), "the survivor keeps its own read-only state")
+}
+
+func TestQuarantineReleaseFollowsWritableReportAfterMark(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+
+	dn1 := NewDataNode("server1")
+	dn2 := NewDataNode("server2")
+	v1 := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, ReadOnly: true, Version: needle.Version3}
+	v2 := storage.VolumeInfo{Id: 7, Collection: "b", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+	dn1.UpdateVolumes([]storage.VolumeInfo{v1})
+	dn2.UpdateVolumes([]storage.VolumeInfo{v2})
+	topo.GetVolumeLayout(v1.Collection, v1.ReplicaPlacement, v1.Ttl, types.ToDiskType(v1.DiskType)).RegisterVolume(&v1, dn1, nil)
+	topo.GetVolumeLayout(v2.Collection, v2.ReplicaPlacement, v2.Ttl, types.ToDiskType(v2.DiskType)).RegisterVolume(&v2, dn2, nil)
+	topo.flagDuplicateVolumeId(v2, dn2)
+
+	// whoever froze the copy reopens it while the conflict stands: the
+	// master marks it again, and the reopening is what a release restores
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", ReplicaPlacement: 0, Version: uint32(needle.Version3),
+	}}, dn1)
+	topo.duplicateFlagChecks.Wait()
+	require.Equal(t, []bool{true}, recorder.to(dn1))
+	require.False(t, isWritable(t, topo, v1), "the writable report must not lift the quarantine")
+
+	topo.UnRegisterVolumeLayout(v2, dn2)
+	require.False(t, topo.isQuarantined(dn1, v1.Id))
+	require.Equal(t, []bool{true, false}, recorder.to(dn1))
+	require.True(t, isWritable(t, topo, v1), "the release must restore the state the server last chose")
+}
+
+func TestQuarantineReleaseKeepsStricterMarkAfterMark(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+
+	dn1 := NewDataNode("server1")
+	dn2 := NewDataNode("server2")
+	v1 := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+	v2 := storage.VolumeInfo{Id: 7, Collection: "b", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL}
+	dn1.UpdateVolumes([]storage.VolumeInfo{v1})
+	dn2.UpdateVolumes([]storage.VolumeInfo{v2})
+	topo.GetVolumeLayout(v1.Collection, v1.ReplicaPlacement, v1.Ttl, types.ToDiskType(v1.DiskType)).RegisterVolume(&v1, dn1, nil)
+	topo.GetVolumeLayout(v2.Collection, v2.ReplicaPlacement, v2.Ttl, types.ToDiskType(v2.DiskType)).RegisterVolume(&v2, dn2, nil)
+	topo.flagDuplicateVolumeId(v2, dn2)
+	require.Equal(t, []bool{true}, recorder.to(dn1))
+
+	// the mark lands, then something freezes the copy so it refuses deletes
+	// too; that is no longer the master's mark, and a release must keep it
+	for _, canDelete := range []bool{true, false} {
+		topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+			Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true, ReadOnlyCanDelete: canDelete,
+		}}, dn1)
+	}
+	topo.duplicateFlagChecks.Wait()
+
+	topo.UnRegisterVolumeLayout(v2, dn2)
+	require.False(t, topo.isQuarantined(dn1, v1.Id))
+	require.Equal(t, []bool{true}, recorder.to(dn1), "the release must not reopen a copy frozen by someone else")
+	require.False(t, isWritable(t, topo, v1))
+}
+
+func mountEcShards(topo *Topology, dn *DataNode, vid uint32, shardIds ...erasure_coding.ShardId) {
+	msg := buildEcShardMessage(vid, "a", "", 0, shardIds)
+	topo.IncrementalSyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{msg}, nil, dn)
+}
+
+func deleteEcShards(topo *Topology, dn *DataNode, vid uint32, shardIds ...erasure_coding.ShardId) {
+	msg := buildEcShardMessage(vid, "a", "", 0, shardIds)
+	topo.IncrementalSyncDataNodeEcShards(nil, []*master_pb.VolumeEcShardInformationMessage{msg}, dn)
+}
+
+// requireOnlyMarked checks that marks were pushed and none of them opened
+// the copy; how many land depends on how many checks saw it.
+func requireOnlyMarked(t *testing.T, marks []bool) {
+	t.Helper()
+	require.NotEmpty(t, marks)
+	require.NotContains(t, marks, false)
+}
+
+// requireReleasedLast checks the copy was marked and then opened once, last.
+func requireReleasedLast(t *testing.T, marks []bool) {
+	t.Helper()
+	require.GreaterOrEqual(t, len(marks), 2)
+	requireOnlyMarked(t, marks[:len(marks)-1])
+	require.False(t, marks[len(marks)-1])
+}
+
+func reportVolume(topo *Topology, dn *DataNode, readOnly bool) {
+	topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: readOnly,
+	}}, dn)
+}
+
+func TestEcShardsQuarantineRegularCopy(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2, dn3 := NewDataNode("server1"), NewDataNode("server2"), NewDataNode("server3")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, isWritable(t, topo, v))
+
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6)
+	mountEcShards(topo, dn3, 7, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	require.False(t, isWritable(t, topo, v), "a regular copy must leave the writables once its id has EC shards")
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+	requireOnlyMarked(t, recorder.to(dn1))
+	require.Empty(t, recorder.to(dn2), "shard holders are not regular volumes")
+	require.Empty(t, recorder.to(dn3), "shard holders are not regular volumes")
+}
+
+func TestEcShardsKeepLateRegularCopyOutOfWritables(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	// a stale copy of the source comes back with its server, writable
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", Version: uint32(needle.Version3),
+	}}, dn1)
+	require.False(t, isWritable(t, topo, v), "the copy must be read-only from the moment it registers")
+
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, isWritable(t, topo, v))
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+	requireOnlyMarked(t, recorder.to(dn1))
+}
+
+func TestEcShardsQuarantineSurvivesVacuumReopen(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	marked := len(recorder.to(dn1))
+	requireOnlyMarked(t, recorder.to(dn1))
+
+	// the mark lands, then a compaction ends by marking the copy writable
+	reportVolume(topo, dn1, true)
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+
+	require.False(t, isWritable(t, topo, v), "a reopened copy must stay out of the writables while the shards exist")
+	require.Greater(t, len(recorder.to(dn1)), marked, "the reopened copy must be marked again")
+	requireOnlyMarked(t, recorder.to(dn1))
+
+	// a full heartbeat repeating the writable flag does not lift it either
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", Version: uint32(needle.Version3),
+	}}, dn1)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, isWritable(t, topo, v))
+}
+
+func TestEcShardsGoneReleasesDecodedVolume(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	mountEcShards(topo, dn1, 7, 0, 1, 2, 3, 4, 5, 6)
+	mountEcShards(topo, dn2, 7, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	// the decode collects the data shards on dn1, generates the volume there
+	// and mounts it, then deletes every shard
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, isWritable(t, topo, v), "the decoded volume stays read-only while shards remain")
+
+	deleteEcShards(topo, dn2, 7, 7, 8, 9, 10, 11, 12, 13)
+	require.False(t, isWritable(t, topo, v), "some shards still remain")
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+
+	deleteEcShards(topo, dn1, 7, 0, 1, 2, 3, 4, 5, 6)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.True(t, isWritable(t, topo, v), "the decoded volume must end writable")
+	requireReleasedLast(t, recorder.to(dn1))
+}
+
+func TestEcEncodeSourceStaysReadOnlyUntilDeleted(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2, dn3 := NewDataNode("server1"), NewDataNode("server2"), NewDataNode("server3")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+
+	// the encode freezes the source, mounts the shards, then deletes the source
+	reportVolume(topo, dn1, true)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6)
+	mountEcShards(topo, dn3, 7, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, isWritable(t, topo, v))
+	require.Empty(t, recorder.to(dn1), "a frozen source needs no mark, which would let it take deletes")
+
+	topo.SyncDataNodeRegistration(nil, dn1)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id), "the record goes with the source")
+	require.Empty(t, recorder.to(dn1))
+	_, found := topo.FindCollection("a")
+	require.False(t, found, "no regular copy is left to write to")
+	require.NotEmpty(t, topo.Lookup("a", v.Id), "lookups resolve to the shard holders")
+}
+
+func TestEcEncodeRollbackRestoresWritableSource(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	reportVolume(topo, dn1, true)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	// a failed encode tears the shards down and reopens the source; the
+	// reopening can reach the master first
+	reportVolume(topo, dn1, false)
+	require.False(t, isWritable(t, topo, v))
+	deleteEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	require.True(t, isWritable(t, topo, v), "a rolled back source must end writable")
+	requireReleasedLast(t, recorder.to(dn1))
+}
+
+func TestEcStaleShardsReleaseKeepsEncodeFreeze(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	// shards left by an earlier failed encode mark the writable source
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2)
+	topo.duplicateFlagChecks.Wait()
+	requireOnlyMarked(t, recorder.to(dn1))
+
+	// the next encode tears them down and freezes the source, and the master
+	// can learn of the freeze first
+	topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true,
+	}}, dn1)
+	deleteEcShards(topo, dn2, 7, 0, 1, 2)
+	topo.duplicateFlagChecks.Wait()
+
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.False(t, isWritable(t, topo, v), "the release must not reopen a source an encode froze")
+	requireOnlyMarked(t, recorder.to(dn1))
+}
+
+func TestQuarantineSurvivesServerMarkingItWritable(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+
+	// a vacuum's commit ends with the server telling the master the copy is
+	// writable again, ahead of its next heartbeat
+	vl := topo.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType))
+	topo.SetVolumeWritable(vl, dn1, v.Id)
+	require.False(t, isWritable(t, topo, v), "the server's word must not lift the quarantine")
+
+	// without a quarantine the same call reopens the copy
+	deleteEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	reportVolume(topo, dn1, true)
+	topo.SetVolumeWritable(vl, dn1, v.Id)
+	require.True(t, isWritable(t, topo, v))
+}
+
+func TestEcShardsQuarantineSurvivesReleaseBeforeRegistration(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	var released atomic.Bool
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		// a release pass for the id, finishing some other check, runs while
+		// the first mark is in flight
+		if readOnly && released.CompareAndSwap(false, true) {
+			topo.releaseResolvedQuarantine(vid)
+		}
+		return recorder.push(dn, vid, readOnly)
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+
+	require.True(t, released.Load())
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+	require.False(t, isWritable(t, topo, v), "the copy must stay quarantined")
+	requireOnlyMarked(t, recorder.to(dn1))
+}
+
+func TestEcShardsQuarantineSurvivesHolderDisconnect(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+
+	// the only shard holder drops out; its shards are still on its disks
+	topo.UnRegisterDataNode(dn2)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, topo.isQuarantined(dn1, v.Id), "a disconnect must not release the quarantine")
+	require.False(t, isWritable(t, topo, v))
+	requireOnlyMarked(t, recorder.to(dn1))
+
+	back := NewDataNode("server2")
+	mountEcShards(topo, back, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, isWritable(t, topo, v))
+
+	// only shards reported deleted end the conflict
+	deleteEcShards(topo, back, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.True(t, isWritable(t, topo, v))
+	requireReleasedLast(t, recorder.to(dn1))
 }

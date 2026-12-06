@@ -139,8 +139,9 @@ type Topology struct {
 	growthFreezeApplyLock sync.Mutex
 
 	// quarantinedVolumeIds are (node, vid) pairs force-read-only because the
-	// vid collided across layouts. Kept separate from the reported flag so
-	// later heartbeats from the same server cannot quietly undo it.
+	// vid collided across layouts or with EC shards of the same id. Kept
+	// separate from the reported flag so later heartbeats from the same
+	// server cannot quietly undo it.
 	quarantinedVolumeIds sync.Map
 	// quarantineLock serializes each quarantine record update with the layout
 	// mark it justifies: a release pass and a heartbeat read-only flag update
@@ -316,19 +317,25 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 		return vi
 	}
 	state := v.(quarantinedVolumeState)
-	if !state.enforced {
+	// Once the mark lands a report that reads like it, read-only but taking
+	// deletes, may be the mark itself. Any other report is the server's own:
+	// writable after a restart, volume.mark or a vacuum reopening the copy,
+	// or frozen harder by a mark that refuses deletes too.
+	if !state.enforced || !vi.ReadOnly || !vi.ReadOnlyCanDelete {
 		state.reported = vi.ReadOnly
 	}
-	if t.QuarantineVolumeFn == nil || (state.enforced && vi.ReadOnly) {
+	// A copy its server already holds read-only takes no writes, and the
+	// mark, which still takes deletes, would relax a stricter one.
+	if t.QuarantineVolumeFn == nil || vi.ReadOnly {
 		t.quarantinedVolumeIds.Store(q, state)
 		t.quarantineLock.Unlock()
 		return vi
 	}
 	t.quarantineLock.Unlock()
 
-	// The mark never landed on the server, or the server lost it (restart,
-	// manual unquarantine); push it while the conflict stands. The call is
-	// remote, so it runs outside the lock.
+	// The server holds the copy writable: the mark never landed, or the
+	// server lost it (restart, manual unquarantine); push it while the
+	// conflict stands. The call is remote, so it runs outside the lock.
 	pushed, err := t.pushQuarantine(dn, vi.Id, true)
 	if pushed && err == nil {
 		state.enforced = true
@@ -337,21 +344,33 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	cur, still := t.quarantinedVolumeIds.Load(q)
 	if still {
 		latest := cur.(quarantinedVolumeState)
-		if !latest.enforced {
-			latest.reported = state.reported
-		}
+		latest.reported = false
 		latest.enforced = latest.enforced || state.enforced
 		t.quarantinedVolumeIds.Store(q, latest)
 		t.quarantineLock.Unlock()
 		return vi
 	}
 	t.quarantineLock.Unlock()
-	if state.enforced && !state.reported {
+	if state.enforced {
 		// The conflict resolved while the push was in flight; leave the
 		// server consistent with the released layout.
 		t.releaseQuarantineWritable(dn, vi.Id)
 	}
 	return vi
+}
+
+// SetVolumeWritable applies a volume server's own word that its copy of vid
+// takes writes again, as a vacuum sends after its commit. A quarantined copy
+// keeps its layout mark; the heartbeat that repeats the flag marks the server
+// again.
+func (t *Topology) SetVolumeWritable(vl *VolumeLayout, dn *DataNode, vid needle.VolumeId) {
+	t.quarantineLock.Lock()
+	defer t.quarantineLock.Unlock()
+	if t.isQuarantined(dn, vid) {
+		dn.SetVolumeReadOnly(vid, false)
+		return
+	}
+	vl.SetVolumeWritable(dn, vid)
 }
 
 func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, pulse int, replicationAsMin bool) *Topology {
@@ -1054,15 +1073,7 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	diskType := types.ToDiskType(v.DiskType)
 	for {
 		vl := t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)
-		// RegisterVolume reads the quarantine record and marks under
-		// accessLock; holding quarantineLock keeps that pair serialized with
-		// releaseResolvedQuarantine's clear-and-delete.
-		t.quarantineLock.Lock()
-		registered := vl.RegisterVolume(&v, dn, func(n *DataNode) bool {
-			return t.isQuarantined(n, v.Id)
-		})
-		t.quarantineLock.Unlock()
-		if registered {
+		if t.registerVolume(vl, &v, dn) {
 			// RegisterVolume rebuilds only the read-only flags, so a
 			// location list recreated flagless would pass the writable
 			// check before the next heartbeat re-measures the volume.
@@ -1079,6 +1090,32 @@ func (t *Topology) RegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	}
 }
 
+// registerVolume records dn's copy of v in vl with the quarantine marks folded
+// in. A copy registering beside EC shards of its id is quarantined in the
+// same step, so it never reaches the writable list and no release pass can
+// see its record before the copy is in a layout.
+func (t *Topology) registerVolume(vl *VolumeLayout, v *storage.VolumeInfo, dn *DataNode) bool {
+	ecCollection, conflict := "", false
+	// RegisterVolume reads the quarantine record and marks under accessLock;
+	// holding quarantineLock keeps that pair serialized with
+	// releaseResolvedQuarantine's clear-and-delete.
+	t.quarantineLock.Lock()
+	if !t.isQuarantined(dn, v.Id) {
+		if collection, held := t.ecShardsHeld(v.Id); held {
+			t.quarantinedVolumeIds.Store(quarantinedVolume{dn.Id(), v.Id}, quarantinedVolumeState{reported: v.ReadOnly})
+			ecCollection, conflict = collection, true
+		}
+	}
+	registered := vl.RegisterVolume(v, dn, func(n *DataNode) bool {
+		return t.isQuarantined(n, v.Id)
+	})
+	t.quarantineLock.Unlock()
+	if conflict {
+		logEcShardConflict(*v, dn, ecCollection)
+	}
+	return registered
+}
+
 func (t *Topology) flagDuplicateVolumeIdAsync(v storage.VolumeInfo, dn *DataNode) {
 	t.duplicateFlagChecks.Add(1)
 	go func() {
@@ -1087,12 +1124,26 @@ func (t *Topology) flagDuplicateVolumeIdAsync(v storage.VolumeInfo, dn *DataNode
 	}()
 }
 
+// flagRegularCopiesAsync runs the duplicate check for every regular copy of
+// vid, for a conflicting holder that registers outside the volume layouts.
+func (t *Topology) flagRegularCopiesAsync(vid needle.VolumeId) {
+	for _, item := range t.collectionMap.Items() {
+		for _, vl := range item.(*Collection).GetAllVolumeLayouts() {
+			for _, n := range vl.Lookup(vid) {
+				if vi, err := n.GetVolumesById(vid); err == nil {
+					t.flagDuplicateVolumeIdAsync(vi, n)
+				}
+			}
+		}
+	}
+}
+
 // flagDuplicateVolumeId reports and quarantines v.Id when another data node
-// already serves it under a different layout key. It runs after registration
-// so a legitimate same-node move (disk type or collection change) settles
-// first and does not trip it. Every copy across the conflicting layouts is
-// quarantined: either could be the impostor, and arrival order must not
-// decide which copy stays writable.
+// already serves it under a different layout key or as EC shards. It runs
+// after registration so a legitimate same-node move (disk type or collection
+// change) settles first and does not trip it. Every regular copy across the
+// conflicting layouts is quarantined: either could be the impostor, and
+// arrival order must not decide which copy stays writable.
 func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	// Every pass ends with a release: a conflict could resolve between the
 	// scan below and the marks, and a check finding no hits is also the retry
@@ -1110,12 +1161,15 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	if own == nil || !own.HasDataNode(v.Id, dn) {
 		return
 	}
-	stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
-	var otherKeys []string
-	for _, h := range hits {
-		otherKeys = append(otherKeys, h.layoutKey())
+	ecOnly := len(hits) == 1 && hits[0].vl == nil
+	if !ecOnly {
+		stats.MasterDuplicateVolumeIds.WithLabelValues(v.Collection, v.Id.String()).Inc()
+		var otherKeys []string
+		for _, h := range hits {
+			otherKeys = append(otherKeys, h.layoutKey())
+		}
+		glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), strings.Join(otherKeys, ", "))
 	}
-	glog.Errorf("duplicate volume id %d: %s reports it under %s but other data nodes also serve it under %s; marking all copies read-only", v.Id, dn.Id(), volumeLayoutKey(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType)), strings.Join(otherKeys, ", "))
 	quarantine := func(n *DataNode, vl *VolumeLayout) {
 		q := quarantinedVolume{n.Id(), v.Id}
 		reported := false
@@ -1123,12 +1177,17 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			reported = vi.ReadOnly
 		}
 		t.quarantineLock.Lock()
-		t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
+		_, loaded := t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
 		if vl != nil {
 			vl.SetVolumeQuarantined(n, v.Id)
 		}
 		t.quarantineLock.Unlock()
-		if t.QuarantineVolumeFn == nil {
+		// every shard registration rechecks; report the record's creation only
+		if ecOnly && !loaded {
+			logEcShardConflict(v, n, hits[0].collection)
+		}
+		if t.QuarantineVolumeFn == nil || reported {
+			// enforceQuarantine pushes once the server reports it writable
 			return
 		}
 		pushed, err := t.pushQuarantine(n, v.Id, true)
@@ -1157,6 +1216,17 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			quarantine(n, h.vl)
 		}
 	}
+}
+
+// logEcShardConflict reports a regular copy newly quarantined beside EC shards
+// of its id. Only a writable copy could have taken writes the shards lack; a
+// read-only one is what an encode holds until it deletes its source.
+func logEcShardConflict(v storage.VolumeInfo, dn *DataNode, ecCollection string) {
+	if v.ReadOnly {
+		glog.V(1).Infof("volume id %d: %s holds a read-only regular copy in collection %q beside EC shards in collection %q; keeping it read-only", v.Id, dn.Id(), v.Collection, ecCollection)
+		return
+	}
+	glog.Warningf("volume id %d: %s reports a writable regular copy in collection %q beside EC shards in collection %q; marking it read-only", v.Id, dn.Id(), v.Collection, ecCollection)
 }
 
 // releaseResolvedQuarantine lifts read-only marks once the conflicting copy
@@ -1244,7 +1314,8 @@ func (t *Topology) findQuarantinedVolume(dnId NodeId, vid needle.VolumeId) (*Dat
 }
 
 // duplicateHit is one layout that holds v.Id on data nodes other than the
-// reporter's.
+// reporter's, or, with no layout, the EC shards of v.Id. Shard holders are
+// not regular volumes, so that hit names no nodes to mark.
 type duplicateHit struct {
 	collection string
 	vl         *VolumeLayout
@@ -1252,6 +1323,9 @@ type duplicateHit struct {
 }
 
 func (h duplicateHit) layoutKey() string {
+	if h.vl == nil {
+		return fmt.Sprintf("ec shards collection=%q", h.collection)
+	}
 	return volumeLayoutKey(h.collection, h.vl.rp, h.vl.ttl, h.vl.diskType)
 }
 
@@ -1265,7 +1339,9 @@ func ttlEqual(a, b *needle.TTL) bool {
 
 // findDuplicateVolumeLayouts reports every layout that already holds v.Id on
 // data nodes other than dn. Volume ids are global, so the same id held by two
-// nodes under two layouts means the allocator reused an id.
+// nodes under two layouts means the allocator reused an id. EC shards of v.Id
+// conflict too: a read resolves to whichever holder the lookup prefers, and
+// the shards never see what the regular copy took.
 func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode) []duplicateHit {
 	if v.ReplicaPlacement == nil {
 		return nil
@@ -1292,6 +1368,9 @@ func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode
 				hits = append(hits, duplicateHit{collection: c.Name, vl: vl, nodes: others})
 			}
 		}
+	}
+	if collection, held := t.ecShardsHeld(v.Id); held {
+		hits = append(hits, duplicateHit{collection: collection})
 	}
 	return hits
 }
@@ -1552,12 +1631,7 @@ func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformati
 		// LookupVolume returns "volume id not found".
 		if !vl.HasDataNode(v.Id, dn) {
 			for {
-				t.quarantineLock.Lock()
-				registered := vl.RegisterVolume(&v, dn, func(n *DataNode) bool {
-					return t.isQuarantined(n, v.Id)
-				})
-				t.quarantineLock.Unlock()
-				if registered {
+				if t.registerVolume(vl, &v, dn) {
 					break
 				}
 				// Dropped with its collection; the next lookup creates a fresh
@@ -1666,12 +1740,7 @@ func (t *Topology) ApplyVolumeChanges(changed []*master_pb.VolumeInformationMess
 		// concerned: they were told it went when the node dropped out.
 		becameServable := !vl.HasDataNode(vi.Id, dn)
 		for becameServable {
-			t.quarantineLock.Lock()
-			registered := vl.RegisterVolume(&vi, dn, func(n *DataNode) bool {
-				return t.isQuarantined(n, vi.Id)
-			})
-			t.quarantineLock.Unlock()
-			if registered {
+			if t.registerVolume(vl, &vi, dn) {
 				break
 			}
 			// Dropped with its collection; the next lookup creates a fresh one.
