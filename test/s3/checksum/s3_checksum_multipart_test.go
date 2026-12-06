@@ -259,3 +259,55 @@ func TestMultipartUploadReturnsObjectChecksum(t *testing.T) {
 		})
 	}
 }
+
+// As on S3, a multipart upload without a checksum gets a full-object CRC64NVME:
+// each part gets one, returned only for parts that sent one, and completion
+// combines them.
+func TestMultipartUploadWithoutChecksumGetsFullObjectCRC64NVME(t *testing.T) {
+	client := s3.New(getS3Client(t).Options(), func(o *s3.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+	})
+	bucket := uniqueBucket()
+	createBucket(t, client, bucket)
+	defer cleanupBucket(t, client, bucket)
+
+	key := "multipart-nosum"
+	parts := [][]byte{bytes.Repeat([]byte("a"), 5*1024*1024), []byte("tail")}
+	create, err := client.CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	require.NoError(t, err)
+
+	var completed []types.CompletedPart
+	for i, data := range parts {
+		part, err := client.UploadPart(context.Background(), &s3.UploadPartInput{
+			Bucket:     aws.String(bucket),
+			Key:        aws.String(key),
+			UploadId:   create.UploadId,
+			PartNumber: aws.Int32(int32(i + 1)),
+			Body:       bytes.NewReader(data),
+		})
+		require.NoError(t, err)
+		require.Nil(t, part.ChecksumCRC64NVME)
+		completed = append(completed, types.CompletedPart{ETag: part.ETag, PartNumber: aws.Int32(int32(i + 1))})
+	}
+	complete, err := client.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(bucket),
+		Key:             aws.String(key),
+		UploadId:        create.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: completed},
+	})
+	require.NoError(t, err)
+	want := crc64nvmeBase64(bytes.Join(parts, nil))
+	require.Equal(t, want, aws.ToString(complete.ChecksumCRC64NVME))
+
+	head, err := client.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket:       aws.String(bucket),
+		Key:          aws.String(key),
+		ChecksumMode: types.ChecksumModeEnabled,
+	})
+	require.NoError(t, err)
+	require.Equal(t, want, aws.ToString(head.ChecksumCRC64NVME))
+	require.Equal(t, types.ChecksumTypeFullObject, head.ChecksumType)
+}
