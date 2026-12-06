@@ -87,9 +87,11 @@ agents that stop, resume and move between hosts; and Kubernetes block volumes th
 
 What each mode needs:
 - **Checkpointed:** `blockmaster` (with `--workspace-rpc`), one `blockvolume` per volume, and SeaweedFS.
-  `blockmaster` contacts the filer only in this mode, and does not start until the filer answers.
-- **Replicated:** `blockmaster` and one `blockvolume` per replica, each on its own host. SeaweedFS is not used:
-  `blockmaster` runs without `--workspace-rpc` and opens no filer connection.
+  `blockmaster` contacts the filer only in this mode: at start it waits about 60 s for the filer to answer, then exits
+  with an error.
+- **Replicated:** `blockmaster` and one `blockvolume` per replica, each on its own host. These volumes do not use
+  SeaweedFS: in a cluster of replicated volumes only, `blockmaster` runs without `--workspace-rpc` and opens no filer
+  connection.
 
 In a standalone setup the guest runs on the holder's host: remote guests are not supported in v1.1.x. The Kubernetes
 CSI driver (alpha) attaches a volume to a pod on another node.
