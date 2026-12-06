@@ -23,7 +23,7 @@ func TestReviewCompleteBodyKeepsStatusAndAdmission(t *testing.T) {
 		{"malformed-forbidden", 403, "{", 5, "not_authorized"},
 		{"malformed-arguments", 400, "{", 2, "bad_request"},
 		{"malformed-missing", 404, "{", 1, "not_found"},
-		{"malformed-conflict", 409, "{", 3, "outcome_unknown"},
+		{"malformed-conflict", 409, "{", 75, "not_admitted"},
 		{"malformed-rate-limit", 429, "{", 3, "outcome_unknown"},
 		{"malformed-server", 500, "{", 3, "outcome_unknown"},
 		{"malformed-gateway", 502, "{", 3, "outcome_unknown"},

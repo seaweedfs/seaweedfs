@@ -239,3 +239,15 @@ loading checks the identity leaf's dates; unused supplied chain alternatives
 do not block it. TLS still validates the chain it selects. A CA bundle with
 no currently valid certificate, or an expired local identity leaf, is a local
 configuration refusal (exit 78).
+
+## Unusable chunk conflict refusals
+
+The initial chunk POST boundary records `ChunkConflictRefusal` when a409
+refusal body cannot be read or relayed. The route proves non-admission; the
+lost body only removes its code and retry flag. The Chunk-only registry row
+therefore returns `not_admitted`, retryable, `Resend`, with canonical
+`retryable_refusal` exit 75 and the cure "nothing applied; retry the same
+operation". It is not an unknown outcome or lease-barrier recovery. Other
+contracts cannot use this route-specific fact. Complete typed 409 replies
+and observation failures of already admitted operations retain their own
+policies.

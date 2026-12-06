@@ -165,3 +165,15 @@ func TestCutBusyHasItsOwnLegacyExitClass(t *testing.T) {
 		}
 	}
 }
+
+func TestUnreadableChunkConflictIsDefiniteRetryableRefusal(t *testing.T) {
+	for _, phase := range []answer.Phase{answer.Unsent, answer.PossiblyAdmitted} {
+		p, err := answer.Lookup(phase, answer.ForContract(answer.Chunk, answer.ChunkConflictRefusal))
+		if err != nil || p.Code != "not_admitted" || !p.Retryable || p.Retry != answer.Resend || p.Exit != 75 {
+			t.Fatalf("phase=%s policy=%+v err=%v", phase, p, err)
+		}
+		if _, err := answer.Lookup(phase, answer.ForContract(answer.Workspace, answer.ChunkConflictRefusal)); err == nil {
+			t.Fatal("chunk-route refusal proof leaked to another contract")
+		}
+	}
+}
