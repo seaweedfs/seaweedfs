@@ -121,10 +121,15 @@ systemd and root access.
 filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`, including the authority
 store and any lifecycle store. A different directory on the same filesystem is not enough.
 
-v1.1.2 stops the startup's ancestor sync at the state filesystem's boundary, so a dedicated state filesystem
-isolates the startup syncs; run `sync` after creating and mounting it. This commits the installer's mount-point
-entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
+In v1.1.2, with the state directory on its own filesystem, blockmaster's start no longer syncs any directory on the shared filesystem.
+Run `sync` after creating and mounting it. This commits the installer's mount-point entry on its parent
+filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
 [directory recovery](design/lifecycle-directory-sync.md).
+
+Under one buffered-write load, three starts per case measured shared-filesystem warm/cold medians of
+31.3/122.9 seconds, versus 1.6/2.5 seconds on a dedicated state filesystem; the dedicated warm maximum was
+13.2 seconds. The warm startup directory-fsync count fell from 30 to 15, with shared root-filesystem directory
+fsyncs falling from 30 to 0. These are measurements under that load, not a start-time promise.
 
 **Do not mount an empty filesystem over existing blockmaster state.** It hides the existing stores
 beneath the mount, and starting blockmaster there can create a separate state history. For a new install,
