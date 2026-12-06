@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"regexp"
@@ -743,14 +745,17 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 // ecxIndexesPast reports whether the .ecx the mount would open for
 // (collection, vid) -- the data dir's when non-empty, else the idx dir's --
 // indexes a live needle ending past size. A missing or unreadable file
-// reports false: a doubt keeps the shards.
+// reports false: a doubt keeps the shards. A torn tail is what an
+// interrupted write leaves, so the whole entries before it still count.
 func (l *DiskLocation) ecxIndexesPast(collection string, vid needle.VolumeId, version needle.Version, size int64) bool {
 	ecxBase := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
 	if fi, err := os.Stat(ecxBase + ".ecx"); (err != nil || fi.Size() == 0) && l.IdxDirectory != l.Directory {
 		ecxBase = erasure_coding.EcShardFileName(collection, l.IdxDirectory, int(vid))
 	}
-	// A torn tail still reports the whole entries before it.
-	extent, _ := erasure_coding.EcxNeedleExtent(ecxBase, version)
+	extent, err := erasure_coding.EcxNeedleExtent(ecxBase, version)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
 	return extent > size
 }
 

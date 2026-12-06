@@ -405,3 +405,32 @@ func TestValidateEcVolume_SizesTheEcxWithTheEncodeVersion(t *testing.T) {
 		t.Fatal("the .ecx was sized with the foreign .dat's needle version, not the encode's")
 	}
 }
+
+// An interrupted write leaves a torn .ecx tail; the whole entries before it
+// still show the re-encode's .ecx indexing past the stale recorded size.
+func TestValidateEcVolume_TornEcxTailStillReclaimsReEncode(t *testing.T) {
+	l := newTestDiskLocation(t.TempDir())
+	const vid = 82
+	base := erasure_coding.EcShardFileName("", l.Directory, vid)
+
+	oldSourceSize := int64(20 * 1024 * 1024)
+	datSize := int64(60 * 1024 * 1024)
+	writeSizedDat(t, base+".dat", datSize)
+	writeEcVif(t, base, oldSourceSize)
+	writeEcxEndingAt(t, base, datSize)
+	f, err := os.OpenFile(base+".ecx", os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for i := 0; i < erasure_coding.TotalShardsCount; i++ {
+		writeSizedFile(t, base+erasure_coding.ToExt(i), calculateExpectedShardSize(oldSourceSize, erasure_coding.DataShardsCount))
+	}
+
+	if l.validateEcVolume("", vid) {
+		t.Fatal("a torn .ecx tail hid the entries past the stale recorded size")
+	}
+}
