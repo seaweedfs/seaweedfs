@@ -801,19 +801,19 @@ func (i *InodeToPath) removePathFromInode2Path(inode uint64, path util.FullPath)
 
 // MovePath moves the inode at sourcePath to targetPath, reporting it and the
 // inode it displaced there. fileInode, when not zero, is the inode number the
-// moved file's creator stored, as a rename event reports it. A source that
-// maps to another inode while the table knows fileInode holds another file,
-// one the rename did not move, and stays: a delayed event about an earlier
-// file of the name finds a later one there when a writer recreates the name,
-// as one renaming tmp files into place does every few seconds.
+// moved file's creator stored, as this mount's own rename event reports it. A
+// source that maps to another inode holds another file, one the rename did not
+// move, and stays: a delayed event about an earlier file of the name finds a
+// later one there when a writer recreates the name, as one renaming tmp files
+// into place does every few seconds. The table need not know fileInode any
+// more: the kernel forgets the earlier file once the next rename displaces it,
+// and the events a mount replays after a takeover come that late.
 func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode uint64) (sourceInode, targetInode uint64) {
 	i.Lock()
 	defer i.Unlock()
 	sourceInode, sourceFound := i.path2inode[sourcePath]
 	if sourceFound && fileInode != 0 && sourceInode != fileInode {
-		if _, known := i.inode2path[fileInode]; known {
-			return 0, 0
-		}
+		return 0, 0
 	}
 	if !sourceFound && !i.moveForgotten(sourcePath, targetPath) {
 		// Nothing of ours to move: the source was never visited here, or a
