@@ -99,3 +99,42 @@ func TestMiniRefusesWeedFoundThroughDotInPath(t *testing.T) {
 		t.Fatalf("refused start created %s: %v", c.Dir, err)
 	}
 }
+
+func TestMiniReuseAcceptsSameWeedFromAnotherDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix paths")
+	}
+	root := t.TempDir()
+	for _, d := range []string{"a", "b", "bin"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "weed"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "other"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	recorded := filepath.Join(root, "a") + "/../bin/weed"
+	if err := writeMiniRecord(dir, miniRecord{Weed: recorded, Bin: t.TempDir(), SizeBytes: 1 << 20, NQN: "n"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(root, "b"))
+	weedNow := func(t *testing.T, rel string) (string, error) {
+		t.Helper()
+		abs, err := miniExecutablePath(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := miniConfig{Dir: dir, Weed: abs, Explicit: map[string]bool{"weed": true}}
+		return reuseMiniRecord(&c, abs)
+	}
+	if weed, err := weedNow(t, "../bin/weed"); err != nil || weed != recorded {
+		t.Fatalf("same weed through another cwd: weed %q err %v; want the recorded %q", weed, err, recorded)
+	}
+	if _, err := weedNow(t, "../bin/other"); err == nil || !strings.Contains(err.Error(), "differs") {
+		t.Fatalf("a different executable: err %v; want a refusal", err)
+	}
+}

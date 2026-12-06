@@ -145,6 +145,13 @@ func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
 		}
 		r.Weed = abs
 	}
+	if c.Weed != r.Weed && c.Weed != "" && r.Weed != "" {
+		now, errNow := os.Stat(c.Weed)
+		then, errThen := os.Stat(r.Weed)
+		if errNow == nil && errThen == nil && os.SameFile(now, then) {
+			c.Weed = r.Weed
+		}
+	}
 	differs := func(flag string, now, then any) error {
 		if c.Explicit[flag] && fmt.Sprint(now) != fmt.Sprint(then) {
 			return fmt.Errorf("--reuse: --%s %v differs from this dir's run (%v); drop it to reuse the run as recorded", flag, now, then)
