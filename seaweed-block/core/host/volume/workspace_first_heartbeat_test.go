@@ -393,6 +393,9 @@ func TestAHolderWhoseFirstHeartbeatsAreRefusedPastTheBoundServesOnceAnswered(t *
 	s := &refusingServer{refuse: 20} // 20 rounds of 20 ms: past the bound
 	h := refusingRig(t, s, bound)
 	for deadline := time.Now().Add(10 * time.Second); ; {
+		// The projection is read first: if the master has still not answered
+		// after it, it was read before any answer and must not serve.
+		healthy := h.ProjectionView().Projection().Healthy
 		answered, renewals := s.state()
 		if !answered.IsZero() {
 			break
@@ -400,7 +403,7 @@ func TestAHolderWhoseFirstHeartbeatsAreRefusedPastTheBoundServesOnceAnswered(t *
 		if time.Now().After(deadline) {
 			t.Fatal("the master never answered a heartbeat within 10 s")
 		}
-		if renewals > 0 || h.ProjectionView().Projection().Healthy {
+		if renewals > 0 || healthy {
 			t.Fatalf("the holder renewed (%d) or served before its first heartbeat was answered", renewals)
 		}
 		time.Sleep(time.Millisecond)
