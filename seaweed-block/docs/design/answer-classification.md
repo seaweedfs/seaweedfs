@@ -261,3 +261,14 @@ delegated 409 returns in `chunkErrorCode`. Each direct code expression needs
 an explicit outcome class; dynamic stored and catalog answers require their
 typed body. The negative control rejects an unclassified new 409 code. These
 classes never authorize a non-admission inference from status alone.
+
+## Unlisted HTTP response statuses
+
+A failed HTTP response whose status has no registry row does not prove the
+origin refused the operation. The shared HTTP boundary retains the received
+status and cause and selects the existing possibly-admitted unknown policy.
+Chunk and failover answers are `outcome_unknown`, retryable, exit 3; recover
+the original operation by its replay key or existing handle. Documented
+contract-specific legacy exits remain in the single exit projection.
+Listed statuses retain their existing policies, including 401/403 auth
+refusals and 501 unsupported. A typed domain reply remains authoritative.

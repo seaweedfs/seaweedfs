@@ -22,6 +22,20 @@ func TestUnlistedHTTPStatusPreservesUnknownOutcome(t *testing.T) {
 					t.Fatalf("contract=%s policy=%+v check=%v", contract, p, check)
 				}
 			}
+			for _, row := range []struct {
+				contract answer.Contract
+				exit     int
+				retry    answer.RetryRule
+			}{
+				{answer.ChunkVerify, 1, answer.Resend},
+				{answer.VolumeCreate, 75, answer.Recover},
+				{answer.VolumeResolve, 75, answer.Recover},
+			} {
+				p, check := answer.PolicyOf(err, row.contract)
+				if check != nil || p.Code != "outcome_unknown" || !p.Retryable || p.Retry != row.retry || p.Exit != row.exit {
+					t.Fatalf("legacy contract=%s policy=%+v check=%v", row.contract, p, check)
+				}
+			}
 		})
 	}
 }
