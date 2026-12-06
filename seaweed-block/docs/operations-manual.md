@@ -115,6 +115,48 @@ systemd and root access.
      without it. Set up the certificates and roles first, as
      [appendix B](#appendix-b-two-hosts-and-a-planned-move) shows; changing the address alone does not work. The holders then also reach SeaweedFS (its master, filer and volume servers) over the network.
 
+### Durability depends on SeaweedFS keeping acknowledged writes
+
+Checkpoints, snapshots, restores, planned and forced moves, and every read of data that a restored or moved volume
+has not yet fetched to its new host are only as durable as SeaweedFS keeps acknowledged writes across a power loss
+of its own hosts. sw-block does not ask SeaweedFS to sync anything to disk: a chunk upload is synced only when the
+filer's storage rule for the chunk path says so, and the volume's metadata records (HEAD, roots, segments, lists)
+are written without a sync request. A crash of a SeaweedFS process loses nothing that was acknowledged; a power loss
+or kernel crash of a volume server or filer host can lose recent chunks or roll a volume's HEAD back.
+
+Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`) in `weed shell`:
+- Copies on hosts that do not lose power together: `fs.configure -locationPrefix=/swblock/chunks -replication=010 -apply`
+  (one more copy on another rack), or `--chunk-replication`. Choose a replication your cluster can place: when it
+  cannot, chunk uploads wait for a volume and every cut fails with `cut_stalled`.
+- A sync on every chunk upload: `fs.configure -locationPrefix=/swblock/chunks -fsync -apply`. This lowers write
+  throughput on the volume servers.
+- A filer store that persists each write before it answers. The default leveldb store syncs a write only when the
+  request asks for it, and on SeaweedFS 4.56 and earlier no setting makes sw-block's metadata writes ask.
+
+Evidence level: from the code, not yet measured.
+
+### SeaweedFS signing keys
+
+sw-block supports a SeaweedFS write signing key (`jwt.signing.key` in `security.toml`): each chunk upload carries the
+token the filer returns with its assignment. It does not support a read signing key: leave `jwt.signing.read` unset.
+With a read key set, volume servers refuse sw-block's chunk reads, so snapshots, restores, moves and `verify` fail;
+sw-block does not detect this at startup.
+
+### Erasure coding
+
+sw-block has not been tested with SeaweedFS erasure coding. Keep erasure coding off for the collection that holds
+sw-block's chunks (`--chunk-collection`, or the filer's default collection when it is empty). A SeaweedFS admin server
+with a maintenance worker erasure-codes full volumes that have had no writes for an hour by default, on clusters with
+at least four volume servers. Turn it off in the admin server (job type `erasure_coding`), or through its API on the
+admin port (12535 by default):
+
+    A=http://ADMIN-HOST:12535/api/plugin/job-types/erasure_coding/config
+    curl -s "$A" | jq '.admin_runtime.enabled = false' | curl -s -X PUT -H 'Content-Type: application/json' --data-binary @- "$A"
+    curl -s "$A" | jq '.admin_runtime.enabled'    # prints false
+
+or set the job type's `collection_filter` to the collections that may be erasure coded. `sw-block mini` runs one
+volume server, where SeaweedFS does not erasure code.
+
 ## 1. Install the binaries and units
 
 **Plan blockmaster's state storage before starting it.** Keep the holders' local data off blockmaster's state
