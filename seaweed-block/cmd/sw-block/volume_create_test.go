@@ -209,6 +209,27 @@ func TestOpsVolumeCreateStopsAfterRefusedOrUnknownStep(t *testing.T) {
 	}
 }
 
+// A binding or placement refused after CreateVolume succeeded leaves the
+// created record: the refusal says so and names the identical retry, so an
+// operator does not move to a new name and orphan it.
+func TestOpsVolumeCreateRefusalAfterCreateNamesTheIdenticalRetry(t *testing.T) {
+	for _, step := range []string{"bind", "place"} {
+		s := &createAndPlaceReceiver{failStep: step, failErr: status.Error(codes.FailedPrecondition, "injected")}
+		addr := serveCreateAndPlace(t, s)
+		var out, errout bytes.Buffer
+		code := run(createAndPlaceArgs(addr), &out, &errout)
+		if code != 78 || !strings.Contains(errout.String(), "earlier steps may remain recorded; retry the identical name, geometry and placement") {
+			t.Fatalf("%s refused: code=%d err=%q", step, code, &errout)
+		}
+	}
+	s := &createAndPlaceReceiver{failStep: "create", failErr: status.Error(codes.FailedPrecondition, "injected")}
+	addr := serveCreateAndPlace(t, s)
+	var out, errout bytes.Buffer
+	if code := run(createAndPlaceArgs(addr), &out, &errout); code != 78 || strings.Contains(errout.String(), "earlier steps may remain recorded") {
+		t.Fatalf("a refused create claims earlier steps: code=%d err=%q", code, &errout)
+	}
+}
+
 func TestOpsVolumeCreateRefusesUnreadyOrMismatchedAnswers(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
