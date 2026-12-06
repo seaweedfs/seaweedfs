@@ -22,7 +22,14 @@ import (
 
 func workspaceRuntimeHost(t *testing.T, addr string, required bool) *Host {
 	t.Helper()
-	h, err := New(Config{MasterAddr: addr, ServerID: "node-a", VolumeID: "v1", ReplicaID: "r1", DataAddr: "127.0.0.1:9100", CtrlAddr: "127.0.0.1:9101", EnableT1Readiness: true, WorkspaceLease: required})
+	return workspaceRuntimeHostEvery(t, addr, required, 0)
+}
+
+// workspaceRuntimeHostEvery is workspaceRuntimeHost with a heartbeat cadence
+// (0: the default).
+func workspaceRuntimeHostEvery(t *testing.T, addr string, required bool, heartbeat time.Duration) *Host {
+	t.Helper()
+	h, err := New(Config{MasterAddr: addr, ServerID: "node-a", VolumeID: "v1", ReplicaID: "r1", DataAddr: "127.0.0.1:9100", CtrlAddr: "127.0.0.1:9101", EnableT1Readiness: true, WorkspaceLease: required, HeartbeatInterval: heartbeat})
 	if err != nil {
 		t.Fatal(err)
 	}
