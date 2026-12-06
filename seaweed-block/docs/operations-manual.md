@@ -620,27 +620,38 @@ writing the v1.0 format until you finalize. Until then you can go back.
 
    Check it on **every host itself**. blockmaster's view cannot show it, so do not rely on it.
 
+   `blockvolume --version` prints the build's revision, not a release number:
+   `blockvolume revision=<commit> modified=<true|false|unknown>`. Compare every line with the line the v1.1.x binary
+   you installed on that host prints.
+
    ```sh
+   # 0. The reference line: the v1.1.x blockvolume binary you installed on this host.
+   /usr/local/bin/blockvolume --version
    # 1. Every RUNNING volume process: /proc/<pid>/exe runs the image that process is running,
-   #    even if an upgrade has since replaced the file on disk. Every line must show v1.1.x.
+   #    even if an upgrade has since replaced the file on disk.
    for pid in $(pgrep -x blockvolume); do printf '%s ' "$pid"; sudo /proc/"$pid"/exe --version; done
-   # 2. The binary a restart would start: every unit's ExecStart must point at a v1.1.x blockvolume.
-   systemctl cat 'sw-blockvolume@*' | grep ExecStart
+   # 2. The binary each unit would start on a restart.
+   for b in $(systemctl cat 'sw-blockvolume@*' | sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' | sort -u); do printf '%s ' "$b"; "$b" --version; done
    ```
 
-   If any line shows v1.0.x, stop that volume and upgrade it before the finalize. Do not roll any host back while the
-   finalize runs.
+   Every line of steps 1 and 2 must print exactly the reference line, with `modified=false`. A line with another
+   revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
+   shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
+   back while the finalize runs.
 
    **Also:** wait at least 30 seconds after the last start or restart of any volume process before running the
-   finalize. In that time, each running process reports its read level, and the finalize refuses while one reports an
-   older level. This wait catches a process that was missed. It does not replace the hard rule (see "What remains").
+   finalize. In that time a running process normally reports its read level, and the finalize refuses while the latest
+   report for a volume shows an older level, so the wait usually catches a process that was missed. A report can be
+   delayed without bound (see "What remains"), so the wait does not replace the hard rule.
 
    **What remains (stated, not closed in v1.1.2):**
-   - The finalize judges each serving volume process by the last heartbeat report blockmaster received for that volume.
+   - The finalize judges each serving volume by the last heartbeat report blockmaster received for that volume.
    - A report delayed in the network or inside blockmaster can arrive after a newer process's report and stand in for
-     it. No wait bounds that delay.
-   - The hard rule is what keeps the finalize safe in that case. With no v1.0.x process running, every report, delayed
-     or not, comes from a process that reads the v1.1 format.
+     it. No wait bounds that delay. The delayed report can come from a process that has since stopped, including an
+     old one.
+   - What keeps the finalize safe in that case is which process can still serve: with no v1.0.x process running or
+     able to start, every process that can serve a volume reads the v1.1 format, whatever report blockmaster received
+     last.
    - v1.1.3 carries the process identity on every lease renewal and at the finalize, which removes this rule.
 
    Then:
