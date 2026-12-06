@@ -965,15 +965,17 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    included. `-xdev` and `--one-file-system` stop only at another filesystem: a bind mount from the same
    filesystem looks like a plain directory to them, and its source's contents would be deleted. Both commands
    below print nested mounts and remove nothing while one remains; `findmnt` lists the mounts, under their resolved
-   paths, so the commands compare against each directory's `realpath`. The final removal checks every directory
+   paths. The commands decode the raw output's hex escapes once before comparing each directory's `realpath`;
+   encoded line breaks refuse removal because the comparison is line-based. The final removal checks every directory
    it deletes, and also refuses mounts at those directories themselves. The empty-and-unmount step intentionally
    allows blockmaster's state mount itself so it can empty and unmount that filesystem first.
 
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
+     printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block) &&
-     printf '%s\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
+     /usr/bin/printf '%b\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
        { for (i = 1; i <= n; i++) if (index($0, d[i] "/") == 1) { print; f = 1 } } END { exit f }' &&
      mountpoint -q /var/lib/sw-block-master &&
      sudo find /var/lib/sw-block-master -xdev -mindepth 1 -delete && sudo umount /var/lib/sw-block-master
@@ -984,9 +986,10 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
+     printf '%s\n' "$mounts" | awk '/\\x0[aAdD]/ { bad = 1 } END { exit bad }' &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /run/sw-block \
        /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d) &&
-     printf '%s\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
+     /usr/bin/printf '%b\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
        { for (i = 1; i <= n; i++) if ($0 == d[i] || index($0, d[i] "/") == 1) { print; f = 1 } } END { exit f }' &&
      sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
