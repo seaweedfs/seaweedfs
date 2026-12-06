@@ -219,7 +219,12 @@ func checkRestoredContent(chunk *filer_pb.FileChunk, n *needle.Needle) error {
 		return fmt.Errorf("needle holds %d bytes, chunk needs %d", len(data), chunk.Size)
 	}
 	if chunk.SseType == filer_pb.SSEType_NONE && !chunkETagMatches(chunk.ETag, data) {
-		return fmt.Errorf("content does not match chunk etag %s", chunk.ETag)
+		err := fmt.Errorf("content does not match chunk etag %s", chunk.ETag)
+		if util.CheckDigest(util.DigestMd5) != nil {
+			// without MD5 an MD5 ETag of intact content cannot match either
+			return restoreSourceMayHoldError{err}
+		}
+		return err
 	}
 	return nil
 }
