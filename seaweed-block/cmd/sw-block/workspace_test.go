@@ -483,3 +483,18 @@ func TestWorkspaceForceMoveUnsentCallerDeadlineIsNotARefusal(t *testing.T) {
 		t.Fatalf("exit %d stdout %q stderr %s", code, out, errOut)
 	}
 }
+
+// A master that refuses the connection proves the move unsent: exit 75 and
+// "nothing sent", never the unknown outcome's rerun advice.
+func TestWorkspaceForceMoveRefusedConnectionIsUnsent(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := closed.Addr().String()
+	closed.Close()
+	code, out, errOut := runCLI(forceMoveArgs(addr, "--confirm-forced", "vol@3", "--timeout", "2s"))
+	if code != 75 || out != "" || !strings.Contains(errOut, "nothing sent") || strings.Contains(errOut, "outcome unknown") {
+		t.Fatalf("exit %d stdout %q stderr %s", code, out, errOut)
+	}
+}
