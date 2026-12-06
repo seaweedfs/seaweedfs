@@ -1483,6 +1483,10 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if candidate.Attributes != nil {
 		candidate.Attributes.FileSize = filer.FileSize(candidate)
 	}
+	// The handle's base holds its chunks with their id strings. An event's
+	// come without them (a cached entry's have them, so nothing is written),
+	// and the same entry must compare equal.
+	ownChunkIds(candidate.Chunks)
 	// Already reflected — an under-fenced re-delivery (a fence is a lower
 	// bound). Judged against the base, not the live entry: local writes move
 	// the live entry, and a re-delivered base must not discard them.
