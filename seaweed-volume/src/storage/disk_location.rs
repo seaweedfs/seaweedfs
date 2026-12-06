@@ -487,32 +487,36 @@ impl DiskLocation {
         let base = volume_file_name(&self.directory, collection, vid);
         let dat_path = format!("{}.dat", base);
 
-        // Custom ratio comes from the volume's own .vif; the server holds no
-        // cluster EC config in memory.
-        let data_shards = ec_data_shards_from_vif(
+        // Custom ratio and source size come from the encode's own .vif; the
+        // server holds no cluster EC config in memory.
+        let Ok(encode_info) = ec_encode_vif(
             &self.directory,
             &self.idx_directory,
             &self.store_dirs,
             collection,
             vid,
-        );
-        if data_shards == 0 {
+        ) else {
             warn!(
                 volume_id = vid.0,
                 "sibling .vif files disagree on the encode; keeping EC shards"
             );
             return true;
-        }
+        };
+        let data_shards = encode_info
+            .as_ref()
+            .and_then(|vi| vi.ec_shard_config.as_ref())
+            .map(|c| c.data_shards as usize)
+            .filter(|&ds| ds > 0)
+            .unwrap_or(DATA_SHARDS_COUNT);
 
         // On-disk .dat: an empty <= superblock one is a stub; a transient stat
         // error keeps the shards rather than deleting.
+        let mut dat_size: i64 = -1;
         let mut expected_shard_size: Option<i64> = None;
         let dat_exists = match fs::metadata(&dat_path) {
             Ok(meta) if meta.len() > SUPER_BLOCK_SIZE as u64 => {
-                expected_shard_size = Some(calculate_expected_shard_size(
-                    meta.len() as i64,
-                    data_shards,
-                ));
+                dat_size = meta.len() as i64;
+                expected_shard_size = Some(calculate_expected_shard_size(dat_size, data_shards));
                 true
             }
             Ok(_) => false,
@@ -569,6 +573,33 @@ impl DiskLocation {
         if shard_count == 0 {
             return false;
         }
+        // Shards that are exactly the full encode of the source size the .vif
+        // records, under an .ecx indexing nothing past that size, were made
+        // from that source. A .dat of any other size is not it (e.g. a replica
+        // that kept taking writes), so its size says nothing about these
+        // shards: keep them, and leave the .dat unloaded so it cannot collide
+        // with the EC volume. The .ecx check catches a re-encode interrupted
+        // under an earlier encode's .vif: it writes the .ecx of the grown .dat
+        // before the shards.
+        let recorded = encode_info.as_ref().map_or(0, |vi| vi.dat_file_size);
+        if recorded > 0
+            && dat_size != recorded
+            && actual_shard_size == Some(calculate_expected_shard_size(recorded, data_shards))
+            && !self.ecx_indexes_past(
+                collection,
+                vid,
+                encode_needle_version(&encode_info),
+                recorded,
+            )
+        {
+            warn!(
+                volume_id = vid.0,
+                dat_size,
+                recorded,
+                ".dat size differs from the encode source size the .vif records; keeping the EC shards and leaving the .dat in place untouched"
+            );
+            return true;
+        }
         if let (Some(actual), Some(expected)) = (actual_shard_size, expected_shard_size)
             && actual < expected
         {
@@ -581,6 +612,36 @@ impl DiskLocation {
             return false;
         }
         true
+    }
+
+    /// Whether the .ecx the mount would open for (collection, vid) -- the data
+    /// dir's when non-empty, else the idx dir's -- indexes a live needle
+    /// ending past `size`. A missing or unreadable file reports false: a
+    /// doubt keeps the shards. A torn tail is what an interrupted write
+    /// leaves, so the whole entries before it still count. Mirrors Go's
+    /// ecxIndexesPast.
+    fn ecx_indexes_past(
+        &self,
+        collection: &str,
+        vid: VolumeId,
+        version: Version,
+        size: i64,
+    ) -> bool {
+        let mut ecx = format!("{}.ecx", volume_file_name(&self.directory, collection, vid));
+        if self.idx_directory != self.directory
+            && !crate::storage::erasure_coding::ec_volume::is_usable_ecx_file(&ecx)
+        {
+            ecx = format!(
+                "{}.ecx",
+                volume_file_name(&self.idx_directory, collection, vid)
+            );
+        }
+        crate::storage::erasure_coding::ec_decoder::ecx_needle_extent(
+            &ecx,
+            version,
+            &HashSet::new(),
+        )
+        .is_ok_and(|extent| extent > size)
     }
 
     /// Remove all EC-related files for a volume.
@@ -1464,9 +1525,6 @@ fn calculate_expected_shard_size(dat_file_size: i64, data_shards: usize) -> i64 
     shard_size
 }
 
-/// Resolve the EC data-shard count from the volume's own `.vif` (the volume
-/// server never holds the cluster EC config in memory), checking the data dir
-/// then the idx dir. Falls back to the default ratio when no EC `.vif` is found.
 /// Remove a file, treating a missing file as success but propagating real errors
 /// (permissions, disk full). Mirrors Go's removeFileIfExists so a teardown failure
 /// surfaces instead of silently leaving stale artifacts.
@@ -1477,26 +1535,47 @@ fn rm_if_present(path: String) -> io::Result<()> {
     }
 }
 
-fn ec_data_shards_from_vif(
+/// The needle version the encode's `.vif` records, as the mount reads it,
+/// defaulting to the current version when unset. Mirrors Go's
+/// encodeNeedleVersion.
+fn encode_needle_version(info: &Option<VifVolumeInfo>) -> Version {
+    match info.as_ref().map_or(0, |vi| vi.version) {
+        0 => Version::current(),
+        v => Version(v as u8),
+    }
+}
+
+/// The `.vif` describing the encode of an EC volume: the first with an EC
+/// shard config in the data dir, the idx dir, then the sibling data dir the
+/// mount takes it from under a shared idx dir. Without one it falls back to
+/// the first `.vif` found in the data or idx dir. Err when sibling `.vif`
+/// files disagree on the run. Mirrors Go's ecEncodeVolumeInfo.
+fn ec_encode_vif(
     directory: &str,
     idx_directory: &str,
     store_dirs: &[String],
     collection: &str,
     vid: VolumeId,
-) -> usize {
+) -> Result<Option<VifVolumeInfo>, ()> {
+    let has_ec_config = |vi: &VifVolumeInfo| {
+        vi.ec_shard_config
+            .as_ref()
+            .is_some_and(|c| c.data_shards > 0)
+    };
+    let mut fallback: Option<VifVolumeInfo> = None;
     for dir in [directory, idx_directory] {
         let vif = format!("{}.vif", volume_file_name(dir, collection, vid));
-        if let Some(ds) = fs::read_to_string(&vif)
+        if let Some(vi) = fs::read_to_string(&vif)
             .ok()
             .and_then(|s| serde_json::from_str::<VifVolumeInfo>(&s).ok())
-            .and_then(|vi| vi.ec_shard_config)
-            .map(|c| c.data_shards as usize)
-            && ds > 0
         {
-            return ds;
+            if has_ec_config(&vi) {
+                return Ok(Some(vi));
+            }
+            fallback.get_or_insert(vi);
         }
         if directory == idx_directory {
-            break;
+            return Ok(fallback);
         }
     }
     match crate::storage::erasure_coding::ec_volume::sibling_ec_config_vif(
@@ -1505,18 +1584,10 @@ fn ec_data_shards_from_vif(
         store_dirs,
         collection,
         vid,
-    ) {
-        Err(()) => return 0,
-        Ok(Some(vi)) => {
-            if let Some(ds) = vi.ec_shard_config.map(|c| c.data_shards as usize)
-                && ds > 0
-            {
-                return ds;
-            }
-        }
-        Ok(None) => {}
+    )? {
+        Some(vi) if has_ec_config(&vi) => Ok(Some(vi)),
+        _ => Ok(fallback),
     }
-    DATA_SHARDS_COUNT
 }
 
 /// Parse a volume filename like "collection_42.dat" or "42.dat" into (collection, VolumeId).
@@ -1875,6 +1946,412 @@ mod tests {
         assert!(
             !loc.validate_ec_volume("", VolumeId(71)),
             "shards smaller than the full source .dat should be reclaimable",
+        );
+    }
+
+    fn write_ec_vif(base: &str, dat_file_size: i64) {
+        let vif = VifVolumeInfo {
+            version: 3,
+            dat_file_size,
+            ec_shard_config: Some(crate::storage::volume::VifEcShardConfig {
+                data_shards: 10,
+                parity_shards: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fs::write(
+            format!("{}.vif", base),
+            serde_json::to_string(&vif).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_sized(path: &str, size: i64) {
+        fs::File::create(path)
+            .unwrap()
+            .set_len(size as u64)
+            .unwrap();
+    }
+
+    // An .ecx with one live needle ending at `end` in a current-version .dat.
+    fn write_ecx_ending_at(base: &str, end: i64) {
+        write_ecx_ending_at_version(base, end, Version::current());
+    }
+
+    fn write_ecx_ending_at_version(base: &str, end: i64, version: Version) {
+        let size = Size(1000);
+        let offset = end - crate::storage::needle::needle::get_actual_size(size, version);
+        let mut entry = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+        idx_entry_to_bytes(
+            &mut entry,
+            NeedleId(1),
+            Offset::from_actual_offset(offset),
+            size,
+        );
+        fs::write(format!("{}.ecx", base), entry).unwrap();
+    }
+
+    // A .dat of `size` whose superblock names the current needle version.
+    fn write_sized_dat(path: &str, size: i64) {
+        use std::io::Write;
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(&[Version::current().0]).unwrap();
+        f.set_len(size as u64).unwrap();
+    }
+
+    fn test_location(dir: &str) -> DiskLocation {
+        DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    // A .dat larger than the source the .vif records sits beside a full-size
+    // shard of that encode: it is not the shards' source, so the shards stay,
+    // the .dat is not loaded, and nothing on disk is touched.
+    #[test]
+    fn test_load_existing_foreign_dat_beside_ec_shards_keeps_both() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let vid = VolumeId(74);
+        {
+            let mut loc = test_location(dir);
+            loc.create_volume(vid, NeedleMapKind::InMemory, &VolumeSpec::default())
+                .unwrap();
+            loc.close();
+        }
+        let base = volume_file_name(dir, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        let source_size = 30 * 1024 * 1024i64;
+        write_ec_vif(&base, source_size);
+        let shard_size = calculate_expected_shard_size(source_size, ds);
+        write_sized(&format!("{}.ec09", base), shard_size);
+        // The .ecx indexes a needle ending exactly at the source size.
+        write_ecx_ending_at(&base, source_size);
+        write_sized(&format!("{}.ecj", base), 0);
+        // Grown past the source by later writes: its full encode would be
+        // larger than the shard, which used to read as an interrupted encode.
+        let foreign_size = source_size + 10 * 1024 * 1024;
+        assert!(calculate_expected_shard_size(foreign_size, ds) > shard_size);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(format!("{}.dat", base))
+            .unwrap()
+            .set_len(foreign_size as u64)
+            .unwrap();
+
+        let exts = [".dat", ".idx", ".vif", ".ecx", ".ecj", ".ec09"];
+        let sizes: Vec<u64> = exts
+            .iter()
+            .map(|e| fs::metadata(format!("{}{}", base, e)).unwrap().len())
+            .collect();
+        let vif_before = fs::read(format!("{}.vif", base)).unwrap();
+
+        let mut loc = test_location(dir);
+        assert!(
+            loc.validate_ec_volume("", vid),
+            "shards whose .vif names a different source size than the .dat must be kept",
+        );
+        loc.load_existing_volumes(NeedleMapKind::InMemory).unwrap();
+        assert!(
+            loc.find_volume(vid).is_none(),
+            "a .dat that is not the encode source was loaded beside its EC shards",
+        );
+        for (e, size) in exts.iter().zip(sizes) {
+            let meta = fs::metadata(format!("{}{}", base, e))
+                .unwrap_or_else(|err| panic!("{} is gone: {}", e, err));
+            assert_eq!(meta.len(), size, "{} size changed", e);
+        }
+        assert_eq!(fs::read(format!("{}.vif", base)).unwrap(), vif_before);
+    }
+
+    // The .dat matches the recorded source size and the shards are short of its
+    // full encode: an interrupted local encode, still reclaimed.
+    #[test]
+    fn test_validate_ec_volume_interrupted_encode_with_recorded_size_reclaims() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = test_location(dir);
+        let base = volume_file_name(dir, "", VolumeId(75));
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        let total = crate::storage::erasure_coding::ec_shard::TOTAL_SHARDS_COUNT;
+        let dat_size = 30 * 1024 * 1024i64;
+        write_sized(&format!("{}.dat", base), dat_size);
+        write_ec_vif(&base, dat_size);
+        let partial = calculate_expected_shard_size(dat_size, ds) / 3;
+        for i in 0..total {
+            write_sized(&format!("{}.ec{:02}", base, i), partial);
+        }
+        assert!(
+            !loc.validate_ec_volume("", VolumeId(75)),
+            "partial shards beside the recorded source .dat should be reclaimable",
+        );
+    }
+
+    // The .vif is written after the shards, so an interrupted re-encode of a
+    // volume that was once EC-decoded still has the old encode's .vif. Shards
+    // that are not that encode's full size are not described by it: reclaim.
+    #[test]
+    fn test_validate_ec_volume_interrupted_re_encode_with_stale_vif_reclaims() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = test_location(dir);
+        let base = volume_file_name(dir, "", VolumeId(76));
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        let total = crate::storage::erasure_coding::ec_shard::TOTAL_SHARDS_COUNT;
+        let old_source_size = 20 * 1024 * 1024i64;
+        let dat_size = 60 * 1024 * 1024i64;
+        write_sized(&format!("{}.dat", base), dat_size);
+        write_ec_vif(&base, old_source_size);
+        let partial = calculate_expected_shard_size(dat_size, ds) / 2;
+        assert_ne!(partial, calculate_expected_shard_size(old_source_size, ds));
+        for i in 0..total {
+            write_sized(&format!("{}.ec{:02}", base, i), partial);
+        }
+        assert!(
+            !loc.validate_ec_volume("", VolumeId(76)),
+            "partial shards of an interrupted re-encode must not be kept for a stale .vif",
+        );
+    }
+
+    // Under a shared -dir.idx the encode's .vif can sit on a sibling data
+    // disk, where the mount also takes it from. The recorded source size must
+    // be read from there too, or the shards fall back to the .dat size check.
+    #[test]
+    fn test_validate_ec_volume_foreign_dat_keeps_shards_with_sibling_vif() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let (data_a, data_b, idx) = (
+            format!("{root}/a"),
+            format!("{root}/b"),
+            format!("{root}/idx"),
+        );
+        for d in [&data_a, &data_b, &idx] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let mut loc = DiskLocation::new(
+            &data_a,
+            &idx,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.store_dirs = vec![data_a.clone(), data_b.clone()];
+        let vid = VolumeId(78);
+        let base_a = volume_file_name(&data_a, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+
+        let source_size = 30 * 1024 * 1024i64;
+        write_ec_vif(&volume_file_name(&data_b, "", vid), source_size);
+        write_sized(&format!("{}.ecx", volume_file_name(&idx, "", vid)), 0);
+        write_sized(
+            &format!("{}.ec09", base_a),
+            calculate_expected_shard_size(source_size, ds),
+        );
+        write_sized(&format!("{}.dat", base_a), source_size + 10 * 1024 * 1024);
+
+        assert!(
+            loc.validate_ec_volume("", vid),
+            "the sibling .vif's source size was ignored and the shards would be deleted",
+        );
+    }
+
+    // A re-encode of a grown .dat interrupted under an earlier encode's .vif,
+    // with every partial shard exactly as long as that earlier encode's full
+    // shards. The re-encode wrote the .ecx of the grown .dat first, so it
+    // indexes needles past the recorded size: the shards are not that
+    // encode's, and the complete .dat is reclaimed.
+    #[test]
+    fn test_validate_ec_volume_interrupted_re_encode_matching_stale_length_reclaims() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = test_location(dir);
+        let vid = VolumeId(79);
+        let base = volume_file_name(dir, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        let total = crate::storage::erasure_coding::ec_shard::TOTAL_SHARDS_COUNT;
+        let old_source_size = 20 * 1024 * 1024i64;
+        let dat_size = 60 * 1024 * 1024i64;
+        write_sized_dat(&format!("{}.dat", base), dat_size);
+        write_ec_vif(&base, old_source_size);
+        write_ecx_ending_at(&base, dat_size);
+        for i in 0..total {
+            write_sized(
+                &format!("{}.ec{:02}", base, i),
+                calculate_expected_shard_size(old_source_size, ds),
+            );
+        }
+        assert!(
+            !loc.validate_ec_volume("", vid),
+            "a stale .vif was trusted for partial shards under an .ecx of the grown .dat",
+        );
+
+        // The same shards under an .ecx that stays within the recorded size
+        // are that encode's: keep them.
+        write_ecx_ending_at(&base, old_source_size);
+        assert!(
+            loc.validate_ec_volume("", vid),
+            "shards whose .ecx and length match the recorded source must be kept",
+        );
+    }
+
+    // Only the .ecx the mount opens speaks for the shards: a non-empty
+    // data-dir .ecx within the recorded size wins over an older shared-idx
+    // .ecx pointing past it, and the shards stay.
+    #[test]
+    fn test_validate_ec_volume_checks_the_ecx_the_mount_opens() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let (data, idx) = (format!("{root}/data"), format!("{root}/idx"));
+        for d in [&data, &idx] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let loc = DiskLocation::new(
+            &data,
+            &idx,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        let vid = VolumeId(80);
+        let base = volume_file_name(&data, "", vid);
+        let idx_base = volume_file_name(&idx, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+
+        let source_size = 30 * 1024 * 1024i64;
+        write_ec_vif(&base, source_size);
+        write_ecx_ending_at(&base, source_size);
+        write_ecx_ending_at(&idx_base, source_size + 20 * 1024 * 1024);
+        write_sized(
+            &format!("{}.ec09", base),
+            calculate_expected_shard_size(source_size, ds),
+        );
+        write_sized_dat(&format!("{}.dat", base), source_size + 10 * 1024 * 1024);
+
+        assert!(
+            loc.validate_ec_volume("", vid),
+            "an .ecx the mount ignores decided against the shards",
+        );
+
+        // With no data-dir .ecx the mount opens the shared one, which indexes
+        // past the recorded size: the old rule applies and reclaims.
+        fs::remove_file(format!("{}.ecx", base)).unwrap();
+        assert!(
+            !loc.validate_ec_volume("", vid),
+            "the shared .ecx the mount opens was not checked",
+        );
+    }
+
+    // The .ecx extent is sized with the needle version the encode's .vif
+    // records, as the mount reads it, not the version of the foreign .dat.
+    #[test]
+    fn test_validate_ec_volume_sizes_the_ecx_with_the_encode_version() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = test_location(dir);
+        let vid = VolumeId(81);
+        let base = volume_file_name(dir, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        let source_size = 30 * 1024 * 1024i64;
+        let vif = VifVolumeInfo {
+            version: 2,
+            dat_file_size: source_size,
+            ec_shard_config: Some(crate::storage::volume::VifEcShardConfig {
+                data_shards: 10,
+                parity_shards: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fs::write(
+            format!("{}.vif", base),
+            serde_json::to_string(&vif).unwrap(),
+        )
+        .unwrap();
+        // Ends exactly at the source under version 2; version 3 would put it
+        // 8 bytes past.
+        write_ecx_ending_at_version(&base, source_size, Version(2));
+        write_sized(
+            &format!("{}.ec09", base),
+            calculate_expected_shard_size(source_size, ds),
+        );
+        write_sized_dat(&format!("{}.dat", base), source_size + 10 * 1024 * 1024);
+
+        assert!(
+            loc.validate_ec_volume("", vid),
+            "the .ecx was sized with the foreign .dat's needle version, not the encode's",
+        );
+    }
+
+    // An interrupted write leaves a torn .ecx tail; the whole entries before
+    // it still show the re-encode's .ecx indexing past the stale recorded size.
+    #[test]
+    fn test_validate_ec_volume_torn_ecx_tail_still_reclaims_re_encode() {
+        use std::io::Write;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = test_location(dir);
+        let vid = VolumeId(82);
+        let base = volume_file_name(dir, "", vid);
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        let total = crate::storage::erasure_coding::ec_shard::TOTAL_SHARDS_COUNT;
+        let old_source_size = 20 * 1024 * 1024i64;
+        let dat_size = 60 * 1024 * 1024i64;
+        write_sized_dat(&format!("{}.dat", base), dat_size);
+        write_ec_vif(&base, old_source_size);
+        write_ecx_ending_at(&base, dat_size);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(format!("{}.ecx", base))
+            .unwrap()
+            .write_all(&[1, 2, 3])
+            .unwrap();
+        for i in 0..total {
+            write_sized(
+                &format!("{}.ec{:02}", base, i),
+                calculate_expected_shard_size(old_source_size, ds),
+            );
+        }
+        assert!(
+            !loc.validate_ec_volume("", vid),
+            "a torn .ecx tail hid the entries past the stale recorded size",
+        );
+    }
+
+    // A .vif without a recorded source size keeps the old size check against
+    // the .dat, in both directions.
+    #[test]
+    fn test_validate_ec_volume_no_recorded_size_keeps_old_rule() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let loc = test_location(dir);
+        let base = volume_file_name(dir, "", VolumeId(77));
+        let ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT;
+        write_ec_vif(&base, 0);
+        write_sized(
+            &format!("{}.ec00", base),
+            calculate_expected_shard_size(30 * 1024 * 1024, ds),
+        );
+
+        write_sized(&format!("{}.dat", base), 40 * 1024 * 1024);
+        assert!(
+            !loc.validate_ec_volume("", VolumeId(77)),
+            "without a recorded size, shards smaller than the .dat's full encode should be reclaimable",
+        );
+        write_sized(&format!("{}.dat", base), 30 * 1024 * 1024);
+        assert!(
+            loc.validate_ec_volume("", VolumeId(77)),
+            "without a recorded size, shards matching the .dat's full encode must be kept",
         );
     }
 
