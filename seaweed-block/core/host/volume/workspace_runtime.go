@@ -84,10 +84,9 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 	}
 }
 
-// firstHeartbeatWait bounds the wait for the first answered heartbeat: the
-// longest lease validity a renewal reply may carry (Refresh refuses more).
-// Tests shorten it.
-var firstHeartbeatWait = 30 * time.Second
+// firstHeartbeatWait bounds the wait for the first answered heartbeat at one
+// lease validity. Tests shorten it.
+var firstHeartbeatWait = maxRenewalValidity
 
 // firstHeartbeatWaitStarted, when set (tests only), is told when the lease
 // runtime starts waiting for the first answered heartbeat.
