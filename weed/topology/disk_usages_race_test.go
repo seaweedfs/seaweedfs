@@ -16,11 +16,14 @@ func TestDiskUsageReadsAgainstConcurrentWrites(t *testing.T) {
 	parent := NewDataNode("parent")
 
 	stop := make(chan struct{})
+	// One read pass is awaited before the writes and one after, so the reader
+	// cannot be starved into leaving the reads unexercised.
+	passes := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for {
+		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
@@ -32,8 +35,13 @@ func TestDiskUsageReadsAgainstConcurrentWrites(t *testing.T) {
 			dn.diskUsages.negative()
 			parent.LinkChildNode(dn)
 			parent.UnlinkChildNode(dn.Id())
+			if i < 2 {
+				passes <- struct{}{}
+			}
 		}
 	}()
+
+	<-passes
 
 	const writes = 2000
 	for i := 0; i < writes; i++ {
@@ -44,6 +52,7 @@ func TestDiskUsageReadsAgainstConcurrentWrites(t *testing.T) {
 			disk.UpAdjustDiskUsageDelta(types.DiskType("ssd0"), &DiskUsageCounts{volumeCount: 1, maxVolumeCount: 1})
 		}
 	}
+	<-passes
 	close(stop)
 	wg.Wait()
 
