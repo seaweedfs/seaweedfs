@@ -140,7 +140,7 @@ func classifyCode(op string, err error) error {
 	if check != nil {
 		return &Error{Outcome: OutcomeUnknown, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("%w; %v", err, check)}
 	}
-	return policyError(op, err, policy, status.Code(err).String(), answer.DefiniteAnswer(err))
+	return policyError(op, err, policy, status.Code(err).String(), answer.DefiniteAnswer(err), false)
 }
 
 func classifyLocal(op, kind string, err error) error {
@@ -148,10 +148,10 @@ func classifyLocal(op, kind string, err error) error {
 	if check != nil {
 		return &Error{Outcome: OutcomeUnknown, Op: op, Err: fmt.Errorf("%w; %v", err, check)}
 	}
-	return policyError(op, err, policy, "", true)
+	return policyError(op, err, policy, "", true, true)
 }
 
-func policyError(op string, err error, policy answer.Policy, code string, definite bool) error {
+func policyError(op string, err error, policy answer.Policy, code string, definite, local bool) error {
 	// Translate the existing workspace wire enum, not error causes. All
 	// classification, retry, cure and exit decisions came from the registry.
 	outcome := OutcomeUnknown
@@ -162,7 +162,12 @@ func policyError(op string, err error, policy answer.Policy, code string, defini
 		} else if policy.Code == "canceled" || policy.Code == "deadline_exceeded" {
 			outcome = OutcomeUnsent
 		}
-	case 2, 78:
+	case 2:
+		outcome = OutcomeRefused
+		if local {
+			outcome = OutcomeRefusedLocally
+		}
+	case 78:
 		outcome = OutcomeRefusedLocally
 	case 4:
 		outcome = OutcomeReadoutUnproven

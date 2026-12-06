@@ -13,7 +13,9 @@ func HTTPStatusFailure(status int, cause error) error {
 	if cause == nil {
 		cause = fmt.Errorf("HTTP %d", status)
 	}
-	return Record(PossiblyAdmitted, &httpStatusFailure{status: status, cause: cause})
+	// The response status belongs to this attempt; a nested body-read
+	// failure cannot replace it. Keep outer operation records authoritative.
+	return &failure{phase: PossiblyAdmitted, kind: httpStatusKind(status), cause: &httpStatusFailure{status: status, cause: cause}}
 }
 
 type httpStatusFailure struct {

@@ -198,7 +198,7 @@ func Lookup(phase Phase, kind Kind) (Policy, error) {
 		policy.Cure = "recover this read-only inspection by polling the same record; this inspection does not mutate the volume"
 	}
 
-	if kind.Contract == ChunkVerify && policy.Code == "outcome_unknown" {
+	if kind.Contract == ChunkVerify && policy.Code == "outcome_unknown" && policy.Retryable {
 		policy.Retry = Resend
 		policy.Cure = "verification is read-only; after resolving the failure, run verification again; do not treat the incomplete scan as a clean result"
 	}

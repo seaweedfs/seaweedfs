@@ -35,9 +35,14 @@ in that same registry. The legacy exit never changes class or authorizes unsafe 
 | Caller-owned deadline | `deadline_exceeded`, resend the same operation with a sufficient caller window, 1 | `outcome_unknown`, recover by replay key or poll, 3 |
 | Local credential load, parse or validity failure | `bad_request`, terminal until local credentials are fixed, 78 | The same local configuration provenance, with the wire contract preserved |
 | Caller cancellation | `canceled`, no automatic retry, 1 | `outcome_unknown`, recover by replay key or poll, 3 |
-| Certificate rejected or invalid | `not_authorized`, terminal until certificate configuration is fixed, 5 | The same terminal certificate policy, 5 |
-| Unknown certificate authority | `not_authorized`, terminal until the CA is fixed, 5 | The same terminal CA policy, 5 |
-| Certificate name mismatch | `not_authorized`, terminal until the address or names are fixed, 5 | The same terminal name policy, 5 |
+| Certificate rejected or invalid | `not_authorized`, terminal until certificate configuration is fixed, 5 | The same terminal certificate policy for this request, 5 |
+| Unknown certificate authority | `not_authorized`, terminal until the CA is fixed, 5 | The same terminal CA policy for this request, 5 |
+| Certificate name mismatch | `not_authorized`, terminal until the address or names are fixed, 5 | The same terminal name policy for this request, 5 |
+
+Certificate policy classifies the request whose admission is being decided.
+A failed status poll cannot settle an earlier admitted snapshot operation:
+certificate validation or rejection on that poll leaves the original operation
+`outcome_unknown` (exit 3), with its request id and handle preserved for recovery.
 
 TLS 1.3 can deliver a server's client-certificate rejection on the first
 read after the client has written its request. That certificate-family
