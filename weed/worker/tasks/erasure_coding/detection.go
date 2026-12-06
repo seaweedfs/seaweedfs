@@ -1,8 +1,11 @@
 package erasure_coding
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -16,11 +19,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	storagetypes "github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/worker/tasks/base"
 	workerutil "github.com/seaweedfs/seaweedfs/weed/worker/tasks/util"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -703,6 +709,9 @@ func findExistingECShards(activeTopology *topology.ActiveTopology, volumeID uint
 // targeted server, never EC shards (those live in a separate store path).
 // The cluster-wide `volume.delete` shell command is what would have nuked
 // the EC shards too; the targeted RPC used here is safe by construction.
+// A replica is deleted only while read-only and only when every live needle
+// in its .idx is a key of the EC volume's .ecx; one that took writes after
+// the encode is kept.
 // Returns the count of replicas successfully deleted plus any error.
 func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.ClusterInfo, metric *types.VolumeHealthMetrics, expectedShards int) (int, error) {
 	if clusterInfo == nil || clusterInfo.ActiveTopology == nil {
@@ -728,11 +737,19 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 		return 0, nil
 	}
 
+	ecx := &ecxReader{
+		holders:    ec.LargestEcGenerationHolders(clusterInfo.ActiveTopology.GetTopologyInfo(), metric.VolumeID, metric.Collection),
+		volumeID:   metric.VolumeID,
+		collection: metric.Collection,
+		dialOption: clusterInfo.GrpcDialOption,
+	}
+
 	deleted := 0
 	var deleteErrors []string
 	for _, replica := range replicas {
 		serverAddress := replica.ServerID
 		var isReadOnly bool
+		var missing int
 		err := operation.WithVolumeServerClient(false, pb.ServerAddress(serverAddress), clusterInfo.GrpcDialOption,
 			func(client volume_server_pb.VolumeServerClient) error {
 				// Re-probe before deleting: only a still-readonly source replica is
@@ -745,6 +762,12 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 				isReadOnly = status.GetIsReadOnly()
 				if !isReadOnly {
 					return nil
+				}
+				// Read-only does not prove the replica took no writes after
+				// the encode: it may have been writable in between.
+				var checkErr error
+				if missing, checkErr = needlesMissingFromEc(ctx, client, metric.VolumeID, metric.Collection, ecx); checkErr != nil || missing > 0 {
+					return checkErr
 				}
 				_, deleteErr := client.VolumeDelete(ctx, &volume_server_pb.VolumeDeleteRequest{
 					VolumeId:  metric.VolumeID,
@@ -760,6 +783,10 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 			glog.Warningf("EC Detection: source replica for volume %d on %s is writable; not deleting (may hold writes the EC shards lack)", metric.VolumeID, serverAddress)
 			continue
 		}
+		if missing > 0 {
+			glog.Warningf("EC Detection: source replica for volume %d on %s holds %d needles the EC volume lacks; keeping it", metric.VolumeID, serverAddress, missing)
+			continue
+		}
 		deleted++
 		glog.V(1).Infof("EC Detection: deleted orphan regular replica for volume %d on %s", metric.VolumeID, serverAddress)
 	}
@@ -768,6 +795,103 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 		return deleted, fmt.Errorf("%d of %d replica delete(s) failed: %s", len(deleteErrors), len(replicas), strings.Join(deleteErrors, "; "))
 	}
 	return deleted, nil
+}
+
+// needlesMissingFromEc counts the live needles in the replica's .idx whose key
+// is absent from the EC volume's .ecx. A key in the .ecx in any state existed
+// at encode time; a live key absent from it was written afterwards.
+func needlesMissingFromEc(ctx context.Context, client volume_server_pb.VolumeServerClient, volumeID uint32, collection string, ecx *ecxReader) (int, error) {
+	idxBytes, err := readVolumeFile(ctx, client, volumeID, collection, ".idx", false)
+	if err != nil {
+		return 0, fmt.Errorf("read source replica .idx: %w", err)
+	}
+	live := make(map[storagetypes.NeedleId]struct{})
+	err = idx.WalkIndexFile(bytes.NewReader(idxBytes), 0, func(key storagetypes.NeedleId, offset storagetypes.Offset, size storagetypes.Size) error {
+		if offset.IsZero() || !size.IsValid() {
+			delete(live, key)
+		} else {
+			live[key] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("walk source replica .idx: %w", err)
+	}
+	if len(live) == 0 {
+		return 0, nil
+	}
+	ecxBytes, err := ecx.read(ctx)
+	if err != nil {
+		return 0, err
+	}
+	err = idx.WalkIndexFile(bytes.NewReader(ecxBytes), 0, func(key storagetypes.NeedleId, _ storagetypes.Offset, _ storagetypes.Size) error {
+		delete(live, key)
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("walk .ecx: %w", err)
+	}
+	return len(live), nil
+}
+
+// ecxReader fetches the EC volume's .ecx from one of its shard holders, once.
+type ecxReader struct {
+	holders    []string
+	volumeID   uint32
+	collection string
+	dialOption grpc.DialOption
+	content    []byte
+	loaded     bool
+}
+
+func (r *ecxReader) read(ctx context.Context) ([]byte, error) {
+	if r.loaded {
+		return r.content, nil
+	}
+	if len(r.holders) == 0 {
+		return nil, fmt.Errorf("no EC shard holder of volume %d to read .ecx from", r.volumeID)
+	}
+	var errs []string
+	for _, holder := range r.holders {
+		err := operation.WithVolumeServerClient(false, pb.ServerAddress(holder), r.dialOption,
+			func(client volume_server_pb.VolumeServerClient) error {
+				content, readErr := readVolumeFile(ctx, client, r.volumeID, r.collection, ".ecx", true)
+				r.content = content
+				return readErr
+			})
+		if err == nil {
+			r.loaded = true
+			return r.content, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", holder, err))
+	}
+	return nil, fmt.Errorf("read .ecx of volume %d: %s", r.volumeID, strings.Join(errs, "; "))
+}
+
+// readVolumeFile reads a whole volume file over the CopyFile RPC.
+func readVolumeFile(ctx context.Context, client volume_server_pb.VolumeServerClient, volumeID uint32, collection, ext string, isEcVolume bool) ([]byte, error) {
+	stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
+		VolumeId:           volumeID,
+		Collection:         collection,
+		Ext:                ext,
+		CompactionRevision: math.MaxUint32,
+		StopOffset:         math.MaxInt64,
+		IsEcVolume:         isEcVolume,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for {
+		resp, recvErr := stream.Recv()
+		if recvErr == io.EOF {
+			return buf.Bytes(), nil
+		}
+		if recvErr != nil {
+			return nil, recvErr
+		}
+		buf.Write(resp.GetFileContent())
+	}
 }
 
 // countExistingEcShardsForVolume counts (volumeID, collection) EC shards in the

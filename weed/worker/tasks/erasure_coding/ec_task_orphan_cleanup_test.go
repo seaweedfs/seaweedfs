@@ -1,7 +1,11 @@
 package erasure_coding
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +14,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/topology"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
+	storagetypes "github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -91,4 +98,162 @@ func buildSingleNodeTopology(t *testing.T, serverAddr string, volumeID uint32) *
 	}
 	require.NoError(t, at.UpdateTopology(topologyInfo))
 	return at
+}
+
+// fakeOrphanServer is a stub VolumeServer serving a read-only source replica's
+// .idx or an EC shard holder's .ecx, and recording a VolumeDelete.
+type fakeOrphanServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+
+	mu      sync.Mutex
+	files   map[string][]byte
+	copyErr error
+	deleted bool
+}
+
+func (f *fakeOrphanServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: true}, nil
+}
+
+func (f *fakeOrphanServer) VolumeDelete(context.Context, *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = true
+	return &volume_server_pb.VolumeDeleteResponse{}, nil
+}
+
+func (f *fakeOrphanServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream grpc.ServerStreamingServer[volume_server_pb.CopyFileResponse]) error {
+	if f.copyErr != nil {
+		return f.copyErr
+	}
+	content, found := f.files[req.GetExt()]
+	if !found || req.GetIsEcVolume() != (req.GetExt() == ".ecx") {
+		return fmt.Errorf("volume %d%s not found", req.GetVolumeId(), req.GetExt())
+	}
+	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content})
+}
+
+func (f *fakeOrphanServer) wasDeleted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleted
+}
+
+func startFakeOrphanServer(t *testing.T, server *fakeOrphanServer) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(grpcServer, server)
+	go grpcServer.Serve(lis)
+	t.Cleanup(grpcServer.Stop)
+	_, port, err := net.SplitHostPort(lis.Addr().String())
+	require.NoError(t, err)
+	return "127.0.0.1:0." + port
+}
+
+type indexEntry struct {
+	key  uint64
+	size storagetypes.Size
+}
+
+func indexBytes(entries ...indexEntry) []byte {
+	var buf bytes.Buffer
+	for i, e := range entries {
+		buf.Write(needle_map.ToBytes(storagetypes.NeedleId(e.key), storagetypes.ToOffset(int64(i+1)*8), e.size))
+	}
+	return buf.Bytes()
+}
+
+// buildOrphanTopology places the regular replica on replicaAddr and the full
+// EC shard set on holderAddr.
+func buildOrphanTopology(t *testing.T, replicaAddr, holderAddr string, volumeID uint32) *topology.ActiveTopology {
+	t.Helper()
+	at := topology.NewActiveTopology(10)
+	require.NoError(t, at.UpdateTopology(&master_pb.TopologyInfo{
+		DataCenterInfos: []*master_pb.DataCenterInfo{{
+			Id: "dc1",
+			RackInfos: []*master_pb.RackInfo{{
+				Id: "rack1",
+				DataNodeInfos: []*master_pb.DataNodeInfo{
+					{Id: replicaAddr, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+						VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: volumeID}},
+					}}},
+					{Id: holderAddr, DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+						EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{
+							Id:          volumeID,
+							EcIndexBits: uint32(1)<<erasure_coding.TotalShardsCount - 1,
+							EncodeTsNs:  1,
+						}},
+					}}},
+				},
+			}},
+		}},
+	}))
+	return at
+}
+
+// A read-only source replica is deleted only when every live needle in its
+// .idx is a key of the EC volume's .ecx, in any state there.
+func TestCleanupOrphanChecksSourceNeedlesAgainstEcx(t *testing.T) {
+	const volumeID = uint32(956)
+	ecx := indexBytes(
+		indexEntry{key: 1, size: 100},
+		indexEntry{key: 2, size: storagetypes.TombstoneFileSize},
+		indexEntry{key: 3, size: 100},
+	)
+
+	tests := []struct {
+		name        string
+		idx         []byte
+		ecxCopyErr  error
+		wantDeleted bool
+		wantErr     bool
+	}{
+		{
+			name:        "live needles all in ecx",
+			idx:         indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 2, size: 100}, indexEntry{key: 3, size: 100}),
+			wantDeleted: true,
+		},
+		{
+			name: "live needle absent from ecx",
+			idx:  indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 4, size: 100}, indexEntry{key: 5, size: 100}),
+		},
+		{
+			name:        "needle absent from ecx is deleted in the replica",
+			idx:         indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 4, size: 100}, indexEntry{key: 4, size: storagetypes.TombstoneFileSize}),
+			wantDeleted: true,
+		},
+		{
+			name:       "ecx copy fails",
+			idx:        indexBytes(indexEntry{key: 1, size: 100}),
+			ecxCopyErr: fmt.Errorf("holder unreachable"),
+			wantErr:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			replica := &fakeOrphanServer{files: map[string][]byte{".idx": tt.idx}}
+			holder := &fakeOrphanServer{files: map[string][]byte{".ecx": ecx}, copyErr: tt.ecxCopyErr}
+			clusterInfo := &types.ClusterInfo{
+				ActiveTopology: buildOrphanTopology(t, startFakeOrphanServer(t, replica), startFakeOrphanServer(t, holder), volumeID),
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			}
+			metric := &types.VolumeHealthMetrics{VolumeID: volumeID}
+
+			deleted, err := cleanupOrphanSourceReplicas(context.Background(), clusterInfo, metric, erasure_coding.TotalShardsCount)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantDeleted, replica.wasDeleted())
+			if tt.wantDeleted {
+				require.Equal(t, 1, deleted)
+			} else {
+				require.Equal(t, 0, deleted)
+			}
+			require.False(t, holder.wasDeleted())
+		})
+	}
 }
