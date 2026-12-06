@@ -44,9 +44,10 @@ type restorableChunk struct {
 // restoreEntry copies the restorable missing chunks of an entry from the
 // restore source into new needles and repoints the entry at them in one
 // update. restorable reports that at least one missing chunk has intact bytes
-// in the restore source, whether or not the update landed.
+// in the restore source, or may have, whether or not the update landed.
 func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAttributes, rawChunks, missing []*filer_pb.FileChunk) (restored, restorable bool) {
 	var ready []restorableChunk
+	mayHold := false
 	seen := make(map[string]bool)
 	for _, chunk := range missing {
 		fileId := chunk.GetFileIdString()
@@ -57,12 +58,13 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		n, collection, err := c.readRestorableNeedle(chunk)
 		if err != nil {
 			fmt.Fprintf(c.writer, "not restorable %s chunk %s: %v\n", path, fileId, err)
+			mayHold = mayHold || restoreSourceMayHold(err)
 			continue
 		}
 		ready = append(ready, restorableChunk{fileId: fileId, needle: n, collection: collection, manifest: chunk.IsChunkManifest})
 	}
 	if len(ready) == 0 {
-		return false, false
+		return false, mayHold
 	}
 
 	dir, name := path.DirAndName()
@@ -178,16 +180,16 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 // readRestorableNeedle reads a missing chunk's needle from the restore source
 // and checks it is the content the chunk names.
 func (c *commandFsVerify) readRestorableNeedle(chunk *filer_pb.FileChunk) (*needle.Needle, string, error) {
-	if len(chunk.CipherKey) > 0 {
-		return nil, "", errors.New("encrypted chunk, skipped")
-	}
 	vid := needle.VolumeId(chunk.Fid.GetVolumeId())
 	n, err := c.restore.readNeedle(vid, types.NeedleId(chunk.Fid.GetFileKey()), types.Cookie(chunk.Fid.GetCookie()))
 	if err != nil {
 		return nil, "", err
 	}
+	if len(chunk.CipherKey) > 0 {
+		return nil, "", restoreSourceMayHoldError{errors.New("encrypted chunk, skipped")}
+	}
 	if n.IsChunkedManifest() {
-		return nil, "", errors.New("needle is a volume-level chunk manifest")
+		return nil, "", restoreSourceMayHoldError{errors.New("needle is a volume-level chunk manifest")}
 	}
 	if err := checkRestoredContent(chunk, n); err != nil {
 		return nil, "", err

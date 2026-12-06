@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
@@ -210,6 +212,59 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 			t.Fatalf("counts=%+v deleted=%v, want the entry pruned", counts, filer.deleted)
 		}
 	})
+}
+
+func TestFsVerifyRestoreKeepsEntryTheSourceMayHold(t *testing.T) {
+	data := []byte("encrypted bytes")
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+	v.write(1, 0x11, data, false)
+	v.write(2, 0x22, data, false)
+	v.close()
+	newTestRestoreVolume(t, filepath.Join(dir, "8")).close()
+	if err := os.Truncate(filepath.Join(dir, "7.dat"), 8+int64(needle.GetActualSize(types.Size(len(data)), needle.GetCurrentVersion()))+10); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "8.idx")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "8.idx"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()}
+	encrypted := testChunk(7, 1, 0x11, 0, len(data), "")
+	encrypted.CipherKey = []byte("key")
+	truncated := testChunk(7, 2, 0x22, 0, len(data), "")
+	unreadable := testChunk(8, 3, 0x33, 0, 10, "")
+	path := util.NewFullPath("/buckets/b", "file")
+	for _, c := range []struct {
+		name  string
+		chunk *filer_pb.FileChunk
+		kept  bool
+	}{
+		{"encrypted chunk held by the source", encrypted, true},
+		{"unreadable index", unreadable, true},
+		{"needle cut off the .dat", truncated, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			chunks := []*filer_pb.FileChunk{c.chunk}
+			entry := &filer_pb.Entry{Name: "file", Attributes: proto.Clone(attr).(*filer_pb.FuseAttributes), Chunks: chunks}
+			filer := &restoreTestFiler{stubFilerServer: stubFilerServer{entries: map[string]*filer_pb.Entry{string(path): entry}}}
+			cmd, output, uploads := newRestoreTestCommand(t, filer, dir)
+			prune := true
+			cmd.pruneEntries = &prune
+
+			var counts fsVerifyCounts
+			cmd.repairEntry(path, attr, chunks, chunks, &counts)
+			if len(*uploads) != 0 || len(filer.updates) != 0 {
+				t.Fatalf("uploads=%d updates=%d, want none\n%s", len(*uploads), len(filer.updates), output)
+			}
+			if kept := len(filer.deleted) == 0; kept != c.kept {
+				t.Fatalf("kept=%v, want %v\n%s", kept, c.kept, output)
+			}
+		})
+	}
 }
 
 // A missing chunk held in a manifest is restored by uploading a rewritten

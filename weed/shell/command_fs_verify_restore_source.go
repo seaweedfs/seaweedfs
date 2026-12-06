@@ -3,6 +3,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,16 @@ import (
 // errNotInRestoreSource means the restore source holds no live record of the
 // needle, as opposed to holding bytes that fail a check.
 var errNotInRestoreSource = errors.New("not in restore source")
+
+// restoreSourceMayHoldError marks a needle the restore source holds, or could
+// not be read to tell, that is still not restored; its entry is not pruned.
+type restoreSourceMayHoldError struct{ error }
+
+func (e restoreSourceMayHoldError) Unwrap() error { return e.error }
+
+func restoreSourceMayHold(err error) bool {
+	return errors.As(err, new(restoreSourceMayHoldError))
+}
 
 // restoreSource reads needles from regular volume files left on disk outside
 // any volume server, <collection>_<vid>.dat/.idx or <vid>.dat/.idx.
@@ -148,7 +159,7 @@ func (s *restoreSource) readNeedle(vid needle.VolumeId, key types.NeedleId, cook
 		v.needles, v.indexErr = loadRestoreIndex(v.idxPath)
 	}
 	if v.indexErr != nil {
-		return nil, v.indexErr
+		return nil, restoreSourceMayHoldError{v.indexErr}
 	}
 	loc, found := v.needles[key]
 	if !found {
@@ -156,7 +167,11 @@ func (s *restoreSource) readNeedle(vid needle.VolumeId, key types.NeedleId, cook
 	}
 	n := &needle.Needle{}
 	if err := n.ReadData(v.dat, loc.offset.ToActualOffset(), loc.size, v.version); err != nil {
-		return nil, fmt.Errorf("read %s at %d: %w", v.datPath, loc.offset.ToActualOffset(), err)
+		err = fmt.Errorf("read %s at %d: %w", v.datPath, loc.offset.ToActualOffset(), err)
+		if errors.Is(err, needle.ErrorCorrupted) || errors.Is(err, needle.ErrorSizeMismatch) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, err
+		}
+		return nil, restoreSourceMayHoldError{err}
 	}
 	if n.Id != key {
 		return nil, fmt.Errorf("%s at %d holds needle %s, want %s", v.datPath, loc.offset.ToActualOffset(), n.Id, key)

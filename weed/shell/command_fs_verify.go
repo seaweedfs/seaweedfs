@@ -75,8 +75,9 @@ func (c *commandFsVerify) Help() string {
 	which only applies when the entry is unchanged since verification.
 	A missing chunk held in a chunk manifest is restored by uploading a
 	rewritten manifest; the chunks held by a restored manifest are checked on
-	the next run. Chunks with a cipher key are not restored. An entry with a
-	restorable chunk is never pruned.
+	the next run. Chunks with a cipher key are not restored. An entry is never
+	pruned while the restore source holds, or cannot be read for, a missing
+	needle of it.
 
 `
 }
