@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -33,9 +34,32 @@ type snapshotCLIAdmission struct {
 // admitted, observation only GETs the returned handle; interrupt ends the
 // observer, never the server operation. A synchronous answer (a holder
 // older than this release) is an unknown outcome.
-func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]any, noWait bool, stdout, stderr io.Writer) int {
+//
+// replay, when set (a relative --expires), reads the expiry the original
+// request recorded: an operation_conflict answer is then resent once with it,
+// or answers outcome_unknown when it cannot be read.
+func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]any, noWait bool, stdout, stderr io.Writer, replay ...func() (int64, error)) int {
 	var a snapshotCLIAdmission
-	code := chunkPostLoop("snapshot", addr, "/chunk/snapshot", timeout, body, stdout, stderr, &a)
+	var admOut, admErr bytes.Buffer
+	code := chunkPostLoop("snapshot", addr, "/chunk/snapshot", timeout, body, &admOut, &admErr, &a)
+	if code != 0 && len(replay) > 0 && replay[0] != nil {
+		var e chunkErrBody
+		if json.Unmarshal(admOut.Bytes(), &e) == nil && e.Code == "operation_conflict" {
+			requestID, _ := body["requestID"].(string)
+			expiry, err := replay[0]()
+			if err != nil {
+				_, _ = stderr.Write(admErr.Bytes())
+				return snapshotReplayUnknown(requestID, err, stdout, stderr)
+			}
+			fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request %s was sent before; resending it with its recorded expiry %d\n", requestID, expiry)
+			body["expiresAtNs"] = expiry
+			return chunkObserveSnapshot(addr, timeout, body, noWait, stdout, stderr)
+		}
+	}
+	_, _ = stderr.Write(admErr.Bytes())
+	if err := writeAll(stdout, admOut.Bytes()); err != nil {
+		return chunkExitFailed
+	}
 	if code != 0 || !a.Accepted {
 		return code
 	}

@@ -325,12 +325,18 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 		requestID = newRequestID()
 		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request id %s (reuse it to retry)\n", requestID)
 	}
+	var replay func() (int64, error)
+	if expires > 0 {
+		// Fixed once here; a retry names it with --expires-at-ns.
+		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request id %s expires at %d (to retry, pass --request-id %s --expires-at-ns %d)\n", requestID, expiresAtNs, requestID, expiresAtNs)
+		replay = func() (int64, error) { return snapshotRecordedExpiry(statusAddr, volumeID, name, requestID, timeout) }
+	}
 	body := map[string]any{"volumeID": volumeID, "name": name,
 		"requestID": requestID, "labels": map[string]string(labels), "consistency": consistency, "expiresAtNs": expiresAtNs}
 	if class != "" {
 		body["class"] = class // only when set: the request otherwise keeps its spec fields
 	}
-	return chunkObserveSnapshot(statusAddr, timeout, body, noWait, stdout, stderr)
+	return chunkObserveSnapshot(statusAddr, timeout, body, noWait, stdout, stderr, replay)
 }
 
 func chunkDetach(args []string, stdout, stderr io.Writer) int {

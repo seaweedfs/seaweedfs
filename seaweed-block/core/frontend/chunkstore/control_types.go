@@ -130,8 +130,12 @@ type SnapshotInfo struct {
 	Labels        map[string]string `json:"labels"`
 	Parent        *Parent           `json:"parent"`
 	ExpiresAtNs   int64             `json:"expiresAtNs"`
-	Replayed      bool              `json:"replayed"`
-	Class         string            `json:"class"`
+	// OperationID is the request id of the operation that published this
+	// snapshot (HEAD's Meta.Operation.ID); empty for one named without an
+	// operation. A replay of that request id reads its expiry here.
+	OperationID string `json:"operationID,omitempty"`
+	Replayed    bool   `json:"replayed"`
+	Class       string `json:"class"`
 
 	attempt string // the attempt the name resolved to, when read by name
 
