@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
@@ -53,20 +54,30 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 	}
 	conn, err := link.DialMasterFromEnv(*master)
 	if err != nil {
-		fmt.Fprintf(stderr, "sw-block ops volume create: connection configuration: %v\n", err)
-		return 2
+		policy, detail := operatorAnswer(err, answer.VolumeCreate)
+		fmt.Fprintf(stderr, "sw-block ops volume create: connection configuration: %v\n", detail)
+		return policy.Exit
 	}
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	fail := func(step string, err error) int {
-		code, outcome := 78, "refused"
-		switch status.Code(err) {
-		case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal, codes.DataLoss:
-			code, outcome = 75, "unknown"
+		policy, check := answer.PolicyOf(answer.EnsureEvidence(answer.PossiblyAdmitted, err), answer.VolumeCreate)
+		if check != nil {
+			fmt.Fprintf(stderr, "sw-block ops volume create: %s: %v\n", step, check)
+			return 75
 		}
-		fmt.Fprintf(stderr, "sw-block ops volume create: %s %s: %v; earlier steps may remain recorded; retry the identical name, geometry and placement\n", step, outcome, err)
-		return code
+		outcome := "refused"
+		if policy.Retryable {
+			outcome = "unknown"
+		}
+		cure := policy.Cure
+		if step != "create" && step != "create reply" && !policy.Retryable {
+			// CreateVolume already succeeded: the volume record exists.
+			cure += "; earlier steps may remain recorded; retry the identical name, geometry and placement"
+		}
+		fmt.Fprintf(stderr, "sw-block ops volume create: %s %s: %v; %s\n", step, outcome, err, cure)
+		return policy.Exit
 	}
 	q := &control.CreateVolumeRequest{VolumeId: binding.VolumeId, SizeBytes: *size, ReplicationFactor: 1, Protocol: *protocol, FrontendTransport: *transport, BlockSize: geometry.BlockSize, ChunkBytes: geometry.ChunkBytes}
 	v, err := control.NewLifecycleServiceClient(conn).CreateVolume(ctx, q)

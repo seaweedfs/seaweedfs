@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 type inspectionShell struct {
@@ -207,8 +208,9 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 	defer cancel()
 	cluster, err := readMasterClusterEvidence(ctx, s.master)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: %v\n", name, err)
-		return 1
+		policy, detail := operatorAnswer(err, answer.Shell)
+		fmt.Fprintf(stderr, "%s: %v\n", name, detail)
+		return policy.Exit
 	}
 	var value any = cluster
 	text := ops.RenderClusterEvidenceText(cluster)

@@ -6,7 +6,6 @@ import (
 	"io"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
-	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
 const unknownStartOwnerCost = "The master could not prove the current authority holder. START refuses rather than guessing from issued moves, ACKs or prepared bindings. An operator who independently knows the correct host can use the force-move operation's --target-host option; START cannot choose or print that target."
@@ -73,13 +72,13 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 	client, err := workspaceDial(v.Master)
 	if err != nil {
 		fmt.Fprintf(stderr, "sw-block volume start: volume_start_move_not_sent: %v\n", err)
-		return 1
+		return workspaceErrorExit(err)
 	}
 	defer client.Close()
 	grant, err := client.CleanMove(setup, q)
 	if err != nil {
 		fmt.Fprintf(stderr, "sw-block volume start: volume_start_move: %v; rerun the same volume start (request %s)\n", err, q.RequestId)
-		return workspaceExit(wsclient.OutcomeOf(err))
+		return workspaceErrorExit(err)
 	}
 	if grant.GetNewEpoch() != epoch+1 || grant.GetOldHost() != v.ServerID {
 		fmt.Fprintln(stderr, "sw-block volume start: volume_start_move_outcome_unknown: grant is not epoch+1; the unit was not started")

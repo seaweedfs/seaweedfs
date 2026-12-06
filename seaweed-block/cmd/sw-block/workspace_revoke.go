@@ -44,7 +44,7 @@ func runWorkspaceRevoke(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "workspace revoke: refused locally, nothing sent: %v\n", err)
-		return wsExitRefusedLocally
+		return workspaceErrorExit(err)
 	}
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -55,7 +55,7 @@ func runWorkspaceRevoke(args []string, stdout, stderr io.Writer) int {
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
 			fmt.Fprintln(stderr, "workspace revoke: outcome unknown; inspect workspace show before proceeding")
 		}
-		return workspaceExit(wsclient.OutcomeOf(err))
+		return workspaceErrorExit(err)
 	}
 	fmt.Fprintf(stdout, "revocation requested: volume %s holder %s@%d expiry_ns %d\n", id.VolumeId, id.ReplicaId, id.Epoch, lease.GetExpiresAtNs())
 	if withoutSeal {

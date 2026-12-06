@@ -50,7 +50,7 @@ func TestWorkspaceMoveUnknownPrecedesAdmissionRefusals(t *testing.T) {
 				return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", RemoteLSN: 42, Detached: true}, nil
 			})
 			reviewLegacyBind(t, h, c, ctx, "v")
-			if _, err := h.Publisher().RenewWorkspaceLease(ctx, "v", "r1", 1); err != nil {
+			if _, err := h.Publisher().RenewWorkspaceLease(ctx, "v", "r1", 1, h.formatReadProof("v", "r1", "node-a", 1)); err != nil {
 				t.Fatal(err)
 			}
 			client := control.NewWorkspaceServiceClient(c)

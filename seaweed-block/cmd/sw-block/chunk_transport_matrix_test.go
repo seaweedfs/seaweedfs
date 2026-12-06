@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -56,6 +57,7 @@ func TestOpsChunkTransportFailureMatrix(t *testing.T) {
 					continue
 				}
 				t.Run(failure.name+"/"+phase+"/"+command, func(t *testing.T) {
+					fixtureErr := answer.Record(answer.Unsent, failure.err)
 					mem := newMemChunkStore()
 					useMemChunkStore(t, mem)
 					v := cliVolume(t, mem, "transport-source", "daily")
@@ -84,18 +86,18 @@ func TestOpsChunkTransportFailureMatrix(t *testing.T) {
 					case "resolve":
 						resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) {
 							calls.Add(1)
-							return layout.VolumeID{}, failure.err
+							return layout.VolumeID{}, fixtureErr
 						}
 					case "dial":
-						dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { calls.Add(1); return nil, nil, failure.err }
+						dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { calls.Add(1); return nil, nil, fixtureErr }
 					case "census":
 						checkSingleFiler = func(context.Context, chunkstore.Filer) error {
 							calls.Add(1)
-							return fmt.Errorf("%w: configuration: %w", chunkstore.ErrNotSingleFiler, failure.err)
+							return fmt.Errorf("%w: configuration: %w", chunkstore.ErrNotSingleFiler, fixtureErr)
 						}
 					case "read":
 						dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
-							return transportLookupStore{mem, failure.err, &calls}, func() error { return nil }, nil
+							return transportLookupStore{mem, fixtureErr, &calls}, func() error { return nil }, nil
 						}
 					case "restore":
 						restoreCreateRPC = func(context.Context, string, *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
@@ -109,6 +111,11 @@ func TestOpsChunkTransportFailureMatrix(t *testing.T) {
 					wantCode, wantRetry, wantExit := "remote_unavailable", true, 75
 					if failure.name == "rpc-canceled" {
 						wantCode, wantRetry, wantExit = "canceled", false, 1
+					}
+					if phase == "reserve" || phase == "no-lease" || phase == "restore" {
+						// These are real server RPCs: the server received the
+						// request before returning its ambiguous transport status.
+						wantCode, wantRetry, wantExit = "outcome_unknown", true, 3
 					}
 					if calls.Load() == 0 || exit != wantExit || e.Code != wantCode || e.Retryable != wantRetry || (wantCode == codeUnavailableCLI && !strings.Contains(e.Message, "retry")) {
 						t.Errorf("calls=%d exit=%d answer=%+v", calls.Load(), exit, e)

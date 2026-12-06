@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
@@ -30,10 +32,10 @@ func (f TLSFiles) Check() error {
 		return nil
 	}
 	if f.Cert == "" || f.Key == "" || f.CA == "" {
-		return fmt.Errorf("mutual TLS needs a certificate, its key and a CA: got cert=%q key=%q ca=%q", f.Cert, f.Key, f.CA)
+		return answer.LocalCredential(fmt.Errorf("mutual TLS needs a certificate, its key and a CA: got cert=%q key=%q ca=%q", f.Cert, f.Key, f.CA))
 	}
-	if _, err := tls.LoadX509KeyPair(f.Cert, f.Key); err != nil {
-		return fmt.Errorf("TLS certificate %s / key %s: %w", f.Cert, f.Key, err)
+	if _, err := f.loadPair(); err != nil {
+		return err
 	}
 	_, err := f.pool()
 	return err
@@ -42,11 +44,11 @@ func (f TLSFiles) Check() error {
 func (f TLSFiles) pool() (*x509.CertPool, error) {
 	raw, err := os.ReadFile(f.CA)
 	if err != nil {
-		return nil, fmt.Errorf("TLS CA: %w", err)
+		return nil, answer.LocalCredential(fmt.Errorf("TLS CA: %w", err))
 	}
-	p := x509.NewCertPool()
-	if !p.AppendCertsFromPEM(raw) {
-		return nil, fmt.Errorf("TLS CA %s holds no PEM certificate", f.CA)
+	p, err := answer.CertificatePool(raw, time.Now())
+	if err != nil {
+		return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s: %w", f.CA, err))
 	}
 	return p, nil
 }
@@ -56,7 +58,18 @@ func (f TLSFiles) pool() (*x509.CertPool, error) {
 func (f TLSFiles) loadPair() (*tls.Certificate, error) {
 	c, err := tls.LoadX509KeyPair(f.Cert, f.Key)
 	if err != nil {
-		return nil, fmt.Errorf("TLS certificate %s / key %s: %w", f.Cert, f.Key, err)
+		return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s / key %s: %w", f.Cert, f.Key, err))
+	}
+	// Only the leaf is our local identity. The peer builds and verifies its
+	// own chain and may ignore alternative certificates sent after the leaf.
+	for _, der := range c.Certificate[:1] {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s: %w", f.Cert, err))
+		}
+		if err := answer.ValidateCertificate(cert, time.Now()); err != nil {
+			return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s: %w", f.Cert, err))
+		}
 	}
 	return &c, nil
 }
@@ -103,7 +116,28 @@ func ClientCredentials(f TLSFiles, serverName string) (grpc.DialOption, error) {
 			return f.loadPair()
 		},
 	}
-	return grpc.WithTransportCredentials(credentials.NewTLS(cfg)), nil
+	creds := credentials.NewTLS(cfg)
+	return clientTLSOption{DialOption: grpc.WithTransportCredentials(creds), credentials: creds}, nil
+}
+
+type clientTLSOption struct {
+	grpc.DialOption
+	credentials credentials.TransportCredentials
+}
+
+// A dial option may be reused for unrelated channels. Transport evidence
+// belongs to the new channel, never to the reusable credentials option.
+func observeClientTLS(opts []grpc.DialOption) []grpc.DialOption {
+	result := make([]grpc.DialOption, 0, len(opts)+2)
+	for _, option := range opts {
+		if observed, ok := option.(clientTLSOption); ok {
+			creds, evidence := answer.ObserveCredentials(observed.credentials.Clone())
+			result = append(result, grpc.WithTransportCredentials(creds), grpc.WithChainUnaryInterceptor(evidence.UnaryInterceptor), grpc.WithChainStreamInterceptor(evidence.StreamInterceptor))
+		} else {
+			result = append(result, option)
+		}
+	}
+	return result
 }
 
 // MasterConnectionAge is how long blockmaster keeps one client connection

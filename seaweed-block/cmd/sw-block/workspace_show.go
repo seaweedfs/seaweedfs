@@ -8,7 +8,6 @@ import (
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
-	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
 // Read-only M2 Granted -> Revoking -> Acked -> Moved (clean) facts,
@@ -31,7 +30,7 @@ func runWorkspaceShow(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "workspace show: refused locally, nothing sent: %v\n", err)
-		return wsExitRefusedLocally
+		return workspaceErrorExit(err)
 	}
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -39,7 +38,7 @@ func runWorkspaceShow(args []string, stdout, stderr io.Writer) int {
 	view, err := c.Show(ctx, volume)
 	if err != nil {
 		fmt.Fprintf(stderr, "workspace show: %v\n", err)
-		return workspaceExit(wsclient.OutcomeOf(err))
+		return workspaceErrorExit(err)
 	}
 	printWorkspaceView(stdout, volume, view)
 	return wsExitOK

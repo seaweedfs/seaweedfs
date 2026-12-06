@@ -134,15 +134,19 @@ sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.t
 - `blockmaster`: the control plane.
 - One `blockvolume`: volume `v1`, 256 MiB, as `walstore-chunk`, on loopback.
 
-It prints every command before it runs it, and each process logs to `<dir>/<name>.log`. It needs no `sudo` to start,
-and it never runs `sudo` itself.
+It prints every command before it runs it, and each process logs to `<dir>/<name>.log`. It never runs `sudo`
+itself.
+
+From v1.1.2 `mini` needs no `sudo` to start: it keeps the volume lock under `--dir`, prints every command with the
+absolute paths of `sw-block` and `weed`, and on a failed start prints the `--reuse` command that starts again on the
+same `--dir`. With v1.1.1, see its [known issue](docs/releases/v1.1.1.md#known-issue-sw-block-mini-as-a-non-root-user-fixed-in-v112).
 
 **What it prints for you:** the `nvme connect` command that attaches `v1`, its status URL, and the next commands
-(snapshot, checks), each with the absolute paths of `sw-block` and `weed`. After the connect, `sudo nvme list` shows
-the disk's device (for example `/dev/nvme0n1`). Snapshots of `v1` work at once, through the `sw-block ops chunk
-snapshot` command it prints. A restore into a new volume does not run inside `mini` yet; use the standalone setup for
-it. To stop: unmount `v1`, run the `sudo nvme disconnect` that `mini` printed, then press Ctrl-C. After a failed
-start, it prints the `--reuse` command that starts again on the same `--dir`.
+(snapshot, checks). After the connect, `sudo nvme list` shows the disk's device (for example `/dev/nvme0n1`).
+Snapshots of `v1` work at once, through the `sw-block ops chunk snapshot` command it prints. From v1.1.2 `mini` takes
+no scheduled snapshot (with v1.1.1 a scheduled `sched-<time>` snapshot appears soon after the start). A restore into a
+new volume does not run inside `mini` yet; use the standalone setup for it. To stop: unmount `v1`, run the
+`sudo nvme disconnect` that `mini` printed, then press Ctrl-C.
 
 **From `mini` to a real deployment:**
 
