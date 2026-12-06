@@ -36,7 +36,7 @@ func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time) err
 }
 
 // writeBudgetErrorFreed is writeBudgetError with the hold's last look at the
-// freed space (walWriteHold.checkFreed).
+// freed space (walWriteHold.check).
 func (s *WALStore) writeBudgetErrorFreed(ctx context.Context, deadline time.Time, freed func() bool) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
@@ -45,7 +45,7 @@ func (s *WALStore) writeBudgetErrorFreed(ctx context.Context, deadline time.Time
 		return context.Canceled
 	}
 	if h := holdFor(ctx, s); h != nil {
-		if err := h.checkFreed(freed); err != nil {
+		if err := h.check(freed); err != nil {
 			return err
 		}
 	}
@@ -102,7 +102,7 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		// The space is read before the budget answers: a stall is not answered
-		// while the WAL is already below the hard mark (walWriteHold.checkFreed).
+		// while the WAL is already below the hard mark (walWriteHold.check).
 		freed := func() bool { return s.admission != nil && s.walPressureRLocked() < s.admission.hardMark }
 		if err := s.writeBudgetErrorFreed(ctx, deadline, freed); err != nil {
 			return 0, err
