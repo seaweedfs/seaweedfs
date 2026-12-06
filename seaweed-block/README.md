@@ -27,7 +27,7 @@ Its first use case is agent workspaces: disks that must outlive the sandbox that
 |---|---|---|
 | Status in v1.1.x (Beta) | **Supported** within the Beta | **Preview** inside the Beta, with [known limits](docs/releases/replicated-volumes-preview.md) |
 | Where the guest's disk is | A local write-ahead log and extent on the host | A primary on the guest's host, with replicas on other hosts |
-| When `fsync` completes | Once the data is on the host's local disk | With `sync-quorum` or `sync-all`, once a quorum or every replica has it (the default `best-effort` waits for none) |
+| When `fsync` completes | Once the data is on the host's local disk | With `sync-quorum` or `sync-all`, once a quorum or every replica has it (the default `best-effort` waits for each replica's answer but completes even if every replica fails) |
 | What leaves the host | The changed 4 MiB chunks, checkpointed to SeaweedFS in the background | Every write, to the replicas |
 | Snapshots, restore, planned moves | Yes | Not yet: the two modes cannot be combined in v1.1.x |
 | After a host is lost | An operator's forced move continues from the last checkpoint in SeaweedFS | With `--cluster-spec` and the lifecycle loop enabled (`--lifecycle-product-loop-interval`, off by default), blockmaster fails a `sync-quorum` or `sync-all` volume over to a replica when its fencing round decides; the operator then starts the guest on the new primary's host. `best-effort` is not failed over automatically |
@@ -94,7 +94,8 @@ What each mode needs:
   connection.
 
 In a standalone setup the guest runs on the holder's host: remote guests are not supported in v1.1.x. The Kubernetes
-CSI driver (alpha) attaches a volume to a pod on another node.
+CSI driver (alpha) can attach a volume to a pod on another node when the chart enables an external target
+(`network.externalISCSI`, with CHAP, or `network.externalNVMe`).
 
 More: [agent workspace design](docs/design/agent-workspace-design.md), [volume lifecycle](docs/volume-lifecycle.md),
 the [core design](docs/design/block-design.md), and the [TLA+ specifications](docs/spec/README.md) of the
@@ -107,11 +108,12 @@ protocols where a bug would lose data.
   <img src="docs/assets/measured-results-light.svg" alt="Time on Seaweed Block relative to a local disk, over NVMe/TCP loopback: npm ci 1.00, git clone 1.02, untar 100,000 files 1.04, cold find and stat 0.97, 2,000 create plus write plus fsync 1.52, guest fsync median 1.31." width="100%">
 </picture>
 
-Metadata-heavy agent work runs at local-disk speed, timing the operation itself (with the guest's final `syncfs`, 11-23%
-slower); `fsync` latency and `fsync`-bound work are 1.3 to 1.5 times local. These are lab runs of pre-release builds
-(the first four rows on the `walstore` engine, the last two on `walstore-chunk`) on Firecracker microVMs over NVMe/TCP
-loopback, median of 3: measurements, not SLOs. Every number and how it was measured, with the build where it was
-recorded: [workspace measurements](docs/workspace-measurements.md).
+Metadata-heavy agent work runs at local-disk speed, timing the operation itself (with the guest's final `syncfs`, the
+first three rows are 11-23% slower, and untar of 5,000 small files takes about 2.2 times as long); `fsync` latency and
+`fsync`-bound work are 1.3 to 1.5 times local. These are lab runs of pre-release builds (the first four rows on the
+`walstore` engine, the last two on `walstore-chunk`) on Firecracker microVMs over NVMe/TCP loopback, median of 3:
+measurements, not SLOs. Every number and how it was measured, with the build where it was recorded: [workspace
+measurements](docs/workspace-measurements.md).
 
 ## Quick start, explained
 
