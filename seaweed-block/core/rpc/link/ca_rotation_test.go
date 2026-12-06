@@ -63,14 +63,19 @@ func TestMasterLinkCARotationUsesTheVerifiedChain(t *testing.T) {
 	for _, row := range []struct {
 		name        string
 		from, until time.Time
+		malformed   bool
 	}{
-		{"expired", now.Add(-2 * time.Hour), now.Add(-time.Hour)},
-		{"future", now.Add(time.Hour), now.Add(2 * time.Hour)},
+		{"expired", now.Add(-2 * time.Hour), now.Add(-time.Hour), false},
+		{"future", now.Add(time.Hour), now.Add(2 * time.Hour), false},
+		{"malformed", now.Add(-2 * time.Hour), now.Add(-time.Hour), true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			dir := t.TempDir()
 			good := authtest.NewCA(t, "rotation-good")
 			badPEM, badClient, badKey := datedRotationRoot(t, dir, row.from, row.until)
+			if row.malformed {
+				badPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not an X.509 certificate")})
+			}
 			caPath := filepath.Join(dir, "rotation-ca.pem")
 			if err := os.WriteFile(caPath, append(append([]byte{}, good.PEM...), badPEM...), 0o600); err != nil {
 				t.Fatal(err)
