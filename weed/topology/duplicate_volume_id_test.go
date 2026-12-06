@@ -908,3 +908,35 @@ func TestEcReleaseFollowsServerMarkingItWritable(t *testing.T) {
 	require.True(t, isWritable(t, topo, v), "the release must restore the flag the server last sent")
 	require.Empty(t, recorder.to(dn1), "the master never marked the copy")
 }
+
+func TestEcReleaseIgnoresMarkReportedDuringPush(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	var echoed atomic.Bool
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		// the server applies the mark and reports it before the push returns
+		if readOnly && echoed.CompareAndSwap(false, true) {
+			topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+				Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true, ReadOnlyCanDelete: true,
+			}}, dn)
+		}
+		return recorder.push(dn, vid, readOnly)
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	mountEcShards(topo, dn1, 7, 0, 1, 2, 3, 4, 5, 6)
+	mountEcShards(topo, dn2, 7, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, echoed.Load())
+
+	deleteEcShards(topo, dn2, 7, 7, 8, 9, 10, 11, 12, 13)
+	deleteEcShards(topo, dn1, 7, 0, 1, 2, 3, 4, 5, 6)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.True(t, isWritable(t, topo, v), "the decoded volume must end writable")
+	requireReleasedLast(t, recorder.to(dn1))
+}

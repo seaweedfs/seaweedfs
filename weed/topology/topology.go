@@ -187,6 +187,9 @@ type quarantinedVolumeState struct {
 	reported bool
 	enforced bool
 	retry    bool
+	// marking is set while the read-only mark is pushed: the server can
+	// apply it, and report it, before the push returns
+	marking bool
 }
 
 type quarantinePushLock struct {
@@ -210,15 +213,33 @@ func (t *Topology) pushQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 }
 
 // sendQuarantine runs the record check and remote mark; the caller holds
-// the replica's push lock.
+// the replica's push lock. A read-only mark that lands is recorded as
+// enforced in the step that ends its marking window.
 func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (bool, error) {
+	q := quarantinedVolume{dn.Id(), vid}
 	t.quarantineLock.Lock()
-	_, exists := t.quarantinedVolumeIds.Load(quarantinedVolume{dn.Id(), vid})
+	v, exists := t.quarantinedVolumeIds.Load(q)
+	if exists && readOnly {
+		state := v.(quarantinedVolumeState)
+		state.marking = true
+		t.quarantinedVolumeIds.Store(q, state)
+	}
 	t.quarantineLock.Unlock()
 	if exists != readOnly {
 		return false, nil
 	}
-	return true, t.QuarantineVolumeFn(dn, vid, readOnly)
+	err := t.QuarantineVolumeFn(dn, vid, readOnly)
+	if readOnly {
+		t.quarantineLock.Lock()
+		if v, ok := t.quarantinedVolumeIds.Load(q); ok {
+			state := v.(quarantinedVolumeState)
+			state.marking = false
+			state.enforced = state.enforced || err == nil
+			t.quarantinedVolumeIds.Store(q, state)
+		}
+		t.quarantineLock.Unlock()
+	}
+	return true, err
 }
 
 // releaseQuarantineWritable pushes the writable mark and re-arms the record
@@ -317,11 +338,11 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 		return vi
 	}
 	state := v.(quarantinedVolumeState)
-	// Once the mark lands a report that reads like it, read-only but taking
-	// deletes, may be the mark itself. Any other report is the server's own:
-	// writable after a restart, volume.mark or a vacuum reopening the copy,
-	// or frozen harder by a mark that refuses deletes too.
-	if !state.enforced || !vi.ReadOnly || !vi.ReadOnlyCanDelete {
+	// Once the mark is pushed a report that reads like it, read-only but
+	// taking deletes, may be the mark itself. Any other report is the
+	// server's own: writable after a restart, volume.mark or a vacuum
+	// reopening the copy, or frozen harder by a mark that refuses deletes too.
+	if !(state.enforced || state.marking) || !vi.ReadOnly || !vi.ReadOnlyCanDelete {
 		state.reported = vi.ReadOnly
 	}
 	// stored before any push: a report arriving while it runs is newer
@@ -336,21 +357,7 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	// The server holds the copy writable: the mark never landed, or the
 	// server lost it (restart, manual unquarantine); push it while the
 	// conflict stands. The call is remote, so it runs outside the lock.
-	pushed, err := t.pushQuarantine(dn, vi.Id, true)
-	if pushed && err == nil {
-		state.enforced = true
-	}
-	t.quarantineLock.Lock()
-	cur, still := t.quarantinedVolumeIds.Load(q)
-	if still {
-		latest := cur.(quarantinedVolumeState)
-		latest.enforced = latest.enforced || state.enforced
-		t.quarantinedVolumeIds.Store(q, latest)
-		t.quarantineLock.Unlock()
-		return vi
-	}
-	t.quarantineLock.Unlock()
-	if state.enforced {
+	if pushed, err := t.pushQuarantine(dn, vi.Id, true); pushed && err == nil && !t.isQuarantined(dn, vi.Id) {
 		// The conflict resolved while the push was in flight; leave the
 		// server consistent with the released layout.
 		t.releaseQuarantineWritable(dn, vi.Id)
@@ -1193,21 +1200,7 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			// enforceQuarantine pushes once the server reports it writable
 			return
 		}
-		pushed, err := t.pushQuarantine(n, v.Id, true)
-		if err != nil {
-			return
-		}
-		t.quarantineLock.Lock()
-		val, ok := t.quarantinedVolumeIds.Load(q)
-		if ok {
-			state := val.(quarantinedVolumeState)
-			state.enforced = state.enforced || pushed
-			t.quarantinedVolumeIds.Store(q, state)
-			t.quarantineLock.Unlock()
-			return
-		}
-		t.quarantineLock.Unlock()
-		if pushed && !reported {
+		if pushed, err := t.pushQuarantine(n, v.Id, true); pushed && err == nil && !t.isQuarantined(n, v.Id) {
 			// The conflict resolved while the push was in flight; leave the
 			// server consistent with the released layout.
 			t.releaseQuarantineWritable(n, v.Id)
