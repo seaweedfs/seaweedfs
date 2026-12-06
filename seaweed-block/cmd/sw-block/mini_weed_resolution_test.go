@@ -65,7 +65,7 @@ func TestMiniWeedSymlinkParentKeepsSelectedExecutable(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, record.Weed)
-		if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
+		if !strings.Contains(out.String(), "+ "+shQuote(record.Weed)+" ") {
 			t.Fatalf("selected executable was not launched: %s", out.String())
 		}
 		if _, err := os.Stat(ran); err != nil {
