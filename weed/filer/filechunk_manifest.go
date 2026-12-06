@@ -711,11 +711,18 @@ func doMaybeManifestize(saveFunc SaveDataAsChunkFunctionType, inputChunks []*fil
 
 func mergeIntoManifest(saveFunc SaveDataAsChunkFunctionType, dataChunks []*filer_pb.FileChunk) (manifestChunk *filer_pb.FileChunk, err error) {
 
-	filer_pb.BeforeEntrySerialization(dataChunks)
+	// The manifest holds its chunks in compact form (a file id object, no id
+	// string). Convert copies: the caller's chunks may be shared. A mount
+	// folds the chunks of an open file while its uploads read them.
+	serialized := make([]*filer_pb.FileChunk, len(dataChunks))
+	for i, chunk := range dataChunks {
+		serialized[i] = proto.Clone(chunk).(*filer_pb.FileChunk)
+	}
+	filer_pb.BeforeEntrySerialization(serialized)
 
 	// create and serialize the manifest
 	data, serErr := proto.Marshal(&filer_pb.FileChunkManifest{
-		Chunks: dataChunks,
+		Chunks: serialized,
 	})
 	if serErr != nil {
 		return nil, fmt.Errorf("serializing manifest: %w", serErr)
