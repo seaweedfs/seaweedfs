@@ -121,9 +121,9 @@ systemd and root access.
 filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`, including the authority
 store and any lifecycle store. A different directory on the same filesystem is not enough.
 
-In v1.1.2, with the state directory on its own filesystem, blockmaster's start no longer syncs any directory on the shared filesystem.
-Run `sync` after creating and mounting it. This commits the installer's mount-point entry on its parent
-filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
+In v1.1.2, with the state directory on its own filesystem, blockmaster's start no longer syncs any directory on
+the shared filesystem. Run `sync` after creating and mounting the state filesystem. This commits the installer's
+mount-point entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
 [directory recovery](design/lifecycle-directory-sync.md).
 
 Under one buffered-write load, three starts per case measured shared-filesystem warm/cold medians of
