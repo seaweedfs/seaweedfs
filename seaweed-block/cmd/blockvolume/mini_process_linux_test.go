@@ -267,7 +267,8 @@ func (p *ownedMini) stopGroup(t *testing.T) {
 		leader, err := readLeader(pgid)
 		if err != nil || leader.key != p.leaderKey || (leader.state != "T" && leader.state != "t") || unix.PidfdSendSignal(leaderFD, 0, nil, 0) != nil {
 			if time.Now().After(deadline) {
-				miniFailStop(t, "leader incarnation not held during member capture")
+				p.captureExpired(t, "leader incarnation not held during member capture")
+				return
 			}
 			time.Sleep(5 * time.Millisecond)
 			continue
@@ -305,7 +306,8 @@ func (p *ownedMini) stopGroup(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			miniFailStop(t, "descendant capture did not quiesce")
+			p.captureExpired(t, "descendant capture did not quiesce")
+			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -324,6 +326,17 @@ func (p *ownedMini) stopGroup(t *testing.T) {
 	}
 	_ = p.join(t, 5*time.Second)
 	p.assertStopped(t)
+}
+
+// A leader that exits as the capture window closes settles through assertStopped.
+func (p *ownedMini) captureExpired(t *testing.T, why string) {
+	t.Helper()
+	select {
+	case <-p.done:
+		p.assertStopped(t)
+	default:
+		miniFailStop(t, why)
+	}
 }
 func (p *ownedMini) assertStopped(t *testing.T) {
 	t.Helper()
@@ -462,7 +475,7 @@ func TestMiniSettledCleanupDoesNotSignal(t *testing.T) {
 }
 
 func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
-	for _, mode := range []string{"join", "residue", "missed-member", "settled", "capture-settled", "capture-residue", "natural", "watchdog"} {
+	for _, mode := range []string{"join", "residue", "missed-member", "settled", "capture-settled", "capture-residue", "capture-expired-settled", "capture-expired-residue", "natural", "watchdog"} {
 		t.Run(mode, func(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "cleanup-ran")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -477,7 +490,7 @@ func TestMiniCleanupFailStopAndSettlement(t *testing.T) {
 			err = p.join(t, 3*time.Second)
 			p.assertStopped(t)
 			_, statErr := os.Stat(marker)
-			if mode == "settled" || mode == "capture-settled" || mode == "natural" {
+			if mode == "settled" || mode == "capture-settled" || mode == "capture-expired-settled" || mode == "natural" {
 				if err != nil || statErr != nil {
 					t.Fatalf("positive cleanup twin: err=%v marker=%v", err, statErr)
 				}
@@ -522,16 +535,19 @@ func TestMiniCleanupFailStopHelper(t *testing.T) {
 		close(p.done)
 		p.census = func() []int { return nil }
 		p.assertStopped(t)
-	case "capture-settled", "capture-residue":
+	case "capture-settled", "capture-residue", "capture-expired-settled", "capture-expired-residue":
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		p := startOwnedMini(t, ctx, "/bin/sleep", "60")
 		p.censusWait = 10 * time.Millisecond
-		if mode == "capture-residue" {
+		if strings.HasSuffix(mode, "-residue") {
 			p.census = func() []int { return []int{1234} }
 			p.groupExists = func() bool { return true }
 		}
 		p.captureLeader = func(int) (miniProcInfo, error) {
+			if strings.HasPrefix(mode, "capture-expired") {
+				time.Sleep(1100 * time.Millisecond) // past the one-second capture window
+			}
 			_ = p.signalLeader(unix.SIGKILL)
 			_ = p.join(t, time.Second)
 			return miniProcInfo{}, os.ErrNotExist
