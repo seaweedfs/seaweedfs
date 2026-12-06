@@ -11,6 +11,11 @@ Seaweed Block gives a VM, sandbox or container a plain block device over NVMe/TC
 the host and its changed data is checkpointed to your SeaweedFS, or every write is copied to replicas on other hosts.
 Its first use case is agent workspaces: disks that must outlive the sandbox that uses them.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-overview-dark.svg">
+  <img src="docs/assets/seaweed-block-mode-overview-light.svg" alt="Seaweed Block in two modes. One blockmaster per cluster issues epochs and leases and decides failover; the sw-block CLI talks to it. Left, checkpointed local block (supported): on a host, the guest writes over NVMe/TCP or iSCSI to blockvolume, which completes write and fsync on its local write-ahead log and extent and checkpoints the changed 4 MiB chunks to SeaweedFS (master, volume servers and filer) in the background; blockmaster reads the HEAD records from the filer. Right, replicated network block (preview): the guest writes to the primary blockvolume, which sends every write to replica blockvolumes on other hosts; SeaweedFS is not used." width="100%">
+</picture>
+
 **[Quick start](#quick-start-explained)** · [Two modes](#two-modes) · [Architecture](#architecture) ·
 [Project status](#project-status) · [Documentation](#documentation)
 
