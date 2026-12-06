@@ -155,3 +155,45 @@ func TestWALWriteHoldFinalWithoutDeviceTimerWaitsThirtySeconds(t *testing.T) {
 		}
 	})
 }
+
+// A held writer whose reclaim window ends just after a flush cycle freed WAL
+// space is admitted, not answered wal_reclaim_stalled. The cycle writes its
+// extents (progress), its extent fsync is slow (5 s), and it persists the
+// checkpoint 1 ms before the writer's window ends; the cycle records its
+// reclaimed bytes 10 ms later. On its next poll the writer sees no newer
+// progress, but the space it waits for is already free.
+func TestWALWriteHoldIsAdmittedWhenReclaimFreedSpaceBeforeTheWindowEnds(t *testing.T) {
+	s := admissionPressureV3(t, 15)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+		defer cancel()
+		var freedBeforeCount bool
+		s.flusher.afterExtentSyncForTest = func() { time.Sleep(5 * time.Second) }
+		s.flusher.afterCheckpointPublishForTest = func() {
+			freedBeforeCount = s.admission.walUsed() < s.admission.hardMark
+			time.Sleep(10 * time.Millisecond)
+		}
+		flushed := make(chan error, 1)
+		go func() {
+			// Off the writer's 2 ms poll grid: the extent write lands at
+			// 1.001 s and the writer sees it at 1.002 s, so its window ends at
+			// 6.002 s; the checkpoint lands at 6.001 s.
+			time.Sleep(time.Second + time.Millisecond)
+			flushed <- s.flusher.flushOnce()
+		}()
+		_, err := s.WriteContext(ctx, 16, blk(16))
+		FinishWALWriteHold(ctx, err)
+		if ferr := <-flushed; ferr != nil {
+			t.Fatal(ferr)
+		}
+		if !freedBeforeCount {
+			t.Fatal("the interleaving did not happen: the checkpoint did not take the WAL below the hard mark before the cycle counted its reclaim")
+		}
+		if err != nil {
+			t.Fatalf("the writer was refused after the WAL space it waited for was freed: %v", err)
+		}
+		if got, err := s.Read(16); err != nil || !bytes.Equal(got, blk(16)) {
+			t.Fatalf("post-hold bytes: %v", err)
+		}
+	})
+}
