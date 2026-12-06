@@ -1,0 +1,867 @@
+//go:build subprocess && chunkstore_integration
+
+package main_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
+)
+
+// A rack outage under a released SeaweedFS (no degraded volume growth): the
+// chunk store asks for replication 020 (one copy in each of three racks) on
+// three volume servers in rackA, rackB and rackC, and rackC's server is
+// stopped. No 020 volume stays writable and none can be grown, so every
+// chunk upload is refused while the guest keeps writing to its local WAL.
+//
+// Every outcome is the product's typed answer: guest I/O over NVMe/TCP, the
+// holder's /chunk/cut, /chunk/snapshot (an operation read by its handle) and
+// /chunk/detach HTTP status and answer code, the restore's answer as
+// "ops chunk restore" prints it, HEAD as "ops chunk show" reads it, the
+// snapshot list as "ops chunk snapshots" prints it, and orphans as
+// "ops chunk verify --orphans" reports them. The master writes a restore
+// target's objects, so it asks for 020 too.
+//
+// Order: a baseline cut and a snapshot with every rack up; guest load; the
+// outage; guest load; then, during the outage, a cut, a snapshot, a restore
+// of the pre-outage snapshot into a new volume, and a plain detach last.
+// Then recovery: rackC's server restarts, and each interrupted request is
+// repeated as it was asked: the snapshot resumed by its request id (before
+// the plain detach, since a detached volume admits no snapshot), the plain
+// detach, the restore.
+//
+// Asserted (the model's answers): during the outage the cut, the snapshot,
+// the restore and the plain detach each answer within the bound and none
+// succeeds; the snapshot stops at its resumable "stalled" state and the
+// CLI resuming it answers no_progress, retryable; the restore answers
+// outcome_unknown, retryable, with its target listed as a dependent of the
+// source snapshot; the plain detach answers 503 cut_stalled, retryable,
+// "I/O stays stopped", and then settles as a stop-abort: with the filer
+// answering, a guest write completes within 30 s and HEAD is live with the
+// same holder, claim and epoch, its generation past the baseline's and its
+// committed image unchanged; HEAD's committed image (current root and
+// position) and the pre-outage snapshot's root are unchanged. After
+// recovery the same requests complete: the snapshot succeeds and is
+// listed; the plain detach answers 200 and HEAD is detached with the same
+// holder, claim and epoch at a position no older than the newest LSN the
+// holder reported written after the last outage-time guest write; the
+// restore succeeds. Recorded, one grep-able "E9-OUTAGE step N"
+// line per step: guest write and flush latency before and during the
+// outage, each answer and the time to it, HEAD, the snapshot list and the
+// orphan count.
+//
+// The cut and the detach run with a 90 s no-progress window (timeoutMs on
+// the request, as "ops chunk cut --timeout 90s" sends it), not the 5 min
+// default. A snapshot's timeoutMs bounds only its admission; the snapshot
+// operation itself runs under the product's default cut window (5 min).
+// Per-attempt upload timing (the 30 s CutRequestTimeout of each chunk
+// upload) has no typed surface; only the final answer is observed.
+//
+// About 15-25 minutes, at most about 60: go test -timeout 75m.
+const (
+	e9Window      = 90 * time.Second
+	e9IOBound     = 20 * time.Second // one guest command's answer bound
+	e9AnswerBound = 8 * time.Minute  // a cut or detach must answer within this
+	e9RepeatBound = 5 * time.Minute  // a client repeats a retryable answer for this long after the outage
+)
+
+func TestE9RackOutageOnAReleasedStore(t *testing.T) {
+	racks := []string{"rackA", "rackB", "rackC"}
+	var vols []weedtest.Volume
+	for _, r := range racks {
+		vols = append(vols, weedtest.Volume{DataCenter: "dc1", Rack: r, Max: 16})
+	}
+	cluster := startWorkspaceWeedWith(t, t.TempDir(), w4WeedOpts{VolumeSizeLimitMB: 256, Volumes: vols})
+	// The harness's readiness probe asks for the default placement; wait
+	// until a 020 placement is writable too (every server registered).
+	await020 := func(within time.Duration) (time.Duration, error) {
+		start := time.Now()
+		probe, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: cluster.filerGRPC, Collection: "swblock", Replication: "020", AssignPath: "/swblock/vols/probe"})
+		if err != nil {
+			return 0, err
+		}
+		defer probe.Close()
+		for end := start.Add(within); ; time.Sleep(500 * time.Millisecond) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err := probe.Put(ctx, []byte("probe-020"))
+			cancel()
+			if err == nil {
+				return time.Since(start), nil
+			}
+			if time.Now().After(end) {
+				return time.Since(start), err
+			}
+		}
+	}
+	if _, err := await020(60 * time.Second); err != nil {
+		t.Fatalf("no 020 placement writable within 60s of the cluster start: %v", err)
+	}
+	// No mutual TLS: the test speaks to the holder's chunk control over HTTP.
+	env := startHandoffEnvOnCluster(t, 1, []string{"v2"}, nil, false, cluster, "--chunk-replication", "020")
+	env.volExtra = []string{"--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off", "--chunk-replication", "020"}
+	holder := env.start(t, "blockvolume-e9", "s1")
+	env.adopt(t, holder, "s1")
+	status := env.hosts["s1"].status
+
+	head := func() layoutHeadRecord {
+		out, _ := env.h.command(t, env.chunkShow()...)
+		hd, err := parseLayoutHead(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hd
+	}
+	image := func(h layoutHeadRecord) string { return fmt.Sprintf("%s@%d", h.Current, h.Position) }
+
+	snapList := func() string {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		list, err := env.listSnapshots(ctx, "v1", "")
+		if err != nil {
+			return "unreadable: " + firstLine(err.Error())
+		}
+		var parts []string
+		for _, s := range list {
+			parts = append(parts, fmt.Sprintf("%s root=%s dependents=%v", s.Name, s.Root, s.Dependents))
+		}
+		return fmt.Sprintf("%d [%s]", len(list), strings.Join(parts, "; "))
+	}
+	const baseSnap = "e9-base"
+
+	// 1. A volume with a committed image: baseline written, one cut, one
+	// snapshot (the restore source).
+	env.writeCutCrashImage(t, 'A')
+	snaps0 := snapList()
+	baseCut := e9Handle(t, status, "/chunk/cut", map[string]any{"volumeID": "v1", "timeoutMs": e9Window.Milliseconds()})
+	if baseCut.status != http.StatusOK {
+		t.Fatalf("baseline cut with every rack up: HTTP %d %s: %s", baseCut.status, baseCut.code, baseCut.message)
+	}
+	baseSnapshot := e9Snapshot(t, status, baseSnap)
+	if baseSnapshot.state != "succeeded" {
+		t.Fatalf("baseline snapshot with every rack up: HTTP %d state %q %s: %s", baseSnapshot.status, baseSnapshot.state, baseSnapshot.code, baseSnapshot.message)
+	}
+	h1 := head()
+	if h1.State != "" || len(h1.Current) == 0 || string(h1.Current) == "null" {
+		t.Fatalf("baseline HEAD %+v: want a live HEAD with a committed image", h1)
+	}
+	baseRoot := e9SnapshotRoot(t, env, baseSnap)
+	orphans1 := e9Orphans(t, env)
+	t.Logf("E9-OUTAGE step 1 baseline cut HTTP %d in %s; snapshot %s HTTP %d in %s root=%s; HEAD gen=%d epoch=%d position=%d state=%q image=%s; orphans=%s; snapshots before=%s after=%s",
+		baseCut.status, baseCut.at.Round(time.Millisecond), baseSnap, baseSnapshot.status, baseSnapshot.at.Round(time.Millisecond), baseRoot,
+		h1.Gen, h1.Epoch, h1.Position, h1.State, image(h1), orphans1, snaps0, snapList())
+
+	// 2. Guest write latency with every rack up.
+	before := e9GuestLoad(t, env, 20*time.Second, 'B')
+	t.Logf("E9-OUTAGE step 2 racks up %s", before)
+
+	// 3. rackC's server stops; guest write latency during the outage.
+	cluster.stopProc(t, w4VolumeProc(len(racks)-1))
+	downAt := time.Now()
+	during := e9GuestLoad(t, env, 60*time.Second, 'C')
+	lsn3 := e9WrittenLSN(t, status)
+	t.Logf("E9-OUTAGE step 3 rackC down %s; holder written LSN %s", during, lsn3)
+
+	// 4. A cut during the outage.
+	snaps4 := snapList()
+	cut := e9Handle(t, status, "/chunk/cut", map[string]any{"volumeID": "v1", "timeoutMs": e9Window.Milliseconds()})
+	t.Logf("E9-OUTAGE step 4 cut window=%s: HTTP %d code=%q retryable=%v after %s (outage age %s): %s; snapshots before=%s after=%s",
+		e9Window, cut.status, cut.code, cut.retryable, cut.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(cut.message), snaps4, snapList())
+	if cut.status == http.StatusOK {
+		t.Errorf("step 4: a cut succeeded while no 020 placement can be written (HEAD gen %v)", cut.headGen)
+	}
+	if cut.status == 0 {
+		t.Errorf("step 4: the cut gave no typed answer within %s", e9AnswerBound)
+	}
+
+	// 5. A snapshot during the outage: its operation stops at the
+	// resumable "stalled" state; the CLI asked again with the same request
+	// id answers no_progress, retryable.
+	const outageSnap = "e9-outage"
+	snaps5 := snapList()
+	snap := e9Snapshot(t, status, outageSnap)
+	snapCLIArgs := []string{"ops", "chunk", "snapshot", "--volume", "v1", "--status-addr", status, "--name", outageSnap, "--request-id", e9SnapshotRequestID(outageSnap)}
+	snapCLI := e9CLI(t, env, snapCLIArgs...)
+	t.Logf("E9-OUTAGE step 5 snapshot: HTTP %d code=%q state=%q after %s (outage age %s): %s; CLI same request id: exit %d code=%q retryable=%v after %s: %s; snapshots before=%s after=%s",
+		snap.status, snap.code, snap.state, snap.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(snap.message),
+		snapCLI.exit, snapCLI.code, snapCLI.retryable, snapCLI.at.Round(time.Millisecond), firstLine(snapCLI.message), snaps5, snapList())
+	if snap.state != "stalled" {
+		t.Errorf("step 5: the snapshot answered HTTP %d state %q code %q within %s, not the resumable \"stalled\"", snap.status, snap.state, snap.code, e9AnswerBound)
+	}
+	if snapCLI.exit == 0 || snapCLI.code != "no_progress" || !snapCLI.retryable {
+		t.Errorf("step 5: the CLI resuming the snapshot answered exit %d code %q retryable %v; want no_progress, retryable", snapCLI.exit, snapCLI.code, snapCLI.retryable)
+	}
+
+	// 6. A restore of the pre-outage snapshot into a new volume during the
+	// outage (the product restores into a new volume, never in place).
+	snaps6 := snapList()
+	restoreArgs := []string{"ops", "chunk", "restore", "--master", env.h.masterAddr, "--source", "v1", "--snapshot", baseSnap, "--target", "v2",
+		"--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath}
+	restore := e9CLI(t, env, restoreArgs...)
+	deps6 := e9SnapshotDependents(t, env, baseSnap)
+	t.Logf("E9-OUTAGE step 6 restore %s -> v2: exit %d code=%q retryable=%v after %s (outage age %s): %s; %s dependents=%v; snapshots before=%s after=%s",
+		baseSnap, restore.exit, restore.code, restore.retryable, restore.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(restore.message), baseSnap, deps6, snaps6, snapList())
+	switch {
+	case restore.exit == 0:
+		t.Errorf("step 6: a restore succeeded while no 020 placement can be written: %s", restore.message)
+	case restore.exit < 0:
+		t.Errorf("step 6: the restore gave no answer within %s: %s", e9AnswerBound, restore.message)
+	case restore.code != "outcome_unknown" || !restore.retryable:
+		t.Errorf("step 6: the restore answered exit %d code %q retryable %v; want outcome_unknown, retryable", restore.exit, restore.code, restore.retryable)
+	}
+	if !e9HasDependent(deps6, "v2") {
+		t.Errorf("step 6: snapshot %s lists dependents %v; want the pending target v2", baseSnap, deps6)
+	}
+
+	// 7. A plain detach during the outage, last.
+	hPre := head()
+	snaps7 := snapList()
+	detach := e9Handle(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()})
+	t.Logf("E9-OUTAGE step 7 plain detach window=%s: HTTP %d code=%q retryable=%v after %s: %s; snapshots before=%s after=%s",
+		e9Window, detach.status, detach.code, detach.retryable, detach.at.Round(time.Millisecond), firstLine(detach.message), snaps7, snapList())
+	switch {
+	case detach.status == http.StatusOK:
+		t.Errorf("step 7: a plain detach succeeded while no 020 placement can be written (HEAD gen %v)", detach.headGen)
+	case detach.status == 0:
+		t.Errorf("step 7: the plain detach gave no typed answer within %s", e9AnswerBound)
+	case detach.status != http.StatusServiceUnavailable || detach.code != "cut_stalled" || !detach.retryable || !strings.Contains(detach.message, "I/O stays stopped"):
+		t.Errorf("step 7: the plain detach answered HTTP %d %q retryable %v %q; want 503 cut_stalled, retryable, \"I/O stays stopped\"", detach.status, detach.code, detach.retryable, detach.message)
+	}
+	// The detach settles as a stop-abort: I/O stays stopped only while the
+	// stop is unsettled; with the filer answering, the holder writes a
+	// stop-abort HEAD (nothing published) and serving resumes. A guest write
+	// is tried every 2 s until one completes or 30 s pass.
+	settleStart := time.Now()
+	var probes []string
+	completed := false
+	for !completed && time.Since(settleStart) < 30*time.Second {
+		bound := min(10*time.Second, 30*time.Second-time.Since(settleStart))
+		r := e9WriteProbe(env, bound)
+		probes = append(probes, r)
+		if completed = r == "completed"; !completed {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	lsn7 := e9WrittenLSN(t, status)
+	h7 := head()
+	t.Logf("E9-OUTAGE step 7 guest write after the detach: completed=%v after %s, %d tries %v; holder written LSN %s; HEAD gen=%d epoch=%d holder=%q claim=%q position=%d state=%q image=%s (before the detach gen=%d epoch=%d holder=%q claim=%q)",
+		completed, time.Since(settleStart).Round(time.Millisecond), len(probes), probes, lsn7, h7.Gen, h7.Epoch, h7.Holder, h7.ClaimID, h7.Position, h7.State, image(h7),
+		hPre.Gen, hPre.Epoch, hPre.Holder, hPre.ClaimID)
+	if !completed {
+		t.Errorf("step 7: no guest write completed within 30s of the detach's answer: %v", probes)
+	}
+	if h7.State != "" || h7.Holder != hPre.Holder || h7.ClaimID != hPre.ClaimID || h7.Epoch != hPre.Epoch || h7.Gen <= h1.Gen || image(h7) != image(h1) {
+		t.Errorf("step 7: HEAD after the detach is state %q holder %q claim %q epoch %d gen %d image %s; want the stop-abort settlement: live, holder %q claim %q epoch %d, gen past %d, image %s",
+			h7.State, h7.Holder, h7.ClaimID, h7.Epoch, h7.Gen, image(h7), hPre.Holder, hPre.ClaimID, hPre.Epoch, h1.Gen, image(h1))
+	}
+
+	// 8. HEAD's committed image is the baseline's and the pre-outage
+	// snapshot names the same root; orphans recorded.
+	h8 := head()
+	root8 := e9SnapshotRoot(t, env, baseSnap)
+	orphans8 := e9Orphans(t, env)
+	t.Logf("E9-OUTAGE step 8 HEAD gen=%d epoch=%d position=%d state=%q image=%s (baseline gen=%d image=%s); snapshot %s root=%s (baseline %s); orphans=%s (baseline %s); snapshots=%s",
+		h8.Gen, h8.Epoch, h8.Position, h8.State, image(h8), h1.Gen, image(h1), baseSnap, root8, baseRoot, orphans8, orphans1, snapList())
+	if image(h8) != image(h1) {
+		t.Errorf("step 8: HEAD's committed image moved during the outage: %s -> %s", image(h1), image(h8))
+	}
+	if root8 != baseRoot {
+		t.Errorf("step 8: snapshot %s's root moved during the outage: %s -> %s", baseSnap, baseRoot, root8)
+	}
+
+	// 9. Recovery: rackC's server restarts (same data directory, port and
+	// rack) and a 020 placement is writable again.
+	cluster.restartProc(t, w4VolumeProc(len(racks)-1))
+	took, err := await020(3 * time.Minute)
+	t.Logf("E9-OUTAGE step 9 rackC restarted after an outage of %s; 020 writable after %s (err %v)", time.Since(downAt).Round(time.Second), took.Round(time.Millisecond), err)
+	if err != nil {
+		t.Fatalf("step 9: no 020 placement writable within 3m of rackC's restart: %v", err)
+	}
+
+	// 10. The stalled snapshot resumed with its request id succeeds (before
+	// the detach: a detached volume admits no snapshot, a resumed one
+	// included).
+	// A client repeats a retryable answer: every 5 s for at most 5 min.
+	snaps10 := snapList()
+	start10 := time.Now()
+	var resumed e9CLIAnswer
+	var first10 string
+	tries10 := 0
+	for {
+		tries10++
+		resumed = e9CLI(t, env, snapCLIArgs...)
+		if tries10 == 1 {
+			first10 = fmt.Sprintf("exit %d code=%q: %s", resumed.exit, resumed.code, firstLine(resumed.message))
+		}
+		if resumed.exit == 0 || !resumed.retryable || time.Since(start10) > e9RepeatBound {
+			break
+		}
+		time.Sleep(5 * time.Second)
+	}
+	listed := e9SnapshotListed(t, env, outageSnap)
+	t.Logf("E9-OUTAGE step 10 snapshot resumed with its request id: %d tries over %s, first %s; last exit %d code=%q: %s; %s listed=%v; snapshots before=%s after=%s",
+		tries10, time.Since(start10).Round(time.Millisecond), first10, resumed.exit, resumed.code, firstLine(resumed.message), outageSnap, listed, snaps10, snapList())
+	if resumed.exit != 0 || !listed {
+		t.Errorf("step 10: the resumed snapshot answered exit %d code %q, listed %v; want success and %s listed", resumed.exit, resumed.code, listed, outageSnap)
+	}
+
+	// 11. The same plain detach, repeated, completes: HEAD is detached with
+	// the holder, claim and epoch it had, at a position no older than the
+	// newest LSN written after the last outage-time guest write.
+	snaps11 := snapList()
+	start11 := time.Now()
+	var detached e9Answer
+	var first11 string
+	tries11 := 0
+	for {
+		tries11++
+		detached = e9Handle(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()})
+		if tries11 == 1 {
+			first11 = fmt.Sprintf("HTTP %d code=%q", detached.status, detached.code)
+		}
+		if detached.status == http.StatusOK || !detached.retryable || time.Since(start11) > e9RepeatBound {
+			break
+		}
+		time.Sleep(5 * time.Second)
+	}
+	h11 := head()
+	t.Logf("E9-OUTAGE step 11 plain detach repeated: %d tries over %s, first %s; last HTTP %d code=%q retryable=%v after %s: %s; HEAD gen=%d epoch=%d holder=%q claim=%q position=%d state=%q image=%s (written LSN after step 3 %s, after step 7 %s); snapshots before=%s after=%s",
+		tries11, time.Since(start11).Round(time.Millisecond), first11, detached.status, detached.code, detached.retryable, detached.at.Round(time.Millisecond), firstLine(detached.message),
+		h11.Gen, h11.Epoch, h11.Holder, h11.ClaimID, h11.Position, h11.State, image(h11), lsn3, lsn7, snaps11, snapList())
+	if detached.status != http.StatusOK {
+		t.Errorf("step 11: the repeated plain detach answered HTTP %d %q retryable %v; want 200", detached.status, detached.code, detached.retryable)
+	}
+	if h11.State != "detached" || h11.Holder != hPre.Holder || h11.ClaimID != hPre.ClaimID || h11.Epoch != hPre.Epoch {
+		t.Errorf("step 11: HEAD after the detach is state %q holder %q claim %q epoch %d; want detached, holder %q claim %q epoch %d",
+			h11.State, h11.Holder, h11.ClaimID, h11.Epoch, hPre.Holder, hPre.ClaimID, hPre.Epoch)
+	}
+	if !lsn7.known || h11.Position < lsn7.head {
+		t.Errorf("step 11: HEAD position %d; want at least the holder's written LSN after the last outage-time guest write (%s)", h11.Position, lsn7)
+	}
+
+	// 12. The same restore, repeated, completes: v2 is store-ready.
+	snaps12 := snapList()
+	restored := e9CLI(t, env, restoreArgs...)
+	t.Logf("E9-OUTAGE step 12 restore repeated %s -> v2: exit %d code=%q retryable=%v after %s: %s; %s dependents=%v; snapshots before=%s after=%s",
+		baseSnap, restored.exit, restored.code, restored.retryable, restored.at.Round(time.Millisecond), firstLine(restored.message), baseSnap, e9SnapshotDependents(t, env, baseSnap), snaps12, snapList())
+	if restored.exit != 0 {
+		t.Errorf("step 12: the repeated restore answered exit %d code %q retryable %v; want success", restored.exit, restored.code, restored.retryable)
+	}
+}
+
+// e9LSN is the holder's newest written LSN for v1 as /status/durable
+// reports it (HeadLSN, valid when FrontierKnown).
+type e9LSN struct {
+	head        uint64
+	known       bool
+	operational bool
+}
+
+func (l e9LSN) String() string {
+	return fmt.Sprintf("HeadLSN=%d frontierKnown=%v operational=%v", l.head, l.known, l.operational)
+}
+
+// e9WrittenLSN reads v1's HeadLSN (the newest LSN written) from the
+// holder's /status/durable.
+func e9WrittenLSN(t *testing.T, addr string) e9LSN {
+	t.Helper()
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Get("http://" + addr + "/status/durable?volume=v1")
+	if err != nil {
+		t.Fatalf("durable status: %v", err)
+	}
+	defer resp.Body.Close()
+	var st struct {
+		Volumes []struct {
+			VolumeID      string
+			FrontierKnown bool
+			HeadLSN       uint64
+			Operational   bool
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil || resp.StatusCode != http.StatusOK || json.Unmarshal(b, &st) != nil {
+		t.Fatalf("durable status: HTTP %d %v: %.200q", resp.StatusCode, err, b)
+	}
+	for _, v := range st.Volumes {
+		if v.VolumeID == "v1" {
+			return e9LSN{head: v.HeadLSN, known: v.FrontierKnown, operational: v.Operational}
+		}
+	}
+	t.Fatalf("durable status lists no v1: %.200q", b)
+	return e9LSN{}
+}
+
+// e9SnapshotListed reports whether "ops chunk snapshots" lists v1's
+// snapshot name.
+func e9SnapshotListed(t *testing.T, env *handoffEnv, name string) bool {
+	t.Helper()
+	for _, s := range env.snapshots(t, "v1", name) {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// e9SnapshotDependents is the dependents "ops chunk snapshots" lists for
+// v1's snapshot name.
+func e9SnapshotDependents(t *testing.T, env *handoffEnv, name string) []string {
+	t.Helper()
+	for _, s := range env.snapshots(t, "v1", name) {
+		if s.Name == name {
+			return s.Dependents
+		}
+	}
+	t.Fatalf("snapshot %s is not listed for v1", name)
+	return nil
+}
+
+// e9HasDependent reports whether deps names volume vol (its directory is
+// the name, a dash and the layout id's prefix).
+func e9HasDependent(deps []string, vol string) bool {
+	for _, d := range deps {
+		if strings.HasPrefix(d, vol+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+// e9WriteProbe connects to the volume's NVMe/TCP target and writes one
+// block within bound. It answers "completed", or how the write did not
+// complete: the connect's error, the write's typed error, or no answer
+// within bound.
+func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
+	done := make(chan string, 1)
+	var conn struct {
+		sync.Mutex
+		c []net.Conn
+	}
+	go func() {
+		c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, func(nc net.Conn) {
+			conn.Lock()
+			conn.c = append(conn.c, nc)
+			conn.Unlock()
+		})
+		if err != nil {
+			done <- "connect: " + err.Error()
+			return
+		}
+		if err := c.tryWrite(0, cutCrashBlock('D', 0)); err != nil {
+			done <- "write: " + err.Error()
+			return
+		}
+		done <- "completed"
+	}()
+	select {
+	case r := <-done:
+		conn.Lock()
+		for _, c := range conn.c {
+			_ = c.Close()
+		}
+		conn.Unlock()
+		return r
+	case <-time.After(bound):
+		conn.Lock()
+		for _, c := range conn.c {
+			_ = c.Close()
+		}
+		conn.Unlock()
+		<-done
+		return fmt.Sprintf("no answer within %s", bound)
+	}
+}
+
+// e9DialNVMe is dialNVMe answering its error instead of failing the test:
+// the admin and the I/O queue connected to subNQN. opened sees each
+// connection as it opens.
+func e9DialNVMe(addr, subNQN string, opened func(net.Conn)) (*nvmeInitiator, error) {
+	c := &nvmeInitiator{}
+	cd := nvme.ConnectData{HostID: [16]byte{0x5e, 0xa1}, SubNQN: subNQN, HostNQN: "nqn.2026-11.io.seaweedfs:handoff-test"}
+	var cntlID uint16
+	for qid := uint32(0); qid <= 1; qid++ {
+		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		opened(conn)
+		// Bounded even when the probe's close comes before this connection
+		// opened; the write then bounds itself (nvmeIODeadline).
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+		r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
+		if err := w.SendHeaderOnly(0x0, &nvme.ICRequest{PDUMaxR2T: 1}, 120); err != nil {
+			return nil, fmt.Errorf("ICReq: %w", err)
+		}
+		if ch, err := r.Dequeue(); err != nil || ch.Type != 0x1 {
+			return nil, fmt.Errorf("ICResp: type %v: %w", ch, err)
+		}
+		if err := r.Receive(&nvme.ICResponse{}); err != nil {
+			return nil, fmt.Errorf("ICResp body: %w", err)
+		}
+		cd.CNTLID = 0xFFFF
+		if qid == 1 {
+			cd.CNTLID = cntlID
+		}
+		buf := make([]byte, 1024)
+		cd.Marshal(buf)
+		c.cid++
+		cmd := nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x01, CID: c.cid, D10: qid << 16}
+		if err := w.SendWithData(0x4, 0, &cmd, 64, buf); err != nil {
+			return nil, fmt.Errorf("Connect qid %d: %w", qid, err)
+		}
+		ch, err := r.Dequeue()
+		if err != nil || ch.Type != 0x5 {
+			return nil, fmt.Errorf("Connect qid %d response: type %v: %w", qid, ch, err)
+		}
+		var resp nvme.CapsuleResponse
+		if err := r.Receive(&resp); err != nil {
+			return nil, fmt.Errorf("Connect qid %d response body: %w", qid, err)
+		}
+		if resp.Status != 0 {
+			return nil, fmt.Errorf("Connect qid %d status 0x%04x", qid, resp.Status)
+		}
+		if qid == 0 {
+			c.admin, cntlID = conn, uint16(resp.DW0&0xFFFF)
+		} else {
+			c.io, c.r, c.w = conn, r, w
+		}
+	}
+	return c, nil
+}
+
+// e9SnapshotRoot is the root "ops chunk snapshots" lists for v1's snapshot
+// name; the test fails when the list is unreadable or lacks it.
+func e9SnapshotRoot(t *testing.T, env *handoffEnv, name string) string {
+	t.Helper()
+	for _, s := range env.snapshots(t, "v1", name) {
+		if s.Name == name {
+			return s.Root
+		}
+	}
+	t.Fatalf("snapshot %s is not listed for v1", name)
+	return ""
+}
+
+// e9SnapAnswer is a snapshot operation's answer: its state ("succeeded",
+// "refused", the resumable "stalled", or how the admission or the handle
+// read was refused) and status: 200 when it succeeded, else the refusal's
+// HTTP status (the admission's, or the one the operation records), 0 when
+// it stalled or none came within e9AnswerBound.
+type e9SnapAnswer struct {
+	status  int
+	code    string
+	state   string
+	message string
+	at      time.Duration
+}
+
+func e9SnapshotRequestID(name string) string { return "e9-" + name }
+
+// e9Snapshot asks the holder for a snapshot of v1 as an operation
+// (Prefer: respond-async) and reads its handle until it succeeds, is
+// refused or stalls, as "ops chunk snapshot" does.
+func e9Snapshot(t *testing.T, addr, name string) e9SnapAnswer {
+	t.Helper()
+	start := time.Now()
+	payload, err := json.Marshal(map[string]any{"volumeID": "v1", "name": name, "requestID": e9SnapshotRequestID(name), "timeoutMs": e9Window.Milliseconds()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: e9Window + time.Minute}
+	type reply struct {
+		Handle  string `json:"handle"`
+		State   string `json:"state"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Status  int    `json:"status"`
+	}
+	read := func(resp *http.Response) (reply, error) {
+		defer resp.Body.Close()
+		var r reply
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return r, err
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return r, fmt.Errorf("HTTP %d answer is not JSON: %q", resp.StatusCode, b)
+		}
+		return r, nil
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/chunk/snapshot", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Prefer", "respond-async")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("snapshot %s admission: %v", name, err)
+	}
+	httpStatus := resp.StatusCode
+	location := resp.Header.Get("Location")
+	r, err := read(resp)
+	if err != nil {
+		t.Fatalf("snapshot %s admission: %v", name, err)
+	}
+	if httpStatus != http.StatusAccepted && httpStatus != http.StatusOK {
+		return e9SnapAnswer{status: httpStatus, code: r.Code, state: "admission refused", message: r.Message, at: time.Since(start)}
+	}
+	if location == "" {
+		location = r.Handle
+	}
+	for r.State != "succeeded" && r.State != "refused" && r.State != "stalled" {
+		if location == "" {
+			t.Fatalf("snapshot %s: state %q without a handle", name, r.State)
+		}
+		if time.Since(start) > e9AnswerBound {
+			return e9SnapAnswer{code: "no_answer", state: r.State, message: "still " + r.State, at: time.Since(start)}
+		}
+		time.Sleep(time.Second)
+		resp, err := client.Get("http://" + addr + location)
+		if err != nil {
+			t.Fatalf("snapshot %s: read handle: %v", name, err)
+		}
+		httpStatus = resp.StatusCode
+		if r, err = read(resp); err != nil {
+			t.Fatalf("snapshot %s: read handle: %v", name, err)
+		}
+		if httpStatus != http.StatusOK {
+			return e9SnapAnswer{status: httpStatus, code: r.Code, state: "handle refused", message: r.Message, at: time.Since(start)}
+		}
+	}
+	a := e9SnapAnswer{status: http.StatusOK, code: "ok", state: r.State, message: r.Message, at: time.Since(start)}
+	if r.State == "stalled" {
+		a.status, a.code = 0, r.Code
+	}
+	if r.State == "refused" {
+		a.status, a.code = r.Status, r.Code
+		if a.status == 0 {
+			a.status = http.StatusConflict // a refusal recorded without its status is still not a success
+		}
+	}
+	return a
+}
+
+// e9CLIAnswer is an ops command's answer: its exit status (-1: none within
+// e9AnswerBound) and, on failure, the typed code it prints.
+type e9CLIAnswer struct {
+	exit      int
+	code      string
+	message   string
+	retryable bool
+	at        time.Duration
+}
+
+// e9CLI runs one ops command as an operator does ("ops chunk restore"
+// through the master, "ops chunk snapshot" against the holder) and reads
+// its answer within e9AnswerBound.
+func e9CLI(t *testing.T, env *handoffEnv, args ...string) e9CLIAnswer {
+	t.Helper()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), e9AnswerBound)
+	defer cancel()
+	out, errOut, rc, err := runCLI(ctx, env.h, args...)
+	if ctx.Err() != nil {
+		return e9CLIAnswer{exit: -1, code: "no_answer", message: fmt.Sprintf("%v %s", err, firstLine(strings.TrimSpace(errOut))), at: time.Since(start)}
+	}
+	if err != nil {
+		t.Fatalf("%q: %v", args, err)
+	}
+	a := e9CLIAnswer{exit: rc, message: strings.TrimSpace(out), at: time.Since(start)}
+	var body struct {
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		Retryable bool   `json:"retryable"`
+	}
+	if rc != 0 {
+		if json.Unmarshal([]byte(out), &body) == nil && body.Code != "" {
+			a.code, a.message, a.retryable = body.Code, body.Message, body.Retryable
+		} else {
+			a.message = fmt.Sprintf("%s %s", strings.TrimSpace(out), firstLine(strings.TrimSpace(errOut)))
+		}
+	}
+	return a
+}
+
+// e9Answer is the holder's final answer to one handle (a cut or a plain
+// detach): its HTTP status (0: none within e9AnswerBound) and answer code
+// ("ok" for a 200).
+type e9Answer struct {
+	status    int
+	code      string
+	message   string
+	retryable bool
+	headGen   *uint64
+	at        time.Duration
+}
+
+// e9Handle starts a handle at route on the holder's status address and
+// reads it by its id on /chunk/cut until it answers other than in_progress,
+// as "ops chunk cut" and "ops chunk detach --plain" do, keeping the HTTP
+// status the CLI does not print.
+func e9Handle(t *testing.T, addr, route string, body map[string]any) e9Answer {
+	t.Helper()
+	start := time.Now()
+	payload, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The admission holds its reply up to the handle's window.
+	client := &http.Client{Timeout: e9Window + time.Minute}
+	type reply struct {
+		Code      string  `json:"code"`
+		Message   string  `json:"message"`
+		CutID     string  `json:"cutID"`
+		Retryable bool    `json:"retryable"`
+		HeadGen   *uint64 `json:"headGen"`
+	}
+	read := func(resp *http.Response) (reply, error) {
+		defer resp.Body.Close()
+		var r reply
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return r, err
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return r, fmt.Errorf("HTTP %d answer is not JSON: %q", resp.StatusCode, b)
+		}
+		return r, nil
+	}
+	resp, err := client.Post("http://"+addr+route, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("%s admission: %v", route, err)
+	}
+	httpStatus := resp.StatusCode
+	r, err := read(resp)
+	if err != nil {
+		t.Fatalf("%s admission: %v", route, err)
+	}
+	id := r.CutID
+	for httpStatus == http.StatusAccepted && r.Code == "in_progress" {
+		if id == "" {
+			t.Fatalf("%s: in_progress without a handle id", route)
+		}
+		if time.Since(start) > e9AnswerBound {
+			return e9Answer{code: "no_answer", message: "still in_progress", at: time.Since(start)}
+		}
+		time.Sleep(time.Second)
+		q := url.Values{"volumeID": {"v1"}, "cutID": {id}}
+		resp, err := client.Get("http://" + addr + "/chunk/cut?" + q.Encode())
+		if err != nil {
+			t.Fatalf("%s: read handle %s: %v", route, id, err)
+		}
+		httpStatus = resp.StatusCode
+		if r, err = read(resp); err != nil {
+			t.Fatalf("%s: read handle %s: %v", route, id, err)
+		}
+	}
+	a := e9Answer{status: httpStatus, code: r.Code, message: r.Message, retryable: r.Retryable, headGen: r.HeadGen, at: time.Since(start)}
+	if httpStatus == http.StatusOK {
+		a.code = "ok"
+	}
+	return a
+}
+
+// e9GuestLoad writes 4 KiB blocks over NVMe/TCP for d, a flush after every
+// 8 writes, and summarises each command's latency. A command that does not
+// answer within e9IOBound ends the load (its connection is unusable).
+func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) string {
+	t.Helper()
+	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
+	defer c.close()
+	var writes, flushes []time.Duration
+	var errs, timeouts int
+	var firstErr error
+	op := func(f func() error) (time.Duration, error) {
+		start := time.Now()
+		_ = c.io.SetDeadline(start.Add(e9IOBound))
+		err := f()
+		return time.Since(start), err
+	}
+	end := time.Now().Add(d)
+	for n := 0; time.Now().Before(end); n++ {
+		ch, i := (n/cutCrashPer)%cutCrashChunks, n%cutCrashPer
+		lba := uint64(ch*ladderChunkBlocks + i)
+		took, err := op(func() error { return c.tryWrite(lba, cutCrashBlock(img, lba)) })
+		if err == nil {
+			writes = append(writes, took)
+		}
+		if err == nil && n%8 == 7 {
+			took, err = op(c.tryFlush)
+			if err == nil {
+				flushes = append(flushes, took)
+			}
+		}
+		if err != nil {
+			errs++
+			if firstErr == nil {
+				firstErr = err
+			}
+			var ne interface{ Timeout() bool }
+			if errors.As(err, &ne) && ne.Timeout() {
+				timeouts++
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v",
+		d, e9Latency(writes), e9Latency(flushes), errs, timeouts, firstErr)
+}
+
+func e9Latency(ds []time.Duration) string {
+	if len(ds) == 0 {
+		return "n=0"
+	}
+	s := append([]time.Duration(nil), ds...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	p := func(q int) time.Duration { return s[min(len(s)-1, len(s)*q/100)] }
+	return fmt.Sprintf("n=%d p50=%s p99=%s max=%s", len(s), p(50).Round(time.Microsecond), p(99).Round(time.Microsecond), s[len(s)-1].Round(time.Microsecond))
+}
+
+// e9Orphans is "ops chunk verify --orphans" for v1: the count of the
+// volume's own names no reachable root names, or why the pass did not
+// complete.
+func e9Orphans(t *testing.T, env *handoffEnv) string {
+	t.Helper()
+	args := []string{"ops", "chunk", "verify", "--master", env.h.masterAddr, "--volume", "v1", "--chunk-filer", env.cluster.filerGRPC,
+		"--chunk-path", env.chunkPath, "--depth", "bindings", "--orphans", "--timeout", "2m"}
+	out, errOut, rc := env.h.run(t, args...)
+	var res struct {
+		Complete       bool
+		Incomplete     string
+		OrphansChecked bool
+		Findings       []struct{ Class, Path string }
+		Code           string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		return fmt.Sprintf("unreadable (exit %d: %s)", rc, firstLine(strings.TrimSpace(errOut)))
+	}
+	if res.Code != "" || !res.Complete || !res.OrphansChecked {
+		return fmt.Sprintf("incomplete (exit %d code %q: %s)", rc, res.Code, res.Incomplete)
+	}
+	orphans, other := 0, 0
+	for _, f := range res.Findings {
+		if f.Class == "ORPHAN" {
+			orphans++
+		} else {
+			other++
+		}
+	}
+	return fmt.Sprintf("%d (other findings %d, exit %d)", orphans, other, rc)
+}
