@@ -334,7 +334,7 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 		}
 	})
 	waitOutput(t, out, "sw-block mini: running")
-	for _, want := range []string{"+ " + filepath.Join(c.Bin, "blockmaster") + " ", "+ " + filepath.Join(c.Bin, "blockvolume") + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "sudo nvme disconnect -n nqn.test:v1",
+	for _, want := range []string{"+ " + shQuote(filepath.Join(c.Bin, "blockmaster")) + " ", "+ " + shQuote(filepath.Join(c.Bin, "blockvolume")) + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "sudo nvme disconnect -n nqn.test:v1",
 		"sw-block mini: no chunk store: snapshots unavailable", "trial setup: one host, loopback, no authentication"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output lacks %q:\n%s", want, out.String())
@@ -627,7 +627,7 @@ func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
 	if selectedErr != nil || recordedErr != nil || !filepath.IsAbs(record.Weed) || !os.SameFile(selected, recorded) {
 		t.Errorf("record weed=%q changed selected executable %q", record.Weed, abs)
 	}
-	if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
+	if !strings.Contains(out.String(), "+ "+shQuote(record.Weed)+" ") {
 		t.Errorf("relative weed command: %s", out.String())
 	}
 	if _, err := os.Stat(ran); err != nil {

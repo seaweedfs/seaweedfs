@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -64,7 +65,7 @@ func TestMiniWeedSymlinkParentKeepsSelectedExecutable(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, record.Weed)
-		if !strings.Contains(out.String(), "+ "+record.Weed+" ") {
+		if !strings.Contains(out.String(), "+ "+shQuote(record.Weed)+" ") {
 			t.Fatalf("selected executable was not launched: %s", out.String())
 		}
 		if _, err := os.Stat(ran); err != nil {
@@ -157,5 +158,37 @@ func TestMiniStartTraceQuotesPathsWithSpaces(t *testing.T) {
 	want := "+ " + shQuote(filepath.Join(dir, "absent")) + " mini " + shQuote("-dir="+dir) + "\n"
 	if got := out.String(); got != want || !strings.Contains(got, "'") {
 		t.Fatalf("start trace %q; want %q", got, want)
+	}
+}
+
+func TestMiniReuseIgnoresWeedFoundThroughDotInPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix PATH lookup")
+	}
+	bin := fakeBin(t)
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "weed"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+	t.Setenv("PATH", ".")
+	for name, recorded := range map[string]string{"chunk": filepath.Join(bin, "weed"), "walstore": ""} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := writeMiniRecord(dir, miniRecord{SizeBytes: 1 << 20, NQN: "n", Bin: bin, Weed: recorded}); err != nil {
+				t.Fatal(err)
+			}
+			ports := freePorts(t)
+			l, err := net.Listen("tcp", loopback(ports.NVMe))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			c := miniConfig{Dir: dir, NQN: "n", SizeBytes: 1 << 20, Ports: ports, Reuse: true, Explicit: map[string]bool{}}
+			code, err := mini(context.Background(), c, io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "in use") {
+				t.Fatalf("--reuse with ./weed only through . in PATH: code %d err %v; want the recorded run (then the busy port)", code, err)
+			}
+		})
 	}
 }
