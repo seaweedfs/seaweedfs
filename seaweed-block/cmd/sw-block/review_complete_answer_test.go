@@ -57,6 +57,15 @@ func TestReviewCompleteBodyKeepsStatusAndAdmission(t *testing.T) {
 			if exit != row.exit || a.Code != row.code || posts.Load() != 1 || (row.exit == 3 && !a.Retryable) {
 				t.Fatalf("exit=%d answer=%+v posts=%d stderr=%s", exit, a, posts.Load(), &diag)
 			}
+			if admission.Accepted {
+				t.Fatalf("unusable response was accepted: answer=%+v admission=%+v", a, admission)
+			}
+			if row.body == "oversized" {
+				want := fmt.Sprintf("HTTP %d response exceeds %d bytes; not relaying a truncated body", row.status, chunkResponseLimit)
+				if !strings.Contains(a.Message, want) {
+					t.Fatalf("oversized response was not observed: want diagnostic %q, answer=%+v stderr=%s", want, a, &diag)
+				}
+			}
 		})
 	}
 }
