@@ -972,8 +972,9 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
-     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block | paste -sd'|') &&
-     ! printf '%s\n' "$mounts" | grep -E "^($roots)/" &&
+     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block) &&
+     printf '%s\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
+       { for (i = 1; i <= n; i++) if (index($0, d[i] "/") == 1) { print; f = 1 } } END { exit f }' &&
      mountpoint -q /var/lib/sw-block-master &&
      sudo find /var/lib/sw-block-master -xdev -mindepth 1 -delete && sudo umount /var/lib/sw-block-master
    ```
@@ -984,8 +985,9 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
      roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /run/sw-block \
-       /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d | paste -sd'|') &&
-     ! printf '%s\n' "$mounts" | grep -E "^($roots)(/|$)" &&
+       /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d) &&
+     printf '%s\n' "$mounts" | R="$roots" awk 'BEGIN { n = split(ENVIRON["R"], d, "\n") }
+       { for (i = 1; i <= n; i++) if ($0 == d[i] || index($0, d[i] "/") == 1) { print; f = 1 } } END { exit f }' &&
      sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
