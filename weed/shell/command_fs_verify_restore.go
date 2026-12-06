@@ -117,17 +117,10 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		if fileId, found := newFileIds[oldFileId]; found {
 			updated.Chunks[i] = withFileId(chunk, fileId)
 			applied[oldFileId] = fileId
-		}
-	}
-	if len(applied) < len(newFileIds) {
-		// the others are held inside manifests
-		for i, chunk := range updated.Chunks {
-			if !chunk.IsChunkManifest || applied[chunk.GetFileIdString()] != "" {
-				continue
-			}
+		} else if chunk.IsChunkManifest {
 			rewritten, manifestUploads, err := c.rewriteRestoredManifest(restoreTarget{path, ready[0].collection, ttlSec}, chunk, newFileIds, applied)
 			if err != nil {
-				fmt.Fprintf(c.writer, "restore %s: rewrite manifest %s: %v\n", path, chunk.GetFileIdString(), err)
+				fmt.Fprintf(c.writer, "restore %s: rewrite manifest %s: %v\n", path, oldFileId, err)
 				continue
 			}
 			if rewritten != nil {

@@ -316,6 +316,44 @@ func TestFsVerifyRestoreChunkInsideManifest(t *testing.T) {
 	}
 }
 
+// A needle referenced both directly and inside a manifest is repointed in both.
+func TestFsVerifyRestoreChunkDirectAndInsideManifest(t *testing.T) {
+	data := []byte("chunk referenced twice")
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+	v.write(1, 0x11, data, false)
+	v.close()
+
+	lost := testChunk(7, 1, 0x11, 0, len(data), etagOf(data))
+	manifest := testChunk(8, 1, 0x88, int64(len(data)), len(data), "")
+	manifest.IsChunkManifest = true
+	held := []*filer_pb.FileChunk{testChunk(7, 1, 0x11, int64(len(data)), len(data), etagOf(data))}
+	path := util.NewFullPath("/dir", "file")
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()}
+	chunks := []*filer_pb.FileChunk{lost, manifest}
+	filer := &restoreTestFiler{stubFilerServer: stubFilerServer{
+		entries:    map[string]*filer_pb.Entry{string(path): {Name: "file", Attributes: attr, Chunks: chunks}},
+		volumeUrls: map[string]string{"8": startStubManifestVolume(t, map[*filer_pb.FileChunk][]*filer_pb.FileChunk{manifest: held})},
+	}}
+	c, output, uploads := newRestoreTestCommand(t, filer, dir)
+
+	restored, _ := c.restoreEntry(path, attr, chunks, []*filer_pb.FileChunk{lost})
+	if !restored || len(filer.updates) != 1 || len(*uploads) != 2 {
+		t.Fatalf("restored=%v updates=%d uploads=%d\n%s", restored, len(filer.updates), len(*uploads), output)
+	}
+	got := filer.updates[0].Entry.Chunks
+	if got[0].Fid.FileKey != 101 || !got[1].IsChunkManifest || got[1].Fid.FileKey != 102 {
+		t.Fatalf("entry chunks = %v", got)
+	}
+	m := &filer_pb.FileChunkManifest{}
+	if err := proto.Unmarshal((*uploads)[1].data, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Chunks) != 1 || m.Chunks[0].Fid.FileKey != 101 {
+		t.Fatalf("rewritten manifest holds %v", m.Chunks)
+	}
+}
+
 func TestCheckRestoredContent(t *testing.T) {
 	data := []byte("0123456789")
 	n := &needle.Needle{Data: data}
