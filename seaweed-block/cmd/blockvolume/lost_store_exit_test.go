@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ import (
 type storeRecordMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	mu   sync.Mutex
-	mode string // "creating", "ended", "older", "unavailable"
+	mode string // "creating", "ended", "older", "unreadable", "unavailable"
 }
 
 func (m *storeRecordMaster) set(mode string) { m.mu.Lock(); m.mode = mode; m.mu.Unlock() }
@@ -42,6 +43,8 @@ func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetRep
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true}, nil
 	case "older":
 		return nil, status.Error(codes.Unimplemented, "unknown method GetReplicaStore")
+	case "unreadable":
+		return nil, status.Error(codes.FailedPrecondition, "the replica's store record is unreadable")
 	}
 	return nil, status.Error(codes.Unavailable, "lifecycle store unavailable")
 }
@@ -102,7 +105,10 @@ func runHolder(t *testing.T, bin, master, root, locks string, until func() bool,
 // the volume is creating an empty state directory creates the store; once
 // creation ended, a store other than the recorded one, and a wiped state
 // directory, exit 78 store_lost; an older master (no GetReplicaStore) and an
-// unreadable record exit 75 with an empty state directory left empty.
+// unreadable record exit 75 with an empty state directory left empty. A
+// master that gives no reply is waited out inside the process, writing
+// nothing, so a start during an outage does not burn the unit's start limit;
+// once it answers creating, the same process creates its store.
 func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the blockvolume binary")
@@ -184,11 +190,64 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 	empty(t)
 
-	for mode, reason := range map[string]string{"older": "master_too_old", "unavailable": "store_record_unreadable"} {
+	for mode, reason := range map[string]string{"older": "master_too_old", "unreadable": "store_record_unreadable"} {
 		m.set(mode)
 		if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, reason) {
 			t.Fatalf("%s master, empty state: exit %d, want 75 %s\n%s", mode, code, reason, out)
 		}
 		empty(t)
 	}
+
+	// No reply for longer than the old 10 s read bound plus the unit's 5 s
+	// restart delay: the process stays, writes nothing, and creates its
+	// store once the master answers creating.
+	m.set("unavailable")
+	start, answered := time.Now(), false
+	answer := func() bool {
+		if !answered && time.Since(start) > 25*time.Second {
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+				t.Errorf("the waiting holder wrote into its state directory: %v %v", entries, err)
+			}
+			m.set("creating")
+			answered = true
+		}
+		return created()
+	}
+	if code, running, out := runHolder(t, bin, ln.Addr().String(), root, locks, answer, 90*time.Second); !running || !created() || !strings.Contains(out, "waiting for the master at "+ln.Addr().String()) {
+		t.Fatalf("a master with no reply, then creating: exit %d running %v created %v\n%s", code, running, created(), out)
+	}
+
+	// A stop during the wait is a clean stop: exit 0, nothing created.
+	if runtime.GOOS == "windows" {
+		return // no SIGTERM to another process
+	}
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m.set("unavailable")
+	var buf bytes.Buffer
+	cmd := exec.Command(bin, "--master", ln.Addr().String(), "--server-id", "s1", "--volume-id", "v1", "--replica-id", "r1",
+		"--data-addr", "127.0.0.1:0", "--ctrl-addr", "127.0.0.1:0", "--durable-root", root, "--durable-impl", "walstore",
+		"--durable-blocks", "64", "--"+volumeLockDirTestOnlyFlag, locks)
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	time.Sleep(5 * time.Second)
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case err := <-done:
+		if err != nil || !strings.Contains(buf.String(), "stopped while waiting for the master") {
+			t.Fatalf("SIGTERM during the wait: %v\n%s", err, buf.String())
+		}
+	case <-time.After(30 * time.Second):
+		killAndJoin(cmd, done)
+		t.Fatalf("SIGTERM did not end the wait\n%s", buf.String())
+	}
+	empty(t)
 }

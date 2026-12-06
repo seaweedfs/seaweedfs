@@ -485,3 +485,21 @@ func TestRecordedRevocationFinalRequiresTypedFailedPrecondition(t *testing.T) {
 		t.Fatal("log text became a terminal verdict")
 	}
 }
+
+// While the start waits for blockmaster's first answer, /status says
+// waiting_for_master, ahead of any other reason, and is not ready.
+func TestStatusSaysWaitingForMasterDuringTheStartupWait(t *testing.T) {
+	p := stubProjector{p: engine.ReplicaProjection{Mode: engine.ModeHealthy, Epoch: 1, EndpointVersion: 1}}
+	view := NewAdapterProjectionView(p, "v1", "r1", nil)
+	s := NewStatusServer(view)
+	s.SetDurableStatusSource(stubDurableStatusSource{vols: []durable.VolumeStatus{{VolumeID: "v1", Operational: true}}})
+	waiting := true
+	s.SetStartupWait(func() bool { return waiting })
+	if got := s.statusProjection(); got.FrontendPrimaryReady || got.NotReadyReason != NotReadyWaitingForMaster {
+		t.Fatalf("during the wait: ready %v reason %q", got.FrontendPrimaryReady, got.NotReadyReason)
+	}
+	waiting = false
+	if got := s.statusProjection(); got.NotReadyReason == NotReadyWaitingForMaster {
+		t.Fatalf("after the wait: reason %q", got.NotReadyReason)
+	}
+}
