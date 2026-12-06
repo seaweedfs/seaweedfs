@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,6 +164,9 @@ func TestSpecRetirementDoesNotUseAbsentHeadWithoutReservation(t *testing.T) {
 // Stop precisely after durable authority retirement and before deleting the
 // lifecycle tail; a distinct Host must reconstruct the permanent exclusion.
 func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
+	if !retirementWorkerChild(t) {
+		return
+	}
 	if runtime.GOOS == "windows" {
 		t.Skip("Linux lifecycle/authority directory fsync durability witness")
 	}
@@ -191,18 +195,12 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
 			return authority.WorkspaceHead{}, authority.ErrWorkspaceHeadUnclaimed
 		},
-		LayoutReadHead: func(_ context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
-			if spec.VolumeID != "gone" {
-				t.Errorf("read unreserved live HEAD %s", spec.VolumeID)
-			}
-			return layout.Head{State: layout.StateDeleted}, nil
-		},
 	}
 	first, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first.Start()
+	first.Start() // no retirement reader during fixture preparation
 	firstClosed := false
 	t.Cleanup(func() {
 		if !firstClosed {
@@ -243,13 +241,32 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 	}
 	closeTestMaster(t, first)
 	firstClosed = true
+	// Hold the first post-start read until recovery and RPC exclusions are checked.
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	releaseRead := sync.OnceFunc(func() { close(release) })
+	cfg.LayoutReadHead = func(readCtx context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
+		if spec.VolumeID != "gone" {
+			t.Errorf("read unreserved live HEAD %s", spec.VolumeID)
+		}
+		select {
+		case entered <- struct{}{}:
+		case <-readCtx.Done():
+			return layout.Head{}, readCtx.Err()
+		}
+		select {
+		case <-release:
+			return layout.Head{State: layout.StateDeleted}, nil
+		case <-readCtx.Done():
+			return layout.Head{}, readCtx.Err()
+		}
+	}
 	fresh, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fresh.specDesired = map[string]bool{"live": true}
-	fresh.Start()
 	t.Cleanup(func() { closeTestMaster(t, fresh) })
+	t.Cleanup(releaseRead)
 	// Tombstone recovery happens in New, before any serving/reconcile.
 	if _, ok := fresh.Publisher().VolumeAuthorityLine("gone"); ok {
 		t.Fatal("fresh Host restored removed authority")
@@ -271,6 +288,12 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 			t.Fatalf("binding %s missing before reconcile: %v", id, err)
 		}
 	}
+	fresh.Start()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("fresh worker did not enter the gated HEAD read")
+	}
 	conn, err := grpc.NewClient(fresh.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
@@ -288,6 +311,7 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 		}
 	}
 	assertExcluded()
+	releaseRead()
 	for i := 0; i < 2; i++ {
 		if err := fresh.ReconcileDeletedSpecVolumes(ctx); err != nil {
 			t.Fatal(err)
@@ -371,8 +395,8 @@ func TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof(t *testing.T)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatal(err)
 	}
-	if reads["a"]+reads["b"]+reads["c"] != 1 {
-		t.Fatalf("actual product tick did not enforce one-read budget: %v", reads)
+	if reads["a"]+reads["b"]+reads["c"] != 0 {
+		t.Fatalf("product tick performed retirement I/O: %v", reads)
 	}
 	at := time.Now()
 	tick := func(now time.Time) {
@@ -382,13 +406,11 @@ func TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof(t *testing.T)
 			t.Fatal(err)
 		}
 		after := reads["a"] + reads["b"] + reads["c"]
-		if after-before > 1 {
-			t.Fatalf("one background tick made %d remote reads", after-before)
+		if after-before > 3 {
+			t.Fatalf("one background pass made %d remote reads", after-before)
 		}
 	}
-	for i := 0; i < 3; i++ {
-		tick(at)
-	}
+	tick(at) // one pass must visit every due record, not one record per pass
 	if reads["a"] != 1 || reads["b"] != 1 || reads["c"] != 1 {
 		t.Fatalf("scan starved a volume: %v", reads)
 	}
@@ -399,7 +421,6 @@ func TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof(t *testing.T)
 		t.Fatalf("no-progress/error volumes polled on every tick: %v", reads)
 	}
 	later := at.Add(h.cfg.Freshness.EffectiveFreshnessWindow())
-	tick(later)
 	tick(later)
 	if reads["a"] != 1 || reads["b"] != 2 || reads["c"] != 2 {
 		t.Fatalf("terminal proof repolled or due retry starved: %v", reads)
@@ -635,5 +656,29 @@ func TestRetireHostDeletionProofKeepsSecondLiveVolume(t *testing.T) {
 	_, err = control.NewLifecycleServiceClient(conn).RetireHost(t.Context(), &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"})
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "volumes live;") {
 		t.Fatalf("cache bypassed reservation recheck: %v", err)
+	}
+}
+
+// A retirement pass must not use the serving catalog reader, even on failure.
+func TestSpecRetirementUsesItsDedicatedReader(t *testing.T) {
+	h, _ := retirementScanHost(t, "gone")
+	h.specDesired = map[string]bool{"gone": true}
+	servingReads, retirementReads := 0, 0
+	h.cfg.LayoutReadHead = func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) {
+		servingReads++
+		return layout.Head{}, errors.New("serving reader must stay untouched")
+	}
+	h.cfg.LayoutRetirementReadHead = func(ctx context.Context, _ lifecycle.VolumeSpec) (layout.Head, error) {
+		retirementReads++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("retirement read has no per-call deadline")
+		}
+		return layout.Head{}, errors.New("outage on retirement connection")
+	}
+	if err := h.ReconcileDeletedSpecVolumes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if retirementReads != 1 || servingReads != 0 {
+		t.Fatalf("reads: retirement=%d serving=%d", retirementReads, servingReads)
 	}
 }
