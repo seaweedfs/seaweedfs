@@ -43,6 +43,7 @@ func TestCleanupOrphanSkipsWritableSourceReplica(t *testing.T) {
 		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 	metric := &types.VolumeHealthMetrics{VolumeID: volumeID, Collection: ""}
+	backdateOrphanSource(t, volumeID, "", clusterHarness.VolumeServerAddress())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -126,11 +127,19 @@ func (f *fakeOrphanServer) CopyFile(req *volume_server_pb.CopyFileRequest, strea
 	if f.copyErr != nil {
 		return f.copyErr
 	}
+	f.mu.Lock()
 	content, found := f.files[req.GetExt()]
+	f.mu.Unlock()
 	if !found || req.GetIsEcVolume() != (req.GetExt() == ".ecx") {
 		return fmt.Errorf("volume %d%s not found", req.GetVolumeId(), req.GetExt())
 	}
 	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content})
+}
+
+func (f *fakeOrphanServer) setFile(ext string, content []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files[ext] = content
 }
 
 func (f *fakeOrphanServer) wasDeleted() bool {
@@ -235,10 +244,12 @@ func TestCleanupOrphanChecksSourceNeedlesAgainstEcx(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			replica := &fakeOrphanServer{files: map[string][]byte{".idx": tt.idx}}
 			holder := &fakeOrphanServer{files: map[string][]byte{".ecx": ecx}, copyErr: tt.ecxCopyErr}
+			replicaAddr := startFakeOrphanServer(t, replica)
 			clusterInfo := &types.ClusterInfo{
-				ActiveTopology: buildOrphanTopology(t, startFakeOrphanServer(t, replica), startFakeOrphanServer(t, holder), volumeID),
+				ActiveTopology: buildOrphanTopology(t, replicaAddr, startFakeOrphanServer(t, holder), volumeID),
 				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 			}
+			backdateOrphanSource(t, volumeID, "", replicaAddr)
 			metric := &types.VolumeHealthMetrics{VolumeID: volumeID}
 
 			deleted, err := cleanupOrphanSourceReplicas(context.Background(), clusterInfo, metric, erasure_coding.TotalShardsCount)
@@ -256,4 +267,82 @@ func TestCleanupOrphanChecksSourceNeedlesAgainstEcx(t *testing.T) {
 			require.False(t, holder.wasDeleted())
 		})
 	}
+}
+
+// backdateOrphanSource records a sighting old enough for cleanup to act on.
+func backdateOrphanSource(t *testing.T, volumeID uint32, collection, server string) {
+	t.Helper()
+	key := orphanSourceKey{volumeID: volumeID, collection: collection, server: server}
+	orphanSourceSightings.Lock()
+	orphanSourceSightings.firstSeen[key] = time.Now().Add(-minOrphanSourceCoexistence - time.Minute)
+	orphanSourceSightings.Unlock()
+	t.Cleanup(func() { forgetOrphanSource(key) })
+}
+
+// A replica first seen beside the shards is left alone; once it has sat there
+// for minOrphanSourceCoexistence it is deleted, still subject to the needle check.
+func TestCleanupOrphanWaitsForSustainedCoexistence(t *testing.T) {
+	const volumeID = uint32(957)
+	ecx := indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 2, size: 100})
+	replica := &fakeOrphanServer{files: map[string][]byte{".idx": indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 3, size: 100})}}
+	holder := &fakeOrphanServer{files: map[string][]byte{".ecx": ecx}}
+	replicaAddr := startFakeOrphanServer(t, replica)
+	clusterInfo := &types.ClusterInfo{
+		ActiveTopology: buildOrphanTopology(t, replicaAddr, startFakeOrphanServer(t, holder), volumeID),
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	metric := &types.VolumeHealthMetrics{VolumeID: volumeID}
+	t.Cleanup(func() { forgetOrphanSource(orphanSourceKey{volumeID: volumeID, server: replicaAddr}) })
+
+	deleted, err := cleanupOrphanSourceReplicas(context.Background(), clusterInfo, metric, erasure_coding.TotalShardsCount)
+	require.NoError(t, err)
+	require.Equal(t, 0, deleted)
+	require.False(t, replica.wasDeleted(), "a replica first seen beside the shards must not be deleted")
+
+	backdateOrphanSource(t, volumeID, "", replicaAddr)
+	deleted, err = cleanupOrphanSourceReplicas(context.Background(), clusterInfo, metric, erasure_coding.TotalShardsCount)
+	require.NoError(t, err)
+	require.Equal(t, 0, deleted)
+	require.False(t, replica.wasDeleted(), "an aged replica holding needles the EC volume lacks must be kept")
+
+	replica.setFile(".idx", indexBytes(indexEntry{key: 1, size: 100}, indexEntry{key: 2, size: 100}))
+	deleted, err = cleanupOrphanSourceReplicas(context.Background(), clusterInfo, metric, erasure_coding.TotalShardsCount)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleted)
+	require.True(t, replica.wasDeleted())
+}
+
+// A sighting is forgotten once the replica no longer sits beside a complete
+// shard set, so a later coexistence (such as a decode) waits from scratch.
+func TestOrphanSourceSightingResetsWhenCoexistenceEnds(t *testing.T) {
+	const volumeID = uint32(958)
+	ecx := indexBytes(indexEntry{key: 1, size: 100})
+	replica := &fakeOrphanServer{files: map[string][]byte{".idx": indexBytes(indexEntry{key: 1, size: 100})}}
+	holder := &fakeOrphanServer{files: map[string][]byte{".ecx": ecx}}
+	replicaAddr := startFakeOrphanServer(t, replica)
+	fullTopology := buildOrphanTopology(t, replicaAddr, startFakeOrphanServer(t, holder), volumeID)
+	clusterInfo := &types.ClusterInfo{
+		ActiveTopology: fullTopology,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	metric := &types.VolumeHealthMetrics{VolumeID: volumeID}
+	key := orphanSourceKey{volumeID: volumeID, server: replicaAddr}
+	backdateOrphanSource(t, volumeID, "", replicaAddr)
+
+	pruneOrphanSourceSightings(fullTopology)
+	orphanSourceSightings.Lock()
+	_, kept := orphanSourceSightings.firstSeen[key]
+	orphanSourceSightings.Unlock()
+	require.True(t, kept, "a sighting must survive while the coexistence lasts")
+
+	pruneOrphanSourceSightings(buildSingleNodeTopology(t, replicaAddr, volumeID))
+	orphanSourceSightings.Lock()
+	_, kept = orphanSourceSightings.firstSeen[key]
+	orphanSourceSightings.Unlock()
+	require.False(t, kept, "a sighting must be forgotten once the shards are gone")
+
+	deleted, err := cleanupOrphanSourceReplicas(context.Background(), clusterInfo, metric, erasure_coding.TotalShardsCount)
+	require.NoError(t, err)
+	require.Equal(t, 0, deleted)
+	require.False(t, replica.wasDeleted(), "a renewed coexistence must wait again")
 }

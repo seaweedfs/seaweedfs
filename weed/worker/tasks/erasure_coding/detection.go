@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/topology"
@@ -32,6 +33,9 @@ import (
 const (
 	minProposalsBeforeEarlyStop    = 10
 	maxConsecutivePlanningFailures = 10
+	// A volume being decoded briefly holds a regular copy beside its complete
+	// shard set; only a replica that stays there this long is an orphan.
+	minOrphanSourceCoexistence = 30 * time.Minute
 )
 
 // Detection implements the detection logic for erasure coding tasks.
@@ -62,6 +66,10 @@ func Detection(ctx context.Context, metrics []*types.VolumeHealthMetrics, cluste
 	skippedRemote := 0
 	skippedTooFewNodes := 0
 	consecutivePlanningFailures := 0
+
+	if clusterInfo != nil && clusterInfo.ActiveTopology != nil {
+		pruneOrphanSourceSightings(clusterInfo.ActiveTopology)
+	}
 
 	// EC shard replica placement: explicit config wins, else the master default.
 	var replicaPlacement *super_block.ReplicaPlacement
@@ -709,9 +717,10 @@ func findExistingECShards(activeTopology *topology.ActiveTopology, volumeID uint
 // targeted server, never EC shards (those live in a separate store path).
 // The cluster-wide `volume.delete` shell command is what would have nuked
 // the EC shards too; the targeted RPC used here is safe by construction.
-// A replica is deleted only while read-only and only when every live needle
-// in its .idx is a key of the EC volume's .ecx; one that took writes after
-// the encode is kept.
+// A replica is deleted only once it has sat beside the shards for
+// minOrphanSourceCoexistence, only while read-only, and only when every live
+// needle in its .idx is a key of the EC volume's .ecx; one that took writes
+// after the encode is kept.
 // Returns the count of replicas successfully deleted plus any error.
 func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.ClusterInfo, metric *types.VolumeHealthMetrics, expectedShards int) (int, error) {
 	if clusterInfo == nil || clusterInfo.ActiveTopology == nil {
@@ -746,8 +755,15 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 
 	deleted := 0
 	var deleteErrors []string
+	now := time.Now()
 	for _, replica := range replicas {
 		serverAddress := replica.ServerID
+		sighting := orphanSourceKey{volumeID: metric.VolumeID, collection: metric.Collection, server: serverAddress}
+		if sat := now.Sub(sightOrphanSource(sighting, now)); sat < minOrphanSourceCoexistence {
+			glog.V(1).Infof("EC Detection: source replica for volume %d on %s has sat beside the EC shards for %v; waiting %v before treating it as orphaned",
+				metric.VolumeID, serverAddress, sat.Truncate(time.Second), minOrphanSourceCoexistence)
+			continue
+		}
 		var isReadOnly bool
 		var missing int
 		err := operation.WithVolumeServerClient(false, pb.ServerAddress(serverAddress), clusterInfo.GrpcDialOption,
@@ -788,6 +804,7 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 			continue
 		}
 		deleted++
+		forgetOrphanSource(sighting)
 		glog.V(1).Infof("EC Detection: deleted orphan regular replica for volume %d on %s", metric.VolumeID, serverAddress)
 	}
 
@@ -795,6 +812,63 @@ func cleanupOrphanSourceReplicas(ctx context.Context, clusterInfo *types.Cluster
 		return deleted, fmt.Errorf("%d of %d replica delete(s) failed: %s", len(deleteErrors), len(replicas), strings.Join(deleteErrors, "; "))
 	}
 	return deleted, nil
+}
+
+type orphanSourceKey struct {
+	volumeID   uint32
+	collection string
+	server     string
+}
+
+// orphanSourceSightings holds when detection first saw each regular replica
+// beside a complete EC shard set. It is in memory only: a restart just delays
+// cleanup.
+var orphanSourceSightings = struct {
+	sync.Mutex
+	firstSeen map[orphanSourceKey]time.Time
+}{firstSeen: make(map[orphanSourceKey]time.Time)}
+
+// sightOrphanSource records a sighting and returns the first one.
+func sightOrphanSource(key orphanSourceKey, now time.Time) time.Time {
+	orphanSourceSightings.Lock()
+	defer orphanSourceSightings.Unlock()
+	firstSeen, found := orphanSourceSightings.firstSeen[key]
+	if !found {
+		firstSeen = now
+		orphanSourceSightings.firstSeen[key] = now
+	}
+	return firstSeen
+}
+
+func forgetOrphanSource(key orphanSourceKey) {
+	orphanSourceSightings.Lock()
+	defer orphanSourceSightings.Unlock()
+	delete(orphanSourceSightings.firstSeen, key)
+}
+
+// pruneOrphanSourceSightings forgets every sighting whose replica no longer
+// sits beside a complete EC shard set, so a coexistence that ends and later
+// recurs starts its wait over.
+func pruneOrphanSourceSightings(activeTopology *topology.ActiveTopology) {
+	orphanSourceSightings.Lock()
+	defer orphanSourceSightings.Unlock()
+	for key := range orphanSourceSightings.firstSeen {
+		if !orphanSourceCoexists(activeTopology, key) {
+			delete(orphanSourceSightings.firstSeen, key)
+		}
+	}
+}
+
+func orphanSourceCoexists(activeTopology *topology.ActiveTopology, key orphanSourceKey) bool {
+	if countExistingEcShardsForVolume(activeTopology, key.volumeID, key.collection) < erasure_coding.TotalShardsCount {
+		return false
+	}
+	for _, replica := range findVolumeReplicaLocations(activeTopology, key.volumeID, key.collection) {
+		if replica.ServerID == key.server {
+			return true
+		}
+	}
+	return false
 }
 
 // needlesMissingFromEc counts the live needles in the replica's .idx whose key
