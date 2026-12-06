@@ -964,8 +964,8 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    included. `-xdev` and `--one-file-system` stop only at another filesystem: a bind mount from the same
    filesystem looks like a plain directory to them, and its source's contents would be deleted. Both commands
    below print nested mounts and remove nothing while one remains; `findmnt` lists the mounts, under their resolved
-   paths, so the commands compare against each directory's `realpath`. The final
-   removal also refuses mounts at the operand roots themselves. The empty-and-unmount step intentionally
+   paths, so the commands compare against each directory's `realpath`. The final removal checks every directory
+   it deletes, and also refuses mounts at those directories themselves. The empty-and-unmount step intentionally
    allows blockmaster's state mount itself so it can empty and unmount that filesystem first.
 
    ```sh
@@ -982,7 +982,8 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
    ```sh
    units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
      test -z "$units" && mounts=$(findmnt -rno TARGET) &&
-     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block | paste -sd'|') &&
+     roots=$(realpath -m /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /run/sw-block \
+       /etc/systemd/system/sw-blockvolume@*.service.d /etc/systemd/system/sw-blockmaster.service.d | paste -sd'|') &&
      ! printf '%s\n' "$mounts" | grep -E "^($roots)(/|$)" &&
      sudo rm -rf --one-file-system /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
