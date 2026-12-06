@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -166,8 +167,27 @@ func TestAnswerLegacyStopKeepsAcquiredCutHandle(t *testing.T) {
 }
 
 func TestAnswerLegacyPublicationUnknownNamesExistingTarget(t *testing.T) {
+	for _, mode := range []string{"status_saved", "status_failed"} {
+		t.Run(mode, func(t *testing.T) { testAnswerPublicationUnknownTarget(t, mode == "status_failed") })
+	}
+}
+
+type answerEntryPublicationClient struct {
+	*lifecycleOwnerTestClient
+	failStatus bool
+}
+
+func (c *answerEntryPublicationClient) WriteFrontendPublicationStatus(ctx context.Context, ref ops.OperatorObjectRef, value ops.SwBlockFrontendPublicationCRDStatus) error {
+	if c.failStatus && value.ReasonCode == "frontend_publication_runtime_failed" {
+		return errors.New("status save failed")
+	}
+	return c.lifecycleOwnerTestClient.WriteFrontendPublicationStatus(ctx, ref, value)
+}
+
+func testAnswerPublicationUnknownTarget(t *testing.T, failStatus bool) {
+	t.Helper()
 	target := cmdFrontendPublicationFailbackExecutableTarget()
-	client := &lifecycleOwnerTestClient{frontendTargets: []ops.SwBlockFrontendPublicationObject{target}}
+	client := &answerEntryPublicationClient{lifecycleOwnerTestClient: &lifecycleOwnerTestClient{frontendTargets: []ops.SwBlockFrontendPublicationObject{target}}, failStatus: failStatus}
 	previous := opsFrontendPublicationExecutorClientFactory
 	opsFrontendPublicationExecutorClientFactory = func() (ops.FrontendPublicationExecutorClient, error) { return client, nil }
 	t.Cleanup(func() { opsFrontendPublicationExecutorClientFactory = previous })
