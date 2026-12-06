@@ -199,6 +199,31 @@ func TestRestoreSourceOpen(t *testing.T) {
 			t.Errorf("volume 8: got %v, want the index read error", err)
 		}
 	})
+	t.Run("directory name is not a pattern", func(t *testing.T) {
+		parent := t.TempDir()
+		dir := filepath.Join(parent, "restore[1]")
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		v := newTestRestoreVolume(t, filepath.Join(dir, "7"))
+		v.write(1, 0x11, []byte("kept"), false)
+		v.close()
+		if err := os.Mkdir(filepath.Join(parent, "restore1"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		newTestRestoreVolume(t, filepath.Join(parent, "restore1", "8")).close()
+		source, err := openRestoreSource(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer source.Close()
+		if _, err := source.readNeedle(7, 1, 0x11); err != nil {
+			t.Errorf("volume 7: %v", err)
+		}
+		if _, found := source.volumes[8]; found {
+			t.Error("volume 8 is read from another directory")
+		}
+	})
 	t.Run("idx without dat", func(t *testing.T) {
 		dir := t.TempDir()
 		newTestRestoreVolume(t, filepath.Join(dir, "7")).close()

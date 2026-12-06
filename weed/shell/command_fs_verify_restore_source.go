@@ -54,7 +54,7 @@ type restoreNeedleLocation struct {
 }
 
 func openRestoreSource(dir string) (*restoreSource, error) {
-	idxFiles, err := filepath.Glob(filepath.Join(dir, "*.idx"))
+	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -65,9 +65,13 @@ func openRestoreSource(dir string) (*restoreSource, error) {
 			source.Close()
 		}
 	}()
-	for _, idxPath := range idxFiles {
-		base := strings.TrimSuffix(idxPath, ".idx")
-		collection, name := "", filepath.Base(base)
+	for _, dirEntry := range dirEntries {
+		if !strings.HasSuffix(dirEntry.Name(), ".idx") {
+			continue
+		}
+		name := strings.TrimSuffix(dirEntry.Name(), ".idx")
+		base := filepath.Join(dir, name)
+		collection := ""
 		if i := strings.LastIndex(name, "_"); i > 0 {
 			collection, name = name[:i], name[i+1:]
 		}
