@@ -186,6 +186,26 @@ func TestNewMultipartUploadWithAnUnknownKMSKey(t *testing.T) {
 	}
 }
 
+// The parts of an SSE-C upload skip the bucket's default KMS key, so
+// initiate must not need that key either.
+func TestNewMultipartUploadWithSSECOverAnUnknownDefaultKMSKey(t *testing.T) {
+	setupKMSWithoutOnDemandKeys(t)
+	customerKey := make([]byte, 32)
+	for i := range customerKey {
+		customerKey[i] = byte(0x40 + i)
+	}
+	keySum := md5.Sum(customerKey)
+	s3a, _ := newMultipartInitiateSSETestServer(t, &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: "unknown"})
+	rr := initiateMultipartWithHeaders(s3a, map[string]string{
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm: "AES256",
+		s3_constants.AmzServerSideEncryptionCustomerKey:       base64.StdEncoding.EncodeToString(customerKey),
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    base64.StdEncoding.EncodeToString(keySum[:]),
+	})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	require.Equal(t, "AES256", rr.Header().Get(s3_constants.AmzServerSideEncryptionCustomerAlgorithm))
+	require.Empty(t, rr.Header().Get(s3_constants.AmzServerSideEncryption))
+}
+
 func TestNewMultipartUploadRejectsInvalidSSEHeaders(t *testing.T) {
 	customerKey := make([]byte, 32)
 	otherSum := md5.Sum([]byte("a different key"))

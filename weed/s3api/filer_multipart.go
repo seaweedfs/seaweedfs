@@ -101,7 +101,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 		_, errorCode := handleMultipartInternalError("prepare encryption configuration", err)
 		return nil, errorCode
 	}
-	if encryptionConfig.IsSSEKMS {
+	if encryptionConfig.IsSSEKMS && !hasSSECHeaders(r.Header) {
 		if errCode := checkMultipartKMSKey(*input.Bucket, *input.Key, encryptionConfig); errCode != s3err.ErrNone {
 			return nil, errCode
 		}
