@@ -8,7 +8,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 )
 
@@ -135,7 +137,8 @@ func TestLoadExistingVolume_ForeignDatBesideEcShardsKeepsBoth(t *testing.T) {
 	writeEcVif(t, base, sourceSize)
 	shardSize := calculateExpectedShardSize(sourceSize, erasure_coding.DataShardsCount)
 	writeSizedFile(t, base+erasure_coding.ToExt(9), shardSize)
-	writeSizedFile(t, base+".ecx", 20)
+	// The .ecx indexes a needle ending exactly at the source size.
+	writeEcxEndingAt(t, base, sourceSize)
 	writeSizedFile(t, base+".ecj", 0)
 	// Grown past the source by later writes: its full encode would be larger
 	// than the shard, which used to read as an interrupted local encode.
@@ -269,5 +272,63 @@ func TestValidateEcVolume_ForeignDatKeepsShardsWithSiblingVif(t *testing.T) {
 
 	if !l.validateEcVolume("", vid) {
 		t.Fatal("validateEcVolume ignored the sibling .vif's source size and would delete the shards")
+	}
+}
+
+// writeEcxEndingAt writes an .ecx with one live needle ending at end in a
+// current-version .dat.
+func writeEcxEndingAt(t *testing.T, base string, end int64) {
+	t.Helper()
+	size := types.Size(1000)
+	offset := end - needle.GetActualSize(size, needle.GetCurrentVersion())
+	entry := needle_map.ToBytes(1, types.ToOffset(offset), size)
+	if err := os.WriteFile(base+".ecx", entry, 0o644); err != nil {
+		t.Fatalf("write .ecx: %v", err)
+	}
+}
+
+// writeSizedDat writes a .dat of size whose superblock names the current
+// needle version.
+func writeSizedDat(t *testing.T, path string, size int64) {
+	t.Helper()
+	writeSizedFile(t, path, size)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte{byte(needle.GetCurrentVersion())}, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A re-encode of a grown .dat interrupted under an earlier encode's .vif,
+// with every partial shard exactly as long as that earlier encode's full
+// shards. The re-encode wrote the .ecx of the grown .dat first, so it indexes
+// needles past the recorded size: the shards are not that encode's, and the
+// complete .dat is reclaimed.
+func TestValidateEcVolume_InterruptedReEncodeMatchingStaleLengthReclaims(t *testing.T) {
+	l := newTestDiskLocation(t.TempDir())
+	const vid = 79
+	base := erasure_coding.EcShardFileName("", l.Directory, vid)
+
+	oldSourceSize := int64(20 * 1024 * 1024)
+	datSize := int64(60 * 1024 * 1024)
+	writeSizedDat(t, base+".dat", datSize)
+	writeEcVif(t, base, oldSourceSize)
+	writeEcxEndingAt(t, base, datSize)
+	for i := 0; i < erasure_coding.TotalShardsCount; i++ {
+		writeSizedFile(t, base+erasure_coding.ToExt(i), calculateExpectedShardSize(oldSourceSize, erasure_coding.DataShardsCount))
+	}
+
+	if l.validateEcVolume("", vid) {
+		t.Fatal("validateEcVolume trusted a stale .vif for partial shards under an .ecx of the grown .dat")
+	}
+
+	// The same shards under an .ecx that stays within the recorded size are
+	// that encode's: keep them.
+	writeEcxEndingAt(t, base, oldSourceSize)
+	if !l.validateEcVolume("", vid) {
+		t.Fatal("validateEcVolume dropped shards whose .ecx and length match the recorded source")
 	}
 }
