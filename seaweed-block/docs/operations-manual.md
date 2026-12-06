@@ -763,7 +763,8 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - What keeps the finalize safe in that case is which process can still serve: with no v1.0.x process running or
      able to start, every process that can serve a volume reads the v1.1 format, whatever report blockmaster received
      last.
-   - v1.1.3 carries the process identity on every lease renewal and at the finalize, which removes this rule.
+   - A later release (planned with v1.2) carries the process identity on every lease renewal and at the finalize,
+     which removes this rule.
 
    Then:
 
@@ -786,7 +787,7 @@ writing the v1.0 format until you finalize. Until then you can go back.
      intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
      ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
      after recovery before retrying. A failure before replacement leaves level 0 and can be retried.
-   - **Exit codes:** **0** finalized or already finalized; **2** typed precondition/argument refusal; **75** proven unsent remote failure; **3** unknown answer (read the current level before retrying); **5** authentication rejection; **78** local credential/configuration failure; **4** unproven integrity readout; **1** other definite failure or caller cancellation/deadline before send. An unknown answer does not prove the level unchanged.
+   - **Exit codes:** **0** finalized or already finalized; **2** typed precondition or server argument refusal; **75** proven unsent remote failure; **3** unknown answer (read the current level before retrying); **5** authentication rejection; **78** local credential/configuration failure; **4** unproven integrity readout; **1** local usage error (a missing, unknown or extra argument), other definite failure, or caller cancellation/deadline before send. An unknown answer does not prove the level unchanged.
      After a persistence fault the recovered level may be 0 or 1.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
@@ -943,7 +944,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 
-`sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#cli-answer-classification).
+`sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#full-exit-code-inventory).
 
 | Code or reason | Seen from | Meaning | What to do |
 |---|---|---|---|
@@ -961,9 +962,9 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
-| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, do not resume it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)). |
+| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, every run prints its own line `chunkstore: metadata change guard:`, and the first run also prints `snapshot-delete NAME@G request id ...`. Repeat it with the same request id and `--gen G` only if all of these hold: the volume's holder reports `metadata_guard` `filer_chunk_condition` in its `/status/chunk`, and so did every holder process of this volume since the first run; no run of this delete came from a v1.1.1 `sw-block`; every run so far printed `filer_chunk_condition` (SeaweedFS 4.41 or later). Otherwise, or as soon as a run prints `page_reread_only` or no such line, do not repeat it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md)). Without `--gen` a repeat whose original receipt has retired resolves NAME again and can delete a newer snapshot of the same name. |
 | `snapshot_has_dependents` (exit 1) | snapshot-delete | A restored volume depends on the snapshot. Not retryable: retrying does not help until that volume is deleted. | Delete the dependent volume first (section 6), then run the same command with the same request id; or keep the snapshot. |
-| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | Keep retrying with the same id; it settles after that pass. If it does not settle after a cleaning pass, see the snapshot delete known issue in the [v1.1.1 notes](releases/v1.1.1.md). |
+| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | An earlier delete of this volume is waiting for its cleaning pass. Wait for that pass, then follow the `no_progress` row above: repeat with the same id only under its conditions. If `layout_busy` persists after a cleaning pass, the volume may have the stuck record described in the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md); repeating does not clear it. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
@@ -979,9 +980,8 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
-  request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Do not repeat an
-  interrupted `snapshot-delete` by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot
-  delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)).
+  request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Exception: repeat an interrupted `snapshot-delete` only under the conditions in the `no_progress` row, and always
+  with `--gen G` from the first run's `snapshot-delete NAME@G` line. Otherwise do not repeat it by hand.
 - **Snapshots with `--expires`:** re-running that relative duration computes a new absolute
   `expiresAtNs`, so even the same request id can be refused as a changed fingerprint. For a replay, replace
   `--expires` with `--expires-at-ns N`, using the original absolute value and all the other original parameters.
