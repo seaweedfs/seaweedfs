@@ -32,8 +32,9 @@ func SetPutAfterRenameFaultForTest(hook func(DurableRecord) error) {
 // non-nil error replaces that step's result. Tests only.
 var dirFault atomic.Pointer[func(step string) error]
 
-// ExitDurabilityUnknown is the process exit code of the fail-stop after a
-// record's rename whose durability is unknown (sysexits EX_IOERR).
+// ExitDurabilityUnknown is the process exit code of a fail-stop whose
+// persisted outcome is unknown (sysexits EX_IOERR): an authority record's
+// rename here, or blockmaster's lifecycle store persistence failure.
 const ExitDurabilityUnknown = 74
 
 // failStopDurabilityUnknown ends the process: the rename is done but the
