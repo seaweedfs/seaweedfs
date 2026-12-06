@@ -128,7 +128,9 @@ entry on its parent filesystem. A failed device lookup logs a fallback to the fu
 
 **Do not mount an empty filesystem over existing blockmaster state.** It hides the authority and lifecycle
 stores beneath the mount, and starting blockmaster there can create a separate state history. For a new install,
-create and mount the state filesystem and configure the unit's mount dependency below before the first start.
+install the units (step 2 below), then create and mount the state filesystem and configure its persistent mount
+and the unit's mount dependency as migration step 5 shows, all before the first start in
+[section 2](#2-cluster-spec-and-blockmaster).
 Migrating existing state stops service: volumes fence once blockmaster's downtime outlasts their leases.
 To migrate an existing installation:
 
