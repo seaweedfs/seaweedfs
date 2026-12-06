@@ -613,7 +613,28 @@ writing the v1.0 format until you finalize. Until then you can go back.
    **Going back** before the finalize: reinstall the v1.0.x binaries in reverse order (each holder, then
    blockmaster), restarting each the same way. The v1.1 CLI can stay.
 
-5. **Finalize** once every holder runs v1.1:
+5. **Finalize** once every holder runs v1.1.
+
+   **Before running `sw-block cluster finalize-format`:**
+
+   1. **No v1.0.x volume process may be running, or be able to start, on any host until the finalize completes.**
+      - Upgrade every host's blockvolume binary and units to v1.1.x.
+      - Check that no running volume process is still the v1.0.x binary.
+      - Do not roll any host back.
+   2. **After the last start or restart of any volume process, wait at least 30 seconds before running the finalize.**
+      In that time, each running process reports its own read level to blockmaster. The finalize's check then judges
+      the processes actually running, not the processes they replaced. If the finalize refuses, fix what it names and
+      wait again after any restart.
+   3. **While the finalize runs, do not start a v1.0.x volume process.** Restarting a v1.1.x volume process is safe.
+
+   **Why.** In v1.1.2, a volume process's lease renewal does not name the process.
+   - Until a new process's first heartbeat reaches blockmaster, blockmaster still holds the report of the process it
+     replaced.
+   - v1.1.2 volume processes wait for that first heartbeat before renewing. A v1.0.x process may not wait.
+   - Steps 1 and 2 together close that gap.
+   - v1.1.3 carries the process identity on every renewal and removes this procedure.
+
+   Then:
 
    ```sh
    sw-block cluster finalize-format --master 127.0.0.1:9180 --json
