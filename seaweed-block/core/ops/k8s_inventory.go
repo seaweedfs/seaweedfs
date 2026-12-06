@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"net"
 	"net/url"
 	"os"
@@ -473,7 +474,7 @@ func waitInventoryTCPReady(ctx context.Context, host string, port int, done <-ch
 			}
 			return err
 		case <-ctx.Done():
-			return ctx.Err()
+			return answer.Present(answer.RecordContext(ctx, answer.Unsent, ctx.Err()), answer.Ops)
 		default:
 		}
 		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
@@ -481,11 +482,11 @@ func waitInventoryTCPReady(ctx context.Context, host string, port int, done <-ch
 			_ = conn.Close()
 			return nil
 		}
-		lastErr = err
+		lastErr = answer.Record(answer.Unsent, err) // handshake-only probe sends no application bytes
 		time.Sleep(250 * time.Millisecond)
 	}
 	if lastErr != nil {
-		return lastErr
+		return answer.Present(lastErr, answer.Ops)
 	}
 	return fmt.Errorf("timed out")
 }

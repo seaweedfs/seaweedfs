@@ -28,7 +28,7 @@ func chunkPlainDetachPost(addr, volume string, timeout time.Duration, deadline t
 		HeadGen  uint64 `json:"headGen"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &seal); err != nil || seal.VolumeID != volume || seal.HeadGen == 0 {
-		return chunkFail("detach", stdout, stderr, chunkExitFailed, codeInternalCLI, "plain detach outcome unknown: reply has no matching volume and sealed HEAD generation", false)
+		return chunkFail("detach", stdout, stderr, chunkExitUnknown, "outcome_unknown", "plain detach outcome unknown: reply has no matching volume and sealed HEAD generation; retry the same plain detach to settle it", true)
 	}
 	if err := writeAll(stdout, out.Bytes()); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk detach: write result: %v\n", err)

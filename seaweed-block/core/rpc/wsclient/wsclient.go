@@ -12,11 +12,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
@@ -47,6 +47,8 @@ const (
 	// certificate, one not in its role file, or a role that may not do this);
 	// nothing was done.
 	OutcomeNotAuthorized
+	// OutcomeUnsent: transport proves no request was sent.
+	OutcomeUnsent
 )
 
 // ErrConfirmation refuses a forced move locally: the confirmation must be
@@ -55,11 +57,12 @@ var ErrConfirmation = errors.New("forced move confirmation")
 
 // Error carries a classified failure.
 type Error struct {
-	Outcome Outcome
-	Code    string // original gRPC status code, when a remote call supplied one
-	Reason  string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
-	Op      string
-	Err     error
+	PolicyExit int // shared projection; zero for older local outcome-only errors
+	Outcome    Outcome
+	Code       string // original gRPC status code, when a remote call supplied one
+	Reason     string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
+	Op         string
+	Err        error
 }
 
 func (e *Error) Error() string { return e.Op + ": " + e.Err.Error() }
@@ -75,6 +78,15 @@ func OutcomeOf(err error) Outcome {
 		return e.Outcome
 	}
 	return OutcomeUnknown
+}
+
+// ExitOf returns an exit assigned by the shared policy projection.
+func ExitOf(err error) (int, bool) {
+	var e *Error
+	if errors.As(err, &e) && e.PolicyExit != 0 {
+		return e.PolicyExit, true
+	}
+	return 0, false
 }
 
 // CodeOf preserves a remote status even when the operator-facing error text
@@ -123,21 +135,48 @@ func ReasonOf(err error) string {
 }
 
 func classifyCode(op string, err error) error {
-	switch status.Code(err) {
-	case codes.Unauthenticated, codes.PermissionDenied:
-		return &Error{Outcome: OutcomeNotAuthorized, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("not authorized by blockmaster: %s (its role file must list this certificate's fingerprint with a role allowed to do this)", status.Convert(err).Message())}
-	case codes.Unavailable:
-		// A plaintext client against blockmaster with mutual TLS: the server
-		// closes the connection before its HTTP/2 preface.
-		if os.Getenv(link.EnvTLSCert) == "" && strings.Contains(status.Convert(err).Message(), "error reading server preface") {
-			return &Error{Outcome: OutcomeNotAuthorized, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("blockmaster refused this plaintext connection: it requires mutual TLS; set %s, %s and %s to a certificate in its role file and its CA", link.EnvTLSCert, link.EnvTLSKey, link.EnvTLSCA)}
-		}
-	case codes.FailedPrecondition, codes.InvalidArgument, codes.NotFound, codes.Unimplemented:
-		return &Error{Outcome: OutcomeRefused, Code: status.Code(err).String(), Op: op, Err: errors.New(status.Convert(err).Message())}
-	case codes.DataLoss:
-		return &Error{Outcome: OutcomeReadoutUnproven, Code: status.Code(err).String(), Op: op, Err: errors.New(status.Convert(err).Message())}
+	err = answer.EnsureEvidence(answer.PossiblyAdmitted, err)
+	policy, check := answer.PolicyOf(err, answer.Workspace)
+	if check != nil {
+		return &Error{Outcome: OutcomeUnknown, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("%w; %v", err, check)}
 	}
-	return &Error{Outcome: OutcomeUnknown, Code: status.Code(err).String(), Op: op, Err: err}
+	return policyError(op, err, policy, status.Code(err).String(), answer.DefiniteAnswer(err), false)
+}
+
+func classifyLocal(op, kind string, err error) error {
+	policy, check := answer.Lookup(answer.Unsent, answer.ForContract(answer.Workspace, answer.Guard(kind)))
+	if check != nil {
+		return &Error{Outcome: OutcomeUnknown, Op: op, Err: fmt.Errorf("%w; %v", err, check)}
+	}
+	return policyError(op, err, policy, "", true, true)
+}
+
+func policyError(op string, err error, policy answer.Policy, code string, definite, local bool) error {
+	// Translate the existing workspace wire enum, not error causes. All
+	// classification, retry, cure and exit decisions came from the registry.
+	outcome := OutcomeUnknown
+	switch policy.Exit {
+	case 1:
+		if definite {
+			outcome = OutcomeRefused
+		} else if policy.Code == "canceled" || policy.Code == "deadline_exceeded" {
+			outcome = OutcomeUnsent
+		}
+	case 2:
+		outcome = OutcomeRefused
+		if local {
+			outcome = OutcomeRefusedLocally
+		}
+	case 78:
+		outcome = OutcomeRefusedLocally
+	case 4:
+		outcome = OutcomeReadoutUnproven
+	case 5:
+		outcome = OutcomeNotAuthorized
+	case 75:
+		outcome = OutcomeUnsent
+	}
+	return &Error{PolicyExit: policy.Exit, Outcome: outcome, Code: code, Op: op, Err: fmt.Errorf("%w; %s", err, policy.Cure)}
 }
 
 // ParseConfirmation checks that confirm is exactly "<volume>@<epoch>" for
@@ -182,7 +221,7 @@ func New(rpc control.WorkspaceServiceClient) *Client { return &Client{rpc: rpc} 
 func Dial(addr string) (*Client, error) {
 	conn, err := link.DialMasterFromEnv(addr)
 	if err != nil {
-		return nil, err
+		return nil, classify("workspace dial", err)
 	}
 	return &Client{rpc: control.NewWorkspaceServiceClient(conn), conn: conn}, nil
 }
@@ -201,10 +240,10 @@ func (c *Client) Close() error {
 func (c *Client) request(ctx context.Context, op string, m ForcedMove) (*control.WorkspaceMove, error) {
 	epoch, err := ParseConfirmation(m.Confirm, m.VolumeID)
 	if err != nil {
-		return nil, &Error{Outcome: OutcomeRefusedLocally, Op: op, Err: err}
+		return nil, classifyLocal(op, "bad_request", err)
 	}
 	if m.RequestID == "" || m.TargetHost == "" || m.TargetDataAddr == "" || m.TargetCtrlAddr == "" {
-		return nil, &Error{Outcome: OutcomeRefusedLocally, Op: op, Err: errors.New("a request id, target host and target data/ctrl addresses are required")}
+		return nil, classifyLocal(op, "bad_request", errors.New("a request id, target host and target data/ctrl addresses are required"))
 	}
 	st, err := c.rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: m.VolumeID})
 	if err != nil {
@@ -221,7 +260,7 @@ func (c *Client) request(ctx context.Context, op string, m ForcedMove) (*control
 		if l := st.GetLease(); l != nil {
 			cur = fmt.Sprintf("%s@%d", l.GetReplicaId(), l.GetEpoch())
 		}
-		return nil, &Error{Outcome: OutcomeRefused, Op: op, Err: fmt.Errorf("the master knows no holder of volume %q at epoch %d (current lease: %s); nothing was sent", m.VolumeID, epoch, cur)}
+		return nil, classifyLocal(op, "not_admitted", fmt.Errorf("the master knows no holder of volume %q at epoch %d (current lease: %s); nothing was sent", m.VolumeID, epoch, cur))
 	}
 	return &control.WorkspaceMove{RequestId: m.RequestID, VolumeId: m.VolumeID, ExpectedReplicaId: replica, ExpectedEpoch: epoch, TargetReplicaId: replica,
 		TargetServerId: m.TargetHost, TargetDataAddr: m.TargetDataAddr, TargetCtrlAddr: m.TargetCtrlAddr, Kind: "forced", Force: true}, nil
@@ -260,10 +299,10 @@ func (c *Client) ForceMove(ctx context.Context, m ForcedMove) (*control.Workspac
 		return nil, classify(op, err)
 	}
 	if err := checkGrant(g, q); err != nil {
-		return g, &Error{Outcome: OutcomeUnknown, Op: op, Err: fmt.Errorf("%v; rerun with the same request id", err)}
+		return g, classifyLocal(op, "outcome_unknown", fmt.Errorf("%w; rerun with the same request id", err))
 	}
 	if err := checkRange(g.GetLostRange(), g); err != nil {
-		return g, &Error{Outcome: OutcomeReadoutUnproven, Op: op, Err: err}
+		return g, classifyLocal(op, "readout_unproven", err)
 	}
 	return g, nil
 }
@@ -345,7 +384,7 @@ func (c *Client) LostRanges(ctx context.Context, volume, requestID string) ([]*c
 	}
 	for _, x := range r.GetRanges() {
 		if x.GetVolumeId() != volume || (requestID != "" && x.GetRequestId() != requestID) {
-			return nil, &Error{Outcome: OutcomeReadoutUnproven, Op: "lost range", Err: fmt.Errorf("the answer names another range (volume %q request %q)", x.GetVolumeId(), x.GetRequestId())}
+			return nil, classifyLocal("lost range", "readout_unproven", fmt.Errorf("the answer names another range (volume %q request %q)", x.GetVolumeId(), x.GetRequestId()))
 		}
 	}
 	return r.GetRanges(), nil

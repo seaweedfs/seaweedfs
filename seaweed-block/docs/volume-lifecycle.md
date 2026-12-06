@@ -425,16 +425,14 @@ An unknown real outcome has `admitted: false` and no move id: rerun the same
 request id. A move with an unproven lost-range readout still reports its known
 issued move id and `admitted: true`, with `code: "DataLoss"` and exit 4. Its kept HEAD fields remain available,
 but `lost_range` is `{proven: false}` with no guessed loss bounds.
-The default text output and all exit codes are unchanged, including exit 0
-for a successfully answered dry-run that says `admitted: false`.
+The successful dry-run output keeps exit 0
+when it answers `admitted: false`. Failure exit changes are listed in [v1.1.2 corrections](releases/v1.1.2.md).
 Run the command again without `--dry-run`. It prints the lost
 range, for example `volume v1 restored to the last published image at <time>
 (gen N, LSN L): writes with LSN <= L are preserved; writes acknowledged by r1@E
 after that and before <time>, master clock, may be lost; ...`, and `next: start
 volume v1 on S2`. Read it later with `sw-block ops workspace lost-range
---master MASTER --volume v1`. Then do step 7 on `S2`. Exit codes: 0 done, 1
-refused (nothing moved), 2 refused locally, 3 unknown (rerun with the same
-`--request-id`), 4 issued but the lost range is not proven.
+--master MASTER --volume v1`. Then do step 7 on `S2`. Exit codes: 0 done; 1 ordinary definite refusal or caller cancellation/deadline before send; 2 local usage/confirmation or server argument refusal; 3 unknown (rerun with the same `--request-id`); 4 unproven lost-range readout; 5 authentication rejection; 75 proven unsent remote failure; 78 local credential/configuration failure.
 
 The product does not power off an old holder that is still alive: it stops
 serving when its lease ends. Make sure it stays down.

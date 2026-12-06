@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"io"
 	"net"
 	"net/http"
@@ -13,28 +12,30 @@ import (
 	"testing/synctest"
 )
 
-// Keep the refused-dial fixture independent of port reuse and host forwarding:
-// net/http still builds and sends the request through its real Transport,
-// whose dial boundary supplies the kernel's typed refusal.
-func installRefusedHolderDial(t *testing.T) *atomic.Int32 {
+// Exercise the owned native dial path, not a caller-supplied transport whose
+// partial tracing cannot establish whether the request was sent.
+func installRefusedHolderDial(t *testing.T) string {
 	t.Helper()
-	calls := new(atomic.Int32)
-	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
-		calls.Add(1)
-		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
-	}}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
 	old := chunkHTTPClient
-	chunkHTTPClient = &http.Client{Transport: transport}
-	t.Cleanup(func() { transport.CloseIdleConnections(); chunkHTTPClient = old })
-	return calls
+	chunkHTTPClient = &http.Client{}
+	t.Cleanup(func() { chunkHTTPClient = old })
+	return "http://" + addr
 }
 
 func TestPlainDetachRefusedDialIsRemoteUnavailable(t *testing.T) {
-	calls := installRefusedHolderDial(t)
-	code, out, errOut := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder")
+	addr := installRefusedHolderDial(t)
+	code, out, errOut := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", addr)
 	e := chunkErrorOut(t, out)
-	if code != 75 || e.Code != codeUnavailableCLI || !e.Retryable || strings.Contains(errOut, "outcome_unknown") || calls.Load() != 1 {
-		t.Fatalf("refused dial: exit=%d dials=%d stdout=%s stderr=%s", code, calls.Load(), out, errOut)
+	if code != 75 || e.Code != codeUnavailableCLI || !e.Retryable || strings.Contains(errOut, "outcome_unknown") {
+		t.Fatalf("refused dial: exit=%d stdout=%s stderr=%s", code, out, errOut)
 	}
 }
 

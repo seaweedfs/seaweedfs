@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 const (
@@ -67,6 +68,15 @@ func refuseUnlessSingleFiler(name string, f chunkstore.Filer, timeout time.Durat
 func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeoutCause(parent, timeout, chunkstore.ErrSingleFilerWindowExpired)
 	defer cancel()
+	if cause := context.Cause(ctx); cause != nil {
+		// No census call was started. Preserve the caller's own completion.
+		// The pass's silence sentinel and the historical explicit deadline
+		// signal keep their owned mappings; opaque caller causes need Err too.
+		if !errors.Is(cause, errVerifyStalled) && !errors.Is(cause, context.DeadlineExceeded) {
+			cause = answer.RecordContext(ctx, answer.Unsent, errors.Join(ctx.Err(), cause))
+		}
+		return chunkResult(name, nil, cause, stdout, stderr)
+	}
 	err := checkSingleFiler(ctx, f)
 	if err != nil && !errors.Is(err, chunkstore.ErrSingleFilerWindowExpired) && parent.Err() != nil {
 		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
@@ -76,7 +86,7 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 	switch {
 	case err == nil:
 		return -1
-	case chunkCanceled(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) || chunkTransportFailure(err):
+	case knownChunkFailure(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled):
 		return chunkResult(name, nil, err, stdout, stderr)
 	case errors.Is(err, chunkstore.ErrNotSingleFiler):
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
@@ -177,25 +187,32 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 	if len(admission) == 1 && admission[0] != nil {
 		req.Header.Set("Prefer", "respond-async")
 	}
-	resp, err := chunkHTTPClient.Do(req)
+	resp, err := answer.DoHTTP(chunkHTTPClient, req, answer.Unsent)
 	if err != nil {
-		return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, "blockvolume not reachable: "+err.Error(), true)
+		return chunkResult(name, nil, err, stdout, stderr)
 	}
 	defer resp.Body.Close()
+	responseFailure := func(cause error) int {
+		if resp.StatusCode >= http.StatusBadRequest {
+			cause = answer.HTTPStatusFailure(resp.StatusCode, cause)
+		} else {
+			cause = answer.Rekind(answer.Record(answer.PossiblyAdmitted, cause), answer.Connection)
+		}
+		return chunkResult(name, nil, cause, stdout, stderr)
+	}
 	out, err := io.ReadAll(io.LimitReader(resp.Body, chunkResponseLimit+1))
 	if err != nil {
-		return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, "read the response: "+err.Error(), true)
+		return responseFailure(err)
 	}
 	if int64(len(out)) > chunkResponseLimit {
 		// Refuse rather than relay a truncated body; the operation may have
 		// happened, and its result is what would be lost.
-		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI,
-			fmt.Sprintf("HTTP %d response exceeds %d bytes; not relaying a truncated body", resp.StatusCode, chunkResponseLimit), false)
+		return responseFailure(fmt.Errorf("HTTP %d response exceeds %d bytes; not relaying a truncated body", resp.StatusCode, chunkResponseLimit))
 	}
 	if resp.StatusCode == http.StatusAccepted && len(admission) == 1 && admission[0] != nil {
 		a := admission[0]
 		if err := json.Unmarshal(out, &a.Answer); err != nil || a.Answer.ID != body["requestID"] || resp.Header.Get("Location") == "" {
-			return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, "invalid snapshot operation admission", false)
+			return responseFailure(fmt.Errorf("snapshot request %v: invalid operation admission; retry with the same --request-id against the original status address", body["requestID"]))
 		}
 		a.Raw = append([]byte(nil), out...)
 		a.Location = resp.Header.Get("Location")
@@ -216,15 +233,20 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 	}
 	var e chunkErrBody
 	if json.Unmarshal(out, &e) != nil || e.Code == "" {
-		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))), false)
+		return responseFailure(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))))
 	}
 	// The route's error body is already the CLI's error body: relay it.
-	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, chunkErrorAdvice(e.Code, e.Retryable, e.Message))
+	policy, check := answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(answer.Chunk, answer.Domain(e.Code, e.Retryable, e.Message)))
+	if check != nil {
+		policy, _ = answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(answer.Chunk, answer.Guard("unsupported_error_code")))
+		return chunkWriteFailure(name, stdout, stderr, policy.Exit, policy.Code, check.Error()+"; "+policy.Cure, false)
+	}
+	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, policy.Cure)
 	if err := writeAll(stdout, out); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk %s: write the error: %v\n", name, err)
 		return chunkExitFailed
 	}
-	return chunkErrorExit(chunkExitFailed, e.Code, e.Retryable)
+	return policy.Exit
 }
 
 func chunkCut(args []string, stdout, stderr io.Writer) int {
@@ -367,27 +389,12 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 // chunkResult prints v as JSON, or err as "<code>: <message>".
 func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 	if err != nil {
-		var ce *chunkstore.CatalogError
-		switch {
-		case errors.As(err, &ce):
-			exit := chunkExitFailed
-			if name == "volume-delete" && ce.Code == "not_admitted" && ce.Retryable {
-				exit = 75 // temporary admission refusal; retry the same request ID
-			}
-			return chunkFail(name, stdout, stderr, exit, ce.Code, ce.Detail(), ce.Retryable)
-		case chunkCanceled(err):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
-		case errors.Is(err, context.DeadlineExceeded):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
-		case chunkTransportFailure(err):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
-		case errors.Is(err, errVerifyStalled):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
-		case layoutCode(err) != "":
-			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrBusy))
-		default:
-			return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
+		contract := answer.Chunk
+		if name == "verify" {
+			contract = answer.ChunkVerify
 		}
+		policy, detail := chunkAnswerFor(err, contract)
+		return chunkWriteFailure(name, stdout, stderr, policy.Exit, policy.Code, detail, policy.Retryable)
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(v); err != nil {
@@ -422,6 +429,11 @@ type chunkErrBody struct {
 func chunkFail(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool) int {
 	exit = chunkErrorExit(exit, code, retryable)
 	message = chunkErrorAdvice(code, retryable, message)
+	return chunkWriteFailure(name, stdout, stderr, exit, code, message, retryable)
+}
+
+// chunkWriteFailure only renders an already-decided policy or server answer.
+func chunkWriteFailure(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool) int {
 	prefix := "sw-block ops chunk"
 	if name != "" {
 		prefix += " " + name
@@ -449,13 +461,15 @@ func writeAll(w io.Writer, p []byte) error {
 // CLI temporary remote failures use EX_TEMPFAIL consistently across commands.
 func chunkErrorExit(exit int, code string, retryable bool) int {
 	if code == codeUnavailableCLI && retryable {
-		return 75
+		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Domain(code, retryable, "")))
+		return policy.Exit
 	}
 	return exit
 }
 func chunkErrorAdvice(code string, retryable bool, message string) string {
 	if code == codeUnavailableCLI && retryable {
-		return message + "; retry the same operation when the remote is reachable"
+		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Domain(code, retryable, message)))
+		return policy.Cure
 	}
 	return message
 }

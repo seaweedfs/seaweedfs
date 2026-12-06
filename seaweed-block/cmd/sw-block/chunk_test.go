@@ -135,8 +135,8 @@ func TestOpsChunk_ErrorsAreJSONOnStdout(t *testing.T) {
 		t.Fatalf("unknown flag: exit %d %q", code, out)
 	}
 	t.Run("refused holder dial", func(t *testing.T) {
-		installRefusedHolderDial(t)
-		if code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://holder"); code != 75 {
+		addr := installRefusedHolderDial(t)
+		if code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", addr); code != 75 {
 			t.Fatalf("unreachable blockvolume: exit %d %q", code, out)
 		} else if e := chunkErrorOut(t, out); e.Code != codeUnavailableCLI || !e.Retryable {
 			t.Fatalf("unreachable blockvolume: %+v, want remote_unavailable and retryable", e)
