@@ -378,6 +378,9 @@ func (p *ownedMini) assertStopped(t *testing.T) {
 			}
 		}
 		if time.Now().After(deadline) {
+			if len(live) == 0 {
+				miniFailStop(t, "owned group still exists with no live member listed: a member the census missed, or zombies its new parent does not reap")
+			}
 			miniFailStop(t, fmt.Sprintf("owned group has live residue %v", live))
 		}
 		time.Sleep(5 * time.Millisecond)
