@@ -84,8 +84,19 @@ func unclassifiedChunkConflicts(source []byte) ([]string, error) {
 			case "catalogStatus(ce.Code)", "remembered.status":
 				key = status + ":" + code
 			default:
-				// A new computed status needs review too: it could return a 409.
-				if !strings.HasPrefix(status, "http.Status") {
+				// Only these exact selector ASTs prove a reviewed non-409
+				// status. A computed expression with the same textual prefix
+				// (including StatusConflict + 0) needs classification.
+				allowed := false
+				if sel, ok := ret.Results[0].(*ast.SelectorExpr); ok {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "http" {
+						switch sel.Sel.Name {
+						case "StatusGone", "StatusServiceUnavailable", "StatusNotFound", "StatusBadRequest", "StatusInternalServerError":
+							allowed = true
+						}
+					}
+				}
+				if !allowed {
 					missing = append(missing, "unreviewed status: "+status)
 				}
 				return true
@@ -130,5 +141,20 @@ func TestChunkConflictCensusRejectsANewUnclassifiedCode(t *testing.T) {
 	missing, err := unclassifiedChunkConflicts(mutated)
 	if err != nil || len(missing) != 1 || !strings.Contains(missing[0], "new_conflict") {
 		t.Fatalf("new code escaped census: %v (%v)", missing, err)
+	}
+}
+
+func TestChunkConflictCensusRejectsComputedStatus(t *testing.T) {
+	source, err := os.ReadFile("chunk_control.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := bytes.Replace(source, []byte(`return http.StatusConflict, "cut_busy", true`), []byte(`return http.StatusConflict + 0, "cut_busy", true`), 1)
+	if bytes.Equal(source, mutated) {
+		t.Fatal("computed-status control did not mutate the mapper")
+	}
+	missing, err := unclassifiedChunkConflicts(mutated)
+	if err != nil || len(missing) != 1 || !strings.Contains(missing[0], "unreviewed status") {
+		t.Fatalf("computed 409 escaped census: %v (%v)", missing, err)
 	}
 }
