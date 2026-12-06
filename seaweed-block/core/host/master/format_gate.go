@@ -447,7 +447,7 @@ func (e errFormatHostsTooOld) Error() string {
 	for i, b := range e.hosts {
 		named[i] = fmt.Sprintf("%s (%s)", b.server, b.detail)
 	}
-	return fmt.Sprintf("format finalize refused: processes holding volumes have not reported reading level 1: %s; have each current process report reading level 1, or move/release its volumes, then retry", strings.Join(named, ", "))
+	return fmt.Sprintf("format finalize refused: processes holding volumes have not reported reading level 1: %s; upgrade each named volume process to v1.1.x and let it report, or move/release its volumes, then retry", strings.Join(named, ", "))
 }
 
 // metadata keys each refused host, and each host not confirmed, for the

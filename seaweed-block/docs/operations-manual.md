@@ -643,12 +643,13 @@ writing the v1.0 format until you finalize. Until then you can go back.
                 ls "$p"/*.wants/ "$p"/*.requires/ 2>/dev/null | grep '^sw-blockvolume'
                 for d in "$p"/sw-blockvolume*.service.d; do [ -d "$d" ] && basename "$d" .d; done
               done; } | sort -u)
-   for b in $(for u in $units; do systemctl cat "$u"; done | sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' | sort -u); do
+   for b in $(for u in $units; do systemctl cat "$u"; done | sed -n 's/^ExecStart=[-@+!:]*\([^ ]*\).*/\1/p' | sort -u); do
      printf '%s ' "$b"; "$b" --version
    done
    ```
 
-   Every line of steps 1 and 2 must print exactly the reference line, with `modified=false`. A line with another
+   Every line of steps 1 and 2 must end with exactly the reference line (after the pid or path), with
+   `modified=false`. A line with another
    revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
    shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
    back while the finalize runs.
@@ -678,15 +679,10 @@ writing the v1.0 format until you finalize. Until then you can go back.
      level 0 and is named in `hosts` (for example `"reported":"volume v1 reads level 0"`). Upgrade it, or move its
      volume, and run the finalize again.
    - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
-     serving process refuses the finalize and names its host and volume. A clean ACKed release and a lease proven
-     ended are excluded from this serving check; a placement alone is not proof of serving. During the durable
-     finalize and after level 1 commits, first serving deadlines and all renewal paths require the latest level-1
-     report blockmaster received for the volume. An old replacement's renewals are refused once blockmaster has
-     received that process's own report; the first-heartbeat wait orders a v1.1.2 process's renewals after its own
-     report but does not identify the caller. A delayed report can stand in for a newer process: the operator rule
-     above covers that until the finalize completes (see "What remains"). Capable renewals remain nonblocking.
-     Moves and authority publication may place an unreported target; an issued move does not permit serving.
-     The target starts, reports, and obtains a checked renewal reply before it serves.
+     serving process refuses the finalize and names its host and volume. A clean release or an ended lease does not
+     block. The finalize judges each volume by the last report blockmaster received (see "What remains"). A volume
+     moved to a new host is not served there until the new process starts, reports, and obtains a checked renewal
+     reply.
    - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
      placement with no report, a host with no work or report, or a stale capable report.
    - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
