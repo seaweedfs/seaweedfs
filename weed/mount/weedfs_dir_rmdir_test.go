@@ -1,0 +1,57 @@
+package mount
+
+import (
+	"context"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// refusingDeleteFiler refuses every delete in its response, as a filer does
+// when its store fails the delete.
+type refusingDeleteFiler struct {
+	stickyDirFiler
+	refusal string
+}
+
+func (f refusingDeleteFiler) DeleteEntry(context.Context, *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	return &filer_pb.DeleteEntryResponse{Error: f.refusal}, nil
+}
+
+// A filer answers the delete of a missing entry as done, so a delete it
+// refuses left the directory in place. rm -rf and shutil.rmtree take ENOENT
+// for a directory someone else removed and report success.
+func TestRmdirRefusedByTheFiler(t *testing.T) {
+	for _, tc := range []struct {
+		refusal string
+		want    fuse.Status
+	}{
+		{"store write failed", fuse.EIO},
+		{filer.MsgFailDelNonEmptyFolder + " /d/sub", fuse.Status(syscall.ENOTEMPTY)},
+	} {
+		t.Run(tc.refusal, func(t *testing.T) {
+			wfs, _ := newCreateTestWFS(t)
+			fake := &renameRaceFiler{entries: map[util.FullPath]*filer_pb.Entry{}}
+			startFakeFiler(t, wfs, refusingDeleteFiler{stickyDirFiler{fake}, tc.refusal})
+			for _, p := range []util.FullPath{"/d", "/d/sub"} {
+				fake.entries[p] = &filer_pb.Entry{
+					Name:        p.Name(),
+					IsDirectory: true,
+					Attributes:  &filer_pb.FuseAttributes{FileMode: 0o755 | 1<<31, Mtime: 1, Crtime: 1},
+				}
+			}
+			dir := wfs.inodeToPath.Lookup("/d", time.Now().Unix(), true, false, 0, true)
+			header := callerHeader(dir, 0, 0)
+
+			if code := wfs.Rmdir(make(chan struct{}), &header, "sub"); code != tc.want {
+				t.Fatalf("Rmdir = %v, want %v", code, tc.want)
+			}
+		})
+	}
+}
