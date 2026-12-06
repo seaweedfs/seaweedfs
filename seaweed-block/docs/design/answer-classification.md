@@ -242,12 +242,17 @@ configuration refusal (exit 78).
 
 ## Unusable chunk conflict answers
 
-An initial chunk POST HTTP 409 does not establish non-admission. Its typed
+At the snapshot-admission and non-plain-detach `chunkPostUntil` boundary,
+an initial HTTP 409 does not establish non-admission. Its typed
 body can describe an existing operation, work already performed, or a refusal.
 If the body cannot be read or validated, the boundary records
 `PossiblyAdmitted` with the existing connection-failure policy:
-`outcome_unknown`, exit 3. Recover the original request by its replay key or
-existing handle; do not start a different operation. A supplied request ID is
+`outcome_unknown`, exit 3. A snapshot is recovered with its original request
+ID and unchanged parameters, including its original absolute expiry, or an
+already obtained handle. Non-plain detach supplies no ID or handle: keep the
+writer stopped and inspect the holder's HEAD/logs for a confirmed seal or
+abort; insufficient evidence requires investigation. The separate cut and
+plain-detach observer does not use this classification path. A supplied request ID is
 retained in the diagnostic and in any bounded same-request retry.
 Complete typed answers retain their code and retry flag.
 
