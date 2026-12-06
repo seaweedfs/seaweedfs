@@ -695,24 +695,23 @@ writing the v1.0 format until you finalize. Until then you can go back.
               systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
                 while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
             } | sort -u)
-   #    systemd allows blanks around "=". An empty ExecStart= only resets the list. A value that yields no binary,
-   #    or runs blockvolume through another program, prints a line that is not the reference line, so the rule
-   #    below stops on it. Values that do not mention blockvolume are not volume processes and are skipped.
-   for u in $units; do systemctl cat "$u"; done |
-     sed -n 's/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*//p' | sort -u |
-     while IFS= read -r v; do
-       [ -n "$v" ] || continue
-       b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
-       if [ -z "$b" ]; then printf 'ExecStart without a binary: %s\n' "$v"; continue; fi
-       case "$v" in *blockvolume*) ;; *) continue ;; esac
-       case "${b##*/}" in
-         *blockvolume*) printf '%s ' "$b"; "$b" --version </dev/null ;;
-         *) printf 'ExecStart runs blockvolume through another program: %s\n' "$v" ;;
-       esac
-     done
+   #    Every non-empty ExecStart value of every selected unit is run with --version, whatever its name, including
+   #    values a later drop-in overrides (systemd allows blanks around "="; an empty ExecStart= only resets the
+   #    list). A renamed binary, a wrapper such as env, or a value with no binary prints a line that is not the
+   #    reference line, so the rule below stops on it. A unit selected only because it refers to a volume unit
+   #    also prints its own binary: that stops the check too, until you have confirmed it runs no volume process.
+   for u in $units; do
+     systemctl cat "$u" | sed -n 's/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*//p' |
+       while IFS= read -r v; do
+         [ -n "$v" ] || continue
+         b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
+         printf '%s %s ' "$u" "${b:-<no-binary>}"
+         if [ -n "$b" ]; then "$b" --version </dev/null; else echo; fi
+       done
+   done
    ```
 
-   Every line of steps 1 and 2 must end with exactly the reference line (after the pid or path), with
+   Every line of steps 1 and 2 must end with exactly the reference line (after the pid, or the unit and path), with
    `modified=false`. A line with another
    revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
    shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
