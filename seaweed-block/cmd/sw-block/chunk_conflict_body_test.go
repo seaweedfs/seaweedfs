@@ -12,12 +12,21 @@ import (
 	"time"
 )
 
-// The route uses 409 for both retryable and terminal refusals. The status
-// proves non-admission, while its missing body loses the retry flag.
-func TestChunkUnusableConflictAnswerIsRetryableRefusal(t *testing.T) {
+// A 409 can follow admission. Without its typed body, keep the original
+// operation unknown and preserve its request identity for recovery.
+func TestChunkUnusableConflictAnswerIsUnknown(t *testing.T) {
 	for _, mode := range []string{"truncated", "malformed"} {
 		t.Run(mode, func(t *testing.T) {
+			receivedIDs := make(chan string, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					ID string `json:"requestID"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+				receivedIDs <- request.ID
 				if mode == "truncated" {
 					w.Header().Set("Content-Length", "1000")
 				}
@@ -29,7 +38,13 @@ func TestChunkUnusableConflictAnswerIsRetryableRefusal(t *testing.T) {
 			var admission snapshotCLIAdmission
 			exit := chunkPost("snapshot", srv.URL, "/chunk/snapshot", time.Second, map[string]any{"volumeID": "v1", "name": "s1", "requestID": "original"}, &out, &diag, &admission)
 			got := chunkErrorOut(t, out.String())
-			if exit != 75 || got.Code != "not_admitted" || !got.Retryable || admission.Accepted || !strings.Contains(got.Message, "nothing applied; retry the same operation") || strings.Contains(got.Message, "recover") || !strings.Contains(got.Message, "HTTP 409 refusal body is unusable") {
+			var receivedID string
+			select {
+			case receivedID = <-receivedIDs:
+			default:
+				t.Fatal("server did not receive the request")
+			}
+			if exit != 3 || got.Code != "outcome_unknown" || !got.Retryable || admission.Accepted || receivedID != "original" || !strings.Contains(got.Message, "original") || !strings.Contains(got.Message, "recover") || strings.Contains(got.Message, "nothing applied") {
 				t.Fatalf("exit=%d answer=%+v accepted=%v stderr=%s", exit, got, admission.Accepted, &diag)
 			}
 		})
@@ -93,8 +108,8 @@ func TestChunkConflictLoopKeepsOriginalRequest(t *testing.T) {
 				if got.Code != "snapshot_limit" || got.Retryable {
 					t.Fatalf("terminal answer changed: %+v", got)
 				}
-			} else if row.name != "typed-retryable" && !strings.Contains(diag.String(), "request 1 ended: not_admitted") {
-				t.Fatalf("lost conflict must remain a retryable refusal: %s", &diag)
+			} else if row.name != "typed-retryable" && !strings.Contains(diag.String(), "request 1 ended: outcome_unknown") {
+				t.Fatalf("lost conflict must remain unknown: %s", &diag)
 			}
 		})
 	}

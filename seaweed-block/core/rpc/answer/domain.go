@@ -5,10 +5,6 @@ import "strings"
 // LeaseBarrier is a definite dated admission refusal, not a transport guess.
 func LeaseBarrier(stamp string) Kind { return Kind{Name: "delete_lease_barrier", ServerMessage: stamp} }
 
-// ChunkConflictRefusal records a chunk route's definite non-admission when
-// its 409 body cannot supply the refusal code or retry flag.
-var ChunkConflictRefusal = Kind{Name: "chunk_conflict_refusal"}
-
 // Domain preserves an authoritative typed answer, rather than inferring
 // admission or retry safety from a transport diagnostic.
 func Domain(code string, retryable bool, message string) Kind {
@@ -40,7 +36,6 @@ identity_mismatch volume_deleting conflict unsupported_api_version unsupported_e
 			registry[key{phase, Kind{Name: "server_domain", ServerCode: code}}] = Policy{Retry: Never}
 		}
 		registry[key{phase, LeaseBarrier("")}] = Policy{"not_admitted", true, Recover, "", 0}
-		registry[key{phase, ForContract(Chunk, ChunkConflictRefusal)}] = Policy{"not_admitted", true, Resend, "request was not admitted; nothing applied; retry the same operation", 0}
 	}
 	for _, row := range []struct {
 		code  string

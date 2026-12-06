@@ -23,7 +23,7 @@ func TestReviewCompleteBodyKeepsStatusAndAdmission(t *testing.T) {
 		{"malformed-forbidden", 403, "{", 5, "not_authorized"},
 		{"malformed-arguments", 400, "{", 2, "bad_request"},
 		{"malformed-missing", 404, "{", 1, "not_found"},
-		{"malformed-conflict", 409, "{", 75, "not_admitted"},
+		{"malformed-conflict", 409, "{", 3, "outcome_unknown"},
 		{"malformed-rate-limit", 429, "{", 3, "outcome_unknown"},
 		{"malformed-server", 500, "{", 3, "outcome_unknown"},
 		{"malformed-gateway", 502, "{", 3, "outcome_unknown"},
@@ -32,6 +32,7 @@ func TestReviewCompleteBodyKeepsStatusAndAdmission(t *testing.T) {
 		{"empty-success", 204, "", 3, "outcome_unknown"},
 		{"malformed-redirect", 302, "{", 3, "outcome_unknown"},
 		{"oversized-forbidden", 403, "oversized", 5, "not_authorized"},
+		{"oversized-conflict", 409, "oversized", 3, "outcome_unknown"},
 		{"oversized-success", 200, "oversized", 3, "outcome_unknown"},
 		{"oversized-admission", 202, "oversized", 3, "outcome_unknown"},
 	} {

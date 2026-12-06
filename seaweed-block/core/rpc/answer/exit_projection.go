@@ -10,7 +10,6 @@ var canonicalExits = map[string]int{
 	"readout_unproven": 4, "bad_request": 2, "domain_refusal": 1,
 	"domain_precondition": 1,
 	"lease_barrier":       75,
-	"retryable_refusal":   75,
 }
 
 // LegacyExit is a documented v1.1.x wire exception, removed in v1.2.
@@ -44,9 +43,6 @@ var legacyExits = []LegacyExit{
 func LegacyExits() []LegacyExit { return append([]LegacyExit(nil), legacyExits...) }
 
 func exitClass(kind Kind, policy Policy) string {
-	if kind.Contract == Chunk && kind.Name == ChunkConflictRefusal.Name {
-		return "retryable_refusal"
-	}
 	if kind.Contract == Chunk && kind.Name == "server_domain" && kind.ServerCode == "cut_busy" {
 		return "cut_busy"
 	}

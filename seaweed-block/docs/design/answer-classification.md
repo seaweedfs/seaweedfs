@@ -240,14 +240,19 @@ do not block it. TLS still validates the chain it selects. A CA bundle with
 no currently valid certificate, or an expired local identity leaf, is a local
 configuration refusal (exit 78).
 
-## Unusable chunk conflict refusals
+## Unusable chunk conflict answers
 
-The initial chunk POST boundary records `ChunkConflictRefusal` when a409
-refusal body cannot be read or relayed. The route proves non-admission; the
-lost body only removes its code and retry flag. The Chunk-only registry row
-therefore returns `not_admitted`, retryable, `Resend`, with canonical
-`retryable_refusal` exit 75 and the cure "nothing applied; retry the same
-operation". It is not an unknown outcome or lease-barrier recovery. Other
-contracts cannot use this route-specific fact. Complete typed 409 replies
-and observation failures of already admitted operations retain their own
-policies.
+An initial chunk POST HTTP 409 does not establish non-admission. Its typed
+body can describe an existing operation, work already performed, or a refusal.
+If the body cannot be read or validated, the boundary records
+`PossiblyAdmitted` with the existing connection-failure policy:
+`outcome_unknown`, exit 3. Recover the original request by its replay key or
+existing handle; do not start a different operation. A supplied request ID is
+retained in the diagnostic and in any bounded same-request retry.
+Complete typed answers retain their code and retry flag.
+
+`TestChunkConflictStatusRowsHaveOutcomeClasses` inventories the direct and
+delegated 409 returns in `chunkErrorCode`. Each direct code expression needs
+an explicit outcome class; dynamic stored and catalog answers require their
+typed body. The negative control rejects an unclassified new 409 code. These
+classes never authorize a non-admission inference from status alone.
