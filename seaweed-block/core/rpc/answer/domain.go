@@ -87,7 +87,9 @@ func projectDomain(policy Policy, kind Kind) Policy {
 	if kind.ServerRetryable {
 		policy.Retry = Resend
 	}
-	if kind.ServerCode == "outcome_unknown" || kind.ServerCode == "in_progress" || kind.ServerCode == "no_progress" {
+	if kind.ServerCode == "outcome_unknown" || kind.ServerCode == "in_progress" || kind.ServerCode == "no_progress" ||
+		(kind.Contract == Failover && kind.ServerRetryable) ||
+		(kind.ServerCode == "not_admitted" && kind.ServerRetryable && kind.Contract == Chunk) {
 		policy.Retry = Recover
 	}
 	if kind.ServerCode == "remote_unavailable" && kind.ServerRetryable {
@@ -96,11 +98,7 @@ func projectDomain(policy Policy, kind Kind) Policy {
 			policy.Cure += "; " + remote.Cure
 		}
 	}
-	if kind.ServerCode == "not_admitted" && kind.ServerRetryable && kind.Contract == Chunk {
-		policy.Retry = Recover
-	}
 	if kind.Contract == Failover && kind.ServerRetryable {
-		policy.Retry = Recover
 		recovery := registry[key{Unsent, ForContract(Failover, Connection)}].Cure
 		if !strings.HasSuffix(policy.Cure, recovery) {
 			policy.Cure += "; " + recovery
