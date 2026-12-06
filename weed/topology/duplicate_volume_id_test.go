@@ -814,3 +814,36 @@ func TestEcShardsQuarantineSurvivesReleaseBeforeRegistration(t *testing.T) {
 	require.False(t, isWritable(t, topo, v), "the copy must stay quarantined")
 	requireOnlyMarked(t, recorder.to(dn1))
 }
+
+func TestEcShardsQuarantineSurvivesHolderDisconnect(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	topo.QuarantineVolumeFn = recorder.push
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, topo.isQuarantined(dn1, v.Id))
+
+	// the only shard holder drops out; its shards are still on its disks
+	topo.UnRegisterDataNode(dn2)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, topo.isQuarantined(dn1, v.Id), "a disconnect must not release the quarantine")
+	require.False(t, isWritable(t, topo, v))
+	requireOnlyMarked(t, recorder.to(dn1))
+
+	back := NewDataNode("server2")
+	mountEcShards(topo, back, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, isWritable(t, topo, v))
+
+	// only shards reported deleted end the conflict
+	deleteEcShards(topo, back, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.True(t, isWritable(t, topo, v))
+	requireReleasedLast(t, recorder.to(dn1))
+}

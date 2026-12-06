@@ -152,7 +152,16 @@ func (t *Topology) RegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataN
 	t.flagRegularCopiesAsync(ecvi.VolumeId)
 }
 
+// UnRegisterEcShards drops shards dn reported deleted.
 func (t *Topology) UnRegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataNode) {
+	t.unregisterEcShards(ecvi, dn, true)
+}
+
+// unregisterEcShards drops dn's shards of ecvi from the lookup. Once a
+// volume's last shards are reported deleted its entry goes, and with it the
+// conflict that quarantines regular copies of the id. A node that only went
+// away may come back with its shards, so its last shards leave the entry.
+func (t *Topology) unregisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataNode, reportedDeleted bool) {
 	glog.Infof("removing ec shard info:%+v", ecvi)
 	t.ecShardMapLock.Lock()
 	locations, found := t.ecShardMap[ecvi.VolumeId]
@@ -166,7 +175,10 @@ func (t *Topology) UnRegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *Dat
 		}
 		locations.DeleteShard(shardId, dn)
 	}
-	gone := !locations.hasShards()
+	gone := reportedDeleted && !locations.hasShards()
+	if gone {
+		delete(t.ecShardMap, ecvi.VolumeId)
+	}
 	t.ecShardMapLock.Unlock()
 
 	if gone {
@@ -184,13 +196,13 @@ func (loc *EcShardLocations) hasShards() bool {
 	return false
 }
 
-// ecShardsHeld reports whether some node holds a shard of vid, and under which
-// collection. Unregistering the last shard leaves the entry behind, so finding
-// it is not enough.
+// ecShardsHeld reports whether vid has EC shards, as far as the master knows,
+// and under which collection: some node holds them, or their holders went
+// away without reporting them deleted.
 func (t *Topology) ecShardsHeld(vid needle.VolumeId) (collection string, held bool) {
 	t.ecShardMapLock.RLock()
 	defer t.ecShardMapLock.RUnlock()
-	if locations, found := t.ecShardMap[vid]; found && locations.hasShards() {
+	if locations, found := t.ecShardMap[vid]; found {
 		return locations.Collection, true
 	}
 	return "", false
