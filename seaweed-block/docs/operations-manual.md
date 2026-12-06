@@ -696,9 +696,16 @@ writing the v1.0 format until you finalize. Until then you can go back.
                 ls "$p"/*.wants/ "$p"/*.requires/ 2>/dev/null | grep '^sw-blockvolume'
                 for d in "$p"/sw-blockvolume*.service.d; do [ -d "$d" ] && basename "$d" .d; done
               done; } | sort -u)
-   for b in $(for u in $units; do systemctl cat "$u"; done | sed -n 's/^ExecStart=[-@+!:]*\([^ ]*\).*/\1/p' | sort -u); do
-     printf '%s ' "$b"; "$b" --version
-   done
+   #    systemd allows blanks around "=". An empty ExecStart= only resets the list; any other value that yields no
+   #    binary prints a line that is not the reference line, so the rule below stops on it.
+   for u in $units; do systemctl cat "$u"; done |
+     sed -n 's/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*//p' | sort -u |
+     while IFS= read -r v; do
+       [ -n "$v" ] || continue
+       b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
+       if [ -z "$b" ]; then printf 'ExecStart without a binary: %s\n' "$v"; continue; fi
+       printf '%s ' "$b"; "$b" --version </dev/null
+     done
    ```
 
    Every line of steps 1 and 2 must end with exactly the reference line (after the pid or path), with

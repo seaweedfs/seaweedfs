@@ -390,7 +390,8 @@ One host at a time holds a workspace volume's HEAD in SeaweedFS. The sequence di
 stateDiagram-v2
   state "Lease guard (host)" as G {
     [*] --> NoLease
-    NoLease --> Valid: renewal reply for this volume, replica and epoch
+    NoLease --> Valid: first heartbeat answered, then a renewal reply for this volume, replica and epoch
+    NoLease --> Fenced: first heartbeat unanswered within one lease validity, invalid reply, revoking, or shutdown
     Valid --> Valid: renewal before the local deadline
     Valid --> StopPending: detach started (renew at once)
     StopPending --> StopPending: renewal, then sleep at most 250 ms
@@ -417,8 +418,8 @@ stateDiagram-v2
 
 | From | To | Guard | Enforced in | Protects |
 |---|---|---|---|---|
-| NoLease, Valid | Valid | the reply names this `{volume, replica, epoch}`, its validity is positive and at most 30 s, and it arrives before the old deadline; the new deadline is anchored to the request start | `core/host/volume/workspace_lease.go` `Refresh` | `INV-WS-LEASE-001`, `INV-WS-FORCED-MOVE-001`, `INV-WS-FORCED-MOVE-HALF-SKEW-001` |
-| NoLease, Valid, StopPending | Fenced | the local deadline passes (checked on every projection read), the reply is invalid, the lease is revoking, or synchronous host shutdown fences through the guard; first cause is kept and a fenced guard never reopens | `core/host/volume/workspace_lease.go` `permits`, `Refresh`, `fenceLocked`; `core/host/volume/workspace_runtime.go` `FenceWorkspaceLease` | `INV-WS-LEASE-001` |
+| NoLease, Valid | Valid | from NoLease, a renewal is sent only after this process's first heartbeat was answered; the reply names this `{volume, replica, epoch}`, its validity is positive and at most 30 s, and it arrives before the old deadline; the new deadline is anchored to the request start | `core/host/volume/workspace_runtime.go` `runWorkspaceLease`, `firstHeartbeatAnswered`; `core/host/volume/workspace_lease.go` `Refresh` | `INV-WS-LEASE-001`, `INV-WS-FORCED-MOVE-001`, `INV-WS-FORCED-MOVE-HALF-SKEW-001` |
+| NoLease, Valid, StopPending | Fenced | the local deadline passes (checked on every projection read), the reply is invalid, the lease is revoking, or synchronous host shutdown fences through the guard; from NoLease also when no heartbeat of this process is answered within `firstHeartbeatWait` (one lease validity, 30 s); first cause is kept and a fenced guard never reopens | `core/host/volume/workspace_lease.go` `permits`, `Refresh`, `fenceLocked`; `core/host/volume/workspace_runtime.go` `FenceWorkspaceLease`, `runWorkspaceLease` | `INV-WS-LEASE-001`, `INV-FMT-FINALIZE-001` |
 | Valid | StopPending | a chunk detach of this volume starts (before its drain); the guard renews at once. Scheduling only: StopPending admits, fences and ACKs exactly as Valid | `core/frontend/durable/provider_chunk.go` `DetachVolume`; `core/host/volume/workspace_runtime.go` `WorkspaceStopPending`; `core/host/volume/workspace_lease.go` `StopPending` | `INV-WS-STOP-PENDING-001` |
 | StopPending | StopPending | each sleep after a completed renewal is at most `stopPendingPoll` (250 ms); a renewal already in flight is not interrupted | `core/host/volume/workspace_lease.go` `renewDelay`, `Run` | `INV-WS-STOP-PENDING-001` |
 | StopPending | Valid | only the latest detach attempt, provably not applied, with serving resumed; an applied, fenced or unknown outcome, or an older attempt's resume, leaves StopPending | `core/frontend/durable/provider_chunk.go` `resumeAfterDetach`; `core/host/volume/workspace_runtime.go` `WorkspaceStopResumed`; `core/host/volume/workspace_lease.go` `ClearStopPending` | `INV-WS-STOP-PENDING-001` |
