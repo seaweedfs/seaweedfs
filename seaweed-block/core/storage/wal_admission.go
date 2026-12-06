@@ -166,7 +166,7 @@ retry:
 					continue retry
 				}
 				if hold != nil {
-					if err := hold.check(); err != nil {
+					if err := hold.checkFreed(a.belowHard(sample)); err != nil {
 						return err
 					}
 				}
@@ -245,6 +245,16 @@ retry:
 				return errVolumeClosed
 			}
 		}
+	}
+}
+
+// belowHard reports, from a fresh sample, whether the WAL is below the hard
+// mark: the space a held command waits for is free even while the flush cycle
+// that freed it has not yet recorded its reclaim.
+func (a *walAdmission) belowHard(sample func() (float64, error)) func() bool {
+	return func() bool {
+		pressure, err := sample()
+		return err == nil && pressure < a.hardMark
 	}
 }
 
