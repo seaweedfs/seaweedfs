@@ -157,7 +157,7 @@ func (r FrontendPublicationExecutorReconciler) executeTarget(ctx context.Context
 			return fmt.Errorf("write failed frontend publication status after runtime error %v: %w", err, writeErr)
 		}
 		result.StatusWriteCount++
-		return fmt.Errorf("execute frontend publication runtime: %w", err)
+		return fmt.Errorf("execute frontend publication runtime: existing target %s/%s volume %s: %w", target.Ref.Namespace, target.Ref.Name, target.Spec.VolumeID, err)
 	}
 	if runtimeResult.FailbackStarted {
 		result.FailbackAttempts++

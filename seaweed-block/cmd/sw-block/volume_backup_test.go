@@ -386,7 +386,7 @@ func (m *restoreMaster) QueryVolumeStatus(_ context.Context, q *control.StatusRe
 	return out, nil
 }
 
-func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
+func serveRestoreMaster(t *testing.T, options ...grpc.ServerOption) (*restoreMaster, string) {
 	t.Helper()
 	for _, key := range []string{"SW_BLOCK_TLS_CERT", "SW_BLOCK_TLS_KEY", "SW_BLOCK_TLS_CA"} {
 		t.Setenv(key, "")
@@ -406,7 +406,7 @@ func serveRestoreMaster(t *testing.T) (*restoreMaster, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := grpc.NewServer()
+	server := grpc.NewServer(options...)
 	control.RegisterLifecycleServiceServer(server, m)
 	control.RegisterWorkspaceServiceServer(server, m)
 	control.RegisterEvidenceServiceServer(server, m)
@@ -503,12 +503,12 @@ func restoreArgs(h *fakeHost) []string {
 
 const abortCmd = "sudo /usr/local/bin/sw-block volume restore vol-a --snapshot s1 --as vol-r --abort"
 
-func restoreSetup(t *testing.T) (*fakeHost, verbEnv, *restoreMaster, *[]string) {
+func restoreSetup(t *testing.T, options ...grpc.ServerOption) (*fakeHost, verbEnv, *restoreMaster, *[]string) {
 	h := newFakeHost(t)
 	h.name = "vol-r"
 	env := h.env(t)
 	base := env.Systemctl
-	m, master := serveRestoreMaster(t)
+	m, master := serveRestoreMaster(t, options...)
 	// Restore owns a separate RPC master; the source lease fixture is r3,
 	// while the restore target is r9. Start must query the target master.
 	oldQuery := releaseQuery

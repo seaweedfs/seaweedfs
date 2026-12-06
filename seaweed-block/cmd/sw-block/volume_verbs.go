@@ -634,7 +634,11 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		payload["deadlineNs"] = deadline.UnixNano()
 	}
 	body, _ := json.Marshal(payload)
+	id := ""
 	unknown := func(why string, causes ...error) (cutAnswer, error) {
+		if id != "" {
+			why = "cut id " + id + ": " + why
+		}
 		cause := error(errors.New(why))
 		if len(causes) == 1 {
 			cause = fmt.Errorf("%s: %w", why, causes[0])
@@ -648,14 +652,14 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 	client := *env.HTTP
 	client.Timeout = timeout + slack
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	id, seen, last := "", uint64(0), time.Now()
+	seen, last := uint64(0), time.Now()
 	for {
 		until := last.Add(timeout + slack)
 		if !deadline.IsZero() && deadline.Before(until) {
 			until = deadline
 		}
 		if !time.Now().Before(until) {
-			return unknown("no progress within the window, or the deadline passed; cut id " + id)
+			return unknown("no progress within the window, or the deadline passed")
 		}
 		method, url := http.MethodPost, "http://"+status+"/chunk/cut"
 		var reqBody io.Reader = bytes.NewReader(body)
