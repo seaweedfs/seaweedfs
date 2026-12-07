@@ -604,22 +604,14 @@ async fn do_heartbeat(
     // A master that stops answering without closing the connection (a stopped
     // process, a hung host) would hold the stream until the transport's
     // keepalive gives up on the connection, more than a minute later. Any
-    // master answers the first heartbeat at once, and this call returns with
-    // that answer's headers; after it the stream is timed only while the
-    // master pulses it (pulse_period_ms). Mirrors Go's doHeartbeatWithRetry.
-    let mut silence_timeout = pulse * 3;
-    let master_silent = |after: Duration| -> Box<dyn std::error::Error> {
-        format!(
-            "{}: no answer from {} for {:?}",
-            MASTER_SILENT_MESSAGE, current_master, after
-        )
-        .into()
-    };
+    // master answers the first heartbeat before it applies the volume list it
+    // carries, and this call returns with that answer's headers.
+    let first_answer = pulse * 3;
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let mut response_stream =
-        match tokio::time::timeout(silence_timeout, client.send_heartbeat(stream)).await {
+    let response_stream =
+        match tokio::time::timeout(first_answer, client.send_heartbeat(stream)).await {
             Ok(response) => response?.into_inner(),
-            Err(_) => return Err(master_silent(silence_timeout)),
+            Err(_) => return Err(master_silent(current_master, first_answer)),
         };
 
     info!("Heartbeat stream established with {}", grpc_addr);
@@ -636,32 +628,18 @@ async fn do_heartbeat(
     volume_tick.tick().await;
     ec_tick.tick().await;
 
-    let silence = tokio::time::sleep(silence_timeout);
-    tokio::pin!(silence);
-    // Timed for the first answer; after it only while the master pulses.
-    let mut timing = true;
-    let mut pulsing = false;
+    let (answers_tx, mut answers) = tokio::sync::mpsc::channel(1);
+    let _reader = AbortOnDrop(tokio::spawn(read_answers(
+        response_stream,
+        first_answer,
+        answers_tx,
+    )));
 
     loop {
         tokio::select! {
-            // An answer that is already in wins over the silence deadline, and
-            // a passed deadline over everything after it.
-            biased;
-
-            resp = response_stream.message() => {
-                match resp {
-                    Ok(Some(hb_resp)) => {
-                        if hb_resp.pulse_period_ms > 0 {
-                            pulsing = true;
-                            silence_timeout =
-                                Duration::from_millis(hb_resp.pulse_period_ms as u64) * 3;
-                        }
-                        timing = pulsing;
-                        if timing {
-                            silence
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + silence_timeout);
-                        }
+            answer = answers.recv() => {
+                match answer {
+                    Some(Answer::Response(hb_resp)) => {
                         // A reply names the leader or comes from it, so it
                         // settles where lookups go before anything else on the
                         // reply is handled: a follower reply carries no other
@@ -726,13 +704,31 @@ async fn do_heartbeat(
                             state.metrics_notify.notify_waiters();
                         }
                     }
-                    Ok(None) => return Ok(None),
-                    Err(e) => return Err(Box::new(e)),
+                    Some(Answer::Closed) | None => return Ok(None),
+                    Some(Answer::Failed(e)) => return Err(Box::new(e)),
+                    Some(Answer::Silent(after)) => {
+                        return Err(master_silent(current_master, after));
+                    }
                 }
             }
 
-            _ = &mut silence, if timing => {
-                return Err(master_silent(silence_timeout));
+            _ = volume_tick.tick() => {
+                maybe_adjust_volume_max(config, state).await?;
+                let (current_hb, current_volumes) =
+                    off_runtime(config, state, collect_heartbeat_with_snapshot).await?;
+                last_volumes = volume_identities(&current_volumes);
+                forget_reported_ec_deletions(&mut last_ec_shards, &current_hb);
+                if tx.send(current_hb).await.is_err() {
+                    return Ok(None);
+                }
+            }
+
+            _ = ec_tick.tick() => {
+                let (current_ec_hb, current_ec_shards) = ec_tick_pass(config, state).await?;
+                last_ec_shards = current_ec_shards;
+                if tx.send(current_ec_hb).await.is_err() {
+                    return Ok(None);
+                }
             }
 
             _ = state.volume_state_notify.notified() => {
@@ -823,29 +819,77 @@ async fn do_heartbeat(
                 info!("Sent deregistration heartbeat");
                 return Ok(None);
             }
-
-            // The ticks last: a collection that runs longer than its interval
-            // keeps its tick ready, which would hold back every arm after it.
-            // The EC tick, 17 intervals apart, goes before the volume tick.
-            _ = ec_tick.tick() => {
-                let (current_ec_hb, current_ec_shards) = ec_tick_pass(config, state).await?;
-                last_ec_shards = current_ec_shards;
-                if tx.send(current_ec_hb).await.is_err() {
-                    return Ok(None);
-                }
-            }
-
-            _ = volume_tick.tick() => {
-                maybe_adjust_volume_max(config, state).await?;
-                let (current_hb, current_volumes) =
-                    off_runtime(config, state, collect_heartbeat_with_snapshot).await?;
-                last_volumes = volume_identities(&current_volumes);
-                forget_reported_ec_deletions(&mut last_ec_shards, &current_hb);
-                if tx.send(current_hb).await.is_err() {
-                    return Ok(None);
-                }
-            }
         }
+    }
+}
+
+/// What the master said on a heartbeat stream, as `read_answers` hands it on.
+enum Answer {
+    Response(master_pb::HeartbeatResponse),
+    Closed,
+    Failed(tonic::Status),
+    /// Nothing came for this long while an answer was due.
+    Silent(Duration),
+}
+
+/// Reads the master's answers off a heartbeat stream for `do_heartbeat`, and
+/// ends the stream when the master stops answering: the first answer is timed
+/// for `first_answer`, later ones only while the master pulses the stream
+/// (pulse_period_ms), and only while waiting for one, not while
+/// `do_heartbeat` handles the one before. In a task of its own, a slow
+/// handler can neither pass for a silent master nor let pulses crowd out the
+/// heartbeats `do_heartbeat` sends. Mirrors the receiver in Go's
+/// doHeartbeatWithRetry.
+async fn read_answers(
+    mut stream: tonic::Streaming<master_pb::HeartbeatResponse>,
+    first_answer: Duration,
+    answers: tokio::sync::mpsc::Sender<Answer>,
+) {
+    let mut due = Some(first_answer);
+    let mut pulsed = None;
+    loop {
+        let next = match due {
+            Some(due) => match tokio::time::timeout(due, stream.message()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    let _ = answers.send(Answer::Silent(due)).await;
+                    return;
+                }
+            },
+            None => stream.message().await,
+        };
+        let answer = match next {
+            Ok(Some(resp)) => {
+                if resp.pulse_period_ms > 0 {
+                    pulsed = Some(Duration::from_millis(u64::from(resp.pulse_period_ms)) * 3);
+                }
+                due = pulsed;
+                Answer::Response(resp)
+            }
+            Ok(None) => Answer::Closed,
+            Err(status) => Answer::Failed(status),
+        };
+        let more = matches!(answer, Answer::Response(_));
+        if answers.send(answer).await.is_err() || !more {
+            return;
+        }
+    }
+}
+
+fn master_silent(master: &str, after: Duration) -> Box<dyn std::error::Error> {
+    format!(
+        "{}: no answer from {} for {:?}",
+        MASTER_SILENT_MESSAGE, master, after
+    )
+    .into()
+}
+
+/// Aborts a task when dropped, so that it does not outlive what it serves.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -2816,6 +2860,18 @@ mod tests {
         }
     }
 
+    /// Serves `silent` on a port of its own and returns its master address.
+    async fn start_silent_master(silent: Silent) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(SilentMaster(silent))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        format!("127.0.0.1:{}.{}", port, port)
+    }
+
     /// Runs one heartbeat stream against a master that goes silent, and
     /// returns how it ended, or `None` while it is still open after `within`.
     async fn heartbeat_to_silent_master(
@@ -2823,14 +2879,7 @@ mod tests {
         pulse: Duration,
         within: Duration,
     ) -> Option<Result<Option<String>, String>> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let master = format!("127.0.0.1:{}.{}", port, port);
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(SilentMaster(silent))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-        );
+        let master = start_silent_master(silent).await;
         let mut config = test_config();
         config.master_addresses = vec![master.clone()];
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2913,6 +2962,46 @@ mod tests {
             "a master that does not pulse was left: {:?}",
             ended
         );
+    }
+
+    // A slow handler is not a silent master: answers are timed only while
+    // they are awaited, not while do_heartbeat is still busy with the one
+    // before, which holds up the reader.
+    #[tokio::test]
+    async fn test_read_answers_does_not_time_a_slow_handler() {
+        let master = start_silent_master(Silent::Pulses {
+            period_ms: 100,
+            pulses: None,
+        })
+        .await;
+        let channel = connect_channel(&to_grpc_address(&master), None, GrpcDialOptions::long())
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(master_pb::Heartbeat::default()).await.unwrap();
+        let stream = master_client(channel)
+            .send_heartbeat(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let (answers_tx, mut answers) = tokio::sync::mpsc::channel(1);
+        let _reader = AbortOnDrop(tokio::spawn(read_answers(
+            stream,
+            Duration::from_millis(300),
+            answers_tx,
+        )));
+        for _ in 0..4 {
+            match answers.recv().await {
+                Some(Answer::Response(_)) => {}
+                Some(Answer::Silent(after)) => {
+                    panic!("a slow handler passed for a master silent for {:?}", after)
+                }
+                Some(Answer::Failed(e)) => panic!("the stream failed: {}", e),
+                Some(Answer::Closed) | None => panic!("the stream ended"),
+            }
+            // Longer than three of the master's pulse periods.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     // Any master answers the first heartbeat at once: one that takes the
