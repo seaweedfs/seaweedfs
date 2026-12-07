@@ -785,13 +785,16 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	// stream instead, with ResourceExhausted, on which the client forgets its
 	// view and reconnects to start over from a full snapshot.
 	dropped := ms.clientDropped(messageChan)
+	missedUpdates := func() error {
+		glog.V(0).Infof("=> client %v missed volume location updates, ending its stream", clientName)
+		return status.Error(codes.ResourceExhausted, "missed volume location updates; reconnect for a full snapshot")
+	}
 	ticker := time.NewTicker(masterPulsePeriod)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-dropped:
-			glog.V(0).Infof("=> client %v missed volume location updates, ending its stream", clientName)
-			return status.Error(codes.ResourceExhausted, "missed volume location updates; reconnect for a full snapshot")
+			return missedUpdates()
 		case message, ok := <-messageChan:
 			if !ok {
 				// a closed channel receives nil forever; without this check the
@@ -806,6 +809,13 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 				return err
 			}
 		case <-ticker.C:
+			// Ahead of a redirect, which the client follows without
+			// forgetting its view.
+			select {
+			case <-dropped:
+				return missedUpdates()
+			default:
+			}
 			if !ms.Topo.IsLeader() {
 				stats.MasterRaftIsleader.Set(0)
 				stats.MasterAdminLock.Reset()
