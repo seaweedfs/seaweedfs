@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -90,44 +91,66 @@ func (vs *VolumeServer) refreshLeaderFromPeers(lost pb.ServerAddress, timeout ti
 // default) started when they last heard from it, before this server noticed.
 var silentMasterSkip = 3 * constants.MasterPulsePeriod
 
-// skippedSilentMaster returns the master a heartbeat stream just left because
-// it stopped answering while its skip lasts and other masters remain to ask,
-// or "".
-func (vs *VolumeServer) skippedSilentMaster() pb.ServerAddress {
-	if vs.silentMaster == "" || !time.Now().Before(vs.silentMasterUntil) ||
-		len(mastersOtherThan(vs.SeedMasterNodes, vs.silentMaster)) == 0 {
-		return ""
+// leftSilentMaster starts the skip of master, which a heartbeat stream just
+// left because it stopped answering. Each such master keeps its own skip, so
+// one more going silent does not end the skip of an earlier one; skips that
+// are over are dropped.
+func (vs *VolumeServer) leftSilentMaster(master pb.ServerAddress) {
+	now := time.Now()
+	for m, until := range vs.silentMasters {
+		if !now.Before(until) {
+			delete(vs.silentMasters, m)
+		}
 	}
-	return vs.silentMaster
+	if vs.silentMasters == nil {
+		vs.silentMasters = make(map[string]time.Time)
+	}
+	vs.silentMasters[master.ToHttpAddress()] = now.Add(silentMasterSkip)
 }
 
-// skipsSilentMaster reports whether target is that master.
+// skippedSilentMasters returns the masters heartbeat streams left because
+// they stopped answering whose skips last, while some other master remains
+// to ask, or nil.
+func (vs *VolumeServer) skippedSilentMasters() []pb.ServerAddress {
+	now := time.Now()
+	var skipped []pb.ServerAddress
+	for m, until := range vs.silentMasters {
+		if now.Before(until) {
+			skipped = append(skipped, pb.ServerAddress(m))
+		}
+	}
+	if len(skipped) == 0 || len(mastersOtherThan(vs.SeedMasterNodes, skipped)) == 0 {
+		return nil
+	}
+	return skipped
+}
+
+// skipsSilentMaster reports whether target is one of them.
 func (vs *VolumeServer) skipsSilentMaster(target pb.ServerAddress) bool {
-	silent := vs.skippedSilentMaster()
-	return silent != "" && target.Equals(silent)
+	return slices.ContainsFunc(vs.skippedSilentMasters(), target.Equals)
 }
 
-// askAboutSilentMaster stands in for a heartbeat to the master a stream just
+// askAboutSilentMaster stands in for a heartbeat to a master a stream just
 // left because it stopped answering: dialing it again would only wait out
 // another timeout. It returns the leader the other masters name, for the loop
-// to dial next; while they still name the silent one, or none, it gives them
-// a second.
-func (vs *VolumeServer) askAboutSilentMaster(silent pb.ServerAddress) pb.ServerAddress {
-	if leader := vs.leaderOtherThan(silent, "", vs.pulsePeriod); leader != "" {
+// to dial next; while they still name a silent one, or none, it gives them a
+// second.
+func (vs *VolumeServer) askAboutSilentMaster() pb.ServerAddress {
+	if leader := vs.leaderOtherThan(vs.skippedSilentMasters(), "", vs.pulsePeriod); leader != "" {
 		return leader
 	}
 	time.Sleep(time.Second)
 	return ""
 }
 
-// leaderOtherThan asks the other masters who leads, last last, passing over
-// answers that still name silent, and publishes and returns the first other
-// leader named. Each master gets its share of what is left of timeout, so one
-// that takes the call and never answers does not keep the rest unasked.
-// Without a leader it publishes none, as refreshLeaderFromPeers does without
-// an answer.
-func (vs *VolumeServer) leaderOtherThan(silent, last pb.ServerAddress, timeout time.Duration) pb.ServerAddress {
-	peers := mastersAskingLast(mastersOtherThan(vs.SeedMasterNodes, silent), last)
+// leaderOtherThan asks the masters other than skipped who leads, last last,
+// passing over answers that still name a skipped one, and publishes and
+// returns the first other leader named. Each master gets its share of what is
+// left of timeout, so one that takes the call and never answers does not keep
+// the rest unasked. Without a leader it publishes none, as
+// refreshLeaderFromPeers does without an answer.
+func (vs *VolumeServer) leaderOtherThan(skipped []pb.ServerAddress, last pb.ServerAddress, timeout time.Duration) pb.ServerAddress {
+	peers := mastersAskingLast(mastersOtherThan(vs.SeedMasterNodes, skipped), last)
 	deadline := time.Now().Add(timeout)
 	for i, peer := range peers {
 		left := time.Until(deadline)
@@ -137,7 +160,7 @@ func (vs *VolumeServer) leaderOtherThan(silent, last pb.ServerAddress, timeout t
 		ctx, cancel := context.WithTimeout(context.Background(), left/time.Duration(len(peers)-i))
 		leader, err := operation.LookupRaftLeaderMaster(ctx, []pb.ServerAddress{peer}, vs.grpcDialOption)
 		cancel()
-		if err == nil && !leader.Equals(silent) {
+		if err == nil && !slices.ContainsFunc(skipped, leader.Equals) {
 			vs.setCurrentMaster(leader)
 			return leader
 		}
@@ -146,11 +169,11 @@ func (vs *VolumeServer) leaderOtherThan(silent, last pb.ServerAddress, timeout t
 	return ""
 }
 
-// mastersOtherThan returns masters without the entries equal to excluded.
-func mastersOtherThan(masters []pb.ServerAddress, excluded pb.ServerAddress) []pb.ServerAddress {
+// mastersOtherThan returns masters without the entries equal to one excluded.
+func mastersOtherThan(masters, excluded []pb.ServerAddress) []pb.ServerAddress {
 	var others []pb.ServerAddress
 	for _, m := range masters {
-		if !m.Equals(excluded) {
+		if !slices.ContainsFunc(excluded, m.Equals) {
 			others = append(others, m)
 		}
 	}
@@ -286,7 +309,7 @@ func (vs *VolumeServer) heartbeat() {
 // running duplicate-UUID retry count.
 func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption grpc.DialOption, duplicateRetryCount int) (named pb.ServerAddress, retryCount int) {
 	if vs.skipsSilentMaster(target) {
-		return vs.askAboutSilentMaster(target), duplicateRetryCount
+		return vs.askAboutSilentMaster(), duplicateRetryCount
 	}
 	newLeader, err := vs.doHeartbeatWithRetry(target, grpcDialOption, vs.pulsePeriod, duplicateRetryCount)
 	if err == nil {
@@ -297,7 +320,7 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 	glog.V(0).Infof("heartbeat to %s error: %v", target, err)
 	if errors.Is(err, errMasterSilent) {
 		// Followers that have not seen the election yet still name it.
-		vs.silentMaster, vs.silentMasterUntil = target, time.Now().Add(silentMasterSkip)
+		vs.leftSilentMaster(target)
 		if vs.skipsSilentMaster(target) {
 			glog.V(0).Infof("heartbeat asks the other masters for the leader instead of %s for %v", target, silentMasterSkip)
 			// Lookups stop going to it now, not only once the other masters
@@ -323,11 +346,11 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 		// adding to it.
 		retryAt := time.Now().Add(vs.pulsePeriod)
 		lostRecently := time.Since(time.Unix(0, vs.leaderLostAt.Load())) < vs.pulsePeriod
-		if silent := vs.skippedSilentMaster(); silent != "" {
+		if skipped := vs.skippedSilentMasters(); len(skipped) > 0 {
 			// Asked at all, a master that stopped answering would hold the
 			// lookup until it times out, and the others' answers can still
 			// name it, whichever master this stream was to.
-			leader = vs.leaderOtherThan(silent, target, vs.pulsePeriod)
+			leader = vs.leaderOtherThan(skipped, target, vs.pulsePeriod)
 		} else {
 			leader = vs.refreshLeaderFromPeers(target, vs.pulsePeriod)
 		}
