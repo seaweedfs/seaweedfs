@@ -348,9 +348,8 @@ func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *f
 	if entry.SSEType() != filer_pb.SSEType_NONE {
 		return errEncryptedContent
 	}
-	remote := entry.GetRemoteEntry()
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
-		if remote != nil && remote.RemoteSize > 0 {
+		if entry.IsInRemoteOnly() {
 			return fmt.Errorf("existing content of %s is not readable", absPath)
 		}
 		return writeZeros(dst, size)
@@ -619,6 +618,9 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
 			entry.Attributes.Md5 = nil
+			if size == 0 {
+				entry.MarkRemoteCut()
+			}
 		}
 	}
 }
