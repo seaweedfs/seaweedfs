@@ -392,7 +392,7 @@ func durableStartupFailure(err error, fallbackReason string) workspaceExit {
 	out := workspaceExit{code: code, reason: reason, detail: err.Error()}
 	switch reason {
 	case "startup_probe_timeout":
-		out.detail = "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store full for more than about 15 minutes also stalls the filer metadata; add capacity"
+		out.detail = "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store that stays full can also stall the filer metadata - add capacity"
 	case "remote_unavailable":
 		out.detail = "restore filer connectivity, then relaunch"
 	case "store_lost":

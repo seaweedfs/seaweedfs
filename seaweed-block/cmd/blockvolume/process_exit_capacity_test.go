@@ -43,7 +43,7 @@ func TestDurableStartupProbeDoesNotInventCapacity(t *testing.T) {
 
 func TestDurableStartupProbeReportsRetryReasonAndCure(t *testing.T) {
 	out := durableStartupFailure(fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded), "provider_open_failed")
-	want := "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store full for more than about 15 minutes also stalls the filer metadata; add capacity"
+	want := "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store that stays full can also stall the filer metadata - add capacity"
 	if out.code != 75 || out.reason != "startup_probe_timeout" || out.detail != want {
 		t.Fatalf("classified startup outcome lost reason or cure: %+v", out)
 	}
