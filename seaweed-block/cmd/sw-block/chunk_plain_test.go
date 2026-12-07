@@ -15,7 +15,7 @@ func TestOpsChunkPlainDetachSendsTheExistingRequest(t *testing.T) {
 	const reply = `{"apiVersion":1,"volumeID":"vol","headGen":11}`
 	srv, got := chunkServer(t, http.StatusOK, reply)
 	code, out, errOut := runChunk("detach", "--plain", "--volume", "vol", "--status-addr", srv.URL, "--timeout", "2s")
-	if code != 0 || out != reply || !strings.Contains(errOut, "sealed HEAD generation: 11\n") {
+	if code != 0 || !legacyJSONEqual(out, reply) || !strings.Contains(errOut, "sealed HEAD generation: 11\n") {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, errOut)
 	}
 	if len(*got) != 1 || (*got)[0].path != "/chunk/detach" || (*got)[0].body["plain"] != true || (*got)[0].body["volumeID"] != "vol" || (*got)[0].body["timeoutMs"] != float64(2000) {
@@ -47,7 +47,7 @@ func TestOpsChunkPlainDetachPreservesTypedFailure(t *testing.T) {
 			reply := `{"apiVersion":1,"code":"` + reason + `","message":"seal refused","retryable":true}`
 			srv, got := chunkServer(t, http.StatusConflict, reply)
 			code, out, errOut := runChunk("detach", "--plain", "--volume", "vol", "--status-addr", srv.URL)
-			if code != 1 || out != reply || len(*got) != 1 || strings.Contains(errOut, "sealed HEAD generation:") {
+			if code != 1 || !legacyJSONEqual(out, reply) || len(*got) != 1 || strings.Contains(errOut, "sealed HEAD generation:") {
 				t.Fatalf("exit=%d stdout=%q stderr=%q requests=%d", code, out, errOut, len(*got))
 			}
 		})
@@ -110,7 +110,7 @@ func TestOpsChunkPlainDetachAbortedFirstAnswerIsReportedAsIs(t *testing.T) {
 			return cutPollReply(409, reply), nil
 		})
 		code, out, errOut := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
-		if code != 1 || out != reply || posts != 1 || polls != 0 || strings.Contains(errOut, "sealed HEAD generation:") {
+		if code != 1 || !legacyJSONEqual(out, reply) || posts != 1 || polls != 0 || strings.Contains(errOut, "sealed HEAD generation:") {
 			t.Fatalf("exit=%d posts=%d polls=%d stdout=%q stderr=%q, want the detach_aborted answer as is (exit 1)", code, posts, polls, out, errOut)
 		}
 	})
@@ -131,7 +131,7 @@ func TestOpsChunkPlainDetachAbortedOnPollIsReportedAsIs(t *testing.T) {
 			return cutPollReply(409, reply), nil
 		})
 		code, out, errOut := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
-		if code != 1 || out != reply || posts != 1 || polls != 1 || time.Since(start) >= time.Minute || strings.Contains(errOut, "sealed HEAD generation:") {
+		if code != 1 || !legacyJSONEqual(out, reply) || posts != 1 || polls != 1 || time.Since(start) >= time.Minute || strings.Contains(errOut, "sealed HEAD generation:") {
 			t.Fatalf("exit=%d posts=%d polls=%d elapsed=%s stdout=%q, want the detach_aborted answer as is (exit 1) after one poll", code, posts, polls, time.Since(start), out)
 		}
 	})

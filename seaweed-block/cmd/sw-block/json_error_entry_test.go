@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -217,4 +218,35 @@ func TestJSONChunkTerminalErrorKeepsRawFactsAndPolicy(t *testing.T) {
 		exit, out, diag := runCLI([]string{"ops", "chunk", "not-a-command"})
 		assertJSONEntryFailure(t, exit, out, diag, 2, "bad_request")
 	})
+}
+
+// Old relay controls compare every original field. Only the newly specified
+// envelope is removed; numbers stay RawMessage rather than float64.
+func legacyJSONEqual(got, want string) bool {
+	var actual, expected map[string]json.RawMessage
+	if json.Unmarshal([]byte(got), &actual) != nil || json.Unmarshal([]byte(want), &expected) != nil {
+		return got == want
+	}
+	delete(actual, "error")
+	return reflect.DeepEqual(actual, expected)
+}
+
+func TestJSONChunkEveryCommandParseRefusal(t *testing.T) {
+	for _, name := range []string{"cut", "snapshot", "detach", "snapshots", "snapshot-delete", "show", "usage", "release", "retain", "verify", "volume-delete", "restore"} {
+		t.Run(name, func(t *testing.T) {
+			exit, out, diag := runCLI([]string{"ops", "chunk", name, "--unknown"})
+			assertJSONEntryFailure(t, exit, out, diag, 2, "bad_request")
+		})
+	}
+}
+
+func TestJSONShellRefusesBeforeMasterAndKeepsCompletedWords(t *testing.T) {
+	for _, args := range [][]string{
+		{"shell", "-c", "cluster.status -o json"},
+		{"shell", "--unknown", "-c", "cluster.status -o json"},
+		{"shell", "-master", "m:1", "-c", "volume.status -o json 'unfinished"},
+	} {
+		exit, out, diag := runCLI(args)
+		assertJSONEntryFailure(t, exit, out, diag, 2, "bad_request")
+	}
 }

@@ -94,7 +94,7 @@ func TestChunkHTTPRemoteAnswerKeepsItsBodyAndUsesTemporaryExit(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			var out, diag bytes.Buffer
 			exit := chunkPost(command, server.URL, "/chunk/"+command, time.Second, map[string]any{"volumeID": "v1"}, &out, &diag)
-			if exit != 75 || out.String() != body || !strings.Contains(diag.String(), "retry") {
+			if exit != 75 || !legacyJSONEqual(out.String(), body) || !strings.Contains(diag.String(), "retry") {
 				t.Fatalf("exit=%d out=%s stderr=%s", exit, &out, &diag)
 			}
 		})

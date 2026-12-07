@@ -155,7 +155,13 @@ func TestAnswerEntryShellInspectionFailureTable(t *testing.T) {
 			})
 			var out, diagnostic bytes.Buffer
 			code := run([]string{"shell", "-master", listener.Addr().String(), "-c", "cluster.status -o json"}, &out, &diagnostic)
-			if code != row.exit || !strings.Contains(diagnostic.String(), row.text) || fixture.calls.Load() != 1 || out.Len() != 0 {
+			wantCode := row.text
+			if row.kind == codes.Unavailable {
+				wantCode = "outcome_unknown"
+			}
+			assertJSONEntryFailure(t, code, out.String(), diagnostic.String(), row.exit, wantCode)
+
+			if code != row.exit || !strings.Contains(diagnostic.String(), row.text) || fixture.calls.Load() != 1 {
 				t.Fatalf("exit=%d want=%d calls=%d out=%s: %s", code, row.exit, fixture.calls.Load(), &out, &diagnostic)
 			}
 		})
