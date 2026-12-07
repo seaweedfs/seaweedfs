@@ -187,8 +187,10 @@ func (h *walWriteHold) endWait() {
 // when the caller has none) counts as progress: a flush cycle publishes the
 // freed space before it records its reclaimed bytes, so the counters can lag
 // the space by the rest of that cycle. A fault or the command cap still
-// answers first.
-func (h *walWriteHold) check(freed func() bool) error {
+// answers first, also one the fresh sample meets itself (it waits for the
+// store lock; a fault can latch or the cap end meanwhile): its error is the
+// answer, never a stall over it.
+func (h *walWriteHold) check(freed func() (bool, error)) error {
 	if fault := h.store.stickyIOFault(); fault != nil {
 		return fault
 	}
@@ -216,9 +218,15 @@ func (h *walWriteHold) check(freed func() bool) error {
 		return ErrWALHoldCap
 	case walReclaimStalled:
 		if h.waiting {
-			if freed != nil && freed() {
-				h.window.observeProgress(now)
-				return nil
+			if freed != nil {
+				below, err := freed()
+				if err != nil {
+					return err
+				}
+				if below {
+					h.window.observeProgress(now)
+					return nil
+				}
 			}
 			h.reason = walReclaimStalled
 			return ErrWALReclaimStalled

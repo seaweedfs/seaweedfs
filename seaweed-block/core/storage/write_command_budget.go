@@ -33,7 +33,7 @@ func (s *WALStore) writeAdmissionDeadline(ctx context.Context) time.Time {
 
 // freed is the hold's look at the freed space at its stall boundary
 // (walWriteHold.check); nil when the caller has no WAL sample of its own.
-func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time, freed func() bool) error {
+func (s *WALStore) writeBudgetError(ctx context.Context, deadline time.Time, freed func() (bool, error)) error {
 	if err := s.stickyIOFault(); err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func (s *WALStore) writePressureSample(ctx context.Context, deadline time.Time) 
 		defer s.mu.RUnlock()
 		// The space is read before the budget answers: a stall is not answered
 		// while the WAL is already below the hard mark (walWriteHold.check).
-		freed := func() bool { return s.admission != nil && s.walPressureRLocked() < s.admission.hardMark }
+		freed := func() (bool, error) { return s.admission != nil && s.walPressureRLocked() < s.admission.hardMark, nil }
 		if err := s.writeBudgetError(ctx, deadline, freed); err != nil {
 			return 0, err
 		}

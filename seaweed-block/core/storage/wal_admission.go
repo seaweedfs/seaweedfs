@@ -250,11 +250,15 @@ retry:
 
 // belowHard reports, from a fresh sample, whether the WAL is below the hard
 // mark: the space a held command waits for is free even while the flush cycle
-// that freed it has not yet recorded its reclaim.
-func (a *walAdmission) belowHard(sample func() (float64, error)) func() bool {
-	return func() bool {
+// that freed it has not yet recorded its reclaim. A sample that fails (a fault
+// or the command cap it met) returns its error, for the hold to answer.
+func (a *walAdmission) belowHard(sample func() (float64, error)) func() (bool, error) {
+	return func() (bool, error) {
 		pressure, err := sample()
-		return err == nil && pressure < a.hardMark
+		if err != nil {
+			return false, err
+		}
+		return pressure < a.hardMark, nil
 	}
 }
 

@@ -197,3 +197,49 @@ func TestWALWriteHoldIsAdmittedWhenReclaimFreedSpaceBeforeTheWindowEnds(t *testi
 		}
 	})
 }
+
+// At the stall boundary the hold takes a fresh sample of the WAL before it
+// answers wal_reclaim_stalled. That sample waits for the store lock; a fault
+// latched or the command cap reached meanwhile is the sample's own answer
+// (its budget check returns it), and the hold returns it: never
+// wal_reclaim_stalled over it, and the cap's reason is not overwritten.
+func TestWALWriteHoldAnswersTheFreshSamplesFaultOrCapNotAStall(t *testing.T) {
+	fault := errors.New("injected physical persistence fault")
+	for _, c := range []struct {
+		name   string
+		during func(s *WALStore) // while the fresh sample waits for the store lock
+		want   error
+		reason string // the hold's recorded answer, "" for a fault
+	}{
+		{"a fault latches", func(s *WALStore) { s.latchV3(fault) }, fault, ""},
+		{"the command cap ends", func(*WALStore) { time.Sleep(25 * time.Second) }, ErrWALHoldCap, "wal_hold_cap"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := admissionPressureV3(t, 15)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := WithWALWriteHold(context.Background(), s, time.Now(), 25*time.Second, false)
+				defer cancel()
+				h := holdFor(ctx, s)
+				h.start()
+				time.Sleep(walReclaimWindow + time.Millisecond) // no progress: the stall boundary
+				sample := s.writePressureSample(ctx, time.Time{})
+				sampled := false
+				err := h.check(s.admission.belowHard(func() (float64, error) {
+					sampled = true
+					c.during(s)
+					return sample()
+				}))
+				FinishWALWriteHold(ctx, err)
+				if !sampled {
+					t.Fatal("the stall boundary took no fresh sample")
+				}
+				if !errors.Is(err, c.want) || errors.Is(err, ErrWALReclaimStalled) {
+					t.Fatalf("answer %v; want %v", err, c.want)
+				}
+				if st := s.WALHoldStatus(); c.reason != "" && st.LastReason != c.reason {
+					t.Fatalf("recorded reason %q; want %q", st.LastReason, c.reason)
+				}
+			})
+		})
+	}
+}
