@@ -672,6 +672,12 @@ type stubDavFs struct {
 	errPaths map[string]bool
 }
 
+// OpenFile serves every collection as empty, for the guard's look for
+// encrypted files below a COPY source
+func (f *stubDavFs) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	return webdav.NewMemFS().OpenFile(ctx, "/", os.O_RDONLY, 0)
+}
+
 func (f *stubDavFs) Stat(_ context.Context, name string) (os.FileInfo, error) {
 	if f.errPaths[path.Clean(name)] {
 		return nil, fmt.Errorf("filer unavailable")
