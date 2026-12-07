@@ -21,7 +21,7 @@ func isDomainKind(kind Kind) bool {
 func addDomainCells(registry map[key]Policy) {
 	for _, phase := range []Phase{Unsent, PossiblyAdmitted} {
 		for _, code := range strings.Fields(`awaiting_assignment bad_request base_installing canceled capture_refused closing
-cut_aborted cut_busy cut_stalled deadline_exceeded detach_aborted epoch_stale fenced forbidden
+cut_aborted cut_busy cut_stalled deadline_exceeded delete_intent_stuck detach_aborted epoch_stale fenced forbidden
 format_level_below_head_version frozen_detach_unsupported frozen_tail_too_large geometry_mismatch
 head_conflict host_slot_busy in_progress internal invalid_class invalid_freeze_budget invalid_label
 invalid_name invalid_policy layout_busy layout_refused lsn_behind method_not_allowed no_progress
@@ -50,6 +50,7 @@ identity_mismatch volume_deleting conflict unsupported_api_version unsupported_e
 		{"unsupported_error_code", false, "upgrade the client, then recover the original operation by its replay key or poll; do not start another operation"},
 		{"queue_full", true, "let pending work drain before retrying the same operation"},
 		{"layout_busy", true, "retry the same operation after the current layout activity releases"},
+		{"delete_intent_stuck", false, "do not retry and take no destructive step (no hand deletion or edit of the volume's metadata or objects); the volume needs the delete intent repair; its data and other snapshots stay readable"},
 		{"snapshot_not_found", false, "check the snapshot identity; do not target a replacement as a retry"},
 		{"snapshot_delete_requires_operation", false, "delete through the snapshot operation interface with a stable request id"},
 		{"snapshot_has_dependents", false, "remove dependent volumes or release their dependency before resuming the same request id"},
