@@ -354,12 +354,16 @@ func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
 type stampedEntryFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	storedTsNs int64
+	created    bool
 	deleted    bool
 }
 
 func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if req.Name == "" {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}, nil
+	}
+	if !f.created {
+		return nil, filer_pb.ErrNotFound
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
 		Name:       req.Name,
@@ -369,6 +373,7 @@ func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_p
 }
 
 func (f *stampedEntryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.created = true
 	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: req.Entry.Name, CommitTsNs: 100}},
 	}}, nil
@@ -1060,14 +1065,16 @@ func TestCopyMoveGuardHandler_PutStatus(t *testing.T) {
 	assert.Empty(t, w.Body.String(), "a 204 carries no body")
 }
 
-// The 204 comes from OpenFile's own bookkeeping: creating over an existing
-// entry flags the request context, a fresh create does not.
+// The 204 comes from the filer's create: replacing an existing entry (at
+// Close for a file the open found) flags the request context, a fresh create
+// does not.
 func TestWebDavFileSystem_OpenFile_PutOutcomeFlag(t *testing.T) {
 	filer := &createRecordingFiler{files: map[string]bool{"/old.txt": true}}
 	filerAddr := startFakeWebDavFiler(t, filer)
 	fs := &WebDavFileSystem{option: &WebDavOption{
 		Filer:          filerAddr,
 		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		MaxMB:          1,
 	}}
 
 	open := func(name string) bool {
@@ -1186,4 +1193,137 @@ func TestWebDavBasicAuth(t *testing.T) {
 	if _, ok := open.Handler.(basicAuthHandler); ok {
 		t.Fatalf("Basic Auth is on without a password")
 	}
+}
+
+// cutBody is a PUT body that runs atStart before its first byte, sends data,
+// then runs atEnd while the upload is still open and ends with err: io.EOF
+// for a whole body, another error for a client that went away
+type cutBody struct {
+	data    string
+	atStart func()
+	atEnd   func()
+	err     error
+}
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	if b.atStart != nil {
+		b.atStart()
+		b.atStart = nil
+	}
+	if b.data != "" {
+		n := copy(p, b.data)
+		b.data = b.data[n:]
+		return n, nil
+	}
+	if b.atEnd != nil {
+		b.atEnd()
+		b.atEnd = nil
+	}
+	return 0, b.err
+}
+
+// A PUT cut short replaces nothing: a replaced file stays as it was, a new
+// one keeps the bytes that arrived, without the client's mtime, unless
+// another writer stored over it meanwhile. The old file stays in place until
+// a replacing PUT completes.
+func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
+	const ocMtime = 1577836800
+	big := strings.Repeat("x", 1<<20+10) // crosses a buffer flush
+	cut := io.ErrUnexpectedEOF
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		body     string
+		err      error
+		storeAt  func(*cutBody) *func() // another writer stores the path at that moment
+		wantCode int
+		wantSize int64 // size of the entry committed; -1 for none
+	}{
+		{name: "replace cut short", existing: true, body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+		{name: "replace cut short after a flush", existing: true, body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+		{name: "replace completes", existing: true, body: "new-file", err: io.EOF, wantCode: http.StatusNoContent, wantSize: 8},
+		{name: "new file cut short", body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 8},
+		{name: "new file cut before any byte", body: "", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 0},
+		{name: "new file stored over meanwhile", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atEnd }, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+		{name: "new file stored over before its first byte", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atStart }, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := newUploadFiler(t)
+			filer.existing = map[string]*filer_pb.Entry{}
+			if tc.existing {
+				filer.files = map[string]bool{"/f.txt": true}
+				filer.existing["/f.txt"] = &filer_pb.Entry{
+					Name:       "f.txt",
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3, Mtime: 1000},
+					Chunks:     []*filer_pb.FileChunk{{FileId: "1,01", Size: 3}},
+				}
+			}
+			body := &cutBody{data: tc.body, err: tc.err, atEnd: func() {
+				if tc.existing && filer.req != nil {
+					t.Error("the old file was replaced before the body arrived")
+				}
+			}}
+			if tc.storeAt != nil {
+				*tc.storeAt(body) = func() {
+					filer.existing["/f.txt"] = &filer_pb.Entry{Name: "f.txt", CommitTsNs: 7, Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+				}
+			}
+			fs := newTestDavFS(t, filer)
+			fs.option.MaxMB = 1
+			start := time.Now().Unix()
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			req.Header.Set("X-OC-Mtime", fmt.Sprint(ocMtime))
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			committed := filer.updated
+			if tc.existing && filer.req != nil {
+				committed = filer.req.Entry
+			}
+			if tc.wantSize < 0 {
+				assert.Nil(t, committed, "committed an entry")
+				return
+			}
+			if !assert.NotNil(t, committed, "committed no entry") {
+				return
+			}
+			assert.EqualValues(t, tc.wantSize, committed.Attributes.FileSize)
+			if tc.wantSize > 0 {
+				assert.Equal(t, util.Md5([]byte(tc.body[:tc.wantSize])), committed.Attributes.Md5)
+			}
+			if tc.err == io.EOF {
+				assert.EqualValues(t, ocMtime, committed.Attributes.Mtime)
+			} else {
+				assert.GreaterOrEqual(t, committed.Attributes.Mtime, start, "kept the client's mtime")
+			}
+		})
+	}
+}
+
+// x/net closes the file after a failed write too; what the buffer still
+// holds must not replace the old file
+func TestPutWriteFailureKeepsOldFile(t *testing.T) {
+	committed := false
+	f := &WebDavFile{
+		replacing: true,
+		bufWriter: buffered_writer.NewBufferedWriteCloser(4),
+		entry:     &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}},
+	}
+	flushes := 0
+	f.bufWriter.FlushFunc = func([]byte, int64) error {
+		if flushes++; flushes == 1 {
+			return fmt.Errorf("volume unavailable")
+		}
+		return nil
+	}
+	f.bufWriter.CloseFunc = func() error {
+		committed = true
+		return nil
+	}
+	if _, err := f.Write([]byte("abcd")); err == nil {
+		t.Fatal("the write did not fail")
+	}
+	assert.Error(t, f.Close())
+	assert.False(t, committed, "a failed upload replaced the old file")
 }

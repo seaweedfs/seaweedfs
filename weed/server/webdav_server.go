@@ -116,7 +116,8 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // putOutcomeKey carries the putOutcome a PUT's WebDavFileSystem calls fill
 type putOutcomeKey struct{}
 
-// putOutcome records whether OpenFile replaced an existing entry, so the PUT
+// putOutcome records whether the PUT replaced an existing entry (decided by
+// the create at open, or at Close for a file the open found), so the PUT
 // can answer 204 instead of 201, and the ETag of what Close committed:
 // webdav.Handler takes the ETag from a Stat made before Close
 type putOutcome struct {
@@ -126,6 +127,23 @@ type putOutcome struct {
 	// mtime is the modification time the client sent in X-OC-Mtime (Unix
 	// seconds), 0 when it sent none; it replaces the upload time
 	mtime int64
+	// bodyErr is what cut the request body short: webdav.Handler closes the
+	// file even then, and Close must not take the upload for a finished one
+	bodyErr error
+}
+
+// putBody records in its outcome a request body that ended early
+type putBody struct {
+	io.ReadCloser
+	outcome *putOutcome
+}
+
+func (b putBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.outcome.bodyErr = err
+	}
+	return n, err
 }
 
 // putMtime is the X-OC-Mtime of the PUT behind ctx, or now when there is none
@@ -159,8 +177,8 @@ type putOutcomeWriter struct {
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
-	// the X-OC-Mtime was applied when the entry was created and again when
-	// its content was committed
+	// the X-OC-Mtime was applied when the entry was created or its content
+	// committed
 	if code == http.StatusCreated && w.outcome.mtime > 0 {
 		w.Header().Set("X-OC-Mtime", "accepted")
 	}
@@ -322,6 +340,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
 		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
+		r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
 	}
 	// RFC 4918 10.6: a missing Overwrite header means T, but webdav.Handler
 	// only overwrites on MOVE when it is set (golang/go#66059)
@@ -439,13 +458,16 @@ type WebDavFile struct {
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
 	info             *FileInfo // what OpenFile found, for DeadProps; nil for created files
-	created          bool      // this open created or replaced the entry, so a failed upload removes it
+	created          bool      // this open created the entry, so a failed upload removes it
+	replacing        bool      // Close replaces the file this open found with entry
 	createdTsNs      int64     // commit stamp of that entry; a version another writer stored is kept
-	// a created file written front to back is hashed as it is written, so
-	// its content MD5 can be stored; any other write leaves the MD5 unknown
+	// a file this open created or replaces, written front to back, is hashed
+	// as it is written, so its content MD5 can be stored; any other write
+	// leaves the MD5 unknown
 	hasher     hash.Hash
 	hashed     int64
 	hashBroken bool
+	writeErr   error // a write failed, so the upload is incomplete
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -587,27 +609,46 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		if err := fs.checkParentDir(ctx, dir); err != nil {
 			return nil, err
 		}
-		if err := fs.checkWritable(ctx, fullFilePath); err != nil {
+		old, err := fs.getEntry(ctx, fullFilePath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
+		}
+		if old != nil && !old.IsDirectory {
+			if err := fs.checkEntryProtected(ctx, fullFilePath, old); err != nil {
+				return nil, err
+			}
+		}
+		entry := &filer_pb.Entry{
+			Name:        name,
+			IsDirectory: perm&os.ModeDir > 0,
+			Attributes: &filer_pb.FuseAttributes{
+				Mtime:    putMtime(ctx),
+				Crtime:   time.Now().Unix(),
+				FileMode: uint32(perm),
+				Uid:      fs.option.Uid,
+				Gid:      fs.option.Gid,
+				TtlSec:   0,
+			},
+		}
+		// a file is replaced only when Close stores its successor, so an
+		// upload cut short leaves it as it was
+		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC {
+			return &WebDavFile{
+				fs:        fs,
+				name:      fullFilePath,
+				entry:     entry,
+				bufWriter: buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
+				ctx:       ctx,
+				replacing: true,
+			}, nil
 		}
 
 		var resp *filer_pb.CreateEntryResponse
 		err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			var err error
 			resp, err = filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
-				Directory: dir,
-				Entry: &filer_pb.Entry{
-					Name:        name,
-					IsDirectory: perm&os.ModeDir > 0,
-					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    putMtime(ctx),
-						Crtime:   time.Now().Unix(),
-						FileMode: uint32(perm),
-						Uid:      fs.option.Uid,
-						Gid:      fs.option.Gid,
-						TtlSec:   0,
-					},
-				},
+				Directory:  dir,
+				Entry:      entry,
 				OExcl:      flag&os.O_EXCL != 0,
 				Signatures: []int32{fs.signature},
 			})
@@ -937,6 +978,23 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.entry.Attributes.Mtime = putMtime(f.requestContext())
 				f.entry.Attributes.Md5 = f.contentMd5()
 
+				if f.replacing {
+					// as the create at open would have: the filer decides
+					// under its path lock whether this replaced a file
+					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, &filer_pb.CreateEntryRequest{
+						Directory:  dir,
+						Entry:      f.entry,
+						Signatures: []int32{f.fs.signature},
+					})
+					if err != nil {
+						return fmt.Errorf("create %s: %w", f.name, err)
+					}
+					if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok {
+						outcome.replaced = resp.GetMetadataEvent().GetEventNotification().GetOldEntry() != nil
+					}
+					return nil
+				}
+
 				request := &filer_pb.UpdateEntryRequest{
 					Directory:  dir,
 					Entry:      f.entry,
@@ -957,6 +1015,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 	written, err := f.bufWriter.Write(buf)
 	if err != nil || written != len(buf) {
 		f.hashBroken = true
+		f.writeErr = err
 	}
 
 	if err == nil {
@@ -977,10 +1036,21 @@ func (f *WebDavFile) Close() error {
 	if f.bufWriter == nil {
 		return nil
 	}
+	outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+	if f.replacing && f.writeErr != nil || (f.created || f.replacing) && outcome != nil && outcome.bodyErr != nil {
+		return f.closeCutShort(outcome)
+	}
+	if f.replacing {
+		// sets up the upload when nothing was written: an empty body
+		// replaces the file too
+		if _, err := f.Write(nil); err != nil {
+			return err
+		}
+	}
 	err := f.bufWriter.Close()
 
 	if f.entry != nil {
-		if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
+		if outcome != nil && err == nil {
 			outcome.committed = true
 			outcome.etag = contentETag(f.entry)
 		}
@@ -989,6 +1059,37 @@ func (f *WebDavFile) Close() error {
 	}
 
 	return err
+}
+
+// closeCutShort ends a PUT whose body did not arrive or could not be stored
+// in full. A PUT truncates, so a file it replaces is kept as it was; a file it
+// created keeps the bytes that arrived (a body arrives in order, so they have
+// no gap) unless another writer stored over it since, and without the
+// client's X-OC-Mtime, which describes the finished file.
+func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
+	cause := f.writeErr
+	if cause == nil {
+		cause = outcome.bodyErr
+	}
+	if f.replacing {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping the old file", f.name, f.off, cause)
+		return cause
+	}
+	if stored, err := f.fs.getEntry(context.Background(), f.name); err != nil || stored.CommitTsNs != f.createdTsNs {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): the path changed meanwhile, keeping it as it is", f.name, f.off, cause)
+		return cause
+	}
+	outcome.mtime = 0
+	_, err := f.Write(nil) // sets up the upload when nothing arrived
+	if err == nil {
+		err = f.bufWriter.Close()
+	}
+	if err != nil {
+		glog.Errorf("webdav: PUT %s ended after %d bytes (%v): keeping them failed: %v", f.name, f.off, cause, err)
+	} else {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping them", f.name, f.off, cause)
+	}
+	return cause
 }
 
 func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
