@@ -774,7 +774,7 @@ async fn do_heartbeat(
     info!("Heartbeat stream established with {}", grpc_addr);
     if is_stopping(state) {
         state.is_heartbeating.store(false, Ordering::Relaxed);
-        send_deregister_heartbeat(config, state, &tx).await;
+        send_deregister_heartbeat(config, state, &tx, pulse).await;
         info!("Heartbeat stopping");
         return Ok(None);
     }
@@ -908,7 +908,7 @@ async fn do_heartbeat(
             _ = state.volume_state_notify.notified() => {
                 if is_stopping(state) {
                     state.is_heartbeating.store(false, Ordering::Relaxed);
-                    send_deregister_heartbeat(config, state, &tx).await;
+                    send_deregister_heartbeat(config, state, &tx, pulse).await;
                     info!("Heartbeat stopping");
                     return Ok(None);
                 }
@@ -993,7 +993,7 @@ async fn do_heartbeat(
 
             _ = shutdown_rx.recv() => {
                 state.is_heartbeating.store(false, Ordering::Relaxed);
-                send_deregister_heartbeat(config, state, &tx).await;
+                send_deregister_heartbeat(config, state, &tx, pulse).await;
                 info!("Sent deregistration heartbeat");
                 return Ok(None);
             }
@@ -1076,13 +1076,23 @@ async fn queue_heartbeat(
     silenced: &mut tokio::sync::watch::Receiver<Option<Duration>>,
     current_master: &str,
 ) -> Option<Result<Option<String>, Box<dyn std::error::Error>>> {
-    tokio::select! {
-        sent = tx.send(heartbeat) => sent.is_err().then_some(Ok(None)),
+    let queued = tokio::select! {
+        sent = tx.send(heartbeat) => sent.is_ok(),
         Ok(after) = silenced.wait_for(Option::is_some) => {
             let after = (*after).unwrap_or_default();
-            Some(Err(master_silent(current_master, after)))
+            return Some(Err(master_silent(current_master, after)));
         }
+    };
+    if queued {
+        return None;
     }
+    // The stream ends once the reader finds the master silent, so the queue
+    // can close with the silence before the select above sees it.
+    let silent_for = *silenced.borrow();
+    Some(match silent_for {
+        Some(after) => Err(master_silent(current_master, after)),
+        None => Ok(None),
+    })
 }
 
 fn master_silent(master: &str, after: Duration) -> Box<dyn std::error::Error> {
@@ -1102,10 +1112,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Queues the deregistration heartbeat, unless the master takes no heartbeat
+/// for `within`: a stream the master no longer reads must not hold up the
+/// shutdown, and the master drops a server it stops hearing from anyway.
 async fn send_deregister_heartbeat(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
     tx: &tokio::sync::mpsc::Sender<master_pb::Heartbeat>,
+    within: Duration,
 ) {
     let empty = match off_runtime(config, state, deregister_heartbeat).await {
         Ok(empty) => empty,
@@ -1114,8 +1128,13 @@ async fn send_deregister_heartbeat(
             return;
         }
     };
-    let _ = tx.send(empty).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    match tokio::time::timeout(within, tx.send(empty)).await {
+        Ok(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        Err(_) => warn!(
+            "Deregistration heartbeat not queued: the master took no heartbeat for {:?}",
+            within
+        ),
+    }
 }
 
 fn deregister_heartbeat(
@@ -3771,6 +3790,50 @@ mod tests {
         }
     }
 
+    // The stream ends once the reader finds the master silent, so a heartbeat
+    // can fail to queue just then: that is the silence too, not a stream the
+    // master closed, whichever of the two the select sees first.
+    #[tokio::test]
+    async fn test_queue_heartbeat_reports_the_silence_when_the_queue_closes_with_it() {
+        let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
+        silenced_tx.send(Some(Duration::from_millis(300))).unwrap();
+        for _ in 0..64 {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(rx);
+            match queue_heartbeat(
+                &tx,
+                master_pb::Heartbeat::default(),
+                &mut silenced,
+                "master:9333",
+            )
+            .await
+            {
+                Some(Err(e)) => assert!(e.to_string().contains(MASTER_SILENT_MESSAGE), "{}", e),
+                other => panic!(
+                    "want the silence, the heartbeat ended with {:?}",
+                    other.map(|r| r.map_err(|e| e.to_string()))
+                ),
+            }
+        }
+    }
+
+    // A stream the master no longer reads does not hold up the shutdown: the
+    // deregistration heartbeat is given up once the master takes no heartbeat
+    // for the time it is given.
+    #[tokio::test]
+    async fn test_deregister_heartbeat_gives_up_on_a_queue_the_master_does_not_drain() {
+        let state = test_state_with_store(Store::new(NeedleMapKind::InMemory));
+        let (tx, _queued) = tokio::sync::mpsc::channel(1);
+        tx.send(master_pb::Heartbeat::default()).await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_deregister_heartbeat(&test_config(), &state, &tx, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the deregistration heartbeat held up the shutdown behind a full queue");
+    }
+
     // A heartbeat that cannot be queued, the master no longer reading the
     // stream, still ends once the master falls silent, also when it pulsed
     // more than once after the loop last took an answer: the reader does not
@@ -4149,9 +4212,9 @@ mod tests {
         let (release, released, writer) = hold_store_write_lock(&state);
         let deregister = {
             let state = state.clone();
-            tokio::spawn(
-                async move { send_deregister_heartbeat(&test_config(), &state, &tx).await },
-            )
+            tokio::spawn(async move {
+                send_deregister_heartbeat(&test_config(), &state, &tx, Duration::from_secs(5)).await
+            })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         let ran_while_held = !released.load(Ordering::SeqCst);
