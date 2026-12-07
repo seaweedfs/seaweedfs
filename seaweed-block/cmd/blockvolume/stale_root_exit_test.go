@@ -24,8 +24,10 @@ func (s *exitStartupCure) ChunkStartupCure(string, uint64) string { return s.cur
 // A startup that ended on a stale local root (the layout refusal, or the
 // chunk refusal without a foreign claim) is permanent: a restart finds the
 // same root. It exits 78 reason=superseded with the cure, never the
-// restartable 75. A missing local root keeps its exit (75) in this change.
-func TestAStaleLocalRootExits78WithItsCure(t *testing.T) {
+// restartable 75. A missing local root is permanent too (the process cannot
+// tell an unmounted directory from lost data, and the lost case needs a
+// forced move): 78 reason=missing_local_root with its cure.
+func TestAStaleOrMissingLocalRootExits78WithItsCure(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		cure   string
@@ -34,7 +36,7 @@ func TestAStaleLocalRootExits78WithItsCure(t *testing.T) {
 	}{
 		{"layout stale root", layout.StaleLocalRootCure, 78, "superseded"},
 		{"chunk stale root", durable.ChunkStaleLocalRootCure, 78, "superseded"},
-		{"missing root (unchanged)", layout.MissingLocalRootCure, 75, "assignment_timeout"},
+		{"missing root", layout.MissingLocalRootCure, 78, "missing_local_root"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _ := exitAuthorityHost(t)
