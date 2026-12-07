@@ -1509,16 +1509,17 @@ func (t *Topology) DataNodeExists(dcName, rackName, nodeId string) bool {
 	return false
 }
 
-func (t *Topology) GetDataCenter(dcName string) (dc *DataCenter) {
+// GetDataCenter returns the data center named dcName, or nil when the
+// topology has none by that name.
+func (t *Topology) GetDataCenter(dcName string) *DataCenter {
 	t.RLock()
 	defer t.RUnlock()
 	for _, c := range t.children {
-		dc = c.(*DataCenter)
-		if string(dc.Id()) == dcName {
+		if dc := c.(*DataCenter); string(dc.Id()) == dcName {
 			return dc
 		}
 	}
-	return dc
+	return nil
 }
 
 // GrowthBlocker reports why a volume grow under option could never place the
