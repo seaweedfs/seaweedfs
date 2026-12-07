@@ -128,6 +128,84 @@ func TestBCatalog_RetainKeepsTheOldBehaviour(t *testing.T) {
 	}
 }
 
+// A snapshot deleted and named again during a retention pass is another
+// incarnation, one the pass did not judge: it is kept. The plan reads HEAD
+// with "old" beyond the newest two; before its retirement, "old" is deleted
+// and named again as the newest snapshot.
+func TestBCatalog_RetainKeepsASnapshotNamedAgainDuringThePass(t *testing.T) {
+	ctx := context.Background()
+	c, err := NewBCatalog(newFakeFiler(), newFakeBlobs(), "/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := newRef(t, "v")
+	if _, err := c.CreateVolume(ctx, v, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	commitSnapshot(t, c, v, []byte("data"), "")
+	now := time.Unix(10_000_000, 0)
+	at := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixNano() }
+	snapshotWithMeta(t, c, v, "new1", layout.SnapshotMeta{CreatedNs: at(1), Class: layout.ClassSemantic}, "m1", 2)
+	snapshotWithMeta(t, c, v, "new2", layout.SnapshotMeta{CreatedNs: at(2), Class: layout.ClassSemantic}, "m2", 3)
+	snapshotWithMeta(t, c, v, "old", layout.SnapshotMeta{CreatedNs: at(3), Class: layout.ClassSemantic}, "m3", 4)
+	if err := c.SetRetention(ctx, v, retain.Policy{KeepNewest: 2}); err != nil {
+		t.Fatal(err)
+	}
+	// A v1.1 HEAD: every snapshot carries its publishing generation.
+	st, err := c.Store(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := st.ReadHead(ctx)
+	v1 := h
+	v1.Version = layout.HeadVersion1
+	stamped, _, err := v1.StampSnapshotGenerations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateHead(ctx, h.Gen, stamped, layout.CauseSnapshotUnchanged); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ = c.ReadHead(ctx, v)
+	planned := h.Snapshots["old"].Gen
+	if planned == 0 {
+		t.Fatal("fixture: the snapshot has no publishing generation")
+	}
+	namedAgain := false
+	retainBeforeRetireForTest = func(name string) {
+		if name != "old" || namedAgain {
+			return
+		}
+		namedAgain = true
+		s, err := c.Store(v)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := layout.RunDeleteSnapshotAt(ctx, s, "old", planned); err != nil {
+			t.Error(err)
+			return
+		}
+		snapshotWithMeta(t, c, v, "old", layout.SnapshotMeta{CreatedNs: now.UnixNano(), Class: layout.ClassSemantic}, "m4", 5)
+	}
+	t.Cleanup(func() { retainBeforeRetireForTest = nil })
+	got, err := c.Retain(ctx, v, now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !namedAgain {
+		t.Fatal("fixture: the pass did not plan to retire old")
+	}
+	if names(got.Deleted) != "" {
+		t.Fatalf("retain deleted %s; want nothing (old is a new incarnation)", names(got.Deleted))
+	}
+	h, _, _ = c.ReadHead(ctx, v)
+	s, ok := h.Snapshots["old"]
+	if !ok || s.Gen == planned || s.Meta.CreatedNs != now.UnixNano() {
+		t.Fatalf("the snapshot named again is gone or not the new incarnation: present=%t gen=%d (planned %d)", ok, s.Gen, planned)
+	}
+}
+
 // The policy write is conditional on the generation read: of two writers
 // that read the same generation, the second is refused.
 func TestBCatalog_RetentionPolicyIsConditional(t *testing.T) {
