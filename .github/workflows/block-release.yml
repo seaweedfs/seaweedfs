@@ -100,7 +100,7 @@ jobs:
 
       - name: Build and push block image
         id: block
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: .github/dockerfiles/block-sw-block.Dockerfile
@@ -109,7 +109,7 @@ jobs:
           tags: ${{ steps.tags.outputs.block_tags }}
 
       - name: Build and push CSI image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: .github/dockerfiles/block-blockcsi.Dockerfile
