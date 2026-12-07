@@ -583,9 +583,12 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		// Checked after everything the heartbeat carried has been applied, so a
 		// match means the master is current, not that nothing changed.
 		if resend := ms.checkVolumeDigest(heartbeat, dn); resend {
-			response := ms.heartbeatResponse()
-			response.ResendFullVolumeList = true
-			if err := sender.send(response); err != nil {
+			var response *master_pb.HeartbeatResponse
+			if err := sender.sendBuilt(func() *master_pb.HeartbeatResponse {
+				response = ms.heartbeatResponse()
+				response.ResendFullVolumeList = true
+				return response
+			}); err != nil {
 				glog.Warningf("SendHeartbeat.Send resend request to %s:%d %v", dn.Ip, dn.Port, err)
 				return err
 			}
@@ -596,8 +599,11 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		// whenever it moved so one veteran can restore it after state loss,
 		// even while the offline server that held the high ids never rejoins.
 		if vid, topoId := ms.Topo.GetMaxVolumeId(), ms.Topo.GetTopologyId(); vid != echoedVid || topoId != echoedTopoId {
-			response := ms.heartbeatResponse()
-			if err := sender.send(response); err != nil {
+			var response *master_pb.HeartbeatResponse
+			if err := sender.sendBuilt(func() *master_pb.HeartbeatResponse {
+				response = ms.heartbeatResponse()
+				return response
+			}); err != nil {
 				glog.Warningf("SendHeartbeat.Send bound echo %v", err)
 				return err
 			}
