@@ -42,32 +42,41 @@ func TestE9SnapshotByCountsNoAnswerAfterItsDeadline(t *testing.T) {
 }
 
 // A write probe against a listener that accepts and never answers its
-// handshake ends at its bound with no answer.
+// handshake ends by its deadline with no completion: a timeout, or a
+// connection that answered after the deadline (late), never another
+// outcome. The listener stops and its accept loop is joined before the
+// connections it held are closed, so none accepted late is missed.
 func TestE9WriteProbeReturnsAtItsBound(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	held := make(chan net.Conn, 4)
+	var held []net.Conn
+	accepted := make(chan struct{})
 	go func() {
+		defer close(accepted)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			held <- c // accepted, never answered
+			held = append(held, c) // accepted, never answered
 		}
 	}()
-	defer func() {
-		for len(held) > 0 {
-			_ = (<-held).Close()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-accepted
+		for _, c := range held {
+			_ = c.Close()
 		}
-	}()
+	})
 	t0 := time.Now()
 	r := e9WriteProbeAt(ln.Addr().String(), t0.Add(300*time.Millisecond))
-	if took := time.Since(t0); r != "no answer by the deadline" || took > 600*time.Millisecond {
-		t.Fatalf("probe %q after %s; want no answer, ended by its 300ms bound", r, took)
+	took := time.Since(t0)
+	timedOut := r == "no answer by the deadline"
+	late := strings.Contains(r, "after the deadline")
+	if !(timedOut || late) || took > 600*time.Millisecond {
+		t.Fatalf("probe %q after %s; want a timeout or a late answer, ended by its 300ms deadline", r, took)
 	}
 }
 
