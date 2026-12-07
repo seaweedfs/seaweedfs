@@ -598,7 +598,7 @@ type chunkLayerStats struct {
 
 // ChunkCutFailure names why cuts are failing.
 type ChunkCutFailure struct {
-	Code    string // remote_full (the chunk store has no space; retry after adding capacity), remote_unavailable, a CutsAborted reason, or cut_failed
+	Code    string // remote_full (the chunk store has no space; retry after adding capacity, even if the progress window also expired), cut_stalled (no progress without a full-store cause), remote_unavailable, a CutsAborted reason, or cut_failed
 	Cause   string // the failure's text, at most 1024 bytes
 	Ns      int64  // when it failed (wall clock, Unix ns)
 	Repeats uint64 // failures with this code in a row, this one included
