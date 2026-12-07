@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -270,6 +271,13 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 	e.choose(workspaceExit{code: exitWorkspaceRetry, reason: "revoke_ack_unconfirmed"})
 }
 
+// staleLocalRootCure reports a cure latched by a stale local root refusal
+// (the layout one, or the chunk one without a foreign claim). A missing
+// local root's cure is not one.
+func staleLocalRootCure(cure string) bool {
+	return cure != "" && (cure == layout.StaleLocalRootCure || cure == durable.ChunkStaleLocalRootCure)
+}
+
 // The provider publishes only a generation-bound outcome and an atomic choice.
 type chunkStartupOutcomeProvider interface {
 	ChunkStartupOutcome(string) (uint64, bool)
@@ -297,6 +305,17 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
 	}
+	// A stale local root is permanent for this root: a restart finds the
+	// same directory and is refused again. Exit 78 superseded with its cure,
+	// never the restartable 75. A master final reason below still names the
+	// exit.
+	cure := ""
+	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
+		cure = c.ChunkStartupCure(f.volumeID, gen)
+	}
+	if staleLocalRootCure(cure) {
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
+	}
 	if h != nil {
 		// Typed MOVED/DELETED refusals exit 78 and a recorded revocation
 		// (FINAL) exits 79 at once; both are permanent,
@@ -310,10 +329,8 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 			}
 		}
 	}
-	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
-		if cure := c.ChunkStartupCure(f.volumeID, gen); cure != "" {
-			out.detail = cure
-		}
+	if cure != "" {
+		out.detail = cure
 	}
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
 }
