@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,11 +24,37 @@ func TestSnapshotOperationCLIObserverProcess(t *testing.T) {
 	if os.Getenv("SW_BLOCK_SNAPSHOT_OBSERVER_CHILD") != "1" {
 		return
 	}
+	if os.Getenv("SW_BLOCK_SNAPSHOT_OBSERVER_TLS") == "1" {
+		chunkHTTPClient = &http.Client{Transport: interruptedSnapshotTLS{base: http.DefaultTransport}}
+	}
 	args := []string{"ops", "chunk", "snapshot", "--volume", "v1", "--status-addr", os.Getenv("SW_BLOCK_SNAPSHOT_OBSERVER_URL"), "--name", "s1", "--timeout", "5s"}
 	os.Exit(run(args, os.Stdout, os.Stderr))
 }
 
 func TestSnapshotOperationCLIInterruptThenResumeUsesPrintedID(t *testing.T) {
+	testSnapshotOperationCLIInterruptThenResume(t, false)
+}
+
+func TestSnapshotOperationCLIInterruptedTLSKeepsUnknownAndHandle(t *testing.T) {
+	testSnapshotOperationCLIInterruptThenResume(t, true)
+}
+
+type interruptedSnapshotTLS struct{ base http.RoundTripper }
+
+func (p interruptedSnapshotTLS) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := p.base.RoundTrip(r)
+	if r.Method != http.MethodGet {
+		return response, err
+	}
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	// The real GET has entered the server and is held until the parent's
+	// SIGINT cancels its context. Deliver the certificate failure afterwards.
+	return nil, x509.UnknownAuthorityError{Cert: &x509.Certificate{}}
+}
+
+func testSnapshotOperationCLIInterruptThenResume(t *testing.T, tlsFailure bool) {
 	var mu sync.Mutex
 	var ids []string
 	var pollIDs []string
@@ -88,6 +116,9 @@ func TestSnapshotOperationCLIInterruptThenResumeUsesPrintedID(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSnapshotOperationCLIObserverProcess$", "-test.timeout=7s")
 	cmd.Env = append(os.Environ(), "SW_BLOCK_SNAPSHOT_OBSERVER_CHILD=1", "SW_BLOCK_SNAPSHOT_OBSERVER_URL="+srv.URL)
+	if tlsFailure {
+		cmd.Env = append(cmd.Env, "SW_BLOCK_SNAPSHOT_OBSERVER_TLS=1")
+	}
 	cmd.Stdout, cmd.Stderr = out, errs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -113,8 +144,9 @@ func TestSnapshotOperationCLIInterruptThenResumeUsesPrintedID(t *testing.T) {
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
+	var observerErr error
 	select {
-	case <-done:
+	case observerErr = <-done:
 		joined = true
 	case <-ctx.Done():
 		t.Fatal("interrupt did not stop the observer")
@@ -128,6 +160,18 @@ func TestSnapshotOperationCLIInterruptThenResumeUsesPrintedID(t *testing.T) {
 		t.Fatalf("one resumable printed ID required: %s", b)
 	}
 	id := printed[0][1]
+	var exited *exec.ExitError
+	if !errors.As(observerErr, &exited) || exited.ExitCode() != 3 {
+		t.Fatalf("admitted interruption must remain unknown: exit=%v stderr=%s", observerErr, b)
+	}
+	result, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := chunkErrorOut(t, string(result))
+	if answer.Code != "outcome_unknown" || !answer.Retryable || !strings.Contains(answer.Message, id) || !strings.Contains(answer.Message, srv.URL+"/operations/"+id) {
+		t.Fatalf("admitted identity lost: %+v stderr=%s", answer, b)
+	}
 	code, stdout, stderr := runChunkWithin(t, 4*time.Second, "snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", id, "--timeout", "2s")
 	mu.Lock()
 	defer mu.Unlock()

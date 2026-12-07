@@ -1,4 +1,6 @@
 # Exact repository-relative path<TAB>Module.Action; repeat a path for alternatives.
+# FormatGate.Finalize: BeginFormatFinalize checks and sets its memory-only intent atomically under Publisher mu + leaseMu; the durable raise holds neither lock.
+# FormatGate.Grant: grants/regrants and deadline-extending renewals require GrantReport (a current process report) during intent and at level 1.
 cmd/blockvolume/snapshot_operation_shutdown.go	SnapOps.Stall
 cmd/sw-block/chunk.go	CutTime.Poll
 cmd/sw-block/cut_progress_poll.go	CutTime.CliGiveUp
@@ -18,7 +20,11 @@ cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
 cmd/sw-block/volume_verbs.go	CutTime.Poll
 cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
 core/authority/authority.go	DeleteRetire.RetireLine
+core/authority/authority.go	FormatGate.Finalize
+core/authority/authority.go	FormatGate.Place
 core/authority/authority_store_file.go	DeleteRetire.RetireLine
+core/authority/format_finalize.go	FormatGate.Finalize
+core/authority/format_finalize.go	FormatGate.Grant
 core/authority/workspace.go	HolderInterface.ForcedMove
 core/authority/workspace.go	HolderInterface.PlannedMove
 core/authority/workspace.go	MoveAdmission.Ack
@@ -34,6 +40,9 @@ core/authority/workspace.go	StopAndRestart.LeaseEnds
 core/authority/workspace.go	StopAndRestart.ReadForced
 core/authority/workspace_delete_reservation.go	MoveAdmission.DelCheck
 core/authority/workspace_delete_reservation.go	MoveAdmission.Reserve
+core/authority/workspace_lease_v100.go	FormatGate.Finalize
+core/authority/workspace_lease_view.go	FormatGate.Grant
+core/authority/workspace_lease_view.go	FormatGate.Renew
 core/authority/workspace_lease_view.go	HolderInterface.Grant
 core/authority/workspace_lease_view.go	HolderInterface.Regrant
 core/authority/workspace_retirement.go	DeleteRetire.RetireLine
@@ -208,9 +217,11 @@ core/host/master/product_loop.go	Promotion.Decide
 core/host/master/services.go	FormatGate.Report
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
 core/host/master/spec_retirement.go	DeleteRetire.RetirePlace
+core/host/master/store_attestation.go	FormatGate.Finalize
 core/host/master/store_attestation.go	ReplicationPeer.Attest
-core/host/master/workspace_binding.go	FormatGate.Grant
+core/host/master/workspace_binding.go	FormatGate.Place
 core/host/master/workspace_binding.go	MoveAdmission.Ack
+core/host/master/workspace_service.go	FormatGate.Grant
 core/host/master/workspace_service.go	FormatGate.Place
 core/host/master/workspace_service.go	FormatGate.Renew
 core/host/master/workspace_service.go	MoveAdmission.ReadForMove

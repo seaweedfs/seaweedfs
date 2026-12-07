@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
@@ -32,7 +33,7 @@ func (r *GRPCFailbackRuntime) ExecuteFailback(ctx context.Context, req FailbackR
 		conn, err = link.DialMasterFromEnv(r.Addr)
 	}
 	if err != nil {
-		return FailbackRuntimeResult{}, err
+		return FailbackRuntimeResult{}, answer.Present(err, answer.Ops)
 	}
 	defer conn.Close()
 
@@ -50,7 +51,7 @@ func (r *GRPCFailbackRuntime) ExecuteFailback(ctx context.Context, req FailbackR
 		EvidenceRefs:                 append([]string(nil), req.EvidenceRefs...),
 	})
 	if err != nil {
-		return FailbackRuntimeResult{}, err
+		return FailbackRuntimeResult{}, answer.Present(err, answer.Ops)
 	}
 	return FailbackRuntimeResult{
 		FailbackStarted:                   resp.GetFailbackStarted(),

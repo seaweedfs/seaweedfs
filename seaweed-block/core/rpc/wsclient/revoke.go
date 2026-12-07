@@ -12,14 +12,14 @@ import (
 func (c *Client) Revoke(ctx context.Context, id *control.WorkspaceIdentity) (*control.WorkspaceLeaseFact, error) {
 	const op = "workspace revoke"
 	if id.GetVolumeId() == "" || id.GetReplicaId() == "" || id.GetEpoch() == 0 {
-		return nil, &Error{Outcome: OutcomeRefusedLocally, Op: op, Err: errors.New("volume, replica and positive epoch are required")}
+		return nil, classifyLocal(op, "bad_request", errors.New("volume, replica and positive epoch are required"))
 	}
 	lease, err := c.rpc.RevokeWorkspace(ctx, id)
 	if err != nil {
 		return nil, classify(op, err)
 	}
 	if lease.GetVolumeId() != id.GetVolumeId() || lease.GetReplicaId() != id.GetReplicaId() || lease.GetEpoch() != id.GetEpoch() || !lease.GetRevoking() {
-		return nil, &Error{Outcome: OutcomeUnknown, Op: op, Err: errors.New("reply does not match the requested revoking identity")}
+		return nil, classifyLocal(op, "outcome_unknown", errors.New("reply does not match the requested revoking identity"))
 	}
 	return lease, nil
 }

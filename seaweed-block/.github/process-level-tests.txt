@@ -97,3 +97,11 @@ TestWeedClustersSideBySideKeepTheirOwnFilerCensus
 # Kubernetes state: a holder on a wiped state directory never comes up empty.
 TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost
 TestRF3WipedPrimaryRefusesAndASurvivorServesItsData
+
+# Non-root mini startup and owned cleanup controls.
+TestMiniStartsWithoutRootAndNamesItsBinaries
+TestMiniOwnedGroupCleanupStopsDescendants
+TestMiniSettledCleanupDoesNotSignal
+TestMiniCleanupFailStopAndSettlement
+TestMiniContextAllowsChildShutdownGrace
+TestMiniLockProofRequiresContention

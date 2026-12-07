@@ -227,6 +227,12 @@ type Host struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	started atomic.Bool
+	// heartbeatAnswered closes when the master first answers this process's
+	// heartbeat (which names its incarnation): until then the master holds
+	// only a predecessor's report for the volume, so the lease runtime does
+	// not renew before it (identity check (1) of the format finalize bound).
+	heartbeatAnswered     chan struct{}
+	heartbeatAnsweredOnce sync.Once
 
 	workspaceLeaseStarted atomic.Bool
 	// Guard installation and terminal host fencing share this lock. Order:
@@ -354,6 +360,8 @@ func New(cfg Config) (*Host, error) {
 		conn:     conn,
 		obsCli:   control.NewObservationServiceClient(conn),
 		asnCli:   control.NewAssignmentServiceClient(conn),
+
+		heartbeatAnswered: make(chan struct{}),
 	}
 	h.incarnation = newIncarnation()
 	h.mw = newMasterWait(nil, lg.Printf)
@@ -792,6 +800,9 @@ func (h *Host) runHeartbeat(ctx context.Context) {
 		rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		_, err := h.obsCli.ReportHeartbeat(rpcCtx, h.buildReport())
+		if err == nil {
+			h.heartbeatAnsweredOnce.Do(func() { close(h.heartbeatAnswered) })
+		}
 		if ctx.Err() == nil {
 			h.mw.call(err)
 			// The wait's reason reaches the journal on a change and every

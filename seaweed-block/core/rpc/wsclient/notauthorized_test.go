@@ -10,8 +10,8 @@ import (
 )
 
 // Refusals by authentication or authorization are "not authorized", and a
-// plaintext client against a TLS master is told the cure; a transport error
-// with a client identity configured stays unknown.
+// concrete certificate rejection gets the cure. A preface EOF alone does
+// not prove certificate rejection, with or without a configured identity.
 func TestClassifyNotAuthorized(t *testing.T) {
 	preface := status.Error(codes.Unavailable, `connection error: desc = "error reading server preface: EOF"`)
 	for _, c := range []struct {
@@ -23,7 +23,7 @@ func TestClassifyNotAuthorized(t *testing.T) {
 	}{
 		{"unauthenticated", status.Error(codes.Unauthenticated, "certificate sha256:ab (CN=x) is not in the role file"), false, OutcomeNotAuthorized, "role file"},
 		{"permission denied", status.Error(codes.PermissionDenied, "operator alice may not do this: it needs admin"), false, OutcomeNotAuthorized, "needs admin"},
-		{"plaintext against TLS", preface, false, OutcomeNotAuthorized, link.EnvTLSCert},
+		{"opaque preface without identity", preface, false, OutcomeUnknown, "replay key"},
 		{"preface error with an identity configured", preface, true, OutcomeUnknown, ""},
 		{"master down", status.Error(codes.Unavailable, "connection refused"), false, OutcomeUnknown, ""},
 	} {

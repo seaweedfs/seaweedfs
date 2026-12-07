@@ -138,6 +138,7 @@ func TestWorkspaceExitedHolderForcedMoveThenCleanDelete(t *testing.T) {
 	if _, err := lc.MarkVolumeDeleting(ctx, &control.MarkVolumeDeletingRequest{VolumeId: "vol-a", Token: "del-early"}); err == nil || !strings.Contains(err.Error(), "live authority requires clean revocation ACK") {
 		t.Fatalf("delete under the exited holder's live authority: %v; want the clean revocation ACK refusal", err)
 	}
+	m.reads.note("node-b", "vol-a", "", 1) // target report before the move grant
 	move := &control.WorkspaceMove{RequestId: "clean-1", VolumeId: "vol-a", ExpectedReplicaId: "r1", ExpectedEpoch: oldLine.Epoch, TargetReplicaId: "r1",
 		TargetServerId: "node-b", TargetDataAddr: dst.DataAddr, TargetCtrlAddr: dst.CtrlAddr, Kind: "clean"}
 	if _, err := ws.MoveWorkspace(ctx, move); err == nil {
@@ -161,6 +162,7 @@ func TestWorkspaceExitedHolderForcedMoveThenCleanDelete(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	m.reads.note("node-b", "vol-a", "", 1) // unserved target keeps reporting across the lease wait
 	grant, err := ws.MoveWorkspace(ctx, move)
 	if err != nil {
 		t.Fatal("forced move after the horizon:", err)

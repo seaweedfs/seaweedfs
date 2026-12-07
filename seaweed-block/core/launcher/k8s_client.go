@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"net/url"
@@ -206,7 +207,7 @@ func (c *KubernetesDeploymentClient) send(req *http.Request) (*http.Response, er
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := answer.DoHTTP(c.httpClient, req, answer.Unsent)
 	if err != nil {
 		return nil, fmt.Errorf("launcher: Kubernetes %s %s: %w", req.Method, req.URL.Path, err)
 	}

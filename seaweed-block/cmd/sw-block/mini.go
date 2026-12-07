@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // sw-block mini starts the single-host configuration in one command, after
@@ -83,6 +84,9 @@ type miniConfig struct {
 	// Explicit names the flags given on the command line (fs.Visit); a
 	// --reuse refuses one that differs from the recorded run.
 	Explicit map[string]bool
+	// Self and WeedPath are the absolute paths of this sw-block and of the
+	// weed it runs, for the commands mini prints; empty in unit tests.
+	Self, WeedPath string
 }
 
 // miniRecord is what a fresh start records in <dir>/mini.json and --reuse
@@ -97,6 +101,23 @@ type miniRecord struct {
 }
 
 const miniRecordFile = "mini.json"
+
+// Make an executable path absolute without collapsing symlink/.. components.
+func miniExecutablePath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	volume := filepath.VolumeName(path)
+	base, err := filepath.Abs(volume + ".")
+	if err != nil {
+		return "", err
+	}
+	relative := strings.TrimPrefix(path, volume)
+	if len(relative) > 0 && os.IsPathSeparator(relative[0]) {
+		return filepath.VolumeName(base) + relative, nil
+	}
+	return base + string(os.PathSeparator) + relative, nil
+}
 
 func writeMiniRecord(dir string, r miniRecord) error {
 	b, err := json.MarshalIndent(r, "", "  ")
@@ -117,6 +138,20 @@ func reuseMiniRecord(c *miniConfig, weedFound string) (string, error) {
 	var r miniRecord
 	if err := json.Unmarshal(b, &r); err != nil {
 		return "", fmt.Errorf("--reuse: %s/%s: %w", c.Dir, miniRecordFile, err)
+	}
+	if r.Weed != "" {
+		abs, err := miniExecutablePath(r.Weed)
+		if err != nil {
+			return "", fmt.Errorf("--reuse: resolve weed path: %w", err)
+		}
+		r.Weed = abs
+	}
+	if c.Weed != r.Weed && c.Weed != "" && r.Weed != "" {
+		now, errNow := os.Stat(c.Weed)
+		then, errThen := os.Stat(r.Weed)
+		if errNow == nil && errThen == nil && os.SameFile(now, then) {
+			c.Weed = r.Weed
+		}
 	}
 	differs := func(flag string, now, then any) error {
 		if c.Explicit[flag] && fmt.Sprint(now) != fmt.Sprint(then) {
@@ -186,9 +221,16 @@ func miniMasterArgs(c miniConfig, chunk bool) []string {
 }
 
 // miniVolumeArgs is blockvolume as swb_start runs it, plus, with a chunk
-// store, the walstore-chunk settings and the volume's layout id.
+// store, the walstore-chunk settings and the volume's layout id. Its volume
+// lock is under the run's dir, so mini needs no root and no tmpfiles.d entry
+// (a trial override, which blockvolume refuses under systemd); with a chunk
+// store it takes no scheduled snapshot (mini prints how to take one).
 func miniVolumeArgs(c miniConfig, chunk bool, layoutID string) []string {
-	return miniVolumeSpec(c, chunk, layoutID).args()
+	a := append(miniVolumeSpec(c, chunk, layoutID).args(), "--volume-lock-dir-test-only", filepath.Join(c.Dir, "locks"))
+	if chunk {
+		a = append(a, "--chunk-snapshot-schedule", "off")
+	}
+	return a
 }
 
 // miniVolumeSpec is mini's v1: the same settings volume start writes for a
@@ -268,13 +310,25 @@ type miniRun struct {
 
 // start prints the command, then starts it with its output in <dir>/<name>.log.
 func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
-	fmt.Fprintf(r.out, "+ %s %s\n", bin, strings.Join(args, " "))
+	words := []string{shQuote(bin)}
+	for _, a := range args {
+		words = append(words, shQuote(a))
+	}
+	fmt.Fprintf(r.out, "+ %s\n", strings.Join(words, " "))
 	lf, err := os.Create(filepath.Join(r.cfg.Dir, name+".log"))
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = lf, lf, nil
+	cmd.Env = []string{}
+	// mini's children are not systemd units even when mini runs under one;
+	// blockvolume refuses mini's lock directory while INVOCATION_ID is set.
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "INVOCATION_ID=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		lf.Close()
 		return nil, fmt.Errorf("start %s: %w", name, err)
@@ -292,6 +346,7 @@ func (r *miniRun) start(name, bin string, args []string) (*miniChild, error) {
 // ready waits until every port listens, while c is alive, bounded.
 func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 	deadline := time.Now().Add(miniStartWait)
+	var lastErr error
 	for {
 		if d := r.dead(); d != nil {
 			return fmt.Errorf("%s exited during startup: %v (see %s.log)", d.name, d.err, d.name)
@@ -300,6 +355,7 @@ func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 		for _, p := range ports {
 			conn, err := net.DialTimeout("tcp", loopback(p), 200*time.Millisecond)
 			if err != nil {
+				lastErr = answer.Record(answer.Unsent, err) // TCP probe writes no application request
 				up = false
 				break
 			}
@@ -309,12 +365,36 @@ func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s not ready within %s (ports %v; see %s.log)", c.name, miniStartWait, ports, c.name)
+			return fmt.Errorf("%s not ready within %s (ports %v; see %s.log): %w", c.name, miniStartWait, ports, c.name, answer.Present(lastErr, answer.Ops))
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return answer.Present(answer.RecordContext(ctx, answer.Unsent, ctx.Err()), answer.Ops)
 		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// resolveLayoutID looks up volume's layout id through blockmaster,
+// retrying while blockmaster registers it, bounded by miniResolveWait.
+func (r *miniRun) resolveLayoutID(ctx context.Context, master, volume string) (string, error) {
+	deadline := time.Now().Add(miniResolveWait)
+	for {
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		id, err := resolveVolumeID(rctx, master, volume)
+		rcancel()
+		if err == nil {
+			return id.String(), nil
+		}
+		if d := r.dead(); d != nil {
+			return "", fmt.Errorf("%s exited while resolving %s's layout id: %v", d.name, volume, d.err)
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return "", fmt.Errorf("resolve %s's layout id: %v", volume, err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -411,9 +491,25 @@ func runMini(args []string, stdout, stderr io.Writer) int {
 func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, error) {
 	weed := cfg.Weed
 	if weed == "" {
-		weed, _ = exec.LookPath("weed")
+		var err error
+		if weed, err = exec.LookPath("weed"); errors.Is(err, exec.ErrDot) {
+			if !cfg.Reuse {
+				return ops.VolumeStatusExitInvalid, fmt.Errorf("weed on PATH is in the current directory (%v); pass --weed %s to use it", err, shQuote("./"+weed))
+			}
+			weed = ""
+		}
 	} else if st, err := os.Stat(weed); err != nil || st.IsDir() {
 		return ops.VolumeStatusExitInvalid, fmt.Errorf("--weed %s not found", weed)
+	}
+	if weed != "" {
+		abs, err := miniExecutablePath(weed)
+		if err != nil {
+			return ops.VolumeStatusExitInvalid, fmt.Errorf("resolve weed path: %w", err)
+		}
+		weed = abs
+		if cfg.Weed != "" {
+			cfg.Weed = abs
+		}
 	}
 	// A reuse takes the recorded run (its binaries included) before any
 	// lookup; a fresh start finds the binaries next to sw-block by default.
@@ -482,7 +578,11 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 			return 1, err
 		}
 	}
-	for _, d := range []string{filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol")} {
+	if exe, err := os.Executable(); err == nil {
+		cfg.Self = exe
+	}
+	cfg.WeedPath = weed
+	for _, d := range []string{filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol"), filepath.Join(cfg.Dir, "locks")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return 1, err
 		}
@@ -491,6 +591,8 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	defer r.stop()
 	fail := func(err error) (int, error) {
 		r.tail(20)
+		r.stop()
+		fmt.Fprintf(stderr, "sw-block mini: stopped; logs in %s/*.log. After fixing the cause, start again on it with\n  %s\nRemoving %s deletes the trial volume's data (and SeaweedFS's); do that only to start over without it.\n", shQuote(cfg.Dir), miniResume(cfg), shQuote(cfg.Dir))
 		return 1, err
 	}
 	if chunk {
@@ -519,26 +621,9 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	}
 	layoutID := ""
 	if chunk {
-		fmt.Fprintf(stdout, "+ sw-block ops volume resolve --master %s %s\n", loopback(cfg.Ports.Master), miniVolume)
-		deadline := time.Now().Add(miniResolveWait)
-		for {
-			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-			id, err := resolveVolumeID(rctx, loopback(cfg.Ports.Master), miniVolume)
-			rcancel()
-			if err == nil {
-				layoutID = id.String()
-				break
-			}
-			if d := r.dead(); d != nil {
-				return fail(fmt.Errorf("%s exited while resolving %s's layout id: %v", d.name, miniVolume, d.err))
-			}
-			if ctx.Err() != nil || time.Now().After(deadline) {
-				return fail(fmt.Errorf("resolve %s's layout id: %v", miniVolume, err))
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Second):
-			}
+		fmt.Fprintf(stdout, "+ %s ops volume resolve --master %s %s\n", miniSelf(cfg), loopback(cfg.Ports.Master), miniVolume)
+		if layoutID, err = r.resolveLayoutID(ctx, loopback(cfg.Ports.Master), miniVolume); err != nil {
+			return fail(err)
 		}
 	}
 	vc, err := r.start("blockvolume", volume, miniVolumeArgs(cfg, chunk, layoutID))
@@ -598,9 +683,18 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// miniSelf is how a printed command names this sw-block: its absolute path
+// when known, so the command runs from any directory.
+func miniSelf(c miniConfig) string {
+	if c.Self == "" {
+		return "sw-block"
+	}
+	return shQuote(c.Self)
+}
+
 // miniResume is the command that starts the recorded run in c.Dir again.
 func miniResume(c miniConfig) string {
-	return "sw-block mini --dir " + shQuote(c.Dir) + " --reuse"
+	return miniSelf(c) + " mini --dir " + shQuote(c.Dir) + " --reuse"
 }
 
 // miniNextSteps prints what to run next; mini runs none of it.
@@ -616,9 +710,14 @@ func miniNextSteps(w io.Writer, c miniConfig, chunk bool) {
 		return
 	}
 	cmds := miniCommands(c, chunk)
-	fmt.Fprintf(w, "\nCheck the volume:\n  sw-block %s\n  sw-block %s\n", strings.Join(cmds[0], " "), strings.Join(cmds[1], " "))
-	fmt.Fprintf(w, "\nSnapshot:\n  sw-block %s\n", strings.Join(cmds[2], " "))
-	fmt.Fprintf(w, "\nSeaweedFS itself: weed shell -master=%s\n", loopback(c.Ports.WeedMaster))
+	self := miniSelf(c)
+	fmt.Fprintf(w, "\nCheck the volume:\n  %s %s\n  %s %s\n", self, strings.Join(cmds[0], " "), self, strings.Join(cmds[1], " "))
+	fmt.Fprintf(w, "\nSnapshot (mini takes no scheduled snapshot):\n  %s %s\n", self, strings.Join(cmds[2], " "))
+	weed := "weed"
+	if c.WeedPath != "" {
+		weed = shQuote(c.WeedPath)
+	}
+	fmt.Fprintf(w, "\nSeaweedFS itself: %s shell -master=%s\n", weed, loopback(c.Ports.WeedMaster))
 }
 
 // miniBeforeStop reminds the user, before the target goes away, to have
