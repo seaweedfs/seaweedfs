@@ -11,9 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -146,8 +149,12 @@ const lostStoreDetail = "this replica's local store is missing or was re-created
 // authority fact and the provider's generation-bound foreign-HEAD proof.
 // durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
 // reason store_format_newer for a store written by a newer format (no
-// restart can open it), else 1 as before.
+// restart can open it), or 75 for a timed-out conditional HEAD startup
+// probe. A deadline alone is not evidence of a full store.
 func durableOpenFatalExit(err error) (int, string) {
+	if errors.Is(err, chunkstore.ErrConditionalHead) && (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+		return exitWorkspaceRetry, "startup_probe_timeout"
+	}
 	if errors.Is(err, storage.ErrStoreFormatNewer) {
 		return exitWorkspaceSuperseded, "store_format_newer"
 	}
@@ -316,4 +323,20 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 		}
 	}
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
+}
+
+// Both catalog construction and durable open report classified startup failures
+// after their resource owners close. The final line gives a retry its reason.
+func reportDurableStartupFailure(err error) int {
+	code, reason := durableOpenFatalExit(err)
+	switch reason {
+	case "startup_probe_timeout":
+		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "check store Free capacity and filer assign errors, then relaunch"})
+	case "store_lost":
+		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
+	case "store_format_newer":
+		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
+	default:
+		return code
+	}
 }

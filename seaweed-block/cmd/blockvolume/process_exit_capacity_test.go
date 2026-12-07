@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -35,5 +37,28 @@ func TestDurableStartupProbeDoesNotInventCapacity(t *testing.T) {
 	code, reason := durableOpenFatalExit(context.DeadlineExceeded)
 	if code != 1 || reason != "" {
 		t.Fatalf("unrelated deadline misclassified: %d/%s", code, reason)
+	}
+}
+
+func TestDurableStartupProbeReportsRetryReasonAndCure(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "startup-stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() { os.Stderr = original; _ = f.Close() })
+	code := reportDurableStartupFailure(fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded))
+	os.Stderr = original
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `blockvolume: exiting status=75 reason=startup_probe_timeout cure="check store Free capacity and filer assign errors, then relaunch"`
+	if code != 75 || strings.TrimSpace(string(raw)) != want {
+		t.Fatalf("exit=%d diagnostic=%q", code, raw)
 	}
 }

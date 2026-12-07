@@ -41,6 +41,22 @@ func TestIntegration_FullStoreAnswersRemoteFull(t *testing.T) {
 	}
 	t.Logf("full: %v", filled)
 
+	// A full store still admits the metadata-only startup probe. Its first
+	// subsequent data write must keep capacity distinct from a probe timeout.
+	startup, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	cat, started, err := DialBCatalog(startup, SWFSConfig{FilerGRPC: c.filerGRPC, Collection: "swblock", AssignPath: "/swblock/vols"})
+	cancelStartup()
+	if err != nil || cat == nil {
+		t.Fatalf("catalog startup on a full store: %v", err)
+	}
+	defer started.Close()
+	firstWrite, cancelWrite := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err = started.Put(firstWrite, obj)
+	cancelWrite()
+	if !errors.Is(err, storage.ErrChunkRemoteFull) {
+		t.Fatalf("first write after startup lost remote_full: %v", err)
+	}
+
 	const rounds, uploads = 4, 8
 	for r := 0; r < rounds; r++ {
 		var (

@@ -514,6 +514,7 @@ Sizes and start time:
 - **`--recover-timeout`** (default 30 s) is a no-progress window, not a total deadline. Each completed recovery step
   renews it, and it pauses while the volume waits for blockmaster. A full window without progress reports
   `recovery_stalled` (section 10).
+- **Startup probe timeout.** Exit 75 with `startup_probe_timeout` means the filer did not complete the startup HEAD probe in time; check store Free capacity and filer assign errors, then relaunch. A timeout is not a `remote_full` answer.
 - **One live process per volume per host.** A host lock keeps a second process for the same volume out. The
   assignment and the lease keep two hosts apart.
 

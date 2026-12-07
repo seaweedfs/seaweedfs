@@ -893,7 +893,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return reportDurableStartupFailure(err)
 		}
 		durableProv = dp
 		watchCtx, stopWatch := context.WithCancel(exits.parent)
@@ -972,14 +972,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			code, reason := durableOpenFatalExit(sErr)
-			if reason == "store_lost" {
-				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
-			}
-			if reason != "" {
-				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
-			}
-			return code
+			return reportDurableStartupFailure(sErr)
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
 			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence)
