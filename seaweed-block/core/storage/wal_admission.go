@@ -50,6 +50,10 @@ type walAdmission struct {
 	faultFn     func() error // lock-free terminal fault lookup; nil for controllers without a store
 
 	sleepFn func(time.Duration) // replaceable for tests
+	// beforeFIFOBoundarySampleForTest, when set (tests only, before any
+	// writer starts), runs in waitForTicket when its hold takes the fresh
+	// sample at the stall boundary, before that sample takes the store lock.
+	beforeFIFOBoundarySampleForTest func()
 
 	softPressureWaitNs atomic.Int64
 	hardPressureWaitNs atomic.Int64
@@ -166,7 +170,7 @@ retry:
 					continue retry
 				}
 				if hold != nil {
-					if err := hold.check(); err != nil {
+					if err := hold.check(a.belowHard(sample)); err != nil {
 						return err
 					}
 				}
@@ -245,6 +249,20 @@ retry:
 				return errVolumeClosed
 			}
 		}
+	}
+}
+
+// belowHard reports, from a fresh sample, whether the WAL is below the hard
+// mark: the space a held command waits for is free even while the flush cycle
+// that freed it has not yet recorded its reclaim. A sample that fails (a fault
+// or the command cap it met) returns its error, for the hold to answer.
+func (a *walAdmission) belowHard(sample func() (float64, error)) func() (bool, error) {
+	return func() (bool, error) {
+		pressure, err := sample()
+		if err != nil {
+			return false, err
+		}
+		return pressure < a.hardMark, nil
 	}
 }
 
