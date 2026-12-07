@@ -1599,8 +1599,15 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 	assert.Equal(t, uint64(200), merged.FileSize)
 	assert.Equal(t, time.Unix(1700000099, 0), merged.Mtime)
 
+	// The cached copy is the previous object: reads must go to the remote
+	assert.Empty(t, merged.Chunks, "stale cached chunks must be dropped")
+	assert.Nil(t, merged.Md5)
+	assert.True(t, merged.IsInRemoteOnly())
+	var deleted []string
+	f.FileIdDeletionQueue.Consume(func(ids []string) { deleted = append(deleted, ids...) })
+	assert.Equal(t, []string{"1,abc123"}, deleted)
+
 	// Local state should be preserved
-	assert.Equal(t, existingChunks, merged.Chunks, "chunks must be preserved")
 	assert.Equal(t, []byte("myvalue"), merged.Extended["user.custom"], "extended attrs must be preserved")
 	assert.Equal(t, uint32(1000), merged.Uid, "uid must be preserved")
 	assert.Equal(t, uint32(1000), merged.Gid, "gid must be preserved")
@@ -1650,6 +1657,46 @@ func TestMaybeLazyListFromRemote_StampsEncodingOfSameRemoteObject(t *testing.T) 
 	assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs)
 	assert.Equal(t, "gzip", kept.Remote.GetRemoteContentEncoding())
 	assert.Equal(t, []byte("gzip"), kept.Extended["Content-Encoding"])
+}
+
+func TestMaybeLazyListFromRemote_RefreshesRemoteOnlyEntry(t *testing.T) {
+	f, store, _ := newListMergeFiler(t, "stub_lazy_list_remote_only", &filer_pb.RemoteEntry{
+		RemoteMtime: 1700000099,
+		RemoteSize:  200,
+		RemoteETag:  "new-etag",
+		StorageName: "mergestore",
+	}, cachedRemoteEntry(nil, 0))
+
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+	refreshed := store.getEntry("/buckets/mybucket/cached.txt")
+	require.NotNil(t, refreshed)
+	assert.Equal(t, "new-etag", refreshed.Remote.RemoteETag)
+	assert.Equal(t, uint64(200), refreshed.FileSize)
+	assert.Nil(t, refreshed.Md5, "the old object's md5 must not describe the new one")
+	assert.True(t, refreshed.IsInRemoteOnly())
+}
+
+func TestMaybeLazyListFromRemote_KeepsUnsyncedLocalWrite(t *testing.T) {
+	localChunks := []*filer_pb.FileChunk{
+		{FileId: "1,def456", Size: 30, Offset: 0},
+	}
+	written := cachedRemoteEntry(localChunks, 0)
+	written.FileSize = 30
+	f, store, _ := newListMergeFiler(t, "stub_lazy_list_local_write", &filer_pb.RemoteEntry{
+		RemoteMtime: 1700000099,
+		RemoteSize:  200,
+		RemoteETag:  "new-etag",
+		StorageName: "mergestore",
+	}, written)
+
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+	kept := store.getEntry("/buckets/mybucket/cached.txt")
+	require.NotNil(t, kept)
+	assert.Equal(t, localChunks, kept.Chunks)
+	assert.Equal(t, uint64(30), kept.FileSize)
+	assert.Equal(t, "old-etag", kept.Remote.RemoteETag)
 }
 
 func TestMaybeLazyListFromRemote_ContextGuardPreventsRecursion(t *testing.T) {

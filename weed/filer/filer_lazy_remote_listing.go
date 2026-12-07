@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"time"
@@ -127,18 +128,34 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			}
 
 			if existingEntry != nil {
-				if !isDirectory && remoteEntry != nil && sameRemoteObject(existingEntry.Remote, remoteEntry) {
-					listed, stored := remoteEntry.RemoteContentEncoding, existingEntry.Remote.RemoteContentEncoding
-					if listed == nil || (stored != nil && *stored == *listed) {
-						return nil
+				var staleCopy *Entry
+				if !isDirectory && remoteEntry != nil {
+					if sameRemoteObject(existingEntry.Remote, remoteEntry) {
+						listed, stored := remoteEntry.RemoteContentEncoding, existingEntry.Remote.RemoteContentEncoding
+						if listed == nil || (stored != nil && *stored == *listed) {
+							return nil
+						}
+						// the same object with a newly reported encoding: keep the cache stamp
+						stamped := proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
+						stamped.LastLocalSyncTsNs = existingEntry.Remote.LastLocalSyncTsNs
+						remoteEntry = stamped
+					} else {
+						if len(existingEntry.GetChunks()) > 0 || len(existingEntry.Content) > 0 {
+							if !IsEvictableRemoteEntry(existingEntry) {
+								// a local write filer.remote.sync has not uploaded yet
+								return nil
+							}
+							// the local copy is the previous remote object
+							staleCopy = existingEntry.ShallowClone()
+							existingEntry.Extended = maps.Clone(existingEntry.Extended)
+							existingEntry.Chunks = nil
+							existingEntry.Content = nil
+						}
+						existingEntry.Attr.Md5 = nil
 					}
-					// the same object with a newly reported encoding: keep the cache stamp
-					stamped := proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
-					stamped.LastLocalSyncTsNs = existingEntry.Remote.LastLocalSyncTsNs
-					remoteEntry = stamped
 				}
 				// Merge: update remote metadata while preserving local state
-				// (Chunks, Extended, Uid/Gid/Mode, etc.)
+				// (Extended, Uid/Gid/Mode, etc.)
 				existingEntry.Remote = remoteEntry
 				if !isDirectory && remoteEntry != nil {
 					if remoteEntry.RemoteMtime > 0 {
@@ -150,8 +167,13 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				f.stampEntryCommitTsNs(existingEntry)
 				if saveErr := f.Store.UpdateEntry(persistCtx, existingEntry); saveErr != nil {
 					glog.Warningf("maybeLazyListFromRemote: update %s: %v", childPath, saveErr)
+					f.releaseEntryCommitTsNs(existingEntry.CommitTsNs)
+				} else if staleCopy != nil {
+					f.DeleteChunks(persistCtx, childPath, staleCopy.GetChunks())
+					f.NotifyUpdateEvent(persistCtx, staleCopy, existingEntry, true, false, nil)
+				} else {
+					f.releaseEntryCommitTsNs(existingEntry.CommitTsNs)
 				}
-				f.releaseEntryCommitTsNs(existingEntry.CommitTsNs)
 			} else {
 				// New entry not yet in local store
 				var entry *Entry
