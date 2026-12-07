@@ -127,6 +127,40 @@ func (m *droppingMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedSer
 	return status.Error(codes.ResourceExhausted, "missed volume location updates; reconnect for a full snapshot")
 }
 
+// steppingDownMaster leads: it tells a client that connects about one volume
+// server and pulses, and once release is closed tells the client another
+// master leads now, as a master that stopped leading does. It holds later
+// streams silent.
+type steppingDownMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	release chan struct{}
+	streams atomic.Int32
+}
+
+func (m *steppingDownMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if m.streams.Add(1) > 1 {
+		<-stream.Context().Done()
+		return nil
+	}
+	for _, resp := range []*master_pb.KeepConnectedResponse{
+		{VolumeLocation: &master_pb.VolumeLocation{Url: "10.0.0.1:8080", PublicUrl: "10.0.0.1:8080", NewVids: []uint32{1}}},
+		{},
+	} {
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-m.release:
+	case <-stream.Context().Done():
+		return nil
+	}
+	return stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{Leader: "127.0.0.1:1"}})
+}
+
 func waitForView(t *testing.T, mc *MasterClient, within time.Duration) VolumeServerView {
 	t.Helper()
 	deadline := time.Now().Add(within)
@@ -262,6 +296,23 @@ func TestMasterClientVolumeServerViewIsForgottenWhenTheMasterDroppedAnUpdate(t *
 	for deadline := time.Now().Add(5 * time.Second); mc.VolumeServerView().From != ""; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the view still counts after the master dropped an update to the client")
+		}
+	}
+}
+
+// A master that tells the client another master leads now may have left an
+// update to it undelivered: the view stops counting at once, before any new
+// stream starts it over.
+func TestMasterClientVolumeServerViewIsForgottenWhenTheMasterStepsDown(t *testing.T) {
+	leader := &steppingDownMaster{release: make(chan struct{})}
+	mc := newTestMasterClient(startFakeMasterServer(t, leader))
+	keepConnected(t, mc)
+	waitForView(t, mc, 5*time.Second)
+
+	close(leader.release)
+	for deadline := time.Now().Add(5 * time.Second); mc.VolumeServerView().From != ""; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the view still counts after its master said another master leads now")
 		}
 	}
 }

@@ -710,6 +710,11 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 					glog.V(1).Infof("currentMaster %v redirected to leader %v", currentMaster, resp.VolumeLocation.Leader)
 					nextHintedLeader = pb.ServerAddress(resp.VolumeLocation.Leader)
 					stats.MasterClientConnectCounter.WithLabelValues(stats.RedirectedToLeader).Inc()
+					// A master that stopped leading may have dropped an update
+					// to this client, or left one undelivered, just before it
+					// said so. The leader it names is elected already, so a
+					// warm-up that could use this view has taken it.
+					mc.forgetView()
 					return nil
 				}
 				mc.updateVidMap(resp)
