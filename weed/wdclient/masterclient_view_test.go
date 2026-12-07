@@ -1,0 +1,156 @@
+package wdclient
+
+import (
+	"sort"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+)
+
+// viewMaster leads: it tells a client that connects about two volume servers,
+// one holding a volume and one an ec shard, and pulses once release is closed.
+// endAfterPulse then ends the stream, and removeAfterPulse removes the second
+// server's ec shard; otherwise it keeps the stream.
+type viewMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	release          chan struct{}
+	endAfterPulse    bool
+	removeAfterPulse bool
+}
+
+func (m *viewMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	for _, location := range []*master_pb.VolumeLocation{
+		{Url: "10.0.0.1:8080", PublicUrl: "10.0.0.1:8080", NewVids: []uint32{1}},
+		{Url: "10.0.0.2:8080", PublicUrl: "10.0.0.2:8080", NewEcVids: []uint32{2}},
+	} {
+		if err := stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: location}); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-m.release:
+	case <-stream.Context().Done():
+		return nil
+	}
+	if err := stream.Send(&master_pb.KeepConnectedResponse{}); err != nil {
+		return err
+	}
+	if m.endAfterPulse {
+		return status.Error(codes.Unavailable, "leader stepped down")
+	}
+	if m.removeAfterPulse {
+		if err := stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{
+			Url: "10.0.0.2:8080", PublicUrl: "10.0.0.2:8080", DeletedEcVids: []uint32{2},
+		}}); err != nil {
+			return err
+		}
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+func waitForView(t *testing.T, mc *MasterClient, within time.Duration) VolumeServerView {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		if view := mc.VolumeServerView(); view.From != "" {
+			return view
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no whole view of the volume servers after %v", within)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The view of the volume servers is whole once the leader's first pulse
+// follows the volume locations it tells a client that connects, and names the
+// servers holding volumes and ec shards alike.
+func TestMasterClientVolumeServerViewIsWholeAfterTheFirstPulse(t *testing.T) {
+	leader := &viewMaster{release: make(chan struct{})}
+	addr := startFakeMasterServer(t, leader)
+	mc := newTestMasterClient(addr)
+	keepConnected(t, mc)
+
+	waitForMaster(t, mc, addr, 5*time.Second, "the master leads")
+	for deadline := time.Now().Add(5 * time.Second); !mc.HasVolumeServer("10.0.0.2:8080"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("test setup: the volume locations were not learned")
+		}
+	}
+	if view := mc.VolumeServerView(); view.From != "" || view.Servers != nil {
+		t.Fatalf("whole view %+v before the leader's first pulse", view)
+	}
+
+	close(leader.release)
+	view := waitForView(t, mc, 5*time.Second)
+	if got := sortedServers(view.Servers); len(got) != 2 || got[0] != "10.0.0.1:8080" || got[1] != "10.0.0.2:8080" {
+		t.Fatalf("view names %v, want both volume servers", view.Servers)
+	}
+	if !view.From.Equals(addr) {
+		t.Fatalf("view from %q, want %q", view.From, addr)
+	}
+	if view.WholeSince.IsZero() || view.HeardAt.Before(view.WholeSince) || time.Since(view.HeardAt) > 5*time.Second {
+		t.Fatalf("view whole since %v, last heard %v", view.WholeSince, view.HeardAt)
+	}
+}
+
+func sortedServers(servers []pb.ServerAddress) []string {
+	var got []string
+	for _, server := range servers {
+		got = append(got, string(server))
+	}
+	sort.Strings(got)
+	return got
+}
+
+// A server the leader drops just before the view ends, as one that shuts down
+// drops every server while it closes their streams, still counts as in it.
+func TestMasterClientVolumeServerViewKeepsAServerJustRemoved(t *testing.T) {
+	leader := &viewMaster{release: make(chan struct{}), removeAfterPulse: true}
+	close(leader.release)
+	mc := newTestMasterClient(startFakeMasterServer(t, leader))
+	keepConnected(t, mc)
+
+	waitForView(t, mc, 5*time.Second)
+	for deadline := time.Now().Add(5 * time.Second); mc.HasVolumeServer("10.0.0.2:8080"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("test setup: the second server's ec shard was not removed")
+		}
+	}
+	if got := sortedServers(mc.VolumeServerView().Servers); len(got) != 2 || got[1] != "10.0.0.2:8080" {
+		t.Fatalf("view names %v, want the server just removed as well", got)
+	}
+}
+
+// Connecting to another leader starts the view over: until that leader pulses
+// the client holds no whole view, though it still answers from the previous
+// one.
+func TestMasterClientVolumeServerViewStartsOverWithTheNextLeader(t *testing.T) {
+	first := &viewMaster{release: make(chan struct{}), endAfterPulse: true}
+	close(first.release)
+	next := &viewMaster{release: make(chan struct{})}
+	firstAddr := withHttpPort(startFakeMasterServer(t, first), 1)
+	nextAddr := withHttpPort(startFakeMasterServer(t, next), 2)
+	mc := newTestMasterClient(firstAddr, nextAddr)
+	keepConnected(t, mc)
+
+	waitForMaster(t, mc, nextAddr, 10*time.Second, "the client did not move on to the next leader")
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if view := mc.VolumeServerView(); view.From != "" {
+			t.Fatalf("whole view %+v before the next leader pulsed", view)
+		}
+	}
+	close(next.release)
+	if view := waitForView(t, mc, 5*time.Second); !view.From.Equals(nextAddr) {
+		t.Fatalf("view from %q, want the next leader %q", view.From, nextAddr)
+	}
+}

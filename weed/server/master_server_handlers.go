@@ -54,9 +54,9 @@ func (ms *MasterServer) dirLookupHandler(w http.ResponseWriter, r *http.Request)
 	location := ms.findVolumeLocation(collection, vid)
 	httpStatus := http.StatusOK
 	if location.Error != "" || location.Locations == nil {
-		if location.NotFound && ms.Topo.IsLeader() && ms.Topo.IsWarmingUp() {
+		if location.NotFound && ms.Topo.IsLeader() && ms.Topo.InWarmupWindow() {
 			httpStatus = http.StatusServiceUnavailable
-			remaining := ms.Topo.RemainingWarmupDuration()
+			remaining := ms.Topo.RemainingWarmupWindow()
 			if remaining < time.Second {
 				remaining = time.Second
 			}
@@ -184,22 +184,18 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 		repickedAfterGrow bool
 	)
 
-	if !ms.Topo.DataCenterExists(option.DataCenter) {
-		writeJsonQuiet(w, r, http.StatusBadRequest, operation.AssignResult{
-			Error: fmt.Sprintf("data center %v not found in topology", option.DataCenter),
-		})
-		return
-	}
-	if !ms.Topo.RackExists(option.DataCenter, option.Rack) {
-		writeJsonQuiet(w, r, http.StatusBadRequest, operation.AssignResult{
-			Error: fmt.Sprintf("rack %v not found in topology", option.Rack),
-		})
-		return
-	}
-	if !ms.Topo.DataNodeExists(option.DataCenter, option.Rack, option.DataNode) {
-		writeJsonQuiet(w, r, http.StatusBadRequest, operation.AssignResult{
-			Error: fmt.Sprintf("data node %v not found in topology", option.DataNode),
-		})
+	if err := ms.checkPlacementExists(option); err != nil {
+		if remaining := ms.Topo.RemainingWarmupWindow(); remaining > 0 {
+			if remaining < time.Second {
+				remaining = time.Second
+			}
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(math.Ceil(remaining.Seconds()))))
+			writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{
+				Error: "master is warming up, topology is still loading",
+			})
+			return
+		}
+		writeJsonQuiet(w, r, http.StatusBadRequest, operation.AssignResult{Error: err.Error()})
 		return
 	}
 

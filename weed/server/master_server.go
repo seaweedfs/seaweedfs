@@ -308,6 +308,45 @@ func (ms *MasterServer) readyzHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// warmupViewMaxAge is how old the view of the volume servers a new leader
+// takes from its master client may be. In a failover the client heard from
+// the old leader within a pulse before it stopped, and the followers elect a
+// new one within two election timeouts (20s by default); an older view comes
+// from a stream that ended for another reason and may miss servers that
+// joined since.
+const warmupViewMaxAge = 30 * time.Second
+
+// expectWarmupReports ends this leader's warm-up early once the volume servers
+// that the previous leader told this master about have all reported again.
+// Otherwise, such as on a master that just started, the warm-up runs its full
+// window.
+func (ms *MasterServer) expectWarmupReports(term uint64) {
+	view := ms.MasterClient.VolumeServerView()
+	switch {
+	case len(view.Servers) == 0 || view.From == "":
+		glog.V(1).Infof("warm-up runs its window: no view of the volume servers")
+		return
+	case view.From.Equals(ms.option.Master):
+		// Its own topology, still being gathered.
+		glog.V(1).Infof("warm-up runs its window: the view is this master's own")
+		return
+	case view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
+		// The previous leader may still have been warming up itself, with
+		// servers yet to report to it.
+		glog.V(1).Infof("warm-up runs its window: %s was followed for only %v", view.From, view.HeardAt.Sub(view.WholeSince))
+		return
+	case time.Since(view.HeardAt) > warmupViewMaxAge:
+		glog.V(1).Infof("warm-up runs its window: %s was last heard %v ago", view.From, time.Since(view.HeardAt))
+		return
+	}
+	expected := make([]string, 0, len(view.Servers))
+	for _, server := range view.Servers {
+		expected = append(expected, string(server))
+	}
+	glog.V(0).Infof("warm-up ends once the %d volume servers %s told of have reported", len(expected), view.From)
+	ms.Topo.ExpectWarmupReports(term, expected)
+}
+
 func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 	var raftServerName string
 
@@ -322,6 +361,7 @@ func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 				ms.Topo.SetLastLeaderChangeTime(time.Now())
 				if pb.ServerAddress(ms.Topo.RaftServer.Leader()).Equals(pb.ServerAddress(ms.Topo.RaftServer.Name())) {
 					go ms.ensureTopologyId()
+					go ms.expectWarmupReports(ms.Topo.WarmupTerm())
 				}
 			}
 		})

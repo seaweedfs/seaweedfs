@@ -81,6 +81,18 @@ type Topology struct {
 	hadVolumesAtLeaderChange bool
 	lastLeaderChangeTimeLock sync.RWMutex
 
+	// warmupLock guards what the warm-up has heard since the last leader
+	// change: each volume server's reports, and the servers it waits for, nil
+	// until named, with how many of those have not reported both lists yet.
+	// warmupDone ends the warm-up once none is left; warmupTerm counts leader
+	// changes.
+	warmupLock     sync.Mutex
+	warmupReports  map[string]WarmupReport
+	warmupExpected map[string]struct{}
+	warmupPending  int
+	warmupTerm     uint64
+	warmupDone     atomic.Bool
+
 	// dataNodeIndex is an address -> *DataNode lookup so callers (e.g. the
 	// Ping admission gate) do not have to walk every dc/rack/node tier on
 	// every request. Keys use the canonical http form returned by
@@ -486,6 +498,13 @@ func (t *Topology) IsChildLocked() (bool, error) {
 // topology to wait for on a bootstrap.
 func (t *Topology) SetLastLeaderChangeTime(ts time.Time) {
 	t.dropOwnFileIdCeiling()
+	// Before the new time, so the new warm-up cannot read as done.
+	t.warmupLock.Lock()
+	t.warmupDone.Store(false)
+	t.warmupTerm++
+	t.warmupReports = make(map[string]WarmupReport)
+	t.warmupExpected, t.warmupPending = nil, 0
+	t.warmupLock.Unlock()
 	hadVolumes := t.GetMaxVolumeId() > 0
 	t.lastLeaderChangeTimeLock.Lock()
 	defer t.lastLeaderChangeTimeLock.Unlock()
@@ -516,6 +535,8 @@ func (t *Topology) GetLastLeaderChangeTime() time.Time {
 // IsWarmingUp returns true if the master recently became leader and may not yet
 // have a complete topology. After a leader change or restart, volume servers need
 // up to WarmupPulseMultiplier heartbeat intervals to reconnect and report their volumes.
+// It ends early once the volume servers named by ExpectWarmupReports have all
+// reported; InWarmupWindow still covers the whole window.
 // Returns false on a fresh cluster start — i.e. when no volumes existed at the
 // time of the leader change — since there is no prior topology state to wait for.
 // Checking the *live* MaxVolumeId here would make a bootstrapping cluster flip
@@ -523,6 +544,15 @@ func (t *Topology) GetLastLeaderChangeTime() time.Time {
 // 15-second window of spurious Unavailable errors on AssignVolume for workloads
 // that start writing immediately (see #8777).
 func (t *Topology) IsWarmingUp() bool {
+	return t.InWarmupWindow() && !t.warmupDone.Load()
+}
+
+// InWarmupWindow reports whether the leader change was less than a warm-up
+// window ago, whether or not the warm-up ended early: until then a volume or a
+// data center the topology does not know may still belong to a server that
+// was not waited for, one that holds nothing or that the previous leader had
+// not told about, and has not reported yet.
+func (t *Topology) InWarmupWindow() bool {
 	t.lastLeaderChangeTimeLock.RLock()
 	lastChange := t.lastLeaderChangeTime
 	hadVolumes := t.hadVolumesAtLeaderChange
@@ -531,6 +561,121 @@ func (t *Topology) IsWarmingUp() bool {
 		return false
 	}
 	return time.Since(lastChange) < t.WarmupDuration()
+}
+
+// RemainingWarmupWindow returns how much of the warm-up window is left, or 0
+// outside it.
+func (t *Topology) RemainingWarmupWindow() time.Duration {
+	if !t.InWarmupWindow() {
+		return 0
+	}
+	remaining := t.WarmupDuration() - time.Since(t.GetLastLeaderChangeTime())
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+// WarmupReport is what a volume server's heartbeat settles for the warm-up.
+type WarmupReport uint8
+
+const (
+	// WarmupVolumes: its full volume list was applied.
+	WarmupVolumes WarmupReport = 1 << iota
+	// WarmupEcShards: its full ec shard list was applied.
+	WarmupEcShards
+
+	warmupReportedBoth = WarmupVolumes | WarmupEcShards
+)
+
+// WarmupTerm returns the leader change the warm-up in progress belongs to,
+// for ExpectWarmupReports.
+func (t *Topology) WarmupTerm() uint64 {
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	return t.warmupTerm
+}
+
+// ExpectWarmupReports names the volume servers the warm-up of leader change
+// term waits for: the warm-up ends early once each of them has reported both
+// its full volume list and its full ec shard list, whether before or after
+// this call. It is ignored once another leader change has happened.
+func (t *Topology) ExpectWarmupReports(term uint64, servers []string) {
+	if len(servers) == 0 {
+		return
+	}
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	if term != t.warmupTerm || t.warmupReports == nil {
+		return
+	}
+	t.warmupExpected = make(map[string]struct{}, len(servers))
+	t.warmupPending = 0
+	for _, server := range servers {
+		key := pb.ServerAddress(server).ToHttpAddress()
+		if _, dup := t.warmupExpected[key]; dup {
+			continue
+		}
+		t.warmupExpected[key] = struct{}{}
+		if t.warmupReports[key] != warmupReportedBoth {
+			t.warmupPending++
+		}
+	}
+	t.settleWarmupLocked()
+}
+
+// NoteWarmupReport records what a heartbeat from server settled.
+func (t *Topology) NoteWarmupReport(server string, report WarmupReport) {
+	if !t.IsWarmingUp() {
+		return
+	}
+	key := pb.ServerAddress(server).ToHttpAddress()
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	if t.warmupReports == nil {
+		return
+	}
+	before := t.warmupReports[key]
+	after := before | report
+	t.warmupReports[key] = after
+	if t.warmupExpected == nil || before == warmupReportedBoth || after != warmupReportedBoth {
+		return
+	}
+	if _, expected := t.warmupExpected[key]; expected {
+		t.warmupPending--
+		t.settleWarmupLocked()
+	}
+}
+
+// ForgetWarmupReport drops what server reported once it is unregistered: its
+// volumes are gone from the topology again, so the warm-up waits for its next
+// report.
+func (t *Topology) ForgetWarmupReport(server string) {
+	if !t.IsWarmingUp() {
+		return
+	}
+	key := pb.ServerAddress(server).ToHttpAddress()
+	t.warmupLock.Lock()
+	defer t.warmupLock.Unlock()
+	if t.warmupReports == nil {
+		return
+	}
+	before := t.warmupReports[key]
+	delete(t.warmupReports, key)
+	if t.warmupExpected == nil || before != warmupReportedBoth {
+		return
+	}
+	if _, expected := t.warmupExpected[key]; expected {
+		t.warmupPending++
+	}
+}
+
+func (t *Topology) settleWarmupLocked() {
+	if t.warmupExpected == nil || t.warmupPending > 0 || t.warmupDone.Load() {
+		return
+	}
+	t.warmupDone.Store(true)
+	glog.V(0).Infof("warm-up done: the %d volume servers it waited for have reported", len(t.warmupExpected))
 }
 
 // WarmupDuration returns the configured warmup duration based on pulse interval.
@@ -543,11 +688,7 @@ func (t *Topology) RemainingWarmupDuration() time.Duration {
 	if !t.IsWarmingUp() {
 		return 0
 	}
-	remaining := t.WarmupDuration() - time.Since(t.GetLastLeaderChangeTime())
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
+	return t.RemainingWarmupWindow()
 }
 
 func (t *Topology) IsLeader() bool {

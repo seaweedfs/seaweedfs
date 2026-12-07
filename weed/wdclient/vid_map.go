@@ -556,6 +556,40 @@ func (vc *vidMap) clear() {
 	vc.serverRefCount = make(map[string]int)
 }
 
+// serversLearnedIn returns the volume servers the locations learned in
+// generation name, regular and ec alike, and the map's current generation;
+// no servers once generation is no longer the current one.
+func (vc *vidMap) serversLearnedIn(generation uint64) (servers []pb.ServerAddress, current uint64) {
+	vc.RLock()
+	defer vc.RUnlock()
+	if generation != vc.generation {
+		return nil, vc.generation
+	}
+	seen := make(map[string]struct{})
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		for _, entry := range vid2Locations {
+			if entry.generation != generation {
+				continue
+			}
+			for _, loc := range entry.locations {
+				key := locationServerKey(loc)
+				if _, found := seen[key]; found || key == "" {
+					continue
+				}
+				seen[key] = struct{}{}
+				servers = append(servers, pb.ServerAddress(key))
+			}
+		}
+	}
+	return servers, generation
+}
+
+func (vc *vidMap) currentGeneration() uint64 {
+	vc.RLock()
+	defer vc.RUnlock()
+	return vc.generation
+}
+
 // reset starts a new generation, as when the master changes and everything it
 // told us has to be relearned. Entries stay readable while they are relearned
 // and are dropped once they fall out of the retained window.

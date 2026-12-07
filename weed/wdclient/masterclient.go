@@ -211,6 +211,93 @@ type MasterClient struct {
 	// client connected uses them.
 	silentMaster      pb.ServerAddress
 	silentMasterUntil time.Time
+
+	// view is the whole view of the volume servers the vid map holds, from
+	// the leader's first pulse, which follows the volume locations a leader
+	// tells a client that connects, until the map resets for another leader.
+	viewLock sync.Mutex
+	view     volumeServerView
+}
+
+type volumeServerView struct {
+	master     pb.ServerAddress
+	generation uint64 // the vid map generation the view fills
+	wholeSince time.Time
+	heardAt    time.Time
+	// removedAt is when the leader last told of volumes leaving a server.
+	removedAt map[string]time.Time
+}
+
+// viewRemovalGrace is how shortly before the view ends a server may have had
+// volumes removed and still count as in it: a leader that shuts down drops
+// each server's volumes from its topology, and tells its clients, as it
+// closes the server's stream.
+const viewRemovalGrace = constants.MasterPulsePeriod
+
+// VolumeServerView is the whole view of the volume servers a master client
+// holds.
+type VolumeServerView struct {
+	// Servers hold volumes or ec shards in the view, or had some removed
+	// within viewRemovalGrace before HeardAt.
+	Servers []pb.ServerAddress
+	// From is the leader that told it, WholeSince when its first pulse
+	// arrived, and HeardAt when the client last heard from it.
+	From       pb.ServerAddress
+	WholeSince time.Time
+	HeardAt    time.Time
+}
+
+// VolumeServerView returns the whole view of the volume servers the vid map
+// holds, or nothing while it holds none.
+func (mc *MasterClient) VolumeServerView() VolumeServerView {
+	mc.viewLock.Lock()
+	view := mc.view
+	var removed []pb.ServerAddress
+	for server, at := range view.removedAt {
+		if view.heardAt.Sub(at) <= viewRemovalGrace {
+			removed = append(removed, pb.ServerAddress(server))
+		}
+	}
+	mc.viewLock.Unlock()
+	if view.heardAt.IsZero() {
+		return VolumeServerView{}
+	}
+	servers, current := mc.vidMapClient.serversLearnedIn(view.generation)
+	if current != view.generation {
+		return VolumeServerView{}
+	}
+	for _, server := range removed {
+		if !slices.ContainsFunc(servers, server.Equals) {
+			servers = append(servers, server)
+		}
+	}
+	return VolumeServerView{Servers: servers, From: view.master, WholeSince: view.wholeSince, HeardAt: view.heardAt}
+}
+
+// heardWholeView notes a message from master after its first pulse: the vid
+// map holds the whole view master told, as of now.
+func (mc *MasterClient) heardWholeView(master pb.ServerAddress) {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	now := time.Now()
+	if mc.view.heardAt.IsZero() || !mc.view.master.Equals(master) {
+		mc.view = volumeServerView{master: master, generation: mc.vidMapClient.currentGeneration(), wholeSince: now}
+	}
+	mc.view.heardAt = now
+}
+
+// noteRemoval notes that the leader of the whole view told of volumes leaving
+// server.
+func (mc *MasterClient) noteRemoval(server pb.ServerAddress) {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	if mc.view.heardAt.IsZero() {
+		return
+	}
+	if mc.view.removedAt == nil {
+		mc.view.removedAt = make(map[string]time.Time)
+	}
+	mc.view.removedAt[server.ToHttpAddress()] = time.Now()
 }
 
 // SetAnnounceCh sets a channel that must be closed before this client
@@ -322,6 +409,9 @@ func (mc *MasterClient) SetOnVidMapResetFn(fn func()) {
 // resetVidMap starts a new vid map generation and tells OnVidMapReset.
 func (mc *MasterClient) resetVidMap() {
 	mc.vidMapClient.resetVidMap()
+	mc.viewLock.Lock()
+	mc.view = volumeServerView{}
+	mc.viewLock.Unlock()
 	mc.OnVidMapResetLock.RLock()
 	fn := mc.OnVidMapReset
 	mc.OnVidMapResetLock.RUnlock()
@@ -511,6 +601,9 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			if err == nil && proto.Size(resp) == 0 {
 				pulsing = true
 			}
+			if err == nil && pulsing {
+				mc.heardWholeView(master)
+			}
 			return resp, err
 		}
 		recvFailed := func(err error) error {
@@ -671,6 +764,9 @@ func (mc *MasterClient) updateVidMap(resp *master_pb.KeepConnectedResponse) {
 		PublicUrl:  resp.VolumeLocation.PublicUrl,
 		DataCenter: resp.VolumeLocation.DataCenter,
 		GrpcPort:   int(resp.VolumeLocation.GrpcPort),
+	}
+	if len(resp.VolumeLocation.DeletedVids) > 0 || len(resp.VolumeLocation.DeletedEcVids) > 0 {
+		mc.noteRemoval(loc.ServerAddress())
 	}
 	stillOnServer := addedVids(resp.VolumeLocation.NewVids, resp.VolumeLocation.DeletedVids)
 	// RemoteVids repeats ids NewVids already carries, so the tier is settled

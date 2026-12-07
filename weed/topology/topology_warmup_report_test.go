@@ -1,0 +1,114 @@
+package topology
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/sequence"
+)
+
+// newWarmingUpTopology is a leader that knew volumes at its leader change.
+func newWarmingUpTopology(t *testing.T) *Topology {
+	t.Helper()
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 1<<20, 5, false)
+	topo.UpAdjustMaxVolumeId(7)
+	topo.SetLastLeaderChangeTime(time.Now())
+	require.True(t, topo.IsWarmingUp(), "precondition: the leader is warming up")
+	return topo
+}
+
+// The warm-up ends as soon as every volume server it waits for has reported
+// both its full volume list and its full ec shard list, in whichever form of
+// address.
+func TestWarmupEndsOnceTheExpectedServersReported(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080", "10.0.0.2:8080.18080"})
+
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport("10.0.0.2:8080", WarmupVolumes)
+	require.True(t, topo.IsWarmingUp(), "the warm-up ended before a server's ec shard list was applied")
+	require.Positive(t, topo.RemainingWarmupDuration())
+
+	topo.NoteWarmupReport("10.0.0.2:8080", WarmupEcShards)
+	require.False(t, topo.IsWarmingUp(), "the warm-up went on after every server it waits for reported")
+	require.Zero(t, topo.RemainingWarmupDuration())
+}
+
+// Reports applied before the servers to wait for are named count as well.
+func TestWarmupCountsReportsFromBeforeTheServersWereNamed(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	require.True(t, topo.IsWarmingUp(), "the warm-up ended with nothing named to wait for")
+
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
+	require.False(t, topo.IsWarmingUp())
+}
+
+// A server that has not reported keeps the warm-up going, whatever other
+// servers report.
+func TestWarmupWaitsForEveryExpectedServer(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080", "10.0.0.2:8080"})
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport("10.0.0.3:8080", WarmupVolumes|WarmupEcShards)
+	require.True(t, topo.IsWarmingUp())
+}
+
+// What was reported before a leader change does not count for the next one.
+func TestWarmupForgetsReportsFromBeforeTheLeaderChange(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.SetLastLeaderChangeTime(time.Now())
+
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
+	require.True(t, topo.IsWarmingUp(), "a report from before the leader change counted")
+}
+
+// The servers named for an earlier leader change, by a lookup that finished
+// late, are not what a later warm-up waits for.
+func TestWarmupIgnoresServersNamedForAnEarlierLeaderChange(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	earlier := topo.WarmupTerm()
+	topo.SetLastLeaderChangeTime(time.Now())
+
+	topo.ExpectWarmupReports(earlier, []string{"10.0.0.1:8080"})
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	require.True(t, topo.IsWarmingUp(), "servers named for an earlier leader change ended the warm-up")
+}
+
+// With nothing named to wait for, the warm-up runs its window.
+func TestWarmupWithoutExpectedServersRunsItsWindow(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.ExpectWarmupReports(topo.WarmupTerm(), nil)
+	require.True(t, topo.IsWarmingUp())
+}
+
+// A server that is unregistered after it reported counts as not reported
+// again: its volumes left the topology with it.
+func TestWarmupForgetsTheReportOfAServerThatLeft(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080", "10.0.0.2:8080"})
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.ForgetWarmupReport("10.0.0.1:8080")
+	topo.NoteWarmupReport("10.0.0.2:8080", WarmupVolumes|WarmupEcShards)
+	require.True(t, topo.IsWarmingUp(), "a server that left still counted as reported")
+
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	require.False(t, topo.IsWarmingUp(), "the server that came back and reported again did not count")
+}
+
+// An early end leaves the warm-up window itself in place, for the answers that
+// servers the warm-up did not wait for could still change.
+func TestWarmupEndedEarlyStaysInItsWindow(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
+	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+
+	require.False(t, topo.IsWarmingUp())
+	require.Zero(t, topo.RemainingWarmupDuration())
+	require.True(t, topo.InWarmupWindow())
+	require.Positive(t, topo.RemainingWarmupWindow())
+}
