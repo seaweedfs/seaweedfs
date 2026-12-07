@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -203,6 +204,13 @@ type MasterClient struct {
 
 	lancePort  uint32
 	s3Endpoint string
+
+	// silentMaster is the master this client last left because it stopped
+	// answering, and silentMasterUntil until when tryAllMasters leaves it out
+	// while there are other masters to try. Only the goroutine that keeps the
+	// client connected uses them.
+	silentMaster      pb.ServerAddress
+	silentMasterUntil time.Time
 }
 
 // SetAnnounceCh sets a channel that must be closed before this client
@@ -333,6 +341,21 @@ var masterSilenceTimeout = 3 * constants.MasterPulsePeriod
 // masterSilenceTimeout.
 var errMasterSilent = errors.New("master went silent")
 
+// silentMasterSkip is how long tryAllMasters leaves out a master the client
+// left because it stopped answering: one master silence period. Until they
+// elect a new leader the followers still name the stopped one, and their
+// election timeout (10s by default) started when they last heard from it,
+// before this client noticed.
+var silentMasterSkip = 3 * constants.MasterPulsePeriod
+
+// skipsSilentMaster reports whether tryAllMasters leaves out the master the
+// client last left because it stopped answering: until silentMasterSkip is
+// over, and while masters holds others to try.
+func (mc *MasterClient) skipsSilentMaster(masters []pb.ServerAddress) bool {
+	return mc.silentMaster != "" && time.Now().Before(mc.silentMasterUntil) &&
+		slices.ContainsFunc(masters, func(m pb.ServerAddress) bool { return !m.Equals(mc.silentMaster) })
+}
+
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 	var nextHintedLeader, redirectedFrom pb.ServerAddress
 	// A canceled client keeps an address for unary queries (see below), so
@@ -355,6 +378,11 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 	}
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
+	if mc.skipsSilentMaster(masterAddrs) {
+		// Dialing it again would only wait out another timeout, and a
+		// follower that has not seen the election yet would lead back to it.
+		markFailed(mc.silentMaster)
+	}
 	for _, master := range masterAddrs {
 		if failed(master) {
 			continue
@@ -488,6 +516,10 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			case errors.Is(context.Cause(ctx), errMasterSilent):
 				glog.V(0).Infof("%s.%s masterClient heard nothing from %s for %v, reconnecting", mc.FilerGroup, mc.clientType, master, silenceTimeout)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
+				mc.silentMaster, mc.silentMasterUntil = master, time.Now().Add(silentMasterSkip)
+				if mc.skipsSilentMaster(mc.masterInstances()) {
+					glog.V(0).Infof("%s.%s masterClient tries the other masters before %s again for %v", mc.FilerGroup, mc.clientType, master, silentMasterSkip)
+				}
 			case isCanceledErr(err) || ctx.Err() != nil:
 				glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
 			default:

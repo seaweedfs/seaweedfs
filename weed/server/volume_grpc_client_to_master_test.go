@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -606,12 +607,14 @@ func TestHeartbeatOnceKeepsPulseBackoffOnceLossIsOld(t *testing.T) {
 // mute leaves even the first heartbeat unanswered.
 type pulsingHeartbeatMaster struct {
 	master_pb.UnimplementedSeaweedServer
-	period time.Duration
-	pulses int
-	mute   bool
+	period  time.Duration
+	pulses  int
+	mute    bool
+	streams atomic.Int32
 }
 
 func (m *pulsingHeartbeatMaster) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
+	m.streams.Add(1)
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
@@ -715,5 +718,99 @@ func TestHeartbeatLeavesAMasterThatNeverAnswers(t *testing.T) {
 	r := waitForHeartbeatEnd(t, run, 5*time.Second)
 	if !errors.Is(r.err, errMasterSilent) {
 		t.Fatalf("the stream ended with %v, want a silent master", r.err)
+	}
+}
+
+// namingFollower is a follower that names leader, on the heartbeat stream and
+// to configuration lookups alike.
+type namingFollower struct {
+	master_pb.UnimplementedSeaweedServer
+	leader atomic.Value // pb.ServerAddress
+}
+
+func (f *namingFollower) name(leader pb.ServerAddress) { f.leader.Store(leader) }
+
+func (f *namingFollower) named() string {
+	leader, _ := f.leader.Load().(pb.ServerAddress)
+	return string(leader)
+}
+
+func (f *namingFollower) GetMasterConfiguration(context.Context, *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+	return &master_pb.GetMasterConfigurationResponse{Leader: f.named()}, nil
+}
+
+func (f *namingFollower) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
+	for {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		if err := stream.Send(&master_pb.HeartbeatResponse{Leader: f.named()}); err != nil {
+			return err
+		}
+	}
+}
+
+// A follower that has not seen the election yet still names the master this
+// server just left because it stopped answering, and dialing that master
+// again would only wait out another timeout. Until the skip is over the server
+// asks the other masters instead, and goes to the leader they name.
+func TestHeartbeatAsksAroundAMasterThatJustWentSilent(t *testing.T) {
+	saved := silentMasterSkip
+	silentMasterSkip = 3 * time.Second
+	defer func() { silentMasterSkip = saved }()
+
+	silent := &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: 2}
+	silentAddr := startFakeMasterServerForLeaderLookup(t, silent)
+	successor := startFakeMasterServerForLeaderLookup(t, &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: -1})
+	follower := &namingFollower{}
+	follower.name(silentAddr)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, startFakeMasterServerForLeaderLookup(t, follower)}
+	vs.pulsePeriod = 200 * time.Millisecond
+
+	for range 2 {
+		if named, _ := vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0); named != "" {
+			t.Fatalf("named %q while the follower still names the silent master, want none", named)
+		}
+	}
+	if n := silent.streams.Load(); n != 1 {
+		t.Fatalf("the master that went silent was dialed %d times while a follower still named it, want once", n)
+	}
+
+	follower.name(successor)
+	if named, _ := vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0); !named.Equals(successor) {
+		t.Fatalf("named %q once the follower named the successor, want %q", named, successor)
+	}
+	if n := silent.streams.Load(); n != 1 {
+		t.Fatalf("the master that went silent was dialed %d times, want once", n)
+	}
+	if got := vs.getCurrentMaster(); !got.Equals(successor) {
+		t.Fatalf("currentMaster = %q, want the successor %q", got, successor)
+	}
+
+	time.Sleep(time.Until(vs.silentMasterUntil))
+	vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0)
+	if n := silent.streams.Load(); n != 2 {
+		t.Fatalf("the master that went silent was dialed %d times once the skip was over, want twice", n)
+	}
+}
+
+// With no other master to ask, a master that went silent is dialed again.
+func TestHeartbeatRedialsAnOnlyMasterThatWentSilent(t *testing.T) {
+	saved := silentMasterSkip
+	silentMasterSkip = time.Hour
+	defer func() { silentMasterSkip = saved }()
+
+	silent := &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: 2}
+	silentAddr := startFakeMasterServerForLeaderLookup(t, silent)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr}
+	vs.pulsePeriod = 200 * time.Millisecond
+
+	for range 2 {
+		vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0)
+	}
+	if n := silent.streams.Load(); n != 2 {
+		t.Fatalf("the only master was dialed %d times after it went silent, want again", n)
 	}
 }

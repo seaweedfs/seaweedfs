@@ -266,3 +266,94 @@ func TestTryAllMastersDoesNotFollowAStaleHintBackToAFailedMaster(t *testing.T) {
 		t.Fatalf("the leader that failed was dialled %d times in one cycle, want once", n)
 	}
 }
+
+// setSilentMasterSkip shrinks how long a master that went silent is left out,
+// for one test. Tests that call it must not run in parallel.
+func setSilentMasterSkip(t *testing.T, d time.Duration) {
+	orig := silentMasterSkip
+	silentMasterSkip = d
+	t.Cleanup(func() { silentMasterSkip = orig })
+}
+
+// electingFollower answers each registration as a follower naming leader until
+// elected is set, and from then on as the leader, pulsing every period.
+type electingFollower struct {
+	master_pb.UnimplementedSeaweedServer
+	period  time.Duration
+	leader  pb.ServerAddress
+	elected atomic.Bool
+	streams atomic.Int32
+}
+
+func (m *electingFollower) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	m.streams.Add(1)
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if !m.elected.Load() {
+		return stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{Leader: string(m.leader)}})
+	}
+	if err := stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{}}); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-time.After(m.period):
+		case <-stream.Context().Done():
+			return nil
+		}
+		if err := stream.Send(&master_pb.KeepConnectedResponse{}); err != nil {
+			return err
+		}
+	}
+}
+
+func waitForStreams(t *testing.T, streams *atomic.Int32, want int32, within time.Duration, why string) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for streams.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %d streams after %v, want %d", why, streams.Load(), within, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A follower that has not seen the election yet still names the master the
+// client just left because it stopped answering, and dialing that master
+// again would only wait out another timeout: the client leaves it out of
+// later cycles until the skip is over, and goes to the follower once it is
+// elected.
+func TestTryAllMastersLeavesOutAMasterThatJustWentSilent(t *testing.T) {
+	setMasterSilenceTimeout(t, testSilence)
+	setSilentMasterSkip(t, 8*time.Second)
+	stopped := &pulsingMaster{period: testPulse, pulses: 3}
+	stoppedAddr := withHttpPort(startFakeMasterServer(t, stopped), 1)
+	follower := &electingFollower{period: testPulse, leader: stoppedAddr}
+	followerAddr := withHttpPort(startFakeMasterServer(t, follower), 2)
+	mc := newTestMasterClient(stoppedAddr, followerAddr)
+	keepConnected(t, mc)
+
+	waitForMaster(t, mc, stoppedAddr, 5*time.Second, "the first master in the list leads")
+	waitForStreams(t, &follower.streams, 3, 10*time.Second, "the client did not keep asking the follower")
+	if n := stopped.streams.Load(); n != 1 {
+		t.Fatalf("the master that went silent was dialed %d times while the follower still named it, want once", n)
+	}
+
+	follower.elected.Store(true)
+	waitForMaster(t, mc, followerAddr, 5*time.Second, "the client did not go to the elected follower")
+	if n := stopped.streams.Load(); n != 1 {
+		t.Fatalf("the master that went silent was dialed %d times, want once", n)
+	}
+}
+
+// With no other master to try, a master that went silent is dialed again.
+func TestTryAllMastersRedialsAnOnlyMasterThatWentSilent(t *testing.T) {
+	setMasterSilenceTimeout(t, testSilence)
+	setSilentMasterSkip(t, time.Hour)
+	only := &pulsingMaster{period: testPulse, pulses: 3}
+	mc := newTestMasterClient(startFakeMasterServer(t, only))
+	keepConnected(t, mc)
+
+	waitForStreams(t, &only.streams, 2, 10*time.Second, "the only master was not dialed again after it went silent")
+}

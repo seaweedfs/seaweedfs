@@ -18,6 +18,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -80,6 +81,49 @@ func (vs *VolumeServer) refreshLeaderFromPeers(lost pb.ServerAddress, timeout ti
 	}
 	vs.setCurrentMaster(leader)
 	return leader
+}
+
+// silentMasterSkip is how long the heartbeat loop asks the other masters for
+// the leader instead of dialing a master it left because it stopped
+// answering: one master silence period. Until they elect a new leader the
+// followers still name the stopped one, and their election timeout (10s by
+// default) started when they last heard from it, before this server noticed.
+var silentMasterSkip = 3 * constants.MasterPulsePeriod
+
+// skipsSilentMaster reports whether target is the master a heartbeat stream
+// just left because it stopped answering, with other masters to ask.
+func (vs *VolumeServer) skipsSilentMaster(target pb.ServerAddress) bool {
+	return vs.silentMaster != "" && target.Equals(vs.silentMaster) &&
+		time.Now().Before(vs.silentMasterUntil) &&
+		len(mastersOtherThan(vs.SeedMasterNodes, target)) > 0
+}
+
+// askAboutSilentMaster stands in for a heartbeat to the master a stream just
+// left because it stopped answering: dialing it again would only wait out
+// another timeout. It asks the other masters who leads and returns that
+// master, for the loop to dial next, when it is another one; while they
+// still name the silent one, or none, it gives them a second.
+func (vs *VolumeServer) askAboutSilentMaster(silent pb.ServerAddress) pb.ServerAddress {
+	ctx, cancel := context.WithTimeout(context.Background(), vs.pulsePeriod)
+	defer cancel()
+	leader, err := vs.lookupRaftLeaderMasterAmong(ctx, mastersOtherThan(vs.SeedMasterNodes, silent))
+	if err == nil && !leader.Equals(silent) {
+		vs.setCurrentMaster(leader)
+		return leader
+	}
+	time.Sleep(time.Second)
+	return ""
+}
+
+// mastersOtherThan returns masters without the entries equal to excluded.
+func mastersOtherThan(masters []pb.ServerAddress, excluded pb.ServerAddress) []pb.ServerAddress {
+	var others []pb.ServerAddress
+	for _, m := range masters {
+		if !m.Equals(excluded) {
+			others = append(others, m)
+		}
+	}
+	return others
 }
 
 // mastersAskingLast returns masters with every entry equal to last moved to
@@ -210,6 +254,9 @@ func (vs *VolumeServer) heartbeat() {
 // the stream or the peer refresh named — "" when neither did — with the
 // running duplicate-UUID retry count.
 func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption grpc.DialOption, duplicateRetryCount int) (named pb.ServerAddress, retryCount int) {
+	if vs.skipsSilentMaster(target) {
+		return vs.askAboutSilentMaster(target), duplicateRetryCount
+	}
 	newLeader, err := vs.doHeartbeatWithRetry(target, grpcDialOption, vs.pulsePeriod, duplicateRetryCount)
 	if err == nil {
 		// Successful connection, reset retry count
@@ -217,6 +264,13 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 	}
 
 	glog.V(0).Infof("heartbeat to %s error: %v", target, err)
+	if errors.Is(err, errMasterSilent) {
+		// Followers that have not seen the election yet still name it.
+		vs.silentMaster, vs.silentMasterUntil = target, time.Now().Add(silentMasterSkip)
+		if vs.skipsSilentMaster(target) {
+			glog.V(0).Infof("heartbeat asks the other masters for the leader instead of %s for %v", target, silentMasterSkip)
+		}
+	}
 
 	var leader pb.ServerAddress
 	retryCount = duplicateRetryCount
