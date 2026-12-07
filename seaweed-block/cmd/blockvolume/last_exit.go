@@ -1,0 +1,148 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// exitDiagnosticBudget is shared by the record and final line, starting at
+// the decision. Diagnostics never extend shutdown or change its selected code.
+const exitDiagnosticBudget = time.Second
+
+// A reason belongs to exactly one status class. released distinguishes the
+// successful ACK closeout from a permanent revoked refusal.
+var holderExitReasons = map[string]int{
+	"completed": 0, "signal": 0, "released": 0,
+	"invalid_arguments": 2, "invalid_logging": 2,
+	"profile_start_failed": 1, "master_tls_failed": 1, "host_open_failed": 1,
+	"status_start_failed": 1, "provider_open_failed": 1, "replica_floor_failed": 1,
+	"storage_open_failed": 1, "replication_store_missing": 1,
+	"replication_profile_failed": 1, "peer_hook_failed": 1,
+	"probe_config_failed": 1, "probe_start_failed": 1, "replica_listener_failed": 1,
+	"frontend_geometry_failed": 1, "iscsi_start_failed": 1,
+	"rdma_preflight_failed": 1, "nvme_start_failed": 1, "ublk_start_failed": 1,
+	"host_close_failed": 1, "process_failed": 1,
+	"master_too_old": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
+	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75,
+	"volume_record_unavailable": 75, "remote_full": 75,
+	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
+	"head_fenced": 78, "layout_identity_mismatch": 78, "head_newer_version": 78,
+	"moved": 78, "deleted": 78, "geometry_refused": 78,
+	"revoked": 79, "durability_unknown": 74,
+}
+
+type holderExitFacts struct {
+	VolumeID       string `json:"volume_id,omitempty"`
+	ReplicaID      string `json:"replica_id,omitempty"`
+	ServerID       string `json:"server_id,omitempty"`
+	LayoutID       string `json:"layout_id,omitempty"`
+	PID            int    `json:"pid"`
+	WorkspaceLease bool   `json:"workspace_lease"`
+	Generation     uint64 `json:"generation,omitempty"`
+	Superseded     bool   `json:"superseded,omitempty"`
+}
+
+type holderExitRecord struct {
+	Version   int             `json:"version"`
+	Code      int             `json:"code"`
+	Reason    string          `json:"reason"`
+	Detail    string          `json:"detail"`
+	Facts     holderExitFacts `json:"facts"`
+	DecidedAt time.Time       `json:"decided_at"`
+}
+
+func lastExitPath(f flags) string {
+	if f.durableRoot == "" {
+		return "" // nonpersistent holders have only the parseable final line
+	}
+	return filepath.Join(f.durableRoot, "last-exit.json")
+}
+
+// This diagnostic file is never read by startup, and is deliberately not
+// synced. Absence after a crash means no record, not an inferred exit reason.
+func writeLastExit(path string, data []byte, deadline time.Time) error {
+	if path == "" {
+		return nil
+	}
+	temp, err := os.CreateTemp(filepath.Dir(path), ".last-exit-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	if _, err = temp.Write(data); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err = temp.Close(); err != nil {
+		return err
+	}
+	if !time.Now().Before(deadline) {
+		return fmt.Errorf("last-exit diagnostic deadline")
+	}
+	return os.Rename(temp.Name(), path)
+}
+
+// Both I/O workers are independent of the owner and of each other. Even an
+// uninterruptible filesystem call or a full stderr pipe cannot hold the exit.
+func beginExitDiagnostics(f flags, out workspaceExit, stderr io.Writer) <-chan struct{} {
+	done := make(chan struct{})
+	decided := time.Now()
+	deadline := decided.Add(exitDiagnosticBudget)
+	reason := out.reason
+	if out.code == 0 && reason == "revoked" {
+		reason = "released"
+	}
+	facts := out.facts
+	facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
+	facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
+	facts.PID, facts.WorkspaceLease = os.Getpid(), f.workspaceLease
+	record := holderExitRecord{Version: 1, Code: out.code, Reason: reason, Detail: out.detail, Facts: facts, DecidedAt: decided}
+	data, _ := json.Marshal(record)
+	data = append(data, '\n')
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		written := make(chan error, 1)
+		logged := make(chan struct{}, 1)
+		go func() { written <- writeLastExit(lastExitPath(f), data, deadline) }()
+		go func() {
+			// Keep the existing status/reason prefix for journal consumers;
+			// record= carries exactly the same JSON as last-exit.json.
+			fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
+			logged <- struct{}{}
+		}()
+		for written != nil || logged != nil {
+			select {
+			case err := <-written:
+				written = nil
+				if err != nil {
+					// This writer may block too, so it never joins the owner.
+					go fmt.Fprintf(stderr, "blockvolume: last-exit record unavailable: %v\n", err)
+				}
+			case <-logged:
+				logged = nil
+			case <-timer.C:
+				go fmt.Fprintln(stderr, "blockvolume: exit diagnostic deadline; record or final line unavailable")
+				return
+			}
+		}
+	}()
+	return done
+}
+
+func exitWithDiagnostics(f flags, out workspaceExit) {
+	<-beginExitDiagnostics(f, out, os.Stderr)
+	os.Exit(out.code)
+}
+
+func geometryExitReason(code int) string {
+	if code == exitWorkspaceRetry {
+		return "volume_record_unavailable"
+	}
+	return "geometry_refused"
+}

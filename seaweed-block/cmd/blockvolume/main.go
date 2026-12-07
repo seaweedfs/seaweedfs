@@ -288,13 +288,13 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { printVisibleUsage(fs) }
 	if err := fs.Parse(args); err != nil {
-		return flags{}, err
+		return f, err
 	}
 	if err := f.walHold.Validate(); err != nil {
-		return flags{}, err
+		return f, err
 	}
 	if err := logging.ValidateLevel(f.logLevel); err != nil {
-		return flags{}, err
+		return f, err
 	}
 	memoryFlagSet := false
 	fs.Visit(func(fl *flag.Flag) {
@@ -316,80 +316,80 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 		}
 	}
 	if f.memoryLimitMiB < 0 || f.memoryLimitMiB > math.MaxInt64>>20 {
-		return flags{}, fmt.Errorf("--memory-limit-mib out of range")
+		return f, fmt.Errorf("--memory-limit-mib out of range")
 	}
 	if f.cpuProfileDir != "" { // before anything starts: run() has no side effect yet
 		if !cpuProfileSupported {
-			return flags{}, fmt.Errorf("--cpu-profile-dir needs SIGUSR1 (unix only)")
+			return f, fmt.Errorf("--cpu-profile-dir needs SIGUSR1 (unix only)")
 		}
 		if err := checkCPUProfileDir(f.cpuProfileDir); err != nil {
-			return flags{}, err
+			return f, err
 		}
 	}
 	if f.version {
 		return f, nil
 	}
 	if err := checkMasterTLS(f); err != nil {
-		return flags{}, err
+		return f, err
 	}
 	if f.volumeLockDirTestOnly != "" && os.Getenv("INVOCATION_ID") != "" {
-		return flags{}, fmt.Errorf("--%s is for tests and trial runs and refused under systemd (INVOCATION_ID is set): the one-process-per-host guarantee needs %s", volumeLockDirTestOnlyFlag, durable.HostVolumeLockDir)
+		return f, fmt.Errorf("--%s is for tests and trial runs and refused under systemd (INVOCATION_ID is set): the one-process-per-host guarantee needs %s", volumeLockDirTestOnlyFlag, durable.HostVolumeLockDir)
 	}
 	if f.recoveryMode != "legacy" && f.recoveryMode != "dual-lane" {
-		return flags{}, fmt.Errorf("--recovery-mode=%q invalid; want \"legacy\" or \"dual-lane\"", f.recoveryMode)
+		return f, fmt.Errorf("--recovery-mode=%q invalid; want \"legacy\" or \"dual-lane\"", f.recoveryMode)
 	}
 	if _, _, err := parseReplicationAckProfile(f.replicationAck); err != nil {
-		return flags{}, err
+		return f, err
 	}
 	if err := durable.RemovedEngineName(f.durableImpl); err != nil {
-		return flags{}, fmt.Errorf("--durable-impl: %w", err)
+		return f, fmt.Errorf("--durable-impl: %w", err)
 	}
 	switch f.durableImpl {
 	case "", "walstore", "walstore-chunk":
 	default:
-		return flags{}, fmt.Errorf("--durable-impl=%q invalid; want empty (auto), walstore, or walstore-chunk", f.durableImpl)
+		return f, fmt.Errorf("--durable-impl=%q invalid; want empty (auto), walstore, or walstore-chunk", f.durableImpl)
 	}
 	if f.workspaceLease && (f.durableRoot == "" || f.durableImpl != "walstore-chunk") {
-		return flags{}, fmt.Errorf("--workspace-lease requires --durable-root and --durable-impl=walstore-chunk")
+		return f, fmt.Errorf("--workspace-lease requires --durable-root and --durable-impl=walstore-chunk")
 	}
 	if err := validateChunkFlags(f); err != nil {
-		return flags{}, err
+		return f, err
 	}
 	if f.durableImpl == "walstore-chunk" && !f.workspaceLease {
-		return flags{}, fmt.Errorf("--workspace-lease is required for walstore-chunk: without a master lease two writers can acknowledge I/O and an old holder can lose acknowledged writes after a forced move; restart with --workspace-lease")
+		return f, fmt.Errorf("--workspace-lease is required for walstore-chunk: without a master lease two writers can acknowledge I/O and an old holder can lose acknowledged writes after a forced move; restart with --workspace-lease")
 	}
 	if f.durableWALMultiBlockRecords {
 		if f.durableRoot == "" {
-			return flags{}, fmt.Errorf("--durable-wal-multiblock-records requires --durable-root")
+			return f, fmt.Errorf("--durable-wal-multiblock-records requires --durable-root")
 		}
 		if f.durableImpl != "walstore" {
-			return flags{}, fmt.Errorf("--durable-wal-multiblock-records requires --durable-impl=walstore")
+			return f, fmt.Errorf("--durable-wal-multiblock-records requires --durable-impl=walstore")
 		}
 	}
 	if f.durableWALRecoveryTestDisableFlusher {
 		if f.durableRoot == "" {
-			return flags{}, fmt.Errorf("--durable-wal-recovery-test-disable-flusher requires --durable-root")
+			return f, fmt.Errorf("--durable-wal-recovery-test-disable-flusher requires --durable-root")
 		}
 		if f.durableImpl != "walstore" {
-			return flags{}, fmt.Errorf("--durable-wal-recovery-test-disable-flusher requires --durable-impl=walstore")
+			return f, fmt.Errorf("--durable-wal-recovery-test-disable-flusher requires --durable-impl=walstore")
 		}
 	}
 	if f.layoutID != "" {
 		id, err := layout.ParseVolumeID(f.layoutID)
 		if err != nil {
-			return flags{}, fmt.Errorf("--layout-id: %w", err)
+			return f, fmt.Errorf("--layout-id: %w", err)
 		}
 		if f.durableRoot == "" {
-			return flags{}, fmt.Errorf("--layout-id requires --durable-root")
+			return f, fmt.Errorf("--layout-id requires --durable-root")
 		}
 		if err := (layout.Volume{ID: id, Name: f.volumeID, Format: layout.VolumeFormat}).CheckIdentity(); err != nil {
-			return flags{}, err
+			return f, err
 		}
 		f.durableRoot = filepath.Join(f.durableRoot, layout.VolumeDir(f.volumeID, id))
 	}
 	if f.durableRoot != "" {
 		if _, _, err := durableCreateGeometry(f); err != nil {
-			return flags{}, err
+			return f, err
 		}
 	}
 	if f.iscsiCHAPUser == "" {
@@ -409,14 +409,14 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 		}
 	}
 	if len(missing) > 0 {
-		return flags{}, fmt.Errorf("required: %v", missing)
+		return f, fmt.Errorf("required: %v", missing)
 	}
 	if f.iscsiListen != "" {
 		if f.iscsiIQN == "" {
-			return flags{}, fmt.Errorf("--iscsi-iqn is required when --iscsi-listen is set")
+			return f, fmt.Errorf("--iscsi-iqn is required when --iscsi-listen is set")
 		}
 		if err := enforceISCSIBindPolicy(f); err != nil {
-			return flags{}, err
+			return f, err
 		}
 		// iSCSI needs a Healthy adapter projection to open a
 		// memback backend. Auto-enable the T1 readiness bridge
@@ -429,33 +429,33 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 		}
 		f.enableT1Readiness = true
 		if (f.iscsiCHAPUser == "") != (f.iscsiCHAPSecret == "") {
-			return flags{}, fmt.Errorf("--iscsi-chap-username and --iscsi-chap-secret must be set together")
+			return f, fmt.Errorf("--iscsi-chap-username and --iscsi-chap-secret must be set together")
 		}
 	} else if f.iscsiPortalAddr != "" {
-		return flags{}, fmt.Errorf("--iscsi-portal-addr requires --iscsi-listen")
+		return f, fmt.Errorf("--iscsi-portal-addr requires --iscsi-listen")
 	} else if f.iscsiDataOutTTL != 0 {
-		return flags{}, fmt.Errorf("--iscsi-dataout-timeout requires --iscsi-listen")
+		return f, fmt.Errorf("--iscsi-dataout-timeout requires --iscsi-listen")
 	} else if f.iscsiCHAPUser != "" || f.iscsiCHAPSecret != "" {
-		return flags{}, fmt.Errorf("--iscsi-chap-username/--iscsi-chap-secret require --iscsi-listen")
+		return f, fmt.Errorf("--iscsi-chap-username/--iscsi-chap-secret require --iscsi-listen")
 	}
 	if f.nvmeListen != "" {
 		if f.nvmeTransport != "tcp" && f.nvmeTransport != "rdma" {
-			return flags{}, fmt.Errorf("--nvme-transport=%q unsupported; use \"tcp\" or \"rdma\"", f.nvmeTransport)
+			return f, fmt.Errorf("--nvme-transport=%q unsupported; use \"tcp\" or \"rdma\"", f.nvmeTransport)
 		}
 		if f.nvmeSubsysNQN == "" {
-			return flags{}, fmt.Errorf("--nvme-subsysnqn is required when --nvme-listen is set")
+			return f, fmt.Errorf("--nvme-subsysnqn is required when --nvme-listen is set")
 		}
 		if err := enforceNVMeBindPolicy(f); err != nil {
-			return flags{}, err
+			return f, err
 		}
 		if f.nvmeMaxH2C > uint(^uint32(0)) {
-			return flags{}, fmt.Errorf("--nvme-max-h2c-data-length=%d exceeds uint32", f.nvmeMaxH2C)
+			return f, fmt.Errorf("--nvme-max-h2c-data-length=%d exceeds uint32", f.nvmeMaxH2C)
 		}
 		if f.nvmeTransport == "rdma" && f.nvmeMaxH2C != 0 {
-			return flags{}, fmt.Errorf("--nvme-max-h2c-data-length applies only to --nvme-transport=tcp")
+			return f, fmt.Errorf("--nvme-max-h2c-data-length applies only to --nvme-transport=tcp")
 		}
 		if err := nvme.ValidateMaxH2CDataLength(uint32(f.nvmeMaxH2C)); err != nil {
-			return flags{}, fmt.Errorf("--nvme-max-h2c-data-length=%d invalid: %w", f.nvmeMaxH2C, err)
+			return f, fmt.Errorf("--nvme-max-h2c-data-length=%d invalid: %w", f.nvmeMaxH2C, err)
 		}
 		// Symmetric with iSCSI auto-enable per QA checkpoint-7
 		// note: keep the two protocols' safe-default behavior
@@ -466,14 +466,14 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 		}
 		f.enableT1Readiness = true
 	} else if f.nvmeMaxH2C != 0 {
-		return flags{}, fmt.Errorf("--nvme-max-h2c-data-length requires --nvme-listen")
+		return f, fmt.Errorf("--nvme-max-h2c-data-length requires --nvme-listen")
 	}
 	if f.ublkDevice >= 0 {
 		if f.ublkQueues < 0 || f.ublkQueues > 64 {
-			return flags{}, fmt.Errorf("--ublk-queues=%d, want 0..64", f.ublkQueues)
+			return f, fmt.Errorf("--ublk-queues=%d, want 0..64", f.ublkQueues)
 		}
 		if f.ublkQueueDepth < 0 || f.ublkQueueDepth > 4096 {
-			return flags{}, fmt.Errorf("--ublk-queue-depth=%d, want 0..4096", f.ublkQueueDepth)
+			return f, fmt.Errorf("--ublk-queue-depth=%d, want 0..4096", f.ublkQueueDepth)
 		}
 		// Like iSCSI and NVMe: the device serves only through a healthy
 		// projection.
@@ -482,9 +482,9 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 		}
 		f.enableT1Readiness = true
 	} else if f.ublkDevice < -1 {
-		return flags{}, fmt.Errorf("--ublk-device=%d, want -1 (off) or a device id >= 0", f.ublkDevice)
+		return f, fmt.Errorf("--ublk-device=%d, want -1 (off) or a device id >= 0", f.ublkDevice)
 	} else if f.ublkQueues != 0 || f.ublkQueueDepth != 0 {
-		return flags{}, fmt.Errorf("--ublk-queues/--ublk-queue-depth require --ublk-device")
+		return f, fmt.Errorf("--ublk-queues/--ublk-queue-depth require --ublk-device")
 	}
 	return f, nil
 }
@@ -599,16 +599,14 @@ func isLocalhostOrLoopbackHost(host string) bool {
 func main() {
 	f, err := parseFlags(os.Args[1:])
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "blockvolume:", err)
-		os.Exit(2)
+		exitWithDiagnostics(f, workspaceExit{code: 2, reason: "invalid_arguments", detail: err.Error()})
 	}
 	if f.version {
 		fmt.Println(buildinfo.Version("blockvolume"))
 		return
 	}
 	if err := logging.Configure(f.logLevel); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		exitWithDiagnostics(f, workspaceExit{code: 2, reason: "invalid_logging", detail: err.Error()})
 	}
 	applyMemoryLimit(f, log.Printf)
 	os.Exit(run(f))
@@ -671,23 +669,23 @@ func runVolume(f flags, exits *processExit) int {
 	// has been activated yet, so a failure here leaves nothing to clean up.
 	stopProfile, err := startCPUProfileSignal(f.cpuProfileDir)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "blockvolume:", err)
-		return 1
+		exits.failure("profile_start_failed", err)
+		return exits.failure("profile_start_failed", err)
 	}
 	defer stopProfile()
 	readyCh := make(chan adapter.AssignmentInfo, 16)
 
 	dialTLS, err := masterDialTLS(f)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "blockvolume:", err)
-		return 1
+		exits.failure("master_tls_failed", err)
+		return exits.failure("master_tls_failed", err)
 	}
 	hc := hostConfig(f, readyCh)
 	hc.MasterTLS = dialTLS
 	h, err := volume.New(hc)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "blockvolume:", err)
-		return 1
+		exits.failure("host_open_failed", err)
+		return exits.failure("host_open_failed", err)
 	}
 	if f.durableRoot != "" {
 		h.BlockLocalReadiness("awaiting durable recovery")
@@ -716,9 +714,9 @@ func runVolume(f flags, exits *processExit) int {
 		status.SetFrontendCapabilities(nvmeFrontendCapabilities(f.nvmeListen, f.nvmeTransport, false))
 		bound, err := status.Start(f.statusAddr)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "blockvolume: status server:", err)
+			exits.failure("status_start_failed", err)
 			_ = h.Close()
-			return 1
+			return exits.failure("status_start_failed", err)
 		}
 		// Emit a discoverable ready line so subprocess harnesses
 		// can learn the bound port when --status-addr is ":0".
@@ -865,14 +863,14 @@ func runVolume(f flags, exits *processExit) int {
 			refusal, code := geometryFlagsRefusal(readCtx, chunk.bCatalog, chunkstore.VolumeRef{Name: f.volumeID, ID: layoutID}, uint64(blocks), uint32(blockSize), cfg.ChunkBlocks)
 			readCancel()
 			if refusal != "" {
-				fmt.Fprintln(os.Stderr, refusal)
+				exits.result(workspaceExit{code: code, reason: geometryExitReason(code), detail: refusal})
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
 					shutCancel()
 				}
 				_ = h.Close()
-				return code
+				return exits.result(workspaceExit{code: code, reason: geometryExitReason(code), detail: refusal})
 			}
 		}
 		err := geometryErr
@@ -886,14 +884,14 @@ func runVolume(f flags, exits *processExit) int {
 			err = chunkErr
 		}
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "blockvolume: durable provider:", err)
+			exits.failure("provider_open_failed", err)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return exits.failure("provider_open_failed", err)
 		}
 		durableProv = dp
 		watchCtx, stopWatch := context.WithCancel(exits.parent)
@@ -939,7 +937,7 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return reportWorkspaceExit(*refuse)
+				return exits.result(*refuse)
 			}
 			dp.ExpectStore(admission.mustExist, admission.id)
 		}
@@ -947,7 +945,7 @@ func runVolume(f flags, exits *processExit) int {
 			xErr = transport.InitReplicaFloor(replicaFloorPath(f), f.volumeID)
 		}
 		if xErr != nil {
-			fmt.Fprintln(os.Stderr, "blockvolume: replica floor init:", xErr)
+			exits.failure("replica_floor_failed", xErr)
 			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -955,7 +953,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return exits.failure("replica_floor_failed", xErr)
 		}
 		// Open and replay (#133): a classifiable failure in either step
 		// (wal_corrupt / io_error) faults fail-closed and is reported at
@@ -964,7 +962,8 @@ func runVolume(f flags, exits *processExit) int {
 		chooseChunkStartupExit(exits, f, h, dp)
 		switch outcome {
 		case durableStartupFatal:
-			fmt.Fprintln(os.Stderr, "blockvolume: durable storage open:", sErr)
+			code, reason := durableOpenFatalExit(sErr)
+			exits.result(workspaceExit{code: code, reason: reason, detail: sErr.Error()})
 			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -972,17 +971,16 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			code, reason := durableOpenFatalExit(sErr)
 			if reason == "store_lost" {
-				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
+				return exits.result(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
 			}
-			if reason != "" {
-				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
+			if reason == "store_format_newer" {
+				return exits.result(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
 			}
-			return code
+			return exits.result(workspaceExit{code: code, reason: reason, detail: sErr.Error()})
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
-			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence)
+			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence, exits)
 		default:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovered:", evidence)
 		}
@@ -1016,7 +1014,7 @@ func runVolume(f flags, exits *processExit) int {
 	if durableProv != nil {
 		store := durableProv.LogicalStorage(f.volumeID)
 		if store == nil {
-			fmt.Fprintln(os.Stderr, "blockvolume: replication wire: LogicalStorage(", f.volumeID, ") returned nil")
+			exits.failure("replication_store_missing", errors.New("LogicalStorage returned nil"))
 			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1024,7 +1022,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return exits.failure("replication_store_missing", errors.New("LogicalStorage returned nil"))
 		}
 		replVolume = replication.NewReplicationVolume(f.volumeID, store)
 		if status != nil {
@@ -1034,7 +1032,7 @@ func runVolume(f flags, exits *processExit) int {
 		}
 		repMode, writeAck, err := parseReplicationAckProfile(f.replicationAck)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "blockvolume:", err)
+			exits.failure("replication_profile_failed", err)
 			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1042,7 +1040,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return exits.failure("replication_profile_failed", err)
 		}
 		replVolume.SetDurabilityMode(repMode)
 		h.SetReplicationVolume(replVolume)
@@ -1108,7 +1106,7 @@ func runVolume(f flags, exits *processExit) int {
 			peerRegistry := volume.NewPeerAdapterRegistry(f.volumeID, f.replicaID)
 			peerRegistry.SetFrontier(store.Sync)
 			if err := replVolume.ConfigurePeerLifecycleHook(peerRegistry.OnPeerAdded, peerRegistry.OnPeerRemoved); err != nil {
-				fmt.Fprintln(os.Stderr, "blockvolume: peer lifecycle hook:", err)
+				exits.failure("peer_hook_failed", err)
 				_ = replVolume.Close()
 				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
@@ -1117,7 +1115,7 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return 1
+				return exits.failure("peer_hook_failed", err)
 			}
 
 			loopCfg := replication.ProbeLoopConfig{
@@ -1128,7 +1126,7 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			probeFn := volume.ProductionProbeFnWithPrime(peerRegistry.AdapterForPeer, peerRegistry.PrimePendingFor)
 			if err := replVolume.ConfigureProbeLoop(loopCfg, probeFn, time.Now); err != nil {
-				fmt.Fprintln(os.Stderr, "blockvolume: probe loop configure:", err)
+				exits.failure("probe_config_failed", err)
 				_ = replVolume.Close()
 				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
@@ -1137,10 +1135,10 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return 1
+				return exits.failure("probe_config_failed", err)
 			}
 			if err := replVolume.StartProbeLoop(); err != nil {
-				fmt.Fprintln(os.Stderr, "blockvolume: probe loop start:", err)
+				exits.failure("probe_start_failed", err)
 				_ = replVolume.Close()
 				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
@@ -1149,7 +1147,7 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return 1
+				return exits.failure("probe_start_failed", err)
 			}
 			fmt.Fprintf(os.Stderr,
 				"blockvolume: G5-5C probe loop started (interval=%s cooldown-base=%s cooldown-cap=%s)\n",
@@ -1175,7 +1173,7 @@ func runVolume(f flags, exits *processExit) int {
 		replListen = newReplicationIngress(f, store)
 		replVolume.SetEpochTable(replListen.EpochTable())
 		if err := h.SetSelfFence(replListen); err != nil {
-			fmt.Fprintln(os.Stderr, "blockvolume: replica listener role:", err)
+			exits.failure("replica_listener_failed", err)
 			replListen.Stop()
 			_ = replVolume.Close()
 			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
@@ -1185,7 +1183,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return exits.failure("replica_listener_failed", err)
 		}
 	}
 
@@ -1207,14 +1205,14 @@ func runVolume(f flags, exits *processExit) int {
 	if f.durableRoot != "" {
 		bs, err := computeFrontendVolumeSize(f.durableBlocks, f.durableBlockSize)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "blockvolume: frontend volume size:", err)
+			exits.failure("frontend_geometry_failed", err)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			return exits.failure("frontend_geometry_failed", err)
 		}
 		frontendBlockSize = uint32(f.durableBlockSize)
 		frontendVolumeSize = bs
@@ -1288,14 +1286,14 @@ func runVolume(f flags, exits *processExit) int {
 			})
 			iscsiAddr, err := iscsiTarget.Start()
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "blockvolume: iscsi target:", err)
+				exits.failure("iscsi_start_failed", err)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
 					shutCancel()
 				}
 				_ = h.Close()
-				return 1
+				return exits.failure("iscsi_start_failed", err)
 			}
 			if status != nil {
 				status.SetGuestSource("iscsi", iscsiTarget.NormalSessions)
@@ -1319,7 +1317,7 @@ func runVolume(f flags, exits *processExit) int {
 			if f.nvmeTransport == "rdma" {
 				start := nvmeRDMAListenerStartDecision(true, nvmeRDMAPreflightFacts(f.nvmeListen))
 				if !start.allowed {
-					fmt.Fprintf(os.Stderr, "blockvolume: nvme rdma start refused: reason=%s\n", start.reason)
+					exits.failure("rdma_preflight_failed", errors.New(start.reason))
 					if iscsiTarget != nil {
 						_ = iscsiTarget.Close()
 					}
@@ -1338,7 +1336,7 @@ func runVolume(f flags, exits *processExit) int {
 						shutCancel()
 					}
 					_ = h.Close()
-					return 1
+					return exits.failure("rdma_preflight_failed", errors.New(start.reason))
 				}
 				blockSize := frontendBlockSize
 				volumeSize := frontendVolumeSize
@@ -1381,11 +1379,7 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			nvmeAddr, err := nvmeTarget.Start()
 			if err != nil {
-				if f.nvmeTransport == "rdma" {
-					fmt.Fprintf(os.Stderr, "blockvolume: nvme rdma start refused: reason=%s error=%v\n", nvmeRDMATargetStartFailureReason(err), err)
-				} else {
-					fmt.Fprintln(os.Stderr, "blockvolume: nvme target:", err)
-				}
+				exits.failure("nvme_start_failed", err)
 				if iscsiTarget != nil {
 					_ = iscsiTarget.Close()
 				}
@@ -1404,7 +1398,7 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return 1
+				return exits.failure("nvme_start_failed", err)
 			}
 			if status != nil {
 				status.SetNVMeListenerReady(true)
@@ -1456,7 +1450,7 @@ func runVolume(f flags, exits *processExit) int {
 			})
 			ublkPath, err := ublkTarget.Start()
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "blockvolume: ublk device:", err)
+				exits.failure("ublk_start_failed", err)
 				if nvmeTarget != nil {
 					_ = nvmeTarget.Close()
 				}
@@ -1478,7 +1472,7 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return 1
+				return exits.failure("ublk_start_failed", err)
 			}
 			if status != nil {
 				status.SetUblkStatusSource(ublkTarget)
@@ -1562,8 +1556,8 @@ func runVolume(f flags, exits *processExit) int {
 	}
 	finishWorkspaceLease(exits, f, h, leaseDone)
 	if err := h.Close(); err != nil {
-		fmt.Fprintln(os.Stderr, "blockvolume: close:", err)
-		return 1
+		exits.failure("host_close_failed", err)
+		return exits.failure("host_close_failed", err)
 	}
 	return 0
 }
@@ -1712,7 +1706,7 @@ func rdmaBindAddressFact(listen string) volume.FrontendTransportPreflightFact {
 	return volume.FrontendTransportPreflightFact{Name: "rdma_bind_address", Available: true, Reason: "rdma_bind_address_candidate", Detail: host}
 }
 
-func waitFaultedDurableRecovery(stop <-chan struct{}, h *volume.Host, status *volume.StatusServer, durableProv *durable.DurableProvider, evidence string) int {
+func waitFaultedDurableRecovery(stop <-chan struct{}, h *volume.Host, status *volume.StatusServer, durableProv *durable.DurableProvider, evidence string, exits *processExit) int {
 	fmt.Fprintln(os.Stderr, "blockvolume: durable recovery faulted; status endpoint remains available and local readiness remains blocked:", evidence)
 	<-stop
 
@@ -1726,7 +1720,7 @@ func waitFaultedDurableRecovery(stop <-chan struct{}, h *volume.Host, status *vo
 	}
 	if err := h.Close(); err != nil {
 		fmt.Fprintln(os.Stderr, "blockvolume: close:", err)
-		return 1
+		return exits.failure("host_close_failed", err)
 	}
 	return 0
 }

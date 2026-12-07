@@ -38,6 +38,7 @@ type workspaceExit struct {
 	reason string
 	// detail is the operator's cure, printed on the final exit line.
 	detail string
+	facts  holderExitFacts
 }
 
 // INV-WS-STARTUP-RETRY-001: the first outcome is immutable. The channel is a
@@ -50,6 +51,8 @@ type processExit struct {
 	startupMu     sync.Mutex
 	startupCtx    context.Context
 	startupCancel context.CancelFunc
+	observe       func(workspaceExit) <-chan struct{}
+	observed      <-chan struct{}
 }
 
 func newProcessExit(ctx context.Context) *processExit {
@@ -77,6 +80,9 @@ func (e *processExit) choose(out workspaceExit) {
 		if e.parent.Err() != nil {
 			out = workspaceExit{reason: "signal"}
 		}
+		if e.observe != nil {
+			e.observed = e.observe(out)
+		}
 		e.decision <- out // exactly one send fits the buffer without blocking under a provider lock
 		close(e.done)
 	})
@@ -87,12 +93,22 @@ func (e *processExit) choose(out workspaceExit) {
 func run(f flags) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return superviseProcess(ctx, func(e *processExit) int { return runVolume(f, e) })
+	return superviseProcessFor(ctx, f, func(e *processExit) int { return runVolume(f, e) })
 }
 
 // INV-WS-STARTUP-RETRY-001: M2 process exit owns the cleanup bound.
 func superviseProcess(ctx context.Context, work func(*processExit) int) int {
+	return superviseProcessFor(ctx, flags{}, work)
+}
+
+func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) int) int {
 	e := newProcessExit(ctx)
+	e.observe = func(out workspaceExit) <-chan struct{} { return beginExitDiagnostics(f, out, os.Stderr) }
+	defer func() {
+		if e.observed != nil {
+			<-e.observed
+		}
+	}()
 	finished := make(chan int, 1)
 	go func() { finished <- work(e) }()
 	var out workspaceExit
@@ -102,6 +118,11 @@ func superviseProcess(ctx context.Context, work func(*processExit) int) int {
 		case out = <-e.decision:
 			return reportWorkspaceExit(out)
 		default:
+			reason := "completed"
+			if code != 0 {
+				reason = "process_failed"
+			}
+			e.choose(workspaceExit{code: code, reason: reason})
 			return code
 		}
 	case <-ctx.Done():
@@ -126,15 +147,17 @@ func finishWorkspaceExit(out workspaceExit, finished <-chan int, deadline <-chan
 	return reportWorkspaceExit(out)
 }
 
-func reportWorkspaceExit(out workspaceExit) int {
-	if out.code != 0 {
-		if out.detail != "" {
-			fmt.Fprintf(os.Stderr, "blockvolume: exiting status=%d reason=%s cure=%q\n", out.code, out.reason, out.detail)
-		} else {
-			fmt.Fprintf(os.Stderr, "blockvolume: exiting status=%d reason=%s\n", out.code, out.reason)
-		}
-	}
+// Reporting is owned by the outer process supervisor. A decision site only
+// latches its outcome; it must never do filesystem or stderr I/O under a lock.
+func reportWorkspaceExit(out workspaceExit) int { return out.code }
+
+func (e *processExit) result(out workspaceExit) int {
+	e.choose(out)
 	return out.code
+}
+
+func (e *processExit) failure(reason string, err error) int {
+	return e.result(workspaceExit{code: 1, reason: reason, detail: err.Error()})
 }
 
 // lostStoreDetail is store_lost's cure: the volume's creation ended with a
@@ -154,7 +177,7 @@ func durableOpenFatalExit(err error) (int, string) {
 	if errors.Is(err, durable.ErrLostStore) {
 		return exitWorkspaceSuperseded, "store_lost"
 	}
-	return 1, ""
+	return holderExitReasons["storage_open_failed"], "storage_open_failed"
 }
 
 func workspaceRetryOutcome(reason string, h *volume.Host, claimSuperseded bool) workspaceExit {
@@ -315,5 +338,7 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 			out.detail = cure
 		}
 	}
+	out.facts.Generation = gen
+	out.facts.Superseded = out.reason == "superseded"
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
 }
