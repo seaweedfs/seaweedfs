@@ -179,6 +179,9 @@ func (fh *FileHandle) entrySnapshot(dir string) *filer.Entry {
 
 func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	if entry != nil {
+		// Readers under different locks call GetFileIdString, which writes a
+		// missing id string, so the chunks get theirs before they are shared.
+		filer_pb.AfterEntryDeserialization(entry.Chunks)
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
 		if fh.entryChunkGroup != nil {
@@ -236,6 +239,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 		inSent[contentChunkKey(c)] = true
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
+	filer_pb.AfterEntryDeserialization(merged.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := merged.Chunks
