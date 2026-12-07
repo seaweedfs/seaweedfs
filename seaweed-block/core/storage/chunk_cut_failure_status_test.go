@@ -187,18 +187,40 @@ func TestCutFailureCodeFullStoreOutranksWindowExpiry(t *testing.T) {
 	}
 }
 
+// Expire only after the store has actually answered full. This avoids making
+// capture preparation or scheduler latency part of the joined-cause witness.
+type fullThenExpiredRemote struct {
+	*fakeChunkRemote
+	once sync.Once
+}
+
+func (r *fullThenExpiredRemote) Put(ctx context.Context, key string, data []byte) error {
+	err := r.fakeChunkRemote.Put(ctx, key, data)
+	if errors.Is(err, ErrChunkRemoteFull) {
+		r.once.Do(func() {
+			w := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+			w.mu.Lock()
+			w.timer.Stop()
+			w.last = time.Now().Add(-w.window)
+			w.mu.Unlock()
+			w.expire()
+		})
+	}
+	return err
+}
+
 func TestChunkCutFailureStatusKeepsFullStoreAfterProgressWindow(t *testing.T) {
 	s, _ := newChunkTestStore(t)
-	remote := newFakeChunkRemote()
+	remote := &fullThenExpiredRemote{fakeChunkRemote: newFakeChunkRemote()}
 	layer := mustAttach(t, s, remote, ctConfig(1))
 	newWriteLog().write(t, s, 5, 0x62)
 	mustSyncFlush(t, s)
 	remote.mu.Lock()
 	remote.failPut = fmt.Errorf("%w: no free volumes left", ErrChunkRemoteFull)
 	remote.mu.Unlock()
-	parent, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ctx, stop := WithCutProgressWindow(parent, 50*time.Millisecond)
+	ctx, stop := WithCutProgressWindow(parent, time.Hour)
 	defer stop()
 	_, err := layer.Capture(ctx)
 	if !errors.Is(err, ErrChunkRemoteFull) || !errors.Is(err, ErrCutStalled) {
