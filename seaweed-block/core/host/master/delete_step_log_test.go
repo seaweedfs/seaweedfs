@@ -33,6 +33,39 @@ func TestDeleteStepsAreLoggedOncePerTransition(t *testing.T) {
 		deleteStepRecorded+" state=admitted", deleteStepCommitted+" state=committed")
 }
 
+// A step whose write ends with an unknown outcome (the directory sync after
+// the rename fails) logs no line: it is not confirmed. The store keeps the
+// protective change in memory, so the retry reads the reservation unchanged;
+// the retry's confirmed write still logs the step. Mark and Commit both.
+func TestADeleteStepWhoseWriteWasUnconfirmedIsLoggedByItsRetry(t *testing.T) {
+	logs := &lockedBuffer{}
+	h, conn, ctx := reviewBindingHostBeforeStart(t, func(context.Context, string) (authority.WorkspaceHead, error) {
+		return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", RemoteLSN: 42, Detached: true}, nil
+	}, func(h *Host) { h.log = log.New(logs, "", 0) })
+	lc := control.NewLifecycleServiceClient(conn)
+	req := &control.MarkVolumeDeletingRequest{VolumeId: "gone", Token: "d1"}
+	unknown := func() error { return errors.New("injected directory sync failure") }
+	for _, call := range []struct {
+		name string
+		rpc  func() error
+	}{
+		{"mark", func() error { _, err := lc.MarkVolumeDeleting(ctx, req); return err }},
+		{"commit", func() error { _, err := lc.CommitVolumeDeleting(ctx, req); return err }},
+	} {
+		h.lifecycle.Deletions.SetDirSyncHookForTest(unknown)
+		err := call.rpc()
+		h.lifecycle.Deletions.SetDirSyncHookForTest(nil)
+		if err == nil {
+			t.Fatalf("%s with a failing directory sync: no error; want the unknown outcome", call.name)
+		}
+		if err := call.rpc(); err != nil {
+			t.Fatalf("%s retry: %v", call.name, err)
+		}
+	}
+	requireDeleteSteps(t, logs.String(), "gone", "d1", 0,
+		deleteStepRecorded+" state=admitted", deleteStepCommitted+" state=committed")
+}
+
 // A step's time is its own write's: the admission of a workspace delete is
 // dated when its write completed, before the commit that follows starts, not
 // when the lines are written after the reservation returns. A commit whose

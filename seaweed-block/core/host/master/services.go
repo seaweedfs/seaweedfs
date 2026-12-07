@@ -394,15 +394,16 @@ func (s *services) MarkVolumeDeleting(ctx context.Context, req *control.MarkVolu
 	// again. It goes on to the catalog step, whose HEAD compare-and-swap is
 	// the fence: a HEAD a holder claimed in between is refused there and the
 	// reservation given back, so neither the volume nor its id is stranded.
-	epoch := s.host.authorityEpoch(vol) // before RecordWorkspaceDeletion: its persist runs under the publisher's lock
 	before, wasHeld := stores.Deletions.Get(vol)
 	if r, held := before, wasHeld; held && (r.State == lifecycle.ReservationCommitted || slices.Contains(r.Tokens, req.GetToken())) {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
 		if persistErr != nil {
+			s.host.noteUnconfirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken())
 			return nil, status.Errorf(codes.Unavailable, "mark volume deleting: %v", persistErr)
 		}
-		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); recorded {
-			s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, epoch, res.State, time.Now())
+		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); s.host.confirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken(), recorded) {
+			at := time.Now()
+			s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, s.host.authorityEpoch(vol), res.State, at)
 		}
 		_, known := stores.Volumes.GetVolume(vol)
 		s.host.log.Printf("blockmaster: MarkVolumeDeleting volume=%q known=%t state=%s (rerun of a held delete)", vol, known, res.State)
@@ -411,15 +412,18 @@ func (s *services) MarkVolumeDeleting(ctx context.Context, req *control.MarkVolu
 	var recordedAt time.Time
 	err = s.host.Publisher().RecordWorkspaceDeletion(ctx, vol, bound && placed, head, owner, func() error {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
-		if persistErr == nil {
-			if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); recorded {
-				recordedAt = time.Now()
-			}
+		if persistErr != nil {
+			s.host.noteUnconfirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken())
+			return persistErr
 		}
-		return persistErr
+		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); s.host.confirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken(), recorded) {
+			recordedAt = time.Now()
+		}
+		return nil
 	})
 	if !recordedAt.IsZero() {
-		s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, epoch, res.State, recordedAt)
+		// After the write: the publisher mints no epoch for the volume now.
+		s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, s.host.authorityEpoch(vol), res.State, recordedAt)
 	}
 	switch {
 	case persistErr != nil:
@@ -488,6 +492,9 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 	before, wasHeld := stores.Deletions.Get(req.GetVolumeId())
 	res, err := apply(stores.Deletions, req.GetVolumeId(), req.GetToken())
 	appliedAt := time.Now()
+	if err != nil && op == "commit" {
+		s.host.noteUnconfirmedDeleteStepLocked(deleteStepCommitted, req.GetVolumeId(), req.GetToken())
+	}
 	switch {
 	case errors.Is(err, lifecycle.ErrReservationCommitted), errors.Is(err, lifecycle.ErrReservationToken):
 		return nil, status.Errorf(codes.FailedPrecondition, "%s volume deleting: %v", op, err)
@@ -495,7 +502,7 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 		return nil, status.Errorf(codes.Unavailable, "%s volume deleting: %v", op, err)
 	}
 	s.host.log.Printf("blockmaster: %s VolumeDeleting volume=%q state=%s", op, req.GetVolumeId(), res.State)
-	if _, committed := newReservationSteps(before, wasHeld, res, req.GetToken()); op == "commit" && committed {
+	if _, committed := newReservationSteps(before, wasHeld, res, req.GetToken()); op == "commit" && s.host.confirmedDeleteStepLocked(deleteStepCommitted, req.GetVolumeId(), req.GetToken(), committed) {
 		s.host.logDeleteStep(deleteStepCommitted, req.GetVolumeId(), res.Tokens, s.host.authorityEpoch(req.GetVolumeId()), res.State, appliedAt)
 	}
 	state := res.State

@@ -18,8 +18,8 @@ import (
 //   - volume_retired: the master's metadata of the deleted volume is removed.
 //
 // Every line has the same fields: volume, request_id (the reservation's
-// tokens), epoch (the volume's authority line when the step was decided, 0
-// with none), state (the reservation's state after the step, or retired) and
+// tokens), epoch (the volume's authority line once the step's write is done,
+// 0 with none), state (the reservation's state after the step, or retired) and
 // at (when the step's write completed, captured at that write).
 const (
 	deleteStepRecorded  = "reservation_recorded"
@@ -42,9 +42,32 @@ func newReservationSteps(before lifecycle.DeletionReservation, held bool, after 
 	return recorded, committed
 }
 
+func deleteStepKey(step, volume, token string) string { return step + "|" + volume + "|" + token }
+
+// noteUnconfirmedDeleteStepLocked records a step whose reservation write
+// failed: with an unknown outcome the store keeps the change in memory, so a
+// later write of the same step reads as unchanged. Callers hold workspaceMu.
+func (h *Host) noteUnconfirmedDeleteStepLocked(step, volume, token string) {
+	if h.deleteStepsUnconfirmed == nil {
+		h.deleteStepsUnconfirmed = map[string]bool{}
+	}
+	h.deleteStepsUnconfirmed[deleteStepKey(step, volume, token)] = true
+}
+
+// confirmedDeleteStepLocked reports whether a confirmed reservation write
+// logs step: it changed the reservation (took), or an earlier write of the
+// same step ended unconfirmed. Callers hold workspaceMu.
+func (h *Host) confirmedDeleteStepLocked(step, volume, token string, took bool) bool {
+	k := deleteStepKey(step, volume, token)
+	unconfirmed := h.deleteStepsUnconfirmed[k]
+	delete(h.deleteStepsUnconfirmed, k)
+	return took || unconfirmed
+}
+
 // authorityEpoch is the epoch of the volume's authority line, 0 with none.
 // It takes the publisher's lock: never call it under that lock (inside a
-// reservation's persist callback).
+// reservation's persist callback). It is read after the reservation's write:
+// from then on the publisher mints no epoch for the volume.
 func (h *Host) authorityEpoch(volume string) uint64 {
 	if line, ok := h.Publisher().VolumeAuthorityLine(volume); ok {
 		return line.Epoch
