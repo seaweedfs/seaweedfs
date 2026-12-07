@@ -125,3 +125,23 @@ func TestMemFiler_RetainedDuplicateChunkIsNotFreed(t *testing.T) {
 		})
 	}
 }
+
+// An empty rack list is a topology with no volume server up, not an
+// unconfigured one: every put is refused as unplaceable (not a full store),
+// with or without degraded growth. Only nil turns placement off.
+func TestMemFiler_NoRackUpIsUnplaceable(t *testing.T) {
+	ctx := context.Background()
+	for _, degraded := range []bool{false, true} {
+		m := NewMemFiler()
+		b := m.Blobs()
+		m.SetTopology([]string{}, 3, degraded)
+		if fid, err := b.Put(ctx, []byte("x")); err == nil || errors.Is(err, storage.ErrChunkRemoteFull) {
+			t.Fatalf("no rack up, degraded growth %v: fid %q err %v, want an unplaceable refusal", degraded, fid, err)
+		}
+		m.SetTopology(nil, 3, degraded)
+		fid, err := b.Put(ctx, []byte("x"))
+		if err != nil || m.CopyRacks(fid) != nil {
+			t.Fatalf("no topology, degraded growth %v: fid %q err %v copies %v, want placed with no placement", degraded, fid, err, m.CopyRacks(fid))
+		}
+	}
+}

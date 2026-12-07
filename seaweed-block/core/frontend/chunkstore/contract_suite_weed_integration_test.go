@@ -48,6 +48,7 @@ func TestIntegration_FilerContract_Weed(t *testing.T) {
 			cond:               cl,
 			blobs:              cl,
 			applyAfterDeadline: proxy.arm,
+			appliedAt:          proxy.lastApplied,
 			capped: func(t *testing.T) cappedStore {
 				full := startWeedSized(t, "", 1, 2)
 				c := full.client(t, "/swblock/vols/contract-full")
@@ -93,6 +94,31 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 	}
 	return contractTopology{
 		blobs: cl,
+		// The put's assign step alone (SWFS.Put's AssignVolume request): the
+		// filer relays the master's refusal in the response's error with a
+		// nil gRPC error, so a gRPC error is a call with no answer.
+		assign: func(t *testing.T) (error, error) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			ar, err := cl.fc.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
+				Count:            1,
+				Collection:       cl.cfg.Collection,
+				Replication:      cl.cfg.Replication,
+				Path:             cl.cfg.AssignPath,
+				ExpectedDataSize: 8,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if ar.GetError() != "" {
+				return assignErr("chunkstore: assign", errors.New(ar.GetError())), nil
+			}
+			if ar.GetFileId() == "" {
+				return nil, errors.New("assign answered neither a fid nor an error")
+			}
+			return nil, nil
+		},
 		// A fresh lookup of the fid's volume, polled until it names want
 		// copies (a replica registers with the master by heartbeat) or 10 s.
 		copyRacks: func(t *testing.T, fid string, want int) []string {
@@ -143,9 +169,10 @@ type deadlineProxy struct {
 	addr string
 	up   filerpb.SeaweedFilerClient
 
-	order sync.Mutex // one forwarded call at a time
-	armMu sync.Mutex
-	armed int
+	order   sync.Mutex // one forwarded call at a time
+	armMu   sync.Mutex
+	armed   int
+	applied time.Time // when the last armed mutation's upstream call returned
 }
 
 func startDeadlineProxy(t *testing.T, filerGRPC string) *deadlineProxy {
@@ -174,6 +201,14 @@ func (p *deadlineProxy) arm(n int) {
 	p.armed = n
 }
 
+// lastApplied is when the filer's answer to the last armed mutation came
+// back to the proxy: the filer had applied it by then.
+func (p *deadlineProxy) lastApplied() time.Time {
+	p.armMu.Lock()
+	defer p.armMu.Unlock()
+	return p.applied
+}
+
 func (p *deadlineProxy) take() bool {
 	p.armMu.Lock()
 	defer p.armMu.Unlock()
@@ -195,7 +230,11 @@ func mutate[R any](p *deadlineProxy, ctx context.Context, call func(context.Cont
 	p.order.Lock()
 	applyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	r, err := call(applyCtx)
+	done := time.Now()
 	cancel()
+	p.armMu.Lock()
+	p.applied = done
+	p.armMu.Unlock()
 	p.order.Unlock()
 	<-ctx.Done()
 	return r, err

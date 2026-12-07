@@ -61,6 +61,9 @@ type contractTarget struct {
 	// applyAfterDeadline arms the next n mutations to be applied while the
 	// caller only sees its deadline pass (nil: not available).
 	applyAfterDeadline func(n int)
+	// appliedAt is when the target finished applying the last armed
+	// mutation, as the target saw it (zero: none yet; nil: not available).
+	appliedAt func() time.Time
 	// capped returns a separate store with a small capacity, so a few puts
 	// fill it: its blobs and its own filer (nil: not available).
 	capped func(t *testing.T) cappedStore
@@ -75,6 +78,9 @@ type contractTarget struct {
 type cappedStore struct {
 	filer Filer
 	blobs Blobs
+	// vacuum compacts the store's volumes now, giving back the room of
+	// deleted chunks (nil: the target cannot vacuum on demand).
+	vacuum func()
 }
 
 type topologyKind int
@@ -97,6 +103,11 @@ const (
 // down, 020 degrades to 010 over rackA and rackB.
 type contractTopology struct {
 	blobs Blobs
+	// assign asks for a volume to write to, with no upload (the filer's
+	// AssignVolume, as a put's first step): refused is the store's own
+	// answer refusing it (nil: a volume was assigned); err is a call that
+	// got no answer, never a refusal (nil hook: not available).
+	assign func(t *testing.T) (refused, err error)
 	// copyRacks names the rack of each copy of fid's volume, read until it
 	// names want copies (a replica registers by heartbeat) or a bound.
 	copyRacks func(t *testing.T, fid string, want int) []string
@@ -118,6 +129,8 @@ type contractCell struct {
 var contractCells = []contractCell{
 	{"C_LookupCreateList", cellLookupCreateList},
 	{"C_ParentDirectories", cellParentDirectories},
+	{"C_CreateKeepsEntryType", cellCreateKeepsEntryType},
+	{"C_ChildUnderFilePromotesIt", cellChildUnderFilePromotesIt},
 	{"C_UpdateMissing", cellUpdateMissing},
 	{"C_DeleteMissing", cellDeleteMissing},
 	{"CAS_ExpectedExtended", cellExpectedExtended},
@@ -125,6 +138,7 @@ var contractCells = []contractCell{
 	{"E1_LateFreeAfterDelete", cellLateFreeAfterDelete},
 	{"E1_LateFreeAfterDroppingUpdate", cellLateFreeAfterDroppingUpdate},
 	{"E5_CapacityRefusal", cellCapacityRefusal},
+	{"E5_DeleteKeepsStoreFull", cellDeleteKeepsStoreFull},
 	{"E5_FullStoreMetadata", cellFullStoreMetadata},
 	{"E5_FullStoreProbeUnderAssignLoad", cellFullStoreProbeUnderAssignLoad},
 	{"E2_UpdateAppliedAfterDeadline", cellUpdateAppliedAfterDeadline},
@@ -187,12 +201,19 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 	if a, ok := x.(interface{ ApplyAfterDeadline(n int) }); ok {
 		tg.applyAfterDeadline = a.ApplyAfterDeadline
 	}
+	if a, ok := x.(interface{ lateAppliedAt() time.Time }); ok {
+		tg.appliedAt = a.lateAppliedAt
+	}
 	if _, ok := x.(interface{ SetCap(int64, int) }); ok {
 		tg.capped = func(t *testing.T) cappedStore {
 			c := NewMemFiler()
 			var y any = c
 			y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
-			return cappedStore{filer: c, blobs: y.(interface{ Blobs() Blobs }).Blobs()}
+			s := cappedStore{filer: c, blobs: y.(interface{ Blobs() Blobs }).Blobs()}
+			if v, ok := y.(interface{ Vacuum() }); ok {
+				s.vacuum = v.Vacuum
+			}
+			return s
 		}
 	}
 	if _, ok := x.(memTopology); ok {
@@ -203,12 +224,17 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 			if kind == topologySlotFull {
 				y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
 			}
-			return contractTopology{
+			tp := contractTopology{
 				blobs:          y.(interface{ Blobs() Blobs }).Blobs(),
 				copyRacks:      func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
 				stopRackC:      func(*testing.T) { mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth) },
 				degradedGrowth: degradedGrowth,
 			}
+			// The fake answers every assign itself: it has no transport to fail.
+			if a, ok := y.(interface{ assignOnly(size int) error }); ok {
+				tp.assign = func(*testing.T) (error, error) { return a.assignOnly(8), nil }
+			}
+			return tp
 		}
 	}
 	return tg
@@ -546,6 +572,25 @@ func cellIfChunksEqual(t *testing.T, tg contractTarget, dir string) {
 	if err := tg.cond.UpdateEntryIfChunks(ctx, dir, ctEntry("missing", nil), nil, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("IF_CHUNKS_EQUAL on a missing entry: %v, want ErrNotFound", err)
 	}
+	// Duplicates count: stored [a,a,b] is not [a,b,b] (same length, same
+	// set), and it is [b,a,a] (order carries no meaning). ctEntry lays the
+	// chunks end to end, so no chunk covers another.
+	ctMustCreate(t, tg, dir, ctEntry("m", map[string]string{"gen": "1"}, a, a, b))
+	nextM := ctEntry("m", map[string]string{"gen": "2"}, b)
+	if err := tg.cond.UpdateEntryIfChunks(ctx, dir, nextM, ctExp("gen", "1"), []string{a, b, b}); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("IF_CHUNKS_EQUAL [a,b,b] on stored [a,a,b]: %v, want ErrPrecondition", err)
+	}
+	e, err = tg.filer.LookupEntry(ctx, dir, "m")
+	if err != nil || string(e.GetExtended()["gen"]) != "1" || !fidsEqual(entryFids(e), []string{a, a, b}) {
+		t.Fatalf("a refused IF_CHUNKS_EQUAL [a,b,b] changed the entry: %v %v", e, err)
+	}
+	if err := tg.cond.UpdateEntryIfChunks(ctx, dir, nextM, ctExp("gen", "1"), []string{b, a, a}); err != nil {
+		t.Fatalf("IF_CHUNKS_EQUAL [b,a,a] on stored [a,a,b]: %v, want applied", err)
+	}
+	e, err = tg.filer.LookupEntry(ctx, dir, "m")
+	if err != nil || string(e.GetExtended()["gen"]) != "2" || !fidsEqual(entryFids(e), []string{b}) {
+		t.Fatalf("IF_CHUNKS_EQUAL [b,a,a] on stored [a,a,b] did not apply: %v %v", e, err)
+	}
 }
 
 // E1: a deleted entry is gone at once, but its chunks are freed later: a
@@ -620,11 +665,77 @@ func cellCapacityRefusal(t *testing.T, tg contractTarget, dir string) {
 	ctFillToFull(t, tg, tg.capped(t).blobs)
 }
 
+// E5: a full store stays full after a chunk is deleted. A volume's size does
+// not shrink when a needle is deleted, only when the volume is vacuumed
+// (compacted), so the next put of the same size is still refused. A target
+// that can vacuum on demand shows the room come back after it.
+func cellDeleteKeepsStoreFull(t *testing.T, tg contractTarget, dir string) {
+	if tg.capped == nil {
+		needMode(t, tg, "capacity cap")
+	}
+	s := tg.capped(t)
+	fids := ctFillToFull(t, tg, s.blobs)
+	victim := fids[0]
+	ctx := ctCtx(t)
+	if err := s.filer.CreateEntry(ctx, dir, ctEntry("o", nil, victim), true); err != nil {
+		t.Fatalf("create an entry of a stored chunk: %v", err)
+	}
+	if err := s.filer.DeleteEntry(ctx, dir, "o", nil); err != nil {
+		t.Fatalf("delete the entry: %v", err)
+	}
+	// Wait until the chunk is deleted (the filer's deletion queue).
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		_, err := s.blobs.Get(ctCtx(t), victim)
+		if errors.Is(err, ErrBlobNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: the deleted entry's chunk %s was never deleted: read answered %v", tg.name, victim, err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	obj := make([]byte, ctFillObject)
+	obj[0], obj[1] = 0xff, 0xfe
+	putCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	fid, err := s.blobs.Put(putCtx, obj)
+	cancel()
+	if !errors.Is(err, storage.ErrChunkRemoteFull) {
+		t.Fatalf("%s: a full store after one chunk was deleted, a put of the same size: fid %q err %v, want storage.ErrChunkRemoteFull (deleted bytes stay counted until a vacuum)", tg.name, fid, err)
+	}
+	t.Logf("E5 a full store after a delete still refuses: %q", err.Error())
+	if s.vacuum == nil {
+		if tg.fake {
+			needMode(t, tg, "vacuum")
+		}
+		t.Logf("%s: no on-demand vacuum; the room coming back after one is not shown", tg.name)
+		return
+	}
+	s.vacuum()
+	putCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	fid, err = s.blobs.Put(putCtx, obj)
+	cancel()
+	if err != nil {
+		t.Fatalf("%s: a put after the vacuum gave the deleted chunk's room back: %v", tg.name, err)
+	}
+	ctReadsBack(t, s.blobs, fid, obj, "the put after the vacuum")
+	if len(fids) > 1 {
+		kept := make([]byte, ctFillObject)
+		kept[0] = 1 // ctFillToFull's second object
+		ctReadsBack(t, s.blobs, fids[1], kept, "an object the vacuum kept")
+	}
+}
+
+// ctFillObject is the size of each object ctFillToFull puts.
+const ctFillObject = 256 << 10
+
 // ctFillToFull puts objects until the store refuses one for capacity, and
-// checks that refusal is the typed answer with the filer's own text.
-func ctFillToFull(t *testing.T, tg contractTarget, b Blobs) {
+// checks that refusal is the typed answer with the filer's own text. It
+// returns the fids of the objects put, in order.
+func ctFillToFull(t *testing.T, tg contractTarget, b Blobs) []string {
 	t.Helper()
-	obj := make([]byte, 256<<10)
+	obj := make([]byte, ctFillObject)
+	var fids []string
 	deadline := time.Now().Add(2 * time.Minute)
 	var others []string
 	var first string
@@ -641,6 +752,7 @@ func ctFillToFull(t *testing.T, tg contractTarget, b Blobs) {
 			if first == "" {
 				first, firstData = fid, append([]byte(nil), obj...)
 			}
+			fids = append(fids, fid)
 			continue
 		}
 		if errors.Is(err, storage.ErrChunkRemoteFull) {
@@ -655,7 +767,7 @@ func ctFillToFull(t *testing.T, tg contractTarget, b Blobs) {
 			}
 			// The full text, recorded per weed version.
 			t.Logf("E5 refusal after %d objects, full text: %q", i, err.Error())
-			return
+			return fids
 		}
 		if len(others) < 8 {
 			others = append(others, err.Error())
@@ -829,12 +941,17 @@ const fullStoreMetadataMeasured = "ok"
 // Ordering, on both targets: the write is applied BEFORE the caller's
 // deadline and only its reply is held past it (MemFiler.ApplyAfterDeadline;
 // the weed deadline proxy applies under its own context, then waits for the
-// caller's to end). The cell's first read comes after the caller's error, so
-// it shows the effect landed; it does not show a write applied after the
-// deadline, which the caller cannot tell apart and must read the same way.
+// caller's to end). The cell asserts that ordering from the time the target
+// saw the apply finish (ctAppliedBeforeDeadline). The cell's first read
+// comes after the caller's error, so it shows the effect landed; it does not
+// show a write applied after the deadline, which the caller cannot tell
+// apart and must read the same way.
 func cellUpdateAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string) {
 	if tg.applyAfterDeadline == nil {
 		needMode(t, tg, "apply-after-deadline")
+	}
+	if tg.appliedAt == nil {
+		needMode(t, tg, "apply time")
 	}
 	ctMustCreate(t, tg, dir, ctEntry("h", map[string]string{"gen": "1"}))
 	tg.applyAfterDeadline(1)
@@ -850,16 +967,39 @@ func cellUpdateAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string)
 	if got := ctLookupExt(t, tg, dir, "h", "gen"); got != "2" {
 		t.Fatalf("the read after a timed-out update: gen=%q, want 2 (applied)", got)
 	}
-	t.Logf("E2 update: applied before the caller's deadline, reply held past it; caller saw %q; first read after the error: gen=2", err.Error())
+	ahead := ctAppliedBeforeDeadline(t, tg, ctx, "update")
+	t.Logf("E2 update: applied %s before the caller's deadline, reply held past it; caller saw %q; first read after the error: gen=2", ahead, err.Error())
 	if err := tg.filer.UpdateEntry(ctCtx(t), dir, ctEntry("h", map[string]string{"gen": "2"}), ctExp("gen", "1")); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("repeating the timed-out conditional update: %v, want ErrPrecondition", err)
 	}
+}
+
+// ctAppliedBeforeDeadline requires that the target finished applying the
+// armed mutation before ctx's deadline and returns by how much.
+func ctAppliedBeforeDeadline(t *testing.T, tg contractTarget, ctx context.Context, what string) time.Duration {
+	t.Helper()
+	dl, ok := ctx.Deadline()
+	if !ok {
+		t.Fatalf("the %s's context has no deadline", what)
+	}
+	at := tg.appliedAt()
+	if at.IsZero() {
+		t.Fatalf("%s: the target recorded no apply of the armed %s", tg.name, what)
+	}
+	if !at.Before(dl) {
+		t.Fatalf("%s: the armed %s finished applying at %s, %s after the caller's deadline; the cell needs it applied before",
+			tg.name, what, at.Format(time.RFC3339Nano), at.Sub(dl))
+	}
+	return dl.Sub(at).Round(time.Microsecond)
 }
 
 // E2: the same for a conditional delete.
 func cellDeleteAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string) {
 	if tg.applyAfterDeadline == nil {
 		needMode(t, tg, "apply-after-deadline")
+	}
+	if tg.appliedAt == nil {
+		needMode(t, tg, "apply time")
 	}
 	ctMustCreate(t, tg, dir, ctEntry("h", map[string]string{"gen": "1"}))
 	tg.applyAfterDeadline(1)
@@ -872,7 +1012,8 @@ func cellDeleteAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string)
 	if _, err := tg.filer.LookupEntry(ctCtx(t), dir, "h"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the read after a timed-out delete: %v, want ErrNotFound (applied)", err)
 	}
-	t.Logf("E2 delete: applied before the caller's deadline, reply held past it; caller saw %q; first read after the error: not found", err.Error())
+	ahead := ctAppliedBeforeDeadline(t, tg, ctx, "delete")
+	t.Logf("E2 delete: applied %s before the caller's deadline, reply held past it; caller saw %q; first read after the error: not found", ahead, err.Error())
 	if err := tg.filer.DeleteEntry(ctCtx(t), dir, "h", ctExp("gen", "1")); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("repeating the timed-out conditional delete: %v, want ErrPrecondition", err)
 	}
@@ -942,10 +1083,80 @@ func cellParentDirectories(t *testing.T, tg contractTarget, dir string) {
 	}
 }
 
+// C: a plain create (an upsert) never changes an entry's type: a file over a
+// directory is refused (EXISTING_IS_DIRECTORY), and so is a directory over a
+// file (EXISTING_IS_FILE), each leaving the entry as it was
+// (weed/filer/filer.go updateEntry). A file over a file is the upsert
+// cellLookupCreateList shows.
+func cellCreateKeepsEntryType(t *testing.T, tg contractTarget, dir string) {
+	ctx := ctCtx(t)
+	f := tg.filer
+	// The create of d/child makes the directory d.
+	ctMustCreate(t, tg, dir+"/d", ctEntry("child", nil))
+	err := f.CreateEntry(ctx, dir, ctEntry("d", map[string]string{"k": "file"}), false)
+	if err == nil || errors.Is(err, ErrExists) || errors.Is(err, ErrPrecondition) {
+		t.Fatalf("plain create of a file over a directory: %v, want a refusal", err)
+	}
+	t.Logf("plain create of a file over a directory, full text: %q", err.Error())
+	if e, err := f.LookupEntry(ctx, dir, "d"); err != nil || !e.GetIsDirectory() || e.GetExtended()["k"] != nil {
+		t.Fatalf("a refused file-over-directory create changed the directory: %v %v", e, err)
+	}
+	if _, err := f.LookupEntry(ctx, dir+"/d", "child"); err != nil {
+		t.Fatalf("a refused file-over-directory create lost the directory's child: %v", err)
+	}
+	ctMustCreate(t, tg, dir, ctEntry("f", map[string]string{"k": "1"}))
+	now := time.Now().Unix()
+	d := &filerpb.Entry{Name: "f", IsDirectory: true, Attributes: &filerpb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o755), Mtime: now, Crtime: now}}
+	err = f.CreateEntry(ctx, dir, d, false)
+	if err == nil || errors.Is(err, ErrExists) || errors.Is(err, ErrPrecondition) {
+		t.Fatalf("plain create of a directory over a file: %v, want a refusal", err)
+	}
+	t.Logf("plain create of a directory over a file, full text: %q", err.Error())
+	if e, err := f.LookupEntry(ctx, dir, "f"); err != nil || e.GetIsDirectory() || string(e.GetExtended()["k"]) != "1" {
+		t.Fatalf("a refused directory-over-file create changed the file: %v %v", e, err)
+	}
+}
+
+// C: creating an entry under a path that is a regular file promotes that
+// file to a directory, as the filer does (weed/filer/filer.go
+// ensureParentDirectoryEntry): it keeps its chunks and extended values and
+// takes a directory mode of its own permission bits plus 0111. The marks a
+// filer adds to it differ by version and are recorded.
+func cellChildUnderFilePromotesIt(t *testing.T, tg contractTarget, dir string) {
+	if tg.blobs == nil {
+		needMode(t, tg, "blobs")
+	}
+	ctx := ctCtx(t)
+	a := ctPut(t, tg, "a")
+	file := ctEntry("f", map[string]string{"k": "1"}, a)
+	file.Attributes.FileMode = 0o640
+	ctMustCreate(t, tg, dir, file)
+	ctMustCreate(t, tg, dir+"/f", ctEntry("c", nil))
+	e, err := tg.filer.LookupEntry(ctx, dir, "f")
+	if err != nil {
+		t.Fatalf("lookup of the file a child was created under: %v", err)
+	}
+	wantMode := uint32(os.ModeDir | 0o751)
+	if !e.GetIsDirectory() || e.GetAttributes().GetFileMode() != wantMode || !fidsEqual(entryFids(e), []string{a}) || string(e.GetExtended()["k"]) != "1" {
+		t.Fatalf("the file a child was created under: dir=%v mode=%o chunks=%v k=%q, want a directory, mode %o, its chunk [%s] and k=1 kept",
+			e.GetIsDirectory(), e.GetAttributes().GetFileMode(), entryFids(e), e.GetExtended()["k"], wantMode, a)
+	}
+	t.Logf("the promoted file's extended values: %q", e.GetExtended())
+	l, err := tg.filer.ListEntries(ctx, dir+"/f", "", "", 0)
+	if got := strings.Join(ctNames(l), ","); err != nil || got != "c" {
+		t.Fatalf("list of the promoted file: %q %v, want c", got, err)
+	}
+	ctLive(t, tg, a, "the promoted file's chunk")
+}
+
 // E9: with rackC down, an assign asking for one copy in each of three racks
 // cannot be placed. A store without degraded growth (every release up to
 // 4.56) refuses it: the cell asserts the refusal and records the typed
 // outcome the product gives (remote_full or not), never asserting which.
+// The refusal is probed on the assign alone (AssignVolume, no upload): an
+// assign can still name a volume grown before the stop while its upload
+// fails because a replica is gone, and a call that got no answer is no
+// refusal either, so neither counts.
 // A store with degraded growth (#13178) places it with exactly two copies,
 // one in rackA and one in rackB (degradedPlacements tries two copies in two
 // racks, 010, first). The expectation flips when a pinned release contains
@@ -972,21 +1183,33 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 	tp.stopRackC(t)
 	deadline := time.Now().Add(90 * time.Second)
 	if !tp.degradedGrowth {
+		if tp.assign == nil {
+			needMode(t, tg, "assign probe")
+		}
 		// Volumes grown before the stop leave the writable list once the
-		// master drops rackC's server: wait for three refusals in a row.
+		// master drops rackC's server: wait for three assign refusals in a
+		// row. A call with no answer breaks the run and is kept as a sample.
 		var last error
+		var unanswered []string
 		for refused := 0; refused < 3; {
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: an assign whose placement the topology cannot hold kept succeeding (last refusal %v); a store with degraded growth (#13178) does that, so check the binary's ancestry", tg.name, last)
+				t.Fatalf("%s: an assign whose placement the topology cannot hold was not refused three times in a row (last refusal %v; calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, unanswered)
 			}
-			_, err := put(fmt.Sprintf("r%d", refused))
-			if err == nil {
+			r, err := tp.assign(t)
+			switch {
+			case err != nil:
+				if len(unanswered) < 8 {
+					unanswered = append(unanswered, err.Error())
+				}
 				refused = 0
 				time.Sleep(500 * time.Millisecond)
-				continue
+			case r == nil:
+				refused = 0
+				time.Sleep(500 * time.Millisecond)
+			default:
+				refused++
+				last = r
 			}
-			refused++
-			last = err
 		}
 		t.Logf("E9 (no degraded growth): the unplaceable assign is refused; remote_full=%v deadline=%v full text: %q",
 			errors.Is(last, storage.ErrChunkRemoteFull), ctIsDeadline(last), last.Error())
