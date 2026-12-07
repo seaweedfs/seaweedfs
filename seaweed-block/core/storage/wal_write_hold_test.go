@@ -217,14 +217,16 @@ func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t 
 	}
 	fault := errors.New("injected physical persistence fault")
 	for _, c := range []struct {
-		name    string
-		maxHold time.Duration // the queued writer's command cap
-		latch   bool
-		want    error
-		reason  string
+		name     string
+		maxHold  time.Duration // the queued writer's command cap
+		latch    bool
+		progress bool  // reclaim progress (extent bytes) while the sample waits
+		want     error // nil: no answer, the window was renewed
+		reason   string
 	}{
-		{"a fault latches", 25 * time.Second, true, fault, ""},
-		{"the command cap ends", 6 * time.Second, false, ErrWALHoldCap, "wal_hold_cap"},
+		{"a fault latches", 25 * time.Second, true, false, fault, ""},
+		{"the command cap ends", 6 * time.Second, false, false, ErrWALHoldCap, "wal_hold_cap"},
+		{"reclaim progresses", 25 * time.Second, false, true, nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			// The store and its directory are this test's own: closed and
@@ -306,14 +308,29 @@ func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t 
 			s.mu.Lock() // the sample, let go below, waits for it
 			locked = true
 			release()
-			if c.latch {
+			switch {
+			case c.latch:
 				time.Sleep(50 * time.Millisecond) // the sample is waiting for the lock
 				s.latchV3(fault)
-			} else {
+			case c.progress:
+				time.Sleep(50 * time.Millisecond)
+				s.flusher.instr.extentWriteBytes.Add(4096)
+			default:
 				time.Sleep(time.Until(arrival.Add(c.maxHold + 200*time.Millisecond)))
 			}
 			s.mu.Unlock()
 			locked = false
+			if c.want == nil {
+				// Progress renewed the window: the writer keeps waiting (the
+				// cleanup cancels and joins it).
+				select {
+				case got := <-queued:
+					queued <- got
+					t.Fatalf("the queued writer answered %v after reclaim progress; want it to keep waiting", got)
+				case <-time.After(time.Second):
+				}
+				return
+			}
 			var got error
 			select {
 			case got = <-queued:
