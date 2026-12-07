@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 )
 
 // e9AssignResult is one assign probe's outcome.
@@ -110,32 +111,38 @@ func (w *e9AssignWitness) String() string {
 
 // e9AwaitAssignRefusal probes until the witness passes (three answered
 // refusals in a row), is unknown (three deadlines in a row), or the bound
-// passes before either (fail). The bound is absolute: a probe is dispatched
-// only before it, is handed it to end its own call by it, and a refusal
-// answered after it is late and not counted (a deadline answered after it,
-// the probe's own call timing out at the bound, still counts). After a
-// granted or unanswered probe it waits 500 ms.
+// passes before either (fail), under one absolute bound (weedtest's
+// BoundedPoll): a probe is dispatched only before it and is handed it to
+// end its own call by it; an answer observed after it is late and not
+// counted. A deadline is observed at its call's end, which the probe
+// clamps to the bound, so three deadlines stay unknown. After a granted or
+// unanswered probe it waits 500 ms, clamped to the bound.
 func e9AwaitAssignRefusal(bound time.Duration, now func() time.Time, sleep func(time.Duration), probe func(deadline time.Time) (e9AssignResult, string)) (e9AssignVerdict, *e9AssignWitness) {
 	w := &e9AssignWitness{}
-	deadline := now().Add(bound)
-	for {
-		if !now().Before(deadline) {
-			return e9AssignFail, w
-		}
+	verdict := e9AssignFail
+	p := weedtest.BoundedPoll(now().Add(bound), now, sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
 		r, text := probe(deadline)
-		if r == e9AssignRefused && now().After(deadline) {
-			w.probes++
-			w.late++
-			w.refused = 0
-			continue
+		at := now()
+		if r == e9AssignDeadline && at.After(deadline) {
+			at = deadline
 		}
-		if v := w.observe(r, text); v != e9AssignContinue {
-			return v, w
+		return at, func() (bool, time.Duration) {
+			if v := w.observe(r, text); v != e9AssignContinue {
+				verdict = v
+				return true, 0
+			}
+			if r == e9AssignGranted || r == e9AssignUnanswered {
+				return false, 500 * time.Millisecond
+			}
+			return false, 0
 		}
-		if r == e9AssignGranted || r == e9AssignUnanswered {
-			sleep(500 * time.Millisecond)
-		}
+	})
+	w.late = p.Late
+	w.probes += p.Late
+	if !p.OK {
+		return e9AssignFail, w
 	}
+	return verdict, w
 }
 
 // e9IsStalledRefusal reports whether a cut or plain detach answered the
