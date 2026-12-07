@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	policy "github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
@@ -114,13 +114,14 @@ func workspaceErrorExit(err error) int {
 	if code, ok := wsclient.ExitOf(err); ok {
 		return code
 	}
-	policy, _ := operatorAnswer(err, answer.Workspace)
+	policy, _ := operatorAnswer(err, policy.Workspace)
 	return policy.Exit
 }
 
 // workspaceForceMoveAnswer is output only; admission and exit policy stay in
 // the existing client/master paths. A preview never supplies a move id.
 type workspaceForceMoveAnswer struct {
+	Error      *cliJSONError           `json:"error,omitempty"`
 	Admitted   bool                    `json:"admitted"`
 	Until      string                  `json:"until"`
 	Code       string                  `json:"code"`
@@ -155,7 +156,7 @@ func (a *workspaceForceMoveAnswer) issued(g *control.WorkspaceGrant, rangeProven
 	}
 }
 
-func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
+func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) (exitCode int) {
 	fs := flag.NewFlagSet(workspaceForceMoveName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, workspaceUsage) }
@@ -165,6 +166,9 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	answer := workspaceForceMoveAnswer{Code: "InvalidArgument"}
 	defer func() {
 		if jsonOutput {
+			if exitCode != 0 && answer.Error == nil {
+				answer.Error = cliJSONGuard("bad_request", "invalid workspace force-move request or confirmation", policy.Workspace, exitCode)
+			}
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintf(stderr, "%s: JSON output: %v\n", workspaceForceMoveName, err)
 			}
@@ -179,7 +183,8 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&m.RequestID, "request-id", "", "this move's id; a rerun with the same id returns the stored grant")
 	fs.StringVar(&m.Confirm, "confirm-forced", "", "exactly <volume>@<expected epoch>")
 	fs.BoolVar(&dryRun, "dry-run", false, "advisory preview only; writes nothing")
-	fs.BoolVar(&jsonOutput, "json", false, "print typed admission, barrier, refusal code and issued move id")
+	fs.Bool("json", false, "print typed admission, barrier, refusal code and issued move id")
+	jsonOutput = jsonRequested(args)
 	fs.DurationVar(&timeout, "timeout", wsDefaultTimeout, "bound for the RPCs")
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally
@@ -196,6 +201,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: refused locally, nothing sent: master address: %v\n", workspaceForceMoveName, err)
+		answer.Error = cliJSONFailure(err, policy.Workspace, workspaceErrorExit(err))
 		return workspaceErrorExit(err)
 	}
 	defer c.Close()
@@ -209,6 +215,9 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 	}
 	g, err := c.ForceMove(ctx, m)
 	answer.Code, answer.Reason = wsclient.CodeOf(err), wsclient.ReasonOf(err)
+	if err != nil {
+		answer.Error = cliJSONFailure(err, policy.Workspace, workspaceErrorExit(err))
+	}
 	switch o := wsclient.OutcomeOf(err); o {
 	case wsclient.OutcomeOK:
 		answer.issued(g, true)
@@ -241,6 +250,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: nothing sent: %v\n", workspaceForceMoveName, err)
 		return workspaceErrorExit(err)
 	case wsclient.OutcomeUnknown:
+		answer.Error.Message += fmt.Sprintf("; rerun with the SAME --request-id %s", m.RequestID)
 		fmt.Fprintf(stderr, "%s: %v\n", workspaceForceMoveName, err)
 		fmt.Fprintf(stderr, "%s: outcome unknown: rerun with the SAME --request-id %s\n", workspaceForceMoveName, m.RequestID)
 		return wsExitUnknown
@@ -282,6 +292,7 @@ func workspacePreview(ctx context.Context, c *wsclient.Client, m wsclient.Forced
 	if err != nil {
 		if answer != nil {
 			answer.Code, answer.Reason = wsclient.CodeOf(err), wsclient.ReasonOf(err)
+			answer.Error = cliJSONFailure(err, policy.Workspace, workspaceErrorExit(err))
 		}
 		fmt.Fprintf(stderr, "%s --dry-run: %v\n", workspaceForceMoveName, err)
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {

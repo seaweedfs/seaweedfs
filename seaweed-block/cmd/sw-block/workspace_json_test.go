@@ -1,9 +1,9 @@
 package main
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
- "encoding/json"
- "reflect"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -142,20 +142,44 @@ func TestWorkspaceForceMoveJSONBindsLossEvidenceToTheValidatedGrant(t *testing.T
 // Compare every old field as raw JSON so 64-bit frontier values stay exact.
 // Independently pin the additive policy, without calling the classifier.
 func workspaceJSONMatches(t *testing.T, got, legacy string, exit int) bool {
- t.Helper()
- var old, actual map[string]json.RawMessage
- if err := json.Unmarshal([]byte(legacy), &old); err != nil { t.Fatal(err) }
- if err := json.Unmarshal([]byte(got), &actual); err != nil { t.Fatalf("JSON: %v: %s", err, got) }
- nested := actual["error"]
- delete(actual,"error")
- if !reflect.DeepEqual(actual,old) { return false }
- if exit == 0 { if len(nested) != 0 { t.Fatalf("successful/advisory result gained an error: %s", got) }; return true }
- var e struct { Code string `json:"code"`; Retryable bool `json:"retryable"`; Message string `json:"message"`; Exit int `json:"exit_code"` }
- if err := json.Unmarshal(nested,&e); err != nil { t.Fatalf("missing error object: %s",got) }
- var wire string
- if err := json.Unmarshal(old["code"],&wire); err != nil { t.Fatal(err) }
- want := map[string]string{"InvalidArgument":"bad_request", "FailedPrecondition":"not_admitted", "NotFound":"not_found", "DataLoss":"readout_unproven", "Unknown":"outcome_unknown", "Unavailable":"outcome_unknown"}[wire]
- if want == "" { t.Fatalf("unlisted golden class %q", wire) }
- if e.Code != want || e.Exit != exit || e.Message == "" || e.Retryable != (want == "outcome_unknown") { t.Fatalf("canonical error=%+v want class=%s exit=%d; %s", e,want,exit,got) }
- return true
+	t.Helper()
+	var old, actual map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(legacy), &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(got), &actual); err != nil {
+		t.Fatalf("JSON: %v: %s", err, got)
+	}
+	nested := actual["error"]
+	delete(actual, "error")
+	if !reflect.DeepEqual(actual, old) {
+		return false
+	}
+	if exit == 0 {
+		if len(nested) != 0 {
+			t.Fatalf("successful/advisory result gained an error: %s", got)
+		}
+		return true
+	}
+	var e struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+		Message   string `json:"message"`
+		Exit      int    `json:"exit_code"`
+	}
+	if err := json.Unmarshal(nested, &e); err != nil {
+		t.Fatalf("missing error object: %s", got)
+	}
+	var wire string
+	if err := json.Unmarshal(old["code"], &wire); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"InvalidArgument": "bad_request", "FailedPrecondition": "not_admitted", "NotFound": "not_found", "DataLoss": "readout_unproven", "Unknown": "outcome_unknown", "Unavailable": "outcome_unknown"}[wire]
+	if want == "" {
+		t.Fatalf("unlisted golden class %q", wire)
+	}
+	if e.Code != want || e.Exit != exit || e.Message == "" || e.Retryable != (want == "outcome_unknown") {
+		t.Fatalf("canonical error=%+v want class=%s exit=%d; %s", e, want, exit, got)
+	}
+	return true
 }

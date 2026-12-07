@@ -1,7 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"strings"
 	"testing"
 )
 
@@ -36,5 +42,95 @@ func TestJSONRefusalEntriesKeepLegacyFieldsAndExit(t *testing.T) {
 				t.Fatalf("exit=%d body=%+v stdout=%s stderr=%s", code, body, out, diag)
 			}
 		})
+	}
+}
+
+func TestJSONRefusalRPCEntriesKeepPolicyAndLegacyCode(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		rpc       codes.Code
+		canonical string
+		exit      int
+		retryable bool
+	}{
+		{"refused", codes.FailedPrecondition, "not_admitted", 1, false},
+		{"auth", codes.PermissionDenied, "not_authorized", 5, false},
+		{"lost", codes.Unavailable, "outcome_unknown", 3, true},
+	} {
+		for _, command := range []string{"move", "force-move", "finalize-format", "retire-host"} {
+			t.Run(command+"/"+row.name, func(t *testing.T) {
+				calls := 0
+				var args []string
+				wantExit, legacyCode := row.exit, row.rpc.String()
+				if command == "move" || command == "force-move" {
+					f := &fakeWorkspace{status: wsHolder(), move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+						calls++
+						if q.GetRequestId() != "clean-1" && q.GetRequestId() != "req-1" {
+							t.Errorf("changed wire identity: %+v", q)
+						}
+						return nil, status.Error(row.rpc, "fixture answer")
+					}}
+					addr, _ := startFakeWorkspace(t, f)
+					if command == "move" {
+						args = cleanMoveArgs(addr, "--json")
+					} else {
+						args = forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3")
+					}
+				} else {
+					legacyCode = ""
+					if row.rpc == codes.FailedPrecondition {
+						wantExit = 2
+					}
+					withClusterMaster(t, &fakeClusterMaster{
+						finalize: func(*control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
+							calls++
+							return nil, status.Error(row.rpc, "fixture answer")
+						},
+						retire: func(*control.RetireHostRequest) (*control.RetireHostResponse, error) {
+							calls++
+							return nil, status.Error(row.rpc, "fixture answer")
+						},
+					})
+					args = []string{"cluster", command, "--master", "m:1", "--json"}
+					if command == "retire-host" {
+						args = append(args, "--server", "node-a", "--confirm", "node-a")
+					}
+				}
+				code, out, diag := runCLI(args)
+				var body struct {
+					Code  string        `json:"code"`
+					Error *cliJSONError `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(out), &body); err != nil {
+					t.Fatalf("exit=%d %s %s: %v", code, out, diag, err)
+				}
+				if calls != 1 || code != wantExit || body.Code != legacyCode || body.Error == nil || body.Error.Code != row.canonical || body.Error.Retryable != row.retryable || body.Error.ExitCode != wantExit || body.Error.Message == "" {
+					t.Fatalf("calls=%d exit=%d body=%+v %s %s", calls, code, body, out, diag)
+				}
+				if row.retryable && (command == "move" || command == "force-move") && !strings.Contains(body.Error.Message, "SAME --request-id") {
+					t.Fatalf("lost replay advice: %s", out)
+				}
+			})
+		}
+	}
+}
+
+type rejectedJSONWriter struct{ calls int }
+
+func (w *rejectedJSONWriter) Write([]byte) (int, error) {
+	w.calls++
+	return 0, errors.New("output unavailable")
+}
+
+func TestJSONRefusalOutputFailureKeepsExitAndDoesNotRetry(t *testing.T) {
+	f := &fakeWorkspace{status: wsHolder(), move: func(*control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+		return nil, status.Error(codes.Unavailable, "lost reply")
+	}}
+	addr, _ := startFakeWorkspace(t, f)
+	out := &rejectedJSONWriter{}
+	var diag bytes.Buffer
+	code := run(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"), out, &diag)
+	if code != 3 || out.calls != 1 || f.n("MoveWorkspace") != 1 || !strings.Contains(diag.String(), "JSON output: output unavailable") {
+		t.Fatalf("exit=%d writes=%d moves=%d diagnostic=%s", code, out.calls, f.n("MoveWorkspace"), diag.String())
 	}
 }
