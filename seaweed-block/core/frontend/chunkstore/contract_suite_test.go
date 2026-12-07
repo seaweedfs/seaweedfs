@@ -419,6 +419,25 @@ func ctIsDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
 }
 
+// filerAssignTimedOut: the filer relays its own wait on the master running
+// out as an answered error, which is no answer from the placement.
+func filerAssignTimedOut(msg string) bool {
+	return strings.Contains(msg, "DeadlineExceeded") || strings.Contains(msg, context.DeadlineExceeded.Error())
+}
+
+func TestE9FilerTimeoutAnswerIsNoRefusal(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"assign volume: rpc error: code = DeadlineExceeded desc = context deadline exceeded":                              true,
+		"assign volume: context deadline exceeded":                                                                        true,
+		`assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress`: false,
+		"assign volume: No writable volumes: Only has too few racks for the replica placement":                            false,
+	} {
+		if got := filerAssignTimedOut(msg); got != want {
+			t.Errorf("filerAssignTimedOut(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
+
 // C: lookup, exclusive and plain create, and name-ordered listing of one
 // directory's children (remote.go Filer).
 func cellLookupCreateList(t *testing.T, tg contractTarget, dir string) {

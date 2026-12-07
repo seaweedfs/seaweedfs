@@ -5,6 +5,7 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -113,8 +114,11 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 			if err != nil {
 				return nil, err
 			}
-			if ar.GetError() != "" {
-				return assignErr("chunkstore: assign", errors.New(ar.GetError())), nil
+			if e := ar.GetError(); e != "" {
+				if filerAssignTimedOut(e) {
+					return nil, fmt.Errorf("chunkstore: assign: %s: %w", e, context.DeadlineExceeded)
+				}
+				return assignErr("chunkstore: assign", errors.New(e)), nil
 			}
 			if ar.GetFileId() == "" {
 				return nil, errors.New("assign answered neither a fid nor an error")
