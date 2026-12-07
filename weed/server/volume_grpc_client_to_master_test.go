@@ -788,7 +788,7 @@ func TestHeartbeatAsksAroundAMasterThatJustWentSilent(t *testing.T) {
 		t.Fatalf("currentMaster = %q, want the successor %q", got, successor)
 	}
 
-	time.Sleep(time.Until(vs.silentMasterUntil))
+	time.Sleep(time.Until(vs.silentMasters[silentAddr.ToHttpAddress()]))
 	vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0)
 	if n := silent.streams.Load(); n != 2 {
 		t.Fatalf("the master that went silent was dialed %d times once the skip was over, want twice", n)
@@ -910,6 +910,45 @@ func TestHeartbeatStopsPublishingTheSilentMasterAsItsSkipStarts(t *testing.T) {
 	}
 }
 
+// Each master left for silence keeps its own skip: when a second one goes
+// silent, a follower that still names the first does not lead back to it.
+// With every master left for silence, none is skipped.
+func TestHeartbeatKeepsSkippingASilentMasterWhenAnotherGoesSilent(t *testing.T) {
+	saved := silentMasterSkip
+	silentMasterSkip = time.Hour
+	defer func() { silentMasterSkip = saved }()
+
+	first := pb.ServerAddress("first.example.com:9333.19333")
+	second := pb.ServerAddress("second.example.com:9333.19333")
+	stale := &namingFollower{}
+	stale.name(first)
+	successor := pb.ServerAddress("successor.example.com:9333.19333")
+	knowing := &namingFollower{}
+	knowing.name(successor)
+	staleAddr := startFakeMasterServerForLeaderLookup(t, stale)
+	knowingAddr := startFakeMasterServerForLeaderLookup(t, knowing)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{first, second, staleAddr, knowingAddr}
+	vs.pulsePeriod = time.Second
+
+	vs.leftSilentMaster(first)
+	vs.leftSilentMaster(second)
+	if !vs.skipsSilentMaster(first) {
+		t.Fatal("the first master left for silence is no longer skipped once a second one went silent")
+	}
+	if named := vs.askAboutSilentMaster(); !named.Equals(successor) {
+		t.Fatalf("with two masters left for silence, the lookup named %q, want the successor %q", named, successor)
+	}
+
+	vs.leftSilentMaster(staleAddr)
+	vs.leftSilentMaster(knowingAddr)
+	for _, m := range vs.SeedMasterNodes {
+		if vs.skipsSilentMaster(m) {
+			t.Fatalf("with every master left for silence, %s is still skipped", m)
+		}
+	}
+}
+
 // downMaster returns the address of a master whose port refuses connections.
 func downMaster(t *testing.T) pb.ServerAddress {
 	t.Helper()
@@ -925,7 +964,7 @@ func downMaster(t *testing.T) pb.ServerAddress {
 // skipSilentMaster has vs skip silent as if a stream to it had just gone
 // silent.
 func skipSilentMaster(vs *VolumeServer, silent pb.ServerAddress) {
-	vs.silentMaster, vs.silentMasterUntil = silent, time.Now().Add(time.Hour)
+	vs.silentMasters = map[string]time.Time{silent.ToHttpAddress(): time.Now().Add(time.Hour)}
 }
 
 // While a master is skipped for silence, the lookup after another master
@@ -986,7 +1025,7 @@ func TestHeartbeatAsksPastAMasterThatNeverAnswersTheLookup(t *testing.T) {
 	vs.pulsePeriod = time.Second
 	skipSilentMaster(vs, silentAddr)
 
-	if named := vs.askAboutSilentMaster(silentAddr); !named.Equals(successor) {
+	if named := vs.askAboutSilentMaster(); !named.Equals(successor) {
 		t.Fatalf("asking about the silent master named %q, want the successor %q the last master names", named, successor)
 	}
 }

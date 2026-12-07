@@ -388,6 +388,30 @@ func TestTryAllMastersFollowsAHintToAnotherGrpcPortOfAFailedMaster(t *testing.T)
 	}
 }
 
+// Each master left for silence keeps its own skip: one more going silent does
+// not end the skip of an earlier one, and with every master left for silence
+// none is left out.
+func TestMasterClientSkipsEachSilentMasterUntilItsOwnSkipIsOver(t *testing.T) {
+	masters := []pb.ServerAddress{"a.example.com:9333", "b.example.com:9333", "c.example.com:9333"}
+	mc := newTestMasterClient(masters...)
+
+	mc.leftSilentMaster(masters[0])
+	mc.leftSilentMaster(masters[1])
+	if !mc.skipsSilentMaster(masters[0], masters) || !mc.skipsSilentMaster(masters[1], masters) {
+		t.Fatal("a master left for silence is no longer left out once another one went silent")
+	}
+	if mc.skipsSilentMaster(masters[2], masters) {
+		t.Fatal("a master that did not go silent is left out")
+	}
+
+	mc.leftSilentMaster(masters[2])
+	for _, m := range masters {
+		if mc.skipsSilentMaster(m, masters) {
+			t.Fatalf("with every master left for silence, %s is still left out", m)
+		}
+	}
+}
+
 // A skip that runs out during a cycle does not keep the client from the master
 // any longer: a hint to it later in the same cycle is followed.
 func TestTryAllMastersFollowsAHintToASilentMasterOnceItsSkipIsOver(t *testing.T) {
@@ -396,7 +420,7 @@ func TestTryAllMastersFollowsAHintToASilentMasterOnceItsSkipIsOver(t *testing.T)
 	follower := &redirectingMaster{leader: silentAddr, delay: 500 * time.Millisecond}
 	followerAddr := withHttpPort(startFakeMasterServer(t, follower), 2)
 	mc := newTestMasterClient(silentAddr, followerAddr)
-	mc.silentMaster, mc.silentMasterUntil = silentAddr, time.Now().Add(200*time.Millisecond)
+	mc.silentMasters = map[string]time.Time{silentAddr.ToHttpAddress(): time.Now().Add(200 * time.Millisecond)}
 
 	mc.tryAllMasters(context.Background())
 

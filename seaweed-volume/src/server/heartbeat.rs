@@ -181,7 +181,8 @@ async fn heartbeat_once(
     silent_master: &mut SilentMasterSkip,
 ) -> Option<String> {
     if silent_master.skips(&config.master_addresses, target_addr) {
-        return ask_about_silent_master(config, state, target_addr, pulse).await;
+        let skipped = silent_master.skipped(&config.master_addresses);
+        return ask_about_silent_master(config, state, &skipped, pulse).await;
     }
     let grpc_addr = to_grpc_address(target_addr);
     info!("Connecting heartbeat to master {}", grpc_addr);
@@ -269,11 +270,12 @@ async fn heartbeat_once(
             // to it.
             let retry_at = tokio::time::Instant::now() + pulse;
             let unregistered_or_just_lost = leader_lost_at.is_none_or(|at| at.elapsed() < pulse);
-            let leader = if let Some(silent) = silent_master.active(&config.master_addresses) {
+            let skipped = silent_master.skipped(&config.master_addresses);
+            let leader = if !skipped.is_empty() {
                 // Asked at all, a master that stopped answering would hold the
                 // lookup until it times out, and the others' answers can
                 // still name it, whichever master this stream was to.
-                leader_other_than(config, state, silent, target_addr, pulse).await
+                leader_other_than(config, state, &skipped, target_addr, pulse).await
             } else {
                 refresh_leader_from_peers(config, state, target_addr, pulse).await
             };
@@ -311,84 +313,95 @@ async fn heartbeat_once(
 /// Mirrors Go's silentMasterSkip.
 const SILENT_MASTER_SKIP: Duration = Duration::from_secs(15);
 
-/// The master a heartbeat stream last left because it stopped answering,
-/// which `heartbeat_once` asks the other masters about instead of dialing it
-/// for `skip`. Mirrors Go's silentMaster.
+/// The masters heartbeat streams left because they stopped answering, which
+/// `heartbeat_once` asks the other masters about instead of dialing, each
+/// for `skip`. Mirrors Go's silentMasters.
 struct SilentMasterSkip {
     skip: Duration,
-    /// The master's HTTP address, and until when it is skipped.
-    left: Option<(String, tokio::time::Instant)>,
+    /// Until when each master is skipped, by HTTP address.
+    left: HashMap<String, tokio::time::Instant>,
 }
 
 impl SilentMasterSkip {
     fn new(skip: Duration) -> Self {
-        Self { skip, left: None }
+        Self {
+            skip,
+            left: HashMap::new(),
+        }
     }
 
+    /// Starts the skip of `master`. Each master keeps its own skip, so one
+    /// more going silent does not end the skip of an earlier one; skips that
+    /// are over are dropped.
     fn left(&mut self, master: &str) {
-        self.left = Some((
-            to_http_address(master).into_owned(),
-            tokio::time::Instant::now() + self.skip,
-        ));
-    }
-
-    /// The HTTP address of that master while its skip lasts and other
-    /// masters remain to ask.
-    fn active(&self, masters: &[String]) -> Option<&str> {
+        let now = tokio::time::Instant::now();
+        self.left.retain(|_, until| now < *until);
         self.left
-            .as_ref()
-            .filter(|(master, until)| {
-                tokio::time::Instant::now() < *until
-                    && masters
-                        .iter()
-                        .any(|m| to_http_address(m) != master.as_str())
-            })
-            .map(|(master, _)| master.as_str())
+            .insert(to_http_address(master).into_owned(), now + self.skip);
     }
 
-    /// Whether `target` is that master.
+    /// The HTTP addresses of the masters whose skips last, while some other
+    /// master remains to ask; none otherwise.
+    fn skipped(&self, masters: &[String]) -> Vec<&str> {
+        let now = tokio::time::Instant::now();
+        let skipped: Vec<&str> = self
+            .left
+            .iter()
+            .filter(|(_, until)| now < **until)
+            .map(|(master, _)| master.as_str())
+            .collect();
+        if masters
+            .iter()
+            .all(|m| skipped.contains(&to_http_address(m).as_ref()))
+        {
+            return Vec::new();
+        }
+        skipped
+    }
+
+    /// Whether `target` is one of them.
     fn skips(&self, masters: &[String], target: &str) -> bool {
-        self.active(masters)
-            .is_some_and(|silent| to_http_address(target) == silent)
+        let target = to_http_address(target);
+        self.skipped(masters).contains(&target.as_ref())
     }
 }
 
-/// Stands in for a heartbeat to the master a stream just left because it
+/// Stands in for a heartbeat to a master a stream just left because it
 /// stopped answering: dialing it again would only wait out another timeout.
-/// Returns the leader the other masters name, for the loop to dial next;
-/// while they still name the silent one, or none, gives them a second.
-/// Mirrors Go's askAboutSilentMaster.
+/// Returns the leader the masters other than `skipped` name, for the loop to
+/// dial next; while they still name a skipped one, or none, gives them a
+/// second. Mirrors Go's askAboutSilentMaster.
 async fn ask_about_silent_master(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
-    silent: &str,
+    skipped: &[&str],
     timeout: Duration,
 ) -> Option<String> {
-    if let Some(leader) = leader_other_than(config, state, silent, "", timeout).await {
+    if let Some(leader) = leader_other_than(config, state, skipped, "", timeout).await {
         return Some(leader);
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     None
 }
 
-/// Asks the other masters who leads, `last` last, passing over answers that
-/// still name `silent`, and publishes and returns the first other leader
-/// named. Each master gets its share of what is left of `timeout`, so one
-/// that takes the call and never answers does not keep the rest unasked.
-/// Without a leader it publishes none, as `refresh_leader_from_peers` does
-/// without an answer. Mirrors Go's leaderOtherThan.
+/// Asks the masters other than `skipped` (HTTP addresses) who leads, `last`
+/// last, passing over answers that still name a skipped one, and publishes
+/// and returns the first other leader named. Each master gets its share of
+/// what is left of `timeout`, so one that takes the call and never answers
+/// does not keep the rest unasked. Without a leader it publishes none, as
+/// `refresh_leader_from_peers` does without an answer. Mirrors Go's
+/// leaderOtherThan.
 async fn leader_other_than(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
-    silent: &str,
+    skipped: &[&str],
     last: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let silent_http = to_http_address(silent).into_owned();
     let others: Vec<String> = config
         .master_addresses
         .iter()
-        .filter(|m| to_http_address(m) != silent_http.as_str())
+        .filter(|m| !skipped.contains(&to_http_address(m).as_ref()))
         .cloned()
         .collect();
     let others = masters_asking_last(&others, last);
@@ -405,7 +418,7 @@ async fn leader_other_than(
         let lookup = try_get_master_configuration(&grpc_addr, tls);
         if let Ok(Ok(resp)) = tokio::time::timeout(share, lookup).await
             && !resp.leader.is_empty()
-            && to_http_address(&resp.leader) != silent_http.as_str()
+            && !skipped.contains(&to_http_address(&resp.leader).as_ref())
         {
             leader = Some(resp.leader);
             break;
@@ -3399,7 +3412,7 @@ mod tests {
         assert_eq!(silent_streams.load(Ordering::SeqCst), 1);
         assert_eq!(state.current_master().await, successor);
 
-        let until = silent_master.left.as_ref().unwrap().1;
+        let until = silent_master.left[to_http_address(&silent).as_ref()];
         tokio::time::sleep_until(until).await;
         heartbeat_once_to_silent!();
         assert_eq!(
@@ -3744,8 +3757,59 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
 
-        let named = ask_about_silent_master(&config, &state, &silent, Duration::from_secs(1)).await;
+        let silent_http = to_http_address(&silent).into_owned();
+        let named = ask_about_silent_master(
+            &config,
+            &state,
+            &[silent_http.as_str()],
+            Duration::from_secs(1),
+        )
+        .await;
         assert_eq!(named.as_deref(), Some(successor.as_str()));
+    }
+
+    // Each master left for silence keeps its own skip: when a second one goes
+    // silent, a follower that still names the first does not lead back to
+    // it. With every master left for silence, none is skipped. Mirrors Go's
+    // TestHeartbeatKeepsSkippingASilentMasterWhenAnotherGoesSilent.
+    #[tokio::test]
+    async fn test_heartbeat_keeps_skipping_a_silent_master_when_another_goes_silent() {
+        let first = "first.example.com:9333.19333".to_string();
+        let second = "second.example.com:9333.19333".to_string();
+        let successor = "successor.example.com:9333.19333".to_string();
+        let (stale, _) = start_naming_follower(&first).await;
+        let (knowing, _) = start_naming_follower(&successor).await;
+        let mut config = test_config();
+        config.master_addresses = vec![
+            first.clone(),
+            second.clone(),
+            stale.clone(),
+            knowing.clone(),
+        ];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let mut silent_master = SilentMasterSkip::new(Duration::from_secs(3600));
+
+        silent_master.left(&first);
+        silent_master.left(&second);
+        assert!(
+            silent_master.skips(&config.master_addresses, &first),
+            "the first master left for silence is no longer skipped once a second one went silent"
+        );
+        let skipped = silent_master.skipped(&config.master_addresses);
+        let named =
+            ask_about_silent_master(&config, &state, &skipped, Duration::from_secs(1)).await;
+        assert_eq!(named.as_deref(), Some(successor.as_str()));
+
+        silent_master.left(&stale);
+        silent_master.left(&knowing);
+        for master in &config.master_addresses {
+            assert!(
+                !silent_master.skips(&config.master_addresses, master),
+                "with every master left for silence, {} is still skipped",
+                master
+            );
+        }
     }
 
     // A slow handler is not a silent master: the reader goes on reading the

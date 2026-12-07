@@ -205,12 +205,11 @@ type MasterClient struct {
 	lancePort  uint32
 	s3Endpoint string
 
-	// silentMaster is the master this client last left because it stopped
-	// answering, and silentMasterUntil until when tryAllMasters leaves it out
-	// while there are other masters to try. Only the goroutine that keeps the
-	// client connected uses them.
-	silentMaster      pb.ServerAddress
-	silentMasterUntil time.Time
+	// silentMasters holds, by http address, until when tryAllMasters leaves
+	// out each master this client left because it stopped answering, while
+	// there are other masters to try. Only the goroutine that keeps the
+	// client connected uses it.
+	silentMasters map[string]time.Time
 }
 
 // SetAnnounceCh sets a channel that must be closed before this client
@@ -348,12 +347,33 @@ var errMasterSilent = errors.New("master went silent")
 // before this client noticed.
 var silentMasterSkip = 3 * constants.MasterPulsePeriod
 
-// skipsSilentMaster reports whether tryAllMasters leaves master out as the one
-// the client last left because it stopped answering: until silentMasterSkip
-// is over, and while masters holds others to try.
+// leftSilentMaster starts the skip of master, which the client just left
+// because it stopped answering. Each such master keeps its own skip, so one
+// more going silent does not end the skip of an earlier one; skips that are
+// over are dropped.
+func (mc *MasterClient) leftSilentMaster(master pb.ServerAddress) {
+	now := time.Now()
+	for m, until := range mc.silentMasters {
+		if !now.Before(until) {
+			delete(mc.silentMasters, m)
+		}
+	}
+	if mc.silentMasters == nil {
+		mc.silentMasters = make(map[string]time.Time)
+	}
+	mc.silentMasters[master.ToHttpAddress()] = now.Add(silentMasterSkip)
+}
+
+// skipsSilentMaster reports whether tryAllMasters leaves master out as one
+// the client left because it stopped answering: until its silentMasterSkip
+// is over, and while masters holds one that is not skipped to try.
 func (mc *MasterClient) skipsSilentMaster(master pb.ServerAddress, masters []pb.ServerAddress) bool {
-	return mc.silentMaster != "" && master.Equals(mc.silentMaster) && time.Now().Before(mc.silentMasterUntil) &&
-		slices.ContainsFunc(masters, func(m pb.ServerAddress) bool { return !m.Equals(mc.silentMaster) })
+	now := time.Now()
+	skipping := func(m pb.ServerAddress) bool {
+		until, ok := mc.silentMasters[m.ToHttpAddress()]
+		return ok && now.Before(until)
+	}
+	return skipping(master) && slices.ContainsFunc(masters, func(m pb.ServerAddress) bool { return !skipping(m) })
 }
 
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
@@ -518,7 +538,7 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			case errors.Is(context.Cause(ctx), errMasterSilent):
 				glog.V(0).Infof("%s.%s masterClient heard nothing from %s for %v, reconnecting", mc.FilerGroup, mc.clientType, master, silenceTimeout)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
-				mc.silentMaster, mc.silentMasterUntil = master, time.Now().Add(silentMasterSkip)
+				mc.leftSilentMaster(master)
 				if mc.skipsSilentMaster(master, mc.masterInstances()) {
 					glog.V(0).Infof("%s.%s masterClient tries the other masters before %s again for %v", mc.FilerGroup, mc.clientType, master, silentMasterSkip)
 				}
