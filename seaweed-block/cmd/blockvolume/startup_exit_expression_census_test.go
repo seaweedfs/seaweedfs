@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"strconv"
 	"testing"
 )
 
@@ -34,8 +35,16 @@ func holderExitExpressionProblems(source []byte) ([]token.Position, error) {
 				problems = append(problems, fset.Position(ret.Pos()))
 				return true
 			}
-			if _, literal := ret.Results[0].(*ast.BasicLit); literal {
-				return true // covered by TestHolderExitCensus after registry composition
+			if literal, ok := ret.Results[0].(*ast.BasicLit); ok {
+				// The older process owners are covered by TestHolderExitCensus.
+				// These helper boundaries must carry failures through exits.
+				if fn.Name.Name == "providerStartupFailure" || fn.Name.Name == "storageStartupFailure" || fn.Name.Name == "nvmeTargetStartExit" {
+					value, err := strconv.Atoi(literal.Value)
+					if literal.Kind != token.INT || err != nil || value != 0 {
+						problems = append(problems, fset.Position(ret.Pos()))
+					}
+				}
+				return true
 			}
 			allowed := false
 			if call, ok := ret.Results[0].(*ast.CallExpr); ok {
@@ -85,6 +94,22 @@ func TestHolderExitExpressionCensusRejectsNamedBareReturn(t *testing.T) {
 	problems, err := holderExitExpressionProblems(source)
 	if err != nil || len(problems) != 1 {
 		t.Fatalf("named-result bare return escaped: problems=%v err=%v", problems, err)
+	}
+}
+
+func TestHolderExitExpressionCensusRejectsHelperLiteralStatus(t *testing.T) {
+	for _, owner := range []string{"providerStartupFailure", "storageStartupFailure", "nvmeTargetStartExit"} {
+		for _, status := range []string{"1", "75", "78"} {
+			source := []byte("package main; func " + owner + "() int { return " + status + " }")
+			problems, err := holderExitExpressionProblems(source)
+			if err != nil || len(problems) != 1 {
+				t.Errorf("%s literal %s escaped: problems=%v err=%v", owner, status, problems, err)
+			}
+		}
+		problems, err := holderExitExpressionProblems([]byte("package main; func " + owner + "() int { return 0 }"))
+		if err != nil || len(problems) != 0 {
+			t.Errorf("%s success refused: problems=%v err=%v", owner, problems, err)
+		}
 	}
 }
 

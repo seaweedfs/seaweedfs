@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -89,6 +91,50 @@ func TestStartupProbeLatchSurvivesCleanupCancellation(t *testing.T) {
 			}
 			if !cleanupCalled || code != 75 || record.Code != 75 || record.Reason != "startup_probe_timeout" {
 				t.Fatalf("production cleanup cancellation replaced startup failure: cleanup=%v exit=%d record=%s", cleanupCalled, code, raw)
+			}
+		})
+	}
+}
+
+func TestDurableStartupCauseSurvivesCureAndDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   codes.Code
+		reason string
+	}{
+		{"timeout", codes.DeadlineExceeded, "startup_probe_timeout"},
+		{"unavailable", codes.Unavailable, "remote_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, status.Error(tc.code, "filer.example:18888 "+strings.Repeat("x", 2048)))
+			out := durableStartupFailure(err, "provider_open_failed")
+			want := err.Error()[:1024]
+			var line bytes.Buffer
+			f := flags{durableRoot: t.TempDir()}
+			<-beginExitDiagnostics(f, out, &line)
+			raw, readErr := os.ReadFile(lastExitPath(f))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			var record struct {
+				Code   int
+				Reason string
+				Detail string
+				Facts  struct {
+					Cause string `json:"cause"`
+				}
+			}
+			if err := json.Unmarshal(raw, &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.Code != 75 || record.Reason != tc.reason || record.Facts.Cause != want {
+				t.Fatalf("lost bounded filer cause: code=%d reason=%s cause=%q", record.Code, record.Reason, record.Facts.Cause)
+			}
+			if record.Detail != out.detail || !strings.Contains(record.Detail, "filer") || strings.Contains(record.Detail, "filer.example") {
+				t.Fatalf("detail no longer carries the cure: %q", record.Detail)
+			}
+			if !strings.Contains(line.String(), fmt.Sprintf("cause=%q", want)) || strings.Contains(line.String(), strings.Repeat("x", 1025)) {
+				t.Fatalf("final line lost or exceeded cause bound: %s", line.String())
 			}
 		})
 	}

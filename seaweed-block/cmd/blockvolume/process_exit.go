@@ -389,7 +389,7 @@ func durableStartupFailure(err error, fallbackReason string) workspaceExit {
 	if reason == "storage_open_failed" {
 		reason = fallbackReason
 	}
-	out := workspaceExit{code: code, reason: reason, detail: err.Error()}
+	out := workspaceExit{code: code, reason: reason, detail: err.Error(), facts: holderExitFacts{Cause: boundedExitCause(err.Error())}}
 	switch reason {
 	case "startup_probe_timeout":
 		out.detail = "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store that stays full can also stall the filer metadata - add capacity"
