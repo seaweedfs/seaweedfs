@@ -138,23 +138,44 @@ func TestOpsChunkPlainDetachAbortedOnPollIsReportedAsIs(t *testing.T) {
 }
 
 // Only the typed 409 settles the detach: detach_aborted with any other
-// status is not the holder's settled answer and stays unknown (exit 3).
+// status, or without the detach's id, is not the holder's settled answer
+// and stays unknown (exit 3), whatever its retryable flag, as the first
+// answer or on a poll.
 func TestOpsChunkPlainDetachAbortedWithAnotherStatusStaysUnknown(t *testing.T) {
-	for _, status := range []int{200, 202, 500, 503} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				posts := 0
-				installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
-					if r.Method == http.MethodPost {
-						posts++
+	const withID = `{"apiVersion":1,"code":"detach_aborted","cutID":"d1","message":"durable: detach aborted"%s}`
+	type reply struct {
+		name   string
+		status int
+		body   string
+	}
+	var replies []reply
+	flags := map[string]string{"true": `,"retryable":true`, "false": `,"retryable":false`, "missing": ``}
+	for _, f := range []string{"true", "false", "missing"} {
+		for _, status := range []int{200, 202, 500, 503} {
+			replies = append(replies, reply{fmt.Sprintf("%d-retryable-%s", status, f), status, fmt.Sprintf(withID, flags[f])})
+		}
+		replies = append(replies, reply{"409-no-id-retryable-" + f, 409, `{"apiVersion":1,"code":"detach_aborted","message":"durable: detach aborted"` + flags[f] + `}`})
+	}
+	for _, polled := range []bool{false, true} {
+		for _, r := range replies {
+			t.Run(fmt.Sprintf("polled=%v/%s", polled, r.name), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					posts := 0
+					installCutPollTransport(t, func(req *http.Request) (*http.Response, error) {
+						if req.Method == http.MethodPost {
+							posts++
+							if polled {
+								return cutPollReply(202, `{"apiVersion":1,"code":"in_progress","cutID":"d1","sequence":1}`), nil
+							}
+						}
+						return cutPollReply(r.status, r.body), nil
+					})
+					code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
+					if code != 3 || posts != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) {
+						t.Fatalf("exit=%d posts=%d stdout=%q, want unknown (exit 3) after one POST", code, posts, out)
 					}
-					return cutPollReply(status, `{"apiVersion":1,"code":"detach_aborted","cutID":"d1","message":"durable: detach aborted","retryable":true}`), nil
 				})
-				code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
-				if code != 3 || posts != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) {
-					t.Fatalf("status %d: exit=%d posts=%d stdout=%q, want unknown (exit 3) after one POST", status, code, posts, out)
-				}
 			})
-		})
+		}
 	}
 }

@@ -172,7 +172,7 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 						return chunkExitFailed
 					}
 					return chunkExitCutBusy
-				} else if id == "" && name == "detach" && resp.StatusCode != http.StatusAccepted && answer.ID == "" {
+				} else if id == "" && name == "detach" && resp.StatusCode != http.StatusAccepted && answer.ID == "" && answer.Code != codeDetachAbortedCLI {
 					// A plain detach refused at admission started nothing: report the
 					// typed refusal as it is (the detach keeps its existing failure answer).
 					if err := writeAll(stdout, raw); err != nil {
@@ -189,6 +189,10 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 						return chunkExitFailed
 					}
 					return chunkExitFailed
+				} else if name == "detach" && answer.Code == codeDetachAbortedCLI {
+					// Any other detach_aborted answer (another status, or no id
+					// for this detach) settles nothing, whatever its retryable
+					// flag: the outcome stays unknown.
 				} else if answer.Code == "unknown_cut_id" && answer.ID == id && id != "" {
 					return unknown("holder no longer knows this id")
 				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
