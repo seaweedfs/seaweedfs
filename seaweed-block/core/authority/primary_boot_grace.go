@@ -31,8 +31,9 @@ import "time"
 // controller this is enforced once, at ingestion: a supported snapshot
 // that carries a superseded slot fact its decision depends on is a stale
 // snapshot, and no decision branch runs on it (supersededFactsLocked).
-// The decision depends on the current primary's fact, and on the process
-// of every replica the gate's evidence came from; other superseded facts
+// The decision depends on every fact while the volume has no line, on
+// the current primary's fact, and on the process of every replica the
+// gate's evidence came from; other superseded facts
 // defer to the newest recorded one, which keeps the gate's decision when a
 // survivor reports during its probe. The master's
 // promotion gates read the observation store, which keeps only the
@@ -57,6 +58,9 @@ func bootGraceKey(volumeID, replicaID string) string { return volumeID + "/" + r
 // observation time with another incarnation) that its decision depends
 // on. Such a snapshot is stale: it must neither change history nor drive
 // any decision. The decision depends on:
+//   - every slot fact while the volume has no line: the first bind is
+//     decided from the facts alone, and an older fact of a restarted
+//     process would bind it at its old address;
 //   - the current primary's fact: a primary that reported again may no
 //     longer be the one the gate replaced;
 //   - the process of a replica the gate's evidence came from (it carries
@@ -81,7 +85,7 @@ func (c *TopologyController) supersededFactsLocked(vol VolumeTopologySnapshot) b
 		if !superseded {
 			continue
 		}
-		if slot.ReplicaID == vol.Authority.ReplicaID {
+		if !vol.Authority.Assigned || slot.ReplicaID == vol.Authority.ReplicaID {
 			return true
 		}
 		evidenceFrom := slot.FenceCounted || slot.PromotionEvidence.Kind != 0
