@@ -16,30 +16,39 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
-// snapshotHeadAnswer stands for P, the bound within which an in-flight HEAD
-// write answers. The detach below is requested well inside it.
-const snapshotHeadAnswer = time.Second
-
-// answerWithinPFiler holds the scheduled snapshot's commit HEAD write for
-// snapshotHeadAnswer, then lands it. A cancellation that reaches the write
-// while it is held is recorded, and the write then answers the cancellation
-// without landing.
-type answerWithinPFiler struct {
+// stopBoundaryFiler holds the scheduled snapshot's commit HEAD write until
+// the snapshot's pass context ends: the detach stopping the periodic loop,
+// its stop boundary. At that moment a write whose own context ended with
+// the pass was cancelled mid-flight: it is recorded and answers the
+// cancellation without landing. Otherwise the write lands. A detach that
+// never reaches the boundary fails the test at the safety bound.
+type stopBoundaryFiler struct {
 	chunkstore.Filer
 	armed     atomic.Bool
 	once      atomic.Bool
 	entered   chan struct{}
+	pass      atomic.Value // the context of the scheduled snapshot's pass
 	cancelled atomic.Bool
+	noStop    atomic.Bool
 }
 
-func (f *answerWithinPFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+const stopBoundarySafety = 10 * time.Second
+
+func (f *stopBoundaryFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
 	if f.armed.Load() && e.Name == layout.HeadName && bytes.Contains(e.Content, []byte(`"interrupted"`)) && f.once.CompareAndSwap(false, true) {
 		close(f.entered)
+		pass, _ := f.pass.Load().(context.Context)
+		if pass == nil {
+			pass = context.Background()
+		}
 		select {
-		case <-ctx.Done():
+		case <-pass.Done():
+		case <-time.After(stopBoundarySafety):
+			f.noStop.Store(true)
+		}
+		if ctx.Err() != nil {
 			f.cancelled.Store(true)
 			return ctx.Err()
-		case <-time.After(snapshotHeadAnswer):
 		}
 	}
 	return f.Filer.UpdateEntry(ctx, dir, e, expected)
@@ -48,7 +57,8 @@ func (f *answerWithinPFiler) UpdateEntry(ctx context.Context, dir string, e *fil
 // CutTime r9: a detach preempts the holder's scheduled snapshot only at a
 // request boundary. The snapshot's HEAD write already in flight is not
 // cancelled; it answers within P, and the detach's capture CAS reads HEAD
-// after it. Here the snapshot's cut had nothing to publish, so the write is
+// after it. The write is held until the detach's stop boundary, so the
+// overlap does not depend on how long the guest's write takes. Here the snapshot's cut had nothing to publish, so the write is
 // the snapshot's own commit; the guest writes while it is in flight, so the
 // detach's final cut has data to publish. On a volume never cut, the first
 // scheduled snapshot runs right after the attach, by itself.
@@ -67,7 +77,7 @@ func TestDetachDoesNotCancelTheSnapshotHeadWriteInFlight(t *testing.T) {
 
 func testDetachWithSnapshotHeadInFlight(t *testing.T, plain, cutFirst bool) {
 	fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
-	f := &answerWithinPFiler{Filer: fixture.Filer, entered: make(chan struct{})}
+	f := &stopBoundaryFiler{Filer: fixture.Filer, entered: make(chan struct{})}
 	cat, err := chunkstore.NewBCatalog(f, fixture.Blobs, "/provider-test")
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +89,7 @@ func testDetachWithSnapshotHeadInFlight(t *testing.T, plain, cutFirst bool) {
 		if !f.armed.Load() {
 			return &durable.SnapshotSkip{Reason: "fixture not armed"}
 		}
+		f.pass.Store(ctx)
 		_, err := p.SnapshotVolume(ctx, volume, "interrupted", layout.SnapshotMeta{Class: layout.ClassScheduled})
 		return err
 	}
@@ -126,6 +137,9 @@ func testDetachWithSnapshotHeadInFlight(t *testing.T, plain, cutFirst bool) {
 		r, _, err = p.DetachVolumePlain(ctx, "v1")
 	} else {
 		r, _, err = p.DetachVolume(ctx, "v1")
+	}
+	if f.noStop.Load() {
+		t.Errorf("the detach never stopped the snapshot's pass while its HEAD write was held")
 	}
 	if f.cancelled.Load() {
 		t.Errorf("the detach cancelled the snapshot's HEAD write in flight")

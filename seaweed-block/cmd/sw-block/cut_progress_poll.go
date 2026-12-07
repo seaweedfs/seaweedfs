@@ -179,9 +179,10 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 						return chunkExitFailed
 					}
 					return chunkExitFailed
-				} else if name == "detach" && answer.Code == codeDetachAbortedCLI && resp.StatusCode != http.StatusAccepted && answer.ID != "" && (id == "" || answer.ID == id) {
-					// The holder proved this detach published nothing and serves
-					// again: a definite answer, first or polled, never unknown.
+				} else if name == "detach" && answer.Code == codeDetachAbortedCLI && resp.StatusCode == http.StatusConflict && answer.ID != "" && (id == "" || answer.ID == id) {
+					// A typed 409: the holder proved this detach published nothing
+					// and serves again. A definite answer, first or polled; any
+					// other status with this code stays unknown.
 					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
 					if err := writeAll(stdout, raw); err != nil {
 						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -134,4 +135,26 @@ func TestOpsChunkPlainDetachAbortedOnPollIsReportedAsIs(t *testing.T) {
 			t.Fatalf("exit=%d posts=%d polls=%d elapsed=%s stdout=%q, want the detach_aborted answer as is (exit 1) after one poll", code, posts, polls, time.Since(start), out)
 		}
 	})
+}
+
+// Only the typed 409 settles the detach: detach_aborted with any other
+// status is not the holder's settled answer and stays unknown (exit 3).
+func TestOpsChunkPlainDetachAbortedWithAnotherStatusStaysUnknown(t *testing.T) {
+	for _, status := range []int{200, 202, 500, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				posts := 0
+				installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						posts++
+					}
+					return cutPollReply(status, `{"apiVersion":1,"code":"detach_aborted","cutID":"d1","message":"durable: detach aborted","retryable":true}`), nil
+				})
+				code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
+				if code != 3 || posts != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) {
+					t.Fatalf("status %d: exit=%d posts=%d stdout=%q, want unknown (exit 3) after one POST", status, code, posts, out)
+				}
+			})
+		})
+	}
 }

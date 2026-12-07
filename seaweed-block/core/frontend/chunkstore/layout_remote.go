@@ -1210,12 +1210,23 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if l.manifestSizesV11() {
 		req.ManifestBytes = &size
 	}
-	write, cancel, err := sessionHeadWrite(ctx)
-	if err != nil {
-		return err
+	// As for a cut's commit, the plan and the object check run under the
+	// caller's budget, before the HEAD step; only that step is bounded by P.
+	plan, err := layout.PlanCommit(l.vol.Name, req, true)
+	if err == nil {
+		req.Plan = &plan
+		err = layout.CheckCommitObjects(ctx, h, cutVerificationObjects{l.st}, l.vol.Name, l.me, req)
 	}
-	got, err := layout.RunCommit(l.atFormatLevel(write), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
-	cancel()
+	var got layout.Head
+	if err == nil {
+		req.ObjectsChecked = true
+		write, cancel, werr := sessionHeadWrite(ctx)
+		if werr != nil {
+			return werr
+		}
+		got, err = layout.RunCommit(l.atFormatLevel(write), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
+		cancel()
+	}
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil
