@@ -327,20 +327,7 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 func (s *WALStore) walUsedFraction() float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	w := s.v3.w
-	if w == nil {
-		// Not a capacity decision: append must retain its typed binding refusal
-		// without waiting for pressure that cannot be relieved before Recover.
-		return 0
-	}
-	d, floor, valid := s.v3.pub.walSnapshotV3()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !valid || d.WALSize == 0 || d.Nonce != w.nonce || w.head < floor || w.head-floor > d.WALSize {
-		return 0 // append's binding validation still refuses; this grants no reuse
-	}
-	return float64(w.head-floor) / float64(d.WALSize)
+	return s.walPressureRLocked()
 }
 
 func retainedLSNFromCheckpoint(checkpointLSN uint64) uint64 {
@@ -544,7 +531,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	}
 	defer s.lifecycleMu.RUnlock()
 
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return 0, err
 	}
 	fastLocked, err := s.lockFastWALAppend(ctx, deadline, 1)
@@ -583,7 +570,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 		s.mu.Unlock()
 		return 0, err
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		s.mu.Unlock()
 		return 0, err
 	}
@@ -592,7 +579,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	appendStart := time.Now()
 	var walRelOff uint64
 
-	walRelOff, err = s.appendWriteV3(lba, data, lsn, func() error { return s.writeBudgetError(ctx, deadline) })
+	walRelOff, err = s.appendWriteV3(lba, data, lsn, func() error { return s.writeBudgetError(ctx, deadline, nil) })
 
 	s.instr.appendLatency.Observe(time.Since(appendStart))
 	// A failed pwrite may still leave complete records or padding in the file.
@@ -653,7 +640,7 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	}
 	defer s.lifecycleMu.RUnlock()
 
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return nil, err
 	}
 	fastLocked, err := s.lockFastWALAppend(ctx, deadline, len(blocks))
@@ -690,14 +677,14 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		s.mu.Unlock()
 		return nil, err
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
 	firstLSN := s.nextLSN
 	{
 
-		lsns, err := s.writeBatchV3Locked(startLBA, blocks, firstLSN, func() error { return s.writeBudgetError(ctx, deadline) })
+		lsns, err := s.writeBatchV3Locked(startLBA, blocks, firstLSN, func() error { return s.writeBudgetError(ctx, deadline, nil) })
 		s.mu.Unlock()
 		return lsns, err
 	}
