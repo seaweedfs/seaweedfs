@@ -395,7 +395,7 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
 	case errors.Is(err, storage.ErrChunkLayerFenced):
 		return http.StatusConflict, codeFenced, false
-	case errors.Is(err, storage.ErrCutStalled):
+	case errors.Is(err, storage.ErrCutStalled) && !errors.Is(err, storage.ErrChunkRemoteFull):
 		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
 		return http.StatusConflict, codeInProgress, true
