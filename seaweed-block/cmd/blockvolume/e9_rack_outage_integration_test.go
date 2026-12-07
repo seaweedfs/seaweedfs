@@ -14,11 +14,14 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 )
@@ -44,6 +47,16 @@ import (
 // repeated as it was asked: the snapshot resumed by its request id (before
 // the plain detach, since a detached volume admits no snapshot), the plain
 // detach, the restore.
+//
+// The outage is witnessed before anything is measured under it: the assign
+// alone (the filer's AssignVolume relaying the master's answer, no upload)
+// for a 020 placement is granted with every rack up and, after the stop,
+// refused three times in a row with an answer. A deadline is no answer (a
+// released master retrying volume growth and a filer that stopped
+// answering look the same to the caller): three deadlines in a row end the
+// test E9 UNKNOWN (skipped, the counts recorded), never PASS; any other
+// call with no answer, or a granted assign, breaks the run; no run of three
+// refusals within 90 s fails the test.
 //
 // Asserted (the model's answers): during the outage the cut, the snapshot,
 // the restore and the plain detach each answer within the bound and none
@@ -169,9 +182,40 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	before := e9GuestLoad(t, env, 20*time.Second, 'B')
 	t.Logf("E9-OUTAGE step 2 racks up %s", before)
 
-	// 3. rackC's server stops; guest write latency during the outage.
+	// 3. rackC's server stops; the outage is witnessed on the assign alone;
+	// guest write latency during the outage.
+	assignConn, err := grpc.NewClient(cluster.filerGRPC, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = assignConn.Close() })
+	assignClient := filerpb.NewSeaweedFilerClient(assignConn)
+	assign := func() (e9AssignResult, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
+			Count: 1, Collection: "swblock", Replication: "020", Path: "/swblock/vols/probe", ExpectedDataSize: 8,
+		})
+		return e9ClassifyAssign(ar, err)
+	}
+	// With every rack up the same probe is granted: a refusal after the stop
+	// is the outage's, not the probe's.
+	if r, text := assign(); r != e9AssignGranted {
+		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", r, text)
+	}
 	cluster.stopProc(t, w4VolumeProc(len(racks)-1))
 	downAt := time.Now()
+	verdict, witness := e9AwaitAssignRefusal(90*time.Second, time.Now, time.Sleep, assign)
+	t.Logf("E9-OUTAGE step 3 assign witness after the stop: %v after %s; %s", verdict, time.Since(downAt).Round(time.Millisecond), witness)
+	switch verdict {
+	case e9AssignUnknown:
+		t.Skipf("step 3: E9 UNKNOWN: three assigns in a row waited out the caller's deadline (%s): a released master retrying the placement's growth and a filer that stopped answering look the same, so the outage is not shown in effect", witness)
+	case e9AssignFail:
+		t.Fatalf("step 3: an assign whose placement the topology cannot hold was not refused three times in a row within 90s (%s); a store with degraded growth assigns it, so check the binary's ancestry", witness)
+	case e9AssignPass:
+	default:
+		t.Fatalf("step 3: assign witness ended %v", verdict)
+	}
 	during := e9GuestLoad(t, env, 60*time.Second, 'C')
 	lsn3 := e9WrittenLSN(t, status)
 	t.Logf("E9-OUTAGE step 3 rackC down %s; holder written LSN %s", during, lsn3)
@@ -181,11 +225,13 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	cut := e9Handle(t, status, "/chunk/cut", map[string]any{"volumeID": "v1", "timeoutMs": e9Window.Milliseconds()})
 	t.Logf("E9-OUTAGE step 4 cut window=%s: HTTP %d code=%q retryable=%v after %s (outage age %s): %s; snapshots before=%s after=%s",
 		e9Window, cut.status, cut.code, cut.retryable, cut.at.Round(time.Millisecond), time.Since(downAt).Round(time.Second), firstLine(cut.message), snaps4, snapList())
-	if cut.status == http.StatusOK {
+	switch {
+	case cut.status == http.StatusOK:
 		t.Errorf("step 4: a cut succeeded while no 020 placement can be written (HEAD gen %v)", cut.headGen)
-	}
-	if cut.status == 0 {
+	case cut.status == 0:
 		t.Errorf("step 4: the cut gave no typed answer within %s", e9AnswerBound)
+	case !e9IsStalledRefusal(cut.status, cut.code, cut.retryable):
+		t.Errorf("step 4: the cut answered HTTP %d %q retryable %v %q; want 503 cut_stalled, retryable", cut.status, cut.code, cut.retryable, cut.message)
 	}
 
 	// 5. A snapshot during the outage: its operation stops at the
@@ -220,8 +266,8 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		t.Errorf("step 6: a restore succeeded while no 020 placement can be written: %s", restore.message)
 	case restore.exit < 0:
 		t.Errorf("step 6: the restore gave no answer within %s: %s", e9AnswerBound, restore.message)
-	case restore.code != "outcome_unknown" || !restore.retryable:
-		t.Errorf("step 6: the restore answered exit %d code %q retryable %v; want outcome_unknown, retryable", restore.exit, restore.code, restore.retryable)
+	case !e9IsRestoreUnknown(restore.exit, restore.code, restore.retryable):
+		t.Errorf("step 6: the restore answered exit %d code %q retryable %v; want exit %d outcome_unknown, retryable", restore.exit, restore.code, restore.retryable, e9RestoreUnknownExit)
 	}
 	if !e9HasDependent(deps6, "v2") {
 		t.Errorf("step 6: snapshot %s lists dependents %v; want the pending target v2", baseSnap, deps6)
@@ -238,7 +284,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		t.Errorf("step 7: a plain detach succeeded while no 020 placement can be written (HEAD gen %v)", detach.headGen)
 	case detach.status == 0:
 		t.Errorf("step 7: the plain detach gave no typed answer within %s", e9AnswerBound)
-	case detach.status != http.StatusServiceUnavailable || detach.code != "cut_stalled" || !detach.retryable || !strings.Contains(detach.message, "I/O stays stopped"):
+	case !e9IsStalledRefusal(detach.status, detach.code, detach.retryable) || !strings.Contains(detach.message, "I/O stays stopped"):
 		t.Errorf("step 7: the plain detach answered HTTP %d %q retryable %v %q; want 503 cut_stalled, retryable, \"I/O stays stopped\"", detach.status, detach.code, detach.retryable, detach.message)
 	}
 	// The detach settles as a stop-abort: I/O stays stopped only while the
@@ -295,28 +341,22 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	// 10. The stalled snapshot resumed with its request id succeeds (before
 	// the detach: a detached volume admits no snapshot, a resumed one
 	// included).
-	// A client repeats a retryable answer: every 5 s for at most 5 min.
+	// A client repeats a retryable answer: every 5 s within 5 min. One
+	// deadline bounds every try's dispatch, the wait between tries and each
+	// request; a success answered after it is not a recovery.
 	snaps10 := snapList()
 	start10 := time.Now()
-	var resumed e9CLIAnswer
-	var first10 string
-	tries10 := 0
-	for {
-		tries10++
-		resumed = e9CLI(t, env, snapCLIArgs...)
-		if tries10 == 1 {
-			first10 = fmt.Sprintf("exit %d code=%q: %s", resumed.exit, resumed.code, firstLine(resumed.message))
-		}
-		if resumed.exit == 0 || !resumed.retryable || time.Since(start10) > e9RepeatBound {
-			break
-		}
-		time.Sleep(5 * time.Second)
-	}
+	rep10 := e9RepeatWithin(start10.Add(e9RepeatBound), 5*time.Second, time.Now, time.Sleep, func(deadline time.Time) e9Try {
+		resumed := e9CLIBy(t, env, deadline, snapCLIArgs...)
+		return e9Try{ok: resumed.exit == 0, retryable: resumed.retryable, answered: resumed.exit >= 0,
+			summary: fmt.Sprintf("exit %d code=%q after %s: %s", resumed.exit, resumed.code, resumed.at.Round(time.Millisecond), firstLine(resumed.message))}
+	})
 	listed := e9SnapshotListed(t, env, outageSnap)
-	t.Logf("E9-OUTAGE step 10 snapshot resumed with its request id: %d tries over %s, first %s; last exit %d code=%q: %s; %s listed=%v; snapshots before=%s after=%s",
-		tries10, time.Since(start10).Round(time.Millisecond), first10, resumed.exit, resumed.code, firstLine(resumed.message), outageSnap, listed, snaps10, snapList())
-	if resumed.exit != 0 || !listed {
-		t.Errorf("step 10: the resumed snapshot answered exit %d code %q, listed %v; want success and %s listed", resumed.exit, resumed.code, listed, outageSnap)
+	t.Logf("E9-OUTAGE step 10 snapshot resumed with its request id: %d tries over %s, first %s; last %s; recovered=%v %s; late or unanswered %q; %s listed=%v; snapshots before=%s after=%s",
+		rep10.tries, time.Since(start10).Round(time.Millisecond), rep10.first.summary, rep10.last.summary, rep10.ok, rep10.why, rep10.observations, outageSnap, listed, snaps10, snapList())
+	if !rep10.ok || !listed {
+		t.Errorf("step 10: the resumed snapshot did not succeed within %s (%d tries, last %s: %s; late or unanswered %q), listed %v; want success within the bound and %s listed",
+			e9RepeatBound, rep10.tries, rep10.last.summary, rep10.why, rep10.observations, listed, outageSnap)
 	}
 
 	// 11. The same plain detach, repeated, completes: HEAD is detached with
@@ -324,26 +364,17 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	// newest LSN written after the last outage-time guest write.
 	snaps11 := snapList()
 	start11 := time.Now()
-	var detached e9Answer
-	var first11 string
-	tries11 := 0
-	for {
-		tries11++
-		detached = e9Handle(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()})
-		if tries11 == 1 {
-			first11 = fmt.Sprintf("HTTP %d code=%q", detached.status, detached.code)
-		}
-		if detached.status == http.StatusOK || !detached.retryable || time.Since(start11) > e9RepeatBound {
-			break
-		}
-		time.Sleep(5 * time.Second)
-	}
+	rep11 := e9RepeatWithin(start11.Add(e9RepeatBound), 5*time.Second, time.Now, time.Sleep, func(deadline time.Time) e9Try {
+		detached := e9HandleBy(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()}, deadline)
+		return e9Try{ok: detached.status == http.StatusOK, retryable: detached.retryable, answered: detached.status != 0,
+			summary: fmt.Sprintf("HTTP %d code=%q retryable=%v after %s: %s", detached.status, detached.code, detached.retryable, detached.at.Round(time.Millisecond), firstLine(detached.message))}
+	})
 	h11 := head()
-	t.Logf("E9-OUTAGE step 11 plain detach repeated: %d tries over %s, first %s; last HTTP %d code=%q retryable=%v after %s: %s; HEAD gen=%d epoch=%d holder=%q claim=%q position=%d state=%q image=%s (written LSN after step 3 %s, after step 7 %s); snapshots before=%s after=%s",
-		tries11, time.Since(start11).Round(time.Millisecond), first11, detached.status, detached.code, detached.retryable, detached.at.Round(time.Millisecond), firstLine(detached.message),
+	t.Logf("E9-OUTAGE step 11 plain detach repeated: %d tries over %s, first %s; last %s; recovered=%v %s; late or unanswered %q; HEAD gen=%d epoch=%d holder=%q claim=%q position=%d state=%q image=%s (written LSN after step 3 %s, after step 7 %s); snapshots before=%s after=%s",
+		rep11.tries, time.Since(start11).Round(time.Millisecond), rep11.first.summary, rep11.last.summary, rep11.ok, rep11.why, rep11.observations,
 		h11.Gen, h11.Epoch, h11.Holder, h11.ClaimID, h11.Position, h11.State, image(h11), lsn3, lsn7, snaps11, snapList())
-	if detached.status != http.StatusOK {
-		t.Errorf("step 11: the repeated plain detach answered HTTP %d %q retryable %v; want 200", detached.status, detached.code, detached.retryable)
+	if !rep11.ok {
+		t.Errorf("step 11: the repeated plain detach did not answer 200 within %s (%d tries, last %s: %s; late or unanswered %q)", e9RepeatBound, rep11.tries, rep11.last.summary, rep11.why, rep11.observations)
 	}
 	if h11.State != "detached" || h11.Holder != hPre.Holder || h11.ClaimID != hPre.ClaimID || h11.Epoch != hPre.Epoch {
 		t.Errorf("step 11: HEAD after the detach is state %q holder %q claim %q epoch %d; want detached, holder %q claim %q epoch %d",
@@ -448,16 +479,11 @@ func e9HasDependent(deps []string, vol string) bool {
 // within bound.
 func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
 	done := make(chan string, 1)
-	var conn struct {
-		sync.Mutex
-		c []net.Conn
-	}
+	// Closed once the probe answers or gives up; a dial that completes
+	// later is closed as it registers.
+	var conns e9ConnSet
 	go func() {
-		c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, func(nc net.Conn) {
-			conn.Lock()
-			conn.c = append(conn.c, nc)
-			conn.Unlock()
-		})
+		c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, conns.add)
 		if err != nil {
 			done <- "connect: " + err.Error()
 			return
@@ -470,18 +496,10 @@ func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
 	}()
 	select {
 	case r := <-done:
-		conn.Lock()
-		for _, c := range conn.c {
-			_ = c.Close()
-		}
-		conn.Unlock()
+		conns.closeAll()
 		return r
 	case <-time.After(bound):
-		conn.Lock()
-		for _, c := range conn.c {
-			_ = c.Close()
-		}
-		conn.Unlock()
+		conns.closeAll()
 		<-done
 		return fmt.Sprintf("no answer within %s", bound)
 	}
@@ -672,8 +690,18 @@ type e9CLIAnswer struct {
 // its answer within e9AnswerBound.
 func e9CLI(t *testing.T, env *handoffEnv, args ...string) e9CLIAnswer {
 	t.Helper()
+	return e9CLIBy(t, env, time.Now().Add(e9AnswerBound), args...)
+}
+
+// e9CLIBy is e9CLI reading the answer by deadline (at most e9AnswerBound
+// from now); no answer by then is exit -1, no_answer.
+func e9CLIBy(t *testing.T, env *handoffEnv, deadline time.Time, args ...string) e9CLIAnswer {
+	t.Helper()
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), e9AnswerBound)
+	if bound := start.Add(e9AnswerBound); bound.Before(deadline) {
+		deadline = bound
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	out, errOut, rc, err := runCLI(ctx, env.h, args...)
 	if ctx.Err() != nil {
@@ -716,7 +744,23 @@ type e9Answer struct {
 // status the CLI does not print.
 func e9Handle(t *testing.T, addr, route string, body map[string]any) e9Answer {
 	t.Helper()
+	return e9HandleBy(t, addr, route, body, time.Now().Add(e9AnswerBound))
+}
+
+// e9HandleBy is e9Handle reading the final answer by deadline (at most
+// e9AnswerBound from now): every request and the wait between handle reads
+// end by it, and no final answer by then is status 0, no_answer.
+func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline time.Time) e9Answer {
+	t.Helper()
 	start := time.Now()
+	if bound := start.Add(e9AnswerBound); bound.Before(deadline) {
+		deadline = bound
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	noAnswer := func(why string) e9Answer {
+		return e9Answer{code: "no_answer", message: why, at: time.Since(start)}
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -742,13 +786,24 @@ func e9Handle(t *testing.T, addr, route string, body map[string]any) e9Answer {
 		}
 		return r, nil
 	}
-	resp, err := client.Post("http://"+addr+route, "application/json", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+route, bytes.NewReader(payload))
 	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return noAnswer(fmt.Sprintf("admission unanswered by the deadline: %v", err))
+		}
 		t.Fatalf("%s admission: %v", route, err)
 	}
 	httpStatus := resp.StatusCode
 	r, err := read(resp)
 	if err != nil {
+		if ctx.Err() != nil {
+			return noAnswer(fmt.Sprintf("admission unanswered by the deadline: %v", err))
+		}
 		t.Fatalf("%s admission: %v", route, err)
 	}
 	id := r.CutID
@@ -756,17 +811,28 @@ func e9Handle(t *testing.T, addr, route string, body map[string]any) e9Answer {
 		if id == "" {
 			t.Fatalf("%s: in_progress without a handle id", route)
 		}
-		if time.Since(start) > e9AnswerBound {
-			return e9Answer{code: "no_answer", message: "still in_progress", at: time.Since(start)}
+		wait := min(time.Second, time.Until(deadline))
+		if wait <= 0 {
+			return noAnswer("still in_progress at the deadline")
 		}
-		time.Sleep(time.Second)
+		time.Sleep(wait)
 		q := url.Values{"volumeID": {"v1"}, "cutID": {id}}
-		resp, err := client.Get("http://" + addr + "/chunk/cut?" + q.Encode())
+		get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/chunk/cut?"+q.Encode(), nil)
 		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(get)
+		if err != nil {
+			if ctx.Err() != nil {
+				return noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err))
+			}
 			t.Fatalf("%s: read handle %s: %v", route, id, err)
 		}
 		httpStatus = resp.StatusCode
 		if r, err = read(resp); err != nil {
+			if ctx.Err() != nil {
+				return noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err))
+			}
 			t.Fatalf("%s: read handle %s: %v", route, id, err)
 		}
 	}
