@@ -74,6 +74,14 @@ func TestHolderExitExpressionCensusRejectsBareComputedStatus(t *testing.T) {
 	}
 }
 
+func TestHolderExitExpressionCensusRejectsNamedBareReturn(t *testing.T) {
+	source := []byte("package main; func runVolume() (code int) { code = unreviewedHelper(); return }")
+	problems, err := holderExitExpressionProblems(source)
+	if err != nil || len(problems) != 1 {
+		t.Fatalf("named-result bare return escaped: problems=%v err=%v", problems, err)
+	}
+}
+
 func TestHolderExitExpressionCensus(t *testing.T) {
 	source, err := os.ReadFile("main.go")
 	if err != nil {
