@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"math/rand/v2"
@@ -123,6 +124,9 @@ type assignBatch struct {
 	result  operation.AssignResult // where the volume is: Url, PublicUrl, GrpcPort, Replicas
 	signed  bool                   // the master signed the upload: sign each id handed out
 	drawnAt time.Time
+	// key is this filer's signing key when the batch was drawn; a reload that
+	// changes it retires the batch
+	key security.SigningKey
 	// bytesLeft is what the uploads of its ids may still add to the volume, by
 	// the sizes they say: a batch sized for small uploads hands out few ids to
 	// large ones.
@@ -227,10 +231,12 @@ type assignPool struct {
 	guard *security.Guard
 	// unsigned is set when the master signs uploads with a key this filer
 	// does not have: an id handed out after the first of its batch would come
-	// without a token the volume server takes, so ids are assigned one by one.
-	unsigned bool
-	shapes   map[assignShape]*assignShapePool
-	sweptAt  time.Time
+	// without a token the volume server takes, so ids are assigned one by one
+	// until a reload changes unsignedKey, the key that could not sign.
+	unsigned    bool
+	unsignedKey security.SigningKey
+	shapes      map[assignShape]*assignShapePool
+	sweptAt     time.Time
 	// volumeSizeLimit is the masters' volume size limit in bytes, 0 until known
 	volumeSizeLimit atomic.Uint64
 	// invalidations counts the collections dropped and the volume removals
@@ -269,6 +275,17 @@ func (p *assignPool) setGuard(guard *security.Guard) {
 	p.unsigned = false
 }
 
+func (p *assignPool) signingKeyLocked() security.SigningKey {
+	if p.guard == nil {
+		return nil
+	}
+	return p.guard.SigningKey()
+}
+
+func (p *assignPool) unsignedLocked() bool {
+	return p.unsigned && bytes.Equal(p.unsignedKey, p.signingKeyLocked())
+}
+
 // pooled tells whether an assignment can come from a batch. One that asks for
 // several ids, or for a volume with a TTL, goes to the master as asked: a
 // volume with a TTL stops taking uploads before it expires, which the master
@@ -305,7 +322,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	// One batch of a kind is drawn at a time: the uploads that miss while it
 	// is drawn are assigned one id each, as before pooling.
 	batch := *primary
-	drawing := !p.unsigned && !sp.refilling
+	drawing := !p.unsignedLocked() && !sp.refilling
 	if drawing {
 		batch.Count = sp.batchSize(p.batchBytes())
 		batch.ExpectedDataSize = sp.uploadSize
@@ -391,7 +408,7 @@ func (p *assignPool) takeLocked(sp *assignShapePool, now time.Time, size uint64)
 }
 
 func (p *assignPool) usableLocked(b *assignBatch, now time.Time) bool {
-	if b.used >= b.count || b.bytesLeft == 0 || now.Sub(b.drawnAt) >= assignPoolMaxAge {
+	if b.used >= b.count || b.bytesLeft == 0 || now.Sub(b.drawnAt) >= assignPoolMaxAge || !bytes.Equal(b.key, p.signingKeyLocked()) {
 		return false
 	}
 	// Only what the master said counts: right after a leader change nothing
@@ -433,17 +450,17 @@ func (p *assignPool) newBatchLocked(result *operation.AssignResult, now time.Tim
 	}
 	signed := result.Auth != ""
 	if signed && !p.canSignLocked(result.Auth) {
-		if !p.unsigned {
+		if !p.unsignedLocked() {
 			glog.Warningf("assign: the master signs uploads with a key this filer does not have (jwt.signing.key in security.toml), so file ids are assigned one at a time")
 		}
-		p.unsigned = true
+		p.unsigned, p.unsignedKey = true, p.signingKeyLocked()
 		return nil
 	}
 	bytesLeft := p.batchBytes()
 	if uploadSize > 0 && result.Count <= bytesLeft/uploadSize {
 		bytesLeft = result.Count * uploadSize
 	}
-	return &assignBatch{first: *first, count: result.Count, result: *result, signed: signed, drawnAt: now, bytesLeft: bytesLeft}
+	return &assignBatch{first: *first, count: result.Count, result: *result, signed: signed, drawnAt: now, key: p.signingKeyLocked(), bytesLeft: bytesLeft}
 }
 
 func (p *assignPool) canSignLocked(token security.EncodedJwt) bool {
@@ -458,7 +475,7 @@ func (p *assignPool) canSignLocked(token security.EncodedJwt) bool {
 // assignPoolVolumes batches or less than half of the ids its batches would
 // hold, and is not drawing one already.
 func (p *assignPool) refillLocked(shape assignShape, sp *assignShapePool, grpcDialOption grpc.DialOption, primary *operation.VolumeAssignRequest) {
-	if sp.refilling || p.unsigned || p.now().Before(sp.retryAt) {
+	if sp.refilling || p.unsignedLocked() || p.now().Before(sp.retryAt) {
 		return
 	}
 	size := sp.batchSize(p.batchBytes())

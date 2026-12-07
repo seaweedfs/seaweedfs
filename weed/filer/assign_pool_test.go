@@ -654,3 +654,31 @@ func TestAssignPoolUsesABatchThatCameInWhileTheMasterFailed(t *testing.T) {
 		t.Fatalf("got %s, want the first id of the batch that came in", result.Fid)
 	}
 }
+
+// A reload of the signing key retires the batches drawn under the old one and
+// lets a filer that now has the master's key draw batches again.
+func TestAssignPoolFollowsASigningKeyReload(t *testing.T) {
+	p := newTestAssignPool(1)
+	p.master.signingKey = security.SigningKey("volume-key")
+	guard := security.NewGuard(nil, "volume-key", 10, "", 0, "", "")
+	p.setGuard(guard)
+	p.mustAssign(t)
+
+	guard.UpdateSigningKeys("", 0, "", 0, "", "")
+	calls := p.master.callCount()
+	result := p.mustAssign(t)
+	if p.master.callCount() == calls {
+		t.Fatalf("%s came from a batch drawn under a signing key the filer no longer has", result.Fid)
+	}
+
+	q := newTestAssignPool(1)
+	q.master.signingKey = security.SigningKey("volume-key")
+	other := security.NewGuard(nil, "another-key", 10, "", 0, "", "")
+	q.setGuard(other)
+	q.mustAssign(t)
+	other.UpdateSigningKeys("volume-key", 10, "", 0, "", "")
+	q.mustAssign(t)
+	if got := q.master.call(q.master.callCount() - 1); got.Count <= 1 {
+		t.Fatalf("after a reload gave the filer the master's key, it still asked for %d id at a time", got.Count)
+	}
+}
