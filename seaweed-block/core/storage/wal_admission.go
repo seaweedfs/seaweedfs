@@ -166,7 +166,7 @@ retry:
 					continue retry
 				}
 				if hold != nil {
-					if err := hold.checkFreed(a.belowHard(sample)); err != nil {
+					if err := hold.check(a.belowHard(sample)); err != nil {
 						return err
 					}
 				}

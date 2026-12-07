@@ -183,14 +183,12 @@ func (h *walWriteHold) endWait() {
 	h.store.walHold.active.Add(-1)
 }
 
-func (h *walWriteHold) check() error { return h.checkFreed(nil) }
-
-// checkFreed is check with one last look at the space a waiting command waits
-// for. At the stall boundary, freed (a fresh WAL sample below the hard mark)
-// counts as progress: a flush cycle publishes the freed space before it records
-// its reclaimed bytes, so the counters can lag the space by the rest of that
-// cycle. A fault or the command cap still answers first.
-func (h *walWriteHold) checkFreed(freed func() bool) error {
+// At the stall boundary, freed (a fresh WAL sample below the hard mark; nil
+// when the caller has none) counts as progress: a flush cycle publishes the
+// freed space before it records its reclaimed bytes, so the counters can lag
+// the space by the rest of that cycle. A fault or the command cap still
+// answers first.
+func (h *walWriteHold) check(freed func() bool) error {
 	if fault := h.store.stickyIOFault(); fault != nil {
 		return fault
 	}
