@@ -118,3 +118,28 @@ func TestJSONVerifyFinalConfirmationFailureKeepsPartialFields(t *testing.T) {
 		}
 	})
 }
+
+func TestJSONForceMoveTimeoutValueIsNotAnOutputSelector(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		args []string
+		json bool
+	}{
+		{"text", []string{"--timeout", "--json"}, false},
+		{"json", []string{"--json", "--timeout", "--json=false"}, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := &fakeWorkspace{status: wsHolder()}
+			addr, dials := startFakeWorkspace(t, f)
+			code, out, diag := runCLI(forceMoveArgs(addr, row.args...))
+			if code != 2 || *dials != 0 || f.total() != 0 || !strings.Contains(diag, "invalid value") {
+				t.Fatalf("exit=%d dials=%d RPCs=%d stdout=%q stderr=%q", code, *dials, f.total(), out, diag)
+			}
+			if row.json {
+				assertJSONEntryFailure(t, code, out, diag, 2, "bad_request")
+			} else if out != "" {
+				t.Fatalf("timeout value selected JSON: %q", out)
+			}
+		})
+	}
+}
