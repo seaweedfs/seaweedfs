@@ -21,6 +21,31 @@ type exitStartupCure struct {
 
 func (s *exitStartupCure) ChunkStartupCure(string, uint64) string { return s.cure }
 
+// decisionWithin is the process exit's decision, or false when none is
+// chosen within d: a missing decision fails the test instead of hanging it.
+func decisionWithin(e *processExit, d time.Duration) (workspaceExit, bool) {
+	select {
+	case out := <-e.decision:
+		return out, true
+	case <-time.After(d):
+		return workspaceExit{}, false
+	}
+}
+
+// The bounded receive's own control: an exit whose arbitration context has
+// ended chooses nothing for a startup outcome, and decisionWithin reports
+// that at once instead of blocking.
+func TestDecisionWithinReportsAnEndedArbitration(t *testing.T) {
+	h, _ := exitAuthorityHost(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e := newProcessExit(ctx)
+	chooseChunkStartupExit(e, flags{workspaceLease: true, durableImpl: "walstore-chunk", volumeID: "v"}, h, &exitStartupCure{exitStartupOutcome{expired: true}, layout.StaleLocalRootCure})
+	if out, ok := decisionWithin(e, 100*time.Millisecond); ok {
+		t.Fatalf("an ended arbitration chose %+v", out)
+	}
+}
+
 // A startup that ended on a stale local root (the layout refusal, or the
 // chunk refusal without a foreign claim) is permanent: a restart finds the
 // same root. It exits 78 reason=superseded with the cure, never the
@@ -44,7 +69,11 @@ func TestAStaleOrMissingLocalRootExits78WithItsCure(t *testing.T) {
 			if !chooseChunkStartupExit(e, flags{workspaceLease: true, durableImpl: "walstore-chunk", volumeID: "v"}, h, &exitStartupCure{exitStartupOutcome{expired: true}, tc.cure}) {
 				t.Fatal("the ended startup did not end the process")
 			}
-			if out := <-e.decision; out.code != tc.code || out.reason != tc.reason || out.detail != tc.cure {
+			out, ok := decisionWithin(e, 3*time.Second)
+			if !ok {
+				t.Fatal("no exit decision")
+			}
+			if out.code != tc.code || out.reason != tc.reason || out.detail != tc.cure {
 				t.Fatalf("exit = %+v, want %d %s with the cure", out, tc.code, tc.reason)
 			}
 		})
@@ -81,11 +110,17 @@ func TestAMasterFinalExitWinsOverAStaleLocalRoot(t *testing.T) {
 				case <-time.After(time.Millisecond):
 				}
 			}
-			e := newProcessExit(ctx)
+			// The poll deadline above is not the arbitration context: a live
+			// one, so a late poll cannot suppress the decision.
+			e := newProcessExit(context.Background())
 			if !chooseChunkStartupExit(e, flags{workspaceLease: true, durableImpl: "walstore-chunk", volumeID: "v"}, h, &exitStartupCure{exitStartupOutcome{expired: true}, layout.StaleLocalRootCure}) {
 				t.Fatal("no startup decision")
 			}
-			if out := <-e.decision; out.code != tc.code || out.reason != tc.reason {
+			out, ok := decisionWithin(e, 3*time.Second)
+			if !ok {
+				t.Fatal("no exit decision")
+			}
+			if out.code != tc.code || out.reason != tc.reason {
 				t.Fatalf("final %s with a stale local root chose %+v; want %d %s", tc.final, out, tc.code, tc.reason)
 			}
 		})
