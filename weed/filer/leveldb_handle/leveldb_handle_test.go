@@ -24,6 +24,7 @@ type failingStorage struct {
 	storage.Storage
 	fail         atomic.Bool
 	failOpen     atomic.Bool
+	failSync     atomic.Bool
 	probeStarted chan struct{}
 	probeRelease chan struct{}
 }
@@ -53,6 +54,14 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 		return 0, syscall.ENOSPC
 	}
 	return w.Writer.Write(p)
+}
+
+// Sync fails after the data was written, as fsync does.
+func (w *failingWriter) Sync() error {
+	if w.s.failSync.Load() {
+		return syscall.EIO
+	}
+	return w.Writer.Sync()
 }
 
 func openFailing(t *testing.T) (*DB, *failingStorage) {
@@ -143,6 +152,116 @@ func TestLargeBatchFailingOnStorageLeavesTheDatabaseWritable(t *testing.T) {
 	expectValue(t, db, "a", "1")
 	expectValue(t, db, "b", "2")
 	expectValue(t, db, "large000", string(value))
+}
+
+// A write whose journal sync fails leaves its record in the journal, but
+// goleveldb has not counted its sequence numbers. A write that took them again
+// would be dropped as out of sequence by the replay of the next open.
+func TestWriteAfterAFailedSyncSurvivesTheNextOpen(t *testing.T) {
+	db, st := openFailing(t)
+	synced := &opt.WriteOptions{Sync: true}
+	if err := db.Put([]byte("a"), []byte("1"), synced); err != nil {
+		t.Fatal(err)
+	}
+	st.failSync.Store(true)
+	if err := db.Put([]byte("a"), []byte("2"), synced); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("put while syncs fail: %v", err)
+	}
+	st.failSync.Store(false)
+	if err := db.Delete([]byte("a"), synced); err != nil {
+		t.Fatalf("delete after syncs recovered: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got, err := reopened.Get([]byte("a"), nil); err != leveldb.ErrNotFound {
+		t.Fatalf("deleted key after the next open: %q, %v", got, err)
+	}
+}
+
+// Every write that returned success must be there after the next open, also
+// when syncs fail while other writes wait for goleveldb's write lock.
+func TestFailingSyncsLoseNoAcknowledgedWrite(t *testing.T) {
+	db, st := openFailing(t)
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		acked  []string
+		failed atomic.Int64
+		stop   atomic.Bool
+	)
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			wo := &opt.WriteOptions{Sync: w%2 == 0}
+			for i := 0; !stop.Load(); i++ {
+				key := fmt.Sprintf("w%d-%06d", w, i)
+				if err := db.Put([]byte(key), []byte(key), wo); err != nil {
+					failed.Add(1)
+					continue
+				}
+				mu.Lock()
+				acked = append(acked, key)
+				mu.Unlock()
+			}
+		}()
+	}
+	ackedCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(acked)
+	}
+	// Each round fails the syncs until a write has failed, then lets them
+	// work until a write has succeeded.
+	for round := 0; round < 20; round++ {
+		failures := failed.Load()
+		st.failSync.Store(true)
+		failedOne := waitUntil(func() bool { return failed.Load() > failures })
+		st.failSync.Store(false)
+		successes := ackedCount()
+		if !failedOne || !waitUntil(func() bool { return ackedCount() > successes }) {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("round %d: no write failed while syncs failed, or none succeeded after", round)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	db.Close()
+
+	reopened, err := Open(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	lost := 0
+	for _, key := range acked {
+		if _, err := reopened.Get([]byte(key), nil); err != nil {
+			if lost++; lost <= 5 {
+				t.Errorf("acknowledged %s after the next open: %v", key, err)
+			}
+		}
+	}
+	if lost > 0 {
+		t.Errorf("%d of %d acknowledged writes lost, %d writes failed", lost, len(acked), failed.Load())
+	}
+}
+
+// waitUntil reports whether done turned true within 10s.
+func waitUntil(done func() bool) bool {
+	for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
 }
 
 func returnsWithin(t *testing.T, call func() error) error {
