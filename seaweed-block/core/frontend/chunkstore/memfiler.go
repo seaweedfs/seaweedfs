@@ -15,15 +15,19 @@ package chunkstore
 //     filer polls its deletion queue); a read by fid in between succeeds.
 //   - ApplyAfterDeadline: a mutation is applied but its caller only sees its
 //     deadline pass (a reply lost after the filer applied the request).
-//   - SetCap: a byte or object cap; a put past it is refused with the
-//     filer's full-store text, as storage.ErrChunkRemoteFull.
+//   - SetCap / Vacuum: a byte or object cap; a put past it is refused with
+//     the filer's full-store text, as storage.ErrChunkRemoteFull. A deleted
+//     chunk is unreadable at once but keeps its room until Vacuum, as a
+//     volume's size does not shrink until it is compacted.
 //   - SetTopology / CopyRacks: puts ask for a number of copies, each in its
-//     own rack, on servers in the given racks; with too few racks a put is
-//     refused, or placed with fewer copies (at least two) under degraded
-//     growth.
+//     own rack, on servers in the given racks; with too few racks (none at
+//     all included) a put is refused, or placed with fewer copies (at least
+//     two) under degraded growth.
 //
-// As the filer, creating an entry makes its missing parent directories, and
-// a non-recursive delete of a directory with children is refused.
+// As the filer, creating an entry makes its missing parent directories and
+// promotes a regular file in their place to a directory; a plain create
+// never changes an entry's type; and a non-recursive delete of a directory
+// with children is refused.
 
 import (
 	"context"
@@ -46,10 +50,13 @@ type MemFiler struct {
 	mu sync.Mutex
 	e  map[string]*filerpb.Entry
 
-	// blobs holds chunk payloads by fid; used is their total size.
-	blobs  map[string][]byte
-	used   int64
-	needle uint64
+	// blobs holds the readable chunk payloads by fid. occupiedBytes and
+	// occupiedObjects count what the volumes hold: a deleted chunk leaves
+	// blobs at once but stays counted until Vacuum.
+	blobs           map[string][]byte
+	occupiedBytes   int64
+	occupiedObjects int
+	needle          uint64
 	// freeDelay: 0 frees a dropped chunk at once, > 0 after that long,
 	// < 0 only on FlushFrees. frees is the queue of dropped chunks.
 	freeDelay time.Duration
@@ -57,11 +64,14 @@ type MemFiler struct {
 	// lateReplies: how many next mutations apply but answer only the
 	// caller's deadline.
 	lateReplies int
+	// lateApplied: when the last such mutation was applied.
+	lateApplied time.Time
 	// capBytes, capObjects: the store's capacity (0: none).
 	capBytes   int64
 	capObjects int
-	// topoRacks: the rack of each volume server up (nil: no placement);
-	// degradedGrowth: place with fewer racks when they are too few.
+	// topoRacks: the rack of each volume server up (nil: no placement;
+	// empty: no server up); degradedGrowth: place with fewer racks when they
+	// are too few.
 	topoRacks      []string
 	topoCopies     int
 	degradedGrowth bool
@@ -99,6 +109,10 @@ const memUnplaceableText = "assign volume: No writable volumes: Only has too few
 // from its child (weed/filer/filer.go).
 const restorableModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
+// memPrefixObjectKey marks a file the filer promoted to a directory
+// (weed/s3api/s3_constants SeaweedFSPrefixObject).
+const memPrefixObjectKey = "x-seaweedfs-prefix-object"
+
 // memDegradedMinCopies is the fewest copies degraded growth leaves
 // (weed/topology/volume_growth_degraded.go degradedGrowthMinCopies).
 const memDegradedMinCopies = 2
@@ -106,14 +120,18 @@ const memDegradedMinCopies = 2
 // SetTopology makes every later put ask for copies copies, each in its own
 // rack (placement 0(copies-1)0: 010 for two, 020 for three), on volume
 // servers in racks (one element per server up; nil: no placement, the
-// default). When the racks cannot hold it the put is refused as unplaceable
+// default; empty: no server up, so nothing can be placed). When the racks
+// cannot hold it the put is refused as unplaceable
 // (not a full store), unless degradedGrowth finds a placement with fewer
 // copies, never fewer than two, as a master with degraded growth does: so a
 // two-copy placement never degrades.
 func (m *MemFiler) SetTopology(racks []string, copies int, degradedGrowth bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.topoRacks = append([]string(nil), racks...)
+	m.topoRacks = nil
+	if racks != nil {
+		m.topoRacks = append([]string{}, racks...)
+	}
 	m.topoCopies = copies
 	m.degradedGrowth = degradedGrowth
 }
@@ -127,7 +145,7 @@ func (m *MemFiler) CopyRacks(fid string) []string {
 
 // placeLocked picks the racks of a put's copies (nil: no topology).
 func (m *MemFiler) placeLocked() ([]string, error) {
-	if len(m.topoRacks) == 0 {
+	if m.topoRacks == nil {
 		return nil, nil
 	}
 	var order []string
@@ -214,12 +232,26 @@ func (m *MemFiler) ApplyAfterDeadline(n int) {
 
 // SetCap sets the store's capacity in bytes and in objects (0: no limit). A
 // put that would pass it is refused with the filer's full-store answer,
-// which matches storage.ErrChunkRemoteFull. A freed chunk gives its room
-// back only when it is freed.
+// which matches storage.ErrChunkRemoteFull. A freed or deleted chunk gives
+// its room back only on Vacuum: a SeaweedFS volume's size does not shrink
+// when a needle is deleted, only when the volume is compacted.
 func (m *MemFiler) SetCap(maxBytes int64, maxObjects int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.capBytes, m.capObjects = maxBytes, maxObjects
+}
+
+// Vacuum compacts the store now, as a volume vacuum does: the room of every
+// chunk deleted so far comes back. Chunks queued for a late free are not
+// deleted yet and keep theirs.
+func (m *MemFiler) Vacuum() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reapLocked()
+	m.occupiedBytes, m.occupiedObjects = 0, len(m.blobs)
+	for _, b := range m.blobs {
+		m.occupiedBytes += int64(len(b))
+	}
 }
 
 // Blobs returns the chunk store that goes with this filer: its fids are the
@@ -243,11 +275,10 @@ func (m *MemFiler) reapLocked() {
 	m.frees = kept
 }
 
+// dropBlob deletes a chunk: unreadable at once, its room still occupied
+// until Vacuum.
 func (m *MemFiler) dropBlob(fid string) {
-	if b, ok := m.blobs[fid]; ok {
-		m.used -= int64(len(b))
-		delete(m.blobs, fid)
-	}
+	delete(m.blobs, fid)
 	delete(m.copies, fid)
 }
 
@@ -278,6 +309,21 @@ func (m *MemFiler) dropChunksLocked(old, next *filerpb.Entry) {
 		default:
 			m.frees = append(m.frees, memFree{fid: f, due: time.Now().Add(m.freeDelay)})
 		}
+	}
+}
+
+// lateAppliedAt is when the last mutation ApplyAfterDeadline armed was
+// applied (zero: none yet).
+func (m *MemFiler) lateAppliedAt() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lateApplied
+}
+
+// endLocked ends a mutation: a late one records when it was applied.
+func (m *MemFiler) endLocked(late bool) {
+	if late {
+		m.lateApplied = time.Now()
 	}
 }
 
@@ -320,6 +366,7 @@ func (m *MemFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry
 	m.mu.Lock()
 	late := m.beginLocked()
 	err := m.createLocked(dir, e, oExcl)
+	m.endLocked(late)
 	m.mu.Unlock()
 	if late {
 		return lateReply(ctx, "create", dir, e.GetName())
@@ -333,6 +380,16 @@ func (m *MemFiler) createLocked(dir string, e *filerpb.Entry, oExcl bool) error 
 	if ok && oExcl {
 		return ErrExists
 	}
+	// A plain create over an entry is the filer's update, which refuses to
+	// change the entry's type (weed/filer/filer.go updateEntry), answered
+	// in CreateEntryResponse with its code, as SWFS reports it.
+	if ok && old.GetIsDirectory() != e.GetIsDirectory() {
+		text, code := "existing entry is a directory", filerpb.FilerError_EXISTING_IS_DIRECTORY
+		if !old.GetIsDirectory() {
+			text, code = "existing entry is a file", filerpb.FilerError_EXISTING_IS_FILE
+		}
+		return fmt.Errorf("chunkstore: create %s/%s: update entry %s: %s: %s (%s)", dir, e.GetName(), p, p, text, code)
+	}
 	m.e[p] = proto.Clone(e).(*filerpb.Entry)
 	m.dropChunksLocked(old, e)
 	m.ensureParentsLocked(path.Dir(p), e)
@@ -341,12 +398,28 @@ func (m *MemFiler) createLocked(dir string, e *filerpb.Entry, oExcl bool) error 
 
 // ensureParentsLocked makes every missing directory from d up, as the
 // filer's ensureParentDirectoryEntry: a directory entry with the child's
-// permission bits plus 0111, the child's owner and the current time.
+// permission bits plus 0111, the child's owner and the current time. A
+// regular file in the way is promoted to a directory in place: it keeps
+// its chunks, content and extended values, takes its own permission bits
+// plus 0111, and gets the filer's prefix-object mark. (The filer also
+// clears a symlink target and a TTL, which this subset of the entry does
+// not carry.)
 func (m *MemFiler) ensureParentsLocked(d string, child *filerpb.Entry) {
 	ca := child.GetAttributes()
 	now := time.Now().Unix()
 	for ; d != "/" && d != "." && d != ""; d = path.Dir(d) {
-		if _, ok := m.e[d]; ok {
+		if cur, ok := m.e[d]; ok {
+			if !cur.GetIsDirectory() {
+				cur.IsDirectory = true
+				if cur.Attributes == nil {
+					cur.Attributes = &filerpb.FuseAttributes{}
+				}
+				cur.Attributes.FileMode = uint32(os.ModeDir | os.FileMode(cur.Attributes.GetFileMode())&restorableModeBits | 0o111)
+				if cur.Extended == nil {
+					cur.Extended = map[string][]byte{}
+				}
+				cur.Extended[memPrefixObjectKey] = []byte("true")
+			}
 			return
 		}
 		m.e[d] = &filerpb.Entry{Name: path.Base(d), IsDirectory: true, Attributes: &filerpb.FuseAttributes{
@@ -362,6 +435,7 @@ func (m *MemFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry
 	m.mu.Lock()
 	late := m.beginLocked()
 	err := m.updateLocked(dir, e, expected, nil)
+	m.endLocked(late)
 	m.mu.Unlock()
 	if late {
 		return lateReply(ctx, "update", dir, e.GetName())
@@ -378,6 +452,7 @@ func (m *MemFiler) UpdateEntryIfChunks(ctx context.Context, dir string, e *filer
 	m.mu.Lock()
 	late := m.beginLocked()
 	err := m.updateLocked(dir, e, expected, fids)
+	m.endLocked(late)
 	m.mu.Unlock()
 	if late {
 		return lateReply(ctx, "update", dir, e.GetName())
@@ -434,6 +509,7 @@ func (m *MemFiler) DeleteEntry(ctx context.Context, dir, name string, expected m
 	m.mu.Lock()
 	late := m.beginLocked()
 	err := m.deleteLocked(dir, name, expected)
+	m.endLocked(late)
 	m.mu.Unlock()
 	if late {
 		return lateReply(ctx, "delete", dir, name)
@@ -479,17 +555,34 @@ func extendedMatch(e *filerpb.Entry, expected map[string][]byte) bool {
 // memBlobs is MemFiler's chunk store (Blobs plus DeleteBlob, as SWFS).
 type memBlobs struct{ m *MemFiler }
 
-// Put stores data under a new fid, or refuses past the cap as a full
-// SeaweedFS store answers the assign.
+// assignOnly is a put's assign step alone, for size bytes: nil when a put
+// would get a volume, else the refusal the put would answer. Nothing is
+// stored.
+func (m *MemFiler) assignOnly(size int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reapLocked()
+	_, err := m.assignLocked(size)
+	return err
+}
+
+// assignLocked is the assign of a put of size bytes: refused past the cap,
+// as a full SeaweedFS store answers it, or when the topology cannot place
+// it; else the racks of its copies.
+func (m *MemFiler) assignLocked(size int) ([]string, error) {
+	if (m.capObjects > 0 && m.occupiedObjects+1 > m.capObjects) || (m.capBytes > 0 && m.occupiedBytes+int64(size) > m.capBytes) {
+		return nil, assignErr("chunkstore: assign", errors.New(memFullText))
+	}
+	return m.placeLocked()
+}
+
+// Put stores data under a new fid, or refuses as its assign does.
 func (b memBlobs) Put(_ context.Context, data []byte) (string, error) {
 	m := b.m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.reapLocked()
-	if (m.capObjects > 0 && len(m.blobs)+1 > m.capObjects) || (m.capBytes > 0 && m.used+int64(len(data)) > m.capBytes) {
-		return "", assignErr("chunkstore: assign", errors.New(memFullText))
-	}
-	racks, err := m.placeLocked()
+	racks, err := m.assignLocked(len(data))
 	if err != nil {
 		return "", err
 	}
@@ -505,7 +598,8 @@ func (b memBlobs) Put(_ context.Context, data []byte) (string, error) {
 		}
 		m.copies[fid] = racks
 	}
-	m.used += int64(len(data))
+	m.occupiedBytes += int64(len(data))
+	m.occupiedObjects++
 	return fid, nil
 }
 
@@ -523,8 +617,9 @@ func (b memBlobs) Get(_ context.Context, fid string) ([]byte, error) {
 	return append([]byte(nil), d...), nil
 }
 
-// DeleteBlob removes a needle at once (a direct needle delete, not the
-// filer's queue); an absent one is not an error.
+// DeleteBlob deletes a needle at once (a direct needle delete, not the
+// filer's queue); an absent one is not an error. Its room comes back only
+// on Vacuum.
 func (b memBlobs) DeleteBlob(_ context.Context, fid string) error {
 	m := b.m
 	m.mu.Lock()
