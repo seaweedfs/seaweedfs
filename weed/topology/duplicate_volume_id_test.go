@@ -1007,3 +1007,35 @@ func TestEcStaleShardsReleaseKeepsEncodeFreezeAnnouncedDuringPush(t *testing.T) 
 	require.False(t, isWritable(t, topo, v), "the release must not reopen a source an encode froze")
 	requireOnlyMarked(t, recorder.to(dn1))
 }
+
+func TestEcReleaseOpensMarkWhosePushFailed(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	var failing atomic.Bool
+	failing.Store(true)
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		err := recorder.push(dn, vid, readOnly)
+		// the server applies the mark, then fails to tell the master
+		if readOnly && failing.Load() {
+			return errors.New("set volume 7 to read only on master: unavailable")
+		}
+		return err
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	failing.Store(false)
+	topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true, ReadOnlyCanDelete: true,
+	}}, dn1)
+
+	deleteEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.True(t, isWritable(t, topo, v), "the decoded volume must end writable")
+	requireReleasedLast(t, recorder.to(dn1))
+}

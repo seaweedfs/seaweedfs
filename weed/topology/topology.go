@@ -213,8 +213,9 @@ func (t *Topology) pushQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 }
 
 // sendQuarantine runs the record check and remote mark; the caller holds
-// the replica's push lock. A read-only mark that lands is recorded as
-// enforced in the step that ends its marking window.
+// the replica's push lock. A read-only mark is recorded as enforced in the
+// step that ends its marking window, even when the call fails: the server
+// may have applied it before the failure.
 func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (bool, error) {
 	q := quarantinedVolume{dn.Id(), vid}
 	t.quarantineLock.Lock()
@@ -234,7 +235,7 @@ func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 		if v, ok := t.quarantinedVolumeIds.Load(q); ok {
 			state := v.(quarantinedVolumeState)
 			state.marking = false
-			state.enforced = state.enforced || err == nil
+			state.enforced = true
 			t.quarantinedVolumeIds.Store(q, state)
 		}
 		t.quarantineLock.Unlock()
