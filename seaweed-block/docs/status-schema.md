@@ -393,7 +393,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.COWSpillCap` | int64 | COWSpillCap is the last cut's side-file cap in bytes, read once per cut; COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). |
 | `Volumes[].Chunk.Stats.COWSpillCapReason` | string | (group of `COWSpillCap`) COWSpillCap is the last cut's side-file cap in bytes, read once per cut; COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). (omitted when empty) |
 | `Volumes[].Chunk.Stats.LastCutFailure` | object | LastCutFailure is the last failed cut since the last successful one, whatever requested it; nil after a success. Refusals (admission, fenced, detached, reconciling) are not failures and leave it alone. (omitted when empty) |
-| `Volumes[].Chunk.Stats.LastCutFailure.Code` | string | remote_full (the chunk store has no space; retry after adding capacity), remote_unavailable, a CutsAborted reason, or cut_failed |
+| `Volumes[].Chunk.Stats.LastCutFailure.Code` | string | remote_full (the chunk store has no space; retry after adding capacity, even if the progress window also expired), cut_stalled (no progress without a full-store cause), remote_unavailable, a CutsAborted reason, or cut_failed |
 | `Volumes[].Chunk.Stats.LastCutFailure.Cause` | string | the failure's text, at most 1024 bytes |
 | `Volumes[].Chunk.Stats.LastCutFailure.Ns` | int64 | when it failed (wall clock, Unix ns) |
 | `Volumes[].Chunk.Stats.LastCutFailure.Repeats` | uint64 | failures with this code in a row, this one included |
@@ -568,3 +568,10 @@ bytes and may still contain `chunkCount: 0`; treat that value as unknown.
 No full manifest scan is added to creation or listing responses. The `verify`
 report counts references across all distinct roots named by HEAD, not the
 distinct chunks of one snapshot.
+
+From v1.1.3 each `GET /chunk/snapshots` entry also carries `operationID`, the request id of the operation
+that published the snapshot (omitted for a snapshot named without one), next to its `expiresAtNs`. It is
+read-only: a replay of a `sw-block ops chunk snapshot` that used a relative `--expires` passes the original
+absolute expiry as `--expires-at-ns` (the value the first run printed, or this entry's `expiresAtNs` when its
+`operationID` is the request id). A replay that repeats the relative `--expires` is refused as a changed
+request (`operation_conflict`, exit 1); the CLI neither reads this list nor resends.

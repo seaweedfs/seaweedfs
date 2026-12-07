@@ -39,8 +39,9 @@ func (w *walHoldWindow) degraded(now time.Time) bool {
 	return !now.Before(w.progressAt.Add(walReclaimWindow))
 }
 
-// observeProgress is called only when a same-scope checkpoint advanced or
-// the current flusher cycle successfully wrote new extent bytes. An unchanged
+// observeProgress is called only when a same-scope checkpoint advanced, the
+// current flusher cycle successfully wrote new extent bytes, or a fresh WAL
+// sample at the stall boundary is already below the hard mark. An unchanged
 // sample, failed write, phase heartbeat or empty cycle must not call it.
 func (w *walHoldWindow) observeProgress(at time.Time) {
 	if at.After(w.progressAt) {

@@ -11,9 +11,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -34,10 +38,12 @@ const (
 )
 
 type workspaceExit struct {
+	output string // human-readable parser output, not an exit fact
 	code   int
 	reason string
 	// detail is the operator's cure, printed on the final exit line.
 	detail string
+	facts  holderExitFacts
 }
 
 // INV-WS-STARTUP-RETRY-001: the first outcome is immutable. The channel is a
@@ -50,6 +56,8 @@ type processExit struct {
 	startupMu     sync.Mutex
 	startupCtx    context.Context
 	startupCancel context.CancelFunc
+	observe       func(workspaceExit) <-chan struct{}
+	observed      <-chan struct{}
 }
 
 func newProcessExit(ctx context.Context) *processExit {
@@ -74,8 +82,12 @@ func (e *processExit) chooseChunkStartup(out workspaceExit) {
 
 func (e *processExit) choose(out workspaceExit) {
 	e.once.Do(func() {
+		signal.Ignore(syscall.SIGPIPE) // Cleanup output must not replace the chosen status.
 		if e.parent.Err() != nil {
 			out = workspaceExit{reason: "signal"}
+		}
+		if e.observe != nil {
+			e.observed = e.observe(out)
 		}
 		e.decision <- out // exactly one send fits the buffer without blocking under a provider lock
 		close(e.done)
@@ -87,12 +99,22 @@ func (e *processExit) choose(out workspaceExit) {
 func run(f flags) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return superviseProcess(ctx, func(e *processExit) int { return runVolume(f, e) })
+	return superviseProcessFor(ctx, f, func(e *processExit) int { return runVolume(f, e) })
 }
 
 // INV-WS-STARTUP-RETRY-001: M2 process exit owns the cleanup bound.
 func superviseProcess(ctx context.Context, work func(*processExit) int) int {
+	return superviseProcessFor(ctx, flags{}, work)
+}
+
+func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) int) int {
 	e := newProcessExit(ctx)
+	e.observe = func(out workspaceExit) <-chan struct{} { return beginExitDiagnostics(f, out, os.Stderr) }
+	defer func() {
+		if e.observed != nil {
+			<-e.observed
+		}
+	}()
 	finished := make(chan int, 1)
 	go func() { finished <- work(e) }()
 	var out workspaceExit
@@ -102,7 +124,13 @@ func superviseProcess(ctx context.Context, work func(*processExit) int) int {
 		case out = <-e.decision:
 			return reportWorkspaceExit(out)
 		default:
-			return code
+			reason := "completed"
+			if code != 0 {
+				reason = "process_failed"
+			}
+			e.choose(workspaceExit{code: code, reason: reason})
+			out = <-e.decision
+			return out.code
 		}
 	case <-ctx.Done():
 		e.choose(workspaceExit{reason: "signal"})
@@ -126,15 +154,17 @@ func finishWorkspaceExit(out workspaceExit, finished <-chan int, deadline <-chan
 	return reportWorkspaceExit(out)
 }
 
-func reportWorkspaceExit(out workspaceExit) int {
-	if out.code != 0 {
-		if out.detail != "" {
-			fmt.Fprintf(os.Stderr, "blockvolume: exiting status=%d reason=%s cure=%q\n", out.code, out.reason, out.detail)
-		} else {
-			fmt.Fprintf(os.Stderr, "blockvolume: exiting status=%d reason=%s\n", out.code, out.reason)
-		}
-	}
+// Reporting is owned by the outer process supervisor. A decision site only
+// latches its outcome; it must never do filesystem or stderr I/O under a lock.
+func reportWorkspaceExit(out workspaceExit) int { return out.code }
+
+func (e *processExit) result(out workspaceExit) int {
+	e.choose(out)
 	return out.code
+}
+
+func (e *processExit) failure(reason string, err error) int {
+	return e.result(workspaceExit{code: 1, reason: reason, detail: err.Error()})
 }
 
 // lostStoreDetail is store_lost's cure: the volume's creation ended with a
@@ -146,22 +176,32 @@ const lostStoreDetail = "this replica's local store is missing or was re-created
 // authority fact and the provider's generation-bound foreign-HEAD proof.
 // durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
 // reason store_format_newer for a store written by a newer format (no
-// restart can open it), else 1 as before.
+// restart can open it), or 75 for a timed-out conditional HEAD startup
+// probe. A deadline alone is not evidence of a full store.
 func durableOpenFatalExit(err error) (int, string) {
+	if errors.Is(err, chunkstore.ErrConditionalHead) && (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+		return exitWorkspaceRetry, "startup_probe_timeout"
+	}
+	if (errors.Is(err, chunkstore.ErrConditionalHead) || errors.Is(err, chunkstore.ErrNotSingleFiler)) && status.Code(err) == codes.Unavailable {
+		return exitWorkspaceRetry, "remote_unavailable"
+	}
 	if errors.Is(err, storage.ErrStoreFormatNewer) {
 		return exitWorkspaceSuperseded, "store_format_newer"
 	}
 	if errors.Is(err, durable.ErrLostStore) {
 		return exitWorkspaceSuperseded, "store_lost"
 	}
-	return 1, ""
+	return 1, "storage_open_failed"
 }
 
 func workspaceRetryOutcome(reason string, h *volume.Host, claimSuperseded bool) workspaceExit {
+	facts := holderExitFacts{}
+	// Optional diagnostic facts must not wait on the adapter before arbitration.
 	if claimSuperseded || h.IsCurrentReplicaSuperseded() {
-		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
+		facts.Superseded = true
+		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded", facts: facts}
 	}
-	return workspaceExit{code: exitWorkspaceRetry, reason: reason}
+	return workspaceExit{code: exitWorkspaceRetry, reason: reason, facts: facts}
 }
 
 // M2 startup outcome; INV-WS-STARTUP-RETRY-001. Workspace chunk primaries only.
@@ -202,7 +242,7 @@ func watchChunkRuntimeFence(ctx context.Context, e *processExit, f flags, p chun
 	}
 	for {
 		if p.ChunkRuntimeFenced(f.volumeID) {
-			e.choose(workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced"})
+			e.choose(workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced", facts: holderExitFacts{HeadFenced: true}})
 			return
 		}
 		select {
@@ -230,6 +270,7 @@ func waitWorkspaceStop(e *processExit, f flags, h *volume.Host, requests <-chan 
 		if !h.WorkspaceLeaseRevoking() {
 			out = workspaceRetryOutcome("lease_expired", h, false)
 		}
+		out.facts.Epoch = request.id.GetEpoch()
 		if out.code != 0 {
 			e.choose(out)
 		}
@@ -255,7 +296,7 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 	select {
 	case err := <-done:
 		if err == nil {
-			e.choose(workspaceExit{reason: "revoked"})
+			e.choose(workspaceExit{reason: "revoked", facts: holderExitFacts{ACKConfirmed: true}})
 			return
 		}
 		// A signal stopped the process: the lease worker's stop request ended
@@ -268,6 +309,13 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 		fmt.Fprintln(os.Stderr, "blockvolume: workspace lease closeout deadline")
 	}
 	e.choose(workspaceExit{code: exitWorkspaceRetry, reason: "revoke_ack_unconfirmed"})
+}
+
+// staleLocalRootCure reports a cure latched by a stale local root refusal
+// (the layout one, or the chunk one without a foreign claim). A missing
+// local root's cure is not one: it has its own exit reason.
+func staleLocalRootCure(cure string) bool {
+	return cure != "" && (cure == layout.StaleLocalRootCure || cure == durable.ChunkStaleLocalRootCure)
 }
 
 // The provider publishes only a generation-bound outcome and an atomic choice.
@@ -297,6 +345,22 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
 	}
+	// A stale local root is permanent for this root: a restart finds the
+	// same directory and is refused again. Exit 78 superseded with its cure,
+	// never the restartable 75. A missing local root is permanent too: the
+	// process cannot tell an unmounted directory from lost data, and the
+	// lost case needs a forced move (an operator decision a restart loop
+	// must not hide). A master final reason below still names the exit.
+	cure := ""
+	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
+		cure = c.ChunkStartupCure(f.volumeID, gen)
+	}
+	switch {
+	case staleLocalRootCure(cure):
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
+	case cure != "" && cure == layout.MissingLocalRootCure:
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "missing_local_root"}
+	}
 	if h != nil {
 		// Typed MOVED/DELETED refusals exit 78 and a recorded revocation
 		// (FINAL) exits 79 at once; both are permanent,
@@ -310,10 +374,47 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 			}
 		}
 	}
-	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
-		if cure := c.ChunkStartupCure(f.volumeID, gen); cure != "" {
-			out.detail = cure
-		}
+	if cure != "" {
+		out.detail = cure
 	}
+	out.facts.Generation = gen
+	out.facts.Superseded = out.reason == "superseded"
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
+}
+
+// Both startup branches latch this outcome before cleanup. Only the process
+// supervisor owns the diagnostic file and final line.
+func durableStartupFailure(err error, fallbackReason string) workspaceExit {
+	code, reason := durableOpenFatalExit(err)
+	if reason == "storage_open_failed" {
+		reason = fallbackReason
+	}
+	out := workspaceExit{code: code, reason: reason, detail: err.Error(), facts: holderExitFacts{Cause: boundedExitCause(err.Error())}}
+	switch reason {
+	case "startup_probe_timeout":
+		out.detail = "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store that stays full can also stall the filer metadata - add capacity"
+	case "remote_unavailable":
+		out.detail = "restore filer connectivity, then relaunch"
+	case "store_lost":
+		out.detail = lostStoreDetail
+	case "store_format_newer":
+		out.detail = "the local store was written by a newer version: run a newer binary"
+	}
+	return out
+}
+
+// These two production boundaries select the reason before their resource
+// owners close. Cleanup is supplied by runVolume; it cannot arbitrate the exit.
+func (exits *processExit) providerStartupFailure(err error, cleanup func()) int {
+	out := durableStartupFailure(err, "provider_open_failed")
+	exits.result(out)
+	cleanup()
+	return exits.result(out)
+}
+
+func (exits *processExit) storageStartupFailure(err error, cleanup func()) int {
+	out := durableStartupFailure(err, "storage_open_failed")
+	exits.result(out)
+	cleanup()
+	return exits.result(out)
 }

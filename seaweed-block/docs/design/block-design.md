@@ -374,7 +374,6 @@ The reason is an unhealthy, not-eligible fact; blockmaster does not promote or s
 
 These are tracked for fixes. Most were raised by an independent review of this repository. Gaps specific to one product line are in that line's document: [agent workspace known gaps](agent-workspace-design.md#14-known-gaps) and [Kubernetes known gaps](kubernetes-block-design.md#12-known-gaps).
 
-- **NVMe/TCP H2CData offset overflow.** The `DATAO + length` bound check is done in 32-bit arithmetic and can wrap, so one malformed PDU can panic the process (`core/frontend/nvme/session.go` `recvH2CData`). Reachable from loopback by default. **Planned fix:** 64-bit arithmetic, offset and R2T consistency checks, and bounds on wire-supplied allocations.
 - **Process notes in source comments.** #162 removed reviewer names and decision timestamps from code comments. A few comments still cite internal review labels (for example "ruling F1") where a neutral design rationale would be clearer.
 - **fsync latency.** #173 removed the idle group-commit wait: a lone `Sync` no longer waits out the collection delay, and guest `fsync` fell from about 5.5 ms to a median of 3.23 ms against 2.74 ms local (ublk; see [workspace measurements](../workspace-measurements.md)). Remaining lead: the checkpoint superblock `fsync` runs under the exclusive store lock, stalling reads and writes each flush cycle.
 - **Forged records in user data.** WAL records are not bound to a store incarnation or lap, so bytes inside user data that happen to decode as a valid record could be replayed by the defensive scan. **Planned:** an incarnation nonce and lap in the next format, plus a clean-shutdown marker in the meantime.
@@ -408,6 +407,8 @@ payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
 cut returns `cut_stalled` and retains completed immutable work for retry,
+unless the error chain contains a full-store cause: that answers `remote_full`
+so the operator can add capacity,
 provided no publication is uncertain. An observed manual worker settles a
 lost publish answer by reading HEAD within the same window. A completed
 read of its own proposal renews W and raises its sequence only while authority

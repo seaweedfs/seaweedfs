@@ -96,9 +96,16 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 		checksumType = resolvedType
 	}
 
-	// Prepare error handling outside callback scope
-	var encryptionError error
-	var encryptionConfig *MultipartEncryptionConfig
+	encryptionConfig, err := s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
+	if err != nil {
+		_, errorCode := handleMultipartInternalError("prepare encryption configuration", err)
+		return nil, errorCode
+	}
+	if encryptionConfig.IsSSEKMS && !hasSSECHeaders(r.Header) {
+		if errCode := checkMultipartKMSKey(*input.Bucket, *input.Key, encryptionConfig); errCode != s3err.ErrNone {
+			return nil, errCode
+		}
+	}
 
 	if err := s3a.uploadFiler(*input.Bucket, *input.Key).mkdir(s3a.genUploadsFolder(*input.Bucket), uploadIdString, func(entry *filer_pb.Entry) {
 		if entry.Extended == nil {
@@ -118,15 +125,6 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			entry.Attributes.Mime = *input.ContentType
 		}
 		applyPutObjectACL(r, entry)
-
-		// Prepare and apply encryption configuration within directory creation
-		// This ensures encryption resources are only allocated if directory creation succeeds
-		var prepErr error
-		encryptionConfig, prepErr = s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
-		if prepErr != nil {
-			encryptionError = prepErr
-			return // Exit callback, letting mkdir handle the error
-		}
 		s3a.applyMultipartEncryptionConfig(entry, encryptionConfig)
 
 		// Store the requested checksum algorithm and type so CompleteMultipartUpload
@@ -146,12 +144,6 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 		}
 	}); err != nil {
 		_, errorCode := handleMultipartInternalError("create multipart upload directory", err)
-		return nil, errorCode
-	}
-
-	// Check for encryption configuration errors that occurred within the callback
-	if encryptionError != nil {
-		_, errorCode := handleMultipartInternalError("prepare encryption configuration", encryptionError)
 		return nil, errorCode
 	}
 
@@ -2164,6 +2156,22 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 	}
 
 	return config, nil
+}
+
+// checkMultipartKMSKey asks the KMS for a data key the way UploadPart will, so
+// an upload under a key that can't encrypt fails at initiate, as on AWS.
+func checkMultipartKMSKey(bucket, object string, config *MultipartEncryptionConfig) s3err.ErrorCode {
+	encryptionContext, err := buildRequestEncryptionContext(bucket, object, config.BucketKeyEnabled, config.EncryptionContext)
+	if err != nil {
+		return s3err.ErrInvalidRequest
+	}
+	dataKey, err := generateKMSDataKey(config.KMSKeyID, encryptionContext)
+	if err != nil {
+		glog.V(2).Infof("createMultipartUpload: KMS key %q can't encrypt: %v", config.KMSKeyID, err)
+		return MapKMSErrorToS3Error(err)
+	}
+	clearKMSDataKey(dataKey)
+	return s3err.ErrNone
 }
 
 // applyMultipartEncryptionConfig applies pre-prepared encryption configuration to filer entry

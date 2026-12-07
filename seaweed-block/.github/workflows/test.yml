@@ -199,6 +199,7 @@ jobs:
         run: |
           python3 -I .github/scripts/required-tests-check-test.py
           bash .github/scripts/chunkstore-scope-test.sh
+          python3 -I .github/scripts/contract-cells-test.py
           bash .github/scripts/run-named-tests-test.sh
           python3 -I .github/scripts/shard-named-tests-test.py
 
@@ -256,8 +257,17 @@ jobs:
           for spec in "./core/frontend/chunkstore/ ^TestIntegration" "./core/frontend/durable/ ^TestQD1LayoutSync"; do
             pkg=${spec%% *}; filter=${spec#* }
             log="$RUNNER_TEMP/integration-$(basename "$pkg").log"
-            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -v -timeout 20m -tags chunkstore_integration -run "$filter" "$pkg" 2>&1 | tee "$log"
+            since=$({ wc -c <"$CI_EVIDENCE_DIR/go-test.json"; } 2>/dev/null || echo 0)
+            rc=0
+            bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -v -timeout 20m -tags chunkstore_integration -run "$filter" "$pkg" 2>&1 | tee "$log" || rc=$?
+            # The suite's PASS is not every contract cell passing: name each
+            # cell (a skipped one is UNKNOWN) in the log and the job summary,
+            # a failed run included; then the run's own exit status decides.
+            cells=0
+            if [ "$pkg" = ./core/frontend/chunkstore/ ]; then python3 -I .github/scripts/contract-cells.py --cells core/frontend/chunkstore/contract_suite_test.go --since-byte "$since" "$CI_EVIDENCE_DIR/go-test.json" || cells=$?; fi
+            [ "$rc" -eq 0 ] || { echo "go test of $pkg exited $rc"; exit "$rc"; }
             grep -q '^--- PASS: ' "$log" || { echo "no test of $pkg matched $filter"; exit 1; }
+            [ "$cells" -eq 0 ] || exit "$cells"
           done
 
       - name: Build the binaries and the test binary once

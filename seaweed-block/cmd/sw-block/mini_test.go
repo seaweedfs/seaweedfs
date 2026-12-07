@@ -938,3 +938,27 @@ func TestMiniProductionWeedHintQuotesItsExecutable(t *testing.T) {
 		t.Fatalf("production weed hint lacks %q:\n%s", want, out.String())
 	}
 }
+
+// A run that stops on a failure offers the --reuse command for its dir
+// first; removing the dir is named only with the warning that it deletes
+// the trial volume's data, never as a plain "start fresh".
+func TestMiniFailureOffersReuseBeforeRemoval(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals and listening children: Linux")
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SWB_MINI_FAKE_CHILD", "die-blockvolume")
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: fakeBin(t), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	errb := &syncBuf{}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if code, _ := mini(ctx, c, io.Discard, errb); code == 0 {
+		t.Fatal("a dead blockvolume: exit 0")
+	}
+	text := errb.String()
+	reuse := strings.Index(text, " --reuse")
+	warn := strings.Index(text, "deletes the trial volume's data")
+	if reuse < 0 || warn < 0 || warn < reuse || strings.Contains(text, "start fresh") {
+		t.Fatalf("failure text %q: want the --reuse command first and removal only with the data warning", text)
+	}
+}

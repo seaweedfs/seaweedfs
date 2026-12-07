@@ -268,6 +268,10 @@ func TestStatusServer_ChunkErrorBodyIsTyped(t *testing.T) {
 		// unavailable cause every upload failure carries).
 		{fmt.Errorf("x: %w", storage.ErrChunkRemoteFull), "remote_full", 503, true},
 		{errors.Join(storage.ErrChunkRemoteUnavailable, errors.New("storage: cut upload failed"), fmt.Errorf("%w: chunkstore: assign", storage.ErrChunkRemoteFull)), "remote_full", 503, true},
+		{errors.Join(storage.ErrCutStalled, storage.ErrChunkRemoteFull), "remote_full", 503, true},
+		{errors.Join(storage.ErrChunkRemoteFull, storage.ErrCutStalled), "remote_full", 503, true},
+		{errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrCutStalled, storage.ErrChunkRemoteFull), "outcome_unknown", 503, true},
+		{storage.ErrCutStalled, "cut_stalled", 503, true},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkRemoteFull), "cut_aborted", 503, true},
 		{errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkRemoteFull), "outcome_unknown", 503, true},
 		{errors.Join(storage.ErrChunkLayerFenced, storage.ErrChunkRemoteFull), "fenced", 409, false},

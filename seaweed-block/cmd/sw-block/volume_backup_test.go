@@ -323,6 +323,11 @@ func (m *restoreMaster) RegisterWorkspaceBinding(_ context.Context, q *control.W
 		m.failNext = ""
 		return nil, status.Error(codes.FailedPrecondition, "server not registered")
 	}
+	if m.failNext == "bind-canceled" || m.failNext == "bind-unauthenticated" {
+		code := map[string]codes.Code{"bind-canceled": codes.Canceled, "bind-unauthenticated": codes.Unauthenticated}[m.failNext]
+		m.failNext = ""
+		return nil, status.Error(code, "the step ended before blockmaster answered")
+	}
 	m.binds++
 	m.bound[q.VolumeId] = q
 	return q, nil
@@ -873,6 +878,62 @@ func TestVolumeRestoreRefusedPlacementNamesTheAbort(t *testing.T) {
 	}
 	if h.called("enable") != 0 {
 		t.Fatal("started after a refused placement")
+	}
+}
+
+// A step interrupted (Ctrl-C) or failed here before blockmaster answered
+// leaves the restore finishable: the failure names both ways, the same
+// command first and the irreversible abort second, never "refused".
+func TestVolumeRestoreInterruptedPlacementNamesBothWays(t *testing.T) {
+	for _, fail := range []string{"bind-canceled", "bind-unauthenticated"} {
+		h, env, m, _ := restoreSetup(t)
+		m.failNext = fail
+		code, _, errs := runRestore(env, restoreArgs(h)...)
+		if code == 0 || strings.Contains(errs, "refused") || !strings.Contains(errs, "to finish, run the same command: ") || !strings.Contains(errs, "to undo it: "+abortCmd) {
+			t.Fatalf("%s: %d %s; want both ways and no refusal", fail, code, errs)
+		}
+		if h.called("enable") != 0 {
+			t.Fatalf("%s: started after an interrupted placement", fail)
+		}
+	}
+}
+
+// Ctrl-C after the restore-create succeeded but before the binding call goes
+// out, or a local failure at the connect step (a credential file it cannot
+// load), leaves the restore finishable: both ways, no refusal.
+func TestVolumeRestoreCtrlCAtPlacementNamesBothWays(t *testing.T) {
+	orig := workspaceBindPlace
+	t.Cleanup(func() { workspaceBindPlace = orig })
+	for _, c := range []struct {
+		name string
+		hook func(cancel context.CancelFunc) func(context.Context, string, *control.WorkspaceBinding, string) (string, error)
+	}{
+		{"ctrl-c before the binding call", func(cancel context.CancelFunc) func(context.Context, string, *control.WorkspaceBinding, string) (string, error) {
+			return func(ctx context.Context, master string, b *control.WorkspaceBinding, replica string) (string, error) {
+				cancel()
+				return orig(ctx, master, b, replica)
+			}
+		}},
+		{"local connect failure", func(context.CancelFunc) func(context.Context, string, *control.WorkspaceBinding, string) (string, error) {
+			return func(context.Context, string, *control.WorkspaceBinding, string) (string, error) {
+				return "connect", errors.New("load the client certificate: open /etc/sw-block/tls/client.key: no such file or directory")
+			}
+		}},
+	} {
+		h, env, _, _ := restoreSetup(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		workspaceBindPlace = c.hook(cancel)
+		var out, errb bytes.Buffer
+		o, err := parseVolumeRestore(restoreArgs(h), &errb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := volumeRestore(ctx, env, o, restoreArgs(h), &out, &errb)
+		cancel()
+		errs := errb.String()
+		if code == 0 || strings.Contains(errs, "refused") || !strings.Contains(errs, "to finish, run the same command: ") || !strings.Contains(errs, "to undo it: "+abortCmd) {
+			t.Fatalf("%s: %d %s; want both ways and no refusal", c.name, code, errs)
+		}
 	}
 }
 

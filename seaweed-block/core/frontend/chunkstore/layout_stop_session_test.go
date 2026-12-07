@@ -48,7 +48,7 @@ func TestLayoutRemoteSessionFieldSites(t *testing.T) {
 	// that identity before invalidating the engine view. The exact positive
 	// and ordinary-session/payload/image/owner negatives are covered by
 	// TestLostSnapshotOnlySessionPreservesOnlyAnUnchangedUnstagedView, and
-	// TestDetachCancelsScheduledSnapshotHeadAndStillSeals runs the real handoff.
+	// TestDetachWaitsForTheScheduledSnapshotHeadWriteAndSeals runs the real handoff.
 	// ProbeSnapshots skips open activity
 	// (TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD).
 	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 1, "beginSessionLocked": 1, "rollBackLocked": 1, "Begin": 1, "PutPaced": 1, "casHead": 2, "checkCommit": 1, "clearCheckedLocked": 1, "isCheckedLocked": 3, "prepareCommitLocked": 2, "CommitPendingSnapshot": 3, "writeRootLocked": 1, "writeDeltaRootLocked": 1, "Clean": 1, "syncSessionLocked": 4, "takeAbandonLocked": 1, "ProbeSnapshots": 1}) {

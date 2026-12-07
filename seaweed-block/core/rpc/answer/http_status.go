@@ -15,7 +15,14 @@ func HTTPStatusFailure(status int, cause error) error {
 	}
 	// The response status belongs to this attempt; a nested body-read
 	// failure cannot replace it. Keep outer operation records authoritative.
-	return &failure{phase: PossiblyAdmitted, kind: httpStatusKind(status), cause: &httpStatusFailure{status: status, cause: cause}}
+	kind := httpStatusKind(status)
+	if _, listed := registry[key{PossiblyAdmitted, kind}]; !listed {
+		// A proxy status outside the registry cannot establish the origin's
+		// outcome. Use the canonical unknown policy for every wire contract;
+		// keep the actual HTTP status and cause in the error chain.
+		kind = rpcKindKey(codes.Unknown)
+	}
+	return &failure{phase: PossiblyAdmitted, kind: kind, cause: &httpStatusFailure{status: status, cause: cause}}
 }
 
 type httpStatusFailure struct {

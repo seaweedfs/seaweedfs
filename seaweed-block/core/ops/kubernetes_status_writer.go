@@ -52,7 +52,7 @@ func newKubernetesStatusClient(host, port, tokenPath, caPath string) (*Kubernete
 	if err != nil {
 		return nil, answer.Present(answer.LocalCredential(fmt.Errorf("read service account CA: %w", err)), answer.Ops)
 	}
-	pool, err := answer.CertificatePool(ca, time.Now())
+	pool, err := answer.CertificatePool(caPath, ca, time.Now())
 	if err != nil {
 		return nil, answer.Present(fmt.Errorf("service account CA bundle is empty or invalid: %w", err), answer.Ops)
 	}

@@ -592,7 +592,7 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	fail := func(err error) (int, error) {
 		r.tail(20)
 		r.stop()
-		fmt.Fprintf(stderr, "sw-block mini: not started; logs in %s/*.log. After fixing the cause, start again on it with\n  %s\nor remove %s and start fresh.\n", shQuote(cfg.Dir), miniResume(cfg), shQuote(cfg.Dir))
+		fmt.Fprintf(stderr, "sw-block mini: stopped; logs in %s/*.log. After fixing the cause, start again on it with\n  %s\nRemoving %s deletes the trial volume's data (and SeaweedFS's); do that only to start over without it.\n", shQuote(cfg.Dir), miniResume(cfg), shQuote(cfg.Dir))
 		return 1, err
 	}
 	if chunk {

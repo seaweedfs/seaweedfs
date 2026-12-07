@@ -3,6 +3,8 @@ package master
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -26,7 +28,8 @@ import (
 )
 
 func TestSpecRetirementReadsHeadOnlyAfterLeaseAndKeepsTombstone(t *testing.T) {
-	h, lc, _, _, now := neverCreatedVolume(t, false)
+	logs := &lockedBuffer{}
+	h, lc, _, id, now := neverCreatedVolumeLogged(t, false, log.New(logs, "", 0))
 	ctx := context.Background()
 	if err := h.VolumeDeleteAuthority("v", "retire").Reserve(ctx); err != nil {
 		t.Fatal(err)
@@ -93,6 +96,37 @@ func TestSpecRetirementReadsHeadOnlyAfterLeaseAndKeepsTombstone(t *testing.T) {
 	}
 	if err := h.Publisher().NoLiveWorkspaceLease(ctx, "v"); err != nil {
 		t.Fatalf("delete cannot resume: %v", err)
+	}
+	// Each durable step of the delete wrote one line, in order, with the
+	// same fields (the line's epoch, read before the reservation; the
+	// reservation's request id), and the repeated retirement pass none.
+	requireDeleteSteps(t, logs.String(), "v", "retire", id.Epoch,
+		deleteStepRecorded+" state=admitted", deleteStepCommitted+" state=committed", deleteStepRetired+" state=retired")
+}
+
+// requireDeleteSteps checks that the log holds exactly the given delete steps
+// of volume, in order, each with the same fields: volume, request_id, epoch,
+// state and a parseable at.
+func requireDeleteSteps(t *testing.T, logged, volume, requestID string, epoch uint64, steps ...string) {
+	t.Helper()
+	var got []string
+	for _, l := range strings.Split(logged, "\n") {
+		if _, rest, ok := strings.Cut(l, "blockmaster: delete step="); ok {
+			got = append(got, rest)
+		}
+	}
+	if len(got) != len(steps) {
+		t.Fatalf("delete step lines %d, want %d:\n%s", len(got), len(steps), strings.Join(got, "\n"))
+	}
+	for i, step := range steps {
+		name, state, _ := strings.Cut(step, " ")
+		want := fmt.Sprintf("%s volume=%q request_id=%q epoch=%d %s at=", name, volume, requestID, epoch, state)
+		if !strings.HasPrefix(got[i], want) {
+			t.Fatalf("delete step %d: %q, want the prefix %q", i+1, got[i], want)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, strings.TrimPrefix(got[i], want)); err != nil {
+			t.Fatalf("delete step %d: at: %v", i+1, err)
+		}
 	}
 }
 
