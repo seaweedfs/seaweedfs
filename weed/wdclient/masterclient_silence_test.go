@@ -266,3 +266,30 @@ func TestTryAllMastersDoesNotFollowAStaleHintBackToAFailedMaster(t *testing.T) {
 		t.Fatalf("the leader that failed was dialled %d times in one cycle, want once", n)
 	}
 }
+
+// A listed master whose default grpc port refuses, while the master serves on
+// another, is still reached through a hint that names that port.
+func TestTryAllMastersFollowsAHintToAnotherGrpcPortOfAFailedMaster(t *testing.T) {
+	leader := &pulsingMaster{failAfterAnswer: true}
+	_, port, _ := net.SplitHostPort(startFakeMasterServer(t, leader).ToGrpcAddress())
+	grpcPort, _ := strconv.Atoi(port)
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedPort := closed.Addr().(*net.TCPAddr).Port
+	closed.Close()
+	if closedPort <= 10000 {
+		t.Skipf("test setup: port %d leaves no http port 10000 below it", closedPort)
+	}
+	// The default grpc port of listed is the closed one.
+	listed := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d", closedPort-10000))
+	hinted := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d.%d", closedPort-10000, grpcPort))
+	followerAddr := withHttpPort(startFakeMasterServer(t, &redirectingMaster{leader: hinted}), 1)
+
+	newTestMasterClient(listed, followerAddr).tryAllMasters(context.Background())
+
+	if n := leader.streams.Load(); n != 1 {
+		t.Fatalf("the leader behind the hint was dialled %d times, want once", n)
+	}
+}
