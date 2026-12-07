@@ -242,6 +242,66 @@ func TestRollbackDistributeLeavesSourceReadonlyBesideUnknownGenerationShards(t *
 	require.True(t, status.GetIsReadOnly(), "the source must stay readonly while shards of unknown generation are served")
 }
 
+// Unmounted shards whose .vif never arrived survive the fenced teardown, and a
+// restart would mount them. A live attempt's rollback must clear them before it
+// makes the source writable again.
+func TestRollbackDistributeClearsUnmountedShardsWithoutVif(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	clusterHarness := framework.StartSingleVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const (
+		volumeID   = uint32(94789)
+		collection = "ec-unmounted-rollback"
+	)
+	framework.AllocateVolume(t, grpcClient, volumeID, collection)
+
+	httpClient := framework.NewHTTPClient()
+	fid := framework.NewFileID(volumeID, 9478900, 0x9478F00D)
+	upResp := framework.UploadBytes(t, httpClient, clusterHarness.VolumeAdminURL(), fid,
+		[]byte("payload-for-unmounted-rollback"))
+	_ = framework.ReadAllAndClose(t, upResp)
+	require.Equal(t, http.StatusCreated, upResp.StatusCode)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	_, err := grpcClient.VolumeEcShardsGenerate(ctx, &volume_server_pb.VolumeEcShardsGenerateRequest{
+		VolumeId: volumeID, Collection: collection,
+	})
+	require.NoError(t, err)
+	base := erasure_coding.EcShardFileName(collection, filepath.Join(clusterHarness.BaseDir(), "volume"), int(volumeID))
+	require.NoError(t, os.Remove(base+".vif"))
+	require.FileExists(t, base+".ecx")
+	_, err = grpcClient.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
+	require.NoError(t, err)
+
+	task := NewErasureCodingTask(
+		"unmounted-attempt",
+		clusterHarness.VolumeServerAddress(),
+		volumeID,
+		collection,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	task.encodeTsNs = time.Now().UnixNano()
+	task.targets = []*worker_pb.TaskTarget{
+		{Node: clusterHarness.VolumeServerAddress(), VolumeId: volumeID, ShardIds: []uint32{0}},
+	}
+	task.readonlyReplicas = []pb.ServerAddress{pb.ServerAddress(clusterHarness.VolumeServerAddress())}
+
+	task.rollbackDistribute(ctx)
+
+	require.NoFileExists(t, base+".ecx", "a restart would mount the leftover shards")
+	require.NoFileExists(t, base+".ec00")
+	status, err := grpcClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
+	require.NoError(t, err)
+	require.False(t, status.GetIsReadOnly(), "no EC shards remain, so the rollback restores the source")
+}
+
 // A node whose shard inventory cannot be read does not count as holding no
 // shards: the rollback must then leave the source readonly.
 func TestRemainingEcShardHolderReportsUnreachableNode(t *testing.T) {

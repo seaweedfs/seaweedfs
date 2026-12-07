@@ -1162,8 +1162,8 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 	// only remaining copy. Fence the teardown on this attempt's own
 	// generation: wipe same-or-older shards (this attempt's, and a prior
 	// attempt of the same job, which shares the generation), preserve strictly
-	// newer ones. Shards with an unreadable .vif are preserved too; the next
-	// encode's Step 0 preflight clears them.
+	// newer ones. Shards with an unreadable .vif are preserved too, unless
+	// nothing is mounted (see below).
 	gen := t.rollbackGeneration()
 	if gen == 0 {
 		// Generation unknown (nothing encoded with a known stamp): keep the
@@ -1203,6 +1203,18 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 	}
 	if holder != "" {
 		glog.Warningf("rollback: %s still serves EC shards of volume %d after the fenced teardown (a newer encode's, or of unknown generation); leaving them and the source readonly", holder, t.volumeID)
+		return
+	}
+	if taskCtx != nil && taskCtx.Err() != nil {
+		t.rollbackReadonly(taskCtx)
+		return
+	}
+	// Nothing is mounted, so what the fenced teardown kept is unmounted files
+	// with an unreadable .vif, such as this attempt's shards whose .vif never
+	// arrived. A restart would mount them beside the writable source, so clear
+	// them before restoring it.
+	if err := t.cleanupStaleEcShards(ctx); err != nil {
+		glog.Warningf("rollback: EC shard teardown incomplete for volume %d; leaving source readonly for reconciliation: %v", t.volumeID, err)
 		return
 	}
 	t.rollbackReadonly(taskCtx)
