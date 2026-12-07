@@ -444,6 +444,7 @@ func TestAssignFailsFastWhenDiskTypeUnserved(t *testing.T) {
 			}
 			assert.Contains(t, err.Error(), topology.NoWritableVolumes)
 			assert.Contains(t, err.Error(), `no volume server carries the default (unlabeled) disk layout`)
+			assert.Contains(t, err.Error(), `filer -disk, fs.configure -disk`)
 			assert.Less(t, elapsed, 2*time.Second)
 		})
 	}
@@ -470,6 +471,7 @@ func TestAssignFailsFastNamesExplicitHdd(t *testing.T) {
 	assert.Contains(t, err.Error(), topology.NoWritableVolumes)
 	assert.Contains(t, err.Error(), `no volume server carries the "hdd" disk layout`)
 	assert.NotContains(t, err.Error(), "default (unlabeled)")
+	assert.NotContains(t, err.Error(), "fs.configure")
 	assert.Less(t, elapsed, 2*time.Second)
 }
 

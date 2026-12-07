@@ -189,7 +189,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 							// The empty disk type is the legacy unlabeled
 							// layout; naming it "hdd" here sends operators
 							// looking for servers that were never labeled.
-							lastErr = fmt.Errorf("%s and no volume server carries the %s disk layout for %s", err.Error(), describeDiskLayout(req.DiskType), option.String())
+							lastErr = fmt.Errorf("%s and no volume server carries the %s disk layout for %s%s", err.Error(), describeDiskLayout(req.DiskType), option.String(), unservedLayoutHint(req.DiskType))
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
 						}
@@ -289,6 +289,15 @@ func describeDiskLayout(reqDiskType string) string {
 		return "default (unlabeled)"
 	}
 	return fmt.Sprintf("%q", strings.ToLower(reqDiskType))
+}
+
+// unservedLayoutHint tells how to serve a write that carries no disk type once
+// every volume server disk is labeled.
+func unservedLayoutHint(reqDiskType string) string {
+	if reqDiskType != "" {
+		return ""
+	}
+	return "; writes without a disk type need a volume server disk started with -disk=hdd or no -disk, or a default disk type on the writer (filer -disk, fs.configure -disk, mount -disk)"
 }
 
 // assignUnservedLayoutWarning logs a repeated assign failure at most once per
