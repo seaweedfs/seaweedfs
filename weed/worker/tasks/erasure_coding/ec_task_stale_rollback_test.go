@@ -2,7 +2,11 @@ package erasure_coding
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -148,13 +153,110 @@ func TestRollbackDistributeClearsOwnGenerationShards(t *testing.T) {
 	task.targets = []*worker_pb.TaskTarget{
 		{Node: clusterHarness.VolumeServerAddress(), VolumeId: volumeID, ShardIds: []uint32{0}},
 	}
+	task.readonlyReplicas = []pb.ServerAddress{pb.ServerAddress(clusterHarness.VolumeServerAddress())}
+	_, err = grpcClient.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
+	require.NoError(t, err)
 
 	task.rollbackDistribute(ctx)
 
 	_, infoErr := grpcClient.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: volumeID})
 	require.Error(t, infoErr, "rollback must tear down its own generation's shards")
-	_, statusErr := grpcClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
+	status, statusErr := grpcClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
 	require.NoError(t, statusErr, "rollback must leave the source volume intact")
+	// No shard is left anywhere, so the rollback restores the source.
+	require.False(t, status.GetIsReadOnly(), "rollback must make the source writable once no EC shards remain")
+}
+
+// Shards of unknown generation (0) are kept by the fenced teardown, as they
+// may be a newer encode's in-flight shards. They can also be this attempt's
+// own, for example on a destination that restarted mid-transfer, before the
+// .vif arrived, and mounted what it had received. While they are served, the source must stay readonly,
+// or it would accept writes those shards do not have.
+func TestRollbackDistributeLeavesSourceReadonlyBesideUnknownGenerationShards(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	// The Go volume server's on-disk layout is needed to corrupt the .vif.
+	clusterHarness := framework.StartSingleVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const (
+		volumeID   = uint32(94788)
+		collection = "ec-unknown-gen-rollback"
+	)
+	framework.AllocateVolume(t, grpcClient, volumeID, collection)
+
+	httpClient := framework.NewHTTPClient()
+	fid := framework.NewFileID(volumeID, 9478800, 0x9478BEEF)
+	upResp := framework.UploadBytes(t, httpClient, clusterHarness.VolumeAdminURL(), fid,
+		[]byte("payload-for-unknown-generation-rollback"))
+	_ = framework.ReadAllAndClose(t, upResp)
+	require.Equal(t, http.StatusCreated, upResp.StatusCode)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	_, err := grpcClient.VolumeEcShardsGenerate(ctx, &volume_server_pb.VolumeEcShardsGenerateRequest{
+		VolumeId: volumeID, Collection: collection,
+	})
+	require.NoError(t, err)
+	// The .vif never arrived, as on a destination that restarted mid-transfer:
+	// the shards mount with generation 0.
+	vif := erasure_coding.EcShardFileName(collection, filepath.Join(clusterHarness.BaseDir(), "volume"), int(volumeID)) + ".vif"
+	require.FileExists(t, vif)
+	require.NoError(t, os.Remove(vif))
+	mounted := []uint32{0, 1, 2, 3}
+	_, err = grpcClient.VolumeEcShardsMount(ctx, &volume_server_pb.VolumeEcShardsMountRequest{
+		VolumeId: volumeID, Collection: collection, ShardIds: mounted,
+	})
+	require.NoError(t, err)
+	info, err := grpcClient.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: volumeID})
+	require.NoError(t, err)
+	require.Zero(t, info.GetEcShardConfig().GetEncodeTsNs(), "shards without a .vif mount with generation 0")
+	_, err = grpcClient.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
+	require.NoError(t, err)
+
+	task := NewErasureCodingTask(
+		"unknown-gen-attempt",
+		clusterHarness.VolumeServerAddress(),
+		volumeID,
+		collection,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	// The attempt stamped its generation, but these shards never learned it.
+	task.encodeTsNs = time.Now().UnixNano()
+	task.targets = []*worker_pb.TaskTarget{
+		{Node: clusterHarness.VolumeServerAddress(), VolumeId: volumeID, ShardIds: []uint32{0}},
+	}
+	task.readonlyReplicas = []pb.ServerAddress{pb.ServerAddress(clusterHarness.VolumeServerAddress())}
+
+	task.rollbackDistribute(ctx)
+
+	after, err := grpcClient.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: volumeID})
+	require.NoError(t, err, "the fenced teardown keeps shards of unknown generation")
+	require.Len(t, after.GetEcShardInfos(), len(mounted))
+	status, err := grpcClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
+	require.NoError(t, err)
+	require.True(t, status.GetIsReadOnly(), "the source must stay readonly while shards of unknown generation are served")
+}
+
+// A node whose shard inventory cannot be read does not count as holding no
+// shards: the rollback must then leave the source readonly.
+func TestRemainingEcShardHolderReportsUnreachableNode(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+
+	task := NewErasureCodingTask("unreachable", "", 94789, "c",
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	holder, err := task.remainingEcShardHolder(ctx, []string{fmt.Sprintf("127.0.0.1:%d.%d", port, port)})
+	require.Error(t, err)
+	require.Empty(t, holder)
 }
 
 // A cancelled attempt must not mark the source writable: the admin may already

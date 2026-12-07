@@ -1188,11 +1188,21 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 		glog.Warningf("rollback: EC shard teardown incomplete for volume %d; leaving source readonly for reconciliation: %v", t.volumeID, err)
 		return
 	}
-	// A newer encode owns the volume: it marked the source readonly and its
-	// EC copy is built from the source as it was then. Making the source
-	// writable again would accept writes its EC copy does not have.
-	if newer, holder := t.newerGenerationHolder(ctx, nodes, gen); newer {
-		glog.Warningf("rollback: volume %d has EC shards of a newer encode on %s; leaving them and the source readonly to that encode", t.volumeID, holder)
+	// Shards that survive the fenced teardown are a newer encode's, or have an
+	// unknown generation (0, or an unreadable .vif: for example a destination
+	// that restarted mid-transfer and mounted what it had received). A newer
+	// encode built its EC copy from the source as it was when it marked the
+	// source readonly, and unknown shards may be this attempt's own. Either way
+	// a writable source would accept writes those shards do not have, so leave
+	// it readonly while any touched node still serves shards of this volume,
+	// or when that cannot be confirmed.
+	holder, err := t.remainingEcShardHolder(ctx, nodes)
+	if err != nil {
+		glog.Warningf("rollback: cannot confirm that volume %d has no EC shards left; leaving source readonly for reconciliation: %v", t.volumeID, err)
+		return
+	}
+	if holder != "" {
+		glog.Warningf("rollback: %s still serves EC shards of volume %d after the fenced teardown (a newer encode's, or of unknown generation); leaving them and the source readonly", holder, t.volumeID)
 		return
 	}
 	t.rollbackReadonly(taskCtx)
@@ -1207,26 +1217,36 @@ func (t *ErasureCodingTask) rollbackGeneration() int64 {
 	return t.encodeTsNs
 }
 
-// newerGenerationHolder reports whether any of nodes still serves EC shards of
-// this volume with a generation newer than gen. A node that cannot be queried
-// or holds no shards does not count.
-func (t *ErasureCodingTask) newerGenerationHolder(ctx context.Context, nodes []string, gen int64) (bool, string) {
+// remainingEcShardHolder returns a node among nodes that still serves EC
+// shards of this volume, or "" if none does. A node confirms that it serves
+// none by reporting no shards or that it has no EC volume of this id. Any
+// other failure, such as an unreachable node or an index that cannot be read,
+// leaves the answer unknown and is returned.
+func (t *ErasureCodingTask) remainingEcShardHolder(ctx context.Context, nodes []string) (string, error) {
+	// The volume server's answer for a volume it has no EC shards of.
+	notFound := fmt.Sprintf("EC volume %d not found", t.volumeID)
 	for _, node := range nodes {
-		var newer bool
-		_ = operation.WithVolumeServerClient(false, pb.ServerAddress(node), t.grpcDialOption,
+		var serving bool
+		err := operation.WithVolumeServerClient(false, pb.ServerAddress(node), t.grpcDialOption,
 			func(client volume_server_pb.VolumeServerClient) error {
 				resp, err := client.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: t.volumeID})
 				if err != nil {
+					if strings.Contains(err.Error(), notFound) {
+						return nil
+					}
 					return err
 				}
-				newer = len(resp.GetEcShardInfos()) > 0 && resp.GetEcShardConfig().GetEncodeTsNs() > gen
+				serving = len(resp.GetEcShardInfos()) > 0
 				return nil
 			})
-		if newer {
-			return true, node
+		if err != nil {
+			return "", fmt.Errorf("query EC shards of volume %d on %s: %w", t.volumeID, node, err)
+		}
+		if serving {
+			return node, nil
 		}
 	}
-	return false, ""
+	return "", nil
 }
 
 // cleanupStaleEcShards unmounts and deletes any EC shards for this volume on
