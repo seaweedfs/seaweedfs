@@ -59,7 +59,7 @@ func newServices(h *Host) *services {
 func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 	stores := s.host.Lifecycle()
 	if stores == nil {
-		return nil, status.Error(codes.FailedPrecondition, "lifecycle store is not configured")
+		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "lifecycle store is not configured"), lifecycleclient.ReasonLifecycleStoreNotConfigured).Err()
 	}
 	spec := lifecycleSpecFromWire(req)
 	// A reserved id (a chunk volume delete admitted or committed) is never
@@ -70,7 +70,7 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	s.host.workspaceMu.Lock()
 	defer s.host.workspaceMu.Unlock()
 	if stores.Deletions.Reserved(spec.VolumeID) {
-		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s is being deleted or was deleted; its id is never reused", spec.VolumeID)
+		return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %s is being deleted or was deleted; its id is never reused", spec.VolumeID), lifecycleclient.ReasonVolumeIDReserved).Err()
 	}
 	// One replicated factor per cluster: the controller validates every
 	// replicated volume it decides against the master's one slot count and
@@ -80,10 +80,10 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	// A replicated lifecycle volume is bound, minted and promoted only by the
 	// lifecycle product loop: with it off the volume never gets a primary.
 	if spec.ReplicationFactor > 1 && !s.host.cfg.LifecycleProductLoop {
-		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s has replication factor %d but --lifecycle-product-loop-interval is 0 (off): a replicated volume is bound and promoted only by that loop; set --lifecycle-product-loop-interval (for example 100ms)", spec.VolumeID, spec.ReplicationFactor)
+		return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %s has replication factor %d but --lifecycle-product-loop-interval is 0 (off): a replicated volume is bound and promoted only by that loop; set --lifecycle-product-loop-interval (for example 100ms)", spec.VolumeID, spec.ReplicationFactor), lifecycleclient.ReasonReplicatedNeedsProductLoop).Err()
 	}
 	if c := s.host.ctrl; c != nil && spec.ReplicationFactor > 1 && spec.ReplicationFactor != c.ExpectedSlotsPerVolume() {
-		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s has replication factor %d, but this master decides replicated volumes of %d replicas (--expected-slots-per-volume); one replicated factor per cluster", spec.VolumeID, spec.ReplicationFactor, c.ExpectedSlotsPerVolume())
+		return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %s has replication factor %d, but this master decides replicated volumes of %d replicas (--expected-slots-per-volume); one replicated factor per cluster", spec.VolumeID, spec.ReplicationFactor, c.ExpectedSlotsPerVolume()), lifecycleclient.ReasonReplicationFactorMismatch).Err()
 	}
 	// A retry may carry a different restore tuple. The target's durable
 	// binding decides that conflict before looking up the caller's new source
@@ -106,10 +106,10 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 		}
 		source, ok := stores.Volumes.GetVolume(spec.SourceVolume)
 		if !ok || !source.StoreReady {
-			return nil, status.Errorf(codes.FailedPrecondition, "restore source %q is not store-ready", spec.SourceVolume)
+			return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "restore source %q is not store-ready", spec.SourceVolume), lifecycleclient.ReasonRestoreSourceNotReady).Err()
 		}
 		if source.Spec.ReplicationFactor != 1 || spec.ReplicationFactor > 1 {
-			return nil, status.Error(codes.FailedPrecondition, "restore of an RF>1 volume is not supported")
+			return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "restore of an RF>1 volume is not supported"), lifecycleclient.ReasonRestoreReplicatedUnsupported).Err()
 		}
 		if s.host.cfg.LayoutReadVolume == nil || s.host.cfg.LayoutReadHead == nil || s.host.cfg.LayoutCreateTarget == nil {
 			return nil, status.Error(codes.FailedPrecondition, "master has no restore store")
@@ -394,19 +394,35 @@ func (s *services) MarkVolumeDeleting(ctx context.Context, req *control.MarkVolu
 	// again. It goes on to the catalog step, whose HEAD compare-and-swap is
 	// the fence: a HEAD a holder claimed in between is refused there and the
 	// reservation given back, so neither the volume nor its id is stranded.
-	if r, held := stores.Deletions.Get(vol); held && (r.State == lifecycle.ReservationCommitted || slices.Contains(r.Tokens, req.GetToken())) {
+	before, wasHeld := stores.Deletions.Get(vol)
+	if r, held := before, wasHeld; held && (r.State == lifecycle.ReservationCommitted || slices.Contains(r.Tokens, req.GetToken())) {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
 		if persistErr != nil {
 			return nil, status.Errorf(codes.Unavailable, "mark volume deleting: %v", persistErr)
+		}
+		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); recorded {
+			at := time.Now()
+			s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, s.host.authorityEpoch(vol), res.State, at)
 		}
 		_, known := stores.Volumes.GetVolume(vol)
 		s.host.log.Printf("blockmaster: MarkVolumeDeleting volume=%q known=%t state=%s (rerun of a held delete)", vol, known, res.State)
 		return &control.MarkVolumeDeletingResponse{Known: known, State: res.State}, nil
 	}
+	var recordedAt time.Time
 	err = s.host.Publisher().RecordWorkspaceDeletion(ctx, vol, bound && placed, head, owner, func() error {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
-		return persistErr
+		if persistErr != nil {
+			return persistErr
+		}
+		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); recorded {
+			recordedAt = time.Now()
+		}
+		return nil
 	})
+	if !recordedAt.IsZero() {
+		// After the write: the publisher mints no epoch for the volume now.
+		s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, s.host.authorityEpoch(vol), res.State, recordedAt)
+	}
 	switch {
 	case persistErr != nil:
 		// The admission check passed; the reservation write failed or its
@@ -471,7 +487,9 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 	if req.GetVolumeId() == "" || req.GetToken() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and token are required")
 	}
+	before, wasHeld := stores.Deletions.Get(req.GetVolumeId())
 	res, err := apply(stores.Deletions, req.GetVolumeId(), req.GetToken())
+	appliedAt := time.Now()
 	switch {
 	case errors.Is(err, lifecycle.ErrReservationCommitted), errors.Is(err, lifecycle.ErrReservationToken):
 		return nil, status.Errorf(codes.FailedPrecondition, "%s volume deleting: %v", op, err)
@@ -479,6 +497,9 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 		return nil, status.Errorf(codes.Unavailable, "%s volume deleting: %v", op, err)
 	}
 	s.host.log.Printf("blockmaster: %s VolumeDeleting volume=%q state=%s", op, req.GetVolumeId(), res.State)
+	if _, committed := newReservationSteps(before, wasHeld, res, req.GetToken()); op == "commit" && committed {
+		s.host.logDeleteStep(deleteStepCommitted, req.GetVolumeId(), res.Tokens, s.host.authorityEpoch(req.GetVolumeId()), res.State, appliedAt)
+	}
 	state := res.State
 	if state == lifecycle.ReservationAdmitted && len(res.Tokens) == 0 {
 		state = ""

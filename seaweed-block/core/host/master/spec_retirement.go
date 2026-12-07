@@ -188,6 +188,8 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 				skip(id, "reservation_changed", nil)
 				continue
 			}
+			reservation, _ := stores.Deletions.Get(id)
+			epoch := h.authorityEpoch(id) // the line RetireDeletedWorkspace removes
 			err = h.Publisher().RetireDeletedWorkspace(ctx, id)
 			if err == nil {
 				err = stores.Placements.DeletePlacement(id)
@@ -199,10 +201,12 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 				err = stores.Volumes.DeleteVolume(id)
 			}
 			if err == nil {
+				retiredAt := time.Now() // the last removal's write completed
 				retired++
 				h.noWork.Delete(id)
 				delete(h.retirementNext, id)
 				h.log.Printf("blockmaster: retired spec-removed volume metadata volume=%q head_state=%s reservation=committed", id, state)
+				h.logDeleteStep(deleteStepRetired, id, reservation.Tokens, epoch, "retired", retiredAt)
 			}
 		} else if state == layout.StateDeleting {
 			skip(id, "delete_in_progress", nil)

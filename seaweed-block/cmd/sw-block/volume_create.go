@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -76,7 +77,13 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 			// CreateVolume already succeeded: the volume record exists.
 			cure += "; earlier steps may remain recorded; retry the identical name, geometry and placement"
 		}
-		fmt.Fprintf(stderr, "sw-block ops volume create: %s %s: %v; %s\n", step, outcome, err, cure)
+		// The master's typed reason, when it gave one, is one stable token
+		// (reason=<code>) for scripts; the message and the exit are kept.
+		token := ""
+		if reason := lifecycleclient.Reason(err); reason != "" {
+			token = " reason=" + reason
+		}
+		fmt.Fprintf(stderr, "sw-block ops volume create: %s %s%s: %v; %s\n", step, outcome, token, err, cure)
 		return policy.Exit
 	}
 	q := &control.CreateVolumeRequest{VolumeId: binding.VolumeId, SizeBytes: *size, ReplicationFactor: 1, Protocol: *protocol, FrontendTransport: *transport, BlockSize: geometry.BlockSize, ChunkBytes: geometry.ChunkBytes}

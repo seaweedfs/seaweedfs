@@ -38,6 +38,7 @@ var headReaders = map[string]string{
 
 	"core/frontend/chunkstore/layout/list_chain.go StageListPage -> ReadHead":                     "refuses ErrHeadAbsent before any object write (probe TestLayoutListAbsentHEAD)",
 	"core/frontend/chunkstore/layout/list_chain.go RunPublishList -> ReadHead":                    "settlement absence preserves original error, never abandons pages (probe TestLayoutListAbsentHEAD and TestRunPublishList_InterruptAtEveryStep)",
+	"core/frontend/chunkstore/layout/list_chain.go ListSlotRefusal -> ReadHead":                   "the same-generation confirm after a missing intent page: absent (or moved) HEAD answers ErrBusy, never the stuck refusal, and writes nothing (probe TestListSlotRefusalNeedsHeadToStillNameTheIntent)",
 	"core/frontend/chunkstore/layout/list_chain.go RunAdvanceList -> ReadHead":                    "settlement absence never confirms progress (probe TestLayoutListAbsentHEAD and TestRunAdvanceList_InterruptAtEveryStep)",
 	"core/frontend/chunkstore/snapshot_operation.go repairOperationFromBinding -> ReadHead":       "refuses ErrHeadAbsent without recreating a missing receipt (probe TestSnapshotOperationTornAdmissionWithAbsentHEADRefuses)",
 	"core/host/volume/snapshot_operation.go startSnapshotOperation -> ReadHead":                   "absent HEAD refuses before async intent admission (TestSnapshotOperationAsyncMissingHeadRefuses)",

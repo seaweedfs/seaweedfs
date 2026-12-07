@@ -49,6 +49,33 @@ type ListPageReader interface {
 
 var ErrListPageMissing = errors.New("layout: list continuation is missing; work remains pending")
 
+// ErrIntentPageGone: HEAD's list slot holds a published snapshot delete
+// intent whose page the filer answers as not found. Retrying cannot clear
+// the slot; only a repair can.
+var ErrIntentPageGone = errors.New("layout: the published delete intent's page is gone")
+
+// ListSlotRefusal refuses work that needs HEAD's list slot while h.List
+// holds a list. A snapshot delete intent whose page reads as missing (the
+// filer's not-found answer, as its consumption reads it) while HEAD, read
+// again after that answer, still names it at the same generation is
+// ErrIntentPageGone, naming the intent: cleaning removes a page only once
+// HEAD no longer reaches it. Anything else, a read error or a timeout
+// included, is ErrBusy. It writes nothing.
+func ListSlotRefusal(ctx context.Context, st ListChainStore, h Head) error {
+	c := h.List
+	if c == nil || c.Kind != ListSnapshotDeleteIntent || c.Target == nil {
+		return ErrBusy
+	}
+	if _, err := readListPage(ctx, st, h.VolumeID, *c); !errors.Is(err, ErrListPageMissing) {
+		return ErrBusy
+	}
+	now, found, err := st.ReadHead(ctx)
+	if err != nil || !found || now.Gen != h.Gen || !sameList(now.List, c) {
+		return ErrBusy
+	}
+	return fmt.Errorf("%w: intent %s@%d, page %s", ErrIntentPageGone, c.Target.Name, c.Target.Gen, c.Ref.Hash)
+}
+
 func readListPage(ctx context.Context, r ListPageReader, volume VolumeID, c ListCursor) (ListPage, error) {
 	if err := c.check(); err != nil {
 		return ListPage{}, err

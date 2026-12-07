@@ -95,15 +95,13 @@ func TestRF3WipedPrimaryRefusesAndASurvivorServesItsData(t *testing.T) {
 	}
 	p1.d = h.start(t, "blockvolume-"+p1.id+"-wiped", bins.volume, p1.args...)
 
-	// 3. It refuses: exit 78 store_lost, nothing written.
+	// 3. It refuses: exit 78 store_lost, only its diagnostic written.
 	err := p1.d.wait(60 * time.Second)
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 78 || !p1.d.has("store_lost") {
 		t.Fatalf("the wiped primary's restart: %v, want exit 78 store_lost\n%s", err, p1.d.tail(40))
 	}
-	if entries, err := os.ReadDir(p1.root); err != nil || len(entries) != 0 {
-		t.Fatalf("the refused primary wrote into its state directory: %v %v", entries, err)
-	}
+	assertStoreLostRootContainsOnlyDiagnostic(t, p1.root)
 
 	// 4. A survivor serves at epoch 2 and A reads back there.
 	var p2 *host

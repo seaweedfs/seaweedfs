@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// ChunkHeadOperationTimeout is P: the bound within which an issued HEAD
+// write answers.
+const ChunkHeadOperationTimeout = chunkHeadOperationTimeout
+
 const (
 	chunkHeadOperationTimeout = 2 * time.Second
 	chunkHeadSettleTime       = 100 * time.Millisecond

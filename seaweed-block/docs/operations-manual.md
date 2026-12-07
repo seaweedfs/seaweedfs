@@ -209,6 +209,13 @@ script in the admin server, or turn that job type off.
 filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`, including the authority
 store and any lifecycle store. A different directory on the same filesystem is not enough.
 
+blockmaster checks part of this at start with `--state-fs-check`. It compares the device ids of the authority
+store, the lifecycle store and `/`. With `warn` (the default) a store on the root filesystem logs one `WARNING
+reason=state_fs_shared` line naming the store, any store it could not check (`not_checked=`) and the cure, and
+the start continues; with `refuse` blockmaster exits 78 with that reason before it opens any store, and each
+restart refuses again until the store moves; `off` skips the check. It cannot see holders' data sharing a
+filesystem other than `/` with the state directory: keep that apart yourself.
+
 In v1.1.2, with the state directory on its own filesystem, blockmaster's start no longer syncs any directory on
 the shared filesystem. Run `sync` after creating and mounting the state filesystem. This commits the installer's
 mount-point entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
@@ -701,6 +708,16 @@ A deleted name is never created again. To delete the restored volume `v2`:
      --volume v2` answers `workspace move requires an existing RF1 volume` (exit 1): the name is no longer known.
      Skipped retirement work is logged with its reason. A `reason=not_reserved` line names a volume that was not
      deleted, and is normal for every running volume.
+   - From v1.1.3, blockmaster logs one `blockmaster: delete step=` line after each durable step of the delete
+     (`reservation_recorded`, `reservation_committed`, `volume_retired`), with `volume`, `request_id`, `epoch`,
+     `state` and `at`. The lines are diagnostics, written only after a confirmed durable write; a retry after a
+     write whose outcome was unknown can leave a step's line out, and the deletion reservation store is the record.
+     A missing step line is not evidence that the step did not happen: read the store or the command's typed answer,
+     never count these lines. The retired line follows the removals' writes, not their durability. The store is the
+     truth: after a power loss the records may return, and the retirement worker re-drives them (it re-checks the
+     committed reservation under workspaceMu, spec_retirement.go:183-190). For a missing `volume_retired` line, use the retirement checks above (the volume gone
+     from status, and `ops workspace show` no longer knowing the name): the committed reservation stays after
+     retirement, and the delete's `"state":"deleted"` answer comes before it.
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
@@ -1035,6 +1052,8 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 | `head_fenced` (exit 78) | The volume's HEAD is no longer the one this process published: another process took the volume over, or the filer lost acknowledged HEAD updates (for example, its host lost power without the fsync rule). | Check that no other process serves the volume, then restart it. After a filer loss, the restart publishes its local data again if HEAD still names this process's claim. Snapshots confirmed after the filer's last durable point may be gone, and later generation numbers repeat earlier ones, so take a new snapshot and do not compare by generation across the restart. If the restart is refused with "local root is from an earlier claim", the directory may still hold acknowledged writes that the volume lacks, for example after a forced move, or after the filer host lost power or crashed and rolled back past this host's claim. Whatever the cause, keep the directory, moved aside under a new name, and report it. Delete it only after you have confirmed that it holds no acknowledged writes that the volume lacks; verifying the volume alone does not show that. |
 
+Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-exit-record.md) in the resolved state directory, with the same fields on the unit's final journal line. It is best effort within one second, never fsynced, and never used by startup; a missing or stale record gives no reason for the current invocation.
+
 `sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#full-exit-code-inventory).
 
 | Code or reason | Seen from | Meaning | What to do |
@@ -1043,6 +1062,12 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `HOST_HOLDS_WORK` (exit 2, `--json`) | retire-host | The host still holds the volumes named. | Move or delete them first. |
 | `BINARY_TOO_OLD` | move preview | The move target runs an older binary. | Upgrade the target, or choose another. |
 | `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 7), or use a smaller volume. (From the cluster spec, this is a blockmaster log line, section 3.) |
+| `LIFECYCLE_STORE_NOT_CONFIGURED` (exit 78 from `ops volume create`) | `ops volume create` (stderr token `reason=<code>`); `ops chunk restore` (JSON `reason`) | blockmaster runs without `--lifecycle-store`. | Start blockmaster with `--lifecycle-store` (section 3). |
+| `VOLUME_ID_RESERVED` (exit 78 from `ops volume create`) | `ops volume create` (stderr token `reason=<code>`); `ops chunk restore` (JSON `reason`) | A delete holds the name, or the volume was deleted: a deleted id is never reused. | Use a new name. |
+| `REPLICATED_NEEDS_PRODUCT_LOOP` | the CreateVolume RPC's gRPC error detail (`ErrorInfo` reason), for a volume with more than one replica | `--lifecycle-product-loop-interval` is 0: only that loop binds and promotes a replicated volume. | Set the interval (for example `100ms`) and restart blockmaster. |
+| `REPLICATION_FACTOR_MISMATCH` | the CreateVolume RPC's gRPC error detail (`ErrorInfo` reason), for a volume with more than one replica | Its replica count differs from blockmaster's `--expected-slots-per-volume`: one replicated factor per cluster. | Create it with the cluster's replica count. |
+| `RESTORE_SOURCE_NOT_READY` | `ops chunk restore` (JSON `reason`) | The restore's source volume is unknown, or its store is not created yet (not store-ready). | Retry after the source is store-ready. |
+| `RESTORE_REPLICATED_UNSUPPORTED` | `ops chunk restore` (JSON `reason`) | The source or the target has more than one replica: restore supports single-replica volumes only. | Restore from, and into, a single-replica volume. |
 | `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
 | `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | Proven unsent failure, or a definite server answer that permits retry: exit 75. A possibly admitted failure is `outcome_unknown`, exit 3 (incomplete verify: 1); a non-retryable typed `remote_unavailable` exits 1. | Restore connectivity. For an unknown answer, replay the original request id or poll/read the original operation; never start another non-idempotent operation. |
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
@@ -1056,6 +1081,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, every run prints its own line `chunkstore: metadata change guard:`, and the first run also prints `snapshot-delete NAME@G request id ...`. Repeat it with the same request id and `--gen G` only if all of these hold: the volume's holder reports `metadata_guard` `filer_chunk_condition` in its `/status/chunk`, and so did every holder process of this volume since the first run; no run of this delete came from a v1.1.1 `sw-block`; every run so far printed `filer_chunk_condition` (SeaweedFS 4.41 or later). Otherwise, or as soon as a run prints `page_reread_only` or no such line, do not repeat it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md)). Without `--gen` a repeat whose original receipt has retired resolves NAME again and can delete a newer snapshot of the same name. |
 | `snapshot_has_dependents` (exit 1) | snapshot-delete | A restored volume depends on the snapshot. Not retryable: retrying does not help until that volume is deleted. | Delete the dependent volume first (section 6), then run the same command with the same request id; or keep the snapshot. |
 | `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | An earlier delete of this volume is waiting for its cleaning pass. Wait for that pass, then follow the `no_progress` row above: repeat with the same id only under its conditions. If `layout_busy` persists after a cleaning pass, the volume may have the stuck record described in the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md); repeating does not clear it. |
+| `delete_intent_stuck` (exit 1) | snapshot-delete | `layout: the published delete intent's page is gone: intent NAME@GEN, page HASH`: an earlier snapshot delete published its cleaning record, and SeaweedFS no longer has that record's page. This is the stuck record of the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md). Not retryable. | Do not repeat the delete: repeating does not clear it. Take no destructive step: do not delete, move or edit the volume's metadata or objects by hand. The volume's snapshot deletes and cleaning stay blocked until the record is repaired; its data and other snapshots stay readable. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
@@ -1073,16 +1099,19 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
   request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Exception: repeat an interrupted `snapshot-delete` only under the conditions in the `no_progress` row, and always
   with `--gen G` from the first run's `snapshot-delete NAME@G` line. Otherwise do not repeat it by hand.
-- **Snapshots with `--expires`:** re-running that relative duration computes a new absolute
-  `expiresAtNs`, so even the same request id can be refused as a changed fingerprint. For a replay, replace
-  `--expires` with `--expires-at-ns N`, using the original absolute value and all the other original parameters.
-  If it was not recorded, use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER --chunk-path CHUNK_PATH`
-  to read the named entry under `head.Snapshots`. Only when its `Meta.Operation.id` matches the original request id
-  may you take its `Meta.ExpiresNs` as that request's expiry. A successful original receipt/result, if already available,
-  also contains `expiresAtNs`. The `ops chunk snapshots` name list does not expose the expiry. If the matching published
-  entry/result is absent and the absolute value was not saved, do not invent one or repeat `--expires`: preserve the
-  request id and diagnostics for investigation. A missing list entry does not prove non-admission. For future commands
-  that may need replay, choose and record `--expires-at-ns` before the first attempt.
+- **Snapshots with `--expires`:** the first run prints the absolute expiry it fixed, with the request id
+  (`request id R: this attempt's absolute expiry is N`). Re-running that relative duration computes a new absolute
+  `expiresAtNs` (its own printed value is that attempt's, not the original's), so the holder
+  refuses the same request id as a changed request (`operation_conflict`, exit 1), and the command names the replay to
+  run. For a replay, replace `--expires` with `--expires-at-ns N`, using the first run's printed value and all the other original
+  parameters. If it was not recorded, read the holder's snapshot list
+  (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`): the entry whose `operationID` is the request id
+  carries that request's `expiresAtNs`. Or use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER
+  --chunk-path CHUNK_PATH` to read the named entry under `head.Snapshots`; only when its `Meta.Operation.id` matches the
+  original request id may you take its `Meta.ExpiresNs` as that request's expiry. If the matching published entry is
+  absent and the absolute value was not saved, do not invent one or repeat `--expires`: preserve the request id and
+  diagnostics for investigation. A missing list entry does not prove non-admission. For future commands that may need
+  replay, choose and record `--expires-at-ns` before the first attempt.
 - **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
   inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
   outcome; if neither outcome can be established, preserve diagnostics for investigation.
@@ -1126,6 +1155,8 @@ marked "v1.1.0 only" are lifted in v1.1.1 ([v1.1.1 notes](releases/v1.1.1.md)):
 In every v1.1.x:
 
 - **Volume size** is at most 1 TiB, and start time grows with size (section 3).
+- **One snapshot delete** stages at most 16,777,216 objects: the snapshot's root, one segment per 10,000 chunks, and
+  its chunks. Every supported volume size fits: a 1 TiB volume stages 262,172.
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
