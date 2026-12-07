@@ -149,14 +149,21 @@ func TestAssignPoolHandsOutABatchOneIdAtATime(t *testing.T) {
 	if got := p.master.call(0); got.Count != assignPoolMinBatch || got.Collection != "c" || got.Replication != "001" {
 		t.Fatalf("drew %+v, want %d ids of the upload's kind", got, assignPoolMinBatch)
 	}
+	cookies := map[uint32]bool{uint32(first.Cookie): true}
 	for i := uint64(1); i < assignPoolMinBatch; i++ {
 		fid := mustParseFid(t, p.mustAssign(t).Fid)
-		if fid.VolumeId != first.VolumeId || fid.Cookie != first.Cookie || uint64(fid.Key) != uint64(first.Key)+i {
+		cookies[uint32(fid.Cookie)] = true
+		if fid.VolumeId != first.VolumeId || uint64(fid.Key) != uint64(first.Key)+i {
 			t.Fatalf("id %d of the batch is %s, want key %x in volume %d", i, fid, uint64(first.Key)+i, first.VolumeId)
 		}
 	}
 	if n := p.master.callCount(); n != 1 {
 		t.Fatalf("the master was asked %d times for %d uploads, want once", n, assignPoolMinBatch)
+	}
+	// a shared cookie would let one upload's id read its neighbours' without
+	// a read JWT
+	if len(cookies) < assignPoolMinBatch-1 {
+		t.Fatalf("%d ids of a batch share %d cookies, want one each", assignPoolMinBatch, len(cookies))
 	}
 }
 

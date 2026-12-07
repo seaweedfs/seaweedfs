@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -112,7 +113,9 @@ func shapeOf(r *operation.VolumeAssignRequest) assignShape {
 }
 
 // assignBatch is count file ids the master handed out at once: needle ids
-// first.Key up to first.Key+count-1 in volume first.VolumeId, with one cookie.
+// first.Key up to first.Key+count-1 in volume first.VolumeId. Each id handed
+// out gets a cookie of its own, so one upload's id does not tell the ids of
+// its neighbours.
 type assignBatch struct {
 	first   needle.FileId
 	count   uint64
@@ -384,7 +387,7 @@ func (p *assignPool) usableLocked(b *assignBatch, now time.Time) bool {
 }
 
 func (p *assignPool) handOutLocked(b *assignBatch, size uint64) *operation.AssignResult {
-	fid := needle.NewFileId(b.first.VolumeId, uint64(b.first.Key)+b.used, uint32(b.first.Cookie)).String()
+	fid := needle.NewFileId(b.first.VolumeId, uint64(b.first.Key)+b.used, rand.Uint32()).String()
 	b.used++
 	if size > b.bytesLeft {
 		size = b.bytesLeft
