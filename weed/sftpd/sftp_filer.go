@@ -481,7 +481,7 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 	if matchingAclPrefix(fs.user, absTarget) != matchingAclPrefix(fs.user, targetDir) {
 		if !HasExplicitPermission(fs.user, absTarget, PermDelete, false) {
 			glog.V(0).Infof("permission denied for user %s: rename target %s carries a delete-protected ACL", fs.user.Username, absTarget)
-			return false, os.ErrPermission
+			return false, errPermissionDenied
 		}
 		return false, nil
 	}
@@ -567,7 +567,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
 				if !HasExplicitPermission(fs.user, pair.src, perm, isDir) && HasExplicitPermission(fs.user, pair.dst, perm, isDir) {
 					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", fs.user.Username, absPath, absTarget, pair.src)
-					return os.ErrPermission
+					return errPermissionDenied
 				}
 			}
 		}
@@ -946,7 +946,7 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error {
 	if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" && s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
 		glog.V(0).Infof("permission denied for user %s: %s is under Object Lock", fs.user.Username, p)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	if entry.WormEnforcedAtTsNs == 0 {
 		return nil
@@ -957,7 +957,7 @@ func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error
 	}
 	if fc.WormEnforced(p, entry.WormEnforcedAtTsNs) {
 		glog.V(0).Infof("permission denied for user %s: %s is write-once", fs.user.Username, p)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	return nil
 }
@@ -971,7 +971,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 	}
 	if fc.IntersectsWorm(dir) {
 		glog.V(0).Infof("permission denied for user %s: %s intersects a WORM rule", fs.user.Username, dir)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	var locked bool
 	if err := fs.callWithClient(true, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -982,7 +982,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 	}
 	if locked {
 		glog.V(0).Infof("permission denied for user %s: %s holds objects under Object Lock", fs.user.Username, dir)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	return nil
 }
