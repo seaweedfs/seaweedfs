@@ -209,7 +209,7 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 			lastErr = err
 			if shouldGrow {
 				if ms.Topo.AvailableSpaceFor(option) <= 0 {
-					break // out of space: surface the real error (406 below)
+					break // out of space: surface the real error (406 below; 503 within the warm-up window)
 				}
 				// See Assign: only the initiator waits, and only while the
 				// growth it triggered is still pending.

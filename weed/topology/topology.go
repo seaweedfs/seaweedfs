@@ -624,18 +624,19 @@ func (t *Topology) ExpectWarmupReports(term uint64, servers []string) {
 	t.settleWarmupLocked()
 }
 
-// NoteWarmupReport records what a heartbeat from server settled, for the
+// NoteWarmupReport records what a heartbeat through dn settled, for the
 // warm-up of leader change term, the one in progress when the heartbeat's
 // lists were applied: lists applied before a leader change do not count for
-// the warm-up after it, even when they are noted after it.
-func (t *Topology) NoteWarmupReport(term uint64, server string, report WarmupReport) {
+// the warm-up after it, even when they are noted after it, and nothing
+// reported through a node being unregistered counts.
+func (t *Topology) NoteWarmupReport(term uint64, dn *DataNode, report WarmupReport) {
 	if !t.IsWarmingUp() {
 		return
 	}
-	key := pb.ServerAddress(server).ToHttpAddress()
+	key := pb.ServerAddress(dn.Url()).ToHttpAddress()
 	t.warmupLock.Lock()
 	defer t.warmupLock.Unlock()
-	if term != t.warmupTerm || t.warmupReports == nil {
+	if term != t.warmupTerm || dn.retiredFromWarmup || t.warmupReports == nil {
 		return
 	}
 	before := t.warmupReports[key]
@@ -650,15 +651,15 @@ func (t *Topology) NoteWarmupReport(term uint64, server string, report WarmupRep
 	}
 }
 
-// forgetWarmupReport drops what server reported as it is unregistered: its
-// volumes leave the topology again, so the warm-up waits for its next report.
-func (t *Topology) forgetWarmupReport(server string) {
-	if !t.IsWarmingUp() {
-		return
-	}
-	key := pb.ServerAddress(server).ToHttpAddress()
+// retireFromWarmup drops what was reported through dn as it is unregistered,
+// and counts nothing reported through it from then on: its volumes leave the
+// topology, also those a server reconnecting meanwhile applies to it, so the
+// warm-up waits for a report through the node the server registers next.
+func (t *Topology) retireFromWarmup(dn *DataNode) {
+	key := pb.ServerAddress(dn.Url()).ToHttpAddress()
 	t.warmupLock.Lock()
 	defer t.warmupLock.Unlock()
+	dn.retiredFromWarmup = true
 	if t.warmupReports == nil {
 		return
 	}

@@ -532,7 +532,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
 			}
-			ms.Topo.NoteWarmupReport(warmupTerm, dn.Url(), topology.WarmupVolumes)
+			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupVolumes)
 		}
 
 		// A full volume list is the heartbeat section that settles what a
@@ -576,7 +576,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
 			}
-			ms.Topo.NoteWarmupReport(warmupTerm, dn.Url(), topology.WarmupEcShards)
+			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
 		}
 		if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
 			ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: message})

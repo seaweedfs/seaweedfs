@@ -143,7 +143,10 @@ func TestWarmupIgnoresAViewFromTheNewLeaderItself(t *testing.T) {
 func endWarmupEarly(t *testing.T, ms *MasterServer) {
 	t.Helper()
 	ms.Topo.ExpectWarmupReports(ms.Topo.WarmupTerm(), []string{"10.0.0.1:8080"})
-	ms.Topo.NoteWarmupReport(ms.Topo.WarmupTerm(), "10.0.0.1:8080", topology.WarmupVolumes|topology.WarmupEcShards)
+	// A node without room, so that it changes no assign.
+	reporter := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("10.0.0.1", 8080, 18080, "10.0.0.1", "", map[string]uint32{"": 0})
+	ms.Topo.NoteWarmupReport(ms.Topo.WarmupTerm(), reporter, topology.WarmupVolumes|topology.WarmupEcShards)
 	require.False(t, ms.Topo.IsWarmingUp(), "test setup: the warm-up did not end")
 	require.True(t, ms.Topo.InWarmupWindow())
 }

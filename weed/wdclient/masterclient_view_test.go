@@ -57,6 +57,40 @@ func (m *viewMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer)
 	return nil
 }
 
+// lateJoinMaster leads: it tells a client that connects about one volume
+// server and pulses, and a while later tells of a second server joining,
+// together with a cluster node update.
+type lateJoinMaster struct {
+	master_pb.UnimplementedSeaweedServer
+}
+
+func (lateJoinMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	for _, resp := range []*master_pb.KeepConnectedResponse{
+		{VolumeLocation: &master_pb.VolumeLocation{Url: "10.0.0.1:8080", PublicUrl: "10.0.0.1:8080", NewVids: []uint32{1}}},
+		{},
+	} {
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-time.After(300 * time.Millisecond):
+	case <-stream.Context().Done():
+		return nil
+	}
+	if err := stream.Send(&master_pb.KeepConnectedResponse{
+		VolumeLocation:    &master_pb.VolumeLocation{Url: "10.0.0.2:8080", PublicUrl: "10.0.0.2:8080", NewVids: []uint32{2}},
+		ClusterNodeUpdate: &master_pb.ClusterNodeUpdate{NodeType: "filer", Address: "10.0.0.9:8888", IsAdd: true},
+	}); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
 func waitForView(t *testing.T, mc *MasterClient, within time.Duration) VolumeServerView {
 	t.Helper()
 	deadline := time.Now().Add(within)
@@ -128,6 +162,30 @@ func TestMasterClientVolumeServerViewKeepsAServerJustRemoved(t *testing.T) {
 	}
 	if got := sortedServers(mc.VolumeServerView().Servers); len(got) != 2 || got[1] != "10.0.0.2:8080" {
 		t.Fatalf("view names %v, want the server just removed as well", got)
+	}
+}
+
+// While a message is being applied, the view does not claim it yet: HeardAt
+// moves on only once the message is in the vid map, so a view taken meanwhile
+// is not newer than what it holds.
+func TestMasterClientVolumeServerViewMovesOnOnlyOnceAMessageIsApplied(t *testing.T) {
+	mc := newTestMasterClient(startFakeMasterServer(t, lateJoinMaster{}))
+	ages := make(chan time.Duration, 1)
+	mc.SetOnPeerUpdateFn(func(*master_pb.ClusterNodeUpdate, time.Time) {
+		select {
+		case ages <- time.Since(mc.VolumeServerView().HeardAt):
+		default:
+		}
+	})
+	keepConnected(t, mc)
+
+	select {
+	case age := <-ages:
+		if age < 200*time.Millisecond {
+			t.Fatalf("while the late message was applied, the view was last heard %v before, as of that message", age)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("test setup: the late message was not applied")
 	}
 }
 

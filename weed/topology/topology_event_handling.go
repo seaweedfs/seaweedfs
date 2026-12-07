@@ -113,9 +113,10 @@ func (t *Topology) SetDataNodeMaintenanceMode(dn *DataNode, on bool) (changed bo
 }
 
 func (t *Topology) UnRegisterDataNode(dn *DataNode) {
-	// Before its volumes go, so the warm-up cannot end on another server's
-	// report while they are being removed.
-	t.forgetWarmupReport(dn.Url())
+	// Before its volumes go, so the warm-up can end neither on another
+	// server's report while they are being removed nor on a report through
+	// this node from a quick reconnect, whose volumes they take along.
+	t.retireFromWarmup(dn)
 	dn.IsTerminating = true
 	for _, v := range dn.GetVolumes() {
 		glog.V(0).Infoln("Removing Volume", v.Id, "from the dead volume server", dn.Id())

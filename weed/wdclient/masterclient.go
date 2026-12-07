@@ -276,8 +276,8 @@ func (mc *MasterClient) VolumeServerView() VolumeServerView {
 	return VolumeServerView{Servers: servers, From: view.master, WholeSince: view.wholeSince, HeardAt: view.heardAt}
 }
 
-// heardWholeView notes a message from master after its first pulse: the vid
-// map holds the whole view master told, as of now.
+// heardWholeView notes that a message from master after its first pulse has
+// been applied: the vid map holds the whole view master told, as of now.
 func (mc *MasterClient) heardWholeView(master pb.ServerAddress) {
 	mc.viewLock.Lock()
 	defer mc.viewLock.Unlock()
@@ -610,9 +610,6 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			if err == nil && proto.Size(resp) == 0 {
 				pulsing = true
 			}
-			if err == nil && pulsing {
-				mc.heardWholeView(master)
-			}
 			return resp, err
 		}
 		recvFailed := func(err error) error {
@@ -705,6 +702,11 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 					}
 				}
 				mc.OnLockRingUpdateLock.RUnlock()
+			}
+			// Only once the message is applied does the vid map hold the
+			// whole view as of now.
+			if pulsing {
+				mc.heardWholeView(master)
 			}
 			if err := ctx.Err(); err != nil {
 				if isCanceledErr(err) {

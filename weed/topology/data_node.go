@@ -23,6 +23,10 @@ type DataNode struct {
 	LastSeen      int64 // unix time in seconds
 	Counter       int   // in race condition, the previous dataNode was not dead
 	IsTerminating bool
+	// retiredFromWarmup is set, under Topology.warmupLock, as the node is
+	// unregistered: nothing reported through it counts for a warm-up from
+	// then on, since its volumes leave the topology.
+	retiredFromWarmup bool
 
 	// maintenanceMode mirrors the volume server's own flag, reported over the
 	// heartbeat. A server in maintenance is being drained: the master places

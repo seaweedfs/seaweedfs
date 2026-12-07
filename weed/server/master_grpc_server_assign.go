@@ -190,7 +190,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
 						}
-						break // surface the real error, not a retryable shed
+						break // surface the real error, not a retryable shed (but see warmingUpOr)
 					}
 					return nil, status.Errorf(codes.ResourceExhausted, "no volume server capacity registered yet for %s", option.String())
 				}
