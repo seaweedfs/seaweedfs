@@ -12,17 +12,26 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
-// pageLookupFiler answers a lookup of one list page with fault, as a filer
-// read that times out; every other call reaches the in-memory filer.
+// pageLookupFiler runs before, then answers with fault (when set), on a
+// lookup of one list page; every other call reaches the in-memory filer.
 type pageLookupFiler struct {
 	*MemFiler
-	page  string
-	fault error
+	page   string
+	before func()
+	fault  error
+	hits   int
 }
 
 func (f *pageLookupFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
-	if f.fault != nil && name == f.page {
-		return nil, f.fault
+	if name == f.page {
+		f.hits++
+		if f.before != nil {
+			f.before()
+			f.before = nil
+		}
+		if f.fault != nil {
+			return nil, f.fault
+		}
 	}
 	return f.MemFiler.LookupEntry(ctx, dir, name)
 }
@@ -88,30 +97,51 @@ func intentPage(t *testing.T, st *LayoutStore, h layout.Head) (string, string) {
 // cannot leave that state, so a snapshot delete answers a code of its own,
 // not retryable, naming the intent. A page that is present, or a page read
 // that fails without the filer's not-found answer, is not that proof: the
-// delete stays layout_busy. No answer changes HEAD.
+// delete stays layout_busy. Nor is a page that cleaning removed after HEAD
+// moved past it. No answer changes HEAD.
 func TestSnapshotDeleteBehindAnIntentWithoutItsPageIsTypedStuck(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T, cat *BCatalog, st *LayoutStore, h layout.Head)
 		stuck bool
+		moved bool
 	}{
 		{"page deleted", func(t *testing.T, cat *BCatalog, st *LayoutStore, h layout.Head) {
 			dir, name := intentPage(t, st, h)
 			if err := cat.f.DeleteEntry(context.Background(), dir, name, nil); err != nil {
 				t.Fatal(err)
 			}
-		}, true},
-		{"page present, cleaning pending", func(*testing.T, *BCatalog, *LayoutStore, layout.Head) {}, false},
+		}, true, false},
+		{"page present, cleaning pending", func(*testing.T, *BCatalog, *LayoutStore, layout.Head) {}, false, false},
 		{"page read times out", func(t *testing.T, cat *BCatalog, st *LayoutStore, h layout.Head) {
 			_, name := intentPage(t, st, h)
 			cat.f = &pageLookupFiler{MemFiler: cat.f.(*MemFiler), page: name, fault: fmt.Errorf("lookup: %w", context.DeadlineExceeded)}
-		}, false},
+		}, false, false},
+		{"page cleaned after HEAD moved past it", func(t *testing.T, cat *BCatalog, st *LayoutStore, h layout.Head) {
+			dir, name := intentPage(t, st, h)
+			mem := cat.f.(*MemFiler)
+			// Between the delete's HEAD read and its page read, the intent
+			// finishes (HEAD's list slot empties) and cleaning removes the page.
+			cat.f = &pageLookupFiler{MemFiler: mem, page: name, before: func() {
+				done := h
+				done.List = nil
+				if err := st.UpdateHead(context.Background(), h.Gen, done, layout.CauseSnapshotUnchanged); err != nil {
+					t.Error(err)
+				}
+				if err := mem.DeleteEntry(context.Background(), dir, name, nil); err != nil {
+					t.Error(err)
+				}
+			}}
+		}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			cat, volume, st, op, before := stuckIntentFixture(t)
 			tc.setup(t, cat, st, before)
 			_, err := cat.RunSnapshotDeleteOperation(ctx, volume, op, nil)
+			if f, ok := cat.f.(*pageLookupFiler); ok && f.hits == 0 {
+				t.Fatal("the delete never read the intent's page")
+			}
 			var ce *CatalogError
 			typed := errors.As(err, &ce) && ce.Code == "delete_intent_stuck"
 			if tc.stuck {
@@ -127,6 +157,9 @@ func TestSnapshotDeleteBehindAnIntentWithoutItsPageIsTypedStuck(t *testing.T) {
 				t.Fatal(err)
 			}
 			after, _, readErr := now.ReadHead(ctx)
+			if tc.moved {
+				return // HEAD moved by the intent's own completion, not by this answer
+			}
 			if readErr != nil || !reflect.DeepEqual(after, before) {
 				t.Fatalf("the answer changed HEAD: before=%+v after=%+v err=%v", before, after, readErr)
 			}

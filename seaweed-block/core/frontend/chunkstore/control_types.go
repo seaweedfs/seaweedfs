@@ -57,6 +57,9 @@ const (
 	CodeQueueFull         = "queue_full"  // pending reclamation work must drain before another producer publishes
 	CodeOutcomeUnknown    = "outcome_unknown"
 	CodeInvalidLabel      = "invalid_label"
+	// CodeDeleteIntentStuck: a published delete intent lost its page;
+	// snapshot deletes and cleaning stay blocked until it is repaired.
+	CodeDeleteIntentStuck = "delete_intent_stuck"
 )
 
 // CatalogError is a typed control-plane failure.

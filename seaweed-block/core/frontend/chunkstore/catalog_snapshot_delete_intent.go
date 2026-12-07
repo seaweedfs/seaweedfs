@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -35,7 +36,7 @@ func (c *BCatalog) snapshotDeleteLogicalStep(ctx context.Context, v VolumeRef, s
 	}
 	if changed {
 		if h.List != nil {
-			return layout.ErrBusy
+			return listSlotAnswer(layout.ListSlotRefusal(ctx, st, h))
 		}
 		cursor, err := c.stageSnapshotDeleteIntent(ctx, v, st, op, h, target)
 		if err != nil {
@@ -67,6 +68,16 @@ func (c *BCatalog) snapshotDeleteLogicalStep(ctx context.Context, v VolumeRef, s
 	}
 	_, err = st.AdvanceSnapshotOperation(ctx, op, "succeeded", raw, "")
 	return err
+}
+
+// listSlotAnswer types an intent that lost its page (OBS T7): a definite
+// answer, not retryable, naming the intent. Any other refusal is returned
+// as it is.
+func listSlotAnswer(err error) error {
+	if !errors.Is(err, layout.ErrIntentPageGone) {
+		return err
+	}
+	return &CatalogError{Code: CodeDeleteIntentStuck, Message: err.Error() + "; the volume's snapshot deletes and cleaning stay blocked until the intent is repaired (known issue: resuming an interrupted snapshot delete can stop the volume's snapshot deletes and cleaning)", Err: layout.ErrIntentPageGone}
 }
 
 // stageSnapshotDeleteIntent streams candidates in bounded pages. A page's
