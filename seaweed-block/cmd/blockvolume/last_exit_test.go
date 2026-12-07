@@ -55,6 +55,9 @@ func TestHolderLastExitChild(t *testing.T) {
 		return
 	}
 	if mode == "startup" {
+		// Like volume_lock_flag_test, this in-process flag parser uses the
+		// test lock override outside systemd, even when its test runner is a unit.
+		t.Setenv("INVOCATION_ID", "")
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -356,6 +359,7 @@ func TestHolderLastExitStorageErrorsAndStalledWritePreserveStatus(t *testing.T) 
 }
 
 func TestHolderLastExitStaleOrGarbageDoesNotDecideStartup(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "systemd-test-runner")
 	// The same durable startup and signal shutdown must complete whether the state directory
 	// has no diagnostic, a previous permanent exit, or unreadable JSON.
 	for _, previous := range []string{"", `{"code":79,"reason":"revoked"}`, "not JSON"} {
@@ -395,6 +399,7 @@ func TestHolderInvalidLayoutArgumentsDoNotWriteBaseRoot(t *testing.T) {
 	}
 }
 func TestHolderExitRecordCannotBecomeChunkMetadata(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "systemd-test-runner")
 	root := t.TempDir()
 	holderLastExitChild(t, "arguments sidecar", root, 2, "invalid_arguments", nil)
 	data, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d612e62696e2e6368756e6b.json"))
