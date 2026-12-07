@@ -398,13 +398,21 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		t.Errorf("step 11: HEAD position %d; want at least the holder's written LSN after the last outage-time guest write (%s)", h11.Position, lsn7)
 	}
 
-	// 12. The same restore, repeated, completes: v2 is store-ready.
+	// 12. The same restore, repeated, completes: v2 is store-ready. Like
+	// steps 10 and 11 it repeats a retryable answer, every 5 s within
+	// e9RepeatBound, with the same arguments (the same restore identity).
 	snaps12 := snapList()
-	restored := e9CLI(t, env, restoreArgs...)
-	t.Logf("E9-OUTAGE step 12 restore repeated %s -> v2: exit %d code=%q retryable=%v after %s: %s; %s dependents=%v; snapshots before=%s after=%s",
-		baseSnap, restored.exit, restored.code, restored.retryable, restored.at.Round(time.Millisecond), firstLine(restored.message), baseSnap, e9SnapshotDependents(t, env, baseSnap), snaps12, snapList())
-	if restored.exit != 0 {
-		t.Errorf("step 12: the repeated restore answered exit %d code %q retryable %v; want success", restored.exit, restored.code, restored.retryable)
+	start12 := time.Now()
+	rep12 := e9RepeatWithin(start12.Add(e9RepeatBound), 5*time.Second, time.Now, time.Sleep, func(deadline time.Time) e9Try {
+		restored := e9CLIBy(t, env, deadline, restoreArgs...)
+		return e9Try{ok: restored.exit == 0, retryable: restored.retryable, answered: restored.exit != -1,
+			summary: fmt.Sprintf("exit %d code=%q retryable=%v after %s: %s", restored.exit, restored.code, restored.retryable, restored.at.Round(time.Millisecond), firstLine(restored.message))}
+	})
+	t.Logf("E9-OUTAGE step 12 restore repeated %s -> v2: %d tries over %s, first %s; last %s; recovered=%v %s; late or unanswered %q; %s dependents=%v; snapshots before=%s after=%s",
+		baseSnap, rep12.tries, time.Since(start12).Round(time.Millisecond), rep12.first.summary, rep12.last.summary, rep12.ok, rep12.why, rep12.observations,
+		baseSnap, e9SnapshotDependents(t, env, baseSnap), snaps12, snapList())
+	if !rep12.ok {
+		t.Errorf("step 12: the repeated restore did not succeed within %s (%d tries, last %s: %s; late or unanswered %q)", e9RepeatBound, rep12.tries, rep12.last.summary, rep12.why, rep12.observations)
 	}
 }
 
@@ -495,14 +503,18 @@ func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
 	return e9WriteProbeAt(env.hosts["s1"].nvme, bound)
 }
 
-// e9WriteProbeAt is e9WriteProbe against the NVMe/TCP listener at addr.
+// e9WriteProbeAt is e9WriteProbe against the NVMe/TCP listener at addr. It
+// ends by bound: the dial and the handshake are bounded by it, and at the
+// bound the probe closes what it opened and returns without waiting for
+// its worker (a connection the worker opens later is closed as it opens).
 func e9WriteProbeAt(addr string, bound time.Duration) string {
+	deadline := time.Now().Add(bound)
 	done := make(chan string, 1)
 	// Closed once the probe answers or gives up; a dial that completes
 	// later is closed as it registers.
 	var conns e9ConnSet
 	go func() {
-		c, err := e9DialNVMe(addr, plannedHandoffNQN, conns.add)
+		c, err := e9DialNVMe(addr, plannedHandoffNQN, conns.add, deadline)
 		if err != nil {
 			done <- "connect: " + err.Error()
 			return
@@ -517,29 +529,35 @@ func e9WriteProbeAt(addr string, bound time.Duration) string {
 	case r := <-done:
 		conns.closeAll()
 		return r
-	case <-time.After(bound):
+	case <-time.After(time.Until(deadline)):
 		conns.closeAll()
-		<-done
 		return fmt.Sprintf("no answer within %s", bound)
 	}
 }
 
 // e9DialNVMe is dialNVMe answering its error instead of failing the test:
 // the admin and the I/O queue connected to subNQN. opened sees each
-// connection as it opens.
-func e9DialNVMe(addr, subNQN string, opened func(net.Conn)) (*nvmeInitiator, error) {
+// connection as it opens. Each dial and handshake ends by deadline.
+func e9DialNVMe(addr, subNQN string, opened func(net.Conn), deadline time.Time) (*nvmeInitiator, error) {
 	c := &nvmeInitiator{}
 	cd := nvme.ConnectData{HostID: [16]byte{0x5e, 0xa1}, SubNQN: subNQN, HostNQN: "nqn.2026-11.io.seaweedfs:handoff-test"}
 	var cntlID uint16
 	for qid := uint32(0); qid <= 1; qid++ {
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+		dctx, cancel := context.WithDeadline(context.Background(), deadline)
+		conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dctx, "tcp", addr)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
 		opened(conn)
 		// Bounded even when the probe's close comes before this connection
-		// opened; the write then bounds itself (nvmeIODeadline).
-		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+		// opened: 15 s, and never past the probe's deadline.
+		end := time.Now().Add(15 * time.Second)
+		if deadline.Before(end) {
+			end = deadline
+		}
+		_ = conn.SetDeadline(end)
+		c.ioBound = time.Until(deadline)
 		r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
 		if err := w.SendHeaderOnly(0x0, &nvme.ICRequest{PDUMaxR2T: 1}, 120); err != nil {
 			return nil, fmt.Errorf("ICReq: %w", err)
@@ -617,11 +635,21 @@ func e9Snapshot(t *testing.T, addr, name string) e9SnapAnswer {
 	return e9SnapshotBy(t, addr, name, time.Now().Add(e9AnswerBound))
 }
 
-// e9SnapshotBy is e9Snapshot reading the final answer by deadline (stub:
-// the deadline is not read yet).
+// e9SnapshotBy is e9Snapshot reading the final answer by deadline (at most
+// e9AnswerBound from now): every request and the wait between handle
+// reads end by it, and no final answer by then, or one read after it, is
+// no_answer.
 func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAnswer {
 	t.Helper()
 	start := time.Now()
+	if bound := start.Add(e9AnswerBound); bound.Before(deadline) {
+		deadline = bound
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	noAnswer := func(state, why string) e9SnapAnswer {
+		return e9SnapAnswer{code: "no_answer", state: state, message: why, at: time.Since(start)}
+	}
 	payload, err := json.Marshal(map[string]any{"volumeID": "v1", "name": name, "requestID": e9SnapshotRequestID(name), "timeoutMs": e9Window.Milliseconds()})
 	if err != nil {
 		t.Fatal(err)
@@ -646,7 +674,7 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 		}
 		return r, nil
 	}
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/chunk/snapshot", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/chunk/snapshot", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,12 +682,18 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 	req.Header.Set("Prefer", "respond-async")
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return noAnswer("admission", fmt.Sprintf("admission unanswered by the deadline: %v", err))
+		}
 		t.Fatalf("snapshot %s admission: %v", name, err)
 	}
 	httpStatus := resp.StatusCode
 	location := resp.Header.Get("Location")
 	r, err := read(resp)
 	if err != nil {
+		if ctx.Err() != nil {
+			return noAnswer("admission", fmt.Sprintf("admission unanswered by the deadline: %v", err))
+		}
 		t.Fatalf("snapshot %s admission: %v", name, err)
 	}
 	if httpStatus != http.StatusAccepted && httpStatus != http.StatusOK {
@@ -672,17 +706,32 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 		if location == "" {
 			t.Fatalf("snapshot %s: state %q without a handle", name, r.State)
 		}
-		if time.Since(start) > e9AnswerBound {
-			return e9SnapAnswer{code: "no_answer", state: r.State, message: "still " + r.State, at: time.Since(start)}
+		wait := min(time.Second, time.Until(deadline))
+		if wait <= 0 {
+			return noAnswer(r.State, "still "+r.State+" at the deadline")
 		}
-		time.Sleep(time.Second)
-		resp, err := client.Get("http://" + addr + location)
+		time.Sleep(wait)
+		get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+location, nil)
 		if err != nil {
+			t.Fatal(err)
+		}
+		state := r.State
+		resp, err := client.Do(get)
+		if err != nil {
+			if ctx.Err() != nil {
+				return noAnswer(state, fmt.Sprintf("still %s; handle read unanswered by the deadline: %v", state, err))
+			}
 			t.Fatalf("snapshot %s: read handle: %v", name, err)
 		}
 		httpStatus = resp.StatusCode
 		if r, err = read(resp); err != nil {
+			if ctx.Err() != nil {
+				return noAnswer(state, fmt.Sprintf("still %s; handle read unanswered by the deadline: %v", state, err))
+			}
 			t.Fatalf("snapshot %s: read handle: %v", name, err)
+		}
+		if time.Now().After(deadline) {
+			return noAnswer(state, fmt.Sprintf("a handle answer (%s) read after the deadline", r.State))
 		}
 		if httpStatus != http.StatusOK {
 			return e9SnapAnswer{status: httpStatus, code: r.Code, state: "handle refused", message: r.Message, at: time.Since(start)}
@@ -876,12 +925,12 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 	t.Helper()
 	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
 	defer c.close()
+	c.ioBound = e9IOBound // each command's own deadline (ioCmd), not the 60 s default
 	var writes, flushes []time.Duration
 	var errs, timeouts int
 	var firstErr error
 	op := func(f func() error) (time.Duration, error) {
 		start := time.Now()
-		_ = c.io.SetDeadline(start.Add(e9IOBound))
 		err := f()
 		return time.Since(start), err
 	}
