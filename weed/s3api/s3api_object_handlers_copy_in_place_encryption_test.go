@@ -40,15 +40,20 @@ func TestCopyObjectChangingSSEKMSSettings(t *testing.T) {
 	require.NoError(t, err)
 
 	for name, tc := range map[string]struct {
-		sourceKey   string
-		destKey     string
-		context     bool
-		destination string
+		sourceKey    string
+		destKey      string
+		context      bool
+		destination  string
+		storageClass string
 	}{
 		"plain to SSE-KMS in place":                     {destKey: keyA.KeyID, destination: "source"},
 		"SSE-KMS to a new key in place":                 {sourceKey: keyA.KeyID, destKey: keyB.KeyID, destination: "source"},
 		"same key with a new context in place":          {sourceKey: keyA.KeyID, destKey: keyA.KeyID, context: true, destination: "source"},
 		"same key with a new context to another object": {sourceKey: keyA.KeyID, destKey: keyA.KeyID, context: true, destination: "destination"},
+		"SSE-KMS to a new key and storage class in place": {sourceKey: keyA.KeyID, destKey: keyB.KeyID, destination: "source",
+			storageClass: "STANDARD_IA"},
+		"same key with a new context and storage class in place": {sourceKey: keyA.KeyID, destKey: keyA.KeyID, context: true,
+			destination: "source", storageClass: "STANDARD_IA"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fid := fmt.Sprintf("3,%016x%08x", 100, 100)
@@ -86,11 +91,15 @@ func TestCopyObjectChangingSSEKMSSettings(t *testing.T) {
 				headers[s3_constants.AmzServerSideEncryptionContext] = base64.StdEncoding.EncodeToString([]byte(`{"team":"a"}`))
 				wantContext["team"] = "a"
 			}
+			if tc.storageClass != "" {
+				headers[s3_constants.AmzStorageClass] = tc.storageClass
+			}
 			rr := copyToDestination(s3a, tc.destination, headers)
 			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 
 			stored := storedObject(filer, tc.destination)
 			require.Equal(t, "kept", string(stored.Extended["X-Amz-Meta-Owner"]))
+			require.Equal(t, tc.storageClass, string(stored.Extended[s3_constants.AmzStorageClass]))
 			sseKey, err := DeserializeSSEKMSMetadata(stored.Extended[s3_constants.SeaweedFSSSEKMSKey])
 			require.NoError(t, err)
 			require.Equal(t, tc.destKey, sseKey.KeyID)
