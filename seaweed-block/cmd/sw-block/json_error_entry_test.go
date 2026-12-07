@@ -134,3 +134,39 @@ func TestJSONRefusalOutputFailureKeepsExitAndDoesNotRetry(t *testing.T) {
 		t.Fatalf("exit=%d writes=%d moves=%d diagnostic=%s", code, out.calls, f.n("MoveWorkspace"), diag.String())
 	}
 }
+
+func TestJSONInspectionRefusalEntries(t *testing.T) {
+	for _, command := range []string{"cluster", "volumes", "describe", "timeline", "explain"} {
+		t.Run(command, func(t *testing.T) {
+			args := []string{"ops", command}
+			if command != "cluster" && command != "volumes" {
+				args = append(args, "volume")
+			}
+			args = append(args, "--unknown", "-o", "json")
+			code, out, diag := runCLI(args)
+			assertJSONEntryFailure(t, code, out, diag, 2, "bad_request")
+		})
+	}
+	for _, line := range []string{"volume.status -o json", "cluster.check v1 v2 -o json", "store.show -o json", "unknown -o json", "log.collect -o json -since planted-secret", "log.collect -since planted-secret -o json"} {
+		t.Run(line, func(t *testing.T) {
+			code, out, diag := runCLI([]string{"shell", "-master", "m:1", "-c", line})
+			assertJSONEntryFailure(t, code, out, diag, 2, "bad_request")
+			if strings.Contains(out+diag, "planted-secret") {
+				t.Fatalf("secret leaked: %s %s", out, diag)
+			}
+		})
+	}
+}
+
+func assertJSONEntryFailure(t *testing.T, exit int, out, diag string, wantExit int, wantCode string) {
+	t.Helper()
+	var body struct {
+		Error *cliJSONError `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &body); err != nil {
+		t.Fatalf("exit=%d output=%q diagnostic=%q: %v", exit, out, diag, err)
+	}
+	if exit != wantExit || body.Error == nil || body.Error.Code != wantCode || body.Error.ExitCode != wantExit || body.Error.Message == "" {
+		t.Fatalf("exit=%d body=%+v output=%s diagnostic=%s", exit, body, out, diag)
+	}
+}
