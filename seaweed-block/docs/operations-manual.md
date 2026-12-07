@@ -1134,30 +1134,39 @@ In every v1.1.x:
   - **Guest I/O** continues.
   - **Checkpoints and snapshots** cannot complete:
     - a cut answers `cut_stalled` (retryable) after its progress window;
-    - a snapshot reports `no_progress`; repeat it with the same `--request-id` after recovery;
+    - a snapshot reports `no_progress`; repeat it with the same `--request-id` after recovery (if it used
+      `--expires`, follow **Snapshots with `--expires`** under "After an unknown outcome" in section 10: a repeated
+      `--expires` computes a new expiry, which the holder refuses as a changed request);
     - nothing partial is published.
   - **A restore** answers `outcome_unknown` and leaves its target pending; resume it with the same request ID after
     recovery.
   - **A plain detach** stops guest I/O while its final cut runs, then answers `cut_stalled` with the text
     `detach outcome unknown; I/O stays stopped`.
-    - That text describes the moment of the answer. Next, the volume host settles the detach, with one of two outcomes:
+    - That text describes the moment of the answer. Next, the volume host settles the detach, with one of three
+      outcomes:
       - It proves that nothing was published, resumes serving and logs
         `durable: detach of volume=V aborted, nothing published; serving resumed`. This is a log-confirmed abort, as in
         [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach). After the outage, wait
         for the old handle's retention to expire, repeat steps 1 and 2 and detach again.
-      - It finds that the detach was published and reports the seal. Check the sealed HEAD with `ops chunk show` and
-        continue the hand-over as that section describes.
-    - If neither outcome is reported, for example because the filer is also unreachable, keep the writer stopped and
-      leave the volume host running. It keeps retrying the settlement, and resumes serving or reports the seal once the
-      filer answers.
+      - It finds that the detach was published and logs `durable: unknown stop of volume=V resolved: detached`; it
+        reports no seal. Check the sealed HEAD with `ops chunk show` and continue the hand-over as that section
+        describes.
+      - It finds another holder's or a newer HEAD and logs `durable: unknown stop of volume=V resolved: fenced`. It
+        stops retrying, does not resume serving and publishes nothing. Keep the writer stopped and investigate who
+        owns the HEAD before any hand-over.
+    - While it logs `durable: unknown stop of volume=V waiting for filer: ...` (for example, because the filer is
+      also unreachable), keep the writer stopped and leave the volume host running. It keeps retrying the settlement
+      until the filer answers with one of the outcomes above.
 
   Do not start plain detaches or restores during the outage. SeaweedFS releases that carry degraded volume growth
-  complete these operations with fewer copies, but only for a placement of three or more copies: degraded growth never
-  goes below two copies, so a two-copy placement such as `010` (section 1) still stalls while its second rack is down.
+  complete these operations with fewer copies, but only for a placement of three or more copies and only while at
+  least two surviving servers can hold a copy: degraded growth never goes below two copies, each on its own server.
+  So a two-copy placement such as `010` (section 1) still stalls while its second rack is down, and so does `011` on
+  two racks when the rack with two of its servers is down and one server remains.
 - **Fewer copies during a SeaweedFS topology outage** (from the first SeaweedFS release that grows degraded volumes
   (#13178; not in 4.56 or earlier)). While a data center, rack or server is down, SeaweedFS can
-  grow a volume with fewer copies than `--chunk-replication` asks for (at least 2, so only a placement of three or more
-  copies, such as `200` or `011`, has a fallback), so checkpoints taken then hold
+  grow a volume with fewer copies than `--chunk-replication` asks for (at least 2, each on its own surviving server, so
+  only a placement of three or more copies, such as `200` or `011`, has a fallback), so checkpoints taken then hold
   fewer copies until `volume.fix.replication -apply` runs: after `lock` in `weed shell`, or from the default admin
   script job when `weed admin` runs with a worker. Without `-apply` the command only lists these volumes as under
   replicated. A placement that fails for lack of free volume slots still fails.
