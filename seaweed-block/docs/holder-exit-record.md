@@ -20,7 +20,9 @@ records mean **no record** for that invocation, not an inferred exit reason.
 
 Several volumes sharing a legacy root have separate files. An argument error before
 a volume is known uses `.last-exit.json` if the supplied directory is usable.
-The digest is the first 32 lowercase hexadecimal characters of SHA-256 over the volume id's UTF-8 bytes (no trailing newline). A reader computes that digest to find the file, then verifies the full id in `facts.volume_id`. The fixed 48-byte basename stays below filesystem name limits and cannot be mistaken for another volume's chunk sidecar. Invalid volume path components produce only the final line. An argument failure with a supplied layout identity omits the file because validation may have stopped before the identity directory was resolved.
+The digest is the first 32 lowercase hexadecimal characters of SHA-256 over the volume id's UTF-8 bytes (no trailing newline). A reader computes that digest to find the file, then verifies the full id in `facts.volume_id`. The fixed 48-byte basename stays below filesystem name limits and cannot be mistaken for another volume's chunk sidecar. Invalid volume path components produce only the final line. If parsing has recognized `--layout-id` before it fails, the file is omitted because the identity directory has not been resolved.
+
+Parsing stops at the first invalid argument. A `--layout-id` placed after that error is not recognized: earlier parsed `--durable-root` and `--volume-id` values can then write the legacy-root diagnostic and replace its previous record. For example, `--durable-root=R --volume-id=V --bogus --layout-id=X` can write V's diagnostic in R. For argument failures, use the final journal line and verify the process id and invocation time before attributing a saved record. This limitation affects diagnostics only; no startup decision reads the record.
 
 Records are diagnostics only. Startup never reads them, and they authorize no
 lease, placement, recovery or serving action. Temporary files use mode 0600;
