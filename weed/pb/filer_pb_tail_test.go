@@ -611,11 +611,12 @@ func TestChunkReplayCheckpointSurvivesReconnect(t *testing.T) {
 // the file. Through a filer, a volume the master no longer knows gets the same
 // unanswered lookup, so retries reading directly would never get past a file
 // that is gone: the filer, which asks the master itself, decodes the range
-// until a subscription gets past the minute of the log file the read failed
-// on.
+// until a subscription gets past what the log file the read failed on can
+// hold: its minute plus a flush interval.
 func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
 	const fileTsNs = int64(1000)
-	pastTheFile := fileTsNs + int64(time.Minute) + 1
+	pastTheMinute := fileTsNs + int64(time.Minute) + 1
+	pastTheFile := fileTsNs + int64(logFileSpan) + 1
 	refsResp := &filer_pb.SubscribeMetadataResponse{
 		LogFileRefs: []*filer_pb.LogFileChunkRef{{
 			FilerId:  "f0",
@@ -653,13 +654,15 @@ func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
 	if option.StartTsNs != 100 {
 		t.Fatalf("StartTsNs = %d, want 100: the log file that was not read must be replayed", option.StartTsNs)
 	}
-	// The filer's stream ends before getting anywhere, then ends inside the
-	// log file's minute: the filer decodes again each time. Once one gets past
-	// that minute, subscriptions read directly again.
+	// The filer's stream ends before getting anywhere, inside the log file's
+	// minute, then past the minute but inside the flush interval the file can
+	// still hold: the filer decodes again each time. Once one gets past that,
+	// subscriptions read directly again.
 	for _, events := range [][]*filer_pb.SubscribeMetadataResponse{
 		nil,
 		{makeSubEvent("/d", "f", 300)},
-		{makeSubEvent("/d", "g", pastTheFile)},
+		{makeSubEvent("/d", "g", pastTheMinute)},
+		{makeSubEvent("/d", "h", pastTheFile)},
 		nil,
 	} {
 		client.stream = &fakeSubscribeStream{responses: events}
@@ -667,7 +670,7 @@ func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
 			t.Fatalf("resubscribe: %v", err)
 		}
 	}
-	if want := []bool{true, false, false, false, true}; !slices.Equal(chunksMode, want) {
+	if want := []bool{true, false, false, false, false, true}; !slices.Equal(chunksMode, want) {
 		t.Fatalf("metadata chunks asked for per subscription = %v, want %v", chunksMode, want)
 	}
 }
@@ -712,7 +715,7 @@ func TestUnansweredLogLookupFollowsTheResumeWatermark(t *testing.T) {
 		t.Fatalf("resubscribe: %v", err)
 	}
 	// The filer-decoded replay got the consumer's watermark past the file.
-	watermark = 1000 + int64(time.Minute) + 1
+	watermark = 1000 + int64(logFileSpan) + 1
 	client.stream = &fakeSubscribeStream{}
 	if err := follow(client); err != nil {
 		t.Fatalf("resubscribe: %v", err)

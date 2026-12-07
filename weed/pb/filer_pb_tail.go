@@ -82,6 +82,11 @@ type MetadataFollowOption struct {
 	decodeOnFilerUntilNs int64
 }
 
+// logFileSpan is how far past the minute a persisted log file is named for its
+// entries can reach: that minute plus one flush interval
+// (filer.LogFlushInterval), as the filer's logFileMayContainAfter reckons.
+const logFileSpan = 2 * time.Minute
+
 // ErrResubscribe ends a metadata follow when the consumer asked for the
 // stream to drop so the reconnect replays what the resume watermark pins.
 var ErrResubscribe = errors.New("resubscribe to replay events behind the failed offset")
@@ -311,9 +316,8 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			if readErr != nil {
 				if errors.Is(readErr, ErrLookupUnanswered) {
 					option.decodeOnFiler = true
-					// Each log file holds the minute that starts at its FileTsNs.
 					for _, ref := range pendingRefs {
-						option.decodeOnFilerUntilNs = max(option.decodeOnFilerUntilNs, ref.FileTsNs+int64(time.Minute))
+						option.decodeOnFilerUntilNs = max(option.decodeOnFilerUntilNs, ref.FileTsNs+int64(logFileSpan))
 					}
 				}
 				return fmt.Errorf("%w: %w", ErrLogFileRead, readErr)
