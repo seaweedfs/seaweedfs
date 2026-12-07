@@ -50,6 +50,6 @@ infer capacity failure from an unclassified timeout.
 | 1 | `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nvme_start_failed`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_preflight_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
 | 2 | `invalid_arguments`, `invalid_logging` |
 | 74 | `durability_unknown` |
-| 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `remote_full`, `revoke_ack_unconfirmed`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
+| 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
 | 78 | `deleted`, `geometry_refused`, `head_fenced`, `head_newer_version`, `layout_identity_mismatch`, `moved`, `store_format_newer`, `store_lost`, `superseded` |
 | 79 | `revoked` |

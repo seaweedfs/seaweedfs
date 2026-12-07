@@ -31,6 +31,7 @@ var holderExitReasons = map[string]int{
 	"master_too_old": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
 	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75,
 	"volume_record_unavailable": 75, "remote_full": 75,
+	"startup_probe_timeout": 75, "remote_unavailable": 75,
 	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
 	"head_fenced": 78, "layout_identity_mismatch": 78, "head_newer_version": 78,
 	"moved": 78, "deleted": 78, "geometry_refused": 78,
