@@ -1159,11 +1159,15 @@ In every v1.1.x:
     - While it logs `durable: unknown stop of volume=V waiting for filer: ...` (for example, because the filer is
       also unreachable), keep the writer stopped and leave the volume host running. It keeps retrying the settlement
       until the filer answers with one of the outcomes above.
+    - If no settlement line appears (the holder can also complete the detach itself after the command gave up), follow
+      [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach): query the original cut
+      handle if the command printed a cut id, and check the HEAD with `ops chunk show` against the holder, epoch and
+      HEAD claim saved before the detach.
 
   Do not start plain detaches or restores during the outage. SeaweedFS releases that carry degraded volume growth
   complete these operations with fewer copies, but only for a placement of three or more copies and only while the
   surviving servers fit one of its smaller placements: at least two copies, each on its own server, in no more data
-  centers than the placement asks for. So a two-copy placement such as `010` (section 1) still stalls while its second
+  centers than the placement asks for. So a two-copy placement such as `010` (section 0) still stalls while its second
   rack is down, and so does `011` on two racks when the rack with two of its servers is down and one server remains,
   or when the survivors are one server in each of two data centers.
 - **Fewer copies during a SeaweedFS topology outage** (from the first SeaweedFS release that grows degraded volumes
@@ -1172,7 +1176,9 @@ In every v1.1.x:
   only a placement of three or more copies, such as `200` or `011`, has a fallback), so checkpoints taken then hold
   fewer copies until `volume.fix.replication -apply` runs: after `lock` in `weed shell`, or from the default admin
   script job when `weed admin` runs with a worker. Without `-apply` the command only lists these volumes as under
-  replicated. A placement that fails for lack of free volume slots still fails.
+  replicated. A placement that fails for lack of free volume slots still fails. After `-apply`, run the command again
+  without `-apply`: a volume it still lists is still under replicated (with no free slot, `-apply` prints `no progress
+  made on N under replicated volumes` and stops); add capacity, then run `-apply` again.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
 - **The finalize is one-way** (section 7).
