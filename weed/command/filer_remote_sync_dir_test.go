@@ -3568,3 +3568,21 @@ func TestCutRemoteEntryGrownBackIsNotADroppedCopy(t *testing.T) {
 		t.Fatalf("a cut entry grown back to the remote size is a dropped copy")
 	}
 }
+
+// Growing a cut chunkless entry changes its content, not only its metadata,
+// so the update uploads it instead of rewriting the old object's metadata.
+func TestCutRemoteEntryGrowIsAContentUpdate(t *testing.T) {
+	stamp := &filer_pb.RemoteEntry{RemoteETag: "etag", RemoteMtime: 1, RemoteSize: 6, LastLocalSyncTsNs: 2e9}
+	cut := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 0, Mtime: 3}, RemoteEntry: stamp}
+	cut.MarkRemoteCut()
+	grown := proto.Clone(cut).(*filer_pb.Entry)
+	grown.Attributes.FileSize = 6
+	grown.Attributes.Mtime = 4
+	message := &filer_pb.EventNotification{OldEntry: cut, NewEntry: grown, NewParentPath: "/dir"}
+	if isMetadataOnlyUpdate("/dir", message) {
+		t.Fatalf("a grow of a cut entry is a metadata-only update")
+	}
+	if !shouldSendToRemote(grown) || isDroppedLocalCopy(grown) {
+		t.Fatalf("a grown cut entry is not sent to the remote")
+	}
+}

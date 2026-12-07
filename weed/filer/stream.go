@@ -76,8 +76,13 @@ func HasData(entry *filer_pb.Entry) bool {
 	return len(entry.GetChunks()) > 0
 }
 
+// IsSameData reports whether two entries hold the same content. A size
+// change over the same chunks is a cut or a sparse grow, so it is not.
 func IsSameData(a, b *filer_pb.Entry) bool {
 
+	if FileSize(a) != FileSize(b) {
+		return false
+	}
 	if len(a.Content) > 0 || len(b.Content) > 0 {
 		return bytes.Equal(a.Content, b.Content)
 	}
