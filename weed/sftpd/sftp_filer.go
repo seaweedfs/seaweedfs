@@ -588,12 +588,19 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
 		return err
 	}
+	resized := flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize()
 	// A new size would cut the ciphertext or pad it with plain zeros.
-	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
+	if resized && entry.SSEType() != filer_pb.SSEType_NONE {
 		return errEncryptedContent
 	}
 	dir, _ := util.FullPath(absPath).DirAndName()
 	applyFileStat(entry, flags, attrs)
+	if resized && !flags.Acmodtime {
+		// as truncate(2) does
+		now := time.Now()
+		entry.Attributes.Mtime = now.Unix()
+		entry.Attributes.MtimeNs = int32(now.Nanosecond())
+	}
 	return fs.updateEntry(dir, entry, nil)
 }
 
@@ -618,11 +625,6 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
 			entry.Attributes.Md5 = nil
-			if !flags.Acmodtime {
-				now := time.Now()
-				entry.Attributes.Mtime = now.Unix()
-				entry.Attributes.MtimeNs = int32(now.Nanosecond())
-			}
 			if size == 0 {
 				entry.MarkRemoteCut()
 			}

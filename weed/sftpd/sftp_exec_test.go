@@ -239,6 +239,16 @@ func TestSetstatSizeMovesMtime(t *testing.T) {
 	}
 }
 
+// The upload's own size-only update after the client's saved attributes
+// keeps the mtime the client set.
+func TestApplyFileStatSizeKeepsMtime(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 5}}
+	applyFileStat(entry, sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 9})
+	if entry.Attributes.FileSize != 9 || entry.Attributes.Mtime != 5 {
+		t.Errorf("size-only update: FileSize=%d Mtime=%d, want 9 and 5", entry.Attributes.FileSize, entry.Attributes.Mtime)
+	}
+}
+
 func TestSetstatRejectsOutOfRangeSize(t *testing.T) {
 	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
 		"/buckets/b":   {Name: "b", IsDirectory: true},
