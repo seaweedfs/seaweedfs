@@ -23,15 +23,19 @@ func CertificatePool(path string, raw []byte, now time.Time) (*x509.CertPool, er
 		}
 		rest = remaining
 		index++
-		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-			skippedBlock(path, index, fmt.Sprintf("PEM type %q with %d headers is not a plain CERTIFICATE block", block.Type, len(block.Headers)))
+		if block.Type != "CERTIFICATE" {
+			skippedBlock(path, index, "not_certificate")
+			continue
+		}
+		if len(block.Headers) != 0 {
+			skippedBlock(path, index, "pem_headers")
 			continue
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			// Match AppendCertsFromPEM: an unusable alternative does not
 			// invalidate the certificates that the pool can actually load.
-			skippedBlock(path, index, err.Error())
+			skippedBlock(path, index, "x509_parse_error")
 			continue
 		}
 		if err := ValidateCertificate(cert, now); err != nil {
@@ -58,9 +62,10 @@ func CertificatePool(path string, raw []byte, now time.Time) (*x509.CertPool, er
 }
 
 // skippedBlock logs one block of a CA bundle that the pool does not load.
-// The reason is quoted, so the line stays one line.
-func skippedBlock(path string, index int, reason string) {
-	log.Printf("CA bundle %q: skipped block %d: %q", path, index, reason)
+// The reason is a fixed class, never text from the block: an x509 error can
+// quote certificate content (a SAN URI with its userinfo and query).
+func skippedBlock(path string, index int, class string) {
+	log.Printf("CA bundle %q: skipped block %d: reason=%s", path, index, class)
 }
 
 func ValidateCertificate(cert *x509.Certificate, now time.Time) error {
