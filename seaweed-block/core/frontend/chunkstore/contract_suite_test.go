@@ -169,7 +169,7 @@ func runContractCells(t *testing.T, prefix string, open func(t *testing.T) contr
 // memContractTarget is MemFiler as a contract target. The modes are found
 // by their method sets so the suite reports a missing mode as a cell failure.
 func memContractTarget(t *testing.T) contractTarget {
-	return memContractTargetWith(t, false)
+	return memContractTargetWith(t, false, false)
 }
 
 // memTopology is the fake's topology mode, found by its method set.
@@ -180,7 +180,7 @@ type memTopology interface {
 
 // memContractTargetWith is the mem target; degradedGrowth sets its
 // topology mode to grow with fewer racks, as a store with #13178.
-func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
+func memContractTargetWith(t *testing.T, degradedGrowth, unplaceableWaits bool) contractTarget {
 	m := NewMemFiler()
 	tg := contractTarget{name: "mem", fake: true, filer: m}
 	var x any = m
@@ -221,6 +221,9 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 			var y any = NewMemFiler()
 			mt := y.(memTopology)
 			mt.SetTopology([]string{"rackA", "rackB", "rackC"}, 3, degradedGrowth)
+			if unplaceableWaits {
+				y.(interface{ SetUnplaceableWaits(bool) }).SetUnplaceableWaits(true)
+			}
 			if kind == topologySlotFull {
 				y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
 			}
@@ -230,9 +233,17 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 				stopRackC:      func(*testing.T) { mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth) },
 				degradedGrowth: degradedGrowth,
 			}
-			// The fake answers every assign itself: it has no transport to fail.
+			// The fake answers every assign itself: it has no transport to
+			// fail, but an assign that waits out the caller's deadline gets
+			// no answer, as on the wire.
 			if a, ok := y.(interface{ assignOnly(size int) error }); ok {
-				tp.assign = func(*testing.T) (error, error) { return a.assignOnly(8), nil }
+				tp.assign = func(*testing.T) (error, error) {
+					if err := a.assignOnly(8); err != nil && ctIsDeadline(err) {
+						return nil, err
+					} else {
+						return err, nil
+					}
+				}
 			}
 			return tp
 		}
@@ -248,8 +259,19 @@ func TestFilerContract_Mem(t *testing.T) {
 // built with #13178 does.
 func TestFilerContract_MemDegradedGrowth(t *testing.T) {
 	runContractCells(t, "E9_", func(t *testing.T) contractTarget {
-		tg := memContractTargetWith(t, true)
+		tg := memContractTargetWith(t, true, false)
 		tg.name = "mem-degraded"
+		return tg
+	})
+}
+
+// The E9 cells again on a fake whose master retries an unplaceable assign
+// until the caller's deadline, as the released 4.52 and 4.56 do: the cell
+// must take that deadline as the assign not placed, and record it.
+func TestFilerContract_MemUnplaceableWaits(t *testing.T) {
+	runContractCells(t, "E9_", func(t *testing.T) contractTarget {
+		tg := memContractTargetWith(t, false, true)
+		tg.name = "mem-unplaceable-waits"
 		return tg
 	})
 }

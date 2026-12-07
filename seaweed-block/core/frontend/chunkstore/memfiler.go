@@ -75,6 +75,9 @@ type MemFiler struct {
 	topoRacks      []string
 	topoCopies     int
 	degradedGrowth bool
+	// unplaceableWaits: an assign the topology cannot place is not refused;
+	// it waits out the caller's deadline (SetUnplaceableWaits).
+	unplaceableWaits bool
 	copies         map[string][]string
 }
 
@@ -197,7 +200,21 @@ func (m *MemFiler) placeLocked() ([]string, error) {
 			}
 		}
 	}
+	if m.unplaceableWaits {
+		return nil, fmt.Errorf("chunkstore: assign: %w", context.DeadlineExceeded)
+	}
 	return nil, assignErr("chunkstore: assign", errors.New(memUnplaceableText))
+}
+
+// SetUnplaceableWaits makes an assign the topology cannot place answer the
+// caller's deadline instead of a refusal, as a released master (4.52 and
+// 4.56, measured) does: it retries volume growth until the caller gives up
+// (weed/server/master_grpc_server_assign.go sheds ResourceExhausted, which
+// the filer's assign client retries).
+func (m *MemFiler) SetUnplaceableWaits(on bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unplaceableWaits = on
 }
 
 // SetFreeDelay sets when a chunk an entry drops is freed: 0 at once (the

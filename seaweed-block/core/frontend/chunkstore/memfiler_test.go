@@ -145,3 +145,35 @@ func TestMemFiler_NoRackUpIsUnplaceable(t *testing.T) {
 		}
 	}
 }
+
+// flakyBlobs fails the put numbered failAt (0-based) once with an error that
+// is not a capacity refusal; every other call goes to the store.
+type flakyBlobs struct {
+	Blobs
+	n, failAt int
+}
+
+func (f *flakyBlobs) Put(ctx context.Context, data []byte) (string, error) {
+	n := f.n
+	f.n++
+	if n == f.failAt {
+		return "", errors.New("transient: connection reset")
+	}
+	return f.Blobs.Put(ctx, data)
+}
+
+// ctFillToFull marks each object with its place among the puts that
+// succeeded, so a transient failure in between does not shift what a kept
+// object must read back as (the E5 delete cell reads fids[1] as marker 1).
+func TestCtFillToFullMarksTheSuccessfulPuts(t *testing.T) {
+	m := NewMemFiler()
+	m.SetCap(1<<20, 0)
+	b := &flakyBlobs{Blobs: m.Blobs(), failAt: 1}
+	fids := ctFillToFull(t, memContractTarget(t), b)
+	if len(fids) < 2 {
+		t.Fatalf("filled with %d objects, want at least 2", len(fids))
+	}
+	kept := make([]byte, ctFillObject)
+	kept[0] = 1
+	ctReadsBack(t, b, fids[1], kept, "the second object put")
+}
