@@ -37,7 +37,11 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"cmd/blockvolume/main.go runVolume":                               true,
 		// Same validated identity and local-root selection, now in the parser behind parseFlags.
 		// TestBlockvolumeLayoutIdentitySelectsTheLocalRoot still exercises it through parseFlags.
-		"cmd/blockvolume/main.go parseFlagsWithCgroup":         true,
+		// TestHolderLastExitRecordAndFinalLineAgree copies the configured identity only into diagnostics.
+		"cmd/blockvolume/last_exit.go beginExitDiagnosticsUsing": true,
+		// TestHolderInvalidLayoutArgumentsDoNotWriteBaseRoot omits files for unresolved layout arguments.
+		"cmd/blockvolume/main.go parseFlagsForExit":            true,
+		"cmd/blockvolume/main.go parseFlagsWithOutput":         true,
 		"cmd/blockmaster/layout_create.go layoutVolumeCreator": true,
 		"cmd/blockmaster/layout_create.go layoutVolumeReader":  true,
 		"cmd/blockmaster/layout_create.go layoutHeadReader":    true,
