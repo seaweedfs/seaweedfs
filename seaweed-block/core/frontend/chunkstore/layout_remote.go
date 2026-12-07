@@ -263,7 +263,12 @@ func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, err
 		return layout.Head{}, err
 	}
 	s := "s-" + hex.EncodeToString(b[:])
-	h, err := layout.RunBegin(ctx, l.st, l.me, s)
+	write, cancel, err := sessionHeadWrite(ctx)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	h, err := layout.RunBegin(write, l.st, l.me, s)
+	cancel()
 	if err != nil {
 		return layout.Head{}, layoutRemoteErr(err)
 	}
@@ -715,7 +720,10 @@ func cloneChunkHead(h storage.ChunkHead) storage.ChunkHead {
 // HEAD step: the HEAD read, the step and the conditional write, bounded by
 // the caller's step budget.
 func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRequest) (layout.Head, error) {
-	step, cancel := headStep(ctx)
+	step, cancel, err := sessionHeadWrite(ctx)
+	if err != nil {
+		return layout.Head{}, err
+	}
 	defer cancel()
 	return layout.RunCommit(l.atFormatLevel(step), l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
 }
@@ -755,6 +763,23 @@ func headStep(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithTimeout(ctx, d)
 	}
 	return ctx, func() {}
+}
+
+// sessionHeadWrite is the context of one HEAD write of this holder's
+// session (its begin or a commit). The caller's cancellation counts only
+// before the write is issued, a request boundary; once issued the write is
+// never cancelled mid-flight and answers within P, the step budget the
+// caller set or storage.ChunkHeadOperationTimeout (CutTime r9).
+func sessionHeadWrite(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	d, ok := storage.ChunkHeadStepBudget(ctx)
+	if !ok {
+		d = storage.ChunkHeadOperationTimeout
+	}
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), d)
+	return c, cancel, nil
 }
 
 func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
@@ -1185,7 +1210,12 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 	if l.manifestSizesV11() {
 		req.ManifestBytes = &size
 	}
-	got, err := layout.RunCommit(l.atFormatLevel(ctx), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
+	write, cancel, err := sessionHeadWrite(ctx)
+	if err != nil {
+		return err
+	}
+	got, err := layout.RunCommit(l.atFormatLevel(write), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
+	cancel()
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil

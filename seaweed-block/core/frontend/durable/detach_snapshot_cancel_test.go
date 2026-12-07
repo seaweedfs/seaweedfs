@@ -3,6 +3,7 @@ package durable_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -25,6 +26,7 @@ type holdSnapshotHeadFiler struct {
 	once         atomic.Bool
 	armed        atomic.Bool
 	landOnCancel bool
+	ended        atomic.Value // the error that ended the held write's context
 }
 
 func (f *holdSnapshotHeadFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
@@ -36,6 +38,7 @@ func (f *holdSnapshotHeadFiler) UpdateEntry(ctx context.Context, dir string, e *
 		}
 		select {
 		case <-ctx.Done():
+			f.ended.Store(context.Cause(ctx))
 			if f.landOnCancel {
 				if err := f.Filer.UpdateEntry(context.WithoutCancel(ctx), dir, e, expected); err != nil {
 					return err
@@ -48,17 +51,20 @@ func (f *holdSnapshotHeadFiler) UpdateEntry(ctx context.Context, dir string, e *
 	return f.Filer.UpdateEntry(ctx, dir, e, expected)
 }
 
-func TestDetachCancelsScheduledSnapshotHeadAndStillSeals(t *testing.T) {
+// CutTime r9: the scheduled snapshot's HEAD write in flight is never
+// cancelled by a detach. A write that does not answer ends at P, its own
+// bound, landed or not; the detach waits for it and then seals.
+func TestDetachWaitsForTheScheduledSnapshotHeadWriteAndSeals(t *testing.T) {
 	if !durable.InBoundedChildForTest(t) {
 		return
 	}
 	for _, plain := range []bool{false, true} {
 		for _, landed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("plain=%t/landed=%t", plain, landed), func(t *testing.T) { testDetachCanceledSnapshot(t, plain, landed) })
+			t.Run(fmt.Sprintf("plain=%t/landed=%t", plain, landed), func(t *testing.T) { testDetachHeldSnapshotHead(t, plain, landed) })
 		}
 	}
 }
-func testDetachCanceledSnapshot(t *testing.T, plain, landed bool) {
+func testDetachHeldSnapshotHead(t *testing.T, plain, landed bool) {
 	fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
 	f := &holdSnapshotHeadFiler{Filer: fixture.Filer, landOnCancel: landed, entered: make(chan struct{}), release: make(chan struct{})}
 	cat, err := chunkstore.NewBCatalog(f, fixture.Blobs, "/provider-test")
@@ -116,8 +122,11 @@ func testDetachCanceledSnapshot(t *testing.T, plain, landed bool) {
 	} else {
 		r, _, err = p.DetachVolume(ctx, "v1")
 	}
+	if ended, _ := f.ended.Load().(error); !errors.Is(ended, context.DeadlineExceeded) {
+		t.Errorf("the held snapshot HEAD write ended by %v; want its own bound, never a cancel", ended)
+	}
 	if err != nil || r.Head.State != storage.ChunkHeadDetached {
-		t.Fatalf("detach after canceled snapshot HEAD: state=%q err=%v", r.Head.State, err)
+		t.Fatalf("detach after a held snapshot HEAD write: state=%q err=%v", r.Head.State, err)
 	}
 	h, found, err := cat.ReadHead(ctx, fixture.Ref)
 	if err != nil || !found || h.State != layout.StateDetached {
@@ -134,7 +143,7 @@ func TestSnapshotHandoffLifetimeChild(t *testing.T) {
 	if os.Getenv("SNAPSHOT_HANDOFF_INJECT") == "" {
 		t.Skip("failure control only")
 	}
-	testDetachCanceledSnapshot(t, true, true)
+	testDetachHeldSnapshotHead(t, true, true)
 }
 
 func TestSnapshotHandoffLifetimeIsBounded(t *testing.T) {
