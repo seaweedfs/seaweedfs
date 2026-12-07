@@ -186,3 +186,37 @@ func TestCutFailureCodeFullStoreOutranksWindowExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestChunkCutFailureStatusKeepsFullStoreAfterProgressWindow(t *testing.T) {
+	s, _ := newChunkTestStore(t)
+	remote := newFakeChunkRemote()
+	layer := mustAttach(t, s, remote, ctConfig(1))
+	newWriteLog().write(t, s, 5, 0x62)
+	mustSyncFlush(t, s)
+	remote.mu.Lock()
+	remote.failPut = fmt.Errorf("%w: no free volumes left", ErrChunkRemoteFull)
+	remote.mu.Unlock()
+	parent, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx, stop := WithCutProgressWindow(parent, 50*time.Millisecond)
+	defer stop()
+	_, err := layer.Capture(ctx)
+	if !errors.Is(err, ErrChunkRemoteFull) || !errors.Is(err, ErrCutStalled) {
+		t.Fatalf("cut did not exercise joined full/window outcome: %v", err)
+	}
+	failure := layer.Stats().LastCutFailure
+	if failure == nil || failure.Code != "remote_full" || !strings.Contains(failure.Cause, "no free volumes left") {
+		t.Fatalf("full cut status=%+v", failure)
+	}
+	remote.mu.Lock()
+	remote.failPut = nil
+	remote.mu.Unlock()
+	retry, release := context.WithTimeout(context.Background(), 2*time.Second)
+	defer release()
+	if _, err := layer.Capture(retry); err != nil {
+		t.Fatalf("capacity restored: %v", err)
+	}
+	if failure := layer.Stats().LastCutFailure; failure != nil {
+		t.Fatalf("successful retry retained failure: %+v", failure)
+	}
+}
