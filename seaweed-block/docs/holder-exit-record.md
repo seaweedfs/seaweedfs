@@ -1,6 +1,6 @@
 # Holder last-exit records
 
-From v1.1.3, a holder attempts to replace `.last-exit-<hex-volume>.json` in its resolved
+From v1.1.3, a holder attempts to replace `.last-exit-<volume-digest>.json` in its resolved
 `--durable-root` directory when it decides to exit. With `--layout-id`, that is
 the volume's identity directory beneath the supplied root. The record has
 version 1, `code`, `reason`, `detail`, `facts`, and `decided_at`. Facts include
@@ -20,7 +20,7 @@ records mean **no record** for that invocation, not an inferred exit reason.
 
 Several volumes sharing a legacy root have separate files. An argument error before
 a volume is known uses `.last-exit.json` if the supplied directory is usable.
-The volume name is UTF-8 bytes encoded as lowercase hex, so the diagnostic cannot be mistaken for another volume's chunk sidecar. Invalid volume path components produce only the final line. An argument failure with a supplied layout identity omits the file because validation may have stopped before the identity directory was resolved.
+The digest is the first 32 lowercase hexadecimal characters of SHA-256 over the volume id's UTF-8 bytes (no trailing newline). A reader computes that digest to find the file, then verifies the full id in `facts.volume_id`. The fixed 48-byte basename stays below filesystem name limits and cannot be mistaken for another volume's chunk sidecar. Invalid volume path components produce only the final line. An argument failure with a supplied layout identity omits the file because validation may have stopped before the identity directory was resolved.
 
 Records are diagnostics only. Startup never reads them, and they authorize no
 lease, placement, recovery or serving action. Temporary files use mode 0600;
@@ -47,7 +47,7 @@ missing state directory, fsyncs it, or changes the supervisor's restart policy.
 Code 0 means a completed or requested stop; 2 means invalid arguments or
 configuration; 1 is another fatal error; 74 is durability unknown; 75 requests
 a retry; 78 is a permanent refusal for this process; 79 is a recorded revocation
-refusal. `released` is the successful ACK closeout, while `revoked` is code 79.
+refusal. `released` is the successful ACK closeout, while `revoked` is code 79. The existing successful closeout selects `(0, revoked)` internally; diagnostics alone name that pair `(0, released)` before the registry check. They preserve the selected status and do not perform a release or change the first-outcome latch.
 The generic fatal durable-open class is `storage_open_failed`; it does not
 infer capacity failure from an unclassified timeout.
 
@@ -60,7 +60,7 @@ diagnostic sentinel, not a reason assigned to any status class.
 | Code | Reasons |
 |---|---|
 | 0 | `completed`, `released`, `signal` |
-| 1 | `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nvme_start_failed`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_preflight_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
+| 1 | `configfs_missing`, `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nbd_module_missing`, `nvme_rdma_listener_disabled`, `nvme_rdma_transport_unsupported`, `nvme_start_failed`, `nvmet_rdma_module_missing`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_bind_address_invalid`, `rdma_bind_address_unassigned`, `rdma_device_missing`, `rdma_port_conflict`, `rdma_preflight_failed`, `rdma_subsystem_conflict`, `rdma_target_permission_denied`, `rdma_target_start_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
 | 2 | `invalid_arguments`, `invalid_logging` |
 | 74 | `durability_unknown` |
 | 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |

@@ -36,6 +36,8 @@ func TestHolderLastExitChild(t *testing.T) {
 	signal.Reset(syscall.SIGPIPE)
 	root := os.Getenv("HOLDER_LAST_EXIT_ROOT")
 	if strings.HasPrefix(mode, "arguments") {
+		t.Setenv("SW_BLOCK_ISCSI_CHAP_USERNAME", "")
+		t.Setenv("SW_BLOCK_ISCSI_CHAP_SECRET", "")
 		os.Args = []string{"blockvolume", "--durable-root", root, "--log-level", "invalid"}
 		if mode == "arguments blocked stderr" {
 			os.Args = []string{"blockvolume", "--durable-root", root, "--" + strings.Repeat("unknown", 65536)}
@@ -163,7 +165,7 @@ func TestHolderLastExitRecordAndFinalLineAgree(t *testing.T) {
 				mode = "arguments"
 			}
 			line, _ := holderLastExitChild(t, mode, root, tc.code, tc.reason, nil)
-			recordName := ".last-exit-766f6c756d652d61.json"
+			recordName := ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"
 			if tc.code == 2 {
 				recordName = ".last-exit.json"
 			}
@@ -234,7 +236,7 @@ func TestHolderLastExitRejectsUnregisteredReasonClass(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			line, _ := holderLastExitChild(t, "decision", root, tc.code, tc.reason, nil)
-			raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+			raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -272,7 +274,7 @@ func TestHolderGeometryExitReasonsHaveRegisteredClasses(t *testing.T) {
 func TestHolderLastExitNamesRemainInsideEachVolumeState(t *testing.T) {
 	root := t.TempDir()
 	for volume, want := range map[string]string{
-		"a": filepath.Join(root, ".last-exit-61.json"), "b": filepath.Join(root, ".last-exit-62.json"),
+		"a": filepath.Join(root, ".last-exit-ca978112ca1bbdcafac231b39a23dc4d.json"), "b": filepath.Join(root, ".last-exit-3e23e8160039594a33894f6564e1b134.json"),
 		"": filepath.Join(root, ".last-exit.json"), "../escape": "", `..\escape`: "", ".": "", "..": "",
 	} {
 		if got := lastExitPath(flags{durableRoot: root, volumeID: volume}); got != want {
@@ -293,7 +295,7 @@ func TestHolderLastExitUnwritableStatePreservesStatus(t *testing.T) {
 	if !bytes.Contains(line, []byte("last-exit record unavailable:")) {
 		t.Fatalf("missing failed-record diagnostic: %s", line)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".last-exit-766f6c756d652d61.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json")); err == nil {
 		t.Fatal("a refused write created a record")
 	}
 }
@@ -310,7 +312,7 @@ func TestHolderLastExitBlockedStderrPreservesStatus(t *testing.T) {
 	if elapsed < exitDiagnosticBudget/2 || elapsed > exitDiagnosticBudget+2*time.Second {
 		t.Fatalf("blocked final line did not use the fixed budget: %s", elapsed)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".last-exit-766f6c756d652d61.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json")); err != nil {
 		t.Fatalf("blocked logging prevented independent file output: %v", err)
 	}
 }
@@ -346,7 +348,7 @@ func TestHolderLastExitStorageErrorsAndStalledWritePreserveStatus(t *testing.T) 
 			if elapsed > exitDiagnosticBudget+2*time.Second || bytes.Count(line, []byte("last-exit record unavailable:")) != 1 {
 				t.Fatalf("unbounded or missing diagnostic: %s %s", elapsed, line)
 			}
-			if _, err := os.Stat(filepath.Join(root, ".last-exit-766f6c756d652d61.json")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json")); !os.IsNotExist(err) {
 				t.Fatalf("write failure left a record: %v", err)
 			}
 		})
@@ -365,7 +367,7 @@ func TestHolderLastExitStaleOrGarbageDoesNotDecideStartup(t *testing.T) {
 	for _, previous := range []string{"", `{"code":79,"reason":"revoked"}`, "not JSON"} {
 		root := t.TempDir()
 		if previous != "" {
-			if err := os.WriteFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"), []byte(previous), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"), []byte(previous), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -373,7 +375,7 @@ func TestHolderLastExitStaleOrGarbageDoesNotDecideStartup(t *testing.T) {
 		if !bytes.Contains(line, []byte("durable recovered:")) {
 			t.Fatalf("startup did not reach durable recovery: %s", line)
 		}
-		raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+		raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -402,7 +404,7 @@ func TestHolderExitRecordCannotBecomeChunkMetadata(t *testing.T) {
 	t.Setenv("INVOCATION_ID", "systemd-test-runner")
 	root := t.TempDir()
 	holderLastExitChild(t, "arguments sidecar", root, 2, "invalid_arguments", nil)
-	data, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d612e62696e2e6368756e6b.json"))
+	data, err := os.ReadFile(filepath.Join(root, ".last-exit-ec9931e7905df93a21bc2b48313ed24d.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,7 @@ func TestHolderClosedStderrPreservesSelectedStatus(t *testing.T) {
 	defer writer.Close()
 	root := t.TempDir()
 	holderLastExitChild(t, "decision", root, 75, "lease_expired", writer)
-	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestHolderCleanupLogWithClosedStderrKeepsChosenStatus(t *testing.T) {
 			defer writer.Close()
 			root := t.TempDir()
 			holderLastExitChild(t, "cleanup log", root, tc.code, tc.reason, writer)
-			raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+			raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
 			if err != nil {
 				t.Fatal(err)
 			}

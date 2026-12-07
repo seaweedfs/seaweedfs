@@ -153,7 +153,7 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	store := filepath.Join(root, "v1.bin")
 	empty := func(t *testing.T, code int, reason string) {
 		t.Helper()
-		const name = ".last-exit-7631.json" // v1; no store or recovery metadata is allowed
+		const name = ".last-exit-3bfc269594ef649228e9a74bab00f042.json" // v1; no store or recovery metadata is allowed
 		entries, err := os.ReadDir(root)
 		if err != nil || len(entries) != 1 || entries[0].Name() != name || entries[0].IsDir() {
 			t.Fatalf("the refused holder wrote store/recovery metadata: %v %v", entries, err)

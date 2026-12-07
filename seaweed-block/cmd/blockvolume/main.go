@@ -1345,7 +1345,7 @@ func runVolume(f flags, exits *processExit) int {
 			if f.nvmeTransport == "rdma" {
 				start := nvmeRDMAListenerStartDecision(true, nvmeRDMAPreflightFacts(f.nvmeListen))
 				if !start.allowed {
-					exits.failure("rdma_preflight_failed", errors.New(start.reason))
+					exits.failure(start.reason, errors.New(start.reason))
 					if iscsiTarget != nil {
 						_ = iscsiTarget.Close()
 					}
@@ -1364,7 +1364,7 @@ func runVolume(f flags, exits *processExit) int {
 						shutCancel()
 					}
 					_ = h.Close()
-					return exits.failure("rdma_preflight_failed", errors.New(start.reason))
+					return exits.failure(start.reason, errors.New(start.reason))
 				}
 				blockSize := frontendBlockSize
 				volumeSize := frontendVolumeSize
@@ -1407,7 +1407,7 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			nvmeAddr, err := nvmeTarget.Start()
 			if err != nil {
-				exits.failure("nvme_start_failed", err)
+				nvmeTargetStartExit(exits, f.nvmeTransport, err)
 				if iscsiTarget != nil {
 					_ = iscsiTarget.Close()
 				}
@@ -1426,7 +1426,7 @@ func runVolume(f flags, exits *processExit) int {
 					shutCancel()
 				}
 				_ = h.Close()
-				return exits.failure("nvme_start_failed", err)
+				return nvmeTargetStartExit(exits, f.nvmeTransport, err)
 			}
 			if status != nil {
 				status.SetNVMeListenerReady(true)
@@ -1592,6 +1592,14 @@ func runVolume(f flags, exits *processExit) int {
 
 func shouldPublishNVMeFrontendTarget(transport string) bool {
 	return transport == "tcp" || transport == "rdma"
+}
+
+// Keep the target's refusal class before cleanup can choose another outcome.
+func nvmeTargetStartExit(exits *processExit, transport string, err error) int {
+	if transport == "rdma" {
+		return exits.failure(nvmeRDMATargetStartFailureReason(err), err)
+	}
+	return exits.failure("nvme_start_failed", err)
 }
 
 func nvmeRDMATargetStartFailureReason(err error) string {

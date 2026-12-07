@@ -149,7 +149,7 @@ func buildRF1Binaries(t *testing.T) l2bins {
 func assertStoreLostRootContainsOnlyDiagnostic(t *testing.T, root string) {
 	t.Helper()
 	entries, err := os.ReadDir(root)
-	if err != nil || len(entries) != 1 || entries[0].Name() != ".last-exit-7631.json" || !entries[0].Type().IsRegular() {
+	if err != nil || len(entries) != 1 || entries[0].Name() != ".last-exit-3bfc269594ef649228e9a74bab00f042.json" || !entries[0].Type().IsRegular() {
 		t.Fatalf("unexpected state after store-lost refusal: %v %v", entries, err)
 	}
 	data, err := os.ReadFile(filepath.Join(root, entries[0].Name()))

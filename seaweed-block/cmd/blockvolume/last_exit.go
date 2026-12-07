@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -30,7 +31,19 @@ var holderExitReasons = map[string]int{
 	"probe_config_failed": 1, "probe_start_failed": 1, "replica_listener_failed": 1,
 	"frontend_geometry_failed": 1, "iscsi_start_failed": 1,
 	"rdma_preflight_failed": 1, "nvme_start_failed": 1, "ublk_start_failed": 1,
-	"host_close_failed": 1, "process_failed": 1,
+	"rdma_port_conflict":              1,
+	"rdma_subsystem_conflict":         1,
+	"rdma_bind_address_unassigned":    1,
+	"rdma_target_permission_denied":   1,
+	"rdma_target_start_failed":        1,
+	"nvmet_rdma_module_missing":       1,
+	"nbd_module_missing":              1,
+	"rdma_device_missing":             1,
+	"rdma_bind_address_invalid":       1,
+	"configfs_missing":                1,
+	"nvme_rdma_transport_unsupported": 1,
+	"nvme_rdma_listener_disabled":     1,
+	"host_close_failed":               1, "process_failed": 1,
 	"master_too_old": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
 	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75,
 	"volume_record_unavailable": 75, "remote_full": 75,
@@ -79,7 +92,8 @@ func lastExitPath(f flags) string {
 	if f.volumeID == "." || f.volumeID == ".." || strings.ContainsAny(f.volumeID, "/\\") {
 		return "" // invalid arguments must never create a diagnostic outside the supplied root
 	}
-	return filepath.Join(f.durableRoot, ".last-exit-"+hex.EncodeToString([]byte(f.volumeID))+".json")
+	digest := sha256.Sum256([]byte(f.volumeID))
+	return filepath.Join(f.durableRoot, ".last-exit-"+hex.EncodeToString(digest[:16])+".json")
 }
 
 // This diagnostic file is never read by startup, and is deliberately not

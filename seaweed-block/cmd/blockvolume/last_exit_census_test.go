@@ -72,6 +72,22 @@ func TestHolderExitCensus(t *testing.T) {
 					if literal != nil {
 						reason, _ = strconv.Unquote(literal.Value)
 					}
+					// These dynamic producers have enumerated registry controls; the runtime
+					// guard still refuses any unregistered value they return.
+					dynamic := false
+					if path == "main.go" {
+						if producer, ok := call.Args[0].(*ast.CallExpr); ok {
+							name, _ := producer.Fun.(*ast.Ident)
+							dynamic = name != nil && name.Name == "nvmeRDMATargetStartFailureReason"
+						}
+						if value, ok := call.Args[0].(*ast.SelectorExpr); ok {
+							name, _ := value.X.(*ast.Ident)
+							dynamic = name != nil && name.Name == "start" && value.Sel.Name == "reason"
+						}
+					}
+					if dynamic {
+						return true
+					}
 					if code, ok := holderExitReasons[reason]; !ok || code != 1 {
 						t.Errorf("%s: fatal reason %q missing from class 1 registry", fset.Position(call.Pos()), reason)
 					}
