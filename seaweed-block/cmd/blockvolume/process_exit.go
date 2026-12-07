@@ -155,6 +155,9 @@ func durableOpenFatalExit(err error) (int, string) {
 	if errors.Is(err, chunkstore.ErrConditionalHead) && (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
 		return exitWorkspaceRetry, "startup_probe_timeout"
 	}
+	if (errors.Is(err, chunkstore.ErrConditionalHead) || errors.Is(err, chunkstore.ErrNotSingleFiler)) && status.Code(err) == codes.Unavailable {
+		return exitWorkspaceRetry, "remote_unavailable"
+	}
 	if errors.Is(err, storage.ErrStoreFormatNewer) {
 		return exitWorkspaceSuperseded, "store_format_newer"
 	}
@@ -332,6 +335,8 @@ func reportDurableStartupFailure(err error) int {
 	switch reason {
 	case "startup_probe_timeout":
 		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "check store Free capacity and filer assign errors, then relaunch"})
+	case "remote_unavailable":
+		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "restore filer connectivity, then relaunch"})
 	case "store_lost":
 		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
 	case "store_format_newer":

@@ -422,3 +422,32 @@ func TestCatalogStartupProbePreservesDeadlineCause(t *testing.T) {
 		t.Fatalf("startup lost deadline cause: catalog=%v err=%v code=%s", cat, err, status.Code(err))
 	}
 }
+
+// An unavailable filer fails the census before any conditional HEAD probe.
+func TestCatalogStartupUnreachableFilerKeepsTransportCause(t *testing.T) {
+	srv := grpc.NewServer()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filerpb.RegisterSeaweedFilerServer(srv, &configFiler{err: status.Error(codes.Unavailable, "filer unreachable")})
+	joined := make(chan struct{})
+	go func() { defer close(joined); _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Error("filer did not stop")
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: lis.Addr().String(), AssignPath: "/blocks"})
+	if client != nil {
+		defer client.Close()
+	}
+	if cat != nil || !errors.Is(err, ErrNotSingleFiler) || errors.Is(err, ErrConditionalHead) || status.Code(err) != codes.Unavailable {
+		t.Fatalf("unreachable filer lost its own phase/cause: catalog=%v error=%v code=%s", cat, err, status.Code(err))
+	}
+}
