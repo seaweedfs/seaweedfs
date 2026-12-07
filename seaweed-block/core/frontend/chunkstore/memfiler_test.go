@@ -87,3 +87,41 @@ func TestMemFiler_TwoCopyPlacementNeverDegrades(t *testing.T) {
 		t.Fatal("020 with rackC down, no degraded growth: placed, want refused")
 	}
 }
+
+// The real filer frees an update's garbage by identity-set membership
+// (weed/filer/filechunks.go DoMinusChunks): a fid the new entry still names
+// is never freed, however many times the old entry listed it. Immediate and
+// delayed frees both keep it; a fid the new entry drops is still freed.
+func TestMemFiler_RetainedDuplicateChunkIsNotFreed(t *testing.T) {
+	for _, delay := range []string{"immediate", "delayed"} {
+		t.Run(delay, func(t *testing.T) {
+			ctx := context.Background()
+			m := NewMemFiler()
+			if delay == "delayed" {
+				m.SetFreeDelay(-1)
+			}
+			b := m.Blobs()
+			f, err := b.Put(ctx, []byte("kept"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, err := b.Put(ctx, []byte("dropped"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.CreateEntry(ctx, "/d", ctEntry("e", nil, f, f, g), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.UpdateEntry(ctx, "/d", ctEntry("e", nil, f), nil); err != nil {
+				t.Fatal(err)
+			}
+			m.FlushFrees()
+			if _, err := b.Get(ctx, f); err != nil {
+				t.Fatalf("[f,f,g] -> [f]: f freed while the entry still names it: %v", err)
+			}
+			if _, err := b.Get(ctx, g); err == nil {
+				t.Fatal("[f,f,g] -> [f]: g, which the entry dropped, is still readable after the frees ran")
+			}
+		})
+	}
+}
