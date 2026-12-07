@@ -103,6 +103,9 @@ func TestRolledBackCopyBelowHeadLSNIsRefused(t *testing.T) {
 	if cure := b.ChunkStartupCure("v1", gen); cure != layout.StaleLocalRootCure {
 		t.Errorf("the startup end carries cure %q, want %q for the final exit line", cure, layout.StaleLocalRootCure)
 	}
+	if bad := staleCureFaults(b.ChunkStartupCure("v1", gen)); len(bad) != 0 {
+		t.Errorf("the exit line's cure for a same-claim root behind HEAD: %v", bad)
+	}
 	if after := layoutHead(t, fixture); after.Gen != head.Gen || after.Epoch != head.Epoch || after.Holder != head.Holder || fixture.Blobs.Puts() != puts {
 		t.Fatalf("the refused copy claimed or wrote: HEAD gen %d -> %d, PUTs %d -> %d", head.Gen, after.Gen, puts, fixture.Blobs.Puts())
 	}
