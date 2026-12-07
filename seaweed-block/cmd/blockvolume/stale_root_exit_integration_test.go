@@ -101,6 +101,66 @@ func TestProcedureStartOnARootBehindHEAD(t *testing.T) {
 	}
 }
 
+// TestProcedureStartOnAnEmptyRootAtItsOwnEpoch: the holder's data
+// directory is replaced by an empty one (an unmounted or wrong directory)
+// and the holder starts again at its own epoch. The process must refuse
+// the empty root, never serve, and exit 78 reason=missing_local_root with
+// the cure (no restart: a restart finds the same empty root).
+func TestProcedureStartOnAnEmptyRootAtItsOwnEpoch(t *testing.T) {
+	env := startHandoffEnv(t, 1)
+	env.volExtra = []string{"--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off"}
+	b := env.hosts["s1"]
+	first := env.start(t, "blockvolume-s1", "s1")
+	env.adopt(t, first, "s1")
+	env.writeBlock(t, "s1", 0, pattern("empty-root-one!!"))
+	env.h.command(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", b.status)
+	first.term(t, 30*time.Second)
+
+	// The data directory is moved aside, not removed; an empty one takes its place.
+	if err := os.Rename(b.root, b.root+"-unmounted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(b.root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	empty := env.start(t, "blockvolume-s1-empty", "s1")
+	end := time.Now().Add(120 * time.Second)
+	var failures []string
+	for alive := true; alive && time.Now().Before(end); {
+		if env.frontendReadyAt("s1") {
+			failures = append(failures, "the empty root serves")
+			break
+		}
+		select {
+		case <-empty.done:
+			alive = false
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	err := empty.wait(5 * time.Second)
+	code := exitCode(err)
+	l := empty.line("blockvolume: exiting status=")
+	m := staleRootExitLine.FindStringSubmatch(l)
+	if m == nil {
+		failures = append(failures, fmt.Sprintf("no exit line with a cure (exit %d: %v)", code, err))
+	} else {
+		t.Logf("exit %d, line: %s", code, l)
+		if status, _ := strconv.Atoi(m[1]); status != code {
+			failures = append(failures, fmt.Sprintf("exit line status %d, process exit %d", status, code))
+		}
+		if m[1] != "78" || m[2] != "missing_local_root" {
+			failures = append(failures, fmt.Sprintf("exit status=%s reason=%s; want status=78 reason=missing_local_root", m[1], m[2]))
+		}
+		if !strings.Contains(m[3], "wrong or unmounted data directory") {
+			failures = append(failures, "the cure does not name the directory check: "+m[3])
+		}
+	}
+	if len(failures) > 0 {
+		t.Fatalf("start on an empty root at its own epoch: %s; its log ends:\n%s", strings.Join(failures, "; "), empty.tail(40))
+	}
+}
+
 // copyTree copies the regular files and directories under src to dst, which
 // must not exist.
 func copyTree(t *testing.T, src, dst string) {
