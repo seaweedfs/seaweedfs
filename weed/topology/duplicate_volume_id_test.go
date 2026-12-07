@@ -917,7 +917,7 @@ func TestEcReleaseIgnoresMarkReportedDuringPush(t *testing.T) {
 	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
 		// the server applies the mark and reports it before the push returns
 		if readOnly && echoed.CompareAndSwap(false, true) {
-			topo.SetVolumeReadOnly(topo.GetVolumeLayout("a", rp000, needle.EMPTY_TTL, types.HardDriveType), dn, vid)
+			topo.SetVolumeReadOnly(topo.GetVolumeLayout("a", rp000, needle.EMPTY_TTL, types.HardDriveType), dn, vid, true)
 			topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
 				Id: 7, Collection: "a", Version: uint32(needle.Version3), ReadOnly: true, ReadOnlyCanDelete: true,
 			}}, dn)
@@ -952,7 +952,7 @@ func TestEcStaleShardsReleaseKeepsAnnouncedEncodeFreeze(t *testing.T) {
 	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
 		// a volume server tells the master of every read-only mark it applies
 		if readOnly {
-			topo.SetVolumeReadOnly(vl, dn, vid)
+			topo.SetVolumeReadOnly(vl, dn, vid, true)
 		}
 		return recorder.push(dn, vid, readOnly)
 	}
@@ -967,7 +967,39 @@ func TestEcStaleShardsReleaseKeepsAnnouncedEncodeFreeze(t *testing.T) {
 	// the next encode tears them down and freezes the source, which tells
 	// the master at once; the shards are reported gone before the source's
 	// next heartbeat
-	topo.SetVolumeReadOnly(vl, dn1, v.Id)
+	topo.SetVolumeReadOnly(vl, dn1, v.Id, false)
+	deleteEcShards(topo, dn2, 7, 0, 1, 2)
+	topo.duplicateFlagChecks.Wait()
+
+	require.False(t, topo.isQuarantined(dn1, v.Id))
+	require.False(t, isWritable(t, topo, v), "the release must not reopen a source an encode froze")
+	requireOnlyMarked(t, recorder.to(dn1))
+}
+
+func TestEcStaleShardsReleaseKeepsEncodeFreezeAnnouncedDuringPush(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	var froze atomic.Bool
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
+	vl := topo.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, types.ToDiskType(v.DiskType))
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		if readOnly {
+			topo.SetVolumeReadOnly(vl, dn, vid, true)
+			// an encode freezes the source while the mark is in flight
+			if froze.CompareAndSwap(false, true) {
+				topo.SetVolumeReadOnly(vl, dn, vid, false)
+			}
+		}
+		return recorder.push(dn, vid, readOnly)
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+
+	reportVolume(topo, dn1, false)
+	mountEcShards(topo, dn2, 7, 0, 1, 2)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, froze.Load())
+
 	deleteEcShards(topo, dn2, 7, 0, 1, 2)
 	topo.duplicateFlagChecks.Wait()
 

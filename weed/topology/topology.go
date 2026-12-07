@@ -385,14 +385,14 @@ func (t *Topology) SetVolumeWritable(vl *VolumeLayout, dn *DataNode, vid needle.
 
 // SetVolumeReadOnly applies a volume server's own word that its copy of vid
 // takes no writes, as an encode sends when it freezes its source. A
-// quarantined copy keeps that flag for its release, unless it is the
-// master's own mark calling back while it is pushed.
-func (t *Topology) SetVolumeReadOnly(vl *VolumeLayout, dn *DataNode, vid needle.VolumeId) {
+// quarantined copy keeps that flag for its release, unless it can be the
+// master's own mark, which takes deletes, calling back while it is pushed.
+func (t *Topology) SetVolumeReadOnly(vl *VolumeLayout, dn *DataNode, vid needle.VolumeId, canDelete bool) {
 	t.quarantineLock.Lock()
 	defer t.quarantineLock.Unlock()
 	q := quarantinedVolume{dn.Id(), vid}
 	if v, ok := t.quarantinedVolumeIds.Load(q); ok {
-		if state := v.(quarantinedVolumeState); !state.marking {
+		if state := v.(quarantinedVolumeState); !state.marking || !canDelete {
 			state.reported = true
 			t.quarantinedVolumeIds.Store(q, state)
 		}
