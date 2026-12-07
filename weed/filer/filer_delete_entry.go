@@ -399,6 +399,9 @@ func (f *Filer) DoDeleteCollection(ctx context.Context, collectionName string) (
 
 	if f.assignPool != nil {
 		f.assignPool.dropCollection(collectionName)
+		// a batch drawn while the master deleted the collection is on a
+		// volume that went with it
+		defer f.assignPool.dropCollection(collectionName)
 	}
 	return f.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		_, err := client.CollectionDelete(ctx, &master_pb.CollectionDeleteRequest{
