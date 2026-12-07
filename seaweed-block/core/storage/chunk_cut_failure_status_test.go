@@ -165,3 +165,24 @@ func TestChunkUploadKeepsTheFullStoreAnswer(t *testing.T) {
 		t.Fatalf("a batch with a full-store failure answered %v", err)
 	}
 }
+
+// The expired progress window adds an observation, not a replacement cause.
+func TestCutFailureCodeFullStoreOutranksWindowExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"full-then-stall", errors.Join(ErrChunkRemoteFull, ErrCutStalled), "remote_full"},
+		{"stall-then-full", errors.Join(ErrCutStalled, ErrChunkRemoteFull), "remote_full"},
+		{"wrapped", fmt.Errorf("cut failed: %w", errors.Join(ErrCutStalled, ErrChunkRemoteFull)), "remote_full"},
+		{"full-only", ErrChunkRemoteFull, "remote_full"},
+		{"stall-only", ErrCutStalled, "cut_stalled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cutFailureCode(tc.err, "upload"); got != tc.want {
+				t.Fatalf("code=%s want=%s error=%v", got, tc.want, tc.err)
+			}
+		})
+	}
+}
