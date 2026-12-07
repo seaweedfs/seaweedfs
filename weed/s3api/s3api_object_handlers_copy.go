@@ -328,15 +328,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	replacesSource := copyReplacesSourceEntry(sameDestination, dstVersioningState, srcVersionId)
-	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging || requestsEncryption)
-
 	// A self-copy that only changes the storage class updates the object in
-	// place and has to keep its encryption as stored, so a bucket's default
-	// SSE-KMS stays rejected too.
-	if storageClassOnlySelfCopy && IsSSEKMSRequest(r) {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
-		return
-	}
+	// place, so it is refused below unless its encryption stays as stored.
+	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging || requestsEncryption)
 
 	// The metadata-only self-copy moves no data and is never kept alive; it
 	// decides on the filled entry, so a remote-only source it may take is
