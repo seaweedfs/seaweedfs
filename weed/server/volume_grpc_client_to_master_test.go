@@ -725,8 +725,11 @@ func TestHeartbeatLeavesAMasterThatNeverAnswers(t *testing.T) {
 // to configuration lookups alike.
 type namingFollower struct {
 	master_pb.UnimplementedSeaweedServer
-	leader atomic.Value  // pb.ServerAddress
-	delay  time.Duration // before answering a lookup
+	leader atomic.Value // pb.ServerAddress
+	// When set, a lookup signals entered and is answered once release is
+	// closed.
+	entered chan struct{}
+	release chan struct{}
 }
 
 func (f *namingFollower) name(leader pb.ServerAddress) { f.leader.Store(leader) }
@@ -737,12 +740,42 @@ func (f *namingFollower) named() string {
 }
 
 func (f *namingFollower) GetMasterConfiguration(ctx context.Context, _ *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
-	select {
-	case <-time.After(f.delay):
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if f.entered != nil {
+		select {
+		case f.entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return &master_pb.GetMasterConfigurationResponse{Leader: f.named()}, nil
+}
+
+// gatedFollower names leader and holds each lookup until released.
+func gatedFollower(leader pb.ServerAddress) *namingFollower {
+	f := &namingFollower{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	f.name(leader)
+	return f
+}
+
+// releaseOnceSkipIsOver waits for the lookup to reach f, checks that the skip
+// lasting until skipUntil is still on, and lets f answer once it is over: the
+// skip runs out during the lookup.
+func releaseOnceSkipIsOver(t *testing.T, f *namingFollower, skipUntil time.Time) {
+	t.Helper()
+	select {
+	case <-f.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("test setup: the lookup did not reach the follower")
+	}
+	if !time.Now().Before(skipUntil) {
+		t.Fatal("test setup: the skip ran out before the lookup began")
+	}
+	time.Sleep(time.Until(skipUntil))
+	close(f.release)
 }
 
 func (f *namingFollower) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
@@ -959,15 +992,18 @@ func TestHeartbeatKeepsSkippingASilentMasterWhenAnotherGoesSilent(t *testing.T) 
 // naming that master: answers are checked against the skips as they come.
 func TestHeartbeatAcceptsAnAnswerNamingAMasterWhoseSkipRanOutDuringTheLookup(t *testing.T) {
 	recovered := pb.ServerAddress("recovered.example.com:9333.19333")
-	slow := &namingFollower{delay: 300 * time.Millisecond}
-	slow.name(recovered)
+	slow := gatedFollower(recovered)
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.SeedMasterNodes = []pb.ServerAddress{recovered, startFakeMasterServerForLeaderLookup(t, slow)}
-	vs.pulsePeriod = 2 * time.Second
-	vs.silentMasters = map[string]time.Time{recovered.ToHttpAddress(): time.Now().Add(100 * time.Millisecond)}
+	vs.pulsePeriod = 5 * time.Second
+	skipUntil := time.Now().Add(time.Second)
+	vs.silentMasters = map[string]time.Time{recovered.ToHttpAddress(): skipUntil}
 
-	if named := vs.askAboutSilentMaster(); !named.Equals(recovered) {
-		t.Fatalf("the lookup named %q, want %q, whose skip ran out while the answer was on its way", named, recovered)
+	named := make(chan pb.ServerAddress, 1)
+	go func() { named <- vs.askAboutSilentMaster() }()
+	releaseOnceSkipIsOver(t, slow, skipUntil)
+	if got := <-named; !got.Equals(recovered) {
+		t.Fatalf("the lookup named %q, want %q, whose skip ran out while the answer was on its way", got, recovered)
 	}
 }
 
@@ -976,19 +1012,24 @@ func TestHeartbeatAcceptsAnAnswerNamingAMasterWhoseSkipRanOutDuringTheLookup(t *
 // of them is passed over, not published.
 func TestHeartbeatPassesOverAMasterSkippedAgainDuringTheLookup(t *testing.T) {
 	down := downMaster(t)
-	slow := &namingFollower{delay: 300 * time.Millisecond}
-	slow.name(down)
+	slow := gatedFollower(down)
 	slowAddr := startFakeMasterServerForLeaderLookup(t, slow)
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.SeedMasterNodes = []pb.ServerAddress{slowAddr, down}
-	vs.pulsePeriod = 2 * time.Second
-	now := time.Now()
+	vs.pulsePeriod = 5 * time.Second
+	slowSkipUntil := time.Now().Add(time.Second)
 	vs.silentMasters = map[string]time.Time{
-		slowAddr.ToHttpAddress(): now.Add(100 * time.Millisecond),
-		down.ToHttpAddress():     now.Add(time.Hour),
+		slowAddr.ToHttpAddress(): slowSkipUntil,
+		down.ToHttpAddress():     time.Now().Add(time.Hour),
 	}
 
-	vs.heartbeatOnce(down, vs.grpcDialOption, 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		vs.heartbeatOnce(down, vs.grpcDialOption, 0)
+	}()
+	releaseOnceSkipIsOver(t, slow, slowSkipUntil)
+	<-done
 	if got := vs.getCurrentMaster(); got.Equals(down) {
 		t.Fatalf("currentMaster = %q, still skipped once the other master's skip ran out during the lookup", got)
 	}

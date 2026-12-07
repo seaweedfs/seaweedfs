@@ -3159,7 +3159,33 @@ mod tests {
     /// A follower that names whom `.0` holds, on the heartbeat stream and to
     /// configuration lookups alike. Mirrors Go's namingFollower.
     #[derive(Clone)]
-    struct NamingFollower(Arc<std::sync::Mutex<String>>, Duration);
+    struct NamingFollower(
+        Arc<std::sync::Mutex<String>>,
+        Duration,
+        Option<Arc<LookupGate>>,
+    );
+
+    /// Holds a configuration lookup until released, and tells when one comes.
+    #[derive(Default)]
+    struct LookupGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    /// Waits for the lookup to reach the gate, checks that the skip lasting
+    /// until `skip_until` is still on, and lets the lookup be answered once
+    /// it is over: the skip runs out during the lookup.
+    async fn release_once_skip_is_over(gate: &LookupGate, skip_until: tokio::time::Instant) {
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("test setup: the lookup did not reach the follower");
+        assert!(
+            tokio::time::Instant::now() < skip_until,
+            "test setup: the skip ran out before the lookup began"
+        );
+        tokio::time::sleep_until(skip_until).await;
+        gate.release.notify_one();
+    }
 
     impl tonic::server::NamedService for NamingFollower {
         const NAME: &'static str = "master_pb.Seaweed";
@@ -3179,12 +3205,14 @@ mod tests {
 
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let leader = self.0.lock().unwrap().clone();
-            let delay = self.1;
+            let (delay, gate) = (self.1, self.2.clone());
             Box::pin(async move {
                 match req.uri().path() {
                     "/master_pb.Seaweed/GetMasterConfiguration" => {
                         let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                        Ok(grpc.unary(NameInConfiguration(leader, delay), req).await)
+                        Ok(grpc
+                            .unary(NameInConfiguration(leader, delay, gate), req)
+                            .await)
                     }
                     "/master_pb.Seaweed/SendHeartbeat" => {
                         let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
@@ -3197,7 +3225,7 @@ mod tests {
     }
 
     /// Names the leader in a configuration lookup after a delay.
-    struct NameInConfiguration(String, Duration);
+    struct NameInConfiguration(String, Duration, Option<Arc<LookupGate>>);
 
     impl tonic::server::UnaryService<master_pb::GetMasterConfigurationRequest> for NameInConfiguration {
         type Response = master_pb::GetMasterConfigurationResponse;
@@ -3207,8 +3235,12 @@ mod tests {
             &mut self,
             _request: tonic::Request<master_pb::GetMasterConfigurationRequest>,
         ) -> Self::Future {
-            let (leader, delay) = (self.0.clone(), self.1);
+            let (leader, delay, gate) = (self.0.clone(), self.1, self.2.clone());
             Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
                 tokio::time::sleep(delay).await;
                 Ok(tonic::Response::new(
                     master_pb::GetMasterConfigurationResponse {
@@ -3263,15 +3295,30 @@ mod tests {
         leader: &str,
         delay: Duration,
     ) -> (String, Arc<std::sync::Mutex<String>>) {
+        let named = Arc::new(std::sync::Mutex::new(leader.to_string()));
+        let addr = serve_naming_follower(NamingFollower(named.clone(), delay, None)).await;
+        (addr, named)
+    }
+
+    /// Like `start_naming_follower`, but it holds each lookup at the gate it
+    /// returns.
+    async fn start_gated_naming_follower(leader: &str) -> (String, Arc<LookupGate>) {
+        let gate = Arc::new(LookupGate::default());
+        let named = Arc::new(std::sync::Mutex::new(leader.to_string()));
+        let addr =
+            serve_naming_follower(NamingFollower(named, Duration::ZERO, Some(gate.clone()))).await;
+        (addr, gate)
+    }
+
+    async fn serve_naming_follower(follower: NamingFollower) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let named = Arc::new(std::sync::Mutex::new(leader.to_string()));
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(NamingFollower(named.clone(), delay))
+                .add_service(follower)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-        (format!("127.0.0.1:{}.{}", port, port), named)
+        format!("127.0.0.1:{}.{}", port, port)
     }
 
     /// Runs one heartbeat stream against a master that goes silent, and
@@ -3852,16 +3899,20 @@ mod tests {
     #[tokio::test]
     async fn test_heartbeat_accepts_a_master_whose_skip_ran_out_during_the_lookup() {
         let recovered = "recovered.example.com:9333.19333".to_string();
-        let (slow, _) = start_naming_follower_after(&recovered, Duration::from_millis(300)).await;
+        let (slow, gate) = start_gated_naming_follower(&recovered).await;
         let mut config = test_config();
         config.master_addresses = vec![recovered.clone(), slow];
         let temp_dir = tempfile::tempdir().unwrap();
         let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
-        let mut silent_master = SilentMasterSkip::new(Duration::from_millis(100));
+        let mut silent_master = SilentMasterSkip::new(Duration::from_secs(1));
         silent_master.left(&recovered);
+        let skip_until = silent_master.left[to_http_address(&recovered).as_ref()];
 
-        let named =
-            ask_about_silent_master(&config, &state, &silent_master, Duration::from_secs(2)).await;
+        let lookup = tokio::spawn(async move {
+            ask_about_silent_master(&config, &state, &silent_master, Duration::from_secs(5)).await
+        });
+        release_once_skip_is_over(&gate, skip_until).await;
+        let named = lookup.await.unwrap();
         assert_eq!(named.as_deref(), Some(recovered.as_str()));
     }
 
@@ -3876,38 +3927,44 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             format!("127.0.0.1:{}.{}", port, port)
         };
-        let (slow, _) = start_naming_follower_after(&down, Duration::from_millis(300)).await;
+        let (slow, gate) = start_gated_naming_follower(&down).await;
         let mut config = test_config();
         config.master_addresses = vec![slow.clone(), down.clone()];
         let temp_dir = tempfile::tempdir().unwrap();
         let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
-        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
-        let mut leader_lost_at = None;
-        let mut duplicate_retry_count = 0;
+        let watched = state.clone();
         let mut silent_master = SilentMasterSkip::new(Duration::from_secs(3600));
         let now = tokio::time::Instant::now();
-        silent_master.left.insert(
-            to_http_address(&slow).into_owned(),
-            now + Duration::from_millis(100),
-        );
+        let slow_skip_until = now + Duration::from_secs(1);
+        silent_master
+            .left
+            .insert(to_http_address(&slow).into_owned(), slow_skip_until);
         silent_master.left.insert(
             to_http_address(&down).into_owned(),
             now + Duration::from_secs(3600),
         );
 
-        heartbeat_once(
-            &config,
-            &state,
-            &down,
-            Duration::from_secs(2),
-            &mut shutdown_rx,
-            &mut leader_lost_at,
-            &mut duplicate_retry_count,
-            &mut silent_master,
-        )
-        .await;
+        let target = down.clone();
+        let run = tokio::spawn(async move {
+            let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+            let mut leader_lost_at = None;
+            let mut duplicate_retry_count = 0;
+            heartbeat_once(
+                &config,
+                &state,
+                &target,
+                Duration::from_secs(5),
+                &mut shutdown_rx,
+                &mut leader_lost_at,
+                &mut duplicate_retry_count,
+                &mut silent_master,
+            )
+            .await
+        });
+        release_once_skip_is_over(&gate, slow_skip_until).await;
+        run.await.unwrap();
         assert_ne!(
-            state.current_master().await,
+            watched.current_master().await,
             down,
             "a master still skipped once the other master's skip ran out during the lookup was published"
         );
