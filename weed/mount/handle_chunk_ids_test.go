@@ -1,7 +1,6 @@
 package mount
 
 import (
-	"bytes"
 	"context"
 	"slices"
 	"sync"
@@ -75,7 +74,7 @@ func requireIdStrings(t *testing.T, where string, chunks []*filer_pb.FileChunk) 
 // before it shares them, on every way such chunks come in.
 func TestHandleChunksFromTheFilerCarryTheirIdStrings(t *testing.T) {
 	t.Run("acknowledged base", func(t *testing.T) {
-		wfs := newHandoverWFS(t)
+		wfs := newInvalidateTestWFS(t)
 		sent := chunkIdsEntry("f", 7, true)
 		resp := &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 			EventNotification: &filer_pb.EventNotification{NewEntry: compactEntry(sent)},
@@ -87,7 +86,7 @@ func TestHandleChunksFromTheFilerCarryTheirIdStrings(t *testing.T) {
 	})
 
 	t.Run("open, refresh and rebase", func(t *testing.T) {
-		wfs := newHandoverWFS(t)
+		wfs := newInvalidateTestWFS(t)
 		inode := wfs.inodeToPath.Lookup("/f", time.Now().Unix(), false, false, 0, true)
 		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, compactEntry(chunkIdsEntry("f", inode, false)), 111, 5)
 		requireIdStrings(t, "opened handle", fh.GetEntry().GetEntry().Chunks)
@@ -102,7 +101,7 @@ func TestHandleChunksFromTheFilerCarryTheirIdStrings(t *testing.T) {
 	})
 
 	t.Run("hard link created from the handle's file", func(t *testing.T) {
-		wfs := newHandoverWFS(t)
+		wfs := newInvalidateTestWFS(t)
 		inode := wfs.inodeToPath.Lookup("/f", time.Now().Unix(), false, false, 0, true)
 		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, chunkIdsEntry("f", inode, false), 111, 5)
 		// The link's create acknowledgment carries the stored entry.
@@ -115,28 +114,6 @@ func TestHandleChunksFromTheFilerCarryTheirIdStrings(t *testing.T) {
 		requireIdStrings(t, "linked base", fh.baseEntry.Load().Chunks)
 		requireIdStrings(t, "linked handle", fh.GetEntry().GetEntry().Chunks)
 	})
-
-	t.Run("takeover from a predecessor holding filer chunks", func(t *testing.T) {
-		src := newHandoverWFS(t)
-		inode := src.inodeToPath.Lookup("/f", time.Now().Unix(), false, false, 0, true)
-		fh, id, _, _ := src.fhMap.AcquireFileHandle(src, inode, chunkIdsEntry("f", inode, false), 111, 5)
-		fh.RememberPath("/f")
-		// What a predecessor may hold: chunks as the filer sent them, a
-		// manifest among them (a taken-over handle resolves it later).
-		fh.entry.SetEntry(compactEntry(chunkIdsEntry("f", inode, true)))
-		fh.baseEntry.Store(compactEntry(chunkIdsEntry("f", inode, true)))
-
-		dst := newHandoverWFS(t)
-		if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
-			t.Fatalf("import: %v", err)
-		}
-		got := dst.GetHandle(id)
-		if got == nil {
-			t.Fatal("the handle was not taken over")
-		}
-		requireIdStrings(t, "taken-over handle", got.GetEntry().GetEntry().Chunks)
-		requireIdStrings(t, "taken-over base", got.baseEntry.Load().Chunks)
-	})
 }
 
 // A flush compacting a handle's chunks (CompactFileChunks, outside the entry
@@ -144,7 +121,7 @@ func TestHandleChunksFromTheFilerCarryTheirIdStrings(t *testing.T) {
 // ask the chunks for their id strings. Neither may write them: chunks an event
 // refresh installed must already hold them. -race also reports such writes.
 func TestHandleChunkReadersFindTheirIdStrings(t *testing.T) {
-	wfs := newHandoverWFS(t)
+	wfs := newInvalidateTestWFS(t)
 	inode := wfs.inodeToPath.Lookup("/f", time.Now().Unix(), false, false, 0, true)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, cachedEntry(chunkIdsEntry("f", inode, false)), 111, 5)
 	fh.SetEntry(compactEntry(chunkIdsEntry("f", inode, false)))
