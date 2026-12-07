@@ -3,6 +3,7 @@ package wdclient
 import (
 	"slices"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,6 +92,39 @@ func (m *lateJoinMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedSer
 	}
 	<-stream.Context().Done()
 	return nil
+}
+
+// droppingMaster leads: it tells a client that connects about one volume
+// server and pulses, and once release is closed ends the stream as a master
+// does for a client it dropped an update to. It holds later streams silent.
+type droppingMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	release chan struct{}
+	streams atomic.Int32
+}
+
+func (m *droppingMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if m.streams.Add(1) > 1 {
+		<-stream.Context().Done()
+		return nil
+	}
+	for _, resp := range []*master_pb.KeepConnectedResponse{
+		{VolumeLocation: &master_pb.VolumeLocation{Url: "10.0.0.1:8080", PublicUrl: "10.0.0.1:8080", NewVids: []uint32{1}}},
+		{},
+	} {
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-m.release:
+	case <-stream.Context().Done():
+		return nil
+	}
+	return status.Error(codes.ResourceExhausted, "missed volume location updates; reconnect for a full snapshot")
 }
 
 func waitForView(t *testing.T, mc *MasterClient, within time.Duration) VolumeServerView {
@@ -212,6 +246,23 @@ func TestMasterClientVolumeServerViewKeepsARemovalFromAMessageSlowToApply(t *tes
 	mc.heardWholeView("localhost:9333", arrived)
 	if got := mc.VolumeServerView().Servers; !slices.ContainsFunc(got, pb.ServerAddress("10.0.0.2:8080").Equals) {
 		t.Fatalf("view names %v, want the server whose removal the slow message brought", got)
+	}
+}
+
+// A master that ends the stream because it dropped an update to the client
+// leaves the client's view short of that update: the view stops counting at
+// once, before any new stream starts it over.
+func TestMasterClientVolumeServerViewIsForgottenWhenTheMasterDroppedAnUpdate(t *testing.T) {
+	leader := &droppingMaster{release: make(chan struct{})}
+	mc := newTestMasterClient(startFakeMasterServer(t, leader))
+	keepConnected(t, mc)
+	waitForView(t, mc, 5*time.Second)
+
+	close(leader.release)
+	for deadline := time.Now().Add(5 * time.Second); mc.VolumeServerView().From != ""; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the view still counts after the master dropped an update to the client")
+		}
 	}
 }
 

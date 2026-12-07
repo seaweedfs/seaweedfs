@@ -119,7 +119,7 @@ func TestKeepConnectedEndsTheStreamOfAClientThatMissedAnUpdate(t *testing.T) {
 	close(stream.release)
 	select {
 	case err := <-done:
-		require.Equal(t, codes.Unavailable, status.Code(err), "KeepConnected ended with %v", err)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err), "KeepConnected ended with %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the stream of a client that missed an update went on")
 	}

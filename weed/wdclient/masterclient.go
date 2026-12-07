@@ -288,6 +288,14 @@ func (mc *MasterClient) heardWholeView(master pb.ServerAddress, heardAt time.Tim
 	mc.view.heardAt = heardAt
 }
 
+// forgetView drops the whole view, which then counts only once a leader's
+// first pulse starts it over.
+func (mc *MasterClient) forgetView() {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	mc.view = volumeServerView{}
+}
+
 // noteRemoval notes that the leader of the whole view told of volumes leaving
 // server.
 func (mc *MasterClient) noteRemoval(server pb.ServerAddress) {
@@ -646,6 +654,13 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 				}
 			case isCanceledErr(err) || ctx.Err() != nil:
 				glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
+			case status.Code(err) == codes.ResourceExhausted:
+				// The master dropped an update to this client, so the vid
+				// map misses it: the view no longer counts, not even until
+				// the next stream starts it over.
+				glog.V(0).Infof("%s.%s masterClient missed updates from %s, reconnecting: %v", mc.FilerGroup, mc.clientType, master, err)
+				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
+				mc.forgetView()
 			default:
 				glog.V(0).Infof("%s.%s masterClient failed to receive from %s: %v", mc.FilerGroup, mc.clientType, master, err)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()

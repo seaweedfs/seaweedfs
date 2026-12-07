@@ -782,8 +782,8 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	// A dropped update leaves the client's vid map short of it, while the
 	// pulses that follow still read as a whole view, which a follower's
 	// master client uses to end the warm-up should this leader stop: end the
-	// stream instead, so that the client reconnects and starts over from a
-	// full snapshot.
+	// stream instead, with ResourceExhausted, on which the client forgets its
+	// view and reconnects to start over from a full snapshot.
 	dropped := ms.clientDropped(messageChan)
 	ticker := time.NewTicker(masterPulsePeriod)
 	defer ticker.Stop()
@@ -791,7 +791,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		select {
 		case <-dropped:
 			glog.V(0).Infof("=> client %v missed volume location updates, ending its stream", clientName)
-			return status.Error(codes.Unavailable, "missed volume location updates; reconnect for a full snapshot")
+			return status.Error(codes.ResourceExhausted, "missed volume location updates; reconnect for a full snapshot")
 		case message, ok := <-messageChan:
 			if !ok {
 				// a closed channel receives nil forever; without this check the
