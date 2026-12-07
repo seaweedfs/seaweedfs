@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -509,5 +510,22 @@ func TestUnservedLayoutWarningBoundedAndExpiring(t *testing.T) {
 	flood.Do("opt-flood", fmt.Errorf("e"))
 	if len(flood.last) != 1 {
 		t.Fatalf("expected full reset at cap, got %d entries", len(flood.last))
+	}
+}
+
+// An assign naming a data center the topology does not have is refused at
+// once, before it queues a volume growth that could never place a volume
+// there.
+func TestAssignRefusesADataCenterThatDoesNotExist(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "node1", map[string]uint32{"": 10})
+
+	_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, DataCenter: "dc9"})
+	if err == nil || !strings.Contains(err.Error(), "data center dc9 not found in topology") {
+		t.Fatalf("assign to a data center that does not exist = %v, want it not found", err)
+	}
+	if n := len(ms.volumeGrowthRequestChan); n != 0 {
+		t.Fatalf("assign to a data center that does not exist queued %d volume growths", n)
 	}
 }
