@@ -196,10 +196,27 @@ class ContractCells(unittest.TestCase):
         self.assertNotEqual(rc, 0, out)
         self.assertIn('no contract cell', out)
 
-    def test_no_suite_event_is_nothing_to_qualify(self):
+    def test_no_suite_event_is_no_evidence(self):
         rc, out, _ = run(events(ev('run', 'TestOther'), ev('pass', 'TestOther')))
-        self.assertEqual(rc, 0, out)
-        self.assertIn('did not run', out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('NO EVIDENCE', out)
+
+    def test_an_empty_event_file_is_no_evidence(self):
+        # the recorder could not append: nothing since the run began
+        rc, out, _ = run('')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('NO EVIDENCE', out)
+
+    def test_text_output_alone_is_no_evidence(self):
+        rc, out, _ = run('=== RUN   %s\n' % SUITE)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('NO EVIDENCE', out)
+
+    def test_events_only_before_the_run_are_no_evidence(self):
+        earlier = every_cell_passing()
+        rc, out, _ = run('', prefix=earlier, since=len(earlier.encode('utf-8')))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('NO EVIDENCE', out)
 
     def test_the_summary_names_the_unknown_cell(self):
         rc, out, body = run(SKIPPED_E9, summary=True)
