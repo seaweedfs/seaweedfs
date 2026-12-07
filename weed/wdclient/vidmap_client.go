@@ -416,6 +416,14 @@ func (vc *vidMapClient) resetVidMap() {
 	vc.vidMap.reset()
 }
 
+func (vc *vidMapClient) serversLearnedIn(generation uint64) ([]pb.ServerAddress, uint64) {
+	return vc.vidMap.serversLearnedIn(generation)
+}
+
+func (vc *vidMapClient) currentGeneration() uint64 {
+	return vc.vidMap.currentGeneration()
+}
+
 // clearVidMap drops every location, for a cache whose feed restarted without
 // replaying the removals it missed.
 func (vc *vidMapClient) clearVidMap() {

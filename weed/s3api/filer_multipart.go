@@ -720,6 +720,16 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		if objectChecksum := lookupHeaderOrQuery(r, query, checksumHeaderName); objectChecksum != "" && !matchesObjectChecksum(objectChecksum, checksumValue) {
 			return nil, nil, s3err.ErrBadDigest
 		}
+	} else if value, err := computeFullObjectChecksum(s3_constants.AmzChecksumCRC64NVME, partEntries, completedPartNumbers); err == nil {
+		// Parts uploaded without a checksum each got a CRC64NVME (putToFiler);
+		// as on S3, the object gets their combination as a FULL_OBJECT checksum.
+		// Without one on every part, such as a copied part, it gets none.
+		if objectChecksum := lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumCRC64NVME); objectChecksum != "" && objectChecksum != value {
+			return nil, nil, s3err.ErrBadDigest
+		}
+		checksumHeaderName = s3_constants.AmzChecksumCRC64NVME
+		checksumType = s3_constants.ChecksumTypeFullObject
+		checksumValue = value
 	}
 
 	// Fold after the boundaries captured byte offsets; finalParts is flat

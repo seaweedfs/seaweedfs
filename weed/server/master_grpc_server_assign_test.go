@@ -421,6 +421,9 @@ func TestAssignFailsFastWhenDiskTypeUnserved(t *testing.T) {
 		{"growth disabled", func(t *testing.T, ms *MasterServer, req *master_pb.AssignRequest) {
 			ms.option.VolumeGrowthDisabled = true
 		}},
+		{"data center constraint", func(t *testing.T, ms *MasterServer, req *master_pb.AssignRequest) {
+			req.DataCenter = "dc1"
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -444,6 +447,7 @@ func TestAssignFailsFastWhenDiskTypeUnserved(t *testing.T) {
 			}
 			assert.Contains(t, err.Error(), topology.NoWritableVolumes)
 			assert.Contains(t, err.Error(), `no volume server carries the default (unlabeled) disk layout`)
+			assert.Contains(t, err.Error(), `filer -disk, fs.configure -disk`)
 			assert.Less(t, elapsed, 2*time.Second)
 		})
 	}
@@ -470,6 +474,7 @@ func TestAssignFailsFastNamesExplicitHdd(t *testing.T) {
 	assert.Contains(t, err.Error(), topology.NoWritableVolumes)
 	assert.Contains(t, err.Error(), `no volume server carries the "hdd" disk layout`)
 	assert.NotContains(t, err.Error(), "default (unlabeled)")
+	assert.NotContains(t, err.Error(), "fs.configure")
 	assert.Less(t, elapsed, 2*time.Second)
 }
 

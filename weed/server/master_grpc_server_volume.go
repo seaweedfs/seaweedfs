@@ -290,9 +290,11 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 	// reported yet, so no part of the answer can be treated as authoritative.
 	// Callers retry Unavailable; a partial answer would let them take a
 	// missing volume as gone.
-	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.IsWarmingUp() {
+	// The whole window, even if the warm-up ended early: it did not wait for
+	// servers the previous leader had not told about.
+	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.InWarmupWindow() {
 		glog.V(0).Infof("lookup volume warming up: topology is still loading (%d of %d not found)", notFoundCount, len(req.VolumeOrFileIds))
-		return nil, warmingUpError(ms.Topo.RemainingWarmupDuration())
+		return nil, warmingUpError(ms.Topo.RemainingWarmupWindow())
 	}
 
 	return resp, nil
