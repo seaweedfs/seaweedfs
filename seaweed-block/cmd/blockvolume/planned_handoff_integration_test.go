@@ -806,6 +806,12 @@ type nvmeInitiator struct {
 	r         *nvme.Reader
 	w         *nvme.Writer
 	cid       uint16
+	// ioBound, when set below nvmeIODeadline, bounds each I/O command
+	// instead of it.
+	ioBound time.Duration
+	// ioDeadline, when set, is an absolute end no I/O command's deadline
+	// passes.
+	ioDeadline time.Time
 }
 
 func dialNVMe(t *testing.T, addr, subNQN string) *nvmeInitiator {
@@ -868,7 +874,15 @@ func nvmeResponse(t *testing.T, r *nvme.Reader) nvme.CapsuleResponse {
 }
 
 func (c *nvmeInitiator) ioCmd(op uint8, lba uint64, blocks int) nvme.CapsuleCommand {
-	_ = c.io.SetDeadline(time.Now().Add(nvmeIODeadline))
+	d := nvmeIODeadline
+	if c.ioBound > 0 && c.ioBound < d {
+		d = c.ioBound
+	}
+	end := time.Now().Add(d)
+	if !c.ioDeadline.IsZero() && c.ioDeadline.Before(end) {
+		end = c.ioDeadline
+	}
+	_ = c.io.SetDeadline(end)
 	c.cid++
 	cmd := nvme.CapsuleCommand{OpCode: op, CID: c.cid, NSID: 1}
 	if blocks > 0 {
