@@ -172,7 +172,8 @@ func TestCopyObjectToItselfRotatingTheCustomerKey(t *testing.T) {
 				stored := storedObject(filer, "source")
 
 				if copySourceKey == wrongKey {
-					require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+					require.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+					require.Contains(t, rr.Body.String(), "<Code>AccessDenied</Code>")
 					require.Equal(t, oldKey.KeyMD5, string(stored.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]))
 					require.Equal(t, source.GetChunks(), stored.GetChunks())
 					return
