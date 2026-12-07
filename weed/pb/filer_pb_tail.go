@@ -71,13 +71,15 @@ type MetadataFollowOption struct {
 	// unrelated source-stream reconnect (or a restart) to be replayed.
 	Resubscribe <-chan struct{}
 	// decodeOnFiler makes subscriptions ask the filer to decode the persisted
-	// log itself instead of sending its chunks, until one gets past the
-	// position where the direct read failed. A direct read sets it when a log
-	// file's volume lookup got no answer: looked up through a filer, a volume
-	// the master no longer knows gets that same answer, so the client cannot
-	// tell a log file that is gone from one it could not reach. The filer asks
-	// the master itself and skips only the first.
-	decodeOnFiler bool
+	// log itself instead of sending its chunks, until the resume position gets
+	// past decodeOnFilerUntilNs, the end of the log files the direct read
+	// failed on. A direct read sets it when a log file's volume lookup got no
+	// answer: looked up through a filer, a volume the master no longer knows
+	// gets that same answer, so the client cannot tell a log file that is gone
+	// from one it could not reach. The filer asks the master itself and skips
+	// only the first.
+	decodeOnFiler        bool
+	decodeOnFilerUntilNs int64
 }
 
 // ErrResubscribe ends a metadata follow when the consumer asked for the
@@ -139,14 +141,10 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 		} else {
 			subscribeCtx = security.WithMetadataSubscriptionCredentials(subscribeCtx, option.FilerJwtProvider)
 		}
-		directRead := option.LogFileReaderFn != nil && !option.decodeOnFiler
-		if option.decodeOnFiler {
-			defer func(from int64) {
-				if option.StartTsNs > from {
-					option.decodeOnFiler = false
-				}
-			}(option.StartTsNs)
+		if option.decodeOnFiler && sinceNs > option.decodeOnFilerUntilNs {
+			option.decodeOnFiler, option.decodeOnFilerUntilNs = false, 0
 		}
+		directRead := option.LogFileReaderFn != nil && !option.decodeOnFiler
 		stream, err := client.SubscribeMetadata(subscribeCtx, &filer_pb.SubscribeMetadataRequest{
 			ClientName:                   option.ClientName,
 			PathPrefix:                   option.PathPrefix,
@@ -313,6 +311,10 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			if readErr != nil {
 				if errors.Is(readErr, ErrLookupUnanswered) {
 					option.decodeOnFiler = true
+					// Each log file holds the minute that starts at its FileTsNs.
+					for _, ref := range pendingRefs {
+						option.decodeOnFilerUntilNs = max(option.decodeOnFilerUntilNs, ref.FileTsNs+int64(time.Minute))
+					}
 				}
 				return fmt.Errorf("%w: %w", ErrLogFileRead, readErr)
 			}
