@@ -1056,18 +1056,9 @@ func (c *commandFsMergeVolumes) uploadManifestChunk(
 
 	uploadUrl := fmt.Sprintf("http://%s/%s", commandEnv.AdjustedUrl(assignResp.Location), assignResp.FileId)
 
-	jwt := security.EncodedJwt(assignResp.Auth)
-	if jwt == "" {
-		v := util.GetViper()
-		if signingKey := v.GetString("jwt.signing.key"); signingKey != "" {
-			expiresAfterSec := v.GetInt("jwt.signing.expires_after_seconds")
-			jwt = security.GenJwtForVolumeServer(security.SigningKey(signingKey), expiresAfterSec, assignResp.FileId)
-		}
-	}
-
 	uploadResult, err := uploader.UploadData(ctx, data, &operation.UploadOption{
 		UploadUrl: uploadUrl,
-		Jwt:       jwt,
+		Jwt:       volumeWriteJwt(assignResp.Auth, assignResp.FileId),
 	})
 	if err == nil && uploadResult.Error != "" {
 		err = fmt.Errorf("upload: %s", uploadResult.Error)

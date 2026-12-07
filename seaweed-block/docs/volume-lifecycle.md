@@ -391,9 +391,20 @@ least 50 seconds (30 s plus the skew) after that restart, whichever is later. Th
 barrier applies to a lease that expired against blockmaster's stored horizon (this
 case) and to a forced move to another holder. A holder whose own grant ran out while
 the stored horizon is still ahead, and a live holder renewing at the same epoch, are
-granted at once, also right after a blockmaster restart (as long as they renew within
-the lease TTL of that restart). The
-refusal says when: `workspace lease: renewal failed after ...: workspace forced move
+granted at once, also right after a blockmaster restart. A holder keeps serving
+through a blockmaster outage only while its own validity lasts: at most 20 seconds
+with the defaults (TTL 30 s minus half the clock-skew bound). It renews once a third
+of its remaining validity has passed, so it usually has 13 to 20 seconds left when
+blockmaster stops, less if a renewal was in flight and never answered. If blockmaster
+is down longer, holders stop I/O and exit with status 75; after about 20 s all of them
+have. Their unit restarts them. A restarted holder whose renewal reaches blockmaster
+within 30 s (the lease TTL) of blockmaster's restart is granted again at once on the
+same holder; on a cluster still at format level 0, only while the stored horizon is
+also still ahead. Otherwise it waits for the barrier above. The guest sees an I/O
+pause from the moment its holder stops I/O until the restarted holder serves again;
+its initiator must keep retrying for that long (for NVMe/TCP, `ctrl_loss_tmo`). The
+barrier's refusal says when: `workspace lease: renewal failed after ...: workspace
+forced move
 lease expiry plus clock-skew margin has not elapsed (re-grant refused until <time>, in
 <duration>)`. The process sleeps until just after that time (then polls every 200 ms
 for 5 s), does not serve meanwhile, and `/status` shows `MasterWait` with reason

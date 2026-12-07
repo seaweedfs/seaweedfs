@@ -115,6 +115,90 @@ systemd and root access.
      without it. Set up the certificates and roles first, as
      [appendix B](#appendix-b-two-hosts-and-a-planned-move) shows; changing the address alone does not work. The holders then also reach SeaweedFS (its master, filer and volume servers) over the network.
 
+### Durability depends on SeaweedFS keeping acknowledged writes
+
+Checkpoints, snapshots, restores, planned and forced moves, and every read of data that a restored or moved volume has
+not yet fetched to its new host are only as durable as SeaweedFS keeps acknowledged writes across a power loss of its
+own hosts. sw-block does not ask SeaweedFS to sync anything to disk. Whether a write is synced is set by the filer's
+storage rule for the chunk path, and that rule covers both the chunk uploads and the volume's metadata records (HEAD,
+roots, segments, lists), which are stored under the same path. A crash of a SeaweedFS process loses nothing that was
+acknowledged; a power loss or kernel crash of a volume server or filer host can lose recent chunks or roll a volume's
+HEAD back.
+
+Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`) in `weed shell`:
+- Copies on hosts that do not lose power together:
+  `fs.configure -locationPrefix=/swblock/chunks -replication=010 -apply` (one more copy on another rack). Choose a
+  replication your cluster can place: when it cannot, chunk uploads wait for a volume and every cut fails with
+  `cut_stalled`. The rule applies to chunks uploaded after it is set: chunks already written keep the copies they were
+  written with, so set it before the first volume is created. When `blockvolume` or `blockmaster` is run directly with
+  a non-empty `--chunk-replication`, that value takes precedence over the rule.
+- A sync on every write under the chunk path: `fs.configure -locationPrefix=/swblock/chunks -fsync -apply`. Volume
+  servers then sync each chunk upload, and on SeaweedFS 4.49 and later the filer syncs each metadata record before it
+  answers when its store is one of the leveldb stores (the default store is one). This lowers write throughput. With
+  another filer store, check that it persists each write before it answers.
+- Required: a collection of its own for the chunks. Use
+  `fs.configure -locationPrefix=/swblock/chunks -collection=swblock -apply`. `sw-block volume start` has no flag for
+  it. `blockvolume` and `blockmaster`, when run directly, accept `--chunk-collection`, which takes precedence over the
+  rule. On SeaweedFS 4.52 to 4.56, a master restart or failover can hand out a file id a second time. When another
+  client's upload with that id fails, its cleanup deletes the stored data without checking it and can remove a
+  sw-block chunk. A collection that only sw-block writes to keeps other clients off its volumes. Set it before the
+  first volume is created: chunks already written stay in the collection they were written to. `sw-block mini` sets no
+  collection, so its chunks go to the filer's default collection. It needs no change: the SeaweedFS it starts listens
+  on 127.0.0.1 only, and no other client writes to it unless you point one there.
+- Required: write every `-locationPrefix` for sw-block without a trailing slash, as `/swblock/chunks`. sw-block asks
+  for chunk space under the path `/swblock/chunks` itself, so a rule written as `/swblock/chunks/` covers the volume's
+  records but not its chunk uploads. That holds for the collection, replication and fsync rules alike.
+
+Evidence level: measured for the filer, on SeaweedFS 4.56 with the default filer store. A power loss of the filer host
+right after a HEAD update rolled the volume's HEAD back in 10 of 10 cuts without the fsync rule, and lost the
+snapshots confirmed in that span. With the rule, HEAD held in 10 of 10. The chunk-upload part is from the code.
+
+### SeaweedFS signing keys
+
+sw-block signs its chunk uploads when SeaweedFS has a write signing key (`jwt.signing.key`, the `key` of
+`[jwt.signing]` in `security.toml`): each upload carries the token the filer returns with its assignment. Its direct
+chunk deletes are not signed. sw-block deletes a chunk directly in one case only, an upload whose content turns out to
+be stored already; with a write key the volume server refuses that delete, and the duplicate copy stays on it,
+unreferenced, using space. Chunks that cleaning frees are deleted through the filer and are not affected.
+
+sw-block does not support a read signing key: leave `jwt.signing.read.key` (the `key` of `[jwt.signing.read]`)
+unset. With a read key set, volume servers refuse sw-block's chunk reads, so snapshots, restores, moves and `verify`
+fail; sw-block does not detect this at startup.
+
+### Erasure coding
+
+sw-block has not been tested with SeaweedFS erasure coding. Keep erasure coding off for the collection that holds
+sw-block's chunks (the collection the chunks are written to: the one your collection rule sets, `swblock` in the
+example above, or the `--chunk-collection` value of a directly run `blockvolume` or `blockmaster` that sets one). A
+SeaweedFS admin server with a maintenance worker erasure-codes full volumes that have had no writes for an hour by
+default, on clusters with at least four volume servers. Turn it off in the admin server (job type `erasure_coding`),
+or through its API on the admin port (12535 by default) with this script. Save it as `ec-off.sh` and run
+`sh ec-off.sh` (it needs `curl` and `jq`): it prints `erasure coding is off`, or stops at the first failed step with a
+non-zero exit status.
+
+    set -eu
+    A=http://ADMIN-HOST:12535/api/plugin/job-types/erasure_coding/config
+    curl -fsS "$A" -o ec.json
+    jq -e '.admin_runtime | type == "object"' ec.json >/dev/null
+    jq '.admin_runtime.enabled = false' ec.json > ec-off.json
+    curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @ec-off.json "$A" -o /dev/null
+    curl -fsS "$A" -o ec-after.json
+    jq -e '.admin_runtime.enabled == false' ec-after.json >/dev/null
+    echo "erasure coding is off"
+
+or set the job type's `collection_filter` to the collections that may be erasure coded. Turning erasure coding off
+stops new erasure-coding jobs. It does not stop a job that is already running, and it does not turn erasure-coded
+volumes back into normal volumes, so turn it off before sw-block writes its first chunk. `sw-block mini` runs one
+volume server, where SeaweedFS does not erasure code.
+
+Check the master as well. When `master.toml` sets `scripts` under `[master.maintenance]`, the master runs them while
+no admin server is connected. The list that `weed scaffold -config=master` writes includes
+`ec.encode -fullPercent=95 -quietFor=1h`, which erasure-codes the collection with no name. Remove that line, or give
+it a `-collection` that does not match sw-block's chunk collection, then restart the master: it reads the scripts only
+at startup. An admin server copies the master's scripts into the saved settings of its `admin_script` job type once,
+when it first creates them, and runs them from there. So also remove the same line from the `admin_script` job type's
+script in the admin server, or turn that job type off.
+
 ## 1. Install the binaries and units
 
 **Plan blockmaster's state storage before starting it.** Keep the holders' local data off blockmaster's state
@@ -943,6 +1027,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `wal_corrupt` | The local WAL failed an integrity check. | Do not delete the store. Collect logs and status, and report it. |
 | `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
+| `head_fenced` (exit 78) | The volume's HEAD is no longer the one this process published: another process took the volume over, or the filer lost acknowledged HEAD updates (for example, its host lost power without the fsync rule). | Check that no other process serves the volume, then restart it. After a filer loss, the restart publishes its local data again if HEAD still names this process's claim. Snapshots confirmed after the filer's last durable point may be gone, and later generation numbers repeat earlier ones, so take a new snapshot and do not compare by generation across the restart. If the restart is refused with "local root is from an earlier claim", the directory may still hold acknowledged writes that the volume lacks, for example after a forced move, or after the filer host lost power or crashed and rolled back past this host's claim. The refusal's own advice to clear the directory assumes a clean stop. Whenever sw-block says to clear a local root, and whatever the cause, keep the directory, moved aside under a new name, and report it. Delete it only after you have confirmed that it holds no acknowledged writes that the volume lacks; verifying the volume alone does not show that. |
 
 `sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#full-exit-code-inventory).
 
