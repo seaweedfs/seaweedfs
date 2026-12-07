@@ -279,6 +279,11 @@ func (c *TopologyController) processSupportedVolumeLocked(
 	// A snapshot carrying a superseded slot fact is stale (#128): it
 	// records nothing and decides nothing, below.
 	staleFacts := c.supersededFactsLocked(vol)
+	// behind: the intake carries a superseded fact that defers (it is not
+	// stale). It may decide, but it never clears or replaces a desired
+	// action backed by promotion evidence (a gated decision, such as a
+	// fenced replace) that a newer intake recorded.
+	behind := c.anySupersededFactLocked(vol)
 	if !staleFacts {
 		c.observeIncarnationsLocked(vol, serverIndex)
 	}
@@ -322,6 +327,10 @@ func (c *TopologyController) processSupportedVolumeLocked(
 	}
 
 	ask, reason, emit := c.decideVolume(vol, serverIndex, currentLine, hasLine, currentLoad, projectedLoad)
+	if prev, ok := c.desired[vol.VolumeID]; ok && behind && prev.Ask.Evidence.Kind != 0 && (!emit || !sameAsk(prev.Ask, ask)) {
+		c.outcome[vol.VolumeID] = fmt.Sprintf("no ask: superseded slot facts, desired kept: %s %s (%s)", prev.Ask.Intent, prev.Ask.ReplicaID, prev.Reason)
+		return
+	}
 	if !emit {
 		c.clearDesiredLocked(vol.VolumeID)
 		c.outcome[vol.VolumeID] = "no ask: " + reason
