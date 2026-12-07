@@ -311,7 +311,7 @@ target is serving: resolve its layout id below, then configure and start
 blockvolume as described above. Host registration is a prerequisite; this
 command does not register a host. Use the same TLS environment as `ops chunk`.
 Invalid arguments exit 2, a definite refusal exits 78, and an unknown outcome
-or a store not yet ready exits 75. Earlier steps may already be recorded;
+or a store not yet ready exits 75 when the answer is retryable. A typed non-retryable `outcome_unknown` exits 3. Earlier steps may already be recorded;
 retry with the identical name, size, protocol, host, replica and endpoints.
 If that retry reports `volume already assigned; use move` (exit 78), the
 master has already assigned the volume: inspect `ops workspace show` and
@@ -500,6 +500,9 @@ sw-block mini --dir ./swb-mini          # blockmaster and blockvolume next to sw
   - If you connected v1, unmount it and run `sudo nvme disconnect -n <nqn>` **before** stopping mini. Otherwise a mounted filesystem sits on a stopped target while the kernel retries for 3 minutes. mini prints this with the connect command and again when it stops.
   - The data stays in `--dir`; `sw-block mini --dir <dir> --reuse` (printed at stop, quoted for the shell) starts it again, with that run's size, ports, mode and NQN (recorded in `<dir>/mini.json`; a flag that differs is refused).
 - **It is a trial setup:** one host, loopback, no authentication.
+- **No root:** blockvolume's volume lock is in `<dir>/locks` (`--volume-lock-dir-test-only`, a hidden override that blockvolume refuses under systemd), so mini starts as any user without the tmpfiles.d entry. Every command it prints names sw-block and weed by their absolute paths.
+- **Snapshots:** mini runs `v1` with `--chunk-snapshot-schedule off` and prints the command that takes one; the units' daily schedule is not part of a trial.
+- **A failed start** stops what it started and prints the `--reuse` command that starts again on the same `--dir` (or remove the directory and start fresh).
 - **Refusals:** it refuses a `--dir` that already exists, unless you pass `--reuse` to start again on it, and refuses a port that is already in use. `--port-shift N` moves every port by N, for a host where a default port is taken.
 - **Size:** `--size` sets v1's size (default `256MiB`). Volumes above the release maximum are refused by blockmaster as usual.
 
@@ -767,8 +770,7 @@ Perform a clean hand-over in this order:
    new epoch and the normal workspace-lease options. The move command only
    transfers authority; it does not start the target or reconnect clients.
 
-Workspace commands exit 0 on success, 1 on a definite server refusal, 2 on local
-usage refusal, 3 on an unknown outcome, and 4 on an unproven readout. Plain
+Workspace commands exit 0 on success, 1 on an ordinary definite refusal or caller cancellation/deadline before send, 2 on local usage/confirmation or a server argument refusal, 3 on an unknown outcome, 4 on an unproven readout, 5 on authentication rejection, 75 on proven unsent remote failure, and 78 on local credential/configuration failure. Plain
 detach keeps the chunk CLI's existing JSON error and exit policy. Neither CLI
 retries or polls automatically.
 
@@ -895,8 +897,7 @@ read and decoded, and shared immutable objects are checked once per pass.
 Inline filer entries are checked directly from the content returned by the
 lookup; they have no backing needle and require no needle HEAD.
 
-Verify is read-only: exit 0 means complete with no findings, 3 means complete
-with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
+Verify is read-only. Its exits are 0 complete and clean; 3 complete with findings; 1 incomplete operational/unknown answer; 2 usage or server argument refusal; 4 unproven integrity readout; 5 authentication rejection; 75 unsent/retryable remote failure; 78 local credential/configuration failure. An incomplete scan never exits 3. A failed walk may discard earlier findings and may return no partial `verify` result. A failed final HEAD confirmation instead returns the ordinary incomplete result, possibly without a `code` field; it exits 1 even when that confirmation failed with an authentication error. Inspect the output shape and rerun verification after resolving the failure. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
 it never deletes anything. Verify checks every named snapshot in turn, without
 pacing; it has no flag to choose snapshots or to set a pace, and a command that
@@ -905,7 +906,7 @@ passes one is refused (exit 2), even with its default value.
 `MISSING` and `ORPHAN` findings require matching nonzero generations on the
 HEAD read before the walk and the confirmation read after it. Live dependent
 HEADs used for orphan reachability are confirmed too. A changed, absent,
-unreadable or generation-less HEAD makes the pass incomplete (exit 1), with
+unreadable or generation-less HEAD makes the pass incomplete (exit 1, including an unreadable final HEAD confirmation), with
 those findings suppressed; retry against a stable volume. HEAD generation advances
 on every cut, snapshot and cleaning pass, so MISSING/ORPHAN verification may never
 complete on a served volume; run it on a stopped volume or between cuts, snapshots

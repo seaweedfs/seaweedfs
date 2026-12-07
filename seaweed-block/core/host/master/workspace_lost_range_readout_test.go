@@ -99,6 +99,7 @@ func forcedMoveHost(t *testing.T, cfg Config) (*Host, func(), control.WorkspaceS
 	if _, err := client.RenewWorkspaceLease(ctx, &control.WorkspaceIdentity{ServerId: "node-a", VolumeId: "vol-f", ReplicaId: "r1", Epoch: line.Epoch}); err != nil {
 		t.Fatal(err)
 	}
+	h.reads.note("node-b", "vol-f", "", 1) // capable target before the move grant
 	return h, stop, client, &control.WorkspaceMove{RequestId: "force-1", VolumeId: "vol-f", ExpectedReplicaId: "r1", ExpectedEpoch: line.Epoch, TargetReplicaId: "r1",
 		TargetServerId: "node-b", TargetDataAddr: target.DataAddr, TargetCtrlAddr: target.CtrlAddr, Kind: "forced", Force: true}
 }
@@ -165,6 +166,7 @@ func TestWorkspaceForcedMoveLostRangeOverRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	h.reads.note("node-b", "vol-f", "", 1) // unserved target keeps reporting across the lease wait
 	pv2, err := client.PreviewWorkspaceMove(ctx, move)
 	if err != nil {
 		t.Fatal(err)

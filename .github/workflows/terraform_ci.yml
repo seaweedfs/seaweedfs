@@ -56,6 +56,26 @@ jobs:
             tofu -chdir="$ex" validate
           done
 
+  provider:
+    name: provider build, vet and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: terraform/provider/go.mod
+          cache-dependency-path: terraform/provider/go.sum
+
+      - name: vet
+        working-directory: terraform/provider
+        run: go vet ./...
+
+      - name: unit tests
+        working-directory: terraform/provider
+        run: go test -race ./...
+
   smoke:
     name: local cluster smoke test (real weed)
     runs-on: ubuntu-latest

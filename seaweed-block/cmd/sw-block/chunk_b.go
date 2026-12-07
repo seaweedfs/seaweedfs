@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/retain"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
@@ -45,7 +46,7 @@ func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdo
 	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
-		if chunkCanceled(err) || chunkTransportFailure(err) {
+		if knownChunkFailure(err) && status.Code(err) != codes.NotFound {
 			return nil, nil, chunkResult(name, nil, err, stdout, stderr)
 		}
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
@@ -151,7 +152,7 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if err := refs(); err != nil {
-		if chunkCanceled(err) || chunkTransportFailure(err) {
+		if knownChunkFailure(err) && status.Code(err) != codes.NotFound {
 			return chunkResult(name, nil, err, c.stdout, c.stderr)
 		}
 		if status.Code(err) == codes.NotFound { // the master does not know the volume
@@ -393,21 +394,10 @@ func chunkRestore(args []string, stdout, stderr io.Writer) int {
 		VolumeId: target, SourceVolume: source, SourceSnapshot: snapshot, CreateRequestId: requestID,
 	})
 	if err != nil {
-		switch status.Code(err) {
-		case codes.NotFound:
-			return chunkFail("restore", stdout, stderr, chunkExitFailed, "snapshot_not_found", err.Error(), false)
-		case codes.AlreadyExists:
-			return chunkFail("restore", stdout, stderr, chunkExitFailed, "target_exists", err.Error(), false)
-		case codes.InvalidArgument:
-			return chunkFail("restore", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
-		case codes.FailedPrecondition:
-			if lifecycleclient.Reason(err) == lifecycleclient.ReasonRestoreSourceNotOwn {
-				return chunkFail("restore", stdout, stderr, chunkExitFailed, layoutCode(layout.ErrForeignSource), err.Error(), false)
-			}
-			return chunkFail("restore", stdout, stderr, chunkExitFailed, "not_admitted", err.Error(), false)
-		default:
-			return chunkResult("restore", nil, err, stdout, stderr)
+		if policy, check := answer.PolicyOf(answer.EnsureEvidence(answer.PossiblyAdmitted, err), answer.Restore); check == nil {
+			return chunkWriteFailure("restore", stdout, stderr, policy.Exit, policy.Code, err.Error()+"; "+policy.Cure, policy.Retryable)
 		}
+		return chunkResult("restore", nil, err, stdout, stderr)
 	}
 	if resp.GetVolumeId() != target || !resp.GetStoreReady() {
 		return chunkFail("restore", stdout, stderr, chunkExitFailed, codeUnavailableCLI, "master did not confirm the restored target is store-ready", true)

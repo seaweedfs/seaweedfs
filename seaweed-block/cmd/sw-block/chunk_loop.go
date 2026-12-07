@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // chunkTimeoutHelp is the --timeout text of the commands that use chunkPostLoop.
@@ -184,7 +185,7 @@ func chunkStats(statusAddr, volumeID string, deadline time.Time) (chunkStagedSta
 	if err != nil {
 		return chunkStagedStats{}, false
 	}
-	resp, err := chunkHTTPClient.Do(req)
+	resp, err := answer.DoHTTP(chunkHTTPClient, req, answer.PossiblyAdmitted)
 	if err != nil {
 		return chunkStagedStats{}, false
 	}

@@ -276,8 +276,8 @@ func TestAttestationEnvelopeIsSyncedAtEveryStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.finalize(); err == nil || s.level() != 0 {
-		t.Fatalf("a failed directory fsync of the finalize's envelope: err=%v level=%d (want an error, level 0)", err, s.level())
+	if _, err := s.finalize(); err == nil || s.level() != 1 {
+		t.Fatalf("a failed directory fsync keeps the possibly-written envelope selected until fail-stop: err=%v level=%d", err, s.level())
 	}
 	// The process restarts: the envelope is on disk (the rename happened).
 	s, err = loadStoreAttestations(dir)

@@ -171,7 +171,7 @@ func (s *services) RenewWorkspaceLease(ctx context.Context, q *control.Workspace
 		}
 		return nil, status.Error(codes.FailedPrecondition, text)
 	}
-	l, err := s.host.Publisher().RenewWorkspaceLease(ctx, q.GetVolumeId(), q.GetReplicaId(), q.GetEpoch())
+	l, err := s.host.Publisher().RenewWorkspaceLease(ctx, q.GetVolumeId(), q.GetReplicaId(), q.GetEpoch(), s.host.formatReadProof(q.GetVolumeId(), q.GetReplicaId(), q.GetServerId(), q.GetEpoch()))
 	if errors.Is(err, authority.ErrWorkspaceRevoked) {
 		return nil, leaseRefusal(fmt.Sprintf("volume %s was moved or revoked; inspect sw-block ops workspace show --master MASTER --volume %s, complete the intended move, and leave this old unit stopped", q.GetVolumeId(), q.GetVolumeId()), control.WorkspaceLeaseRefusal_FINAL, 0)
 	}
@@ -465,7 +465,7 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 		refusal.text = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
 	case !replay && s.host.placementTooOld(target.ServerID) != "":
 		// Only a known-old report refuses a move target; the
-		// target's line is granted only after its own report.
+		// target receives a serving deadline only after its own report.
 		refusal = moveRefusal{"move target " + s.host.placementTooOld(target.ServerID), s.host.formatTooOldReason(target.ServerID)}
 	case !matched:
 		refusal.text = fmt.Sprintf("move target endpoints %s/%s on %q are not registered (%s)", q.GetTargetDataAddr(), q.GetTargetCtrlAddr(), target.ServerID, registeredTargetEndpoints(target, bindings, explicit))

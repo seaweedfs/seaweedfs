@@ -105,7 +105,11 @@ systemd and root access.
 
 3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
    `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. To size the
-   host, see [size a host](operator-guide.md#size-a-host).
+   host, see [size a host](operator-guide.md#size-a-host). If that directory is on its own mount, order each volume
+   unit after it: `sudo systemctl edit sw-blockvolume@<volume>` and add `[Unit]` `RequiresMountsFor=<durable-root>`.
+   This orders the unit after the mount; it is not a check that the data filesystem is mounted. A workspace-chunk
+   volume restarted with a fresh root while live HEAD still names its assigned holder at the same epoch exits 78
+   `missing_local_root`.
 
 4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Two limits
    apply to any layout:
@@ -114,6 +118,90 @@ systemd and root access.
    - **blockmaster on another host needs mutual TLS.** blockmaster refuses a non-loopback `SWB_MASTER_LISTEN`
      without it. Set up the certificates and roles first, as
      [appendix B](#appendix-b-two-hosts-and-a-planned-move) shows; changing the address alone does not work. The holders then also reach SeaweedFS (its master, filer and volume servers) over the network.
+
+### Durability depends on SeaweedFS keeping acknowledged writes
+
+Checkpoints, snapshots, restores, planned and forced moves, and every read of data that a restored or moved volume has
+not yet fetched to its new host are only as durable as SeaweedFS keeps acknowledged writes across a power loss of its
+own hosts. sw-block does not ask SeaweedFS to sync anything to disk. Whether a write is synced is set by the filer's
+storage rule for the chunk path, and that rule covers both the chunk uploads and the volume's metadata records (HEAD,
+roots, segments, lists), which are stored under the same path. A crash of a SeaweedFS process loses nothing that was
+acknowledged; a power loss or kernel crash of a volume server or filer host can lose recent chunks or roll a volume's
+HEAD back.
+
+Configure SeaweedFS for it, using your `--chunk-path` (default `/swblock/chunks`) in `weed shell`:
+- Copies on hosts that do not lose power together:
+  `fs.configure -locationPrefix=/swblock/chunks -replication=010 -apply` (one more copy on another rack). Choose a
+  replication your cluster can place: when it cannot, chunk uploads wait for a volume and every cut fails with
+  `cut_stalled`. The rule applies to chunks uploaded after it is set: chunks already written keep the copies they were
+  written with, so set it before the first volume is created. When `blockvolume` or `blockmaster` is run directly with
+  a non-empty `--chunk-replication`, that value takes precedence over the rule.
+- A sync on every write under the chunk path: `fs.configure -locationPrefix=/swblock/chunks -fsync -apply`. Volume
+  servers then sync each chunk upload, and on SeaweedFS 4.49 and later the filer syncs each metadata record before it
+  answers when its store is one of the leveldb stores (the default store is one). This lowers write throughput. With
+  another filer store, check that it persists each write before it answers.
+- Required: a collection of its own for the chunks. Use
+  `fs.configure -locationPrefix=/swblock/chunks -collection=swblock -apply`. `sw-block volume start` has no flag for
+  it. `blockvolume` and `blockmaster`, when run directly, accept `--chunk-collection`, which takes precedence over the
+  rule. On SeaweedFS 4.52 to 4.56, a master restart or failover can hand out a file id a second time. When another
+  client's upload with that id fails, its cleanup deletes the stored data without checking it and can remove a
+  sw-block chunk. A collection that only sw-block writes to keeps other clients off its volumes. Set it before the
+  first volume is created: chunks already written stay in the collection they were written to. `sw-block mini` sets no
+  collection, so its chunks go to the filer's default collection. It needs no change: the SeaweedFS it starts listens
+  on 127.0.0.1 only, and no other client writes to it unless you point one there.
+- Required: write every `-locationPrefix` for sw-block without a trailing slash, as `/swblock/chunks`. sw-block asks
+  for chunk space under the path `/swblock/chunks` itself, so a rule written as `/swblock/chunks/` covers the volume's
+  records but not its chunk uploads. That holds for the collection, replication and fsync rules alike.
+
+Evidence level: measured for the filer, on SeaweedFS 4.56 with the default filer store. A power loss of the filer host
+right after a HEAD update rolled the volume's HEAD back in 10 of 10 cuts without the fsync rule, and lost the
+snapshots confirmed in that span. With the rule, HEAD held in 10 of 10. The chunk-upload part is from the code.
+
+### SeaweedFS signing keys
+
+sw-block signs its chunk uploads when SeaweedFS has a write signing key (`jwt.signing.key`, the `key` of
+`[jwt.signing]` in `security.toml`): each upload carries the token the filer returns with its assignment. Its direct
+chunk deletes are not signed. sw-block deletes a chunk directly in one case only, an upload whose content turns out to
+be stored already; with a write key the volume server refuses that delete, and the duplicate copy stays on it,
+unreferenced, using space. Chunks that cleaning frees are deleted through the filer and are not affected.
+
+sw-block does not support a read signing key: leave `jwt.signing.read.key` (the `key` of `[jwt.signing.read]`)
+unset. With a read key set, volume servers refuse sw-block's chunk reads, so snapshots, restores, moves and `verify`
+fail; sw-block does not detect this at startup.
+
+### Erasure coding
+
+sw-block has not been tested with SeaweedFS erasure coding. Keep erasure coding off for the collection that holds
+sw-block's chunks (the collection the chunks are written to: the one your collection rule sets, `swblock` in the
+example above, or the `--chunk-collection` value of a directly run `blockvolume` or `blockmaster` that sets one). A
+SeaweedFS admin server with a maintenance worker erasure-codes full volumes that have had no writes for an hour by
+default, on clusters with at least four volume servers. Turn it off in the admin server (job type `erasure_coding`),
+or through its API on the admin port (12535 by default) with this script. Save it as `ec-off.sh` and run
+`sh ec-off.sh` (it needs `curl` and `jq`): it prints `erasure coding is off`, or stops at the first failed step with a
+non-zero exit status.
+
+    set -eu
+    A=http://ADMIN-HOST:12535/api/plugin/job-types/erasure_coding/config
+    curl -fsS "$A" -o ec.json
+    jq -e '.admin_runtime | type == "object"' ec.json >/dev/null
+    jq '.admin_runtime.enabled = false' ec.json > ec-off.json
+    curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @ec-off.json "$A" -o /dev/null
+    curl -fsS "$A" -o ec-after.json
+    jq -e '.admin_runtime.enabled == false' ec-after.json >/dev/null
+    echo "erasure coding is off"
+
+or set the job type's `collection_filter` to the collections that may be erasure coded. Turning erasure coding off
+stops new erasure-coding jobs. It does not stop a job that is already running, and it does not turn erasure-coded
+volumes back into normal volumes, so turn it off before sw-block writes its first chunk. `sw-block mini` runs one
+volume server, where SeaweedFS does not erasure code.
+
+Check the master as well. When `master.toml` sets `scripts` under `[master.maintenance]`, the master runs them while
+no admin server is connected. The list that `weed scaffold -config=master` writes includes
+`ec.encode -fullPercent=95 -quietFor=1h`, which erasure-codes the collection with no name. Remove that line, or give
+it a `-collection` that does not match sw-block's chunk collection, then restart the master: it reads the scripts only
+at startup. An admin server copies the master's scripts into the saved settings of its `admin_script` job type once,
+when it first creates them, and runs them from there. So also remove the same line from the `admin_script` job type's
+script in the admin server, or turn that job type off.
 
 ## 1. Install the binaries and units
 
@@ -236,6 +324,9 @@ retains the earlier isolation guidance.
    `install`, not `mv`: with SELinux, a file moved from a home directory keeps its home label and systemd may refuse
    to run it.
 
+   blockvolume's volume locks are always in `/run/sw-block/locks` under the units. Only `sw-block mini`, a one-user
+   trial, keeps them under its own `--dir`; blockvolume refuses that override under systemd.
+
 Do **not** enable `sw-blockvolume.service`. It is the single-volume example for the `--topology` setup, which cannot
 serve a walstore-chunk volume. This manual runs each volume as the template unit `sw-blockvolume@<volume>.service`,
 which `sw-block volume start` creates (section 3). `sw-blockmaster.service` is enabled in section 2.
@@ -246,6 +337,27 @@ holder is not supported. (The v1.0.2 notes' "CLI last" applied to upgrades withi
 
 **Authentication.** For production, set up mutual TLS for the control API ([authenticate the control
 API](operator-guide.md#authenticate-the-control-api)). The examples here run on loopback without it.
+
+**Network trust.** blockmaster's control API authenticates callers with mutual TLS and authorizes them by role
+(viewer, operator, admin, node) when `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--role-file` and `--audit-log`
+are all set. The audit log records volume create and delete, failback, workspace binding registration, placement, move and
+revoke, format finalize and host retirement before they run, and refuses such a call when it cannot record it; other
+calls by people are recorded after they run, as far as the log allows. Without these flags blockmaster accepts only loopback connections. Nothing else is encrypted, and only
+the iSCSI target authenticates its clients:
+- the volume host's status and chunk control HTTP endpoints have no authentication and listen on loopback unless
+  `--allow-external-status-bind` is set, which a volume host that authenticates to blockmaster (`--master-tls-cert`)
+  refuses;
+- the replication channel between replicas (replicated volumes, preview) has no authentication;
+- the connection to the SeaweedFS filer and volume servers has no authentication of its own: anyone who can reach
+  the filer can read or change any volume's metadata and chunks, which are stored unencrypted;
+- the NVMe/TCP target has no authentication and listens on loopback unless `--allow-external-nvme-bind` is set;
+- the iSCSI target listens off loopback only with `--allow-external-iscsi-bind`, which requires CHAP
+  (`--iscsi-chap-username`, `--iscsi-chap-secret`) for normal sessions; discovery sessions are not authenticated, so
+  any initiator that reaches the port can list the target name and portal; on loopback CHAP is optional; its traffic
+  is not encrypted.
+
+Run these on a trusted network only, and keep blockmaster's key files, role file and audit log readable only by its
+service user.
 
 ## 2. Cluster spec and blockmaster
 
@@ -531,7 +643,7 @@ sw-block ops chunk verify --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.
 sw-block ops chunk verify --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.0.0.1:18888 --depth data --timeout 10m
 ```
 
-- **Exit codes:** 0 clean; 3 completed with findings; 1 could not complete (the answer says why); 2 usage.
+- **Exit codes:** 0 complete and clean; 3 complete with findings; 1 incomplete operational/unknown answer; 2 usage or server argument refusal; 4 unproven integrity readout; 5 authentication rejection; 75 unsent/retryable remote failure; 78 local credential/configuration failure. An incomplete scan never exits 3. A failed walk may discard earlier findings and may return no partial `verify` result. A failed final HEAD confirmation instead returns the ordinary incomplete result, possibly without a `code` field; it exits 1 even when that confirmation failed with an authentication error. Inspect the output shape and rerun verification after resolving the failure.
 - **`--depth data`** needs `--timeout`.
 - **`--timeout` and `--deadline`.** `--timeout` is a no-progress window: each completed read renews it.
   `--deadline` optionally bounds the whole pass.
@@ -693,7 +805,81 @@ writing the v1.0 format until you finalize. Until then you can go back.
    **Going back** before the finalize: reinstall the v1.0.x binaries in reverse order (each holder, then
    blockmaster), restarting each the same way. The v1.1 CLI can stay.
 
-5. **Finalize** once every holder runs v1.1:
+5. **Finalize** once every holder runs v1.1.
+
+   **Hard rule: from the end of the upgrade until `sw-block cluster finalize-format` completes, no v1.0.x volume process
+   may run on any host, and none may start.**
+
+   Check it on **every host itself**. blockmaster's view cannot show it, so do not rely on it.
+
+   `blockvolume --version` prints the build's revision, not a release number:
+   `blockvolume revision=<commit> modified=<true|false|unknown>`. Compare every line with the line the v1.1.x binary
+   you installed on that host prints.
+
+   ```sh
+   # 0. The reference line: the v1.1.x blockvolume binary you installed on this host.
+   /usr/local/bin/blockvolume --version
+   # 1. Every RUNNING volume process: /proc/<pid>/exe runs the image that process is running,
+   #    even if an upgrade has since replaced the file on disk.
+   for pid in $(pgrep -x blockvolume); do printf '%s ' "$pid"; sudo /proc/"$pid"/exe --version; done
+   # 2. The binary each unit would start on a restart: every unit, loaded or not and under any name, that
+   #    mentions blockvolume. That covers a copy of the shipped unit (such as archive-volume.service), an
+   #    instance enabled by a link, and an instance-only override (such as
+   #    sw-blockvolume@v1.service.d/override.conf); an enabled but stopped unit is not loaded, so the unit
+   #    paths are searched as well as the loaded list. systemctl cat <unit> shows the unit with its drop-ins.
+   units=$( { for p in $(systemd-analyze unit-paths); do grep -RlE blockvolume "$p" 2>/dev/null; done |
+                sed -n 's#.*/\([^/]*\.service\)\(\.d/[^/]*\)\{0,1\}$#\1#p'
+              systemctl list-units --all --type=service --no-legend --plain | cut -d' ' -f1 |
+                while read -r u; do systemctl cat "$u" 2>/dev/null | grep -q blockvolume && echo "$u"; done
+            } | sort -u)
+   #    Every non-empty ExecStart, ExecStartPre, ExecStartPost and ExecReload value of every selected unit is
+   #    checked, including values a later drop-in overrides (systemd allows blanks around "="; an empty value
+   #    only resets that list). Only a binary
+   #    named exactly blockvolume is run, with --version. Anything else (a renamed binary, a wrapper such as env
+   #    or /bin/sh -c, a site script, no binary) is never run: its line says "NOT a blockvolume binary", which is
+   #    not the reference line, so the rule below stops on it until you have confirmed that unit by hand.
+   for u in $units; do
+     systemctl cat "$u" |
+       sed -n 's/^[[:blank:]]*Exec\(Start\|StartPre\|StartPost\|Reload\)[[:blank:]]*=[[:blank:]]*//p' |
+       while IFS= read -r v; do
+         [ -n "$v" ] || continue
+         b=$(printf '%s\n' "$v" | sed 's/^[-@+!:]*//; s/[[:blank:]].*//')
+         if [ "${b##*/}" = blockvolume ]; then
+           printf '%s %s ' "$u" "$b"; "$b" --version </dev/null
+         else
+           printf '%s %s NOT a blockvolume binary: confirm by hand\n' "$u" "${b:-<no-binary>}"
+         fi
+       done
+   done
+   ```
+
+   Every line of steps 1 and 2 must end with exactly the reference line (after the pid, or the unit and path), with
+   `modified=false`. A line with another
+   revision, `modified=true` or `modified=unknown`, an error, or no output means that the process or unit cannot be
+   shown to run v1.1.x: stop that volume (or fix that unit) and upgrade it before the finalize. Do not roll any host
+   back while the finalize runs.
+
+   Steps 1 and 2 are helpers, not the rule. They find units by the text `blockvolume`, so a unit or script that
+   starts a renamed binary without naming it is not found. **Confirm that no other unit or script on this host
+   starts a v1.0.x volume binary** before the finalize.
+
+   **Also:** wait at least 30 seconds after the last start or restart of any volume process before running the
+   finalize. In that time a running process normally reports its read level, and the finalize refuses while the latest
+   report for a volume shows an older level, so the wait usually catches a process that was missed. A report can be
+   delayed without bound (see "What remains"), so the wait does not replace the hard rule.
+
+   **What remains (stated, not closed in v1.1.2):**
+   - The finalize judges each serving volume by the last heartbeat report blockmaster received for that volume.
+   - A report delayed in the network or inside blockmaster can arrive after a newer process's report and stand in for
+     it. No wait bounds that delay. The delayed report can come from a process that has since stopped, including an
+     old one.
+   - What keeps the finalize safe in that case is which process can still serve: with no v1.0.x process running or
+     able to start, every process that can serve a volume reads the v1.1 format, whatever report blockmaster received
+     last.
+   - A later release (planned with v1.2) carries the process identity on every lease renewal and at the finalize,
+     which removes this rule.
+
+   Then:
 
    ```sh
    sw-block cluster finalize-format --master 127.0.0.1:9180 --json
@@ -702,10 +888,20 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **Refused** (exit 2, `FORMAT_HOSTS_TOO_OLD`) while a holder still runs v1.0.x. That holder reports format
      level 0 and is named in `hosts` (for example `"reported":"volume v1 reads level 0"`). Upgrade it, or move its
      volume, and run the finalize again.
-   - **`listed`** names the hosts the master cannot confirm but that do not block the finalize: a held volume with no
-     report or a stale one, a host with no report, and an old process that holds no volume.
-   - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**
-     any other failure (the level is unchanged).
+   - A process with a possibly-live lease must have reported reading level 1. No report or an old report from a
+     serving process refuses the finalize and names its host and volume. A clean release or an ended lease does not
+     block. The finalize judges each volume by the last report blockmaster received (see "What remains"). A volume
+     moved to a new host is not served there until the new process starts, reports, and obtains a checked renewal
+     reply.
+   - **`listed`** names other hosts the master cannot confirm but that do not block the finalize: an unserved
+     placement with no report, a host with no work or report, a stale report at any level, or a fresh level-0 report
+     from a process that holds no volume.
+   - **Persistence fault.** If the attestation replacement may have landed, blockmaster retains the admission
+     intent and exits 74 so its supervisor restarts from disk. Run it under a restarting supervisor.
+     ERROR delivery is best effort if logging is blocked; termination remains bounded. Inspect `format-level`
+     after recovery before retrying. A failure before replacement leaves level 0 and can be retried.
+   - **Exit codes:** **0** finalized or already finalized; **2** typed precondition or server argument refusal; **75** proven unsent remote failure; **3** unknown answer (read the current level before retrying); **5** authentication rejection; **78** local credential/configuration failure; **4** unproven integrity readout; **1** local usage error (a missing, unknown or extra argument), other definite failure, or caller cancellation/deadline before send. An unknown answer does not prove the level unchanged.
+     After a persistence fault the recovered level may be 0 or 1.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 
@@ -859,10 +1055,11 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `binary_too_old` | The holder's binary reads an older format than the cluster's, so it gets no assignment. | Upgrade that host to v1.1 (section 7). |
 | `wal_corrupt` | The local WAL failed an integrity check. | Do not delete the store. Collect logs and status, and report it. |
 | `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
+| `missing_local_root` (exit 78, v1.1.3; before, 75 `assignment_timeout`) | HEAD names this holder at its own epoch, but its local root is empty: a wrong or unmounted data directory, or lost data. | Check the mount and the data directory, then start the unit again. Only if the data is gone, run the forced move: it records the lost range. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
+| `head_fenced` (exit 78) | The volume's HEAD is no longer the one this process published: another process took the volume over, or the filer lost acknowledged HEAD updates (for example, its host lost power without the fsync rule). | Check that no other process serves the volume, then restart it. After a filer loss, the restart publishes its local data again if HEAD still names this process's claim. Snapshots confirmed after the filer's last durable point may be gone, and later generation numbers repeat earlier ones, so take a new snapshot and do not compare by generation across the restart. If the restart is refused with "local root is from an earlier claim", the directory may still hold acknowledged writes that the volume lacks, for example after a forced move, or after the filer host lost power or crashed and rolled back past this host's claim. Whatever the cause, keep the directory, moved aside under a new name, and report it. Delete it only after you have confirmed that it holds no acknowledged writes that the volume lacks; verifying the volume alone does not show that. |
 
-`sw-block` commands. The JSON answer carries a typed `code` or `reason`. `ops chunk` refusals exit 1 unless the row
-says otherwise.
+`sw-block` commands. The JSON answer carries a typed `code` or `reason`. ordinary definite `ops chunk` refusals exit 1; server argument refusals exit 2, authentication rejections 5, and local credential/configuration failures 78. A possibly admitted unknown answer exits 3, except incomplete verify uses 1 so it cannot be mistaken for completed findings; retryable unknown answers from `ops volume create` and `ops volume resolve` retain exit 75 under their documented same-operation rules. These two commands also retain exit 78 for server argument (`InvalidArgument`) and authentication/authorization (`PermissionDenied` or `Unauthenticated`, including certificate rejection) refusals, instead of the general exits 2 and 5. Local argument parsing still exits 2. See the [full compatibility table](releases/v1.1.2.md#full-exit-code-inventory).
 
 | Code or reason | Seen from | Meaning | What to do |
 |---|---|---|---|
@@ -871,16 +1068,18 @@ says otherwise.
 | `BINARY_TOO_OLD` | move preview | The move target runs an older binary. | Upgrade the target, or choose another. |
 | `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 7), or use a smaller volume. (From the cluster spec, this is a blockmaster log line, section 3.) |
 | `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
-| `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | The filer or master could not be reached. From v1.1.1 the CLI exits 75. | Retry once it is reachable, with the same request id. |
+| `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | Proven unsent failure, or a definite server answer that permits retry: exit 75. A possibly admitted failure is `outcome_unknown`, exit 3 (incomplete verify: 1); a non-retryable typed `remote_unavailable` exits 1. | Restore connectivity. For an unknown answer, replay the original request id or poll/read the original operation; never start another non-idempotent operation. |
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
+| `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
+| `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
-| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, do not resume it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)). |
+| `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, every run prints its own line `chunkstore: metadata change guard:`, and the first run also prints `snapshot-delete NAME@G request id ...`. Repeat it with the same request id and `--gen G` only if all of these hold: the volume's holder reports `metadata_guard` `filer_chunk_condition` in its `/status/chunk`, and so did every holder process of this volume since the first run; no run of this delete came from a v1.1.1 `sw-block`; every run so far printed `filer_chunk_condition` (SeaweedFS 4.41 or later). Otherwise, or as soon as a run prints `page_reread_only` or no such line, do not repeat it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md)). Without `--gen` a repeat whose original receipt has retired resolves NAME again and can delete a newer snapshot of the same name. |
 | `snapshot_has_dependents` (exit 1) | snapshot-delete | A restored volume depends on the snapshot. Not retryable: retrying does not help until that volume is deleted. | Delete the dependent volume first (section 6), then run the same command with the same request id; or keep the snapshot. |
-| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | Keep retrying with the same id; it settles after that pass. If it does not settle after a cleaning pass, see the snapshot delete known issue in the [v1.1.1 notes](releases/v1.1.1.md). |
+| `layout_busy` (retryable, exit 1) | snapshot-delete | `layout: another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | An earlier delete of this volume is waiting for its cleaning pass. Wait for that pass, then follow the `no_progress` row above: repeat with the same id only under its conditions. If `layout_busy` persists after a cleaning pass, the volume may have the stuck record described in the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md); repeating does not clear it. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
@@ -896,9 +1095,21 @@ says otherwise.
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
-  request id until it answers. The answer settles what happened. This can take several minutes. Do not repeat an
-  interrupted `snapshot-delete` by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot
-  delete known issue in the [v1.1.1 notes](releases/v1.1.1.md)).
+  request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Exception: repeat an interrupted `snapshot-delete` only under the conditions in the `no_progress` row, and always
+  with `--gen G` from the first run's `snapshot-delete NAME@G` line. Otherwise do not repeat it by hand.
+- **Snapshots with `--expires`:** re-running that relative duration computes a new absolute
+  `expiresAtNs`, so even the same request id can be refused as a changed fingerprint. For a replay, replace
+  `--expires` with `--expires-at-ns N`, using the original absolute value and all the other original parameters.
+  If it was not recorded, use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER --chunk-path CHUNK_PATH`
+  to read the named entry under `head.Snapshots`. Only when its `Meta.Operation.id` matches the original request id
+  may you take its `Meta.ExpiresNs` as that request's expiry. A successful original receipt/result, if already available,
+  also contains `expiresAtNs`. The `ops chunk snapshots` name list does not expose the expiry. If the matching published
+  entry/result is absent and the absolute value was not saved, do not invent one or repeat `--expires`: preserve the
+  request id and diagnostics for investigation. A missing list entry does not prove non-admission. For future commands
+  that may need replay, choose and record `--expires-at-ns` before the first attempt.
+- **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
+  inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
+  outcome; if neither outcome can be established, preserve diagnostics for investigation.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
 - **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds

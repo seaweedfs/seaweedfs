@@ -26,12 +26,32 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
+	var heartbeatWaitStart time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		p := h.view.Projection()
-		if p.Epoch > 0 {
+		// The first renewal waits for this process's first answered heartbeat:
+		// before it the master holds only a predecessor's report. No guard is
+		// installed while it waits, so the view stays gated (no renewal, no
+		// serving). Past one lease validity the wait is a typed master-wait
+		// reason; it is not a fence, so a later answer (the master's store
+		// back, the host re-registered) still installs the guard without a
+		// restart.
+		if p.Epoch > 0 && !h.firstHeartbeatAnswered() {
+			if heartbeatWaitStart.IsZero() {
+				heartbeatWaitStart = time.Now()
+				if hook := firstHeartbeatWaitStarted; hook != nil {
+					hook(heartbeatWaitStart)
+				}
+			}
+			if time.Since(heartbeatWaitStart) >= firstHeartbeatWait {
+				h.mw.firstHeartbeatOverdue(heartbeatWaitStart)
+			}
+		}
+		if p.Epoch > 0 && h.firstHeartbeatAnswered() {
+			h.mw.firstHeartbeatOverdue(time.Time{})
 			id := &control.WorkspaceIdentity{VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID, ServerId: h.cfg.ServerID, Epoch: p.Epoch}
 			guard, err := NewWorkspaceLeaseGuard(h.view, control.NewWorkspaceServiceClient(h.conn), id, func(c context.Context) (uint64, error) { return stop(c, id) }, nil)
 			if err != nil {
@@ -62,6 +82,35 @@ func (h *Host) runWorkspaceLease(ctx context.Context, stop func(context.Context,
 			return ctx.Err()
 		case <-tick.C:
 		}
+	}
+}
+
+// firstHeartbeatWait is how long the wait for the first answered heartbeat
+// lasts before it is reported as the master-wait reason
+// first_heartbeat_unanswered (one lease validity). The lease runtime's wait
+// has no bound of its own and never fences or exits; the chunk startup wait
+// keeps its own bound (MasterWaitLimit after the first reply), which the
+// reason reports as Until. Tests shorten it.
+var firstHeartbeatWait = maxRenewalValidity
+
+// firstHeartbeatWaitStarted, when set (tests only), is told when the lease
+// runtime starts waiting for the first answered heartbeat.
+var firstHeartbeatWaitStarted func(time.Time)
+
+// firstHeartbeatAnswered reports whether the lease runtime may renew: the
+// master has answered this process's first heartbeat (with its incarnation),
+// so a renewal is judged on this process's own report, never on a
+// predecessor's. A host whose heartbeat loop never started (Start not called)
+// has nothing to wait for.
+func (h *Host) firstHeartbeatAnswered() bool {
+	if !h.started.Load() {
+		return true
+	}
+	select {
+	case <-h.heartbeatAnswered:
+		return true
+	default:
+		return false
 	}
 }
 

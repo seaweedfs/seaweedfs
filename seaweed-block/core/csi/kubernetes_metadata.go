@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net"
 	"net/http"
@@ -97,7 +98,7 @@ func (r *InClusterPVCMetadataResolver) ResolvePVCUID(ctx context.Context, name, 
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
-	resp, err := r.client.Do(req)
+	resp, err := answer.DoHTTP(r.client, req, answer.Unsent)
 	if err != nil {
 		return "", err
 	}
@@ -150,7 +151,7 @@ func (r *InClusterSwBlockVolumeRegistrar) EnsureVolumeObject(ctx context.Context
 		return err
 	}
 	r.setJSONHeaders(req)
-	resp, err := r.client.Do(req)
+	resp, err := answer.DoHTTP(r.client, req, answer.Unsent)
 	if err != nil {
 		return err
 	}
@@ -177,7 +178,7 @@ func (r *InClusterSwBlockVolumeRegistrar) patchVolumeSpec(ctx context.Context, n
 	}
 	r.setJSONHeaders(req)
 	req.Header.Set("Content-Type", "application/merge-patch+json")
-	resp, err := r.client.Do(req)
+	resp, err := answer.DoHTTP(r.client, req, answer.Unsent)
 	if err != nil {
 		return err
 	}

@@ -189,7 +189,9 @@ type Publisher struct {
 	// 0 keeps v1.0's master semantics (a current lease horizon, version-1
 	// records), 1 is v1.1's. Written under mu and leaseMu, read under
 	// either.
-	formatLevel uint32
+	formatLevel             uint32
+	formatFinalizing        bool // guarded by mu and leaseMu; no store I/O while setting it
+	requireFormatReadProofs bool // configured by the master before serving
 	// Level 0's horizon extender (workspace_lease_v100.go).
 	leaseClosing   bool           // guarded by mu and leaseMu
 	extWG          sync.WaitGroup // admitted extenders

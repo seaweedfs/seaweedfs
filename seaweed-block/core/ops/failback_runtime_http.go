@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"strings"
@@ -44,14 +45,14 @@ func (r *HTTPFailbackRuntime) ExecuteFailback(ctx context.Context, req FailbackR
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
-	resp, err := client.Do(httpReq)
+	resp, err := answer.DoForContract(client, httpReq, answer.Unsent, answer.Ops)
 	if err != nil {
 		return FailbackRuntimeResult{}, fmt.Errorf("post failback runtime request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return FailbackRuntimeResult{}, fmt.Errorf("failback runtime returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(payload)))
+		return FailbackRuntimeResult{}, answer.Present(answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("failback runtime returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(payload)))), answer.Ops)
 	}
 	var result FailbackRuntimeResult
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {

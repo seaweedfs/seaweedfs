@@ -142,6 +142,7 @@ func TestWorkspaceRPCCleanMovePreservesReplicaIdentity(t *testing.T) {
 	if err != nil || len(unchanged.GetMoves()) != 0 || unchanged.GetRevocationAck().GetHeadGen() != 9 {
 		t.Fatal("refusal consumed ACK or wrote a move", unchanged, err)
 	}
+	h.reads.note("node-b", "vol-a", "", 1) // target process report before the grant
 	q.TargetReplicaId = "r2"
 	generation.Store(10) // operator metadata changed after the recorded ACK
 	grant, err := client.MoveWorkspace(ctx, q)
