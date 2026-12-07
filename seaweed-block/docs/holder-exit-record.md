@@ -27,6 +27,11 @@ Records may be lost after a power cut. A process killed without running its
 exit path cannot leave a new record. Nonpersistent holders, or argument errors
 before a usable state directory is available, have only the final line.
 
+The exit census covers explicit exits in the holder's `package main`. An
+unhandled goroutine panic, SIGKILL or an OOM kill bypasses these diagnostics and
+leaves no record for that exit. An absent record means no reason is available;
+it never identifies the cause of termination.
+
 The record and final line share `exitDiagnosticBudget`, one second from the
 exit decision. The existing resource-cleanup bound is separate. A failed or
 stalled write, a full or read-only filesystem, and stderr that does not drain
@@ -43,6 +48,12 @@ a retry; 78 is a permanent refusal for this process; 79 is a recorded revocation
 refusal. `released` is the successful ACK closeout, while `revoked` is code 79.
 The generic fatal durable-open class is `storage_open_failed`; it does not
 infer capacity failure from an unclassified timeout.
+
+Before recording, the holder checks that the reason is registered under the
+selected code. An unknown reason or a reason under a different code is recorded
+as `unregistered`, with the original code, detail and facts unchanged, and one
+error line is attempted within the diagnostic budget. `unregistered` is a
+diagnostic sentinel, not a reason assigned to any status class.
 
 | Code | Reasons |
 |---|---|

@@ -203,6 +203,49 @@ func TestHolderExitRegistryMatchesPublishedClasses(t *testing.T) {
 	}
 }
 
+func TestHolderLastExitRejectsUnregisteredReasonClass(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		code         int
+	}{{"missing", "", 1}, {"unknown", "unknown_reason", 75}, {"wrong class", "revoked", 75}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			line, _ := holderLastExitChild(t, "decision", root, tc.code, tc.reason, nil)
+			raw, err := os.ReadFile(filepath.Join(root, "volume-a.last-exit.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record holderExitRecord
+			if err := json.Unmarshal(raw, &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.Code != tc.code || record.Reason != "unregistered" || record.Detail != "the deciding condition" {
+				t.Fatalf("invalid reason changed code/detail or escaped guard: %+v", record)
+			}
+			if bytes.Count(line, []byte("blockvolume: ERROR unregistered exit reason")) != 1 {
+				t.Fatalf("want one registry error: %s", line)
+			}
+			at := bytes.Index(line, []byte("record="))
+			if at < 0 || !bytes.Equal(bytes.TrimSpace(line[at+len("record="):]), bytes.TrimSpace(raw)) {
+				t.Fatalf("final line differs from guarded record: %s / %s", line, raw)
+			}
+		})
+	}
+}
+
+func TestHolderGeometryExitReasonsHaveRegisteredClasses(t *testing.T) {
+	for _, tc := range []struct {
+		code   int
+		reason string
+	}{{75, "volume_record_unavailable"}, {78, "geometry_refused"}} {
+		if reason := geometryExitReason(tc.code); reason != tc.reason {
+			t.Errorf("geometry status %d: reason=%q want=%q", tc.code, reason, tc.reason)
+		} else if registered, ok := holderExitReasons[reason]; !ok || registered != tc.code {
+			t.Errorf("geometry status %d: reason=%q registered=%d present=%v", tc.code, reason, registered, ok)
+		}
+	}
+}
+
 func TestHolderLastExitNamesRemainInsideEachVolumeState(t *testing.T) {
 	root := t.TempDir()
 	for volume, want := range map[string]string{

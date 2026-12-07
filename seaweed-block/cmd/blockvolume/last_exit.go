@@ -140,6 +140,12 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 			if out.code == 0 && reason == "revoked" {
 				reason = "released"
 			}
+			registeredCode, registered := holderExitReasons[reason]
+			invalidReason := !registered || registeredCode != out.code
+			originalReason := reason
+			if invalidReason {
+				reason = "unregistered"
+			}
 			facts := out.facts
 			facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
 			facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
@@ -156,6 +162,9 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 			var diagnostic <-chan struct{}
 			go func() { written <- write(lastExitPath(f), data, deadline) }()
 			go func() {
+				if invalidReason {
+					fmt.Fprintf(stderr, "blockvolume: ERROR unregistered exit reason %q for status=%d\n", originalReason, out.code)
+				}
 				// Retain the journal prefix; record= carries the file's exact JSON.
 				fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
 				logged <- struct{}{}
