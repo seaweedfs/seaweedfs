@@ -252,20 +252,24 @@ func (m *MemFiler) dropBlob(fid string) {
 }
 
 // dropChunksLocked queues for freeing the chunks of old that next does not
-// list (next nil: all of them), as the filer's garbage of an update.
+// list (next nil: all of them), as the filer's garbage of an update. Like
+// the filer (weed/filer/filechunks.go DoMinusChunks) it decides by identity
+// membership: a fid next still names is kept however often old listed it,
+// and a dropped fid is freed once. The conditional-write predicate keeps its
+// multiset equality (IF_CHUNKS_EQUAL) elsewhere.
 func (m *MemFiler) dropChunksLocked(old, next *filerpb.Entry) {
 	if old == nil {
 		return
 	}
-	keep := map[string]int{}
+	keep := map[string]bool{}
 	for _, f := range entryFids(next) {
-		keep[f]++
+		keep[f] = true
 	}
 	for _, f := range entryFids(old) {
-		if keep[f] > 0 {
-			keep[f]--
+		if keep[f] {
 			continue
 		}
+		keep[f] = true // free each dropped fid once
 		switch {
 		case m.freeDelay == 0:
 			m.dropBlob(f)
