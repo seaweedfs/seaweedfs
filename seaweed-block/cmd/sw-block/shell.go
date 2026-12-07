@@ -157,9 +157,7 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) (exitCod
 	}()
 	words, err := inspectionWords(line)
 	if err != nil {
-		fs := flag.NewFlagSet("inspection", flag.ContinueOnError)
-		fs.String("o", "text", "")
-		if stringJSONRequested(fs, words) {
+		if inspectionJSONRequested(line) {
 			format = "json"
 		}
 		fmt.Fprintln(stderr, err)

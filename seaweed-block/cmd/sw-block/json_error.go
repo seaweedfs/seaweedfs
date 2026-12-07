@@ -129,9 +129,16 @@ func chunkJSONReplyFailure(raw []byte, code, message string, retryable bool, exi
 
 func inspectionJSONRequested(line string) bool {
 	words, _ := inspectionWords(line)
-	fs := flag.NewFlagSet("inspection output", flag.ContinueOnError)
-	fs.String("o", "text", "")
-	// The command word is not an option. A malformed suffix cannot invalidate
-	// a complete selector already parsed before it, and is never executed.
-	return stringJSONRequested(fs, words)
+	mode := "text"
+	// Match the inspection parser's existing exact -o selector, without adding
+	// flag aliases. Only complete words before a malformed suffix participate.
+	for i := 0; i < len(words); i++ {
+		if words[i] == "-o" {
+			i++
+			if i < len(words) {
+				mode = words[i]
+			}
+		}
+	}
+	return mode == "json"
 }
