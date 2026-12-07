@@ -516,3 +516,34 @@ func TestAssignPoolHandsOutEachIdOnce(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A batch drawn for small uploads holds only the bytes the master counted for
+// it, so it does not take large uploads the master never saw coming.
+func TestAssignPoolSpendsOnlyTheBytesTheMasterCounted(t *testing.T) {
+	p := newTestAssignPool(1)
+	small := uploadRequest()
+	small.ExpectedDataSize = 1 << 20
+	if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
+		t.Fatal(err)
+	}
+	drawn := p.master.call(0)
+	if drawn.ExpectedDataSize != small.ExpectedDataSize {
+		t.Fatalf("the batch told the master uploads of %d bytes, want %d", drawn.ExpectedDataSize, small.ExpectedDataSize)
+	}
+	counted := drawn.Count * drawn.ExpectedDataSize
+	spent := small.ExpectedDataSize
+	for i := 0; i < 4; i++ {
+		large := uploadRequest()
+		large.ExpectedDataSize = 64 << 20
+		result, err := p.Assign(context.Background(), nil, large, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mustParseFid(t, result.Fid).VolumeId == 1 && p.master.callCount() == 1 {
+			spent += large.ExpectedDataSize
+		}
+	}
+	if spent > counted {
+		t.Fatalf("the first batch took %d bytes of uploads, but the master counted %d for it", spent, counted)
+	}
+}

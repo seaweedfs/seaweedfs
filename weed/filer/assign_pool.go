@@ -299,6 +299,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	batch := *primary
 	if !p.unsigned {
 		batch.Count = sp.batchSize(p.batchBytes())
+		batch.ExpectedDataSize = sp.uploadSize
 	}
 	invalidations := p.invalidations
 	p.mu.Unlock()
@@ -316,7 +317,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	b := p.newBatchLocked(result, p.now())
+	b := p.newBatchLocked(result, p.now(), batch.ExpectedDataSize)
 	if b == nil {
 		// hand out the first id with the master's token
 		result.Count = 1
@@ -402,9 +403,10 @@ func (p *assignPool) handOutLocked(b *assignBatch, size uint64) *operation.Assig
 	return &result
 }
 
-// newBatchLocked makes a batch of what the master handed out, or returns nil
-// when its ids cannot be handed out one by one.
-func (p *assignPool) newBatchLocked(result *operation.AssignResult, now time.Time) *assignBatch {
+// newBatchLocked makes a batch of what the master handed out for uploads of
+// uploadSize bytes each, or returns nil when its ids cannot be handed out one
+// by one. The batch holds only the bytes the master counted as pending for it.
+func (p *assignPool) newBatchLocked(result *operation.AssignResult, now time.Time, uploadSize uint64) *assignBatch {
 	first, err := needle.ParseFileIdFromString(result.Fid)
 	if err != nil {
 		glog.Warningf("assign: file id %q from the master: %v", result.Fid, err)
@@ -418,7 +420,11 @@ func (p *assignPool) newBatchLocked(result *operation.AssignResult, now time.Tim
 		p.unsigned = true
 		return nil
 	}
-	return &assignBatch{first: *first, count: result.Count, result: *result, signed: signed, drawnAt: now, bytesLeft: p.batchBytes()}
+	bytesLeft := p.batchBytes()
+	if uploadSize > 0 && result.Count <= bytesLeft/uploadSize {
+		bytesLeft = result.Count * uploadSize
+	}
+	return &assignBatch{first: *first, count: result.Count, result: *result, signed: signed, drawnAt: now, bytesLeft: bytesLeft}
 }
 
 func (p *assignPool) canSignLocked(token security.EncodedJwt) bool {
@@ -466,7 +472,7 @@ func (p *assignPool) refill(shape assignShape, sp *assignShapePool, grpcDialOpti
 	if p.invalidations != invalidations || p.shapes[shape] != sp {
 		return
 	}
-	if b := p.newBatchLocked(result, p.now()); b != nil {
+	if b := p.newBatchLocked(result, p.now(), request.ExpectedDataSize); b != nil {
 		sp.batches = append(sp.batches, b)
 	}
 }
