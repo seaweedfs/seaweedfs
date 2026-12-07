@@ -1096,9 +1096,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 	}
 
-	// Copy user metadata and standard headers
+	// Copy user metadata and standard headers. An empty user metadata value is
+	// kept, as S3 does and as CreateMultipartUpload and CopyObject already do.
 	for k, v := range r.Header {
-		if len(v) > 0 && len(v[0]) > 0 {
+		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
 			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
 				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
 				// We store them as they come in (after canonicalization) to preserve the user's intent
