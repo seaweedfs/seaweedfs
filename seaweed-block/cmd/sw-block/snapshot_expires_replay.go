@@ -76,7 +76,8 @@ func snapshotReplayUnknown(requestID string, why error, stdout, stderr io.Writer
 	err := fmt.Errorf("request %s was sent before with another expiry and its recorded expiry cannot be read (%v); "+
 		"rerun with --request-id %s --expires-at-ns <the original absolute expiry> (the one printed by the first run, "+
 		"or Meta.ExpiresNs of the snapshot whose Meta.Operation.id is %s in `sw-block ops chunk show`); never with a new --expires; "+
-		"replay with the same --request-id within the volume's next %d snapshot operations (creates and deletes): after that its receipt retires and the same id is a new request",
+		"the holder recognises a replay only while its original receipt is still retained: receipts live in a bounded %d-slot index, "+
+		"and when a new request needs room the oldest finished receipt is evicted, after which the same id is a new request",
 		requestID, why, requestID, requestID, chunkstore.SnapshotOperationsRetained)
 	return chunkResult("snapshot", nil, answer.Rekind(answer.Record(answer.PossiblyAdmitted, err), answer.Connection), stdout, stderr)
 }
@@ -94,7 +95,7 @@ func snapshotExistsHint(statusAddr string, body map[string]any, answerBody []byt
 	volumeID, _ := body["volumeID"].(string)
 	name, _ := body["name"].(string)
 	fmt.Fprintf(stderr, "sw-block ops chunk snapshot: snapshot %q exists; it is request %s's own when the holder's list "+
-		"(GET %s/chunk/snapshots?volume=%s&prefix=%s) gives it operationID %q: its receipt retired after %d newer snapshot operations, "+
-		"so the same id was a new request\n",
+		"(GET %s/chunk/snapshots?volume=%s&prefix=%s) gives it operationID %q: its receipt was evicted from the holder's bounded %d-slot index "+
+		"(when a new request needs room, the oldest finished receipt goes), so the same id was a new request\n",
 		name, requestID, strings.TrimRight(statusAddr, "/"), url.QueryEscape(volumeID), url.QueryEscape(name), requestID, chunkstore.SnapshotOperationsRetained)
 }

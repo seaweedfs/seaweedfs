@@ -176,8 +176,8 @@ func ValidateNewSnapshotName(name string) error {
 	return nil
 }
 
-// SnapshotOperationsRetained is how many snapshot operation receipts
-// (creates and deletes) a volume keeps; admission past it retires the oldest
-// finished one. A request id replays its original answer only while its
-// receipt is kept.
+// SnapshotOperationsRetained is the slot count of a volume's bounded
+// snapshot operation receipt index (creates and deletes). When a new request
+// needs room, the oldest finished receipt is evicted; a request id replays its
+// original answer only while its receipt is still retained.
 const SnapshotOperationsRetained = snapshotOperationLimit

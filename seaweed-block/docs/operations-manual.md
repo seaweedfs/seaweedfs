@@ -1083,9 +1083,10 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
   saved, do not invent one or repeat `--expires`: preserve the request id and diagnostics for investigation. A missing
   list entry does not prove non-admission. For future commands that may need replay, choose and record
   `--expires-at-ns` before the first attempt.
-- **The replay window:** a request id replays its original answer only while the holder keeps its receipt, within the
-  volume's next 4096 snapshot operations (creates and deletes); past that the oldest finished receipt retires. A replay
-  after that is a new request, with either expiry form. While the snapshot is kept it answers `snapshot_exists`; the
+- **The replay window:** a request id replays its original answer only while the holder still retains its receipt.
+  Receipts of a volume's snapshot creates and deletes live in a bounded 4096-slot index; when a new request needs room,
+  the oldest finished receipt is evicted. This is not a fixed number of later operations. A replay after its receipt
+  was evicted is a new request, with either expiry form. While the snapshot is kept it answers `snapshot_exists`; the
   snapshot is yours when the holder's list (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`) gives it
   `operationID` equal to your request id. Once the snapshot is gone, the replay creates a new one.
 - **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while

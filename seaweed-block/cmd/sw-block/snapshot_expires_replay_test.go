@@ -191,7 +191,7 @@ func TestSnapshotReplayKeepsTheAdmissionDeadline(t *testing.T) {
 	if sent := h.sent(); len(sent) != 1 {
 		t.Fatalf("sends %v (stderr %s); want no resend once the deadline leaves no time for it", sent, diag)
 	}
-	window := fmt.Sprintf("within the volume's next %d snapshot operations", chunkstore.SnapshotOperationsRetained)
+	window := fmt.Sprintf("only while its original receipt is still retained: receipts live in a bounded %d-slot index", chunkstore.SnapshotOperationsRetained)
 	if exit != 3 || !strings.Contains(out, "outcome_unknown") || !strings.Contains(out, "passed before the resend") || !strings.Contains(out, "--expires-at-ns") || !strings.Contains(out, window) {
 		t.Fatalf("exit %d out %s stderr %s; want outcome_unknown naming the deadline and the recovery", exit, out, diag)
 	}
@@ -273,7 +273,7 @@ func TestSnapshotExistsSaysHowToTellItIsYours(t *testing.T) {
 	}))
 	defer srv.Close()
 	exit, out, diag := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "daily", "--request-id", "req-1", "--expires-at-ns", "1796625760076773300")
-	want := []string{`operationID "req-1"`, srv.URL + "/chunk/snapshots?volume=v1&prefix=daily", fmt.Sprintf("after %d newer snapshot operations", chunkstore.SnapshotOperationsRetained)}
+	want := []string{`operationID "req-1"`, srv.URL + "/chunk/snapshots?volume=v1&prefix=daily", fmt.Sprintf("evicted from the holder's bounded %d-slot index", chunkstore.SnapshotOperationsRetained)}
 	for _, w := range want {
 		if !strings.Contains(diag, w) {
 			t.Fatalf("stderr %s; want %q", diag, w)
