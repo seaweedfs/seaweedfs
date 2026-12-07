@@ -327,8 +327,17 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	if drawing {
 		sp.refilling = false
 	}
-	if err != nil || result.Count <= 1 {
+	if err != nil {
+		// another upload's batch may have come in while the master failed
+		if sp := p.shapes[shape]; sp != nil {
+			if pooled := p.takeLocked(sp, p.now(), size); pooled != nil {
+				return pooled, nil
+			}
+		}
 		return result, err
+	}
+	if result.Count <= 1 {
+		return result, nil
 	}
 	b := p.newBatchLocked(result, p.now(), batch.ExpectedDataSize)
 	if b == nil {

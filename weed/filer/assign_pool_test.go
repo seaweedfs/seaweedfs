@@ -629,3 +629,28 @@ func TestAssignPoolDrawsOneBatchForABurst(t *testing.T) {
 		t.Fatalf("%d uploads missing together drew %d batches, want 1", burst+1, batches)
 	}
 }
+
+// An upload whose master call fails takes an id from a batch another upload
+// drew meanwhile.
+func TestAssignPoolUsesABatchThatCameInWhileTheMasterFailed(t *testing.T) {
+	p := newTestAssignPool(1)
+	p.master.err = errors.New("master is warming up")
+	shape := shapeOf(uploadRequest())
+	fid := needle.NewFileId(7, 0x500, 0x01020304)
+	p.master.onAssign = func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		sp := p.shapes[shape]
+		sp.batches = append(sp.batches, &assignBatch{
+			first:     *fid,
+			count:     assignPoolMinBatch,
+			result:    operation.AssignResult{Url: volumeUrl(7)},
+			drawnAt:   p.clock,
+			bytesLeft: assignPoolBatchBytes,
+		})
+	}
+	result := p.mustAssign(t)
+	if got := mustParseFid(t, result.Fid); got.VolumeId != 7 || got.Key != fid.Key {
+		t.Fatalf("got %s, want the first id of the batch that came in", result.Fid)
+	}
+}
