@@ -426,13 +426,18 @@ follow the state-storage and low-write-load guidance in section 1 before restart
 
 **The restart budget.** Running volumes keep serving through a blockmaster restart only if blockmaster serves
 again before their leases run out. With the default settings, a holder may serve until 20 s after its last grant
-(the 30 s lease less half the 20 s clock-skew bound) and renews after a third of the time it has left, so when
-blockmaster stops, each running holder has between 13.3 s and 20 s left. A holder reaches the restarted blockmaster
-up to about 2.4 s after it serves again (its reconnect back-off is capped at 2 s, plus jitter), so a restart that
-serves again within about 11 s interrupts no volume; after 20 s every running volume has fenced. A fenced volume
-stops I/O, its holder exits 75 and is started again by its unit 5 s later, and it serves again with its data once
-blockmaster renews its lease: at once if that renewal arrives within 30 s of blockmaster loading its state at
-startup, otherwise at the re-grant barrier, 50 s after that load.
+(the 30 s lease less half the 20 s clock-skew bound) and renews after a third of the time it has left. So when
+blockmaster stops, a holder whose renewals were succeeding until then has between 13.3 s and 20 s left; a holder
+whose renewals were already failing, because blockmaster was unhealthy before it stopped, can have less. While
+blockmaster is away, the holder retries its renewal each time after a third of the time it has left, and its link
+reconnects up to about 2.4 s after blockmaster serves again (its reconnect back-off is capped at 2 s, plus
+jitter); the first retry after that renews. So a restart that serves again within about 11 s interrupts no holder
+that was renewing normally; after 20 s every running volume has fenced. A fenced volume stops I/O, its holder
+exits 75 and is started again by its unit 5 s later, and it serves again with its data once blockmaster renews its
+lease. On a finalized cluster (format level 1, section 7) that is at once if the renewal arrives within 30 s of
+blockmaster loading its state at startup, otherwise at the re-grant barrier, 50 s after that load. On a cluster
+not yet finalized after an upgrade (format level 0), renewals and the re-grant barrier also wait for the persisted
+lease horizon plus the clock-skew bound, so recovery can take longer than these figures.
 
 The time to serve again grows with the number of volumes in the cluster spec and with the write load on the
 filesystem that holds blockmaster's state directory. Measured restarts to serving on test hosts:
@@ -442,8 +447,8 @@ filesystem that holds blockmaster's state directory. Measured restarts to servin
 | v1.1.1 | quiet (no extra write load) | 33 | 7.2 s |
 | v1.1.1 | quiet (no extra write load) | 999 | 44.6 s (every running volume fenced) |
 | v1.1.2 | quiet (no extra write load) | 999 | 5.9 s |
-| v1.1.2 | dedicated, under the buffered-write load of section 1 | as in section 1 | warm 1.6 s, cold 2.5 s (medians; warm maximum 13.2 s) |
-| v1.1.2 | shared, under the same load | as in section 1 | warm 31.3 s, cold 122.9 s (medians) |
+| v1.1.2 | dedicated, under the buffered-write load of section 1 | not recorded | warm 1.6 s, cold 2.5 s (medians; warm maximum 13.2 s) |
+| v1.1.2 | shared, under the same load | not recorded | warm 31.3 s, cold 122.9 s (medians) |
 
 The budget holds only with the state directory on its own filesystem: on a shared filesystem under write load, a
 restart outlasts every lease. These are measurements, not a promise. Keep the state directory on its own filesystem
