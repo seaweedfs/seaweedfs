@@ -290,9 +290,11 @@ func (ms *MasterServer) LookupVolume(ctx context.Context, req *master_pb.LookupV
 	// reported yet, so no part of the answer can be treated as authoritative.
 	// Callers retry Unavailable; a partial answer would let them take a
 	// missing volume as gone.
-	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.IsWarmingUp() {
+	// The whole window, even if the warm-up ended early: it did not wait for
+	// servers the previous leader had not told about.
+	if notFoundCount > 0 && ms.Topo.IsLeader() && ms.Topo.InWarmupWindow() {
 		glog.V(0).Infof("lookup volume warming up: topology is still loading (%d of %d not found)", notFoundCount, len(req.VolumeOrFileIds))
-		return nil, warmingUpError(ms.Topo.RemainingWarmupDuration())
+		return nil, warmingUpError(ms.Topo.RemainingWarmupWindow())
 	}
 
 	return resp, nil
@@ -527,12 +529,13 @@ func (ms *MasterServer) VolumeMarkReadonly(ctx context.Context, req *master_pb.V
 		if dn.Ip == req.Ip && dn.Port == int(req.Port) {
 			found = true
 			if req.IsReadonly {
-				vl.SetVolumeReadOnly(dn, vid)
+				// an older volume server does not say; its mark may take deletes
+				ms.Topo.SetVolumeReadOnly(vl, dn, vid, req.CanDelete == nil || req.GetCanDelete())
 				if pending := vl.GetPendingSize(vid); pending > 0 {
 					glog.V(0).Infof("volume %d marked readonly with %d pending bytes", vid, pending)
 				}
 			} else {
-				vl.SetVolumeWritable(dn, vid)
+				ms.Topo.SetVolumeWritable(vl, dn, vid)
 			}
 		}
 	}

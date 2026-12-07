@@ -1165,7 +1165,7 @@ func TestCommitCompactReadOnlyDropsTmpNeedleMap(t *testing.T) {
 			}
 
 			deleteNeedle(needles[1])
-			if err := store.MarkVolumeWritable(vid); err != nil {
+			if err := store.MarkVolumeWritable(vid, false); err != nil {
 				t.Fatalf("mark writable: %v", err)
 			}
 			deleteNeedle(needles[2])

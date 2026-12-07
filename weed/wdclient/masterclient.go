@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -203,6 +204,117 @@ type MasterClient struct {
 
 	lancePort  uint32
 	s3Endpoint string
+
+	// silentMasters holds, by http address, until when tryAllMasters leaves
+	// out each master this client left because it stopped answering, while
+	// there are other masters to try. Only the goroutine that keeps the
+	// client connected uses it.
+	silentMasters map[string]time.Time
+
+	// view is the whole view of the volume servers the vid map holds, from
+	// the leader's first pulse, which follows the volume locations a leader
+	// tells a client that connects, until the map resets for another leader.
+	viewLock sync.Mutex
+	view     volumeServerView
+}
+
+type volumeServerView struct {
+	master     pb.ServerAddress
+	generation uint64 // the vid map generation the view fills
+	wholeSince time.Time
+	heardAt    time.Time
+	// removedAt is when the leader last told of volumes leaving a server.
+	removedAt map[string]time.Time
+}
+
+// viewRemovalGrace is how shortly before the view ends a server may have had
+// volumes removed and still count as in it: a leader that shuts down drops
+// each server's volumes from its topology, and tells its clients, as it
+// closes the server's stream.
+const viewRemovalGrace = constants.MasterPulsePeriod
+
+// VolumeServerView is the whole view of the volume servers a master client
+// holds.
+type VolumeServerView struct {
+	// Servers hold volumes or ec shards in the view, or had some removed
+	// within viewRemovalGrace before HeardAt.
+	Servers []pb.ServerAddress
+	// From is the leader that told it, WholeSince when its first pulse
+	// arrived, and HeardAt when the client last heard from it.
+	From       pb.ServerAddress
+	WholeSince time.Time
+	HeardAt    time.Time
+}
+
+// VolumeServerView returns the whole view of the volume servers the vid map
+// holds, or nothing while it holds none.
+func (mc *MasterClient) VolumeServerView() VolumeServerView {
+	// Held over the vid map read as well: a removal is noted before the
+	// server's locations leave the map, so it is in one read or the other.
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	view := mc.view
+	var removed []pb.ServerAddress
+	for server, at := range view.removedAt {
+		if view.heardAt.Sub(at) <= viewRemovalGrace {
+			removed = append(removed, pb.ServerAddress(server))
+		}
+	}
+	if view.heardAt.IsZero() {
+		return VolumeServerView{}
+	}
+	servers, current := mc.vidMapClient.serversLearnedIn(view.generation)
+	if current != view.generation {
+		return VolumeServerView{}
+	}
+	for _, server := range removed {
+		if !slices.ContainsFunc(servers, server.Equals) {
+			servers = append(servers, server)
+		}
+	}
+	return VolumeServerView{Servers: servers, From: view.master, WholeSince: view.wholeSince, HeardAt: view.heardAt}
+}
+
+// heardWholeView notes that a message from master after its first pulse,
+// which arrived at heardAt, has been applied: the vid map holds the whole view
+// master told, as of heardAt. Not as of the end of applying it, however long
+// that took, which would age out the removals the message brought.
+func (mc *MasterClient) heardWholeView(master pb.ServerAddress, heardAt time.Time) {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	if mc.view.heardAt.IsZero() || !mc.view.master.Equals(master) {
+		mc.view = volumeServerView{master: master, generation: mc.vidMapClient.currentGeneration(), wholeSince: heardAt}
+	}
+	mc.view.heardAt = heardAt
+}
+
+// forgetView drops the whole view, which then counts only once a leader's
+// first pulse starts it over.
+func (mc *MasterClient) forgetView() {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	mc.view = volumeServerView{}
+}
+
+// noteRemoval notes that the leader of the whole view told of volumes leaving
+// server.
+func (mc *MasterClient) noteRemoval(server pb.ServerAddress) {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	if mc.view.heardAt.IsZero() {
+		return
+	}
+	if mc.view.removedAt == nil {
+		mc.view.removedAt = make(map[string]time.Time)
+	}
+	// A removal VolumeServerView no longer counts never counts again, as the
+	// view is only heard later.
+	for gone, at := range mc.view.removedAt {
+		if mc.view.heardAt.Sub(at) > viewRemovalGrace {
+			delete(mc.view.removedAt, gone)
+		}
+	}
+	mc.view.removedAt[server.ToHttpAddress()] = time.Now()
 }
 
 // SetAnnounceCh sets a channel that must be closed before this client
@@ -314,6 +426,9 @@ func (mc *MasterClient) SetOnVidMapResetFn(fn func()) {
 // resetVidMap starts a new vid map generation and tells OnVidMapReset.
 func (mc *MasterClient) resetVidMap() {
 	mc.vidMapClient.resetVidMap()
+	mc.viewLock.Lock()
+	mc.view = volumeServerView{}
+	mc.viewLock.Unlock()
 	mc.OnVidMapResetLock.RLock()
 	fn := mc.OnVidMapReset
 	mc.OnVidMapResetLock.RUnlock()
@@ -332,6 +447,42 @@ var masterSilenceTimeout = 3 * constants.MasterPulsePeriod
 // errMasterSilent ends a master stream that stayed silent past
 // masterSilenceTimeout.
 var errMasterSilent = errors.New("master went silent")
+
+// silentMasterSkip is how long tryAllMasters leaves out a master the client
+// left because it stopped answering: one master silence period. Until they
+// elect a new leader the followers still name the stopped one, and their
+// election timeout (10s by default) started when they last heard from it,
+// before this client noticed.
+var silentMasterSkip = 3 * constants.MasterPulsePeriod
+
+// leftSilentMaster starts the skip of master, which the client just left
+// because it stopped answering. Each such master keeps its own skip, so one
+// more going silent does not end the skip of an earlier one; skips that are
+// over are dropped.
+func (mc *MasterClient) leftSilentMaster(master pb.ServerAddress) {
+	now := time.Now()
+	for m, until := range mc.silentMasters {
+		if !now.Before(until) {
+			delete(mc.silentMasters, m)
+		}
+	}
+	if mc.silentMasters == nil {
+		mc.silentMasters = make(map[string]time.Time)
+	}
+	mc.silentMasters[master.ToHttpAddress()] = now.Add(silentMasterSkip)
+}
+
+// skipsSilentMaster reports whether tryAllMasters leaves master out as one
+// the client left because it stopped answering: until its silentMasterSkip
+// is over, and while masters holds one that is not skipped to try.
+func (mc *MasterClient) skipsSilentMaster(master pb.ServerAddress, masters []pb.ServerAddress) bool {
+	now := time.Now()
+	skipping := func(m pb.ServerAddress) bool {
+		until, ok := mc.silentMasters[m.ToHttpAddress()]
+		return ok && now.Before(until)
+	}
+	return skipping(master) && slices.ContainsFunc(masters, func(m pb.ServerAddress) bool { return !skipping(m) })
+}
 
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 	var nextHintedLeader, redirectedFrom pb.ServerAddress
@@ -356,8 +507,14 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 	}
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
+	// Dialing a master that just went silent again would only wait out
+	// another timeout, and a follower that has not seen the election yet
+	// would lead back to it.
+	skip := func(master pb.ServerAddress) bool {
+		return failed(master) || mc.skipsSilentMaster(master, masterAddrs)
+	}
 	for _, master := range masterAddrs {
-		if failed(master) {
+		if skip(master) {
 			continue
 		}
 		nextHintedLeader = mc.tryConnectToMaster(ctx, master)
@@ -367,7 +524,7 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 			markFailed(master)
 		}
 		for nextHintedLeader != "" {
-			if failed(nextHintedLeader) {
+			if skip(nextHintedLeader) {
 				break // don't follow redirect to a known-unreachable master
 			}
 			select {
@@ -473,11 +630,13 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		silence := time.AfterFunc(silenceTimeout, func() { cancel(errMasterSilent) })
 		defer silence.Stop()
 		pulsing := false
+		var receivedAt time.Time // when the message recv last returned arrived
 		recv := func() (*master_pb.KeepConnectedResponse, error) {
 			if pulsing {
 				silence.Reset(silenceTimeout)
 			}
 			resp, err := stream.Recv()
+			receivedAt = time.Now()
 			silence.Stop()
 			if err == nil && proto.Size(resp) == 0 {
 				pulsing = true
@@ -489,8 +648,19 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			case errors.Is(context.Cause(ctx), errMasterSilent):
 				glog.V(0).Infof("%s.%s masterClient heard nothing from %s for %v, reconnecting", mc.FilerGroup, mc.clientType, master, silenceTimeout)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
+				mc.leftSilentMaster(master)
+				if mc.skipsSilentMaster(master, mc.masterInstances()) {
+					glog.V(0).Infof("%s.%s masterClient tries the other masters before %s again for %v", mc.FilerGroup, mc.clientType, master, silentMasterSkip)
+				}
 			case isCanceledErr(err) || ctx.Err() != nil:
 				glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
+			case status.Code(err) == codes.ResourceExhausted:
+				// The master dropped an update to this client, so the vid
+				// map misses it: the view no longer counts, not even until
+				// the next stream starts it over.
+				glog.V(0).Infof("%s.%s masterClient missed updates from %s, reconnecting: %v", mc.FilerGroup, mc.clientType, master, err)
+				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
+				mc.forgetView()
 			default:
 				glog.V(0).Infof("%s.%s masterClient failed to receive from %s: %v", mc.FilerGroup, mc.clientType, master, err)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
@@ -540,6 +710,11 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 					glog.V(1).Infof("currentMaster %v redirected to leader %v", currentMaster, resp.VolumeLocation.Leader)
 					nextHintedLeader = pb.ServerAddress(resp.VolumeLocation.Leader)
 					stats.MasterClientConnectCounter.WithLabelValues(stats.RedirectedToLeader).Inc()
+					// A master that stopped leading may have dropped an update
+					// to this client, or left one undelivered, just before it
+					// said so. The leader it names is elected already, so a
+					// warm-up that could use this view has taken it.
+					mc.forgetView()
 					return nil
 				}
 				mc.updateVidMap(resp)
@@ -570,6 +745,11 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 					}
 				}
 				mc.OnLockRingUpdateLock.RUnlock()
+			}
+			// Only once the message is applied does the vid map hold the
+			// whole view as of when it arrived.
+			if pulsing {
+				mc.heardWholeView(master, receivedAt)
 			}
 			if err := ctx.Err(); err != nil {
 				if isCanceledErr(err) {
@@ -638,6 +818,9 @@ func (mc *MasterClient) updateVidMap(resp *master_pb.KeepConnectedResponse) {
 		PublicUrl:  resp.VolumeLocation.PublicUrl,
 		DataCenter: resp.VolumeLocation.DataCenter,
 		GrpcPort:   int(resp.VolumeLocation.GrpcPort),
+	}
+	if len(resp.VolumeLocation.DeletedVids) > 0 || len(resp.VolumeLocation.DeletedEcVids) > 0 {
+		mc.noteRemoval(loc.ServerAddress())
 	}
 	stillOnServer := addedVids(resp.VolumeLocation.NewVids, resp.VolumeLocation.DeletedVids)
 	// RemoteVids repeats ids NewVids already carries, so the tier is settled

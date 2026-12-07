@@ -59,6 +59,12 @@ type VolumeServer struct {
 	// a master that just dropped the stream is usually restarting.
 	leaderLostAt atomic.Int64
 
+	// silentMasters holds, by http address, until when heartbeatOnce asks the
+	// other masters for the leader instead of dialing each master a
+	// heartbeat stream left because it stopped answering. Only the heartbeat
+	// goroutine uses it.
+	silentMasters map[string]time.Time
+
 	needleMapKind                 storage.NeedleMapKind
 	ldbTimout                     int64
 	FixJpgOrientation             bool

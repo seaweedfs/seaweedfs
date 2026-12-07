@@ -11,10 +11,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -173,8 +176,15 @@ const lostStoreDetail = "this replica's local store is missing or was re-created
 // authority fact and the provider's generation-bound foreign-HEAD proof.
 // durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
 // reason store_format_newer for a store written by a newer format (no
-// restart can open it), else 1 as before.
+// restart can open it), or 75 for a timed-out conditional HEAD startup
+// probe. A deadline alone is not evidence of a full store.
 func durableOpenFatalExit(err error) (int, string) {
+	if errors.Is(err, chunkstore.ErrConditionalHead) && (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+		return exitWorkspaceRetry, "startup_probe_timeout"
+	}
+	if (errors.Is(err, chunkstore.ErrConditionalHead) || errors.Is(err, chunkstore.ErrNotSingleFiler)) && status.Code(err) == codes.Unavailable {
+		return exitWorkspaceRetry, "remote_unavailable"
+	}
 	if errors.Is(err, storage.ErrStoreFormatNewer) {
 		return exitWorkspaceSuperseded, "store_format_newer"
 	}
@@ -370,4 +380,41 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	out.facts.Generation = gen
 	out.facts.Superseded = out.reason == "superseded"
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
+}
+
+// Both startup branches latch this outcome before cleanup. Only the process
+// supervisor owns the diagnostic file and final line.
+func durableStartupFailure(err error, fallbackReason string) workspaceExit {
+	code, reason := durableOpenFatalExit(err)
+	if reason == "storage_open_failed" {
+		reason = fallbackReason
+	}
+	out := workspaceExit{code: code, reason: reason, detail: err.Error(), facts: holderExitFacts{Cause: boundedExitCause(err.Error())}}
+	switch reason {
+	case "startup_probe_timeout":
+		out.detail = "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store that stays full can also stall the filer metadata - add capacity"
+	case "remote_unavailable":
+		out.detail = "restore filer connectivity, then relaunch"
+	case "store_lost":
+		out.detail = lostStoreDetail
+	case "store_format_newer":
+		out.detail = "the local store was written by a newer version: run a newer binary"
+	}
+	return out
+}
+
+// These two production boundaries select the reason before their resource
+// owners close. Cleanup is supplied by runVolume; it cannot arbitrate the exit.
+func (exits *processExit) providerStartupFailure(err error, cleanup func()) int {
+	out := durableStartupFailure(err, "provider_open_failed")
+	exits.result(out)
+	cleanup()
+	return exits.result(out)
+}
+
+func (exits *processExit) storageStartupFailure(err error, cleanup func()) int {
+	out := durableStartupFailure(err, "storage_open_failed")
+	exits.result(out)
+	cleanup()
+	return exits.result(out)
 }

@@ -435,6 +435,7 @@ impl VolumeGrpcService {
         &self,
         info: &MasterVolumeInfo,
         is_readonly: bool,
+        can_delete: bool,
     ) -> Result<(), Status> {
         // VolumeMarkReadonly mutates raft-replicated master topology, so it must
         // reach the leader the heartbeat confirmed. On "Not current leader",
@@ -448,7 +449,7 @@ impl VolumeGrpcService {
             return Err(Status::unavailable("no master leader known"));
         }
         match self
-            .volume_mark_readonly_on_master(&master_url, info, is_readonly)
+            .volume_mark_readonly_on_master(&master_url, info, is_readonly, can_delete)
             .await
         {
             Err(e) if is_not_leader_status(&e) => {
@@ -463,7 +464,7 @@ impl VolumeGrpcService {
                         master_url
                     ))
                 })?;
-                self.volume_mark_readonly_on_master(&leader, info, is_readonly)
+                self.volume_mark_readonly_on_master(&leader, info, is_readonly, can_delete)
                     .await
             }
             result => result,
@@ -475,6 +476,7 @@ impl VolumeGrpcService {
         master_url: &str,
         info: &MasterVolumeInfo,
         is_readonly: bool,
+        can_delete: bool,
     ) -> Result<(), Status> {
         let grpc_addr = parse_grpc_address(master_url).map_err(|e| {
             Status::internal(format!("invalid master address {}: {}", master_url, e))
@@ -497,6 +499,7 @@ impl VolumeGrpcService {
                 ttl: info.ttl,
                 disk_type: info.disk_type.clone(),
                 is_readonly,
+                can_delete: is_readonly.then_some(can_delete),
                 ..Default::default()
             })
             .await
@@ -539,7 +542,8 @@ impl VolumeGrpcService {
         };
 
         // Step 1: stop master from redirecting traffic here
-        self.notify_master_volume_readonly(&info, true).await?;
+        self.notify_master_volume_readonly(&info, true, can_delete)
+            .await?;
 
         // Step 2: mark local volume readonly; Go's MarkVolumeReadonly errors
         // when the volume left the store during the step-1 master round trip.
@@ -562,7 +566,8 @@ impl VolumeGrpcService {
         self.state.volume_state_notify.notify_one();
 
         // Step 3: notify master again to cover heartbeat race
-        self.notify_master_volume_readonly(&info, true).await?;
+        self.notify_master_volume_readonly(&info, true, can_delete)
+            .await?;
         Ok(())
     }
 
@@ -2200,7 +2205,7 @@ impl VolumeServer for VolumeGrpcService {
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("volume {} not found", vid)))
                 .and_then(|(_, vol)| {
-                    vol.set_writable()
+                    vol.set_writable(req.only_can_delete)
                         .map_err(|e| Status::internal(e.to_string()))
                 });
             if res.is_ok() {
@@ -2210,9 +2215,16 @@ impl VolumeServer for VolumeGrpcService {
         };
 
         // Step 2: Go returns early if marking failed (L198-200), before notifying master.
-        mark_result?;
+        if !mark_result? {
+            // the master's quarantine lift raced a newer freeze, such as an encode's
+            tracing::info!("volume {} keeps its strict read-only mark", vid);
+            return Ok(Response::new(
+                volume_server_pb::VolumeMarkWritableResponse {},
+            ));
+        }
         // Step 3: enable master to redirect traffic here
-        self.notify_master_volume_readonly(&info, false).await?;
+        self.notify_master_volume_readonly(&info, false, false)
+            .await?;
         Ok(Response::new(
             volume_server_pb::VolumeMarkWritableResponse {},
         ))
@@ -4043,6 +4055,10 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
 
         if req.full_teardown {
+            // Both teardowns hold the lifecycle lock that copies, mounts and rebuilds
+            // of this vid hold, so a fenced teardown's generation check and removal
+            // cannot straddle the install of a newer generation.
+            let _lifecycle = self.state.ec_lifecycle_lock(vid).lock_owned().await;
             if req.encode_ts_ns == 0 {
                 // Blanket teardown (shell pre-encode cleanup / pre-upgrade caller): evict
                 // the volume and wipe every EC artifact for it on every disk, not just the
@@ -4052,7 +4068,6 @@ impl VolumeServer for VolumeGrpcService {
                 //
                 // Unload every disk holding the vid (Go's Store.UnloadEcVolume):
                 // each registration returns its descriptors and ec_shards gauge.
-                let _lifecycle = self.state.ec_lifecycle_lock(vid).lock_owned().await;
                 {
                     let mut store = self.state.store.write().unwrap();
                     store.unload_ec_volume(vid);
@@ -11063,6 +11078,39 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), handler)
             .await
             .expect("full teardown did not finish after the copy released the lifecycle lock")
+            .ok();
+    }
+
+    // A generation-fenced full teardown waits out an in-flight copy too: the
+    // copy may be installing a newer generation the fence must see.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_fenced_full_teardown_waits_for_in_flight_copy() {
+        let (dest, _dest_tmp, _dir) = ec_copy_destination().await;
+        let lifecycle = dest
+            .state
+            .ec_lifecycle_lock(VolumeId(65))
+            .lock_owned()
+            .await;
+        let handler = dest.volume_ec_shards_delete(Request::new(
+            volume_server_pb::VolumeEcShardsDeleteRequest {
+                volume_id: 65,
+                collection: "col".to_string(),
+                full_teardown: true,
+                encode_ts_ns: 1_700_000_000_000_000_000,
+                ..Default::default()
+            },
+        ));
+        tokio::pin!(handler);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut handler)
+                .await
+                .is_err(),
+            "fenced teardown ran while a copy of the same volume held its lifecycle lock"
+        );
+        drop(lifecycle);
+        tokio::time::timeout(std::time::Duration::from_secs(10), handler)
+            .await
+            .expect("fenced teardown did not finish after the copy released the lifecycle lock")
             .ok();
     }
 

@@ -241,7 +241,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// setting. Surface them as headers so every downstream parse sees them.
 	// This runs after the ACL check above: it re-authenticates the request, and
 	// these headers are not in the client's SignedHeaders.
-	if !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
+	requestsEncryption := IsSSECRequest(r) || r.Header.Get(s3_constants.AmzServerSideEncryption) != ""
+	if !requestsEncryption {
 		encryptionConfig, encErr := s3a.GetBucketEncryptionConfig(dstBucket)
 		switch {
 		case encErr == nil:
@@ -285,7 +286,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
 	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored.
-	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass) && srcVersioningState != s3_constants.VersioningEnabled {
+	// A self-copy that asks for encryption is how an object is re-encrypted in place;
+	// the bucket's default encryption doesn't count as asking.
+	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption) && srcVersioningState != s3_constants.VersioningEnabled {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}
@@ -325,15 +328,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	replacesSource := copyReplacesSourceEntry(sameDestination, dstVersioningState, srcVersionId)
-	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging)
-
 	// A self-copy that only changes the storage class updates the object in
-	// place and has to keep its encryption as stored. The direct strategy
-	// compares only KMS key IDs, so SSE-KMS requests stay rejected too.
-	if storageClassOnlySelfCopy && IsSSEKMSRequest(r) {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
-		return
-	}
+	// place, so it is refused below unless its encryption stays as stored.
+	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging || requestsEncryption)
 
 	// The metadata-only self-copy moves no data and is never kept alive; it
 	// decides on the filled entry, so a remote-only source it may take is

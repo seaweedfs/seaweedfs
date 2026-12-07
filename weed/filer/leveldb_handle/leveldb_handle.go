@@ -4,6 +4,13 @@
 // returns it for every later write until the database is reopened. Corruption
 // reopens through leveldb.Recover, which drops the damaged blocks; a plain
 // open would load the same table and fail again.
+//
+// Batches larger than the write buffer go through the journal too, whatever
+// the caller's options say. goleveldb otherwise writes such a batch as a
+// transaction, and a failed OpenTransaction or Commit keeps the database write
+// lock: every later write waits for it until the database is closed, and when
+// OpenTransaction failed, so does the Close a reopen begins with. The database
+// then stays stuck after the storage recovers.
 package leveldb_handle
 
 import (
@@ -67,11 +74,23 @@ func OpenFile(path string, o *opt.Options) (*DB, error) {
 }
 
 func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
+	o = withoutBatchTransactions(o)
 	db, err := open(stor, o, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1)}, nil
+}
+
+// withoutBatchTransactions returns a copy of o that writes large batches
+// through the journal; see the package comment.
+func withoutBatchTransactions(o *opt.Options) *opt.Options {
+	c := opt.Options{}
+	if o != nil {
+		c = *o
+	}
+	c.DisableLargeBatchTransaction = true
+	return &c
 }
 
 func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error) {

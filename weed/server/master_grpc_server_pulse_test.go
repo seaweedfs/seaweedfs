@@ -4,13 +4,17 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/raft"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
@@ -58,6 +62,145 @@ func (s *pulseRecordingStream) pulseCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pulses
+}
+
+// stalledClientStream registers a filer, and stops reading at the first
+// volume location broadcast until release is closed.
+type stalledClientStream struct {
+	grpc.ServerStream
+	ctx        context.Context
+	release    chan struct{}
+	registered bool
+}
+
+func (s *stalledClientStream) Context() context.Context { return s.ctx }
+
+func (s *stalledClientStream) Recv() (*master_pb.KeepConnectedRequest, error) {
+	if !s.registered {
+		s.registered = true
+		return &master_pb.KeepConnectedRequest{ClientType: cluster.FilerType, ClientAddress: "10.0.0.9:8888"}, nil
+	}
+	<-s.ctx.Done()
+	return nil, s.ctx.Err()
+}
+
+func (s *stalledClientStream) Send(resp *master_pb.KeepConnectedResponse) error {
+	if len(resp.GetVolumeLocation().GetNewVids()) > 0 {
+		<-s.release
+	}
+	return nil
+}
+
+// A client whose channel is full misses the update a broadcast drops, while
+// the pulses that follow would still let it read its view as whole: its
+// stream ends, so that it reconnects and starts over from a full snapshot.
+func TestKeepConnectedEndsTheStreamOfAClientThatMissedAnUpdate(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.Topo.RaftServer = namedLeaderRaftServer{}
+	ms.Cluster = cluster.NewCluster()
+	ms.LockRingManager = cluster.NewLockRingManager(nil)
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &stalledClientStream{ctx: ctx, release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- ms.KeepConnected(stream) }()
+	require.Eventually(t, func() bool {
+		ms.clientChansLock.RLock()
+		defer ms.clientChansLock.RUnlock()
+		return len(ms.clientChans) == 1
+	}, 5*time.Second, 10*time.Millisecond, "test setup: the client did not register")
+
+	// One taken by the stalled send, a channel full, and one dropped.
+	for vid := uint32(1); vid <= 10002; vid++ {
+		ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{
+			Url: "10.0.0.1:8080", PublicUrl: "10.0.0.1:8080", NewVids: []uint32{vid},
+		}})
+	}
+	close(stream.release)
+	select {
+	case err := <-done:
+		require.Equal(t, codes.ResourceExhausted, status.Code(err), "KeepConnected ended with %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream of a client that missed an update went on")
+	}
+}
+
+// switchingRaftServer leads, naming itself, until follow is set; then it
+// follows the leader it names.
+type switchingRaftServer struct {
+	namedLeaderRaftServer
+	follow atomic.Bool
+}
+
+func (s *switchingRaftServer) State() string {
+	if s.follow.Load() {
+		return raft.Follower
+	}
+	return raft.Leader
+}
+
+func (s *switchingRaftServer) Leader() string {
+	if s.follow.Load() {
+		return "127.0.0.1:9334"
+	}
+	return "127.0.0.1:9333"
+}
+
+func (s *switchingRaftServer) Name() string { return "127.0.0.1:9333" }
+
+// A client that missed an update is told so even when this master stops
+// leading meanwhile: the redirect it would get instead leaves it the view
+// that misses the update.
+func TestKeepConnectedTellsAClientItMissedAnUpdateAheadOfARedirect(t *testing.T) {
+	saved := masterPulsePeriod
+	masterPulsePeriod = time.Millisecond
+	defer func() { masterPulsePeriod = saved }()
+
+	// The update dropped and the pulse due are both ready when the stalled
+	// send returns; over the rounds the select takes each first.
+	for round := 0; round < 30; round++ {
+		raftServer := &switchingRaftServer{}
+		ms := newLeaderMaster()
+		ms.Topo.RaftServer = raftServer
+		ms.Cluster = cluster.NewCluster()
+		ms.LockRingManager = cluster.NewLockRingManager(nil)
+		ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		stream := &stalledClientStream{ctx: ctx, release: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() { done <- ms.KeepConnected(stream) }()
+		var messages chan *master_pb.KeepConnectedResponse
+		require.Eventually(t, func() bool {
+			ms.clientChansLock.RLock()
+			defer ms.clientChansLock.RUnlock()
+			for _, ch := range ms.clientChans {
+				messages = ch
+			}
+			return messages != nil
+		}, 5*time.Second, time.Millisecond, "test setup: the client did not register")
+
+		ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{
+			Url: "10.0.0.1:8080", PublicUrl: "10.0.0.1:8080", NewVids: []uint32{1},
+		}})
+		require.Eventually(t, func() bool { return len(messages) == 0 },
+			5*time.Second, time.Millisecond, "test setup: the update was not taken")
+		raftServer.follow.Store(true)
+		overflow, _ := ms.clientOverflows.Load(messages)
+		overflow.(*clientOverflow).drop()
+		time.Sleep(10 * time.Millisecond)
+		close(stream.release)
+
+		select {
+		case err := <-done:
+			require.Equal(t, codes.ResourceExhausted, status.Code(err), "round %d: KeepConnected ended with %v", round, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d: KeepConnected went on", round)
+		}
+		cancel()
+	}
 }
 
 // While it leads, a master pulses each client stream with an empty response,

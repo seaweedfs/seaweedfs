@@ -546,6 +546,8 @@ message VolumeMarkReadonlyRequest {
   uint32 ttl = 8;
   string disk_type = 9;
   bool is_readonly = 10;
+  // set with is_readonly: whether the mark still takes deletes
+  optional bool can_delete = 11;
 }
 message VolumeMarkReadonlyResponse {
 }

@@ -35,7 +35,7 @@ func TestCertificatePoolSkipsUnparseableAlternatives(t *testing.T) {
 			if got := baseline.AppendCertsFromPEM(row.bundle); got != row.valid {
 				t.Fatalf("baseline loaded=%v want=%v", got, row.valid)
 			}
-			pool, err := answer.CertificatePool(row.bundle, time.Now())
+			pool, err := answer.CertificatePool("ca.pem", row.bundle, time.Now())
 			if row.valid {
 				if err != nil || !pool.Equal(baseline) {
 					t.Fatalf("pool=%v err=%v; want the baseline pool", pool, err)
@@ -78,7 +78,7 @@ func TestCertificatePoolHeaderDoesNotMakeExpiredRootsCurrent(t *testing.T) {
 	if !baseline.AppendCertsFromPEM(bundle) || !onlyExpired.AppendCertsFromPEM(expiredPEM) || !baseline.Equal(onlyExpired) {
 		t.Fatal("fixture must load only the expired root")
 	}
-	pool, err := answer.CertificatePool(bundle, now)
+	pool, err := answer.CertificatePool("ca.pem", bundle, now)
 	if err == nil || pool != nil {
 		t.Fatalf("header-bearing certificate rescued expired roots: pool=%v err=%v", pool, err)
 	}

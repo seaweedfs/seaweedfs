@@ -384,6 +384,9 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				return err
 			}
 		}
+		// The leader change this heartbeat's lists are applied under: they
+		// count only for its warm-up.
+		warmupTerm := ms.Topo.WarmupTerm()
 		priorState := reportsPriorClusterState(heartbeat, ms.Topo.GetTopologyId(), ms.Topo.GetMaxVolumeId())
 		if (dn == nil && heartbeat.Ip != "") || priorState {
 			ms.Topo.NoteAllocationEvidence()
@@ -529,6 +532,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
 			}
+			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupVolumes)
 		}
 
 		// A full volume list is the heartbeat section that settles what a
@@ -572,7 +576,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
 			}
-
+			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
 		}
 		if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
 			ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: message})
@@ -775,10 +779,22 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		}
 	}()
 
+	// A dropped update leaves the client's vid map short of it, while the
+	// pulses that follow still read as a whole view, which a follower's
+	// master client uses to end the warm-up should this leader stop: end the
+	// stream instead, with ResourceExhausted, on which the client forgets its
+	// view and reconnects to start over from a full snapshot.
+	dropped := ms.clientDropped(messageChan)
+	missedUpdates := func() error {
+		glog.V(0).Infof("=> client %v missed volume location updates, ending its stream", clientName)
+		return status.Error(codes.ResourceExhausted, "missed volume location updates; reconnect for a full snapshot")
+	}
 	ticker := time.NewTicker(masterPulsePeriod)
 	defer ticker.Stop()
 	for {
 		select {
+		case <-dropped:
+			return missedUpdates()
 		case message, ok := <-messageChan:
 			if !ok {
 				// a closed channel receives nil forever; without this check the
@@ -793,6 +809,13 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 				return err
 			}
 		case <-ticker.C:
+			// Ahead of a redirect, which the client follows without
+			// forgetting its view.
+			select {
+			case <-dropped:
+				return missedUpdates()
+			default:
+			}
 			if !ms.Topo.IsLeader() {
 				stats.MasterRaftIsleader.Set(0)
 				stats.MasterAdminLock.Reset()
@@ -879,9 +902,32 @@ func (ms *MasterServer) broadcastToClients(message *master_pb.KeepConnectedRespo
 		default:
 			stats.MasterBroadcastToFullErrorCounter.Inc()
 			glog.Errorf("broadcastToClients %s message full", client)
+			if overflow, ok := ms.clientOverflows.Load(ch); ok {
+				overflow.(*clientOverflow).drop()
+			}
 		}
 	}
 	ms.clientChansLock.RUnlock()
+}
+
+// clientOverflow is closed once a broadcast to a client found the client's
+// channel full and was dropped: the client's vid map then misses that
+// update, while the pulses that follow still read as a whole view.
+type clientOverflow struct {
+	once    sync.Once
+	dropped chan struct{}
+}
+
+func (o *clientOverflow) drop() { o.once.Do(func() { close(o.dropped) }) }
+
+// clientDropped returns what is closed once a broadcast to the client
+// receiving on messageChan is dropped, or nil, never ready, for a channel
+// that addClient did not register.
+func (ms *MasterServer) clientDropped(messageChan chan *master_pb.KeepConnectedResponse) <-chan struct{} {
+	if overflow, ok := ms.clientOverflows.Load(messageChan); ok {
+		return overflow.(*clientOverflow).dropped
+	}
+	return nil
 }
 
 // broadcastVolumeLocationsToClients notifies connected clients about newly created volume locations.
@@ -919,6 +965,7 @@ func (ms *MasterServer) addClient(filerGroup, clientType string, clientAddress p
 	// trying to send to it in SendHeartbeat and so we can't lock the
 	// clientChansLock to remove the channel and we're stuck writing to it
 	messageChan = make(chan *master_pb.KeepConnectedResponse, 10000)
+	ms.clientOverflows.Store(messageChan, &clientOverflow{dropped: make(chan struct{})})
 
 	ms.clientChansLock.Lock()
 	ms.clientChans[clientName] = messageChan
@@ -938,6 +985,7 @@ func (ms *MasterServer) deleteClient(clientName string, messageChan chan *master
 	// safe under the write lock: broadcasters send while holding the read
 	// lock and only to channels found in the map
 	close(messageChan)
+	ms.clientOverflows.Delete(messageChan)
 	ms.clientChansLock.Unlock()
 }
 

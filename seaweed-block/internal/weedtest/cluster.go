@@ -35,11 +35,20 @@ const host = "127.0.0.1"
 // Options shape a cluster: the master's volume size limit (MB), the volume
 // server's volume count (-max), the contents of a security.toml in the
 // cluster's directory ("" for none), and Ready, which reports whether the
-// started cluster serves (nil: its filer's gRPC port listens).
+// started cluster serves (nil: its filer's gRPC port listens). Volumes, when
+// set, replaces the one volume server with one per element, each in its
+// data center and rack with its own -max.
 type Options struct {
 	SizeMB, Max int
 	Security    string
 	Ready       func(filerGRPC string) error
+	Volumes     []Volume
+}
+
+// Volume is one volume server of a cluster with a topology.
+type Volume struct {
+	DataCenter, Rack string
+	Max              int
 }
 
 // Cluster is one started weed cluster.
@@ -47,7 +56,11 @@ type Cluster struct {
 	Master, FilerHTTP, FilerGRPC string
 	Dir                          string   // this start's directory (server logs: <role>.log)
 	Starts                       []string // the directory of every start, the discarded ones first
-	procs                        []*proc
+	// VolumeURLs are the volume servers' host:port, in Options.Volumes
+	// order (one element without a topology).
+	VolumeURLs []string
+	procs      []*proc
+	volumes    []*proc
 }
 
 type proc struct {
@@ -87,7 +100,15 @@ func Start(t testing.TB, weed, dir string, o Options) *Cluster {
 func startOnce(t testing.TB, weed, dir string, o Options) (*Cluster, error) {
 	t.Helper()
 	c := &Cluster{Dir: dir}
-	for _, d := range []string{"m", "v", "f"} {
+	vols := o.Volumes
+	if len(vols) == 0 {
+		vols = []Volume{{Max: o.Max}}
+	}
+	dirs := []string{"m", "f"}
+	for i := range vols {
+		dirs = append(dirs, volumeDir(i))
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -104,8 +125,22 @@ func startOnce(t testing.TB, weed, dir string, o Options) (*Cluster, error) {
 	if err := c.listening(m, c.Master, 20*time.Second); err != nil {
 		return c, err
 	}
-	vp := PickPair(t, used, "volume")
-	c.start(t, weed, "volume", "volume", "-ip="+host, fmt.Sprintf("-port=%d", vp), "-dir="+filepath.Join(dir, "v"), "-master="+c.Master, fmt.Sprintf("-max=%d", o.Max))
+	for i, v := range vols {
+		vp := PickPair(t, used, "volume")
+		role := "volume"
+		if i > 0 {
+			role = fmt.Sprintf("volume%d", i)
+		}
+		args := []string{"volume", "-ip=" + host, fmt.Sprintf("-port=%d", vp), "-dir=" + filepath.Join(dir, volumeDir(i)), "-master=" + c.Master, fmt.Sprintf("-max=%d", v.Max)}
+		if v.DataCenter != "" {
+			args = append(args, "-dataCenter="+v.DataCenter)
+		}
+		if v.Rack != "" {
+			args = append(args, "-rack="+v.Rack)
+		}
+		c.volumes = append(c.volumes, c.start(t, weed, role, args...))
+		c.VolumeURLs = append(c.VolumeURLs, fmt.Sprintf("%s:%d", host, vp))
+	}
 	fp := PickPair(t, used, "filer")
 	c.FilerHTTP = fmt.Sprintf("%s:%d", host, fp)
 	c.FilerGRPC = fmt.Sprintf("%s:%d", host, fp+10000)
@@ -134,6 +169,27 @@ func startOnce(t testing.TB, weed, dir string, o Options) (*Cluster, error) {
 	// A server that could not bind its port has exited by now, even when
 	// another process answered on that port.
 	return c, c.exited()
+}
+
+// volumeDir is the i-th volume server's directory ("v" for the first, as
+// a cluster without a topology has always used).
+func volumeDir(i int) string {
+	if i == 0 {
+		return "v"
+	}
+	return fmt.Sprintf("v%d", i)
+}
+
+// StopVolume kills the i-th volume server (Options.Volumes order) and waits
+// for its exit. It stays stopped; the cluster's cleanup still reaps it.
+func (c *Cluster) StopVolume(i int) error {
+	if i < 0 || i >= len(c.volumes) {
+		return fmt.Errorf("weedtest: no volume server %d (have %d)", i, len(c.volumes))
+	}
+	if !c.volumes[i].stop() {
+		return fmt.Errorf("weedtest: volume server %d did not exit after kill", i)
+	}
+	return nil
 }
 
 // start launches one server of this start; it is stopped when t ends.

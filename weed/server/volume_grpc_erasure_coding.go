@@ -855,14 +855,18 @@ func (vs *VolumeServer) VolumeEcShardsDelete(ctx context.Context, req *volume_se
 	bName := erasure_coding.EcShardBaseFileName(req.Collection, int(req.VolumeId))
 
 	if req.FullTeardown {
+		// Both teardowns hold the lifecycle lock, which copies, mounts and rebuilds
+		// of this vid also hold. For the fenced teardown this makes the generation
+		// check and the removal one step: a newer generation installed in between
+		// would otherwise be removed on the strength of the older one read before.
+		lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
+		lifecycle.Lock()
+		defer lifecycle.Unlock()
 		if req.EncodeTsNs == 0 {
 			// Blanket teardown (shell pre-encode cleanup / pre-upgrade caller): evict the
 			// volume and wipe every EC artifact for it on every disk, not just the listed
 			// shards, so a remote node retains no stale generation a fresh copy collides with.
 			glog.V(0).Infof("ec volume %s full teardown", bName)
-			lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
-			lifecycle.Lock()
-			defer lifecycle.Unlock()
 			vs.store.UnloadEcVolume(needle.VolumeId(req.VolumeId))
 			for _, location := range vs.store.Locations {
 				dataBase := storage.VolumeFileName(location.Directory, req.Collection, int(req.VolumeId))
