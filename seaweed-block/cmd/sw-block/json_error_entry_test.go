@@ -250,3 +250,33 @@ func TestJSONShellRefusesBeforeMasterAndKeepsCompletedWords(t *testing.T) {
 		assertJSONEntryFailure(t, exit, out, diag, 2, "bad_request")
 	}
 }
+
+func TestJSONOutputFailureRetainsEachExistingBoundaryExit(t *testing.T) {
+	t.Run("relayed chunk failure", func(t *testing.T) {
+		server, requests := chunkServer(t, 503, `{"code":"remote_unavailable","retryable":true,"message":"filer unavailable"}`)
+		out := &rejectedJSONWriter{}
+		var diag bytes.Buffer
+		exit := chunkPost("snapshot", server.URL, "/chunk/snapshot", time.Second, map[string]any{"requestID": "req-1"}, out, &diag)
+		if exit != 1 || out.calls != 1 || len(*requests) != 1 || !strings.Contains(diag.String(), "write the error") {
+			t.Fatalf("exit=%d writes=%d calls=%d: %s", exit, out.calls, len(*requests), diag.String())
+		}
+	})
+	t.Run("local chunk failure", func(t *testing.T) {
+		out := &rejectedJSONWriter{}
+		var diag bytes.Buffer
+		exit := chunkWriteFailure("snapshot", out, &diag, 75, "remote_unavailable", "filer unavailable", true)
+		if exit != 75 || out.calls != 1 || !strings.Contains(diag.String(), "write the error") {
+			t.Fatalf("exit=%d writes=%d: %s", exit, out.calls, diag.String())
+		}
+	})
+	t.Run("observation success result", func(t *testing.T) {
+		addr, closeMaster := startInspectionMaster(t)
+		defer closeMaster()
+		out := &rejectedJSONWriter{}
+		var diag bytes.Buffer
+		exit := run([]string{"ops", "cluster", "--master-api", addr, "-o", "json"}, out, &diag)
+		if exit != 0 || out.calls != 1 || !strings.Contains(diag.String(), "JSON output: output unavailable") {
+			t.Fatalf("existing success exit changed: exit=%d writes=%d: %s", exit, out.calls, diag.String())
+		}
+	})
+}

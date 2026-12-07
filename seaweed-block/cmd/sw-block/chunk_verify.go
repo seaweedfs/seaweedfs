@@ -294,6 +294,7 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 	}{Verify: res}
 	policy, detail := chunkAnswerFor(err, answer.ChunkVerify)
 	body.Code, body.Message, body.Retryable = policy.Code, detail, policy.Retryable
+	body.Error = newCLIJSONError(policy, detail, policy.Exit)
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
 	chunkResult("verify", body, nil, stdout, stderr)
 	return policy.Exit

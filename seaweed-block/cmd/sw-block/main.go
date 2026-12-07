@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
@@ -983,17 +984,20 @@ func runOpsInventory(args []string, stdout, stderr io.Writer) int {
 }
 
 func runOpsCluster(args []string, stdout, stderr io.Writer) int {
-	cluster, out, code := loadObservationCluster("sw-block ops cluster", args, stderr)
+	cluster, out, code := loadObservationCluster("sw-block ops cluster", args, stderr, stdout)
 	if code != ops.VolumeStatusExitOK {
 		return code
 	}
 	if out == "json" {
 		raw, err := ops.MarshalObservationJSON(cluster)
 		if err != nil {
+			writeCLIJSONError(stdout, stderr, cliJSONGuard("internal", err.Error(), answer.Shell, ops.VolumeStatusExitInvalid))
 			fmt.Fprintf(stderr, "sw-block ops cluster: %v\n", err)
 			return ops.VolumeStatusExitInvalid
 		}
-		_, _ = stdout.Write(raw)
+		if err := writeAll(stdout, raw); err != nil {
+			fmt.Fprintf(stderr, "JSON output: %v\n", err)
+		}
 		return ops.VolumeStatusExitOK
 	}
 	fmt.Fprint(stdout, ops.RenderClusterEvidenceText(cluster))
@@ -1001,17 +1005,20 @@ func runOpsCluster(args []string, stdout, stderr io.Writer) int {
 }
 
 func runOpsVolumes(args []string, stdout, stderr io.Writer) int {
-	cluster, out, code := loadObservationCluster("sw-block ops volumes", args, stderr)
+	cluster, out, code := loadObservationCluster("sw-block ops volumes", args, stderr, stdout)
 	if code != ops.VolumeStatusExitOK {
 		return code
 	}
 	if out == "json" {
 		raw, err := ops.MarshalObservationJSON(cluster.Volumes)
 		if err != nil {
+			writeCLIJSONError(stdout, stderr, cliJSONGuard("internal", err.Error(), answer.Shell, ops.VolumeStatusExitInvalid))
 			fmt.Fprintf(stderr, "sw-block ops volumes: %v\n", err)
 			return ops.VolumeStatusExitInvalid
 		}
-		_, _ = stdout.Write(raw)
+		if err := writeAll(stdout, raw); err != nil {
+			fmt.Fprintf(stderr, "JSON output: %v\n", err)
+		}
 		return ops.VolumeStatusExitOK
 	}
 	for _, volume := range cluster.Volumes {
@@ -1030,7 +1037,7 @@ func runOpsVolumes(args []string, stdout, stderr io.Writer) int {
 }
 
 func runOpsDescribe(args []string, stdout, stderr io.Writer) int {
-	cluster, out, code := loadObservationVolume("sw-block ops describe", args, stderr)
+	cluster, out, code := loadObservationVolume("sw-block ops describe", args, stderr, stdout)
 	if code != ops.VolumeStatusExitOK {
 		return code
 	}
@@ -1038,17 +1045,20 @@ func runOpsDescribe(args []string, stdout, stderr io.Writer) int {
 	case "json":
 		raw, err := ops.MarshalObservationJSON(cluster)
 		if err != nil {
+			writeCLIJSONError(stdout, stderr, cliJSONGuard("internal", err.Error(), answer.Shell, ops.VolumeStatusExitInvalid))
 			fmt.Fprintf(stderr, "sw-block ops describe: %v\n", err)
 			return ops.VolumeStatusExitInvalid
 		}
-		_, _ = stdout.Write(raw)
+		if err := writeAll(stdout, raw); err != nil {
+			fmt.Fprintf(stderr, "JSON output: %v\n", err)
+		}
 	default:
 		fmt.Fprint(stdout, ops.RenderClusterEvidenceText(cluster))
 	}
 	return ops.VolumeStatusExitOK
 }
 
-func loadObservationCluster(command string, args []string, stderr io.Writer) (ops.ClusterEvidence, string, int) {
+func loadObservationCluster(command string, args []string, stderr io.Writer, failureOutput ...io.Writer) (result ops.ClusterEvidence, format string, code int) {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
@@ -1076,6 +1086,17 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
 	masterTLS := evidenceMasterTLSFlags(fs)
+	jsonMode := stringJSONRequested(fs, args)
+	var failure *cliJSONError
+	defer func() {
+		if code != 0 && jsonMode && len(failureOutput) > 0 {
+			if failure == nil {
+				failure = cliJSONGuard("bad_request", "invalid inspection arguments", answer.Shell, code)
+			}
+			writeCLIJSONError(failureOutput[0], stderr, failure)
+		}
+	}()
+
 	if err := fs.Parse(args); err != nil {
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
@@ -1119,16 +1140,19 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 		cluster, err = ops.BuildObservationFromInventory(inventory, "", outDir)
 	}
 	if err != nil {
+		failure = cliJSONObservationFailure(err, ops.VolumeStatusExitInvalid)
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
 	cluster, err = applyCleanupSummaryProjection(namespace, cleanupSummary, cluster)
 	if err != nil {
+		failure = cliJSONObservationFailure(err, ops.VolumeStatusExitInvalid)
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
 	cluster, err = enrichLiveObservationCluster(namespace, timeout, fromBundle == "", cluster)
 	if err != nil {
+		failure = cliJSONObservationFailure(err, ops.VolumeStatusExitInvalid)
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
@@ -1349,7 +1373,7 @@ func clusterEventFromWire(event *control.ClusterEvent) ops.ClusterEvent {
 }
 
 func runOpsTimeline(args []string, stdout, stderr io.Writer) int {
-	cluster, out, code := loadObservationVolume("sw-block ops timeline", args, stderr)
+	cluster, out, code := loadObservationVolume("sw-block ops timeline", args, stderr, stdout)
 	if code != ops.VolumeStatusExitOK {
 		return code
 	}
@@ -1364,10 +1388,13 @@ func runOpsTimeline(args []string, stdout, stderr io.Writer) int {
 	case "json":
 		raw, err := ops.MarshalObservationJSON(cluster.Events)
 		if err != nil {
+			writeCLIJSONError(stdout, stderr, cliJSONGuard("internal", err.Error(), answer.Shell, ops.VolumeStatusExitInvalid))
 			fmt.Fprintf(stderr, "sw-block ops timeline: %v\n", err)
 			return ops.VolumeStatusExitInvalid
 		}
-		_, _ = stdout.Write(raw)
+		if err := writeAll(stdout, raw); err != nil {
+			fmt.Fprintf(stderr, "JSON output: %v\n", err)
+		}
 	default:
 		for _, event := range cluster.Events {
 			fmt.Fprintf(stdout, "%s severity=%s reason=%s volume=%s replica=%s %s\n",
@@ -1383,7 +1410,7 @@ func runOpsTimeline(args []string, stdout, stderr io.Writer) int {
 }
 
 func runOpsExplain(args []string, stdout, stderr io.Writer) int {
-	cluster, _, code := loadObservationVolume("sw-block ops explain", args, stderr)
+	cluster, _, code := loadObservationVolume("sw-block ops explain", args, stderr, stdout)
 	if code != ops.VolumeStatusExitOK {
 		return code
 	}
@@ -2175,11 +2202,7 @@ func generateHelmValuesSecret() string {
 	return "sw-block-" + hex.EncodeToString(b[:])
 }
 
-func loadObservationVolume(command string, args []string, stderr io.Writer) (ops.ClusterEvidence, string, int) {
-	if len(args) == 0 || args[0] != "volume" {
-		fmt.Fprintf(stderr, "%s: expected volume [--from-bundle <dir>|--namespace <ns>] <volume-id>\n", command)
-		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
-	}
+func loadObservationVolume(command string, args []string, stderr io.Writer, failureOutput ...io.Writer) (result ops.ClusterEvidence, format string, code int) {
 	fs := flag.NewFlagSet(command+" volume", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
@@ -2204,6 +2227,21 @@ func loadObservationVolume(command string, args []string, stderr io.Writer) (ops
 	fs.StringVar(&claimProfile, "claim-profile", "", "promotion-readiness claim profile for live evidence")
 	fs.Var(&requiredFrontier, "required-frontier", "required frontier as volume_id=lsn; repeat for multiple volumes")
 	fs.DurationVar(&timeout, "timeout", 5*time.Second, "live collection timeout")
+	jsonMode := stringJSONRequested(fs, args)
+	var failure *cliJSONError
+	defer func() {
+		if code != 0 && jsonMode && len(failureOutput) > 0 {
+			if failure == nil {
+				failure = cliJSONGuard("bad_request", "invalid inspection arguments", answer.Shell, code)
+			}
+			writeCLIJSONError(failureOutput[0], stderr, failure)
+		}
+	}()
+
+	if len(args) == 0 || args[0] != "volume" {
+		fmt.Fprintf(stderr, "%s: expected volume [--from-bundle <dir>|--namespace <ns>] <volume-id>\n", command)
+		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
+	}
 	if err := fs.Parse(normalizeObservationVolumeArgs(args[1:])); err != nil {
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
@@ -2251,16 +2289,19 @@ func loadObservationVolume(command string, args []string, stderr io.Writer) (ops
 		}
 	}
 	if err != nil {
+		failure = cliJSONObservationFailure(err, ops.VolumeStatusExitInvalid)
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
 	cluster, err = applyCleanupSummaryProjection(namespace, cleanupSummary, cluster)
 	if err != nil {
+		failure = cliJSONObservationFailure(err, ops.VolumeStatusExitInvalid)
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
 	cluster, err = enrichLiveObservationCluster(namespace, timeout, fromBundle == "", cluster)
 	if err != nil {
+		failure = cliJSONObservationFailure(err, ops.VolumeStatusExitInvalid)
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
 		return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 	}
