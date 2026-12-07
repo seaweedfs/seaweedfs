@@ -806,6 +806,9 @@ type nvmeInitiator struct {
 	r         *nvme.Reader
 	w         *nvme.Writer
 	cid       uint16
+	// ioBound, when set, bounds each I/O command instead of a longer
+	// nvmeIODeadline (stub: not read yet).
+	ioBound time.Duration
 }
 
 func dialNVMe(t *testing.T, addr, subNQN string) *nvmeInitiator {

@@ -492,12 +492,17 @@ func e9HasDependent(deps []string, vol string) bool {
 // complete: the connect's error, the write's typed error, or no answer
 // within bound.
 func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
+	return e9WriteProbeAt(env.hosts["s1"].nvme, bound)
+}
+
+// e9WriteProbeAt is e9WriteProbe against the NVMe/TCP listener at addr.
+func e9WriteProbeAt(addr string, bound time.Duration) string {
 	done := make(chan string, 1)
 	// Closed once the probe answers or gives up; a dial that completes
 	// later is closed as it registers.
 	var conns e9ConnSet
 	go func() {
-		c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, conns.add)
+		c, err := e9DialNVMe(addr, plannedHandoffNQN, conns.add)
 		if err != nil {
 			done <- "connect: " + err.Error()
 			return
@@ -608,6 +613,13 @@ func e9SnapshotRequestID(name string) string { return "e9-" + name }
 // (Prefer: respond-async) and reads its handle until it succeeds, is
 // refused or stalls, as "ops chunk snapshot" does.
 func e9Snapshot(t *testing.T, addr, name string) e9SnapAnswer {
+	t.Helper()
+	return e9SnapshotBy(t, addr, name, time.Now().Add(e9AnswerBound))
+}
+
+// e9SnapshotBy is e9Snapshot reading the final answer by deadline (stub:
+// the deadline is not read yet).
+func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAnswer {
 	t.Helper()
 	start := time.Now()
 	payload, err := json.Marshal(map[string]any{"volumeID": "v1", "name": name, "requestID": e9SnapshotRequestID(name), "timeoutMs": e9Window.Milliseconds()})
