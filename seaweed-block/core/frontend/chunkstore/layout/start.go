@@ -18,9 +18,11 @@ var (
 	ErrCannotStartFrom = errors.New("layout: the local root cannot start from this HEAD")
 )
 
-// StaleLocalRootCure is the way back a stale-root refusal names: after a
-// clean stop the published image holds everything the old directory does.
-const StaleLocalRootCure = "another root claimed this volume since this directory's last claim (for example a planned move away and back); after a clean stop the directory holds nothing the published image lacks: clear it and start again on a fresh root"
+// StaleLocalRootCure is the way back a stale-root refusal names. It never
+// advises clearing the directory: the filer can roll HEAD back past the
+// directory's seal, or a forced move away and back can leave it as the only
+// copy, so it may hold acknowledged writes the published image lacks.
+const StaleLocalRootCure = "this directory is not the volume's current copy (another root claimed it since, for example a move away and back, a forced move or a filer rollback, or this is an older copy of the same lineage); it may hold acknowledged writes the published image lacks: do not delete it; with its process stopped, move it aside under a new name, report it, and start again on a fresh root"
 
 // MissingLocalRootCure is the way back the refusal names.
 const MissingLocalRootCure = "check for a wrong or unmounted data directory; if the local data is gone, a forced move (also to the same host) records the lost range and restarts from the published image"
