@@ -148,6 +148,10 @@ type Topology struct {
 	// each observe record and mark as one state, never a mark whose record
 	// was already deleted or a cleared mark whose record is not yet visible.
 	quarantineLock sync.Mutex
+	// quarantineMarkReleases holds, under quarantineLock, whether a release
+	// that ran while the copy's read-only mark was in flight kept it
+	// read-only; the push applies that verdict when it returns.
+	quarantineMarkReleases map[quarantinedVolume]bool
 	// quarantinePushLocks serialize the remote mark/unmark calls per replica
 	// so a push decided under an older record state cannot land on the
 	// volume server after a newer one. Keyed by replica so a slow server
@@ -202,21 +206,25 @@ func (t *Topology) isQuarantined(dn *DataNode, vid needle.VolumeId) bool {
 	return ok
 }
 
-// pushQuarantine sends the remote mark only while it still matches the
-// record: a read-only push requires the pair to exist, a writable push
-// requires it to be gone. The bool reports whether the remote call was
-// actually made, so callers can tell a skipped stale push from a failed one.
-func (t *Topology) pushQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (bool, error) {
+// pushQuarantine sends the read-only mark while the pair is quarantined. A
+// release that ran while it was in flight and let the copy go writable gets
+// its writable push here, after the mark, under the same push lock.
+func (t *Topology) pushQuarantine(dn *DataNode, vid needle.VolumeId) {
 	unlock := t.lockQuarantinePush(quarantinedVolume{dn.Id(), vid})
 	defer unlock()
-	return t.sendQuarantine(dn, vid, readOnly)
+	if _, reopen, _ := t.sendQuarantine(dn, vid, true); reopen {
+		t.sendQuarantineWritable(dn, vid)
+	}
 }
 
-// sendQuarantine runs the record check and remote mark; the caller holds
-// the replica's push lock. A read-only mark is recorded as enforced in the
-// step that ends its marking window, even when the call fails: the server
-// may have applied it before the failure.
-func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (bool, error) {
+// sendQuarantine sends the remote mark only while it still matches the
+// record: a read-only push requires the pair to exist, a writable push
+// requires it to be gone. The caller holds the replica's push lock. A
+// read-only mark is recorded as enforced in the step that ends its marking
+// window, even when the call fails: the server may have applied it before
+// the failure. reopen reports a release during that window that left the
+// copy writable.
+func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bool) (pushed, reopen bool, err error) {
 	q := quarantinedVolume{dn.Id(), vid}
 	t.quarantineLock.Lock()
 	v, exists := t.quarantinedVolumeIds.Load(q)
@@ -227,9 +235,9 @@ func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 	}
 	t.quarantineLock.Unlock()
 	if exists != readOnly {
-		return false, nil
+		return false, false, nil
 	}
-	err := t.QuarantineVolumeFn(dn, vid, readOnly)
+	err = t.QuarantineVolumeFn(dn, vid, readOnly)
 	if readOnly {
 		t.quarantineLock.Lock()
 		if v, ok := t.quarantinedVolumeIds.Load(q); ok {
@@ -237,10 +245,13 @@ func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 			state.marking = false
 			state.enforced = true
 			t.quarantinedVolumeIds.Store(q, state)
+		} else if keep, released := t.quarantineMarkReleases[q]; released {
+			reopen = !keep
 		}
+		delete(t.quarantineMarkReleases, q)
 		t.quarantineLock.Unlock()
 	}
-	return true, err
+	return true, reopen, err
 }
 
 // releaseQuarantineWritable pushes the writable mark and re-arms the record
@@ -249,7 +260,11 @@ func (t *Topology) sendQuarantine(dn *DataNode, vid needle.VolumeId, readOnly bo
 func (t *Topology) releaseQuarantineWritable(dn *DataNode, vid needle.VolumeId) {
 	unlock := t.lockQuarantinePush(quarantinedVolume{dn.Id(), vid})
 	defer unlock()
-	if _, err := t.sendQuarantine(dn, vid, false); err != nil {
+	t.sendQuarantineWritable(dn, vid)
+}
+
+func (t *Topology) sendQuarantineWritable(dn *DataNode, vid needle.VolumeId) {
+	if _, _, err := t.sendQuarantine(dn, vid, false); err != nil {
 		t.restoreQuarantineRecord(dn, vid)
 	}
 }
@@ -358,11 +373,7 @@ func (t *Topology) enforceQuarantine(dn *DataNode, vi storage.VolumeInfo) storag
 	// The server holds the copy writable: the mark never landed, or the
 	// server lost it (restart, manual unquarantine); push it while the
 	// conflict stands. The call is remote, so it runs outside the lock.
-	if pushed, err := t.pushQuarantine(dn, vi.Id, true); pushed && err == nil && !t.isQuarantined(dn, vi.Id) {
-		// The conflict resolved while the push was in flight; leave the
-		// server consistent with the released layout.
-		t.releaseQuarantineWritable(dn, vi.Id)
-	}
+	t.pushQuarantine(dn, vi.Id)
 	return vi
 }
 
@@ -1218,11 +1229,7 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 			// enforceQuarantine pushes once the server reports it writable
 			return
 		}
-		if pushed, err := t.pushQuarantine(n, v.Id, true); pushed && err == nil && !t.isQuarantined(n, v.Id) {
-			// The conflict resolved while the push was in flight; leave the
-			// server consistent with the released layout.
-			t.releaseQuarantineWritable(n, v.Id)
-		}
+		t.pushQuarantine(n, v.Id)
 	}
 	quarantine(dn, own)
 	for _, h := range hits {
@@ -1278,9 +1285,15 @@ func (t *Topology) releaseResolvedQuarantine(vid needle.VolumeId) {
 			vl.SetReplicaReadOnlyFlag(dn, vid, true)
 		} else {
 			vl.SetVolumeWritable(dn, vid)
-			if state.enforced && t.QuarantineVolumeFn != nil {
+			if state.enforced && !state.marking && t.QuarantineVolumeFn != nil {
 				writablePushes = append(writablePushes, dn)
 			}
+		}
+		if state.marking {
+			if t.quarantineMarkReleases == nil {
+				t.quarantineMarkReleases = make(map[quarantinedVolume]bool)
+			}
+			t.quarantineMarkReleases[q] = state.reported
 		}
 		t.quarantinedVolumeIds.Delete(key)
 		return true
