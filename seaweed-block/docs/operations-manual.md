@@ -705,8 +705,9 @@ A deleted name is never created again. To delete the restored volume `v2`:
      `state` and `at`. The lines are diagnostics, written only after a confirmed durable write; a retry after a
      write whose outcome was unknown can leave a step's line out, and the deletion reservation store is the record.
      A missing step line is not evidence that the step did not happen: read the store or the command's typed answer,
-     never count these lines. `volume_retired` is written once the metadata removals return; the stores do not sync
-     the directory, so after a power loss the records can return. For a missing `volume_retired` line, use the retirement checks above (the volume gone
+     never count these lines. The retired line follows the removals' writes, not their durability. The store is the
+     truth: after a power loss the records may return, and the retirement worker re-drives them (it re-checks the
+     committed reservation under workspaceMu, spec_retirement.go:183-190). For a missing `volume_retired` line, use the retirement checks above (the volume gone
      from status, and `ops workspace show` no longer knowing the name): the committed reservation stays after
      retirement, and the delete's `"state":"deleted"` answer comes before it.
 
