@@ -146,8 +146,8 @@ func TestSnapshotDeleteBehindAnIntentWithoutItsPageIsTypedStuck(t *testing.T) {
 			typed := errors.As(err, &ce) && ce.Code == "delete_intent_stuck"
 			if tc.stuck {
 				intent := fmt.Sprintf("s@%d", before.List.Target.Gen)
-				if !typed || ce.Retryable || errors.Is(err, layout.ErrBusy) || !strings.Contains(ce.Message, intent) {
-					t.Fatalf("answer %v; want delete_intent_stuck, not retryable, naming intent %s", err, intent)
+				if !typed || ce.Retryable || errors.Is(err, layout.ErrBusy) || !strings.Contains(ce.Message, intent) || !strings.Contains(ce.Message, "known issue") || !strings.Contains(ce.Message, "take no destructive step") {
+					t.Fatalf("answer %v; want delete_intent_stuck, not retryable, naming intent %s and the known issue, advising no destructive step", err, intent)
 				}
 			} else if typed || !errors.Is(err, layout.ErrBusy) {
 				t.Fatalf("answer %v; want layout_busy", err)

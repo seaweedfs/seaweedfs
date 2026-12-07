@@ -74,7 +74,7 @@ func TestSnapshotDeleteCLIBehindAnIntentWithoutItsPageIsTypedStuck(t *testing.T)
 	exit := chunkResult("snapshot-delete", answer, err, &out, &diag)
 	body := chunkErrorOut(t, out.String())
 	intent := fmt.Sprintf("daily@%d", h.List.Target.Gen)
-	if exit != chunkExitFailed || body.Code != "delete_intent_stuck" || body.Retryable || !strings.Contains(body.Message, intent) {
+	if exit != chunkExitFailed || body.Code != "delete_intent_stuck" || body.Retryable || !strings.Contains(body.Message, intent) || !strings.Contains(body.Message, "known issue") || !strings.Contains(body.Message, "take no destructive step") {
 		t.Fatalf("exit=%d answer=%+v; want exit %d delete_intent_stuck, not retryable, naming %s", exit, body, chunkExitFailed, intent)
 	}
 	after, _, err := st.ReadHead(ctx)
