@@ -412,13 +412,20 @@ func (p *assignPool) usableLocked(b *assignBatch, now time.Time) bool {
 		return false
 	}
 	// Only what the master said counts: right after a leader change nothing
-	// may be known about the volume yet, which is no reason to drop it.
-	if locations, found := p.locations(uint32(b.first.VolumeId)); found {
+	// may be known about the volume yet, which is no reason to drop it. A
+	// volume listed only on other servers moved away, maybe while the master
+	// link was down and its removal went unseen.
+	if locations, found := p.locations(uint32(b.first.VolumeId)); found && len(locations) > 0 {
+		listed := false
 		for _, location := range locations {
-			if location.ReadOnly && b.servedBy(location.Url) {
-				return false
+			if b.servedBy(location.Url) {
+				if location.ReadOnly {
+					return false
+				}
+				listed = true
 			}
 		}
+		return listed
 	}
 	return true
 }

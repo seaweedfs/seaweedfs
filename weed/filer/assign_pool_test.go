@@ -28,7 +28,8 @@ type fakeAssignMaster struct {
 	failPrimary bool                            // fails the first request only
 	signingKey  security.SigningKey
 	readOnly    map[uint32]bool
-	onAssign    func() // runs once, while the next assignment is in flight
+	movedTo     map[uint32]string // the server a volume is listed on now
+	onAssign    func()            // runs once, while the next assignment is in flight
 }
 
 func (m *fakeAssignMaster) assign(ctx context.Context, _ grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
@@ -70,6 +71,9 @@ func (m *fakeAssignMaster) assign(ctx context.Context, _ grpc.DialOption, reques
 func (m *fakeAssignMaster) locations(vid uint32) ([]wdclient.Location, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if url, moved := m.movedTo[vid]; moved {
+		return []wdclient.Location{{Url: url}}, true
+	}
 	return []wdclient.Location{{Url: volumeUrl(vid), ReadOnly: m.readOnly[vid]}}, true
 }
 
@@ -680,5 +684,20 @@ func TestAssignPoolFollowsASigningKeyReload(t *testing.T) {
 	q.mustAssign(t)
 	if got := q.master.call(q.master.callCount() - 1); got.Count <= 1 {
 		t.Fatalf("after a reload gave the filer the master's key, it still asked for %d id at a time", got.Count)
+	}
+}
+
+// A volume the master lists only on another server moved, even when its
+// removal from the old one was missed while the master link was down.
+func TestAssignPoolForgetsAVolumeListedElsewhere(t *testing.T) {
+	p := newTestAssignPool(1)
+	first := mustParseFid(t, p.mustAssign(t).Fid)
+	p.master.mu.Lock()
+	p.master.movedTo = map[uint32]string{uint32(first.VolumeId): "127.0.0.1:9999"}
+	p.master.mu.Unlock()
+	calls := p.master.callCount()
+	p.mustAssign(t)
+	if p.master.callCount() == calls {
+		t.Fatal("an id came from a batch whose volume the master lists only on another server")
 	}
 }
