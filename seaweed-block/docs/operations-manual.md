@@ -209,6 +209,13 @@ script in the admin server, or turn that job type off.
 filesystem. With the shipped unit, the state directory is `/var/lib/sw-block-master`, including the authority
 store and any lifecycle store. A different directory on the same filesystem is not enough.
 
+blockmaster checks part of this at start with `--state-fs-check`. It compares the device ids of the authority
+store, the lifecycle store and `/`. With `warn` (the default) a store on the root filesystem logs one `WARNING
+reason=state_fs_shared` line naming the store and the cure, and the start continues; with `refuse` blockmaster
+exits 78 with that reason before it opens any store, and each restart refuses again until the store moves; `off`
+skips the check. It cannot see holders' data sharing a filesystem other than `/` with the state directory: keep
+that apart yourself.
+
 In v1.1.2, with the state directory on its own filesystem, blockmaster's start no longer syncs any directory on
 the shared filesystem. Run `sync` after creating and mounting the state filesystem. This commits the installer's
 mount-point entry on its parent filesystem. A failed device lookup logs a fallback to the full ancestor walk. See
