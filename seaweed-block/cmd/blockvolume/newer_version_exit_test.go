@@ -46,7 +46,7 @@ func TestAStoreOfANewerFormatExits78(t *testing.T) {
 	if code, reason := durableOpenFatalExit(fmt.Errorf("durable: OpenWALStore x: %w", storage.ErrStoreFormatNewer)); code != 78 || reason != "store_format_newer" {
 		t.Fatalf("newer-format store exit = %d %q, want 78 store_format_newer", code, reason)
 	}
-	if code, reason := durableOpenFatalExit(errors.New("durable: OpenWALStore x: invalid superblock")); code != 1 || reason != "" {
+	if code, reason := durableOpenFatalExit(errors.New("durable: OpenWALStore x: invalid superblock")); code != 1 || reason != "storage_open_failed" {
 		t.Fatalf("other fatal open exit = %d %q, want 1", code, reason)
 	}
 }

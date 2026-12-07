@@ -34,7 +34,7 @@ func TestPresentationPreservesProtocolErrorChain(t *testing.T) {
 }
 
 func TestUnlistedHTTPStatusFailsPolicyCheck(t *testing.T) {
-	if _, err := answer.PolicyOf(answer.HTTPStatusFailure(599, errors.New("unlisted HTTP status"))); err == nil {
+	if _, err := answer.Lookup(answer.PossiblyAdmitted, answer.Kind{Name: "http/599"}); err == nil {
 		t.Fatal("unlisted HTTP status passed the registry")
 	}
 }

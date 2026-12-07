@@ -4,6 +4,7 @@ package main_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,8 +21,8 @@ import (
 //     the master records it, and the holder serves.
 //  2. Block A is written and flushed (acknowledged) and reads back.
 //  3. The holder is killed, its state directory wiped, and it is restarted.
-//  4. It exits 78 store_lost and writes nothing into its state directory: it
-//     never comes up on a fresh empty store, which would read A as zeros.
+//  4. It exits 78 store_lost and writes only its exit diagnostic: it never
+//     comes up on a fresh empty store, which would read A as zeros.
 //
 // The binaries are built with a bound (an overrun stops the test binary),
 // and every child is killed and joined on every exit path: a child whose
@@ -92,15 +93,13 @@ func TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost(t *testing.T) {
 	wiped := h.start(t, "blockvolume-s1-wiped", bins.volume, args...)
 	children = append(children, wiped)
 
-	// 4. It refuses and writes nothing.
+	// 4. It refuses without creating store or recovery metadata.
 	err := wiped.wait(60 * time.Second)
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 78 || !wiped.has("store_lost") {
 		t.Fatalf("the restart on a wiped state directory: %v, want exit 78 store_lost\n%s", err, wiped.tail(40))
 	}
-	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
-		t.Fatalf("the refused holder wrote into its state directory: %v %v", entries, err)
-	}
+	assertStoreLostRootContainsOnlyDiagnostic(t, root)
 }
 
 // buildRF1Binaries builds blockmaster and blockvolume like buildG54Binaries,
@@ -144,4 +143,31 @@ func buildRF1Binaries(t *testing.T) l2bins {
 		}
 	}
 	return bins
+}
+
+// A refusal may write its derived diagnostic, but no store or recovery metadata.
+func assertStoreLostRootContainsOnlyDiagnostic(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 1 || entries[0].Name() != ".last-exit-3bfc269594ef649228e9a74bab00f042.json" || !entries[0].Type().IsRegular() {
+		t.Fatalf("unexpected state after store-lost refusal: %v %v", entries, err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		Version int    `json:"version"`
+		Code    int    `json:"code"`
+		Reason  string `json:"reason"`
+		Facts   struct {
+			VolumeID string `json:"volume_id"`
+		} `json:"facts"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Version != 1 || record.Code != 78 || record.Reason != "store_lost" || record.Facts.VolumeID != "v1" {
+		t.Fatalf("invalid store-lost diagnostic: %+v", record)
+	}
 }

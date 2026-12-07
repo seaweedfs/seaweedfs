@@ -6,6 +6,8 @@
 path	func	kind	n	class	model	note
 cmd/blockcsi/main.go	run	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockmaster/main.go	run	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
+cmd/blockvolume/last_exit.go	beginExitDiagnosticsUsing	time.NewTimer	1	control-timer	NONE: observational exit diagnostics, no model transition	one shared diagnostic budget from the exit decision; never delays cleanup or changes the selected code
+cmd/blockvolume/last_exit.go	writeBoundedParserOutput	time.NewTimer	1	control-timer	NONE: observational parser output, no model transition	best-effort successful-parse notices; a blocked sink cannot hold startup beyond the diagnostic budget
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	2	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	3	per-call	NONE: no model row maps this file yet	one shutdown or startup step
@@ -26,7 +28,7 @@ cmd/blockvolume/main.go	runVolume	context.WithTimeout	17	per-call	NONE: no model
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	18	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	19	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	waitFaultedDurableRecovery	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
-cmd/blockvolume/process_exit.go	superviseProcess	time.NewTimer	1	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
+cmd/blockvolume/process_exit.go	superviseProcessFor	time.NewTimer	1	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
 cmd/blockvolume/process_exit.go	finishWorkspaceLease	time.After	1	availability-contract	NONE: no model row maps this file yet	lease closeout on exit, bounded
 cmd/blockvolume/ready_latch.go	handleReadyAssignment	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 cmd/blockvolume/snapshot_operation_shutdown.go	stopSnapshotOperationsForShutdown	context.WithTimeout	1	per-call	SnapOps.Stall	one RPC or request
@@ -146,9 +148,11 @@ core/frontend/chunkstore/layout/list_chain.go	StageListPage	context.WithTimeout	
 core/frontend/chunkstore/layout_remote.go	walkSegments	context.WithTimeout	1	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one segment fetch (attach), with reported progress
 core/frontend/chunkstore/layout_remote.go	attachFetchBound	context.WithTimeout	1	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one attach fetch
 core/frontend/chunkstore/layout_remote.go	headStep	context.WithTimeout	1	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one conditional HEAD exchange
+core/frontend/chunkstore/layout_remote.go	sessionHeadWrite	context.WithTimeout	1	per-call	CutTime.Complete; EngineAdapter.Begin; EngineAdapter.SendCommit	one session HEAD write (begin, commit step or snapshot commit), bounded by P; the caller cannot cancel it once issued (CutTime r9)
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	context.WithTimeout	1	per-call	CutTime.CallTimeout	one maintenance read request
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	time.After	1	control-timer	CutTime.CallTimeout	retry pause after a timed-out maintenance read
 core/frontend/chunkstore/maintenance_request.go	maintenanceMutation	context.WithTimeout	1	per-call	CutTime.CallTimeout	one maintenance mutation request
+core/frontend/chunkstore/memfiler.go	MemFiler.dropChunksLocked	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	the in-memory fake filer's delayed chunk free (SetFreeDelay): a due time for a test double, not a wait
 core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeoutCause	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.checkSingleFiler	time.After	1	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request

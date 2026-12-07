@@ -57,6 +57,9 @@ const (
 	CodeQueueFull         = "queue_full"  // pending reclamation work must drain before another producer publishes
 	CodeOutcomeUnknown    = "outcome_unknown"
 	CodeInvalidLabel      = "invalid_label"
+	// CodeDeleteIntentStuck: a published delete intent lost its page;
+	// snapshot deletes and cleaning stay blocked until it is repaired.
+	CodeDeleteIntentStuck = "delete_intent_stuck"
 )
 
 // CatalogError is a typed control-plane failure.
@@ -130,8 +133,12 @@ type SnapshotInfo struct {
 	Labels        map[string]string `json:"labels"`
 	Parent        *Parent           `json:"parent"`
 	ExpiresAtNs   int64             `json:"expiresAtNs"`
-	Replayed      bool              `json:"replayed"`
-	Class         string            `json:"class"`
+	// OperationID is the request id of the operation that published this
+	// snapshot (HEAD's Meta.Operation.ID); empty for one named without an
+	// operation. A diagnostic: it tells whose snapshot a name holds.
+	OperationID string `json:"operationID,omitempty"`
+	Replayed    bool   `json:"replayed"`
+	Class       string `json:"class"`
 
 	attempt string // the attempt the name resolved to, when read by name
 

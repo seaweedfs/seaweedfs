@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -447,6 +448,29 @@ func TestReadLogFileRefsSingleFilerNotFoundSkips(t *testing.T) {
 	}
 	if want := files.totalEvents() - 10; count != want {
 		t.Fatalf("expected %d events after skipping one file, got %d", want, count)
+	}
+}
+
+// A lookup that got no answer says nothing about the volume, even when its
+// error reads "volume N not found": the file must fail the replay, not be
+// skipped. The mount's lookup fails like this inside the reader, on Read.
+func TestReadLogFileRefsUnansweredLookupAborts(t *testing.T) {
+	files := newTestLogFiles(1, 3, 10, 0)
+	failKey := files.refs[1].Chunks[0].FileId // second file
+	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered)
+	base := files.readerFn()
+	readerFn := func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+		if chunks[0].FileId == failKey {
+			return io.NopCloser(iotest.ErrReader(lookupErr)), nil
+		}
+		return base(chunks)
+	}
+
+	_, err := ReadLogFileRefs(files.refs, readerFn, 0, 0,
+		PathFilter{PathPrefix: "/"},
+		func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
+	if !errors.Is(err, ErrLookupUnanswered) {
+		t.Fatalf("a log file whose volume lookup got no answer was skipped, err=%v", err)
 	}
 }
 

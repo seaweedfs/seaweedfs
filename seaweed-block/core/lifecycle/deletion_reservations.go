@@ -72,6 +72,16 @@ func (s *DeletionReservationStore) SetPersistHookForTest(hook func() error) {
 	s.failWrite = hook
 }
 
+// SetDirSyncHookForTest installs (nil clears) a callback that each later
+// reservation write runs in place of its directory sync's first step, after
+// the rename: a non-nil error makes that write's outcome unknown (a protective
+// write keeps its change in memory). Same rules as SetPersistHookForTest.
+func (s *DeletionReservationStore) SetDirSyncHookForTest(hook func() error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failDirSync = hook
+}
+
 // OpenDeletionReservationStore opens or creates the store in dir.
 func OpenDeletionReservationStore(dir string) (*DeletionReservationStore, error) {
 	return openDeletionReservationStore(dir, syncBindingParent)

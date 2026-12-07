@@ -1103,7 +1103,11 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	out := make([]chunkstore.SnapshotInfo, 0, len(names))
 	for _, name := range names {
 		sn := h.Snapshots[name]
-		out = append(out, chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes})
+		info := chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes}
+		if sn.Meta.Operation != nil {
+			info.OperationID = sn.Meta.Operation.ID
+		}
+		out = append(out, info)
 	}
 	return out, next, nil
 }

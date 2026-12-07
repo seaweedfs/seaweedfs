@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type lockTestFiler struct {
@@ -40,6 +41,9 @@ type lockTestFiler struct {
 
 	lastUpdate *filer_pb.UpdateEntryRequest
 	updateErr  error
+	// beforeUpdate runs under mu as an update arrives, before its
+	// condition is checked: another client's write landing in between.
+	beforeUpdate func()
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -233,6 +237,15 @@ func (f *lockTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntry
 	defer f.mu.Unlock()
 	if f.updateErr != nil {
 		return nil, f.updateErr
+	}
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
+	for _, c := range req.GetCondition().GetClauses() {
+		current := f.entries[req.Directory+"/"+req.Entry.GetName()]
+		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current, c.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "condition not met")
+		}
 	}
 	f.updates++
 	f.lastUpdate = req

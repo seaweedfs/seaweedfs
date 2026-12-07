@@ -3,10 +3,13 @@ package master
 import (
 	"context"
 	"errors"
+	"log"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc/codes"
@@ -123,7 +126,10 @@ func TestVolumeDeleteAuthorityRPCFailureIsUnknown(t *testing.T) {
 }
 
 func TestReserveVolumeDeletionLiveLeaseIsDefiniteAndKeepsRenewing(t *testing.T) {
-	h, conn, ctx := reviewBindingHost(t)
+	logs := &lockedBuffer{}
+	h, conn, ctx := reviewBindingHostBeforeStart(t, func(context.Context, string) (authority.WorkspaceHead, error) {
+		return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", RemoteLSN: 42, Detached: true}, nil
+	}, func(h *Host) { h.log = log.New(logs, "", 0) })
 	reviewLegacyBind(t, h, conn, ctx, "live-delete")
 	establishVolume(t, h, "live-delete") // a volume past creation keeps the live-lease refusal
 	if _, err := h.Publisher().RenewWorkspaceLease(ctx, "live-delete", "r1", 1, h.formatReadProof("live-delete", "r1", "node-a", 1)); err != nil {
@@ -135,6 +141,9 @@ func TestReserveVolumeDeletionLiveLeaseIsDefiniteAndKeepsRenewing(t *testing.T) 
 	}
 	if h.lifecycle.Deletions.Reserved("live-delete") {
 		t.Fatal("refusal persisted a reservation")
+	}
+	if strings.Contains(logs.String(), "blockmaster: delete step=") {
+		t.Fatalf("a refused delete wrote a delete step:\n%s", logs.String())
 	}
 	if _, err := h.Publisher().RenewWorkspaceLease(ctx, "live-delete", "r1", 1, h.formatReadProof("live-delete", "r1", "node-a", 1)); err != nil {
 		t.Fatalf("refused delete interrupted renewal: %v", err)

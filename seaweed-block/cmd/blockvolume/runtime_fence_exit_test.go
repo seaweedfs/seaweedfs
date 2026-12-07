@@ -59,7 +59,7 @@ func TestRuntimeHeadFenceChoosesHeadFencedExit(t *testing.T) {
 	stub.updates <- struct{}{}
 	select {
 	case out := <-e.decision:
-		if out != (workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced"}) {
+		if out != (workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced", facts: holderExitFacts{HeadFenced: true}}) {
 			t.Fatalf("exit %+v, want 78 head_fenced", out)
 		}
 	case <-time.After(runtimeFenceWait):

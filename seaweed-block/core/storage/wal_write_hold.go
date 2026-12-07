@@ -183,7 +183,14 @@ func (h *walWriteHold) endWait() {
 	h.store.walHold.active.Add(-1)
 }
 
-func (h *walWriteHold) check() error {
+// At the stall boundary, freed (a fresh WAL sample below the hard mark; nil
+// when the caller has none) counts as progress: a flush cycle publishes the
+// freed space before it records its reclaimed bytes, so the counters can lag
+// the space by the rest of that cycle. A fault or the command cap still
+// answers first, also one the fresh sample meets itself (it waits for the
+// store lock; a fault can latch or the cap end meanwhile): its error is the
+// answer, never a stall over it.
+func (h *walWriteHold) check(freed func() (bool, error)) error {
 	if fault := h.store.stickyIOFault(); fault != nil {
 		return fault
 	}
@@ -211,6 +218,39 @@ func (h *walWriteHold) check() error {
 		return ErrWALHoldCap
 	case walReclaimStalled:
 		if h.waiting {
+			if freed != nil {
+				below, err := freed()
+				if err != nil {
+					return err
+				}
+				// The sample may have waited for a store lock: a fault latched
+				// or the cap reached meanwhile answers before progress or a
+				// stall, also from a sample that reports no error.
+				if fault := h.store.stickyIOFault(); fault != nil {
+					return fault
+				}
+				// Reclaim progress made while the sample waited renews the
+				// window like any other progress (the contextual sample's own
+				// budget check may already have renewed it); the window is
+				// then judged again: the cap first, then the stall.
+				after := time.Now()
+				if p := h.store.ReclaimProgress(); p.ReclaimedBytes > h.progress.ReclaimedBytes || p.ExtentBytes > h.progress.ExtentBytes {
+					h.progress = p
+					h.window.observeProgress(after)
+				}
+				switch h.window.expired(after) {
+				case walHoldCap:
+					h.reason = walHoldCap
+					return ErrWALHoldCap
+				case walReclaimStalled:
+					if below {
+						h.window.observeProgress(after)
+						return nil
+					}
+				default:
+					return nil // renewed while the sample waited
+				}
+			}
 			h.reason = walReclaimStalled
 			return ErrWALReclaimStalled
 		}

@@ -138,6 +138,24 @@ jobs:
           cp seaweed-block/deploy/systemd/sw-block.tmpfiles.conf "$out/bin/sw-block.tmpfiles.conf"
           asset="sw-block-${version}-linux-amd64.tar.gz"
           tar -C "$out/bin" -czf "$out/$asset" blockmaster blockvolume sw-block sw-block.tmpfiles.conf
+          # Before any upload: every binary in the asset is executable as shipped (tar tvf).
+          # The listing is taken first, so a failed listing stops the job here.
+          listing=$(tar -tvzf "$out/$asset")
+          executables=0
+          while read -r perms _ _ _ _ name; do
+            case "$name" in
+              blockmaster|blockvolume|sw-block)
+                if [[ ! "$perms" =~ ^-..x..x..x$ ]]; then
+                  echo "refusing to publish: $name in $asset is $perms, not executable" >&2
+                  exit 1
+                fi
+                executables=$((executables + 1)) ;;
+            esac
+          done <<<"$listing"
+          if [ "$executables" != 3 ]; then
+            echo "refusing to publish: $asset lists $executables of 3 binaries" >&2
+            exit 1
+          fi
           (cd "$out" && sha256sum "$asset" >SHA256SUMS)
           prerelease=false
           if [[ "$version" == *-* ]]; then prerelease=true; fi

@@ -87,3 +87,93 @@ func TestMemFiler_TwoCopyPlacementNeverDegrades(t *testing.T) {
 		t.Fatal("020 with rackC down, no degraded growth: placed, want refused")
 	}
 }
+
+// The real filer frees an update's garbage by identity-set membership
+// (weed/filer/filechunks.go DoMinusChunks): a fid the new entry still names
+// is never freed, however many times the old entry listed it. Immediate and
+// delayed frees both keep it; a fid the new entry drops is still freed.
+func TestMemFiler_RetainedDuplicateChunkIsNotFreed(t *testing.T) {
+	for _, delay := range []string{"immediate", "delayed"} {
+		t.Run(delay, func(t *testing.T) {
+			ctx := context.Background()
+			m := NewMemFiler()
+			if delay == "delayed" {
+				m.SetFreeDelay(-1)
+			}
+			b := m.Blobs()
+			f, err := b.Put(ctx, []byte("kept"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, err := b.Put(ctx, []byte("dropped"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.CreateEntry(ctx, "/d", ctEntry("e", nil, f, f, g), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.UpdateEntry(ctx, "/d", ctEntry("e", nil, f), nil); err != nil {
+				t.Fatal(err)
+			}
+			m.FlushFrees()
+			if _, err := b.Get(ctx, f); err != nil {
+				t.Fatalf("[f,f,g] -> [f]: f freed while the entry still names it: %v", err)
+			}
+			if _, err := b.Get(ctx, g); err == nil {
+				t.Fatal("[f,f,g] -> [f]: g, which the entry dropped, is still readable after the frees ran")
+			}
+		})
+	}
+}
+
+// An empty rack list is a topology with no volume server up, not an
+// unconfigured one: every put is refused as unplaceable (not a full store),
+// with or without degraded growth. Only nil turns placement off.
+func TestMemFiler_NoRackUpIsUnplaceable(t *testing.T) {
+	ctx := context.Background()
+	for _, degraded := range []bool{false, true} {
+		m := NewMemFiler()
+		b := m.Blobs()
+		m.SetTopology([]string{}, 3, degraded)
+		if fid, err := b.Put(ctx, []byte("x")); err == nil || errors.Is(err, storage.ErrChunkRemoteFull) {
+			t.Fatalf("no rack up, degraded growth %v: fid %q err %v, want an unplaceable refusal", degraded, fid, err)
+		}
+		m.SetTopology(nil, 3, degraded)
+		fid, err := b.Put(ctx, []byte("x"))
+		if err != nil || m.CopyRacks(fid) != nil {
+			t.Fatalf("no topology, degraded growth %v: fid %q err %v copies %v, want placed with no placement", degraded, fid, err, m.CopyRacks(fid))
+		}
+	}
+}
+
+// flakyBlobs fails the put numbered failAt (0-based) once with an error that
+// is not a capacity refusal; every other call goes to the store.
+type flakyBlobs struct {
+	Blobs
+	n, failAt int
+}
+
+func (f *flakyBlobs) Put(ctx context.Context, data []byte) (string, error) {
+	n := f.n
+	f.n++
+	if n == f.failAt {
+		return "", errors.New("transient: connection reset")
+	}
+	return f.Blobs.Put(ctx, data)
+}
+
+// ctFillToFull marks each object with its place among the puts that
+// succeeded, so a transient failure in between does not shift what a kept
+// object must read back as (the E5 delete cell reads fids[1] as marker 1).
+func TestCtFillToFullMarksTheSuccessfulPuts(t *testing.T) {
+	m := NewMemFiler()
+	m.SetCap(1<<20, 0)
+	b := &flakyBlobs{Blobs: m.Blobs(), failAt: 1}
+	fids := ctFillToFull(t, memContractTarget(t), b)
+	if len(fids) < 2 {
+		t.Fatalf("filled with %d objects, want at least 2", len(fids))
+	}
+	kept := make([]byte, ctFillObject)
+	kept[0] = 1
+	ctReadsBack(t, b, fids[1], kept, "the second object put")
+}

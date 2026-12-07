@@ -3,6 +3,7 @@ package master
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
@@ -484,6 +485,9 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			if slot.ReplicaID == vol.Authority.ReplicaID {
 				continue
 			}
+			slot.FenceCounted = fencedReplace && slices.ContainsFunc(result.Candidates, func(c PromotionCandidateEvidence) bool {
+				return c.ReplicaID == slot.ReplicaID && countsInFence(c, result.FencedEpoch)
+			})
 			if allowed[slot.ReplicaID] {
 				slot.ReadyForPrimary = true
 				slot.PromotionEvidence = promotionEvidenceFor(result, slot.ReplicaID)
@@ -574,7 +578,7 @@ func (h *Host) fencedDecision(volumeID string, current authority.AuthorityBasis,
 	var highest uint64
 	for i := range fenced.Candidates {
 		c := &fenced.Candidates[i]
-		if c.ReplicaID != "" && c.Floor == fenced.FencedEpoch && c.TableValid {
+		if c.ReplicaID != "" && countsInFence(*c, fenced.FencedEpoch) {
 			counted[c.ReplicaID] = true
 			if c.DurableLSN > highest {
 				highest = c.DurableLSN
@@ -606,6 +610,12 @@ func (h *Host) fencedDecision(volumeID string, current authority.AuthorityBasis,
 		h.recordVolumeWaitingEvent(volumeID, ops.ReasonHighestEndNotReady, fmt.Sprintf("the highest fenced end %d is held by %v, not ready for primary", highest, holders))
 	}
 	return fenced, allowed
+}
+
+// countsInFence: a fencing round's answer counts when it made the round's
+// epoch its durable floor, from a valid epoch table.
+func countsInFence(c PromotionCandidateEvidence, fencedEpoch uint64) bool {
+	return c.Floor == fencedEpoch && c.TableValid
 }
 
 // automaticFailoverHold is the profile rule that holds a lost primary's

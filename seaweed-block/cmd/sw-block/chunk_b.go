@@ -395,7 +395,7 @@ func chunkRestore(args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		if policy, check := answer.PolicyOf(answer.EnsureEvidence(answer.PossiblyAdmitted, err), answer.Restore); check == nil {
-			return chunkWriteFailure("restore", stdout, stderr, policy.Exit, policy.Code, err.Error()+"; "+policy.Cure, policy.Retryable)
+			return chunkWriteFailureWithReason("restore", stdout, stderr, policy.Exit, policy.Code, err.Error()+"; "+policy.Cure, policy.Retryable, lifecycleclient.Reason(err))
 		}
 		return chunkResult("restore", nil, err, stdout, stderr)
 	}
