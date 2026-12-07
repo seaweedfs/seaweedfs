@@ -98,6 +98,9 @@ type MasterServer struct {
 	// notifying clients
 	clientChansLock sync.RWMutex
 	clientChans     map[string]chan *master_pb.KeepConnectedResponse
+	// clientOverflows holds a *clientOverflow for each client's message
+	// channel registered by addClient.
+	clientOverflows sync.Map
 
 	grpcDialOption grpc.DialOption
 
