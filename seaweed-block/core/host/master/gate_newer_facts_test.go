@@ -366,3 +366,79 @@ func TestADelayedUngatedIntakeKeepsTheQueuedFencedReplace(t *testing.T) {
 		t.Fatalf("queued ask %+v (%v); want the fenced Reassign", ask, err)
 	}
 }
+
+// Control for the keep rule: it holds only for a behind intake. An
+// ungated intake whose facts are all current is not behind, and it still
+// decides the volume over a queued fenced replace (the fresh-ungated case,
+// a bounded delay outside this rule).
+func TestAnIntakeThatIsNotBehindStillReplacesTheQueuedFencedReplace(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC)
+	t2, t3 := t0.Add(800*time.Millisecond), t0.Add(1200*time.Millisecond)
+	ctrl, pub, stop := lossCluster(t, authority.TopologyControllerConfig{})
+	stop()
+	h, buf := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+	h.ctrl = ctrl
+	line, _ := pub.VolumeAuthorityLine("vol-rf3")
+	gated := lossTicks(h)
+	gated.Volumes[0].Authority = line
+	stampFacts(&gated, t2)
+	gated.Volumes[0].Slots[0].ObservedAt = t0
+	outcomes, err := ctrl.SubmitObservedStateOutcomes(gated, authority.SupportabilityReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.reportReplaces("", nil, outcomes)
+	if !regexp.MustCompile(`decision=replace\(fenced_at=2\) controller: enqueued Reassign r[23] \(failover\)`).MatchString(buf.String()) {
+		t.Fatalf("fixture: the tick did not queue the fenced replace:\n%s", buf.String())
+	}
+	fresh := silentPrimary()
+	fresh.Volumes[0].Authority = line
+	stampFacts(&fresh, t3)
+	fresh.Volumes[0].Slots[0].ObservedAt = t0
+	if err := ctrl.SubmitClusterSnapshot(fresh); err != nil {
+		t.Fatal(err)
+	}
+	o := ctrl.LastOutcome("vol-rf3")
+	if strings.Contains(o, "desired kept") || strings.Contains(o, "superseded") {
+		t.Fatalf("outcome %q; an intake that is not behind must decide, not be kept back", o)
+	}
+	if d, ok := ctrl.DesiredFor("vol-rf3"); ok && d.Ask.Intent == authority.IntentReassign && d.Ask.ReplicaID != "r1" {
+		t.Fatalf("desired %+v; want the current intake's ask, not the fenced Reassign", d)
+	}
+}
+
+// Control for the keep rule: it guards only a desired ask backed by
+// promotion evidence. A behind intake still replaces an ungated desired
+// ask; here the gate's delayed fenced replace replaces a queued refresh.
+func TestABehindIntakeStillReplacesADesiredAskWithoutEvidence(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(400*time.Millisecond), t0.Add(800*time.Millisecond)
+	ctrl, pub, stop := lossCluster(t, authority.TopologyControllerConfig{})
+	stop()
+	h, buf := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+	h.ctrl = ctrl
+	line, _ := pub.VolumeAuthorityLine("vol-rf3")
+	ungated := silentPrimary()
+	ungated.Volumes[0].Authority = line
+	stampFacts(&ungated, t2)
+	ungated.Volumes[0].Slots[0].ObservedAt = t0
+	if err := ctrl.SubmitClusterSnapshot(ungated); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := ctrl.DesiredFor("vol-rf3"); !ok || d.Ask.Evidence.Kind != 0 {
+		t.Fatalf("fixture: want an ungated desired ask queued (outcome %q, desired %+v %t)", ctrl.LastOutcome("vol-rf3"), d, ok)
+	}
+	behind := lossTicks(h)
+	behind.Volumes[0].Authority = line
+	stampFacts(&behind, t1)
+	behind.Volumes[0].Slots[0].ObservedAt = t0
+	outcomes, err := ctrl.SubmitObservedStateOutcomes(behind, authority.SupportabilityReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.reportReplaces("", nil, outcomes)
+	d, ok := ctrl.DesiredFor("vol-rf3")
+	if !ok || d.Ask.Intent != authority.IntentReassign || d.Ask.ReplicaID == "r1" || d.Ask.Evidence.Kind == 0 {
+		t.Fatalf("the behind intake did not replace the ungated desired ask (outcome %q, desired %+v %t):\n%s", ctrl.LastOutcome("vol-rf3"), d, ok, buf.String())
+	}
+}
