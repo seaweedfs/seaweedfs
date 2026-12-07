@@ -42,15 +42,15 @@ jobs:
           PY
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0  # the tag list decides whether :alpha moves
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -100,7 +100,7 @@ jobs:
 
       - name: Build and push block image
         id: block
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: .github/dockerfiles/block-sw-block.Dockerfile
@@ -109,7 +109,7 @@ jobs:
           tags: ${{ steps.tags.outputs.block_tags }}
 
       - name: Build and push CSI image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: .github/dockerfiles/block-blockcsi.Dockerfile

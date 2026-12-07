@@ -66,6 +66,9 @@ func validateSSECCopyRequirements(srcMetadata map[string][]byte, headers http.He
 		if err := validateSSECCopyHeaderCompleteness(headers); err != nil {
 			return err
 		}
+		if err := validateSSECCopySourceKey(srcMetadata, headers); err != nil {
+			return err
+		}
 	}
 
 	// Validate destination SSE-C headers if present
@@ -237,6 +240,24 @@ func validateSSECCopyHeaderCompleteness(headers http.Header) error {
 		}
 	}
 
+	return nil
+}
+
+// validateSSECCopySourceKey rejects a copy-source key other than the one the
+// source was stored with, with the AccessDenied a GET with that key gets. Most
+// copy paths decrypt with whatever key they get, and a wrong key turns the
+// copy into garbage, or the source itself on a self-copy.
+func validateSSECCopySourceKey(srcMetadata map[string][]byte, headers http.Header) error {
+	key, err := ParseSSECCopySourceHeaders(&http.Request{Header: headers})
+	if err != nil {
+		return &CopyValidationError{Code: MapSSECErrorToS3Error(err), Message: err.Error()}
+	}
+	if storedKeyMD5 := string(srcMetadata[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]); storedKeyMD5 != "" && key.KeyMD5 != storedKeyMD5 {
+		return &CopyValidationError{
+			Code:    s3err.ErrAccessDenied,
+			Message: "SSE-C copy source key doesn't match the key the object was stored with",
+		}
+	}
 	return nil
 }
 

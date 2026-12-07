@@ -343,6 +343,11 @@ func storedSize(entry *filer_pb.Entry) int64 {
 // writeContent writes the first size bytes of the file's logical content to
 // dst: inline bytes, then chunks, with zeros for the gaps no chunk stores.
 func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
+	// Copying ciphertext into a write would store it as plain data and lose
+	// the keys' metadata, making the object unreadable through S3 as well.
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
 	remote := entry.GetRemoteEntry()
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
 		if remote != nil && remote.RemoteSize > 0 {
@@ -476,7 +481,7 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 	if matchingAclPrefix(fs.user, absTarget) != matchingAclPrefix(fs.user, targetDir) {
 		if !HasExplicitPermission(fs.user, absTarget, PermDelete, false) {
 			glog.V(0).Infof("permission denied for user %s: rename target %s carries a delete-protected ACL", fs.user.Username, absTarget)
-			return false, os.ErrPermission
+			return false, errPermissionDenied
 		}
 		return false, nil
 	}
@@ -562,7 +567,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
 				if !HasExplicitPermission(fs.user, pair.src, perm, isDir) && HasExplicitPermission(fs.user, pair.dst, perm, isDir) {
 					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", fs.user.Username, absPath, absTarget, pair.src)
-					return os.ErrPermission
+					return errPermissionDenied
 				}
 			}
 		}
@@ -583,6 +588,10 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	}
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
 		return err
+	}
+	// A new size would cut the ciphertext or pad it with plain zeros.
+	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
 	}
 	dir, _ := util.FullPath(absPath).DirAndName()
 	applyFileStat(entry, flags, attrs)
@@ -937,7 +946,7 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error {
 	if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" && s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
 		glog.V(0).Infof("permission denied for user %s: %s is under Object Lock", fs.user.Username, p)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	if entry.WormEnforcedAtTsNs == 0 {
 		return nil
@@ -948,7 +957,7 @@ func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error
 	}
 	if fc.WormEnforced(p, entry.WormEnforcedAtTsNs) {
 		glog.V(0).Infof("permission denied for user %s: %s is write-once", fs.user.Username, p)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	return nil
 }
@@ -962,7 +971,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 	}
 	if fc.IntersectsWorm(dir) {
 		glog.V(0).Infof("permission denied for user %s: %s intersects a WORM rule", fs.user.Username, dir)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	var locked bool
 	if err := fs.callWithClient(true, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -973,7 +982,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 	}
 	if locked {
 		glog.V(0).Infof("permission denied for user %s: %s holds objects under Object Lock", fs.user.Username, dir)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	return nil
 }

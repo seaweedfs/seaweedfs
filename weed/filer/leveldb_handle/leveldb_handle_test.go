@@ -67,7 +67,15 @@ func openFailing(t *testing.T) (*DB, *failingStorage) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		closed := make(chan struct{})
+		go func() { db.Close(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(10 * time.Second):
+			t.Error("close still running after 10s")
+		}
+	})
 	return db, st
 }
 
@@ -103,6 +111,50 @@ func TestWriteRecoversOnceStorageRecovers(t *testing.T) {
 	expectValue(t, db, "a", "1")
 	if _, err := db.Get([]byte("c"), nil); err != leveldb.ErrNotFound {
 		t.Fatalf("get deleted key: %v", err)
+	}
+}
+
+// A batch larger than the write buffer that fails on storage must leave the
+// database writable. goleveldb would write it as a transaction, which returns
+// the error with the write lock still held, and the next write, and the Close
+// of the reopen that follows, would wait for that lock forever.
+func TestLargeBatchFailingOnStorageLeavesTheDatabaseWritable(t *testing.T) {
+	db, st := openFailing(t)
+	if err := db.Put([]byte("a"), []byte("1"), nil); err != nil {
+		t.Fatal(err)
+	}
+	value := make([]byte, 64*1024)
+	large := new(leveldb.Batch)
+	for i := 0; i*len(value) <= 2*opt.DefaultWriteBuffer; i++ {
+		large.Put([]byte(fmt.Sprintf("large%03d", i)), value)
+	}
+
+	st.failOpen.Store(true)
+	if err := returnsWithin(t, func() error { return db.Write(large, nil) }); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("large batch while storage fails: %v", err)
+	}
+	st.failOpen.Store(false)
+	if err := returnsWithin(t, func() error { return db.Put([]byte("b"), []byte("2"), nil) }); err != nil {
+		t.Fatalf("put after storage recovered: %v", err)
+	}
+	if err := returnsWithin(t, func() error { return db.Write(large, nil) }); err != nil {
+		t.Fatalf("large batch after storage recovered: %v", err)
+	}
+	expectValue(t, db, "a", "1")
+	expectValue(t, db, "b", "2")
+	expectValue(t, db, "large000", string(value))
+}
+
+func returnsWithin(t *testing.T, call func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("call still running after 10s")
+		return nil
 	}
 }
 

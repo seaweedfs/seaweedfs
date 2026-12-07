@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/minio/crc64nvme"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +128,7 @@ func cleanupBucket(t *testing.T, client *s3.Client, name string) {
 // extraHeaders are additional HTTP headers the presigner signed (e.g.
 // Content-MD5). Their values must exactly match what was signed or SigV4
 // verification will return SignatureDoesNotMatch.
-func uploadViaPresignedURL(t *testing.T, url string, body []byte, extraHeaders map[string]string) {
+func uploadViaPresignedURL(t *testing.T, url string, body []byte, extraHeaders map[string]string) http.Header {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(body))
 	require.NoError(t, err)
@@ -142,6 +143,7 @@ func uploadViaPresignedURL(t *testing.T, url string, body []byte, extraHeaders m
 	require.NoError(t, err, "read presigned PUT response body")
 	require.Equalf(t, http.StatusOK, resp.StatusCode,
 		"presigned PUT failed: %d %s", resp.StatusCode, string(respBody))
+	return resp.Header
 }
 
 // presignPutURL builds a presigned S3 PutObject URL using the low-level
@@ -213,6 +215,8 @@ func TestPresignedPutWithChecksumSHA256(t *testing.T) {
 	require.NotNil(t, head.ChecksumSHA256, "x-amz-checksum-sha256 missing from HEAD response")
 	assert.Equal(t, expected, aws.ToString(head.ChecksumSHA256),
 		"stored SHA256 does not match body")
+	assert.Equal(t, types.ChecksumTypeFullObject, head.ChecksumType,
+		"a single PUT's checksum covers the whole object")
 
 	// GET with ChecksumMode=ENABLED should also return the header and the body should match.
 	getOut, err := client.GetObject(context.TODO(), &s3.GetObjectInput{
@@ -229,8 +233,8 @@ func TestPresignedPutWithChecksumSHA256(t *testing.T) {
 	assert.Equal(t, body, got)
 }
 
-// TestPresignedPutWithoutChecksumAlgorithm is a negative control: when the
-// caller doesn't request a checksum algorithm, HEAD should not return one.
+// TestPresignedPutWithoutChecksumAlgorithm: as on S3, an object uploaded
+// without a checksum gets a full-object CRC64NVME.
 func TestPresignedPutWithoutChecksumAlgorithm(t *testing.T) {
 	client := getS3Client(t)
 	bucket := uniqueBucket()
@@ -241,7 +245,8 @@ func TestPresignedPutWithoutChecksumAlgorithm(t *testing.T) {
 	body := []byte("no checksum requested")
 
 	signedURL := presignPutURL(t, bucket, key, "")
-	uploadViaPresignedURL(t, signedURL, body, nil)
+	put := uploadViaPresignedURL(t, signedURL, body, nil)
+	assert.Equal(t, crc64nvmeBase64(body), put.Get("X-Amz-Checksum-Crc64nvme"))
 
 	head, err := client.HeadObject(context.TODO(), &s3.HeadObjectInput{
 		Bucket:       aws.String(bucket),
@@ -249,8 +254,14 @@ func TestPresignedPutWithoutChecksumAlgorithm(t *testing.T) {
 		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	require.NoError(t, err)
+	assert.Equal(t, crc64nvmeBase64(body), aws.ToString(head.ChecksumCRC64NVME))
+	assert.Equal(t, types.ChecksumTypeFullObject, head.ChecksumType)
 	assert.Nil(t, head.ChecksumSHA256)
-	assert.Nil(t, head.ChecksumSHA1)
 	assert.Nil(t, head.ChecksumCRC32)
-	assert.Nil(t, head.ChecksumCRC32C)
+}
+
+func crc64nvmeBase64(data []byte) string {
+	h := crc64nvme.New()
+	h.Write(data)
+	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
