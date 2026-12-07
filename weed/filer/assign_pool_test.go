@@ -29,6 +29,7 @@ type fakeAssignMaster struct {
 	signingKey  security.SigningKey
 	readOnly    map[uint32]bool
 	movedTo     map[uint32]string // the server a volume is listed on now
+	replica     string            // a second server every volume is on
 	onAssign    func()            // runs once, while the next assignment is in flight
 }
 
@@ -59,12 +60,16 @@ func (m *fakeAssignMaster) assign(ctx context.Context, _ grpc.DialOption, reques
 	m.turn++
 	fid := needle.NewFileId(needle.VolumeId(vid), m.nextKey, 0x0a0b0c0d).String()
 	m.nextKey += count
+	replicas := []operation.Location{{Url: volumeUrl(vid)}}
+	if m.replica != "" {
+		replicas = append(replicas, operation.Location{Url: m.replica})
+	}
 	return &operation.AssignResult{
 		Fid:      fid,
 		Count:    count,
 		Url:      volumeUrl(vid),
 		Auth:     security.GenJwtForVolumeServer(m.signingKey, 10, fid),
-		Replicas: []operation.Location{{Url: volumeUrl(vid)}},
+		Replicas: replicas,
 	}, nil
 }
 
@@ -74,7 +79,11 @@ func (m *fakeAssignMaster) locations(vid uint32) ([]wdclient.Location, bool) {
 	if url, moved := m.movedTo[vid]; moved {
 		return []wdclient.Location{{Url: url}}, true
 	}
-	return []wdclient.Location{{Url: volumeUrl(vid), ReadOnly: m.readOnly[vid]}}, true
+	locations := []wdclient.Location{{Url: volumeUrl(vid), ReadOnly: m.readOnly[vid]}}
+	if m.replica != "" {
+		locations = append(locations, wdclient.Location{Url: m.replica})
+	}
+	return locations, true
 }
 
 func (m *fakeAssignMaster) callCount() int {
@@ -699,5 +708,19 @@ func TestAssignPoolForgetsAVolumeListedElsewhere(t *testing.T) {
 	p.mustAssign(t)
 	if p.master.callCount() == calls {
 		t.Fatal("an id came from a batch whose volume the master lists only on another server")
+	}
+}
+
+func TestAssignPoolForgetsAVolumeListedWithoutItsPrimary(t *testing.T) {
+	p := newTestAssignPool(1)
+	p.master.replica = "127.0.0.1:9999"
+	first := mustParseFid(t, p.mustAssign(t).Fid)
+	p.master.mu.Lock()
+	p.master.movedTo = map[uint32]string{uint32(first.VolumeId): p.master.replica}
+	p.master.mu.Unlock()
+	calls := p.master.callCount()
+	p.mustAssign(t)
+	if p.master.callCount() == calls {
+		t.Fatal("an id came from a batch whose primary the master no longer lists")
 	}
 }
