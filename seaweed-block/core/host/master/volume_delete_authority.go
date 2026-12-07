@@ -39,12 +39,30 @@ func (a *volumeDeleteAuthority) reserveLocked(ctx context.Context) error {
 	if h.lifecycle == nil {
 		return errors.New("workspace delete: lifecycle store unavailable")
 	}
+	// persist runs under the publisher's lock: the epoch is read before, and
+	// each durable write's line is written once the reservation returns.
+	epoch := h.authorityEpoch(a.volume)
+	var admitted, committed *lifecycle.DeletionReservation
+	defer func() {
+		if admitted != nil {
+			h.logDeleteStep(deleteStepRecorded, a.volume, admitted.Tokens, epoch, admitted.State)
+		}
+		if committed != nil {
+			h.logDeleteStep(deleteStepCommitted, a.volume, committed.Tokens, epoch, committed.State)
+		}
+	}()
 	persist := func() error {
-		if _, err := h.lifecycle.Deletions.Admit(a.volume, a.token); err != nil {
+		r, err := h.lifecycle.Deletions.Admit(a.volume, a.token)
+		if err != nil {
 			return err
 		}
-		_, err := h.lifecycle.Deletions.Commit(a.volume, a.token)
-		return err
+		admitted = &r
+		c, err := h.lifecycle.Deletions.Commit(a.volume, a.token)
+		if err != nil {
+			return err
+		}
+		committed = &c
+		return nil
 	}
 	// The delete without the holder's acknowledgement (a live lease does
 	// not refuse the reservation, which stops every grant) is admitted only

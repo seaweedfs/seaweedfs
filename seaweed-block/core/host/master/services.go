@@ -394,19 +394,26 @@ func (s *services) MarkVolumeDeleting(ctx context.Context, req *control.MarkVolu
 	// again. It goes on to the catalog step, whose HEAD compare-and-swap is
 	// the fence: a HEAD a holder claimed in between is refused there and the
 	// reservation given back, so neither the volume nor its id is stranded.
+	epoch := s.host.authorityEpoch(vol) // before RecordWorkspaceDeletion: its persist runs under the publisher's lock
 	if r, held := stores.Deletions.Get(vol); held && (r.State == lifecycle.ReservationCommitted || slices.Contains(r.Tokens, req.GetToken())) {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
 		if persistErr != nil {
 			return nil, status.Errorf(codes.Unavailable, "mark volume deleting: %v", persistErr)
 		}
+		s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, epoch, res.State)
 		_, known := stores.Volumes.GetVolume(vol)
 		s.host.log.Printf("blockmaster: MarkVolumeDeleting volume=%q known=%t state=%s (rerun of a held delete)", vol, known, res.State)
 		return &control.MarkVolumeDeletingResponse{Known: known, State: res.State}, nil
 	}
+	recorded := false
 	err = s.host.Publisher().RecordWorkspaceDeletion(ctx, vol, bound && placed, head, owner, func() error {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
+		recorded = persistErr == nil
 		return persistErr
 	})
+	if recorded {
+		s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, epoch, res.State)
+	}
 	switch {
 	case persistErr != nil:
 		// The admission check passed; the reservation write failed or its
@@ -479,6 +486,9 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 		return nil, status.Errorf(codes.Unavailable, "%s volume deleting: %v", op, err)
 	}
 	s.host.log.Printf("blockmaster: %s VolumeDeleting volume=%q state=%s", op, req.GetVolumeId(), res.State)
+	if op == "commit" {
+		s.host.logDeleteStep(deleteStepCommitted, req.GetVolumeId(), res.Tokens, s.host.authorityEpoch(req.GetVolumeId()), res.State)
+	}
 	state := res.State
 	if state == lifecycle.ReservationAdmitted && len(res.Tokens) == 0 {
 		state = ""
