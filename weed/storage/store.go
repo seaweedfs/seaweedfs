@@ -1063,6 +1063,12 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		}
 	}
 	v.noWriteLock.Lock()
+	if canDelete && !persist && v.noWriteOrDelete {
+		// a transient canDelete mark (the master's quarantine) must not
+		// relax a strict freeze, such as an encode's, that it raced
+		v.noWriteLock.Unlock()
+		return nil
+	}
 	prevNoWriteOrDelete := v.noWriteOrDelete
 	prevNoWriteCanDelete := v.noWriteCanDelete
 	v.noWriteOrDelete = !canDelete

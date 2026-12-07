@@ -5021,6 +5021,11 @@ impl Volume {
             // A detached handle must not write .vif for its replacement.
             return Err(VolumeError::NotFound);
         }
+        if can_delete && !persist && self.no_write_flags().0 {
+            // a transient canDelete mark (the master's quarantine) must not
+            // relax a strict freeze, such as an encode's, that it raced
+            return Ok(());
+        }
         if can_delete && !self.has_remote_file() {
             // deletes append tombstones to .idx; a read-only boot attached no writer
             // Go's reopenIdxForWrite holds dataFileAccessLock: the idx swap must
@@ -13191,6 +13196,29 @@ mod tests {
 
         let v = reopen();
         assert_eq!(counters(&v), after_deletes);
+    }
+
+    // The master's transient canDelete mark arriving after a strict freeze
+    // keeps the freeze; a persisted canDelete mark still relaxes it.
+    #[test]
+    fn test_transient_can_delete_keeps_strict_freeze() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+
+        v.set_read_only_persist(false, false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(v.no_write_flags(), (true, false));
+
+        v.set_read_only_persist(true, true).unwrap();
+        assert_eq!(v.no_write_flags(), (false, true));
+
+        v.set_writable().unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(
+            v.no_write_flags(),
+            (false, true),
+            "a transient canDelete mark still applies to a writable volume"
+        );
     }
 
     // Upgrading a volume that booted plain persisted-readonly to canDelete
