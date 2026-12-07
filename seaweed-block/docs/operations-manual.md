@@ -1138,7 +1138,7 @@ In every v1.1.x:
     - nothing partial is published.
   - **A restore** answers `outcome_unknown` and leaves its target pending; resume it with the same request ID after
     recovery.
-  - **A plain detach** stops guest I/O for its whole window (the progress window, 5 minutes by default), then answers `cut_stalled` with the text
+  - **A plain detach** stops guest I/O while its final cut runs, then answers `cut_stalled` with the text
     `detach outcome unknown; I/O stays stopped`.
     - That text describes the moment of the answer. Next, the volume host proves that nothing was published, resumes
       serving and logs `durable: detach of volume=V aborted, nothing published; serving resumed`.
