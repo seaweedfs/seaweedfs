@@ -300,6 +300,11 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 		vs.silentMaster, vs.silentMasterUntil = target, time.Now().Add(silentMasterSkip)
 		if vs.skipsSilentMaster(target) {
 			glog.V(0).Infof("heartbeat asks the other masters for the leader instead of %s for %v", target, silentMasterSkip)
+			// Lookups stop going to it now, not only once the other masters
+			// have answered, which can take a whole pulse.
+			if vs.getCurrentMaster().Equals(target) {
+				vs.setCurrentMaster("")
+			}
 		}
 	}
 
