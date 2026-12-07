@@ -365,16 +365,17 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 			mc.setCurrentMaster(redirectedFrom)
 		}
 	}()
-	// Keyed by http address: a leader hint names the grpc port as well
-	// ("host:port.grpcPort"), the configured list may not, and both name the
-	// same master.
+	// Keyed by the address dialed: a leader hint names the grpc port
+	// ("host:port.grpcPort") where the configured list may leave it at the
+	// default, so both forms of one master match, while a hint naming another
+	// grpc port than the one that failed is still followed.
 	failedMasters := make(map[string]struct{})
 	failed := func(master pb.ServerAddress) bool {
-		_, ok := failedMasters[master.ToHttpAddress()]
+		_, ok := failedMasters[master.ToGrpcAddress()]
 		return ok
 	}
 	markFailed := func(master pb.ServerAddress) {
-		failedMasters[master.ToHttpAddress()] = struct{}{}
+		failedMasters[master.ToGrpcAddress()] = struct{}{}
 	}
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
