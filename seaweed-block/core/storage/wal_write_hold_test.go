@@ -270,16 +270,11 @@ func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t 
 				}
 				cancel()
 				stopHead()
-				for _, ch := range []chan error{headDone, queued} {
-					if ch == queued && !queuedStarted {
-						continue
-					}
-					select {
-					case <-ch:
-					case <-time.After(30 * time.Second):
-						t.Fatal("a writer did not end: the store and its directory are left open")
-					}
+				writers := []chan error{headDone}
+				if queuedStarted {
+					writers = append(writers, queued)
 				}
+				joinWritersOrPanic(writers, 30*time.Second)
 				_ = s.Close()
 				_ = os.RemoveAll(dir)
 			})
@@ -334,6 +329,33 @@ func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t 
 			}
 		})
 	}
+}
+
+// joinWritersOrPanic waits for every writer's result. A writer that does not
+// end within timeout panics: it stops the test binary, so no later cleanup
+// closes a store in use and no later test runs beside a live writer
+// (t.Fatal would stop only the current test).
+func joinWritersOrPanic(writers []chan error, timeout time.Duration) {
+	for _, ch := range writers {
+		select {
+		case <-ch:
+		case <-time.After(timeout):
+			panic("a writer did not end: the test binary stops before any later cleanup or test")
+		}
+	}
+}
+
+// The join's failure is a panic, not a test failure that lets the binary go on.
+func TestJoinWritersOrPanicPanicsOnAWriterThatDoesNotEnd(t *testing.T) {
+	ended := make(chan error, 1)
+	ended <- nil
+	joinWritersOrPanic([]chan error{ended}, time.Second)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("a writer that does not end did not panic")
+		}
+	}()
+	joinWritersOrPanic([]chan error{make(chan error)}, 10*time.Millisecond)
 }
 
 // At the stall boundary the hold takes a fresh sample of the WAL before it
