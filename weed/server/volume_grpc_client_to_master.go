@@ -171,6 +171,12 @@ func (vs *VolumeServer) leaderOtherThan(last pb.ServerAddress, timeout time.Dura
 		if left <= 0 {
 			break
 		}
+		// A master asked because every master was skipped is skipped again
+		// once another's skip runs out: asking it would only use up the
+		// time left.
+		if vs.skipsSilentMaster(peer) {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), left/time.Duration(len(peers)-i))
 		leader, err := operation.LookupRaftLeaderMaster(ctx, []pb.ServerAddress{peer}, vs.grpcDialOption)
 		cancel()
