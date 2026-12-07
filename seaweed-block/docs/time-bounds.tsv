@@ -149,6 +149,7 @@ core/frontend/chunkstore/layout_remote.go	headStep	context.WithTimeout	1	per-cal
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	context.WithTimeout	1	per-call	CutTime.CallTimeout	one maintenance read request
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	time.After	1	control-timer	CutTime.CallTimeout	retry pause after a timed-out maintenance read
 core/frontend/chunkstore/maintenance_request.go	maintenanceMutation	context.WithTimeout	1	per-call	CutTime.CallTimeout	one maintenance mutation request
+core/frontend/chunkstore/memfiler.go	MemFiler.dropChunksLocked	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	the in-memory fake filer's delayed chunk free (SetFreeDelay): a due time for a test double, not a wait
 core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeoutCause	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.checkSingleFiler	time.After	1	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
