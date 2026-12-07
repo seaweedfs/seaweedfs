@@ -1141,8 +1141,9 @@ In every v1.1.x:
   - **A restore** answers `outcome_unknown` and leaves its target pending; resume it with the same request ID after
     recovery.
   - **A plain detach** stops guest I/O while its final cut runs, then answers `cut_stalled` with the text
-    `detach outcome unknown; I/O stays stopped`.
-    - That text describes the moment of the answer. Next, the volume host settles the detach, with one of three
+    `detach outcome unknown; I/O stays stopped`, or `outcome_unknown` when the command's observation window or
+    its `--deadline` ends first. Either answer leaves the outcome open and I/O stopped.
+    - That answer describes its moment. Next, the volume host settles the detach, with one of three
       outcomes:
       - It proves that nothing was published, resumes serving and logs
         `durable: detach of volume=V aborted, nothing published; serving resumed`. This is a log-confirmed abort, as in
@@ -1152,17 +1153,18 @@ In every v1.1.x:
         reports no seal. Check the sealed HEAD with `ops chunk show` and continue the hand-over as that section
         describes.
       - It finds another holder's or a newer HEAD and logs `durable: unknown stop of volume=V resolved: fenced`. It
-        stops retrying, does not resume serving and publishes nothing. Keep the writer stopped and investigate who
-        owns the HEAD before any hand-over.
+        stops retrying and does not resume serving. This does not tell whether the original detach was published
+        before the HEAD changed. Keep the writer stopped and investigate who owns the HEAD before any hand-over.
     - While it logs `durable: unknown stop of volume=V waiting for filer: ...` (for example, because the filer is
       also unreachable), keep the writer stopped and leave the volume host running. It keeps retrying the settlement
       until the filer answers with one of the outcomes above.
 
   Do not start plain detaches or restores during the outage. SeaweedFS releases that carry degraded volume growth
-  complete these operations with fewer copies, but only for a placement of three or more copies and only while at
-  least two surviving servers can hold a copy: degraded growth never goes below two copies, each on its own server.
-  So a two-copy placement such as `010` (section 1) still stalls while its second rack is down, and so does `011` on
-  two racks when the rack with two of its servers is down and one server remains.
+  complete these operations with fewer copies, but only for a placement of three or more copies and only while the
+  surviving servers fit one of its smaller placements: at least two copies, each on its own server, in no more data
+  centers than the placement asks for. So a two-copy placement such as `010` (section 1) still stalls while its second
+  rack is down, and so does `011` on two racks when the rack with two of its servers is down and one server remains,
+  or when the survivors are one server in each of two data centers.
 - **Fewer copies during a SeaweedFS topology outage** (from the first SeaweedFS release that grows degraded volumes
   (#13178; not in 4.56 or earlier)). While a data center, rack or server is down, SeaweedFS can
   grow a volume with fewer copies than `--chunk-replication` asks for (at least 2, each on its own surviving server, so
