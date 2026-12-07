@@ -568,6 +568,7 @@ Sizes and start time:
 - **`--recover-timeout`** (default 30 s) is a no-progress window, not a total deadline. Each completed recovery step
   renews it, and it pauses while the volume waits for blockmaster. A full window without progress reports
   `recovery_stalled` (section 10).
+- **Startup probe timeout.** Exit 75 with `startup_probe_timeout` means the filer did not complete the startup HEAD probe in time; check the filer is reachable and has free capacity (assign errors); the unit relaunches. In our tests on weed 4.52 and 4.56, after about 17 minutes of create load on a full store (two 1 MB volumes, about 100 creates/s), the filer metadata stalled, so deletes through the filer timed out too. The timing depends on the load. Recover by adding capacity (a volume server or a larger `-max`), not by deleting. A timeout is not a `remote_full` answer.
 - **One live process per volume per host.** A host lock keeps a second process for the same volume out. The
   assignment and the lease keep two hosts apart.
 

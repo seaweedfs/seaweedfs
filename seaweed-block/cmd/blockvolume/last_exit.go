@@ -19,6 +19,16 @@ import (
 // the decision. Diagnostics never extend shutdown or change its selected code.
 const exitDiagnosticBudget = time.Second
 
+// Limit retained remote error text independently of the cure and I/O budget.
+const exitDiagnosticCauseBytes = 1024
+
+func boundedExitCause(cause string) string {
+	if len(cause) > exitDiagnosticCauseBytes {
+		cause = cause[:exitDiagnosticCauseBytes]
+	}
+	return strings.ToValidUTF8(cause, "")
+}
+
 // A reason belongs to exactly one status class. released distinguishes the
 // successful ACK closeout from a permanent revoked refusal.
 var holderExitReasons = map[string]int{
@@ -70,6 +80,7 @@ type holderExitFacts struct {
 	RecordListed   bool   `json:"master_record_listed,omitempty"`
 	CreationEnded  bool   `json:"creation_ended,omitempty"`
 	MasterError    string `json:"master_error_class,omitempty"`
+	Cause          string `json:"cause,omitempty"`
 	ACKConfirmed   bool   `json:"revoke_ack_confirmed,omitempty"`
 }
 
@@ -165,6 +176,7 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 				reason = "unregistered"
 			}
 			facts := out.facts
+			facts.Cause = boundedExitCause(facts.Cause)
 			facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
 			facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
 			facts.PID, facts.WorkspaceLease = os.Getpid(), f.workspaceLease
@@ -187,7 +199,7 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 					fmt.Fprint(stderr, out.output)
 				}
 				// Retain the journal prefix; record= carries the file's exact JSON.
-				_, err := fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
+				_, err := fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q cause=%q record=%s", out.code, reason, out.detail, facts.Cause, data)
 				logged <- err
 			}()
 			for written != nil || logged != nil || diagnostic != nil {
