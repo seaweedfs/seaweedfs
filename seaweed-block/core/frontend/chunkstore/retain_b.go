@@ -96,6 +96,10 @@ func (c *BCatalog) ReadRetention(ctx context.Context, v VolumeRef) (retain.Polic
 	return p, err
 }
 
+// retainBeforeRetireForTest, when set (tests only), runs before each
+// retirement of a pass, outside the publishers' lock.
+var retainBeforeRetireForTest func(name string)
+
 // RetainResult is a retention pass: every decision, and what it deleted.
 type RetainResult struct {
 	Policy    retain.Policy     `json:"policy"`
@@ -128,8 +132,12 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 		return RetainResult{}, err
 	}
 	snaps := make([]retain.Snapshot, 0, len(h.Snapshots))
+	// The plan judges these incarnations: each is retired at the generation
+	// read here, so a name deleted and created again during the pass is kept.
+	planned := make(map[string]uint64, len(h.Snapshots))
 	for n, sn := range h.Snapshots {
 		snaps = append(snaps, retain.Snapshot{Name: n, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresNs: sn.Meta.ExpiresNs, Labels: sn.Meta.Labels})
+		planned[n] = sn.Gen
 	}
 	res := RetainResult{Policy: p, Decisions: retain.Plan(p, snaps, now), Deleted: []string{}, DryRun: dryRun}
 	ctx = layout.WithMaintenancePhase(ctx, layout.MaintenanceRetention)
@@ -145,13 +153,20 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 			res.Deleted = append(res.Deleted, d.Name)
 			continue
 		}
+		if hook := retainBeforeRetireForTest; hook != nil {
+			hook(d.Name)
+		}
 		done, err := c.acquirePublishers(ctx, v)
 		if err != nil {
 			return res, err
 		}
-		_, err = layout.RunRetireSnapshot(ctx, s, d.Name, now.UnixNano())
+		_, err = layout.RunRetireSnapshotAt(ctx, s, d.Name, planned[d.Name], now.UnixNano())
 		done()
 		if err != nil {
+			if errors.Is(err, layout.ErrSnapshotReplaced) {
+				report() // not the snapshot the plan judged: kept
+				continue
+			}
 			if errors.Is(err, layout.ErrPinned) || errors.Is(err, layout.ErrHasDependents) {
 				res.Refused = append(res.Refused, d.Name)
 				report()
