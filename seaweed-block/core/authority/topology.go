@@ -46,6 +46,11 @@ type ReplicaCandidate struct {
 	// candidate was built from (zero when synthesized). It orders boot
 	// facts: an older fact never changes boot-grace history.
 	ObservedAt time.Time
+	// FenceCounted: the gate's fencing round counted this replica among
+	// the survivors it needs (its answer took the fenced epoch as its
+	// floor). A fenced replace depends on that process: a newer fact of
+	// another incarnation drops the decision (supersededFactsLocked).
+	FenceCounted bool
 }
 
 // VolumeTopologySnapshot is the complete point-in-time topology and

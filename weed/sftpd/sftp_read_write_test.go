@@ -20,6 +20,14 @@ import (
 // newTestClient serves fs as one SFTP session over in-memory pipes and
 // returns a client connected to it.
 func newTestClient(t *testing.T, fs *SftpServer) *sftp.Client {
+	client, _ := newDroppableTestClient(t, fs)
+	return client
+}
+
+// newDroppableTestClient is newTestClient, plus a func that ends the session
+// as a dropped connection does and returns once the server has closed the
+// handles left open.
+func newDroppableTestClient(t *testing.T, fs *SftpServer) (*sftp.Client, func()) {
 	t.Helper()
 	serverR, clientW := io.Pipe()
 	clientR, serverW := io.Pipe()
@@ -36,7 +44,10 @@ func newTestClient(t *testing.T, fs *SftpServer) *sftp.Client {
 		_ = client.Close()
 		<-done
 	})
-	return client
+	return client, func() {
+		_ = clientW.Close()
+		<-done
+	}
 }
 
 // rwTest serves /buckets/b/rw.txt ("abcdef") and the empty
@@ -44,6 +55,7 @@ func newTestClient(t *testing.T, fs *SftpServer) *sftp.Client {
 // uploads and records their bodies.
 type rwTest struct {
 	client *sftp.Client
+	drop   func()
 	fs     *SftpServer
 	fake   *lockTestFiler
 	mu     sync.Mutex
@@ -72,7 +84,7 @@ func newRWTest(t *testing.T, perms ...string) *rwTest {
 	t.Cleanup(ts.Close)
 	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
 	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
-	rw.client = newTestClient(t, fs)
+	rw.client, rw.drop = newDroppableTestClient(t, fs)
 	return rw
 }
 
