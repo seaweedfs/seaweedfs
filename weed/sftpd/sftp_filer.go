@@ -600,7 +600,11 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		// Resized without its content, a remote-only file reads as zeros to
 		// every reader, remote.sync included, so the content is cached first.
 		if flags.Size && attrs.Size > 0 && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && isDroppedLocalCopy(entry) {
-			if entry, err = fs.downloadRemoteEntry(context.Background(), absPath); err != nil {
+			// The filer keeps caching after a timeout, so a retry joins it.
+			if err = fs.withTimeoutContext(func(ctx context.Context) error {
+				entry, err = fs.downloadRemoteEntry(ctx, absPath)
+				return err
+			}); err != nil {
 				return err
 			}
 		}
