@@ -62,5 +62,5 @@ diagnostic sentinel, not a reason assigned to any status class.
 | 2 | `invalid_arguments`, `invalid_logging` |
 | 74 | `durability_unknown` |
 | 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
-| 78 | `deleted`, `geometry_refused`, `head_fenced`, `head_newer_version`, `layout_identity_mismatch`, `moved`, `store_format_newer`, `store_lost`, `superseded` |
+| 78 | `deleted`, `geometry_refused`, `head_fenced`, `head_newer_version`, `layout_identity_mismatch`, `missing_local_root`, `moved`, `store_format_newer`, `store_lost`, `superseded` |
 | 79 | `revoked` |

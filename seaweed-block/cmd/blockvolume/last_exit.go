@@ -34,7 +34,7 @@ var holderExitReasons = map[string]int{
 	"startup_probe_timeout": 75, "remote_unavailable": 75,
 	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
 	"head_fenced": 78, "layout_identity_mismatch": 78, "head_newer_version": 78,
-	"moved": 78, "deleted": 78, "geometry_refused": 78,
+	"moved": 78, "deleted": 78, "geometry_refused": 78, "missing_local_root": 78,
 	"revoked": 79, "durability_unknown": 74,
 }
 
