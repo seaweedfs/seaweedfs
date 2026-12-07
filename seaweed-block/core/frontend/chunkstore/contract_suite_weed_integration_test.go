@@ -116,7 +116,7 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 			}
 			if e := ar.GetError(); e != "" {
 				if filerAssignTimedOut(e) {
-					return nil, fmt.Errorf("chunkstore: assign: %s: %w", e, context.DeadlineExceeded)
+					return nil, fmt.Errorf("chunkstore: assign: %s: %w: %w", e, errFilerAssignTimedOut, context.DeadlineExceeded)
 				}
 				return assignErr("chunkstore: assign", errors.New(e)), nil
 			}

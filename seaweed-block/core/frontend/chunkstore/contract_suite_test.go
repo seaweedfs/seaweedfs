@@ -419,8 +419,11 @@ func ctIsDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
 }
 
-// filerAssignTimedOut: the filer relays its own wait on the master running
-// out as an answered error, which is no answer from the placement.
+// errFilerAssignTimedOut marks a filer's own assign budget running out
+// while its master retried growth: no answer, so it counts toward UNKNOWN,
+// but the master's refusals around it still count.
+var errFilerAssignTimedOut = errors.New("the filer's assign budget ran out")
+
 func filerAssignTimedOut(msg string) bool {
 	return strings.Contains(msg, "DeadlineExceeded") || strings.Contains(msg, context.DeadlineExceeded.Error())
 }
@@ -1224,7 +1227,9 @@ func cellChildUnderFilePromotesIt(t *testing.T, tg contractTarget, dir string) {
 // measured) shed the growth they cannot place as retryable, and the filer
 // retries it for its 30 s assign budget before relaying the refusal, so a
 // probe waits longer than that budget and the window holds three such
-// refusals. A filer or master that stopped answering still waits out the
+// refusals. The filer answers with its own timeout when its last retry is
+// still waiting on the master: that answer is no answer, but it does not
+// break the run. A filer or master that stopped answering still waits out the
 // probe, so three deadlines in a row end the cell UNKNOWN (skipped, the
 // counts recorded), never PASS. Any other call with no answer, or a granted assign, breaks
 // the run of refusals; a granted assign after the stop is recorded.
@@ -1252,7 +1257,7 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 		t.Fatalf("an assign with every rack up: copies in racks %v, want one in each of rackA, rackB, rackC", racks)
 	}
 	tp.stopRackC(t)
-	deadline := time.Now().Add(150 * time.Second)
+	deadline := time.Now().Add(360 * time.Second)
 	if !tp.degradedGrowth {
 		if tp.assign == nil {
 			needMode(t, tg, "assign probe")
@@ -1278,7 +1283,9 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 				deadlines++
 				deadlineRun++
 				lastDeadline = err
-				refused = 0
+				if !errors.Is(err, errFilerAssignTimedOut) {
+					refused = 0
+				}
 			case err != nil:
 				if len(unanswered) < 8 {
 					unanswered = append(unanswered, err.Error())
