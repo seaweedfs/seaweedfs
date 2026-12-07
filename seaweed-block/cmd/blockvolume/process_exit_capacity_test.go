@@ -64,26 +64,32 @@ func TestDurableStartupUnreachableFilerKeepsReason(t *testing.T) {
 // A signal received after the startup error is selected may stop cleanup;
 // it cannot replace the selected retry with a successful signal exit.
 func TestStartupProbeLatchSurvivesCleanupCancellation(t *testing.T) {
-	root := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	f := flags{durableRoot: root, volumeID: "volume-a"}
-	code := superviseProcessFor(ctx, f, func(exits *processExit) int {
-		out := durableStartupFailure(fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded), "provider_open_failed")
-		exits.result(out)
-		cancel() // the process supervisor's signal context during cleanup
-		<-ctx.Done()
-		return exits.result(out)
-	})
-	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var record holderExitRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		t.Fatal(err)
-	}
-	if code != 75 || record.Code != 75 || record.Reason != "startup_probe_timeout" {
-		t.Fatalf("cleanup cancellation replaced startup failure: exit=%d record=%s", code, raw)
+	for _, branch := range []string{"provider", "storage"} {
+		t.Run(branch, func(t *testing.T) {
+			root := t.TempDir()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := flags{durableRoot: root, volumeID: "volume-a"}
+			cleanupCalled := false
+			code := superviseProcessFor(ctx, f, func(exits *processExit) int {
+				err := fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded)
+				cleanup := func() { cleanupCalled = true; cancel(); <-ctx.Done() }
+				if branch == "provider" {
+					return exits.providerStartupFailure(err, cleanup)
+				}
+				return exits.storageStartupFailure(err, cleanup)
+			})
+			raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record holderExitRecord
+			if err := json.Unmarshal(raw, &record); err != nil {
+				t.Fatal(err)
+			}
+			if !cleanupCalled || code != 75 || record.Code != 75 || record.Reason != "startup_probe_timeout" {
+				t.Fatalf("production cleanup cancellation replaced startup failure: cleanup=%v exit=%d record=%s", cleanupCalled, code, raw)
+			}
+		})
 	}
 }

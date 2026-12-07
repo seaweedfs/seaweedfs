@@ -19,7 +19,7 @@ func holderExitExpressionProblems(source []byte) ([]token.Position, error) {
 	var problems []token.Position
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil || (fn.Name.Name != "runVolume" && fn.Name.Name != "waitFaultedDurableRecovery" && fn.Name.Name != "nvmeTargetStartExit") {
+		if !ok || fn.Body == nil || (fn.Name.Name != "runVolume" && fn.Name.Name != "waitFaultedDurableRecovery" && fn.Name.Name != "nvmeTargetStartExit" && fn.Name.Name != "providerStartupFailure" && fn.Name.Name != "storageStartupFailure") {
 			continue
 		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
@@ -27,7 +27,11 @@ func holderExitExpressionProblems(source []byte) ([]token.Position, error) {
 				return false
 			}
 			ret, ok := node.(*ast.ReturnStmt)
-			if !ok || len(ret.Results) != 1 {
+			if !ok {
+				return true
+			}
+			if len(ret.Results) != 1 {
+				problems = append(problems, fset.Position(ret.Pos()))
 				return true
 			}
 			if _, literal := ret.Results[0].(*ast.BasicLit); literal {
@@ -39,7 +43,9 @@ func holderExitExpressionProblems(source []byte) ([]token.Position, error) {
 					owner, _ := selector.X.(*ast.Ident)
 					allowed = owner != nil && owner.Name == "exits" &&
 						((selector.Sel.Name == "result" && len(call.Args) == 1) ||
-							(selector.Sel.Name == "failure" && len(call.Args) == 2))
+							(selector.Sel.Name == "failure" && len(call.Args) == 2) ||
+							(selector.Sel.Name == "providerStartupFailure" && len(call.Args) == 2) ||
+							(selector.Sel.Name == "storageStartupFailure" && len(call.Args) == 2))
 				}
 				if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "waitFaultedDurableRecovery" && len(call.Args) == 6 {
 					owner, _ := call.Args[5].(*ast.Ident)
@@ -66,7 +72,7 @@ func TestHolderExitExpressionCensusRejectsBareComputedStatus(t *testing.T) {
 			t.Fatalf("unregistered expression %q escaped: problems=%v error=%v", expression, problems, err)
 		}
 	}
-	for _, expression := range []string{"exits.result(out)", `exits.failure("provider_open_failed", err)`, "waitFaultedDurableRecovery(done,h,status,provider,evidence,exits)", "nvmeTargetStartExit(exits,transport,err)"} {
+	for _, expression := range []string{"exits.result(out)", `exits.failure("provider_open_failed", err)`, "waitFaultedDurableRecovery(done,h,status,provider,evidence,exits)", "nvmeTargetStartExit(exits,transport,err)", "exits.providerStartupFailure(err,cleanup)", "exits.storageStartupFailure(err,cleanup)"} {
 		problems, err := holderExitExpressionProblems([]byte("package main; func runVolume() int { return " + expression + " }"))
 		if err != nil || len(problems) != 0 {
 			t.Fatalf("latched expression %q refused: problems=%v error=%v", expression, problems, err)

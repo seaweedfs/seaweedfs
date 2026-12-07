@@ -402,3 +402,19 @@ func durableStartupFailure(err error, fallbackReason string) workspaceExit {
 	}
 	return out
 }
+
+// These two production boundaries select the reason before their resource
+// owners close. Cleanup is supplied by runVolume; it cannot arbitrate the exit.
+func (exits *processExit) providerStartupFailure(err error, cleanup func()) int {
+	out := durableStartupFailure(err, "provider_open_failed")
+	exits.result(out)
+	cleanup()
+	return exits.result(out)
+}
+
+func (exits *processExit) storageStartupFailure(err error, cleanup func()) int {
+	out := durableStartupFailure(err, "storage_open_failed")
+	exits.result(out)
+	cleanup()
+	return exits.result(out)
+}
