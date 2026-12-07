@@ -331,8 +331,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging)
 
 	// A self-copy that only changes the storage class updates the object in
-	// place and has to keep its encryption as stored. The direct strategy
-	// compares only KMS key IDs, so SSE-KMS requests stay rejected too.
+	// place and has to keep its encryption as stored, so SSE-KMS requests
+	// stay rejected too.
 	if storageClassOnlySelfCopy && IsSSEKMSRequest(r) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
