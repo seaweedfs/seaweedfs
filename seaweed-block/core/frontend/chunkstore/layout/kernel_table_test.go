@@ -31,7 +31,7 @@ var kernelEntries = []string{
 	"PublishList", "AdvanceList",
 	"CreateVolume", "CreateTarget", "StartHigher", "StartHigherCannotStart", "StartOwn", "StartOwnOtherFresh", "StartOwnOtherFreshCannotStart", "StartOwnOtherOld",
 	"Claim", "Begin", "Commit", "CommitNew", "CommitLower", "Abort", "BeginClean", "EndClean",
-	"RemoveUnreachable", "DeleteSnapshot", "DeleteSnapshotAt", "RetireSnapshot", "AddDependent", "ReleaseDependent",
+	"RemoveUnreachable", "DeleteSnapshot", "DeleteSnapshotAt", "RetireSnapshot", "RetireSnapshotAt", "AddDependent", "ReleaseDependent",
 	"MarkDeleting", "MarkDeleted", "DeletedHeadCreate",
 }
 
@@ -105,7 +105,7 @@ func kernelCell(t *testing.T, state, entry string) string {
 		d.Dependents = []Dependent{{Target: "t", TargetID: idFor("t"), Root: d.Root}}
 		h.Snapshots["daily"] = d
 	}
-	if entry == "DeleteSnapshotAt" {
+	if entry == "DeleteSnapshotAt" || entry == "RetireSnapshotAt" {
 		h.Version = HeadVersion1
 		if s, ok := h.Snapshots["daily"]; ok {
 			s.Gen = 7
@@ -286,6 +286,8 @@ func kernelCell(t *testing.T, state, entry string) string {
 		_, err = RunDeleteSnapshotAt(ctx, nv, "daily", 7)
 	case "RetireSnapshot":
 		_, err = RunRetireSnapshot(ctx, nv, "daily", 1)
+	case "RetireSnapshotAt":
+		_, err = RunRetireSnapshotAt(ctx, nv, "daily", 7, 1)
 	case "AddDependent":
 		_, err = RunAddDependent(ctx, nv, r, "daily", Dependent{Target: "t", TargetID: idFor("t")})
 	case "ReleaseDependent":
@@ -339,6 +341,7 @@ var kernelExpected = map[string]map[string]string{
 	"DeleteSnapshot":                {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"DeleteSnapshotAt":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"RetireSnapshot":                {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
+	"RetireSnapshotAt":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"AddDependent":                  {"absent": "HeadAbsent", "unclaimed": "NoSnapshot", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "VolumeDeleting", "deleted": "VolumeDeleting"},
 	"ReleaseDependent":              {"absent": "HeadAbsent", "unclaimed": "noop", "idle": "write", "snap": "write", "clean": "write", "detached": "write", "deleting": "unreachable", "deleted": "unreachable"},
 	"MarkDeleting":                  {"absent": "HeadAbsent", "unclaimed": "write", "idle": "write", "snap": "HolderActive", "clean": "HolderActive", "detached": "write", "deleting": "noop", "deleted": "noop"},
@@ -379,7 +382,7 @@ var kernelEntryFuncs = map[string]string{
 	"CreateVolume": "CreateVolume", "CreateTarget": "CreateTarget", "StartHigher": "Start", "StartOwn": "Start",
 	"StartOwnOtherFresh": "Start", "StartOwnOtherOld": "Start", "StartHigherCannotStart": "Start", "StartOwnOtherFreshCannotStart": "Start", "Claim": "RunClaim",
 	"Begin": "RunBegin", "Commit": "RunCommit", "CommitNew": "RunCommit", "CommitLower": "RunCommit", "Abort": "RunAbort", "BeginClean": "RunBeginClean", "EndClean": "RunEndClean",
-	"RemoveUnreachable": "RemoveUnreachable", "DeleteSnapshot": "RunDeleteSnapshot", "DeleteSnapshotAt": "RunDeleteSnapshotAt", "RetireSnapshot": "RunRetireSnapshot",
+	"RemoveUnreachable": "RemoveUnreachable", "DeleteSnapshot": "RunDeleteSnapshot", "DeleteSnapshotAt": "RunDeleteSnapshotAt", "RetireSnapshot": "RunRetireSnapshot", "RetireSnapshotAt": "RunRetireSnapshotAt",
 	"AddDependent": "RunAddDependent", "ReleaseDependent": "RunReleaseDependent", "MarkDeleting": "RunMarkDeleting",
 	"MarkDeleted": "RunMarkDeleted", "DeletedHeadCreate": "OperatorReleaseDependent",
 }

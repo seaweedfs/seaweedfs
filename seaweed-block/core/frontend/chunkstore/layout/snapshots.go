@@ -143,3 +143,25 @@ func (h Head) RetireSnapshot(name string, nowNs int64) (next Head, changed bool,
 func RunRetireSnapshot(ctx context.Context, st HeadStore, name string, nowNs int64) (Head, error) {
 	return runTransition(ctx, st, CauseSnapshotRetire, func(h Head) (Head, bool, error) { return h.RetireSnapshot(name, nowNs) })
 }
+
+// ErrSnapshotReplaced: the name a retirement planned is now another
+// incarnation (deleted and created again since the plan read HEAD). The plan
+// did not judge it, so it is kept.
+var ErrSnapshotReplaced = errors.New("layout: snapshot replaced since the plan")
+
+// RetireSnapshotAt is RetireSnapshot for the incarnation the plan read: name
+// at its publishing generation gen. The name at another generation is
+// ErrSnapshotReplaced and nothing is written; a name already gone is a replay
+// as in DeleteSnapshot. A legacy snapshot (generation 0 in the plan and now)
+// retires by name.
+func (h Head) RetireSnapshotAt(name string, gen uint64, nowNs int64) (next Head, changed bool, err error) {
+	if s, ok := h.Snapshots[name]; ok && s.Gen != gen {
+		return Head{}, false, fmt.Errorf("%w: %q at generation %d, planned %d", ErrSnapshotReplaced, name, s.Gen, gen)
+	}
+	return h.RetireSnapshot(name, nowNs)
+}
+
+// RunRetireSnapshotAt applies RetireSnapshotAt by one conditional update.
+func RunRetireSnapshotAt(ctx context.Context, st HeadStore, name string, gen uint64, nowNs int64) (Head, error) {
+	return runTransition(ctx, st, CauseSnapshotRetire, func(h Head) (Head, bool, error) { return h.RetireSnapshotAt(name, gen, nowNs) })
+}
