@@ -54,7 +54,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         cache: ${{ runner.environment == 'github-hosted' }}
         go-version-file: 'go.mod'
@@ -100,7 +100,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         cache: ${{ runner.environment == 'github-hosted' }}
         go-version-file: 'go.mod'
@@ -148,7 +148,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -327,7 +327,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -489,7 +489,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -647,7 +647,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -808,7 +808,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Go 1.x
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         cache: ${{ runner.environment == 'github-hosted' }}
         go-version-file: 'go.mod'
