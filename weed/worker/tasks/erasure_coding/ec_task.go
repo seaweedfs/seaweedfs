@@ -1212,8 +1212,16 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 	// Nothing is mounted, so what the fenced teardown kept is unmounted files
 	// with an unreadable .vif, such as this attempt's shards whose .vif never
 	// arrived. A restart would mount them beside the writable source, so clear
-	// them before restoring it.
-	if err := t.cleanupStaleEcShards(ctx); err != nil {
+	// them before restoring it. The teardown is unfenced, so it runs only while
+	// this attempt is live: once cancelled, a replacement may install newer
+	// shards.
+	liveCtx := ctx
+	if taskCtx != nil {
+		var cancelLive context.CancelFunc
+		liveCtx, cancelLive = context.WithTimeout(taskCtx, 60*time.Second)
+		defer cancelLive()
+	}
+	if err := t.cleanupStaleEcShards(liveCtx); err != nil {
 		glog.Warningf("rollback: EC shard teardown incomplete for volume %d; leaving source readonly for reconciliation: %v", t.volumeID, err)
 		return
 	}
