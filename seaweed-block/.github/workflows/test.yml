@@ -199,6 +199,7 @@ jobs:
         run: |
           python3 -I .github/scripts/required-tests-check-test.py
           bash .github/scripts/chunkstore-scope-test.sh
+          python3 -I .github/scripts/contract-cells-test.py
           bash .github/scripts/run-named-tests-test.sh
           python3 -I .github/scripts/shard-named-tests-test.py
 
@@ -258,6 +259,9 @@ jobs:
             log="$RUNNER_TEMP/integration-$(basename "$pkg").log"
             bash .github/scripts/record-go-test.sh "$CI_EVIDENCE_DIR/go-test.json" -count=1 -v -timeout 20m -tags chunkstore_integration -run "$filter" "$pkg" 2>&1 | tee "$log"
             grep -q '^--- PASS: ' "$log" || { echo "no test of $pkg matched $filter"; exit 1; }
+            # The suite's PASS is not every contract cell passing: name each
+            # cell (a skipped one is UNKNOWN) in the log and the job summary.
+            if [ "$pkg" = ./core/frontend/chunkstore/ ]; then python3 -I .github/scripts/contract-cells.py "$log"; fi
           done
 
       - name: Build the binaries and the test binary once
