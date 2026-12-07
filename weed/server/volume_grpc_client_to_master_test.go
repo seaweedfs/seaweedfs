@@ -994,6 +994,41 @@ func TestHeartbeatPassesOverAMasterSkippedAgainDuringTheLookup(t *testing.T) {
 	}
 }
 
+// With every master skipped none is, and the lookup after a stream went
+// silent asks them all, the silent one too; that master still stops being
+// published as soon as the stream is left, not once the lookup is over.
+func TestHeartbeatStopsPublishingTheSilentMasterWithEveryMasterSkipped(t *testing.T) {
+	saved := silentMasterSkip
+	silentMasterSkip = time.Hour
+	defer func() { silentMasterSkip = saved }()
+
+	silent := &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: 2}
+	silentAddr := startFakeMasterServerForLeaderLookup(t, silent)
+	unresponsive := startUnresponsiveMaster(t)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, unresponsive}
+	vs.pulsePeriod = 2 * time.Second
+	vs.silentMasters = map[string]time.Time{unresponsive.ToHttpAddress(): time.Now().Add(time.Hour)}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0)
+	}()
+	defer func() { <-done }()
+	waitForCurrentMaster(t, vs, silentAddr)
+	for deadline := time.Now().Add(time.Second); vs.getCurrentMaster().Equals(silentAddr); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the master left for silence stayed published while every master was asked")
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("test setup: the lookup ended before the check")
+	default:
+	}
+}
+
 // downMaster returns the address of a master whose port refuses connections.
 func downMaster(t *testing.T) pb.ServerAddress {
 	t.Helper()

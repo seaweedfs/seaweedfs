@@ -335,13 +335,14 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 	if errors.Is(err, errMasterSilent) {
 		// Followers that have not seen the election yet still name it.
 		vs.leftSilentMaster(target)
+		// Lookups stop going to it now, not only once the lookup below has
+		// had the answers, which can take a whole pulse; also when every
+		// master is skipped, so that none is and the lookup asks it too.
+		if vs.getCurrentMaster().Equals(target) {
+			vs.setCurrentMaster("")
+		}
 		if vs.skipsSilentMaster(target) {
 			glog.V(0).Infof("heartbeat asks the other masters for the leader instead of %s for %v", target, silentMasterSkip)
-			// Lookups stop going to it now, not only once the other masters
-			// have answered, which can take a whole pulse.
-			if vs.getCurrentMaster().Equals(target) {
-				vs.setCurrentMaster("")
-			}
 		}
 	}
 

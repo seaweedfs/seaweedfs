@@ -223,18 +223,21 @@ async fn heartbeat_once(
             if err_msg.contains(MASTER_SILENT_MESSAGE) {
                 // Followers that have not seen the election yet still name it.
                 silent_master.left(target_addr);
+                // Lookups stop going to it now, not only once the lookup
+                // below has had the answers, which can take a whole pulse;
+                // also when every master is skipped, so that none is and the
+                // lookup asks it too. Mirrors Go.
+                {
+                    let mut published = state.current_master_url.write().await;
+                    if to_http_address(published.as_str()) == to_http_address(target_addr) {
+                        published.clear();
+                    }
+                }
                 if silent_master.skips(&config.master_addresses, target_addr) {
                     info!(
                         "Asking the other masters for the leader instead of {} for {:?}",
                         target_addr, silent_master.skip
                     );
-                    // Lookups stop going to it now, not only once the other
-                    // masters have answered, which can take a whole pulse.
-                    // Mirrors Go.
-                    let mut published = state.current_master_url.write().await;
-                    if to_http_address(published.as_str()) == to_http_address(target_addr) {
-                        published.clear();
-                    }
                 }
             }
 
@@ -3745,6 +3748,69 @@ mod tests {
         assert!(
             !run.is_finished(),
             "test setup: the lookup among the other masters ended before the check"
+        );
+        run.await.unwrap();
+        drop(unresponsive);
+    }
+
+    // With every master skipped none is, and the lookup after a stream went
+    // silent asks them all, the silent one too; that master still stops
+    // being published as soon as the stream is left, not once the lookup is
+    // over. Mirrors Go's
+    // TestHeartbeatStopsPublishingTheSilentMasterWithEveryMasterSkipped.
+    #[tokio::test]
+    async fn test_heartbeat_stops_publishing_the_silent_master_with_every_master_skipped() {
+        let silent = start_silent_master(Silent::Pulses {
+            period_ms: 100,
+            pulses: Some(2),
+        })
+        .await;
+        // Never accepted: a lookup there waits out its whole share.
+        let unresponsive = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = unresponsive.local_addr().unwrap().port();
+        let unresponsive_addr = format!("127.0.0.1:{}.{}", port, port);
+        let mut config = test_config();
+        config.master_addresses = vec![silent.clone(), unresponsive_addr.clone()];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let watched = state.clone();
+        let target = silent.clone();
+        let run = tokio::spawn(async move {
+            let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+            let mut leader_lost_at = None;
+            let mut duplicate_retry_count = 0;
+            let mut silent_master = SilentMasterSkip::new(Duration::from_secs(3600));
+            silent_master.left(&unresponsive_addr);
+            heartbeat_once(
+                &config,
+                &state,
+                &target,
+                Duration::from_secs(2),
+                &mut shutdown_rx,
+                &mut leader_lost_at,
+                &mut duplicate_retry_count,
+                &mut silent_master,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while watched.current_master().await != silent {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("test setup: the leader was not published");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while watched.current_master().await == silent {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the master left for silence stayed published while every master was asked");
+        assert!(
+            !run.is_finished(),
+            "test setup: the lookup ended before the check"
         );
         run.await.unwrap();
         drop(unresponsive);
