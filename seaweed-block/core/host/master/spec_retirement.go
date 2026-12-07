@@ -205,7 +205,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 				h.noWork.Delete(id)
 				delete(h.retirementNext, id)
 				h.log.Printf("blockmaster: retired spec-removed volume metadata volume=%q head_state=%s reservation=committed", id, state)
-				h.logDeleteStep(deleteStepRetired, id, reservation.Tokens, epoch, "retired")
+				h.logDeleteStep(deleteStepRetired, id, reservation.Tokens, epoch, "retired", time.Now())
 			}
 		} else if state == layout.StateDeleting {
 			skip(id, "delete_in_progress", nil)

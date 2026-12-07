@@ -1,12 +1,16 @@
 package master
 
 import (
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
 // The steps of a volume delete that write one structured line each, after
-// the step is durable (never before; a refused delete writes none):
+// the step is durable (never before; a refused delete writes none, and so
+// does a rerun that changes nothing):
 //   - reservation_recorded: the deletion reservation admitted the delete's
 //     request id;
 //   - reservation_committed: the reservation is permanent (the delete's
@@ -16,16 +20,26 @@ import (
 // Every line has the same fields: volume, request_id (the reservation's
 // tokens), epoch (the volume's authority line when the step was decided, 0
 // with none), state (the reservation's state after the step, or retired) and
-// at (when the step was durable).
+// at (when the step's write completed, captured at that write).
 const (
 	deleteStepRecorded  = "reservation_recorded"
 	deleteStepCommitted = "reservation_committed"
 	deleteStepRetired   = "volume_retired"
 )
 
-func (h *Host) logDeleteStep(step, volume string, requestIDs []string, epoch uint64, state string) {
+func (h *Host) logDeleteStep(step, volume string, requestIDs []string, epoch uint64, state string, at time.Time) {
 	h.log.Printf("blockmaster: delete step=%s volume=%q request_id=%q epoch=%d state=%s at=%s",
-		step, volume, strings.Join(requestIDs, ","), epoch, state, time.Now().UTC().Format(time.RFC3339Nano))
+		step, volume, strings.Join(requestIDs, ","), epoch, state, at.UTC().Format(time.RFC3339Nano))
+}
+
+// newReservationSteps reports the delete steps one reservation write took,
+// against the reservation before it (held: there was one): recorded when the
+// write added token, committed when it moved the reservation to committed.
+// The store persists a rerun's unchanged state too; such a write took neither.
+func newReservationSteps(before lifecycle.DeletionReservation, held bool, after lifecycle.DeletionReservation, token string) (recorded, committed bool) {
+	recorded = !(held && slices.Contains(before.Tokens, token)) && slices.Contains(after.Tokens, token)
+	committed = !(held && before.State == lifecycle.ReservationCommitted) && after.State == lifecycle.ReservationCommitted
+	return recorded, committed
 }
 
 // authorityEpoch is the epoch of the volume's authority line, 0 with none.

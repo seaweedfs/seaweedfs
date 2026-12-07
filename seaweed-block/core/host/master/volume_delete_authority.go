@@ -41,14 +41,18 @@ func (a *volumeDeleteAuthority) reserveLocked(ctx context.Context) error {
 	}
 	// persist runs under the publisher's lock: the epoch is read before, and
 	// each durable write's line is written once the reservation returns.
+	// Only a write that changed the reservation is a step (after a master
+	// restart the same delete persists its unchanged reservation again).
 	epoch := h.authorityEpoch(a.volume)
+	before, held := h.lifecycle.Deletions.Get(a.volume)
 	var admitted, committed *lifecycle.DeletionReservation
+	var admittedAt, committedAt time.Time
 	defer func() {
 		if admitted != nil {
-			h.logDeleteStep(deleteStepRecorded, a.volume, admitted.Tokens, epoch, admitted.State)
+			h.logDeleteStep(deleteStepRecorded, a.volume, admitted.Tokens, epoch, admitted.State, admittedAt)
 		}
 		if committed != nil {
-			h.logDeleteStep(deleteStepCommitted, a.volume, committed.Tokens, epoch, committed.State)
+			h.logDeleteStep(deleteStepCommitted, a.volume, committed.Tokens, epoch, committed.State, committedAt)
 		}
 	}()
 	persist := func() error {
@@ -56,12 +60,16 @@ func (a *volumeDeleteAuthority) reserveLocked(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		admitted = &r
+		if recorded, _ := newReservationSteps(before, held, r, a.token); recorded {
+			admitted, admittedAt = &r, time.Now()
+		}
 		c, err := h.lifecycle.Deletions.Commit(a.volume, a.token)
 		if err != nil {
 			return err
 		}
-		committed = &c
+		if _, now := newReservationSteps(before, held, c, a.token); now {
+			committed, committedAt = &c, time.Now()
+		}
 		return nil
 	}
 	// The delete without the holder's acknowledgement (a live lease does
