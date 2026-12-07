@@ -113,6 +113,10 @@ type contractTopology struct {
 	copyRacks func(t *testing.T, fid string, want int) []string
 	// stopRackC stops rackC's only volume server.
 	stopRackC func(t *testing.T)
+	// settled waits for the store's master to settle (a leader, and a data
+	// node listed in each of racks) and says why it did not ("" settled;
+	// nil hook: nothing to wait for). The witness starts only after it.
+	settled func(t *testing.T, racks []string) string
 	// degradedGrowth: the store grows a volume with fewer copies (at least
 	// two) when the topology cannot hold the placement (SeaweedFS #13178,
 	// in no release up to 4.56). Decided by the store's ancestry, never by
@@ -1230,7 +1234,19 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 	if strings.Join(racks, ",") != "rackA,rackB,rackC" {
 		t.Fatalf("an assign with every rack up: copies in racks %v, want one in each of rackA, rackB, rackC", racks)
 	}
+	if tp.settled != nil {
+		if why := tp.settled(t, []string{"rackA", "rackB", "rackC"}); why != "" {
+			t.Fatalf("%s: setup: the store's master did not settle before the stop: %s", tg.name, why)
+		}
+	}
 	tp.stopRackC(t)
+	if tp.settled != nil {
+		if why := tp.settled(t, []string{"rackA", "rackB"}); why != "" {
+			t.Fatalf("%s: setup: the store's master did not settle after the stop: %s", tg.name, why)
+		}
+	}
+	// The witness's bound starts once the master has settled: a deadline
+	// before then is setup, not evidence.
 	deadline := time.Now().Add(90 * time.Second)
 	if !tp.degradedGrowth {
 		if tp.assign == nil {
