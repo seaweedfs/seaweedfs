@@ -4,8 +4,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // fakeDevs makes stateFSDev answer from devs (by cleaned path); a path not
@@ -30,6 +33,7 @@ func captureStderr(t *testing.T, fn func()) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
 	old := os.Stderr
 	os.Stderr = w
 	done := make(chan string)
@@ -52,9 +56,9 @@ func TestStateFSCheckModes(t *testing.T) {
 		wantPrefix string // "" = no line
 		wantNames  []string
 	}{
-		{"same device warns and continues", "warn", 1, 2, 0, "blockmaster: WARNING reason=state_fs_shared ", []string{"authority store " + auth}},
-		{"both stores on root are both named", "warn", 1, 1, 0, "blockmaster: WARNING reason=state_fs_shared ", []string{"authority store " + auth, "lifecycle store " + life}},
-		{"refuse exits 78", "refuse", 2, 1, exitStateFSShared, "blockmaster: exiting status=78 reason=state_fs_shared ", []string{"lifecycle store " + life}},
+		{"same device warns and continues", "warn", 1, 2, 0, "blockmaster: WARNING reason=state_fs_shared ", []string{"authority store " + strconv.Quote(auth)}},
+		{"both stores on root are both named", "warn", 1, 1, 0, "blockmaster: WARNING reason=state_fs_shared ", []string{"authority store " + strconv.Quote(auth), "lifecycle store " + strconv.Quote(life)}},
+		{"refuse exits 78", "refuse", 2, 1, exitStateFSShared, "blockmaster: exiting status=78 reason=state_fs_shared ", []string{"lifecycle store " + strconv.Quote(life)}},
 		{"separate devices print nothing", "warn", 2, 3, 0, "", nil},
 		{"separate devices under refuse print nothing", "refuse", 2, 2, 0, "", nil},
 	}
@@ -100,7 +104,7 @@ func TestStateFSCheckStatsOnlyTheStoresAndRoot(t *testing.T) {
 	missing := filepath.Join(base, "state", "authority")
 	stated := fakeDevs(t, map[string]uint64{filepath.Clean("/"): 1, filepath.Clean(base): 1})
 	line, code := checkStateFS("refuse", missing, "")
-	if code != exitStateFSShared || !strings.Contains(line, "authority store "+missing) {
+	if code != exitStateFSShared || !strings.Contains(line, "authority store "+strconv.Quote(missing)) {
 		t.Fatalf("line %q code %d; want the missing store refused on its ancestor's device", line, code)
 	}
 	want := []string{filepath.Clean("/"), filepath.Clean(base)}
@@ -155,5 +159,70 @@ func TestRunStateFSCheckRefusesBeforeAnyStoreOpensAndWarnContinues(t *testing.T)
 	out = captureStderr(t, func() { code = run(f) })
 	if strings.Count(out, "WARNING reason=state_fs_shared") != 1 || !strings.Contains(out, "no-such-topology.yaml") || code != 2 {
 		t.Fatalf("warn: code %d, stderr %q; want one WARNING and the start going on to the topology load", code, out)
+	}
+}
+
+// fakeStat makes stateFSStat answer err for the paths in errs and exist for
+// every other path.
+func fakeStat(t *testing.T, errs map[string]error) {
+	t.Helper()
+	old := stateFSStat
+	stateFSStat = func(p string) (os.FileInfo, error) {
+		if err, ok := errs[filepath.Clean(p)]; ok {
+			return nil, &os.PathError{Op: "stat", Path: p, Err: err}
+		}
+		return fakeInfo{}, nil
+	}
+	t.Cleanup(func() { stateFSStat = old })
+}
+
+type fakeInfo struct{}
+
+func (fakeInfo) Name() string       { return "" }
+func (fakeInfo) Size() int64        { return 0 }
+func (fakeInfo) Mode() os.FileMode  { return os.ModeDir }
+func (fakeInfo) ModTime() time.Time { return time.Time{} }
+func (fakeInfo) IsDir() bool        { return true }
+func (fakeInfo) Sys() any           { return nil }
+
+// Only absence walks up to the ancestor. A store that cannot be stated for
+// another reason (permission, I/O, a loop) is unknown: not checked, and never
+// read on its parent's device, even under refuse. Its absent twin is read on
+// the parent and refused.
+func TestStateFSCheckOnlyAbsenceReadsTheAncestor(t *testing.T) {
+	base := filepath.Clean(t.TempDir())
+	store := filepath.Join(base, "authority")
+	for _, c := range []struct {
+		name     string
+		err      error
+		wantCode int
+		wantLine string
+	}{
+		{"permission denied is unknown", syscall.EACCES, 0, "blockmaster: state filesystem check: not checked"},
+		{"absent is read on the parent", syscall.ENOENT, exitStateFSShared, "blockmaster: exiting status=78 reason=state_fs_shared"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeStat(t, map[string]error{store: c.err})
+			stated := fakeDevs(t, map[string]uint64{filepath.Clean("/"): 1, base: 1})
+			line, code := checkStateFS("refuse", store, "")
+			if code != c.wantCode || !strings.HasPrefix(line, c.wantLine) {
+				t.Fatalf("line %q code %d (device stats %v); want %q, %d", line, code, *stated, c.wantLine, c.wantCode)
+			}
+			readParent := len(*stated) == 2 && (*stated)[1] == base
+			if readParent != (c.err == syscall.ENOENT) {
+				t.Fatalf("device stats %v; the parent is read only for an absent store", *stated)
+			}
+		})
+	}
+}
+
+// A store path with a newline stays inside the one quoted line.
+func TestStateFSCheckLineStaysOneLine(t *testing.T) {
+	odd := filepath.Join(t.TempDir(), "state\nauthority")
+	fakeStat(t, nil)
+	fakeDevs(t, map[string]uint64{filepath.Clean("/"): 1, filepath.Clean(odd): 1})
+	line, _ := checkStateFS("warn", odd, "")
+	if strings.Count(line, "\n") != 0 || !strings.Contains(line, strconv.Quote(odd)) {
+		t.Fatalf("line %q; want one line with the quoted path", line)
 	}
 }

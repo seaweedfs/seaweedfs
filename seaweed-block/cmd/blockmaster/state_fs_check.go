@@ -18,14 +18,22 @@ const stateFSCure = "put blockmaster's state directory on its own filesystem (op
 // the platform has none or the stat fails. Tests replace it.
 var stateFSDev = deviceOf
 
+// stateFSStat is os.Stat; tests replace it.
+var stateFSStat = os.Stat
+
 // stateFSDevOf stats dir, or its nearest existing ancestor when dir does not
 // exist yet: a store created at first start lands on that ancestor's
-// filesystem.
+// filesystem. Any other stat failure (permission, I/O, a symlink loop) leaves
+// the device unknown.
 func stateFSDevOf(dir string) (uint64, bool) {
 	p := filepath.Clean(dir)
 	for {
-		if _, err := os.Stat(p); err == nil {
+		_, err := stateFSStat(p)
+		if err == nil {
 			return stateFSDev(p)
+		}
+		if !os.IsNotExist(err) {
+			return 0, false
 		}
 		parent := filepath.Dir(p)
 		if parent == p {
@@ -36,7 +44,9 @@ func stateFSDevOf(dir string) (uint64, bool) {
 }
 
 // checkStateFS compares the device ids of the authority store, the lifecycle
-// store (when set) and "/". It reads nothing else and writes nothing. It
+// store (when set) and "/": an existence stat and a device stat per path,
+// plus an existence stat per missing ancestor. It reads nothing else and
+// writes nothing. Paths are quoted, so the line stays one line. It
 // returns the one line to log ("" when every store is on its own filesystem)
 // and the exit code: 0 to continue, exitStateFSShared for refuse.
 func checkStateFS(mode, authorityStore, lifecycleStore string) (string, int) {
@@ -55,9 +65,9 @@ func checkStateFS(mode, authorityStore, lifecycleStore string) (string, int) {
 		dev, ok := stateFSDevOf(s.dir)
 		switch {
 		case !ok:
-			unknown = append(unknown, fmt.Sprintf("%s %s", s.name, s.dir))
+			unknown = append(unknown, fmt.Sprintf("%s %q", s.name, s.dir))
 		case dev == root:
-			shared = append(shared, fmt.Sprintf("%s %s", s.name, s.dir))
+			shared = append(shared, fmt.Sprintf("%s %q", s.name, s.dir))
 		}
 	}
 	if len(shared) == 0 {
