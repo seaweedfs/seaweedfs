@@ -444,7 +444,7 @@ func (p *assignPool) handOutLocked(b *assignBatch, size uint64) *operation.Assig
 	result.Fid = fid
 	result.Count = 1
 	if b.signed && p.guard != nil {
-		result.Auth = security.GenJwtForVolumeServer(p.guard.SigningKey(), p.guard.ExpiresAfterSec(), fid)
+		result.Auth = security.GenJwtForVolumeServer(b.key, p.guard.ExpiresAfterSec(), fid)
 	}
 	return &result
 }
@@ -459,25 +459,27 @@ func (p *assignPool) newBatchLocked(result *operation.AssignResult, now time.Tim
 		return nil
 	}
 	signed := result.Auth != ""
-	if signed && !p.canSignLocked(result.Auth) {
+	// one read of the key, which a reload changes without the pool's lock
+	key := p.signingKeyLocked()
+	if signed && !canSign(key, result.Auth) {
 		if !p.unsignedLocked() {
 			glog.Warningf("assign: the master signs uploads with a key this filer does not have (jwt.signing.key in security.toml), so file ids are assigned one at a time")
 		}
-		p.unsigned, p.unsignedKey = true, p.signingKeyLocked()
+		p.unsigned, p.unsignedKey = true, key
 		return nil
 	}
 	bytesLeft := p.batchBytes()
 	if uploadSize > 0 && result.Count <= bytesLeft/uploadSize {
 		bytesLeft = result.Count * uploadSize
 	}
-	return &assignBatch{first: *first, count: result.Count, result: *result, signed: signed, drawnAt: now, key: p.signingKeyLocked(), bytesLeft: bytesLeft}
+	return &assignBatch{first: *first, count: result.Count, result: *result, signed: signed, drawnAt: now, key: key, bytesLeft: bytesLeft}
 }
 
-func (p *assignPool) canSignLocked(token security.EncodedJwt) bool {
-	if p.guard == nil || len(p.guard.SigningKey()) == 0 {
+func canSign(key security.SigningKey, token security.EncodedJwt) bool {
+	if len(key) == 0 {
 		return false
 	}
-	_, err := security.DecodeJwt(p.guard.SigningKey(), token, &security.SeaweedFileIdClaims{})
+	_, err := security.DecodeJwt(key, token, &security.SeaweedFileIdClaims{})
 	return err == nil
 }
 
