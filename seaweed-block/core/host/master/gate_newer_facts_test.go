@@ -243,19 +243,40 @@ func TestAHeldCallIsReleasedAndJoinedBeforeTheFixtureCleanup(t *testing.T) {
 			t.Fatalf("cleanup order %q", got)
 		}
 	})
-	t.Run("a call that never ends: the binary stops before the fixture", func(t *testing.T) {
-		var order []string
+	t.Run("a call that never ends: stopped before the fixture cleanup", func(t *testing.T) {
+		// heldExit does not return (os.Exit in production): the mock unwinds
+		// with a sentinel, so the cleanups after it, the fixture's, never run.
+		type stopped struct{}
 		saved := heldExit
-		t.Cleanup(func() { heldExit = saved })
-		heldExit = func(string) { order = append(order, "exit") }
+		heldExit = func(string) { panic(stopped{}) }
+		fixtureRan := false
 		f := &fakeCleanups{}
-		f.Cleanup(func() { order = append(order, "fixture") })
+		f.Cleanup(func() { fixtureRan = true })
 		stuck := make(chan struct{})
-		defer close(stuck) // ends the call after the test
-		startHeld(f, func() {}, func() error { <-stuck; return nil }, 20*time.Millisecond)
-		f.run()
-		if got := strings.Join(order, ","); got != "exit,fixture" {
-			t.Fatalf("order %q; want the binary stopped before the fixture cleanup", got)
+		done, _ := startHeld(f, func() {}, func() error { <-stuck; return nil }, 20*time.Millisecond)
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			f.run()
+		}()
+		// The test owns its call: release it and join it (bounded) before
+		// restoring the helper state.
+		close(stuck)
+		joined := false
+		select {
+		case <-done:
+			joined = true
+		case <-time.After(5 * time.Second):
+		}
+		heldExit = saved
+		if _, ok := got.(stopped); !ok {
+			t.Fatalf("the failed join did not stop: recovered %v", got)
+		}
+		if fixtureRan {
+			t.Fatal("the fixture cleanup ran after a failed join")
+		}
+		if !joined {
+			t.Fatal("the test's own held call did not end after its release")
 		}
 	})
 }
