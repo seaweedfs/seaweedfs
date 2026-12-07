@@ -190,6 +190,12 @@ func printVisibleUsage(fs *flag.FlagSet) {
 }
 
 func parseFlags(args []string) (flags, error) {
+	return parseFlagsWithCgroup(args, os.ReadFile)
+}
+
+// Buffer parser output in the executable: an undrained stderr must not block
+// it before the exit decision and its diagnostic budget have been established.
+func parseFlagsForExit(args []string) (flags, error) {
 	var diagnostic bytes.Buffer
 	f, err := parseFlagsWithOutput(args, os.ReadFile, &diagnostic)
 	if err != nil && diagnostic.Len() != 0 {
@@ -199,7 +205,7 @@ func parseFlags(args []string) (flags, error) {
 }
 
 func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) (flags, error) {
-	return parseFlagsWithOutput(args, readFile, io.Discard)
+	return parseFlagsWithOutput(args, readFile, os.Stderr)
 }
 
 func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), output io.Writer) (flags, error) {
@@ -608,7 +614,7 @@ func isLocalhostOrLoopbackHost(host string) bool {
 }
 
 func main() {
-	f, err := parseFlags(os.Args[1:])
+	f, err := parseFlagsForExit(os.Args[1:])
 	if err != nil {
 		exitWithDiagnostics(f, workspaceExit{code: 2, reason: "invalid_arguments", detail: err.Error()})
 	}

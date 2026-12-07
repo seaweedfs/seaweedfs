@@ -1,0 +1,51 @@
+# Holder last-exit records
+
+From v1.1.3, a holder attempts to replace `last-exit.json` in its resolved
+`--durable-root` directory when it decides to exit. With `--layout-id`, that is
+the volume's identity directory beneath the supplied root. The record has
+version 1, `code`, `reason`, `detail`, `facts`, and `decided_at`. Facts include
+the process id and configured volume, replica, server and layout identities;
+where available they also include the deciding startup generation, fence or
+store-admission facts. The registry below assigns each reason to one code.
+
+The unit's final journal line retains `blockvolume: exiting status=... reason=...`
+and adds `record=` followed by the same JSON object. It can be read through
+`systemctl status` or `journalctl -u sw-blockvolume@<volume>`. A tool can instead
+read the JSON file directly after the process ends. Compare its process id and
+decision time with the unit invocation being investigated: an older record is
+not an explanation for the current invocation. Missing, stale or malformed
+records mean **no record** for that invocation, not an inferred exit reason.
+
+Records are diagnostics only. Startup never reads them, and they authorize no
+lease, placement, recovery or serving action. Temporary files use mode 0600;
+replacement is temp-write followed by rename, without file or directory fsync.
+Records may be lost after a power cut. A process killed without running its
+exit path cannot leave a new record. Nonpersistent holders, or argument errors
+before a usable state directory is available, have only the final line.
+
+The record and final line share `exitDiagnosticBudget`, one second from the
+exit decision. The existing resource-cleanup bound is separate. A failed or
+stalled write, a full or read-only filesystem, and stderr that does not drain
+cannot change the selected code or hold the exit beyond the diagnostic budget.
+A failed write attempts one diagnostic within that same budget. A blocked sink
+may prevent delivery; termination takes precedence. No record write creates a
+missing state directory, fsyncs it, or changes the supervisor's restart policy.
+
+## Reason registry
+
+Code 0 means a completed or requested stop; 2 means invalid arguments or
+configuration; 1 is another fatal error; 74 is durability unknown; 75 requests
+a retry; 78 is a permanent refusal for this process; 79 is a recorded revocation
+refusal. `released` is the successful ACK closeout, while `revoked` is code 79.
+The generic fatal durable-open class is `storage_open_failed`; it does not
+infer capacity failure from an unclassified timeout.
+
+| Code | Reasons |
+|---|---|
+| 0 | `completed`, `released`, `signal` |
+| 1 | `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nvme_start_failed`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_preflight_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
+| 2 | `invalid_arguments`, `invalid_logging` |
+| 74 | `durability_unknown` |
+| 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `remote_full`, `revoke_ack_unconfirmed`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
+| 78 | `deleted`, `geometry_refused`, `head_fenced`, `head_newer_version`, `layout_identity_mismatch`, `moved`, `store_format_newer`, `store_lost`, `superseded` |
+| 79 | `revoked` |

@@ -30,8 +30,11 @@ func TestHolderLastExitChild(t *testing.T) {
 		return
 	}
 	root := os.Getenv("HOLDER_LAST_EXIT_ROOT")
-	if mode == "arguments" {
+	if mode == "arguments" || mode == "arguments blocked stderr" {
 		os.Args = []string{"blockvolume", "--durable-root", root, "--log-level", "invalid"}
+		if mode == "arguments blocked stderr" {
+			os.Args = []string{"blockvolume", "--durable-root", root, "--" + strings.Repeat("unknown", 65536)}
+		}
 		main()
 		return
 	}
@@ -197,6 +200,28 @@ func TestHolderLastExitBlockedStderrPreservesStatus(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "last-exit.json")); err != nil {
 		t.Fatalf("blocked logging prevented independent file output: %v", err)
+	}
+}
+
+func TestHolderLastExitArgumentParserCannotBlockBeforeDecision(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	root := t.TempDir()
+	_, elapsed := holderLastExitChild(t, "arguments blocked stderr", root, 2, "invalid_arguments", writer)
+	if elapsed > exitDiagnosticBudget+2*time.Second {
+		t.Fatalf("argument error stalled before decision: %s", elapsed)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "last-exit.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record holderExitRecord
+	if err := json.Unmarshal(raw, &record); err != nil || record.Code != 2 || record.Reason != "invalid_arguments" {
+		t.Fatalf("argument error lost its typed record: %s %v", raw, err)
 	}
 }
 
