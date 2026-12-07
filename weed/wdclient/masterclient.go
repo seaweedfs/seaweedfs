@@ -250,7 +250,10 @@ type VolumeServerView struct {
 // VolumeServerView returns the whole view of the volume servers the vid map
 // holds, or nothing while it holds none.
 func (mc *MasterClient) VolumeServerView() VolumeServerView {
+	// Held over the vid map read as well: a removal is noted before the
+	// server's locations leave the map, so it is in one read or the other.
 	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
 	view := mc.view
 	var removed []pb.ServerAddress
 	for server, at := range view.removedAt {
@@ -258,7 +261,6 @@ func (mc *MasterClient) VolumeServerView() VolumeServerView {
 			removed = append(removed, pb.ServerAddress(server))
 		}
 	}
-	mc.viewLock.Unlock()
 	if view.heardAt.IsZero() {
 		return VolumeServerView{}
 	}
@@ -296,6 +298,13 @@ func (mc *MasterClient) noteRemoval(server pb.ServerAddress) {
 	}
 	if mc.view.removedAt == nil {
 		mc.view.removedAt = make(map[string]time.Time)
+	}
+	// A removal VolumeServerView no longer counts never counts again, as the
+	// view is only heard later.
+	for gone, at := range mc.view.removedAt {
+		if mc.view.heardAt.Sub(at) > viewRemovalGrace {
+			delete(mc.view.removedAt, gone)
+		}
 	}
 	mc.view.removedAt[server.ToHttpAddress()] = time.Now()
 }

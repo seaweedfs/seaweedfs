@@ -131,6 +131,27 @@ func TestMasterClientVolumeServerViewKeepsAServerJustRemoved(t *testing.T) {
 	}
 }
 
+// A removal the view no longer counts is dropped as the next one is noted, so
+// a view held for long does not keep every server that ever lost volumes.
+func TestMasterClientVolumeServerViewDropsRemovalsItNoLongerCounts(t *testing.T) {
+	mc := newTestMasterClient("localhost:9333")
+	now := time.Now()
+	mc.view = volumeServerView{master: "localhost:9333", wholeSince: now, heardAt: now, removedAt: map[string]time.Time{
+		"10.0.0.1:8080": now.Add(-2 * viewRemovalGrace),
+		"10.0.0.2:8080": now.Add(-viewRemovalGrace / 2),
+	}}
+
+	mc.noteRemoval("10.0.0.3:8080")
+	if _, kept := mc.view.removedAt["10.0.0.1:8080"]; kept {
+		t.Error("a removal past the grace was kept")
+	}
+	for _, server := range []string{"10.0.0.2:8080", "10.0.0.3:8080"} {
+		if _, kept := mc.view.removedAt[server]; !kept {
+			t.Errorf("the removal from %s, within the grace, was dropped", server)
+		}
+	}
+}
+
 // Connecting to another leader starts the view over: until that leader pulses
 // the client holds no whole view, though it still answers from the previous
 // one.

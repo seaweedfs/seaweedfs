@@ -624,15 +624,18 @@ func (t *Topology) ExpectWarmupReports(term uint64, servers []string) {
 	t.settleWarmupLocked()
 }
 
-// NoteWarmupReport records what a heartbeat from server settled.
-func (t *Topology) NoteWarmupReport(server string, report WarmupReport) {
+// NoteWarmupReport records what a heartbeat from server settled, for the
+// warm-up of leader change term, the one in progress when the heartbeat's
+// lists were applied: lists applied before a leader change do not count for
+// the warm-up after it, even when they are noted after it.
+func (t *Topology) NoteWarmupReport(term uint64, server string, report WarmupReport) {
 	if !t.IsWarmingUp() {
 		return
 	}
 	key := pb.ServerAddress(server).ToHttpAddress()
 	t.warmupLock.Lock()
 	defer t.warmupLock.Unlock()
-	if t.warmupReports == nil {
+	if term != t.warmupTerm || t.warmupReports == nil {
 		return
 	}
 	before := t.warmupReports[key]
@@ -647,10 +650,9 @@ func (t *Topology) NoteWarmupReport(server string, report WarmupReport) {
 	}
 }
 
-// ForgetWarmupReport drops what server reported once it is unregistered: its
-// volumes are gone from the topology again, so the warm-up waits for its next
-// report.
-func (t *Topology) ForgetWarmupReport(server string) {
+// forgetWarmupReport drops what server reported as it is unregistered: its
+// volumes leave the topology again, so the warm-up waits for its next report.
+func (t *Topology) forgetWarmupReport(server string) {
 	if !t.IsWarmingUp() {
 		return
 	}

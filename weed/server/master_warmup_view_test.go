@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -141,7 +143,7 @@ func TestWarmupIgnoresAViewFromTheNewLeaderItself(t *testing.T) {
 func endWarmupEarly(t *testing.T, ms *MasterServer) {
 	t.Helper()
 	ms.Topo.ExpectWarmupReports(ms.Topo.WarmupTerm(), []string{"10.0.0.1:8080"})
-	ms.Topo.NoteWarmupReport("10.0.0.1:8080", topology.WarmupVolumes|topology.WarmupEcShards)
+	ms.Topo.NoteWarmupReport(ms.Topo.WarmupTerm(), "10.0.0.1:8080", topology.WarmupVolumes|topology.WarmupEcShards)
 	require.False(t, ms.Topo.IsWarmingUp(), "test setup: the warm-up did not end")
 	require.True(t, ms.Topo.InWarmupWindow())
 }
@@ -169,6 +171,53 @@ func TestAssignNamingAnUnknownRackWithinTheWarmupWindow(t *testing.T) {
 	ms.Topo.SetLastLeaderChangeTime(time.Now().Add(-time.Hour))
 	_, err = ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Rack: "rack9"})
 	require.ErrorContains(t, err, "rack rack9 not found", "an unknown rack after the window")
+}
+
+// newFullWarmingUpMaster is a warming-up leader whose one volume server has no
+// room for another volume.
+func newFullWarmingUpMaster(t *testing.T) *MasterServer {
+	t.Helper()
+	ms := newLeaderMaster()
+	full := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "node1", map[string]uint32{"": 1})
+	ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 7, Size: 100}}, full)
+	ms.Topo.SetLastLeaderChangeTime(time.Now())
+	require.True(t, ms.Topo.IsWarmingUp(), "precondition: the new leader is warming up")
+	return ms
+}
+
+// Servers that hold nothing are not in the previous leader's view either, so
+// for the rest of the window after an early end an assign that finds no room
+// may only be missing theirs: it is answered as warming up, which clients
+// retry, rather than with the error a retry would not change.
+func TestAssignWithoutRoomWithinTheWarmupWindow(t *testing.T) {
+	ms := newFullWarmingUpMaster(t)
+	endWarmupEarly(t, ms)
+
+	_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Collection: "fresh"})
+	require.Equal(t, codes.Unavailable, status.Code(err), "an assign without room after an early end = %v", err)
+	_, err = ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Collection: "fresh2", Rack: "rack1"})
+	require.Equal(t, codes.Unavailable, status.Code(err), "an assign without room in a named rack after an early end = %v", err)
+
+	ms.Topo.SetLastLeaderChangeTime(time.Now().Add(-time.Hour))
+	_, err = ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Collection: "fresh3"})
+	require.ErrorContains(t, err, "no free volumes left", "an assign without room after the window")
+}
+
+func TestDirAssignWithoutRoomWithinTheWarmupWindow(t *testing.T) {
+	ms := newFullWarmingUpMaster(t)
+	endWarmupEarly(t, ms)
+
+	w := httptest.NewRecorder()
+	ms.dirAssignHandler(w, httptest.NewRequest(http.MethodGet, "/dir/assign?collection=fresh", nil))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, "an assign without room after an early end: %s", w.Body.String())
+	require.NotEmpty(t, w.Header().Get("Retry-After"))
+
+	ms.Topo.SetLastLeaderChangeTime(time.Now().Add(-time.Hour))
+	w = httptest.NewRecorder()
+	ms.dirAssignHandler(w, httptest.NewRequest(http.MethodGet, "/dir/assign?collection=fresh2", nil))
+	require.Equal(t, http.StatusNotAcceptable, w.Code, "an assign without room after the window: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "no free volumes left")
 }
 
 // A server that reported and then left took its volumes out of the topology

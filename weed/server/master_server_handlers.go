@@ -142,14 +142,7 @@ func topologyLocation(dn *topology.DataNode, vid needle.VolumeId) operation.Loca
 
 func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request) {
 	if ms.Topo.IsLeader() && ms.Topo.IsWarmingUp() {
-		remaining := ms.Topo.RemainingWarmupDuration()
-		if remaining < time.Second {
-			remaining = time.Second
-		}
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(math.Ceil(remaining.Seconds()))))
-		writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{
-			Error: "master is warming up, topology is still loading",
-		})
+		writeWarmingUp(w, r, ms.Topo.RemainingWarmupDuration())
 		return
 	}
 	stats.AssignRequest()
@@ -186,13 +179,7 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 
 	if err := ms.checkPlacementExists(option); err != nil {
 		if remaining := ms.Topo.RemainingWarmupWindow(); remaining > 0 {
-			if remaining < time.Second {
-				remaining = time.Second
-			}
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(math.Ceil(remaining.Seconds()))))
-			writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{
-				Error: "master is warming up, topology is still loading",
-			})
+			writeWarmingUp(w, r, remaining)
 			return
 		}
 		writeJsonQuiet(w, r, http.StatusBadRequest, operation.AssignResult{Error: err.Error()})
@@ -276,10 +263,27 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if lastErr != nil {
+		// See warmingUpOr.
+		if remaining := ms.Topo.RemainingWarmupWindow(); remaining > 0 {
+			writeWarmingUp(w, r, remaining)
+			return
+		}
 		writeJsonQuiet(w, r, http.StatusNotAcceptable, operation.AssignResult{Error: lastErr.Error()})
 	} else {
 		writeJsonQuiet(w, r, http.StatusRequestTimeout, operation.AssignResult{Error: "request timeout"})
 	}
+}
+
+// writeWarmingUp refuses an assign while the master warms up, with the
+// remaining warm-up, at least a second, as Retry-After.
+func writeWarmingUp(w http.ResponseWriter, r *http.Request, remaining time.Duration) {
+	if remaining < time.Second {
+		remaining = time.Second
+	}
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", int(math.Ceil(remaining.Seconds()))))
+	writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{
+		Error: "master is warming up, topology is still loading",
+	})
 }
 
 func (ms *MasterServer) maybeAddJwtAuthorization(w http.ResponseWriter, fileId string, isWrite bool) {

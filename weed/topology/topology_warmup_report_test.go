@@ -26,12 +26,12 @@ func TestWarmupEndsOnceTheExpectedServersReported(t *testing.T) {
 	topo := newWarmingUpTopology(t)
 	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080", "10.0.0.2:8080.18080"})
 
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
-	topo.NoteWarmupReport("10.0.0.2:8080", WarmupVolumes)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.2:8080", WarmupVolumes)
 	require.True(t, topo.IsWarmingUp(), "the warm-up ended before a server's ec shard list was applied")
 	require.Positive(t, topo.RemainingWarmupDuration())
 
-	topo.NoteWarmupReport("10.0.0.2:8080", WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.2:8080", WarmupEcShards)
 	require.False(t, topo.IsWarmingUp(), "the warm-up went on after every server it waits for reported")
 	require.Zero(t, topo.RemainingWarmupDuration())
 }
@@ -39,7 +39,7 @@ func TestWarmupEndsOnceTheExpectedServersReported(t *testing.T) {
 // Reports applied before the servers to wait for are named count as well.
 func TestWarmupCountsReportsFromBeforeTheServersWereNamed(t *testing.T) {
 	topo := newWarmingUpTopology(t)
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
 	require.True(t, topo.IsWarmingUp(), "the warm-up ended with nothing named to wait for")
 
 	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
@@ -51,15 +51,15 @@ func TestWarmupCountsReportsFromBeforeTheServersWereNamed(t *testing.T) {
 func TestWarmupWaitsForEveryExpectedServer(t *testing.T) {
 	topo := newWarmingUpTopology(t)
 	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080", "10.0.0.2:8080"})
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
-	topo.NoteWarmupReport("10.0.0.3:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.3:8080", WarmupVolumes|WarmupEcShards)
 	require.True(t, topo.IsWarmingUp())
 }
 
 // What was reported before a leader change does not count for the next one.
 func TestWarmupForgetsReportsFromBeforeTheLeaderChange(t *testing.T) {
 	topo := newWarmingUpTopology(t)
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
 	topo.SetLastLeaderChangeTime(time.Now())
 
 	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
@@ -74,30 +74,47 @@ func TestWarmupIgnoresServersNamedForAnEarlierLeaderChange(t *testing.T) {
 	topo.SetLastLeaderChangeTime(time.Now())
 
 	topo.ExpectWarmupReports(earlier, []string{"10.0.0.1:8080"})
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
 	require.True(t, topo.IsWarmingUp(), "servers named for an earlier leader change ended the warm-up")
 }
 
 // With nothing named to wait for, the warm-up runs its window.
 func TestWarmupWithoutExpectedServersRunsItsWindow(t *testing.T) {
 	topo := newWarmingUpTopology(t)
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
 	topo.ExpectWarmupReports(topo.WarmupTerm(), nil)
 	require.True(t, topo.IsWarmingUp())
 }
 
 // A server that is unregistered after it reported counts as not reported
-// again: its volumes left the topology with it.
+// again: its volumes leave the topology with it. Unregistering takes the
+// report back before they go, so another server's report cannot end the
+// warm-up while they are being removed.
 func TestWarmupForgetsTheReportOfAServerThatLeft(t *testing.T) {
 	topo := newWarmingUpTopology(t)
+	dn := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("10.0.0.1", 8080, 18080, "10.0.0.1", "", map[string]uint32{"": 10})
 	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080", "10.0.0.2:8080"})
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
-	topo.ForgetWarmupReport("10.0.0.1:8080")
-	topo.NoteWarmupReport("10.0.0.2:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.UnRegisterDataNode(dn)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.2:8080", WarmupVolumes|WarmupEcShards)
 	require.True(t, topo.IsWarmingUp(), "a server that left still counted as reported")
 
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
 	require.False(t, topo.IsWarmingUp(), "the server that came back and reported again did not count")
+}
+
+// A report counts only for the warm-up of the leader change its lists were
+// applied under: lists applied before a leader change and noted after it do
+// not end the next warm-up.
+func TestWarmupIgnoresAReportAppliedBeforeTheLeaderChange(t *testing.T) {
+	topo := newWarmingUpTopology(t)
+	applied := topo.WarmupTerm()
+	topo.SetLastLeaderChangeTime(time.Now())
+	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
+
+	topo.NoteWarmupReport(applied, "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	require.True(t, topo.IsWarmingUp(), "lists applied before the leader change ended the next warm-up")
 }
 
 // An early end leaves the warm-up window itself in place, for the answers that
@@ -105,7 +122,7 @@ func TestWarmupForgetsTheReportOfAServerThatLeft(t *testing.T) {
 func TestWarmupEndedEarlyStaysInItsWindow(t *testing.T) {
 	topo := newWarmingUpTopology(t)
 	topo.ExpectWarmupReports(topo.WarmupTerm(), []string{"10.0.0.1:8080"})
-	topo.NoteWarmupReport("10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
+	topo.NoteWarmupReport(topo.WarmupTerm(), "10.0.0.1:8080", WarmupVolumes|WarmupEcShards)
 
 	require.False(t, topo.IsWarmingUp())
 	require.Zero(t, topo.RemainingWarmupDuration())

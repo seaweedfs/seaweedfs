@@ -164,7 +164,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 						continue
 					}
 					glog.V(0).Infof("assign %v %v: %v", req, option.String(), err)
-					return nil, growBlocker
+					return nil, ms.warmingUpOr(growBlocker)
 				}
 			}
 			if shouldGrow {
@@ -245,7 +245,22 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 		// on every retry of a state a retry cannot change.
 		glog.V(0).Infof("assign %v %v: %v", req, option.String(), lastErr)
 	}
-	return nil, lastErr
+	return nil, ms.warmingUpOr(lastErr)
+}
+
+// warmingUpOr returns err, or the warming-up error while the warm-up window
+// lasts. A warm-up that ended early waited only for the servers the previous
+// leader knew to hold volumes, so until the window ends a lack of room or of
+// a placement may only mean that a server holding nothing has not reported
+// yet, and the client should retry.
+func (ms *MasterServer) warmingUpOr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if remaining := ms.Topo.RemainingWarmupWindow(); remaining > 0 {
+		return warmingUpError(remaining)
+	}
+	return err
 }
 
 func assignResponse(fid string, count uint64, dnList *topology.VolumeLocationList, guard *security.Guard) *master_pb.AssignResponse {
