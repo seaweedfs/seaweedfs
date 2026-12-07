@@ -69,12 +69,13 @@ func objectsCheckedWriters(t *testing.T, file, src string) []string {
 	return sites
 }
 
-// Only LayoutRemote.CASHead may tell RunCommit that the objects were
-// checked (and only for the session and root CheckCommit passed). The
+// Only LayoutRemote.CASHead and LayoutRemote.CommitPendingSnapshot may tell
+// RunCommit that the objects were checked, each only for the session and
+// root its own check passed (CheckCommit, or CheckCommitObjects just before). The
 // census parses every production Go file of the module and attributes each
 // write to its receiver and method; the controls show it finds a write in
 // another method, a keyed literal and a multiple assignment.
-func TestObjectsCheckedIsWrittenOnlyByCASHead(t *testing.T) {
+func TestObjectsCheckedIsWrittenOnlyAfterItsOwnCheck(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +109,10 @@ func TestObjectsCheckedIsWrittenOnlyByCASHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(sites)
-	want := []string{"core/frontend/chunkstore/layout_remote.go (LayoutRemote).casHead"} // CASHead and CASHeadDelta both commit through casHead
+	want := []string{
+		"core/frontend/chunkstore/layout_remote.go (LayoutRemote).CommitPendingSnapshot", // after its CheckCommitObjects
+		"core/frontend/chunkstore/layout_remote.go (LayoutRemote).casHead",               // CASHead and CASHeadDelta both commit through casHead
+	}
 	if fmt.Sprint(sites) != fmt.Sprint(want) {
 		t.Fatalf("ObjectsChecked is written at %v; want only %v", sites, want)
 	}
