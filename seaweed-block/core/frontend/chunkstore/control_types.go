@@ -132,7 +132,7 @@ type SnapshotInfo struct {
 	ExpiresAtNs   int64             `json:"expiresAtNs"`
 	// OperationID is the request id of the operation that published this
 	// snapshot (HEAD's Meta.Operation.ID); empty for one named without an
-	// operation. A replay of that request id reads its expiry here.
+	// operation. A diagnostic: it tells whose snapshot a name holds.
 	OperationID string `json:"operationID,omitempty"`
 	Replayed    bool   `json:"replayed"`
 	Class       string `json:"class"`
@@ -175,9 +175,3 @@ func ValidateNewSnapshotName(name string) error {
 	}
 	return nil
 }
-
-// SnapshotOperationsRetained is the slot count of a volume's bounded
-// snapshot operation receipt index (creates and deletes). When a new request
-// needs room, the oldest finished receipt is evicted; a request id replays its
-// original answer only while its receipt is still retained.
-const SnapshotOperationsRetained = snapshotOperationLimit

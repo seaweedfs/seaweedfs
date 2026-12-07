@@ -1072,23 +1072,18 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
   `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
   request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Exception: repeat an interrupted `snapshot-delete` only under the conditions in the `no_progress` row, and always
   with `--gen G` from the first run's `snapshot-delete NAME@G` line. Otherwise do not repeat it by hand.
-- **Snapshots with `--expires`:** the first run prints the absolute expiry it fixed, with the request id. Re-running the
-  same relative duration computes a new absolute `expiresAtNs`, which the holder refuses as a changed request; the
-  command then reads the original's expiry from the holder's snapshot list (the entry whose `operationID` is the request
-  id) and resends once with it. When it cannot read that, it answers `outcome_unknown`: replace `--expires` with
-  `--expires-at-ns N`, using the printed value and all the other original parameters. If it was not recorded, use
-  `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER --chunk-path CHUNK_PATH` to read the named entry
-  under `head.Snapshots`. Only when its `Meta.Operation.id` matches the original request id may you take its
-  `Meta.ExpiresNs` as that request's expiry. If the matching published entry is absent and the absolute value was not
-  saved, do not invent one or repeat `--expires`: preserve the request id and diagnostics for investigation. A missing
-  list entry does not prove non-admission. For future commands that may need replay, choose and record
-  `--expires-at-ns` before the first attempt.
-- **The replay window:** a request id replays its original answer only while the holder still retains its receipt.
-  Receipts of a volume's snapshot creates and deletes live in a bounded 4096-slot index; when a new request needs room,
-  the oldest finished receipt is evicted. This is not a fixed number of later operations. A replay after its receipt
-  was evicted is a new request, with either expiry form. While the snapshot is kept it answers `snapshot_exists`; the
-  snapshot is yours when the holder's list (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`) gives it
-  `operationID` equal to your request id. Once the snapshot is gone, the replay creates a new one.
+- **Snapshots with `--expires`:** the first run prints the absolute expiry it fixed, with the request id
+  (`request id R expires at N`). Re-running that relative duration computes a new absolute `expiresAtNs`, so the holder
+  refuses the same request id as a changed request (`operation_conflict`, exit 1), and the command names the replay to
+  run. For a replay, replace `--expires` with `--expires-at-ns N`, using the printed value and all the other original
+  parameters. If it was not recorded, read the holder's snapshot list
+  (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`): the entry whose `operationID` is the request id
+  carries that request's `expiresAtNs`. Or use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER
+  --chunk-path CHUNK_PATH` to read the named entry under `head.Snapshots`; only when its `Meta.Operation.id` matches the
+  original request id may you take its `Meta.ExpiresNs` as that request's expiry. If the matching published entry is
+  absent and the absolute value was not saved, do not invent one or repeat `--expires`: preserve the request id and
+  diagnostics for investigation. A missing list entry does not prove non-admission. For future commands that may need
+  replay, choose and record `--expires-at-ns` before the first attempt.
 - **Non-plain detach** has no request id or handle. Keep the writer stopped and the original holder running while
   inspecting its HEAD and logs for a confirmed seal or abort. Do not interpret a new detach's answer as the original
   outcome; if neither outcome can be established, preserve diagnostics for investigation.
