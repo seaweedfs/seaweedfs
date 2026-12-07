@@ -590,12 +590,8 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		if err != nil {
 			return err
 		}
-		if err := fs.checkEntryProtected(absPath, entry); err != nil {
+		if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
 			return err
-		}
-		// A new size would cut the ciphertext or pad it with plain zeros.
-		if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
-			return errEncryptedContent
 		}
 		// Resized without its content, a remote-only file reads as zeros to
 		// every reader, remote.sync included, so the content is cached first.
@@ -605,6 +601,11 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 				entry, err = fs.downloadRemoteEntry(ctx, absPath)
 				return err
 			}); err != nil {
+				return err
+			}
+			// the filer returns the path's current entry, which may have
+			// been replaced or locked since the checks above
+			if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
 				return err
 			}
 		}
@@ -639,6 +640,17 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 }
 
 const setFileStatAttempts = 3
+
+func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
+	if err := fs.checkEntryProtected(absPath, entry); err != nil {
+		return err
+	}
+	// A new size would cut the ciphertext or pad it with plain zeros.
+	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
+	return nil
+}
 
 // truncateContent cuts entry's inline content and chunks to size, as the
 // mount's setattr does. Lowering only the recorded size would leave the cut
