@@ -437,18 +437,20 @@ While blockmaster is away, the holder retries its renewal each time after a thir
 capped at 2 s, plus jitter). The first retry after that starts with at least two thirds of the time left at the
 reconnect and renews only if its round trip ends before the lease does. So at format level 1 a restart that serves
 again within about 9 s interrupts no holder that was renewing normally when blockmaster answers renewals at once
-after it serves again, and within about 6.5 s when its answers take up to the 2 s timeout; after 20 s every running
-volume has fenced. At format level 0 a holder can have less time left, so these budgets can be shorter. This assumes
-blockmaster accepts connections promptly once it serves again: a connection attempt that stalls instead of being
-refused can take up to 5 s more (the link's minimum connect timeout), which shortens the budget to about 4 s (about
-1.5 s with 2 s answers). A fenced volume stops I/O, its holder exits 75 and is started again by its unit 5 s later,
-and it serves again with its data once blockmaster renews its lease. At format level 1 that is at once if the
-renewal arrives before the volume's lease deadline on blockmaster (30 s after it loads its state at startup, later
-if it renewed the lease since), otherwise at the re-grant barrier: that deadline plus the 20 s clock-skew bound, 50
-s after the load for a lease not renewed since. On a cluster not yet finalized after an upgrade (format level 0), a
-renewal of a live lease is granted up to the persisted lease horizon and is not delayed for it; an expired lease
-waits for the re-grant barrier, which also waits for the persisted lease horizon plus the clock-skew bound, so its
-recovery can take longer than these figures.
+after it serves again. When its answers take up to the 2 s timeout, the budget is about 4.5 s: a renewal that starts
+while the link is still connecting waits for the connection with its 2 s deadline running, so it can use up its
+whole timeout before the next retry starts. After 20 s every running volume has fenced. At format level 0 a holder
+can have less time left, so these budgets can be shorter. This assumes blockmaster accepts connections promptly once
+it serves again: a connection attempt that stalls instead of being refused can take up to 5 s more (the link's
+minimum connect timeout), which shortens the budget to about 4 s when blockmaster answers at once and leaves no safe
+restart time when its answers take up to 2 s. A fenced volume stops I/O, its holder exits 75 and is started again by
+its unit 5 s later, and it serves again with its data once blockmaster renews its lease. At format level 1 that is
+at once if the renewal arrives before the volume's lease deadline on blockmaster (30 s after it loads its state at
+startup, later if it renewed the lease since), otherwise at the re-grant barrier: that deadline plus the 20 s
+clock-skew bound, 50 s after the load for a lease not renewed since. On a cluster not yet finalized after an upgrade
+(format level 0), a renewal of a live lease is granted up to the persisted lease horizon and is not delayed for it;
+an expired lease waits for the re-grant barrier, which also waits for the persisted lease horizon plus the
+clock-skew bound, so its recovery can take longer than these figures.
 
 The time to serve again grows with the number of volumes in the cluster spec and with the write load on the
 filesystem that holds blockmaster's state directory. Measured restarts to serving on test hosts:
