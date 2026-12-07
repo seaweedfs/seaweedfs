@@ -18,7 +18,8 @@ An inner subtest is not a cell.
 
 The event file is the job's (record-go-test.sh appends every run to it):
 --since-byte names where this run's events begin. Lines that are not
-events are skipped.
+events are skipped. No event of the suite since then is NO EVIDENCE, a
+failure: the recorder appended nothing or the suite did not run.
 
 The suite's own pass and go's exit status never stand for every cell
 passing: "every contract cell PASS" is printed only when every declared
@@ -107,8 +108,9 @@ def main(argv):
         elif act == 'output' and name not in reasons and '.go:' in (e.get('Output') or ''):
             reasons[name] = e['Output'].strip()
     if suite is None and not terminal and not started:
-        print('filer contract: the suite did not run in these events (nothing to qualify)')
-        return 0
+        print('filer contract: NO EVIDENCE: no event of %s in %s since byte %d (the recorder appended nothing, or the suite '
+              'did not run): the %d declared cells are not qualified' % (SUITE, a.events, a.since_byte, len(names)))
+        return 1
     if not terminal:
         print('filer contract: the suite reported %s but no contract cell ended: the cells are not qualified' % (suite or 'nothing'))
         return 1
