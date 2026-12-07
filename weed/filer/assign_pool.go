@@ -302,10 +302,14 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		p.mu.Unlock()
 		return result, nil
 	}
+	// One batch of a kind is drawn at a time: the uploads that miss while it
+	// is drawn are assigned one id each, as before pooling.
 	batch := *primary
-	if !p.unsigned {
+	drawing := !p.unsigned && !sp.refilling
+	if drawing {
 		batch.Count = sp.batchSize(p.batchBytes())
 		batch.ExpectedDataSize = sp.uploadSize
+		sp.refilling = true
 	}
 	invalidations := p.invalidations
 	p.mu.Unlock()
@@ -317,12 +321,15 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		fallback = &one
 	}
 	result, err := p.assign(ctx, grpcDialOption, &batch, fallback)
-	if err != nil || result.Count <= 1 {
-		return result, err
-	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if drawing {
+		sp.refilling = false
+	}
+	if err != nil || result.Count <= 1 {
+		return result, err
+	}
 	b := p.newBatchLocked(result, p.now(), batch.ExpectedDataSize)
 	if b == nil {
 		// hand out the first id with the master's token

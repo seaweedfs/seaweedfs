@@ -584,3 +584,48 @@ func TestAssignPoolFindsTheBatchThatFitsTheUpload(t *testing.T) {
 		t.Fatalf("a batch drawn for 64 MiB uploads was not used for the next one: the master was asked again")
 	}
 }
+
+// Uploads that miss together draw one batch between them, not one each.
+func TestAssignPoolDrawsOneBatchForABurst(t *testing.T) {
+	p := newTestAssignPool(8)
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	p.master.onAssign = func() {
+		close(entered)
+		p.master.mu.Unlock()
+		<-release
+		p.master.mu.Lock()
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.mustAssign(t)
+	}()
+	<-entered
+	const burst = 8
+	results := make(chan error, burst)
+	for i := 0; i < burst; i++ {
+		go func() {
+			_, err := p.Assign(context.Background(), nil, uploadRequest(), nil)
+			results <- err
+		}()
+	}
+	for i := 0; i < burst; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	wg.Wait()
+
+	batches := 0
+	for i := 0; i < p.master.callCount(); i++ {
+		if p.master.call(i).Count > 1 {
+			batches++
+		}
+	}
+	if batches != 1 {
+		t.Fatalf("%d uploads missing together drew %d batches, want 1", burst+1, batches)
+	}
+}
