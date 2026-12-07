@@ -152,7 +152,7 @@ func TestCopyObjectToItselfRotatingTheCustomerKey(t *testing.T) {
 					}}
 				ciphertexts := map[string][]byte{}
 				for i := 0; i < chunks; i++ {
-					sealed, iv := sealSSEC(t, []byte("data"), oldKey)
+					sealed, iv := sealSSEC(t, []byte(fmt.Sprintf("dat%d", i)), oldKey)
 					metadata, err := SerializeSSECMetadata(iv, oldKey.KeyMD5, 0)
 					require.NoError(t, err)
 					fid := fmt.Sprintf("3,%016x%08x", 100+i, 100)
@@ -191,8 +191,9 @@ func TestCopyObjectToItselfRotatingTheCustomerKey(t *testing.T) {
 				// Reads check the customer key against this MD5, so the old key stops working.
 				require.Equal(t, newKey.KeyMD5, string(stored.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]))
 				require.Len(t, stored.GetChunks(), chunks)
-				for _, chunk := range stored.GetChunks() {
-					require.Equal(t, "data", string(openSSEC(t, copiedChunkBody(filer, chunk), chunk, newKey)))
+				for i, chunk := range stored.GetChunks() {
+					require.Equal(t, int64(4*i), chunk.GetOffset())
+					require.Equal(t, fmt.Sprintf("dat%d", i), string(openSSEC(t, copiedChunkBody(filer, chunk), chunk, newKey)))
 				}
 			})
 		}
