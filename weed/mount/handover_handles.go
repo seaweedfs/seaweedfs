@@ -330,8 +330,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 		fh.writebackContentError = state.(*atomic.Bool)
 	}
 	if rec.Base != nil {
-		// a predecessor may hold chunks as the filer sent them
-		ownChunkIds(rec.Base.Chunks)
+		filer_pb.AfterEntryDeserialization(rec.Base.Chunks)
 		fh.baseEntry.Store(rec.Base)
 	}
 	if rec.Mark != nil {
@@ -352,7 +351,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 // read or lseek resolves the rest (refreshChunkView), as after a failed
 // resolution.
 func (fh *FileHandle) restoreEntry(entry *filer_pb.Entry) {
-	ownChunkIds(entry.Chunks)
+	filer_pb.AfterEntryDeserialization(entry.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 	plain := make([]*filer_pb.FileChunk, 0, len(entry.Chunks))
 	for _, c := range entry.Chunks {
