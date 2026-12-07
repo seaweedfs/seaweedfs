@@ -62,3 +62,15 @@ func TestDurableStartupProbeReportsRetryReasonAndCure(t *testing.T) {
 		t.Fatalf("exit=%d diagnostic=%q", code, raw)
 	}
 }
+
+// An unreachable filer can fail before the HEAD probe, during its census,
+// or at the probe RPC. Neither phase supplies a capacity answer.
+func TestDurableStartupUnreachableFilerKeepsReason(t *testing.T) {
+	for _, phase := range []error{chunkstore.ErrNotSingleFiler, chunkstore.ErrConditionalHead} {
+		err := fmt.Errorf("%w: %w", phase, status.Error(codes.Unavailable, "connection refused"))
+		code, reason := durableOpenFatalExit(err)
+		if code != exitWorkspaceRetry || reason != "remote_unavailable" {
+			t.Errorf("unreachable filer exit=%d reason=%q; want 75/remote_unavailable", code, reason)
+		}
+	}
+}
