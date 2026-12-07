@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"google.golang.org/grpc/codes"
@@ -96,6 +96,15 @@ func TestStartupProbeLatchSurvivesCleanupCancellation(t *testing.T) {
 	}
 }
 
+// The test owns no filesystem or mutable output buffer: I/O workers transfer
+// immutable copies, and completion is observed independently of the budget.
+type startupDiagnosticCapture chan string
+
+func (capture startupDiagnosticCapture) Write(p []byte) (int, error) {
+	capture <- string(p)
+	return len(p), nil
+}
+
 func TestDurableStartupCauseSurvivesCureAndDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -109,12 +118,32 @@ func TestDurableStartupCauseSurvivesCureAndDiagnostics(t *testing.T) {
 			err := fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, status.Error(tc.code, "filer.example:18888 "+strings.Repeat("x", 2048)))
 			out := durableStartupFailure(err, "provider_open_failed")
 			want := err.Error()[:1024]
-			var line bytes.Buffer
-			f := flags{durableRoot: t.TempDir()}
-			<-beginExitDiagnostics(f, out, &line)
-			raw, readErr := os.ReadFile(lastExitPath(f))
-			if readErr != nil {
-				t.Fatal(readErr)
+			recordWritten := make(chan string, 1)
+			lineWritten := make(startupDiagnosticCapture, 1)
+			done := beginExitDiagnosticsUsing(flags{}, out, lineWritten, func(_ string, raw []byte, _ time.Time) error {
+				recordWritten <- string(raw)
+				return nil
+			})
+			// done alone is insufficient: it also closes on budget expiry. Join
+			// both controlled I/O completions before inspecting their copies.
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			await := func(ch <-chan string) string {
+				t.Helper()
+				select {
+				case value := <-ch:
+					return value
+				case <-deadline.C:
+					t.Fatal("controlled diagnostic I/O did not complete")
+					return ""
+				}
+			}
+			raw := []byte(await(recordWritten))
+			line := await(lineWritten)
+			select {
+			case <-done:
+			case <-deadline.C:
+				t.Fatal("diagnostic owner did not finish")
 			}
 			var record struct {
 				Code   int
@@ -133,8 +162,8 @@ func TestDurableStartupCauseSurvivesCureAndDiagnostics(t *testing.T) {
 			if record.Detail != out.detail || !strings.Contains(record.Detail, "filer") || strings.Contains(record.Detail, "filer.example") {
 				t.Fatalf("detail no longer carries the cure: %q", record.Detail)
 			}
-			if !strings.Contains(line.String(), fmt.Sprintf("cause=%q", want)) || strings.Contains(line.String(), strings.Repeat("x", 1025)) {
-				t.Fatalf("final line lost or exceeded cause bound: %s", line.String())
+			if !strings.Contains(line, fmt.Sprintf("cause=%q", want)) || strings.Contains(line, strings.Repeat("x", 1025)) {
+				t.Fatalf("final line lost or exceeded cause bound: %s", line)
 			}
 		})
 	}
