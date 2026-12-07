@@ -15,7 +15,7 @@ Its first use case is agent workspaces: disks that must outlive the sandbox that
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-overview-dark.svg">
-  <img src="docs/assets/seaweed-block-mode-overview-light.svg" alt="Seaweed Block in two modes. One blockmaster per cluster issues epochs and leases and decides failover; the sw-block CLI talks to it. Left, checkpointed local block (supported): on a host, the guest writes over NVMe/TCP or iSCSI to blockvolume, which completes write and fsync on its local write-ahead log and extent and checkpoints the changed 4 MiB chunks to SeaweedFS (master, volume servers and filer) in the background; blockmaster reads the HEAD records from the filer. Right, replicated network block (preview): the guest writes to the primary blockvolume, which sends every write to replica blockvolumes on other hosts; SeaweedFS is not used." width="100%">
+  <img src="docs/assets/seaweed-block-mode-overview-light.svg" alt="Seaweed Block in two modes. One blockmaster per cluster issues epochs and leases and decides failover; the sw-block CLI talks to it. Left, checkpointed local block (supported): on a host, the guest writes over NVMe/TCP or iSCSI to blockvolume, which completes write and fsync on its local write-ahead log (later flushed to its extent) and checkpoints the changed 4 MiB chunks to SeaweedFS (master, volume servers and filer) in the background; blockmaster reads the HEAD records from the filer. Right, replicated network block (preview): the guest writes to the primary blockvolume, which sends every write to replica blockvolumes on other hosts; SeaweedFS is not used." width="100%">
 </picture>
 
 **[Quick start](#quick-start-explained)** · [Two modes](#two-modes) · [Architecture](#architecture) ·
@@ -35,7 +35,7 @@ Its first use case is agent workspaces: disks that must outlive the sandbox that
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-checkpointed-dark.svg">
-  <img src="docs/assets/seaweed-block-mode-checkpointed-light.svg" alt="Checkpointed local block (supported). The guest writes over NVMe/TCP or iSCSI to blockvolume on the same host, which completes write and fsync on its local write-ahead log and extent. In the background, checkpoints send the changed 4 MiB chunks to SeaweedFS (master, filer and volume servers), which also holds the HEAD records. blockmaster issues epochs and leases to blockvolume. Snapshots, restore and planned moves use the chunks in SeaweedFS." width="100%">
+  <img src="docs/assets/seaweed-block-mode-checkpointed-light.svg" alt="Checkpointed local block (supported). The guest writes over NVMe/TCP or iSCSI to blockvolume on the same host, which completes write and fsync on its local write-ahead log (later flushed to its extent). In the background, checkpoints send the changed 4 MiB chunks to SeaweedFS (master, filer and volume servers), which also holds the HEAD records. blockmaster issues epochs and leases to blockvolume. Snapshots, restore and planned moves use the chunks in SeaweedFS." width="100%">
 </picture>
 
 <picture>
@@ -175,8 +175,11 @@ For the checkpointed mode:
 | Remotely checkpointed | a checkpoint is confirmed (after its commit in SeaweedFS) | SeaweedFS | the loss of the host: a forced move continues from the last confirmed checkpoint |
 | Named snapshot | a snapshot command answers ok | SeaweedFS, kept by name | a restore into a new volume at that point (in v1.1.x, not for a snapshot of a restored volume) |
 
-These levels assume that SeaweedFS keeps acknowledged writes across a power loss of its own hosts, which needs
-replication across hosts or a sync on every write: see [durability depends on SeaweedFS](docs/releases/v1.1.2.md#durability-depends-on-seaweedfs-keeping-acknowledged-writes) (measured for the filer; for chunk uploads, from the code).
+These levels assume that SeaweedFS keeps acknowledged writes across a power loss of its own hosts. The HEAD records
+live in the filer's store: they need the fsync rule, or a filer store that persists each write before it answers;
+chunk replication does not cover them. The chunks need replication across hosts that do not lose power together,
+or the fsync rule. See [durability depends on SeaweedFS](docs/releases/v1.1.2.md#durability-depends-on-seaweedfs-keeping-acknowledged-writes)
+(measured for the filer; for chunk uploads, from the code).
 
 - **Writes since the last confirmed checkpoint are lost if the host is lost.**
 - **The default schedule is one snapshot a day.** It is attempted, not guaranteed, and it is not a recovery-point
