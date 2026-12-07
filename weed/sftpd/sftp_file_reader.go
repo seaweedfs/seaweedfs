@@ -33,7 +33,8 @@ func newDownloads(options *SFTPServiceOptions) *downloads {
 // newFileReaderAt reads FileSize bytes of the file, with zeros where no
 // chunk or inline content stores data.
 func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, error) {
-	if len(entry.Content) == 0 && entry.IsInRemoteOnly() {
+	// a remote-only entry truncated to nothing holds no content to fetch
+	if len(entry.Content) == 0 && entry.IsInRemoteOnly() && entry.GetAttributes().GetFileSize() > 0 {
 		var err error
 		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
 			return nil, err
