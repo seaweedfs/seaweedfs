@@ -2205,7 +2205,7 @@ impl VolumeServer for VolumeGrpcService {
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("volume {} not found", vid)))
                 .and_then(|(_, vol)| {
-                    vol.set_writable()
+                    vol.set_writable(req.only_can_delete)
                         .map_err(|e| Status::internal(e.to_string()))
                 });
             if res.is_ok() {
@@ -2215,7 +2215,13 @@ impl VolumeServer for VolumeGrpcService {
         };
 
         // Step 2: Go returns early if marking failed (L198-200), before notifying master.
-        mark_result?;
+        if !mark_result? {
+            // the master's quarantine lift raced a newer freeze, such as an encode's
+            tracing::info!("volume {} keeps its strict read-only mark", vid);
+            return Ok(Response::new(
+                volume_server_pb::VolumeMarkWritableResponse {},
+            ));
+        }
         // Step 3: enable master to redirect traffic here
         self.notify_master_volume_readonly(&info, false, false)
             .await?;

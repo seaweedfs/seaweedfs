@@ -378,13 +378,17 @@ func (vs *VolumeServer) makeVolumeReadonly(ctx context.Context, v *storage.Volum
 	return persistErr
 }
 
-func (vs *VolumeServer) makeVolumeWritable(ctx context.Context, v *storage.Volume) error {
+func (vs *VolumeServer) makeVolumeWritable(ctx context.Context, v *storage.Volume, onlyCanDelete bool) error {
 	if err := vs.CheckMaintenanceMode(); err != nil {
 		return err
 	}
 
 	var persistErr error
-	if err := vs.store.MarkVolumeWritable(v.Id); err != nil {
+	if err := vs.store.MarkVolumeWritable(v.Id, onlyCanDelete); errors.Is(err, storage.ErrVolumeStrictReadOnly) {
+		// the master's quarantine lift raced a newer freeze, such as an encode's
+		glog.V(0).Infof("volume %d keeps its strict read-only mark", v.Id)
+		return nil
+	} else if err != nil {
 		var ndErr *volume_info.NotCrashDurableError
 		if !errors.As(err, &ndErr) {
 			glog.Errorf("mark volume %d writable: %v", v.Id, err)
@@ -483,7 +487,7 @@ func (vs *VolumeServer) VolumeMarkWritable(ctx context.Context, req *volume_serv
 		return resp, fmt.Errorf("volume %d not found", req.VolumeId)
 	}
 
-	if err := vs.makeVolumeWritable(ctx, v); err != nil {
+	if err := vs.makeVolumeWritable(ctx, v, req.OnlyCanDelete); err != nil {
 		return resp, err
 	}
 
