@@ -30,8 +30,9 @@ func (w *skipLogOutput) String() string { w.mu.Lock(); defer w.mu.Unlock(); retu
 
 // The skip lines come from the file on disk at each load through the public
 // TLS-files check: a bundle with skipped blocks logs one line per block
-// (path, index, reason class, no PEM content), and once the same path holds
-// a valid bundle the next check logs nothing.
+// (path, index, reason class, no PEM content); the same path rewritten with
+// the bad block elsewhere logs the new index; and once it holds a valid
+// bundle the next check logs nothing.
 func TestTLSFilesCheckLogsSkippedCABlocksFromTheCurrentFile(t *testing.T) {
 	ca := authtest.NewCA(t, "skip-root")
 	dir := t.TempDir()
@@ -67,6 +68,19 @@ func TestTLSFilesCheckLogsSkippedCABlocksFromTheCurrentFile(t *testing.T) {
 		if strings.Contains(output.String(), marker) {
 			t.Fatalf("log %q exposes block content %q", output.String(), marker)
 		}
+	}
+
+	// The same path rewritten with the bad block at another index: the next
+	// check reads the new file and names the new index.
+	if err := os.WriteFile(caPath, bytes.Join([][]byte{ca.PEM, ca.PEM, malformed}, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if err := files.Check(); err != nil {
+		t.Fatalf("valid alternative refused: %v", err)
+	}
+	if got, want := strings.TrimRight(output.String(), "\n"), fmt.Sprintf("CA bundle %q: skipped block 3: reason=x509_parse_error", caPath); got != want {
+		t.Fatalf("reload log %q; want %q", got, want)
 	}
 
 	if err := os.WriteFile(caPath, ca.PEM, 0600); err != nil {
