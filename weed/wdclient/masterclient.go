@@ -13,10 +13,12 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -320,6 +322,17 @@ func (mc *MasterClient) resetVidMap() {
 	}
 }
 
+// masterSilenceTimeout is how long a client waits for the next message from
+// a master before it gives up on that master and reconnects: for the answer
+// to its registration, which any master sends at once, and after that while
+// the master pulses (an empty response every constants.MasterPulsePeriod while
+// it leads). A master that does not pulse is not timed out past that answer.
+var masterSilenceTimeout = 3 * constants.MasterPulsePeriod
+
+// errMasterSilent ends a master stream that stayed silent past
+// masterSilenceTimeout.
+var errMasterSilent = errors.New("master went silent")
+
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 	var nextHintedLeader, redirectedFrom pb.ServerAddress
 	// A canceled client keeps an address for unary queries (see below), so
@@ -329,16 +342,31 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 			mc.setCurrentMaster(redirectedFrom)
 		}
 	}()
-	failedMasters := make(map[pb.ServerAddress]struct{})
+	// Keyed by http address: a leader hint names the grpc port as well
+	// ("host:port.grpcPort"), the configured list may not, and both name the
+	// same master.
+	failedMasters := make(map[string]struct{})
+	failed := func(master pb.ServerAddress) bool {
+		_, ok := failedMasters[master.ToHttpAddress()]
+		return ok
+	}
+	markFailed := func(master pb.ServerAddress) {
+		failedMasters[master.ToHttpAddress()] = struct{}{}
+	}
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
 	for _, master := range masterAddrs {
-		if _, failed := failedMasters[master]; failed {
+		if failed(master) {
 			continue
 		}
 		nextHintedLeader = mc.tryConnectToMaster(ctx, master)
+		if nextHintedLeader == "" {
+			// Its stream ended or never started: a stale hint from another
+			// master must not lead back to it this cycle.
+			markFailed(master)
+		}
 		for nextHintedLeader != "" {
-			if _, failed := failedMasters[nextHintedLeader]; failed {
+			if failed(nextHintedLeader) {
 				break // don't follow redirect to a known-unreachable master
 			}
 			select {
@@ -356,7 +384,7 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 				if nextHintedLeader == "" {
 					// connection to target failed; remember it so we skip
 					// stale redirects pointing back to it this cycle
-					failedMasters[target] = struct{}{}
+					markFailed(target)
 				}
 			}
 		}
@@ -375,8 +403,8 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 	stats.MasterClientConnectCounter.WithLabelValues("total").Inc()
 	connectStartTime := time.Now()
 	gprcErr := pb.WithMasterClient(context.Background(), true, master, mc.grpcDialOption, false, func(client master_pb.SeaweedClient) error {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
 
 		stream, err := client.KeepConnected(ctx)
 		if err != nil {
@@ -435,16 +463,43 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		}()
 		glog.V(1).Infof("%s.%s masterClient Connected to %v", mc.FilerGroup, mc.clientType, master)
 
-		resp, err := stream.Recv()
-		if err != nil {
-			canceled := isCanceledErr(err) || ctx.Err() != nil
-			if canceled {
+		// A master that stops answering without closing the connection (a
+		// stopped process, a hung host) would hold the stream until gRPC
+		// keepalive gives up on the connection, more than a minute later.
+		// The clock runs only while waiting for a message: handling one is not
+		// silence.
+		silenceTimeout := masterSilenceTimeout
+		silence := time.AfterFunc(silenceTimeout, func() { cancel(errMasterSilent) })
+		defer silence.Stop()
+		pulsing := false
+		recv := func() (*master_pb.KeepConnectedResponse, error) {
+			if pulsing {
+				silence.Reset(silenceTimeout)
+			}
+			resp, err := stream.Recv()
+			silence.Stop()
+			if err == nil && proto.Size(resp) == 0 {
+				pulsing = true
+			}
+			return resp, err
+		}
+		recvFailed := func(err error) error {
+			switch {
+			case errors.Is(context.Cause(ctx), errMasterSilent):
+				glog.V(0).Infof("%s.%s masterClient heard nothing from %s for %v, reconnecting", mc.FilerGroup, mc.clientType, master, silenceTimeout)
+				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
+			case isCanceledErr(err) || ctx.Err() != nil:
 				glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
-			} else {
+			default:
 				glog.V(0).Infof("%s.%s masterClient failed to receive from %s: %v", mc.FilerGroup, mc.clientType, master, err)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
 			}
 			return err
+		}
+
+		resp, err := recv()
+		if err != nil {
+			return recvFailed(err)
 		}
 
 		// check if it is the leader to determine whether to reset the vidMap
@@ -472,16 +527,9 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		}
 
 		for {
-			resp, err := stream.Recv()
+			resp, err := recv()
 			if err != nil {
-				canceled := isCanceledErr(err) || ctx.Err() != nil
-				if canceled {
-					glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
-				} else {
-					glog.V(0).Infof("%s.%s masterClient failed to receive from %s: %v", mc.FilerGroup, mc.clientType, master, err)
-					stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
-				}
-				return err
+				return recvFailed(err)
 			}
 
 			if resp.VolumeLocation != nil {

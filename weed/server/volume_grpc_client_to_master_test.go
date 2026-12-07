@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -165,6 +166,12 @@ type heartbeatResult struct {
 // open for the fake master's GracefulStop to wait on.
 func startHeartbeat(t *testing.T, vs *VolumeServer, master pb.ServerAddress) *heartbeatRun {
 	t.Helper()
+	return startHeartbeatWithPulse(t, vs, master, time.Hour)
+}
+
+// startHeartbeatWithPulse is startHeartbeat with the volume server's pulse.
+func startHeartbeatWithPulse(t *testing.T, vs *VolumeServer, master pb.ServerAddress, pulse time.Duration) *heartbeatRun {
+	t.Helper()
 	var stopOnce sync.Once
 	run := &heartbeatRun{
 		done:   make(chan heartbeatResult, 1),
@@ -173,7 +180,7 @@ func startHeartbeat(t *testing.T, vs *VolumeServer, master pb.ServerAddress) *he
 	}
 	go func() {
 		defer close(run.exited)
-		newLeader, err := vs.doHeartbeatWithRetry(master, vs.grpcDialOption, time.Hour, 0)
+		newLeader, err := vs.doHeartbeatWithRetry(master, vs.grpcDialOption, pulse, 0)
 		run.done <- heartbeatResult{newLeader, err}
 	}()
 	t.Cleanup(func() {
@@ -588,5 +595,125 @@ func TestHeartbeatOnceKeepsPulseBackoffOnceLossIsOld(t *testing.T) {
 
 	if elapsed := timeHeartbeatOnce(vs, down); elapsed < 2500*time.Millisecond {
 		t.Fatalf("redial of a master lost a pulse ago took %v, want the %v pulse", elapsed, vs.pulsePeriod)
+	}
+}
+
+// pulsingHeartbeatMaster leads. It answers the first heartbeat with its volume
+// options and its pulse period, then pulses the stream every period: pulses
+// times, or for as long as the stream lasts when pulses is negative. After that
+// it keeps reading heartbeats and sends nothing, as a stopped process does. A
+// zero period is an older master, which answers only when something changes;
+// mute leaves even the first heartbeat unanswered.
+type pulsingHeartbeatMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	period time.Duration
+	pulses int
+	mute   bool
+}
+
+func (m *pulsingHeartbeatMaster) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	go func() {
+		for {
+			if _, err := stream.Recv(); err != nil {
+				return
+			}
+		}
+	}()
+	if m.mute {
+		<-stream.Context().Done()
+		return nil
+	}
+	answer := func() *master_pb.HeartbeatResponse {
+		return &master_pb.HeartbeatResponse{VolumeSizeLimit: 1 << 30, PulsePeriodMs: uint32(m.period / time.Millisecond)}
+	}
+	if err := stream.Send(answer()); err != nil {
+		return err
+	}
+	for sent := 0; m.period > 0 && (m.pulses < 0 || sent < m.pulses); sent++ {
+		select {
+		case <-time.After(m.period):
+		case <-stream.Context().Done():
+			return nil
+		}
+		if err := stream.Send(answer()); err != nil {
+			return err
+		}
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+func waitForHeartbeatEnd(t *testing.T, run *heartbeatRun, within time.Duration) heartbeatResult {
+	t.Helper()
+	select {
+	case r := <-run.done:
+		return r
+	case <-time.After(within):
+		t.Fatalf("the heartbeat stream was still open after %v", within)
+		return heartbeatResult{}
+	}
+}
+
+func requireHeartbeatStaysOpen(t *testing.T, run *heartbeatRun, within time.Duration, why string) {
+	t.Helper()
+	select {
+	case r := <-run.done:
+		t.Fatalf("%s: the stream ended: %v", why, r.err)
+	case <-time.After(within):
+	}
+}
+
+// A master that pulses and then stops, without closing the connection (a
+// stopped process, a hung host), is left once three of its pulse periods pass
+// in silence. The stream used to stay open until gRPC keepalive gave up on the
+// connection, more than a minute later, while the master that replaced it had
+// no volume server to assign writes to.
+func TestHeartbeatLeavesAMasterThatStopsPulsing(t *testing.T) {
+	master := startFakeMasterServerForLeaderLookup(t, &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: 3})
+	vs := newHeartbeatTestVolumeServer(t)
+	run := startHeartbeatWithPulse(t, vs, master, 100*time.Millisecond)
+
+	r := waitForHeartbeatEnd(t, run, 5*time.Second)
+	if !errors.Is(r.err, errMasterSilent) {
+		t.Fatalf("the stream ended with %v, want a silent master", r.err)
+	}
+}
+
+// A master that keeps pulsing keeps the volume server, however long the volume
+// server's own heartbeats go unanswered.
+func TestHeartbeatKeepsAMasterThatPulses(t *testing.T) {
+	master := startFakeMasterServerForLeaderLookup(t, &pulsingHeartbeatMaster{period: 500 * time.Millisecond, pulses: -1})
+	vs := newHeartbeatTestVolumeServer(t)
+	run := startHeartbeatWithPulse(t, vs, master, 100*time.Millisecond)
+
+	waitForCurrentMaster(t, vs, master)
+	requireHeartbeatStaysOpen(t, run, 3*time.Second, "a master that pulses was left")
+}
+
+// An older master answers the first heartbeat and then only when something
+// changes, so its silence says nothing.
+func TestHeartbeatKeepsAMasterThatDoesNotPulse(t *testing.T) {
+	master := startFakeMasterServerForLeaderLookup(t, &pulsingHeartbeatMaster{})
+	vs := newHeartbeatTestVolumeServer(t)
+	run := startHeartbeatWithPulse(t, vs, master, 100*time.Millisecond)
+
+	waitForCurrentMaster(t, vs, master)
+	requireHeartbeatStaysOpen(t, run, time.Second, "a master that does not pulse was left")
+}
+
+// Any master answers the first heartbeat at once: one that takes the stream
+// and never answers, a master stopped just after it came up, is left once
+// three of the volume server's pulses pass.
+func TestHeartbeatLeavesAMasterThatNeverAnswers(t *testing.T) {
+	master := startFakeMasterServerForLeaderLookup(t, &pulsingHeartbeatMaster{mute: true})
+	vs := newHeartbeatTestVolumeServer(t)
+	run := startHeartbeatWithPulse(t, vs, master, 100*time.Millisecond)
+
+	r := waitForHeartbeatEnd(t, run, 5*time.Second)
+	if !errors.Is(r.err, errMasterSilent) {
+		t.Fatalf("the stream ended with %v, want a silent master", r.err)
 	}
 }

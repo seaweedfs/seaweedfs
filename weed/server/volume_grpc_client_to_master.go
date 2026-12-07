@@ -266,10 +266,13 @@ func (vs *VolumeServer) StopHeartbeat() (isAlreadyStopping bool) {
 	return false
 }
 
+// errMasterSilent ends a heartbeat stream whose master stopped answering.
+var errMasterSilent = errors.New("master stopped answering heartbeats")
+
 func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grpcDialOption grpc.DialOption, sleepInterval time.Duration, duplicateRetryCount int) (newLeader pb.ServerAddress, err error) {
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 
 	grpcConnection, err := pb.GrpcDial(ctx, masterAddress.ToGrpcAddress(), false, grpcDialOption)
 	if err != nil {
@@ -285,6 +288,28 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	}
 	glog.V(0).Infof("Heartbeat to: %v", masterAddress)
 
+	// A master that stops answering without closing the connection (a stopped
+	// process, a hung host) would hold the stream until gRPC keepalive gives
+	// up on the connection, more than a minute later. Any master answers the
+	// first heartbeat before it applies the volume list that heartbeat
+	// carries, so the answer is timed from when that heartbeat goes out;
+	// after that the stream is timed only while the master pulses it
+	// (pulse_period_ms), and only while waiting for a message, not while
+	// handling one.
+	var silenceTimeout atomic.Int64
+	silenceTimeout.Store(int64(3 * sleepInterval))
+	silence := time.AfterFunc(time.Hour, func() {
+		cancel(fmt.Errorf("%w: no answer from %s for %v", errMasterSilent, masterAddress, time.Duration(silenceTimeout.Load())))
+	})
+	silence.Stop() // armed below, before the first heartbeat goes out
+	defer silence.Stop()
+	defer func() {
+		// Either side of the stream can be the one to fail first.
+		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errMasterSilent) {
+			err = cause
+		}
+	}()
+
 	doneChan := make(chan error, 1)
 	// The receiver asks for a fresh heartbeat here rather than sending it,
 	// since a gRPC stream allows only one sender at a time.
@@ -293,7 +318,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	var registered atomic.Bool
 	recvDone := make(chan struct{})
 	defer func() {
-		cancel()
+		cancel(nil)
 		<-recvDone
 		if registered.Load() {
 			vs.leaderLostAt.Store(time.Now().UnixNano())
@@ -302,11 +327,20 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 
 	go func() {
 		defer close(recvDone)
+		var timeout time.Duration // set once the master says it pulses
 		for {
+			if timeout > 0 {
+				silence.Reset(timeout)
+			}
 			in, err := stream.Recv()
+			silence.Stop()
 			if err != nil {
 				doneChan <- err
 				return
+			}
+			if period := in.GetPulsePeriodMs(); period > 0 {
+				timeout = 3 * time.Duration(period) * time.Millisecond
+				silenceTimeout.Store(int64(timeout))
 			}
 			// A reply names the leader or comes from it, so it settles where
 			// lookups go before anything else on the reply is handled: a
@@ -391,7 +425,11 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	// whether it understands digests, so start from the whole list.
 	vs.store.ResetVolumeReporting()
 
-	if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+	heartbeat := vs.store.CollectHeartbeat()
+	// Collecting can take a while on a large store, and is not the master's
+	// silence. Armed before the heartbeat goes out, so before any answer.
+	silence.Reset(3 * sleepInterval)
+	if err = stream.Send(heartbeat); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 		return "", err
 	}

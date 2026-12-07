@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,6 +50,7 @@ func (ms *MasterServer) heartbeatResponse() *master_pb.HeartbeatResponse {
 		Preallocate:     ms.preallocateSize > 0,
 		MaxVolumeId:     uint32(ms.Topo.GetMaxVolumeId()),
 		TopologyId:      ms.Topo.GetTopologyId(),
+		PulsePeriodMs:   uint32(masterPulsePeriod / time.Millisecond),
 	}
 }
 
@@ -153,6 +155,93 @@ func reportsPriorClusterState(heartbeat *master_pb.Heartbeat, topologyId string,
 	return false
 }
 
+// masterPulsePeriod is how often a leading master pulses each client stream
+// (KeepConnected) and each volume server stream (SendHeartbeat):
+// constants.MasterPulsePeriod, a variable for tests.
+var masterPulsePeriod = constants.MasterPulsePeriod
+
+// heartbeatSender serializes the sends on a SendHeartbeat stream, so that a
+// pulse can go out while SendHeartbeat is busy applying a heartbeat.
+type heartbeatSender struct {
+	stream master_pb.Seaweed_SendHeartbeatServer
+	mu     sync.Mutex
+	stop   chan struct{}
+	pulsed chan struct{} // closed once the pulse has stopped; nil without one
+}
+
+// heartbeatSenderCloseWait bounds how long close waits for a pulse to stop.
+var heartbeatSenderCloseWait = time.Second
+
+func newHeartbeatSender(stream master_pb.Seaweed_SendHeartbeatServer) *heartbeatSender {
+	return &heartbeatSender{stream: stream, stop: make(chan struct{})}
+}
+
+func (s *heartbeatSender) send(resp *master_pb.HeartbeatResponse) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stream.Send(resp)
+}
+
+// sendBuilt builds the response under the send lock, so that it is never
+// older than one sent before it: a stale topology id would reach the volume
+// server, which reports it back as a mismatch. Nothing is sent once close has
+// begun.
+func (s *heartbeatSender) sendBuilt(build func() *master_pb.HeartbeatResponse) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.stop:
+		return errHeartbeatSenderClosed
+	default:
+	}
+	if resp := build(); resp != nil {
+		return s.stream.Send(resp)
+	}
+	return nil
+}
+
+var errHeartbeatSenderClosed = errors.New("heartbeat stream closed")
+
+// pulse sends what response returns every period until close, skipping a
+// period when it returns nil. Applying a heartbeat can wait on topology locks
+// for a long time while many volume servers register at once, after a master
+// takes over, so the pulse cannot wait for it: a volume server would take the
+// busy leader for a stopped one, and send its whole volume list again to it.
+// Called at most once per stream, from SendHeartbeat.
+func (s *heartbeatSender) pulse(period time.Duration, response func() *master_pb.HeartbeatResponse) {
+	s.pulsed = make(chan struct{})
+	go func() {
+		defer close(s.pulsed)
+		ticker := time.NewTicker(period)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stop:
+				return
+			case <-ticker.C:
+			}
+			if err := s.sendBuilt(response); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// close stops the pulse, and waits for a pulse being sent so that none goes
+// out once SendHeartbeat has returned. It does not wait for long: a send held
+// by gRPC flow control (a volume server that stopped reading) fails only
+// once the stream ends, and the stream ends only when SendHeartbeat returns.
+func (s *heartbeatSender) close() {
+	close(s.stop)
+	if s.pulsed == nil {
+		return
+	}
+	select {
+	case <-s.pulsed:
+	case <-time.After(heartbeatSenderCloseWait):
+	}
+}
+
 // volumeHeartbeatTimeout is how long SendHeartbeat waits for the next
 // heartbeat before it ends the stream and unregisters the volume server.
 var volumeHeartbeatTimeout = 3 * constants.VolumePulsePeriod
@@ -235,6 +324,9 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		}
 	}()
 
+	sender := newHeartbeatSender(stream)
+	defer sender.close()
+
 	var echoedVid needle.VolumeId
 	var echoedTopoId string
 	for {
@@ -265,7 +357,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				glog.V(1).Infof("SendHeartbeat find leader: %v", err)
 				return raft.NotLeaderError
 			}
-			if err := stream.Send(&master_pb.HeartbeatResponse{
+			if err := sender.send(&master_pb.HeartbeatResponse{
 				Leader: string(newLeader),
 			}); err != nil {
 				if dn != nil {
@@ -323,7 +415,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			}
 			uuidlist, err := ms.RegisterUuids(heartbeat)
 			if err != nil {
-				if stream_err := stream.Send(&master_pb.HeartbeatResponse{
+				if stream_err := sender.send(&master_pb.HeartbeatResponse{
 					DuplicatedUuids: uuidlist,
 				}); stream_err != nil {
 					glog.Warningf("SendHeartbeat.Send DuplicatedDirectory response to %s:%d %v", dn.Ip, dn.Port, stream_err)
@@ -334,13 +426,23 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 
 			response := ms.heartbeatResponse()
 			response.VolumeDigestSupported = true
-			if err := stream.Send(response); err != nil {
+			if err := sender.send(response); err != nil {
 				glog.Warningf("SendHeartbeat.Send volume size to %s:%d %v", dn.Ip, dn.Port, err)
 				return err
 			}
 			echoedVid, echoedTopoId = needle.VolumeId(response.MaxVolumeId), response.TopologyId
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("dataNode").Inc()
 			dn.Counter++
+			// Without a pulse a volume server could not tell this leader from
+			// one that stopped answering (a stopped process, a hung host) until
+			// gRPC keepalive gives up on the connection, more than a minute
+			// later: a leader answers a heartbeat only when something changed.
+			sender.pulse(masterPulsePeriod, func() *master_pb.HeartbeatResponse {
+				if !ms.Topo.IsLeader() {
+					return nil
+				}
+				return ms.heartbeatResponse()
+			})
 		}
 
 		dn.AdjustMaxVolumeCounts(heartbeat.MaxVolumeCounts)
@@ -481,7 +583,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if resend := ms.checkVolumeDigest(heartbeat, dn); resend {
 			response := ms.heartbeatResponse()
 			response.ResendFullVolumeList = true
-			if err := stream.Send(response); err != nil {
+			if err := sender.send(response); err != nil {
 				glog.Warningf("SendHeartbeat.Send resend request to %s:%d %v", dn.Ip, dn.Port, err)
 				return err
 			}
@@ -493,7 +595,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		// even while the offline server that held the high ids never rejoins.
 		if vid, topoId := ms.Topo.GetMaxVolumeId(), ms.Topo.GetTopologyId(); vid != echoedVid || topoId != echoedTopoId {
 			response := ms.heartbeatResponse()
-			if err := stream.Send(response); err != nil {
+			if err := sender.send(response); err != nil {
 				glog.Warningf("SendHeartbeat.Send bound echo %v", err)
 				return err
 			}
@@ -643,6 +745,12 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		}
 	}
 
+	// Pulse once now as well: the ticker's first pulse is a full period away,
+	// and a client times the stream out only once it has seen one.
+	if sendErr := stream.Send(&master_pb.KeepConnectedResponse{}); sendErr != nil {
+		return sendErr
+	}
+
 	go func() {
 		for {
 			message, err := stream.Recv()
@@ -661,7 +769,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		}
 	}()
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(masterPulsePeriod)
 	defer ticker.Stop()
 	for {
 		select {
@@ -684,8 +792,15 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 				stats.MasterAdminLock.Reset()
 				stats.MasterReplicaPlacementMismatch.Reset()
 				return ms.informNewLeader(stream)
-			} else {
-				stats.MasterRaftIsleader.Set(1)
+			}
+			stats.MasterRaftIsleader.Set(1)
+			// The stream is quiet while nothing changes, so without a pulse a
+			// client could not tell this leader from one that stopped
+			// answering (a stopped process, a hung host) until gRPC keepalive
+			// gives up on the connection, more than a minute later.
+			if err := stream.Send(&master_pb.KeepConnectedResponse{}); err != nil {
+				glog.V(0).Infof("=> client %v: %v", clientName, err)
+				return err
 			}
 		case <-stopChan:
 			return nil
