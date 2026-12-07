@@ -348,11 +348,11 @@ var errMasterSilent = errors.New("master went silent")
 // before this client noticed.
 var silentMasterSkip = 3 * constants.MasterPulsePeriod
 
-// skipsSilentMaster reports whether tryAllMasters leaves out the master the
-// client last left because it stopped answering: until silentMasterSkip is
-// over, and while masters holds others to try.
-func (mc *MasterClient) skipsSilentMaster(masters []pb.ServerAddress) bool {
-	return mc.silentMaster != "" && time.Now().Before(mc.silentMasterUntil) &&
+// skipsSilentMaster reports whether tryAllMasters leaves master out as the one
+// the client last left because it stopped answering: until silentMasterSkip
+// is over, and while masters holds others to try.
+func (mc *MasterClient) skipsSilentMaster(master pb.ServerAddress, masters []pb.ServerAddress) bool {
+	return mc.silentMaster != "" && master.Equals(mc.silentMaster) && time.Now().Before(mc.silentMasterUntil) &&
 		slices.ContainsFunc(masters, func(m pb.ServerAddress) bool { return !m.Equals(mc.silentMaster) })
 }
 
@@ -379,13 +379,14 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 	}
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
-	if mc.skipsSilentMaster(masterAddrs) {
-		// Dialing it again would only wait out another timeout, and a
-		// follower that has not seen the election yet would lead back to it.
-		markFailed(mc.silentMaster)
+	// Dialing a master that just went silent again would only wait out
+	// another timeout, and a follower that has not seen the election yet
+	// would lead back to it.
+	skip := func(master pb.ServerAddress) bool {
+		return failed(master) || mc.skipsSilentMaster(master, masterAddrs)
 	}
 	for _, master := range masterAddrs {
-		if failed(master) {
+		if skip(master) {
 			continue
 		}
 		nextHintedLeader = mc.tryConnectToMaster(ctx, master)
@@ -395,7 +396,7 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 			markFailed(master)
 		}
 		for nextHintedLeader != "" {
-			if failed(nextHintedLeader) {
+			if skip(nextHintedLeader) {
 				break // don't follow redirect to a known-unreachable master
 			}
 			select {
@@ -518,7 +519,7 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 				glog.V(0).Infof("%s.%s masterClient heard nothing from %s for %v, reconnecting", mc.FilerGroup, mc.clientType, master, silenceTimeout)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
 				mc.silentMaster, mc.silentMasterUntil = master, time.Now().Add(silentMasterSkip)
-				if mc.skipsSilentMaster(mc.masterInstances()) {
+				if mc.skipsSilentMaster(master, mc.masterInstances()) {
 					glog.V(0).Infof("%s.%s masterClient tries the other masters before %s again for %v", mc.FilerGroup, mc.clientType, master, silentMasterSkip)
 				}
 			case isCanceledErr(err) || ctx.Err() != nil:

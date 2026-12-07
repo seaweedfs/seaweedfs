@@ -814,3 +814,63 @@ func TestHeartbeatRedialsAnOnlyMasterThatWentSilent(t *testing.T) {
 		t.Fatalf("the only master was dialed %d times after it went silent, want again", n)
 	}
 }
+
+// A follower that still names the master this server just left for silence
+// does not keep it from a follower that already names the new leader.
+func TestHeartbeatAsksPastAFollowerThatStillNamesTheSilentMaster(t *testing.T) {
+	saved := silentMasterSkip
+	silentMasterSkip = time.Hour
+	defer func() { silentMasterSkip = saved }()
+
+	silent := &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: 2}
+	silentAddr := startFakeMasterServerForLeaderLookup(t, silent)
+	successor := startFakeMasterServerForLeaderLookup(t, &pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: -1})
+	stale, knowing := &namingFollower{}, &namingFollower{}
+	stale.name(silentAddr)
+	knowing.name(successor)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, startFakeMasterServerForLeaderLookup(t, stale), startFakeMasterServerForLeaderLookup(t, knowing)}
+	vs.pulsePeriod = 200 * time.Millisecond
+
+	if named, _ := vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0); !named.Equals(successor) {
+		t.Fatalf("leaving the silent master named %q, want the successor %q the second follower names", named, successor)
+	}
+	if named, _ := vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0); !named.Equals(successor) {
+		t.Fatalf("asking about the silent master named %q, want the successor %q", named, successor)
+	}
+	if n := silent.streams.Load(); n != 1 {
+		t.Fatalf("the master that went silent was dialed %d times, want once", n)
+	}
+}
+
+// selfNamingMaster pulses its heartbeat streams like pulsingHeartbeatMaster and
+// still answers configuration lookups as the leader, as one does that only
+// this server lost.
+type selfNamingMaster struct {
+	pulsingHeartbeatMaster
+	self pb.ServerAddress
+}
+
+func (m *selfNamingMaster) GetMasterConfiguration(context.Context, *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+	return &master_pb.GetMasterConfigurationResponse{Leader: string(m.self)}, nil
+}
+
+// While other masters are configured, the lookup after leaving a silent master
+// does not ask that master, and so does not publish it for lookups to go to.
+func TestHeartbeatDoesNotPublishTheSilentMaster(t *testing.T) {
+	saved := silentMasterSkip
+	silentMasterSkip = time.Hour
+	defer func() { silentMasterSkip = saved }()
+
+	silent := &selfNamingMaster{pulsingHeartbeatMaster: pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: 2}}
+	silentAddr := startFakeMasterServerForLeaderLookup(t, silent)
+	silent.self = silentAddr
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, startFakeMasterServerForLeaderLookup(t, &namingFollower{})}
+	vs.pulsePeriod = 200 * time.Millisecond
+
+	vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0)
+	if got := vs.getCurrentMaster(); got.Equals(silentAddr) {
+		t.Fatalf("currentMaster = %q, the master the server just left for silence", got)
+	}
+}

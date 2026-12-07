@@ -89,16 +89,19 @@ func (m *pulsingMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	return nil
 }
 
-// redirectingMaster answers each registration as a follower naming leader.
+// redirectingMaster answers each registration as a follower naming leader,
+// after delay.
 type redirectingMaster struct {
 	master_pb.UnimplementedSeaweedServer
 	leader pb.ServerAddress
+	delay  time.Duration
 }
 
 func (m *redirectingMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
+	time.Sleep(m.delay)
 	return stream.Send(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{Leader: string(m.leader)}})
 }
 
@@ -382,5 +385,22 @@ func TestTryAllMastersFollowsAHintToAnotherGrpcPortOfAFailedMaster(t *testing.T)
 
 	if n := leader.streams.Load(); n != 1 {
 		t.Fatalf("the leader behind the hint was dialled %d times, want once", n)
+	}
+}
+
+// A skip that runs out during a cycle does not keep the client from the master
+// any longer: a hint to it later in the same cycle is followed.
+func TestTryAllMastersFollowsAHintToASilentMasterOnceItsSkipIsOver(t *testing.T) {
+	silent := &pulsingMaster{failAfterAnswer: true}
+	silentAddr := withHttpPort(startFakeMasterServer(t, silent), 1)
+	follower := &redirectingMaster{leader: silentAddr, delay: 500 * time.Millisecond}
+	followerAddr := withHttpPort(startFakeMasterServer(t, follower), 2)
+	mc := newTestMasterClient(silentAddr, followerAddr)
+	mc.silentMaster, mc.silentMasterUntil = silentAddr, time.Now().Add(200*time.Millisecond)
+
+	mc.tryAllMasters(context.Background())
+
+	if n := silent.streams.Load(); n != 1 {
+		t.Fatalf("the master whose skip ran out was dialled %d times, want once through the hint", n)
 	}
 }
