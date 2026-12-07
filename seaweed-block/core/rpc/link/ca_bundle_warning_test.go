@@ -40,6 +40,7 @@ func TestTLSFilesReportsEverySkippedCABlockOnEachLoad(t *testing.T) {
 	block, _ := pem.Decode(ca.PEM)
 	block.Headers = map[string]string{"Ignored": "header"}
 	header := pem.EncodeToMemory(block)
+	notCertificate := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("private-block-marker")})
 	previous := log.Writer()
 	var output caWarningOutput
 	log.SetOutput(&output)
@@ -49,8 +50,8 @@ func TestTLSFilesReportsEverySkippedCABlockOnEachLoad(t *testing.T) {
 		pieces  [][]byte
 		indexes []int
 	}{
-		{"first-load", [][]byte{malformed, ca.PEM, header}, []int{1, 3}},
-		{"reload", [][]byte{ca.PEM, malformed, header}, []int{2, 3}},
+		{"first-load", [][]byte{malformed, ca.PEM, header, notCertificate}, []int{1, 3, 4}},
+		{"reload", [][]byte{ca.PEM, malformed, header, notCertificate}, []int{2, 3, 4}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if err := os.WriteFile(caPath, bytes.Join(row.pieces, nil), 0600); err != nil {
@@ -66,18 +67,18 @@ func TestTLSFilesReportsEverySkippedCABlockOnEachLoad(t *testing.T) {
 					lines = append(lines, line)
 				}
 			}
-			if len(lines) != 2 {
-				t.Fatalf("skipped-block warnings=%q, want exactly two", output.String())
+			if len(lines) != 3 {
+				t.Fatalf("skipped-block warnings=%q, want exactly three", output.String())
 			}
 			for i, index := range row.indexes {
 				if !strings.Contains(lines[i], fmt.Sprintf("TLS CA %q", caPath)) || !strings.Contains(lines[i], fmt.Sprintf("skipping PEM block %d:", index)) {
 					t.Errorf("warning lacks path/index: %s", lines[i])
 				}
 			}
-			if !strings.Contains(lines[0], "cannot parse certificate") || !strings.Contains(lines[1], "PEM headers") {
+			if !strings.Contains(lines[0], "cannot parse certificate") || !strings.Contains(lines[1], "PEM headers") || !strings.Contains(lines[2], "not a CERTIFICATE block") {
 				t.Errorf("missing skip reasons: %s", output.String())
 			}
-			if strings.Contains(output.String(), "BEGIN CERTIFICATE") || strings.Contains(output.String(), "malformed-certificate-marker") {
+			if strings.Contains(output.String(), "BEGIN CERTIFICATE") || strings.Contains(output.String(), "malformed-certificate-marker") || strings.Contains(output.String(), "private-block-marker") {
 				t.Fatal("warning exposed PEM data")
 			}
 		})

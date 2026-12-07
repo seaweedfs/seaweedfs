@@ -10,22 +10,42 @@ import (
 // CertificatePool validates locally supplied authentication material before
 // any dial. The same provenance is used by RPC and HTTP client constructors.
 func CertificatePool(raw []byte, now time.Time) (*x509.CertPool, error) {
+	return CertificatePoolWithWarnings(raw, now, nil)
+}
+
+// CertificatePoolWithWarnings reports each decoded PEM block that cannot be
+// loaded, with its one-based index and reason. It never reports certificate
+// contents. Reporting does not change which roots the pool accepts.
+func CertificatePoolWithWarnings(raw []byte, now time.Time, skipped func(index int, reason string)) (*x509.CertPool, error) {
 	count := 0
 	current := 0
 	var dateErr error
+	index := 0
+	warn := func(reason string) {
+		if skipped != nil {
+			skipped(index, reason)
+		}
+	}
 	for rest := raw; len(rest) > 0; {
 		block, remaining := pem.Decode(rest)
 		if block == nil {
 			break
 		}
 		rest = remaining
-		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+		index++
+		if block.Type != "CERTIFICATE" {
+			warn("not a CERTIFICATE block")
+			continue
+		}
+		if len(block.Headers) != 0 {
+			warn("PEM headers are not supported")
 			continue
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			// Match AppendCertsFromPEM: an unusable alternative does not
 			// invalidate the certificates that the pool can actually load.
+			warn("cannot parse certificate: " + err.Error())
 			continue
 		}
 		if err := ValidateCertificate(cert, now); err != nil {

@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log"
 	"os"
 	"time"
 
@@ -46,7 +47,9 @@ func (f TLSFiles) pool() (*x509.CertPool, error) {
 	if err != nil {
 		return nil, answer.LocalCredential(fmt.Errorf("TLS CA: %w", err))
 	}
-	p, err := answer.CertificatePool(raw, time.Now())
+	p, err := answer.CertificatePoolWithWarnings(raw, time.Now(), func(index int, reason string) {
+		log.Printf("TLS CA %q: skipping PEM block %d: %s", f.CA, index, reason)
+	})
 	if err != nil {
 		return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s: %w", f.CA, err))
 	}
