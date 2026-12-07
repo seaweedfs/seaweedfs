@@ -175,3 +175,9 @@ func ValidateNewSnapshotName(name string) error {
 	}
 	return nil
 }
+
+// SnapshotOperationsRetained is how many snapshot operation receipts
+// (creates and deletes) a volume keeps; admission past it retires the oldest
+// finished one. A request id replays its original answer only while its
+// receipt is kept.
+const SnapshotOperationsRetained = snapshotOperationLimit

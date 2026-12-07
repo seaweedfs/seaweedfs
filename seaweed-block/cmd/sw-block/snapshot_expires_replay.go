@@ -75,7 +75,26 @@ func snapshotRecordedExpiry(statusAddr, volumeID, name, requestID string, timeou
 func snapshotReplayUnknown(requestID string, why error, stdout, stderr io.Writer) int {
 	err := fmt.Errorf("request %s was sent before with another expiry and its recorded expiry cannot be read (%v); "+
 		"rerun with --request-id %s --expires-at-ns <the original absolute expiry> (the one printed by the first run, "+
-		"or Meta.ExpiresNs of the snapshot whose Meta.Operation.id is %s in `sw-block ops chunk show`); never with a new --expires",
-		requestID, why, requestID, requestID)
+		"or Meta.ExpiresNs of the snapshot whose Meta.Operation.id is %s in `sw-block ops chunk show`); never with a new --expires; "+
+		"replay with the same --request-id within the volume's next %d snapshot operations (creates and deletes): after that its receipt retires and the same id is a new request",
+		requestID, why, requestID, requestID, chunkstore.SnapshotOperationsRetained)
 	return chunkResult("snapshot", nil, answer.Rekind(answer.Record(answer.PossiblyAdmitted, err), answer.Connection), stdout, stderr)
+}
+
+// snapshotExistsHint follows a snapshot_exists answer to a request with an id
+// with how to tell whether the snapshot is that request's own: a replay
+// after the original's receipt retired is a new request, which the kept
+// snapshot refuses.
+func snapshotExistsHint(statusAddr string, body map[string]any, answerBody []byte, stderr io.Writer) {
+	var e chunkErrBody
+	requestID, _ := body["requestID"].(string)
+	if requestID == "" || json.Unmarshal(answerBody, &e) != nil || e.Code != chunkstore.CodeSnapshotExists {
+		return
+	}
+	volumeID, _ := body["volumeID"].(string)
+	name, _ := body["name"].(string)
+	fmt.Fprintf(stderr, "sw-block ops chunk snapshot: snapshot %q exists; it is request %s's own when the holder's list "+
+		"(GET %s/chunk/snapshots?volume=%s&prefix=%s) gives it operationID %q: its receipt retired after %d newer snapshot operations, "+
+		"so the same id was a new request\n",
+		name, requestID, strings.TrimRight(statusAddr, "/"), url.QueryEscape(volumeID), url.QueryEscape(name), requestID, chunkstore.SnapshotOperationsRetained)
 }

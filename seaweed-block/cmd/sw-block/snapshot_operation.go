@@ -36,28 +36,41 @@ type snapshotCLIAdmission struct {
 // older than this release) is an unknown outcome.
 //
 // replay, when set (a relative --expires), reads the expiry the original
-// request recorded: an operation_conflict answer is then resent once with it,
-// or answers outcome_unknown when it cannot be read.
-func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]any, noWait bool, stdout, stderr io.Writer, replay ...func() (int64, error)) int {
+// request recorded within the time it is given: an operation_conflict answer
+// is then resent once with it, inside the same admission deadline, or
+// answers outcome_unknown when it cannot be read or no time is left to send
+// it. Progress goes to stderr as it happens; only the machine answer on
+// stdout is held until a conflict is ruled out.
+func chunkObserveSnapshot(addr string, timeout time.Duration, body map[string]any, noWait bool, stdout, stderr io.Writer, replay ...func(time.Duration) (int64, error)) int {
+	deadline := time.Now().Add(timeout)
 	var a snapshotCLIAdmission
-	var admOut, admErr bytes.Buffer
-	code := chunkPostLoop("snapshot", addr, "/chunk/snapshot", timeout, body, &admOut, &admErr, &a)
+	var admOut bytes.Buffer
+	code := chunkPostLoop("snapshot", addr, "/chunk/snapshot", timeout, body, &admOut, stderr, &a)
 	if code != 0 && len(replay) > 0 && replay[0] != nil {
 		var e chunkErrBody
 		if json.Unmarshal(admOut.Bytes(), &e) == nil && e.Code == "operation_conflict" {
 			requestID, _ := body["requestID"].(string)
-			expiry, err := replay[0]()
+			expiry, err := replay[0](time.Until(deadline))
 			if err != nil {
-				_, _ = stderr.Write(admErr.Bytes())
 				return snapshotReplayUnknown(requestID, err, stdout, stderr)
+			}
+			left := time.Until(deadline)
+			if left < chunkMinRequest() {
+				return snapshotReplayUnknown(requestID, fmt.Errorf("--timeout %s passed before the resend", timeout), stdout, stderr)
 			}
 			fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request %s was sent before; resending it with its recorded expiry %d\n", requestID, expiry)
 			body["expiresAtNs"] = expiry
-			return chunkObserveSnapshot(addr, timeout, body, noWait, stdout, stderr)
+			return chunkObserveSnapshot(addr, left, body, noWait, stdout, stderr)
 		}
 	}
-	_, _ = stderr.Write(admErr.Bytes())
+	if code != 0 {
+		snapshotExistsHint(addr, body, admOut.Bytes(), stderr)
+	}
 	if err := writeAll(stdout, admOut.Bytes()); err != nil {
+		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: write the result: %v\n", err)
+		if code != 0 {
+			return code // the admission's own answer (outcome_unknown included) stands
+		}
 		return chunkExitFailed
 	}
 	if code != 0 || !a.Accepted {

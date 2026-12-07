@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 )
 
 // expiresHolder is a holder that keeps a request id's first expiry, refuses
@@ -110,5 +112,174 @@ func TestSnapshotReplayWithRelativeExpiresKeepsTheOriginalExpiry(t *testing.T) {
 				t.Fatalf("%s: no recovery line: %s %s", c.name, out, diag)
 			}
 		}
+	}
+}
+
+// replayHolder refuses a request id whose body differs from the first one it
+// recorded (expiry or labels, as the real fingerprint check) and lists the
+// published snapshot with the recorded expiry and request id.
+type replayHolder struct {
+	mu       sync.Mutex
+	expiry   int64
+	labels   string
+	posts    []int64
+	listWait time.Duration
+}
+
+func (h *replayHolder) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/chunk/snapshot":
+		var req struct {
+			RequestID   string            `json:"requestID"`
+			ExpiresAtNs int64             `json:"expiresAtNs"`
+			Labels      map[string]string `json:"labels"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		h.mu.Lock()
+		h.posts = append(h.posts, req.ExpiresAtNs)
+		same := req.ExpiresAtNs == h.expiry && fmt.Sprint(req.Labels) == h.labels
+		h.mu.Unlock()
+		if !same {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"code":"operation_conflict","message":"chunkstore: snapshot operation intent conflict","retryable":false}`)
+			return
+		}
+		w.Header().Set("Location", "/operations/"+req.RequestID)
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, `{"operation_id":%q,"state":"succeeded","result":{"name":"daily","expiresAtNs":%d}}`, req.RequestID, req.ExpiresAtNs)
+	case r.Method == http.MethodGet && r.URL.Path == "/chunk/snapshots":
+		time.Sleep(h.listWait)
+		fmt.Fprintf(w, `{"volumeID":"v1","snapshots":[{"name":"daily","expiresAtNs":%d,"operationID":"req-1","headGen":2,"headEpoch":1,"cutLSN":1,"createdNs":1,"state":"","labels":null,"consistency":"crash","parent":null}],"next":""}`, h.expiry)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *replayHolder) sent() []int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]int64(nil), h.posts...)
+}
+
+// A resend refused again because another body field changed (here a label)
+// answers that operation_conflict as is: exit 1, no second resend, not
+// outcome_unknown.
+func TestSnapshotReplayRefusedAgainAnswersTheConflict(t *testing.T) {
+	h := &replayHolder{expiry: time.Now().Add(time.Hour).UnixNano(), labels: fmt.Sprint(map[string]string{"tier": "gold"})}
+	server := httptest.NewServer(http.HandlerFunc(h.serve))
+	defer server.Close()
+	exit, out, diag := runChunk("snapshot", "--volume", "v1", "--status-addr", server.URL, "--name", "daily", "--request-id", "req-1", "--expires", "1h", "--label", "tier=silver")
+	sent := h.sent()
+	if exit != 1 || !strings.Contains(out, `"code":"operation_conflict"`) || strings.Contains(out, "outcome_unknown") {
+		t.Fatalf("exit %d out %s stderr %s; want the second operation_conflict, exit 1", exit, out, diag)
+	}
+	if len(sent) != 2 || sent[1] != h.expiry {
+		t.Fatalf("sends %v; want the new expiry, then one resend with the recorded %d", sent, h.expiry)
+	}
+}
+
+// The resend stays inside the command's one admission deadline: when the
+// list read leaves too little of --timeout, nothing more is sent and the
+// answer is outcome_unknown with the recovery line.
+func TestSnapshotReplayKeepsTheAdmissionDeadline(t *testing.T) {
+	shortLoop(t, 4*time.Second, 20*time.Millisecond, 20*time.Millisecond)
+	h := &replayHolder{expiry: time.Now().Add(time.Hour).UnixNano(), labels: fmt.Sprint(map[string]string(nil)), listWait: 300 * time.Millisecond}
+	server := httptest.NewServer(http.HandlerFunc(h.serve))
+	defer server.Close()
+	exit, out, diag := runChunk("snapshot", "--volume", "v1", "--status-addr", server.URL, "--name", "daily", "--request-id", "req-1", "--expires", "1h", "--timeout", "1200ms")
+	if sent := h.sent(); len(sent) != 1 {
+		t.Fatalf("sends %v (stderr %s); want no resend once the deadline leaves no time for it", sent, diag)
+	}
+	window := fmt.Sprintf("within the volume's next %d snapshot operations", chunkstore.SnapshotOperationsRetained)
+	if exit != 3 || !strings.Contains(out, "outcome_unknown") || !strings.Contains(out, "passed before the resend") || !strings.Contains(out, "--expires-at-ns") || !strings.Contains(out, window) {
+		t.Fatalf("exit %d out %s stderr %s; want outcome_unknown naming the deadline and the recovery", exit, out, diag)
+	}
+}
+
+// A failed write of the admission's answer keeps that answer's exit: an
+// outcome_unknown admission stays 3, never 1.
+func TestSnapshotAdmissionWriteFailureKeepsTheUnknownExit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"code":"outcome_unknown","message":"admission not confirmed","retryable":true}`)
+	}))
+	defer srv.Close()
+	var diag strings.Builder
+	exit := chunkObserveSnapshot(srv.URL, time.Second, map[string]any{"requestID": "original", "volumeID": "v1"}, false, failWriter{}, &diag)
+	if exit != 3 || !strings.Contains(diag.String(), "write the result") {
+		t.Fatalf("exit %d stderr %s; want 3 and the write failure named", exit, diag.String())
+	}
+}
+
+// syncBuffer is a stderr the holder can read while the command runs.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// Progress between requests reaches stderr while the command runs, not when
+// admission ends: the second request already sees the first one's line.
+func TestSnapshotAdmissionProgressIsLive(t *testing.T) {
+	shortLoop(t, 2*time.Second, 20*time.Millisecond, 20*time.Millisecond)
+	var diag syncBuffer
+	var posts int
+	var sawProgress bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		posts++
+		if posts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, timedOut)
+			return
+		}
+		sawProgress = strings.Contains(diag.String(), "request 1 ended: remote_unavailable")
+		w.Header().Set("Location", "/operations/original")
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"operation_id":"original","state":"succeeded","result":{"name":"daily"}}`)
+	}))
+	defer srv.Close()
+	var out strings.Builder
+	exit := chunkObserveSnapshot(srv.URL, 10*time.Second, map[string]any{"requestID": "original", "volumeID": "v1"}, false, &out, &diag)
+	if exit != 0 || posts != 2 || !sawProgress {
+		t.Fatalf("exit %d posts %d progress-before-the-second-request %t stderr %s", exit, posts, sawProgress, diag.String())
+	}
+}
+
+// A replay after the original's receipt retired is a new request, which the
+// kept snapshot refuses as snapshot_exists: the command then says how to
+// tell whether the snapshot is this request's own, and keeps the answer.
+func TestSnapshotExistsSaysHowToTellItIsYours(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"code":"snapshot_exists","message":"snapshot name already belongs to another operation","retryable":false}`)
+	}))
+	defer srv.Close()
+	exit, out, diag := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "daily", "--request-id", "req-1", "--expires-at-ns", "1796625760076773300")
+	want := []string{`operationID "req-1"`, srv.URL + "/chunk/snapshots?volume=v1&prefix=daily", fmt.Sprintf("after %d newer snapshot operations", chunkstore.SnapshotOperationsRetained)}
+	for _, w := range want {
+		if !strings.Contains(diag, w) {
+			t.Fatalf("stderr %s; want %q", diag, w)
+		}
+	}
+	if exit == 0 || !strings.Contains(out, `"code":"snapshot_exists"`) {
+		t.Fatalf("exit %d out %s; want the snapshot_exists answer kept", exit, out)
 	}
 }
