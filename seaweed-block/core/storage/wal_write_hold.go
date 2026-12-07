@@ -223,6 +223,16 @@ func (h *walWriteHold) check(freed func() (bool, error)) error {
 				if err != nil {
 					return err
 				}
+				// The sample may have waited for a store lock: a fault latched
+				// or the cap reached meanwhile answers before progress or a
+				// stall, also from a sample that reports no error.
+				if fault := h.store.stickyIOFault(); fault != nil {
+					return fault
+				}
+				if h.window.expired(time.Now()) == walHoldCap {
+					h.reason = walHoldCap
+					return ErrWALHoldCap
+				}
 				if below {
 					h.window.observeProgress(now)
 					return nil

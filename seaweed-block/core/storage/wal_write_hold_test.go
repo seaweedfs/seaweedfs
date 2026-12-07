@@ -200,19 +200,23 @@ func TestWALWriteHoldIsAdmittedWhenReclaimFreedSpaceBeforeTheWindowEnds(t *testi
 
 // At the stall boundary the hold takes a fresh sample of the WAL before it
 // answers wal_reclaim_stalled. That sample waits for the store lock; a fault
-// latched or the command cap reached meanwhile is the sample's own answer
-// (its budget check returns it), and the hold returns it: never
-// wal_reclaim_stalled over it, and the cap's reason is not overwritten.
+// latched or the command cap reached meanwhile answers first: never
+// wal_reclaim_stalled over it, and the cap's reason is not overwritten. The
+// contextual sample returns it itself (its budget check); the FIFO wait's raw
+// sample reports no error, so the hold re-checks after any sample.
 func TestWALWriteHoldAnswersTheFreshSamplesFaultOrCapNotAStall(t *testing.T) {
 	fault := errors.New("injected physical persistence fault")
 	for _, c := range []struct {
 		name   string
 		during func(s *WALStore) // while the fresh sample waits for the store lock
+		raw    bool              // the FIFO wait's sample (a.walUsed, no error) instead of the contextual one
 		want   error
 		reason string // the hold's recorded answer, "" for a fault
 	}{
-		{"a fault latches", func(s *WALStore) { s.latchV3(fault) }, fault, ""},
-		{"the command cap ends", func(*WALStore) { time.Sleep(25 * time.Second) }, ErrWALHoldCap, "wal_hold_cap"},
+		{"a fault latches", func(s *WALStore) { s.latchV3(fault) }, false, fault, ""},
+		{"the command cap ends", func(*WALStore) { time.Sleep(25 * time.Second) }, false, ErrWALHoldCap, "wal_hold_cap"},
+		{"a fault latches during the FIFO sample", func(s *WALStore) { s.latchV3(fault) }, true, fault, ""},
+		{"the command cap ends during the FIFO sample", func(*WALStore) { time.Sleep(25 * time.Second) }, true, ErrWALHoldCap, "wal_hold_cap"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := admissionPressureV3(t, 15)
@@ -223,6 +227,9 @@ func TestWALWriteHoldAnswersTheFreshSamplesFaultOrCapNotAStall(t *testing.T) {
 				h.start()
 				time.Sleep(walReclaimWindow + time.Millisecond) // no progress: the stall boundary
 				sample := s.writePressureSample(ctx, time.Time{})
+				if c.raw {
+					sample = func() (float64, error) { return s.admission.walUsed(), nil }
+				}
 				sampled := false
 				err := h.check(s.admission.belowHard(func() (float64, error) {
 					sampled = true
