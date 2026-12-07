@@ -11,9 +11,9 @@ import (
 )
 
 // The snapshot list reports, for each snapshot, the request id that
-// published it (HEAD's Meta.Operation.ID) and its expiry: a replay of that
-// request id with a relative --expires reads them to resend with the
-// original expiry. A snapshot named without an operation lists no id. Both
+// published it (HEAD's Meta.Operation.ID) and its expiry, so an operator who
+// lost the first run's printed expiry can read the original value to replay
+// with --expires-at-ns. A snapshot named without an operation lists no id. Both
 // are additive, read-only JSON fields of the list entry.
 func TestSnapshotListReportsThePublishingRequestAndItsExpiry(t *testing.T) {
 	ctx := context.Background()

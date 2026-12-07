@@ -570,7 +570,8 @@ report counts references across all distinct roots named by HEAD, not the
 distinct chunks of one snapshot.
 
 From v1.1.3 each `GET /chunk/snapshots` entry also carries `operationID`, the request id of the operation
-that published the snapshot (omitted for a snapshot named without one), next to its `expiresAtNs`. A
-`sw-block ops chunk snapshot` run with a relative `--expires` that the holder refuses as a changed request
-(`operation_conflict`) reads the original request's expiry there and resends once with it; when the entry
-or its `operationID` is missing, it answers `outcome_unknown` with the recovery line instead.
+that published the snapshot (omitted for a snapshot named without one), next to its `expiresAtNs`. It is
+read-only: a replay of a `sw-block ops chunk snapshot` that used a relative `--expires` passes the original
+absolute expiry as `--expires-at-ns` (the value the first run printed, or this entry's `expiresAtNs` when its
+`operationID` is the request id). A replay that repeats the relative `--expires` is refused as a changed
+request (`operation_conflict`, exit 1); the CLI neither reads this list nor resends.

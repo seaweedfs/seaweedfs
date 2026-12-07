@@ -1073,9 +1073,10 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
   request id and unchanged original parameters until it answers (for snapshot expiry, see below). The answer settles what happened. This can take several minutes. Exception: repeat an interrupted `snapshot-delete` only under the conditions in the `no_progress` row, and always
   with `--gen G` from the first run's `snapshot-delete NAME@G` line. Otherwise do not repeat it by hand.
 - **Snapshots with `--expires`:** the first run prints the absolute expiry it fixed, with the request id
-  (`request id R expires at N`). Re-running that relative duration computes a new absolute `expiresAtNs`, so the holder
+  (`request id R: this attempt's absolute expiry is N`). Re-running that relative duration computes a new absolute
+  `expiresAtNs` (its own printed value is that attempt's, not the original's), so the holder
   refuses the same request id as a changed request (`operation_conflict`, exit 1), and the command names the replay to
-  run. For a replay, replace `--expires` with `--expires-at-ns N`, using the printed value and all the other original
+  run. For a replay, replace `--expires` with `--expires-at-ns N`, using the first run's printed value and all the other original
   parameters. If it was not recorded, read the holder's snapshot list
   (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`): the entry whose `operationID` is the request id
   carries that request's `expiresAtNs`. Or use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER

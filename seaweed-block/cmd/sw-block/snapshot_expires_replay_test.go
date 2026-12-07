@@ -48,7 +48,7 @@ func (h *expiresHolder) serve(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `{"operation_id":%q,"state":"succeeded","result":{"name":"daily","expiresAtNs":%d}}`, req.RequestID, req.ExpiresAtNs)
 }
 
-var printedExpiry = regexp.MustCompile(`request id req-1 expires at ([0-9]+) \(to retry, pass --request-id req-1 --expires-at-ns ([0-9]+)\)`)
+var printedExpiry = regexp.MustCompile(`request id req-1: this attempt's absolute expiry is ([0-9]+) \(if this attempt's outcome is unknown, retry it with --request-id req-1 --expires-at-ns ([0-9]+)\)`)
 
 // firstRelativeRun sends req-1 with --expires 1h and returns the absolute
 // expiry it printed.
@@ -86,16 +86,22 @@ func TestSnapshotRelativeReplayAnswersTheConflictNamingThePrintedValue(t *testin
 	h := &expiresHolder{recorded: map[string]int64{}}
 	server := httptest.NewServer(http.HandlerFunc(h.serve))
 	defer server.Close()
-	firstRelativeRun(t, server.URL)
+	first := firstRelativeRun(t, server.URL)
 	time.Sleep(20 * time.Millisecond) // the next run's now differs
 	exit, out, diag := runChunk("snapshot", "--volume", "v1", "--status-addr", server.URL, "--name", "daily", "--request-id", "req-1", "--expires", "1h")
 	if exit != 1 || !strings.Contains(out, `"code":"operation_conflict"`) {
 		t.Fatalf("relative replay: exit %d out %s stderr %s; want operation_conflict, exit 1", exit, out, diag)
 	}
+	// This run's own value is labelled as this attempt's and never offered
+	// as the original: the conflict line says so.
+	m := printedExpiry.FindStringSubmatch(diag)
+	if m == nil || m[1] == first || !strings.Contains(diag, "the absolute expiry this run printed is this attempt's, not the original's") {
+		t.Fatalf("stderr %s; want this run's value labelled as this attempt's (not %s) and disowned as the original", diag, first)
+	}
 	if len(h.sent) != 2 || h.others != 0 {
 		t.Fatalf("sends %v, other requests %d; want one refused send and nothing else", h.sent, h.others)
 	}
-	if !strings.Contains(diag, "replay with --request-id req-1 --expires-at-ns N, where N is the absolute expiry the first run printed ('request id req-1 expires at N')") {
+	if !strings.Contains(diag, "replay with --request-id req-1 --expires-at-ns N, where N is the absolute expiry the first run printed ('request id req-1: this attempt's absolute expiry is N')") {
 		t.Fatalf("stderr %s; want the replay line naming --expires-at-ns and the printed value", diag)
 	}
 	if !strings.Contains(diag, "if that print is lost, N is the expiresAtNs of the entry whose operationID is req-1 in the holder's snapshot list (GET "+server.URL+"/chunk/snapshots?prefix=daily&volume=v1)") {

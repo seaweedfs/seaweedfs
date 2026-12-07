@@ -336,7 +336,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	}
 	if expires > 0 {
 		// Fixed once here; a replay passes it with --expires-at-ns.
-		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request id %s expires at %d (to retry, pass --request-id %s --expires-at-ns %d)\n", requestID, expiresAtNs, requestID, expiresAtNs)
+		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request id %s: this attempt's absolute expiry is %d (if this attempt's outcome is unknown, retry it with --request-id %s --expires-at-ns %d)\n", requestID, expiresAtNs, requestID, expiresAtNs)
 	}
 	body := map[string]any{"volumeID": volumeID, "name": name,
 		"requestID": requestID, "labels": map[string]string(labels), "consistency": consistency, "expiresAtNs": expiresAtNs}
