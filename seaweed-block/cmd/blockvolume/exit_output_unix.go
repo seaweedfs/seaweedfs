@@ -17,8 +17,9 @@ func (w diagnosticFile) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer unix.Close(fd)
-	return unix.Write(fd, p)
+	file := os.NewFile(uintptr(fd), "holder-exit-diagnostic")
+	defer file.Close()
+	return file.Write(p)
 }
 func diagnosticOutput(w io.Writer) io.Writer {
 	if file, ok := w.(*os.File); ok && file == os.Stderr {
