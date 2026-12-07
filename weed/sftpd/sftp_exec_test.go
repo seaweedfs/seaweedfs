@@ -420,3 +420,26 @@ func TestSetstatShrinkCutsContent(t *testing.T) {
 		t.Errorf("chunks %v md5 %x mtime %d, want the chunk cut, the md5 dropped and a new mtime", spans(got.Chunks), got.Attributes.Md5, got.Attributes.Mtime)
 	}
 }
+
+// A setstat writes the entry back whole: one that lands over a write stored
+// since its read must not drop that write's chunks, but apply to it.
+func TestSetstatKeepsAConcurrentWrite(t *testing.T) {
+	chunk := func(key uint64, offset int64, size uint64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: key, Cookie: 1}, Offset: offset, Size: size}
+	}
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f", Chunks: []*filer_pb.FileChunk{chunk(1, 0, 4)}, Attributes: &filer_pb.FuseAttributes{FileSize: 4}},
+	})
+	fake.beforeUpdate = func() {
+		fake.beforeUpdate = nil
+		fake.entries["/buckets/b/f"] = &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{chunk(1, 0, 4), chunk(2, 4, 4)}, Attributes: &filer_pb.FuseAttributes{FileSize: 8}}
+	}
+	if err := fs.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 6}); err != nil {
+		t.Fatalf("setstat: %v", err)
+	}
+	got := fake.lastUpdate.Entry
+	if len(got.Chunks) != 2 || got.Chunks[1].GetFid().GetFileKey() != 2 || got.Chunks[1].Size != 2 || got.Attributes.FileSize != 6 {
+		t.Fatalf("stored chunks %v size %d, want the concurrent write's chunk cut to 2 bytes and size 6", got.Chunks, got.Attributes.FileSize)
+	}
+}

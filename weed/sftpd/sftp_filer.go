@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -577,38 +578,48 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	if flags.Size && attrs.Size > math.MaxInt64 {
 		return fmt.Errorf("size %d is out of range", attrs.Size)
 	}
-	entry, err := fs.getEntry(absPath)
-	if err != nil {
-		return err
-	}
-	if err := fs.checkEntryProtected(absPath, entry); err != nil {
-		return err
-	}
-	// a size change of a file, as every reader but SFTP sees it, or a cut of
-	// content those readers serve even when the recorded size stays
-	var resized bool
-	if flags.Size && !entry.IsDirectory {
-		resized = uint64(attrs.Size) != filer.FileSize(entry)
-		cut, err := fs.truncateContent(absPath, entry, int64(attrs.Size))
+	dir, _ := util.FullPath(absPath).DirAndName()
+	// The entry is written back whole, chunks included: written over a
+	// write that landed since the read, it would drop that write's chunks.
+	for attempt := 1; ; attempt++ {
+		entry, err := fs.getEntry(absPath)
 		if err != nil {
 			return err
 		}
-		resized = resized || cut
-	}
-	dir, _ := util.FullPath(absPath).DirAndName()
-	applyFileStat(entry, flags, attrs)
-	if resized {
-		// as truncate(2) and the mount's setattr do, so caches keyed on the
-		// mtime drop the old content; times the client sends win
-		entry.Attributes.Md5 = nil
-		now := time.Now()
-		entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
-		if !flags.Acmodtime {
-			entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+		if err := fs.checkEntryProtected(absPath, entry); err != nil {
+			return err
+		}
+		read := proto.Clone(entry).(*filer_pb.Entry)
+		// a size change of a file, as every reader but SFTP sees it, or a cut of
+		// content those readers serve even when the recorded size stays
+		var resized bool
+		if flags.Size && !entry.IsDirectory {
+			resized = uint64(attrs.Size) != filer.FileSize(entry)
+			cut, err := fs.truncateContent(absPath, entry, int64(attrs.Size))
+			if err != nil {
+				return err
+			}
+			resized = resized || cut
+		}
+		applyFileStat(entry, flags, attrs)
+		if resized {
+			// as truncate(2) and the mount's setattr do, so caches keyed on the
+			// mtime drop the old content; times the client sends win
+			entry.Attributes.Md5 = nil
+			now := time.Now()
+			entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+			if !flags.Acmodtime {
+				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+			}
+		}
+		err = fs.updateEntry(dir, entry, read)
+		if !errors.Is(err, errEntryChanged) || attempt == setFileStatAttempts {
+			return err
 		}
 	}
-	return fs.updateEntry(dir, entry, nil)
 }
+
+const setFileStatAttempts = 3
 
 // truncateContent cuts entry's inline content and chunks to size, as the
 // mount's setattr does. Lowering only the recorded size would leave the cut
