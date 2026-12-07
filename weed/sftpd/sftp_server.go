@@ -125,7 +125,7 @@ func (fs *SftpServer) EnsureHomeDirectory() error {
 			dir, _ := util.FullPath(fs.user.HomeDir).DirAndName()
 			entry.Attributes.Uid = fs.user.Uid
 			entry.Attributes.Gid = fs.user.Gid
-			return fs.updateEntry(dir, entry)
+			return fs.updateEntry(dir, entry, nil)
 		}
 		return nil
 	}

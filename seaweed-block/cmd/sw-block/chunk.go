@@ -193,7 +193,16 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 	}
 	defer resp.Body.Close()
 	responseFailure := func(cause error) int {
-		if resp.StatusCode >= http.StatusBadRequest {
+		// A 409 body can describe work after admission; status alone cannot
+		// settle the original operation or authorize a new request identity.
+		if resp.StatusCode == http.StatusConflict {
+			if id, ok := body["requestID"].(string); ok && id != "" {
+				cause = fmt.Errorf("HTTP 409 body is unusable; recover original request %s: %w", id, cause)
+			} else {
+				cause = fmt.Errorf("HTTP 409 body is unusable: %w", cause)
+			}
+		}
+		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode != http.StatusConflict {
 			cause = answer.HTTPStatusFailure(resp.StatusCode, cause)
 		} else {
 			cause = answer.Rekind(answer.Record(answer.PossiblyAdmitted, cause), answer.Connection)

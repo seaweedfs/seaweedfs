@@ -233,9 +233,55 @@ and deadline causes with zero census calls.
 
 ## Local certificate dates during rotation
 
+CA bundle loading follows `x509.CertPool.AppendCertsFromPEM`: skip blocks
+that are not header-free, parseable certificates and retain usable roots.
+An unusable alternative does not reject the entire bundle. If no certificate
+loads, credential construction refuses locally with exit 78.
+
 CA bundles may retain unused expired or not-yet-valid certificates when the
 bundle also contains a certificate valid at the current time. Local key-pair
 loading checks the identity leaf's dates; unused supplied chain alternatives
 do not block it. TLS still validates the chain it selects. A CA bundle with
 no currently valid certificate, or an expired local identity leaf, is a local
 configuration refusal (exit 78).
+
+## Unusable chunk conflict answers
+
+At the snapshot-admission and non-plain-detach `chunkPostUntil` boundary,
+an initial HTTP 409 does not establish non-admission. Its typed
+body can describe an existing operation, work already performed, or a refusal.
+If the body cannot be read or validated, the boundary records
+`PossiblyAdmitted` with the existing connection-failure policy:
+`outcome_unknown`, exit 3. A snapshot is recovered with its original request
+ID and unchanged parameters, including its original absolute expiry, or an
+already obtained handle. Non-plain detach supplies no ID or handle: keep the
+writer stopped and inspect the holder's HEAD/logs for a confirmed seal or
+abort; insufficient evidence requires investigation. The separate cut and
+plain-detach observer does not use this classification path. A supplied request ID is
+retained in the diagnostic and in any bounded same-request retry.
+Complete typed answers retain their code and retry flag.
+
+`TestChunkConflictStatusRowsHaveOutcomeClasses` inventories the direct and
+delegated 409 returns in `chunkErrorCode`. Each direct code expression needs
+an explicit outcome class; dynamic stored and catalog answers require their
+typed body. The negative control rejects an unclassified new 409 code. These
+classes never authorize a non-admission inference from status alone.
+
+## Unlisted HTTP response statuses
+
+A failed HTTP response whose status has no registry row does not prove the
+origin refused the operation. The shared HTTP boundary retains the received
+status and cause and selects the existing possibly-admitted unknown policy.
+Snapshot/non-plain-detach POST and failover answers are `outcome_unknown`,
+retryable, exit 3. Recovery depends on the operation:
+
+- Snapshot: recover the original request with its replay key and unchanged
+  parameters, or poll an already obtained handle.
+- Non-plain detach has no replay key or handle: keep the writer stopped and
+  inspect the original holder's HEAD/logs for a confirmed seal or abort.
+  Preserve diagnostics and investigate if the outcome remains unproven.
+- Failover: read the current authority line before another move.
+
+Documented contract-specific legacy exits remain in the single exit projection.
+Listed statuses retain their existing policies, including 401/403 auth
+refusals and 501 unsupported. A typed domain reply remains authoritative.
