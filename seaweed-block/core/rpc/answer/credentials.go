@@ -4,28 +4,38 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"log"
 	"time"
 )
 
 // CertificatePool validates locally supplied authentication material before
 // any dial. The same provenance is used by RPC and HTTP client constructors.
-func CertificatePool(raw []byte, now time.Time) (*x509.CertPool, error) {
+// path names the bundle in the one log line written per skipped block.
+func CertificatePool(path string, raw []byte, now time.Time) (*x509.CertPool, error) {
 	count := 0
 	current := 0
 	var dateErr error
+	index := 0
 	for rest := raw; len(rest) > 0; {
 		block, remaining := pem.Decode(rest)
 		if block == nil {
 			break
 		}
 		rest = remaining
-		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+		index++
+		if block.Type != "CERTIFICATE" {
+			skippedBlock(path, index, "not_certificate")
+			continue
+		}
+		if len(block.Headers) != 0 {
+			skippedBlock(path, index, "pem_headers")
 			continue
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
 			// Match AppendCertsFromPEM: an unusable alternative does not
 			// invalidate the certificates that the pool can actually load.
+			skippedBlock(path, index, "x509_parse_error")
 			continue
 		}
 		if err := ValidateCertificate(cert, now); err != nil {
@@ -49,6 +59,13 @@ func CertificatePool(raw []byte, now time.Time) (*x509.CertPool, error) {
 		return nil, dateErr
 	}
 	return pool, nil
+}
+
+// skippedBlock logs one block of a CA bundle that the pool does not load.
+// The reason is a fixed class, never text from the block: an x509 error can
+// quote certificate content (a SAN URI with its userinfo and query).
+func skippedBlock(path string, index int, class string) {
+	log.Printf("CA bundle %q: skipped block %d: reason=%s", path, index, class)
 }
 
 func ValidateCertificate(cert *x509.Certificate, now time.Time) error {

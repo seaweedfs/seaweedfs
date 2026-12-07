@@ -523,3 +523,39 @@ func TestCutCLISupportedAdmissionRefusalStillFails(t *testing.T) {
 		t.Fatalf("code=%d calls=%d out=%s", code, calls, out)
 	}
 }
+
+func TestCutCLIFullStoreAnswerKeepsItsFailureClass(t *testing.T) {
+	for _, admitted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("admitted=%v", admitted), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				posts, polls := 0, 0
+				installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						posts++
+						if admitted {
+							return cutPollReply(202, `{"apiVersion":1,"code":"in_progress","cutID":"full-cut","sequence":1}`), nil
+						}
+					} else {
+						polls++
+						if r.URL.Query().Get("cutID") != "full-cut" {
+							t.Errorf("changed cut identity: %s", r.URL.String())
+						}
+					}
+					id := ""
+					if admitted {
+						id = "full-cut"
+					}
+					return cutPollReply(503, fmt.Sprintf(`{"apiVersion":1,"code":"remote_full","cutID":%q,"message":"add capacity","retryable":true}`, id)), nil
+				})
+				code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+				wantPolls := 0
+				if admitted {
+					wantPolls = 1
+				}
+				if code != 1 || !strings.Contains(out, `"code":"remote_full"`) || !strings.Contains(out, `"retryable":true`) || posts != 1 || polls != wantPolls {
+					t.Fatalf("full store not terminal: exit=%d posts=%d polls=%d body=%s", code, posts, polls, out)
+				}
+			})
+		})
+	}
+}

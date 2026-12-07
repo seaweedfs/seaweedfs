@@ -568,6 +568,7 @@ Sizes and start time:
 - **`--recover-timeout`** (default 30 s) is a no-progress window, not a total deadline. Each completed recovery step
   renews it, and it pauses while the volume waits for blockmaster. A full window without progress reports
   `recovery_stalled` (section 10).
+- **Startup probe timeout.** Exit 75 with `startup_probe_timeout` means the filer did not complete the startup HEAD probe in time; check the filer is reachable and has free capacity (assign errors); the unit relaunches. In our tests on weed 4.52 and 4.56, after about 17 minutes of create load on a full store (two 1 MB volumes, about 100 creates/s), the filer metadata stalled, so deletes through the filer timed out too. The timing depends on the load. Recover by adding capacity (a volume server or a larger `-max`), not by deleting. A timeout is not a `remote_full` answer.
 - **One live process per volume per host.** A host lock keeps a second process for the same volume out. The
   assignment and the lease keep two hosts apart.
 
@@ -1117,7 +1118,8 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
 | `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
 | `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
-| `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
+| `remote_full` | cuts, snapshots | The chunk store has no space, including when the cut also exhausts its progress window. | Add capacity, then retry. |
+| `cut_stalled` | cuts | The progress window expired without a full-store cause. A full store is reported as `remote_full` instead. | Check store reachability and progress; for a full store, follow `remote_full` above. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
 | `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, every run prints its own line `chunkstore: metadata change guard:`, and the first run also prints `snapshot-delete NAME@G request id ...`. Repeat it with the same request id and `--gen G` only if all of these hold: the volume's holder reports `metadata_guard` `filer_chunk_condition` in its `/status/chunk`, and so did every holder process of this volume since the first run; no run of this delete came from a v1.1.1 `sw-block`; every run so far printed `filer_chunk_condition` (SeaweedFS 4.41 or later). Otherwise, or as soon as a run prints `page_reread_only` or no such line, do not repeat it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md)). Without `--gen` a repeat whose original receipt has retired resolves NAME again and can delete a newer snapshot of the same name. |
@@ -1447,6 +1449,12 @@ export SW_BLOCK_TLS_CA=/etc/sw-block/tls/ca.crt
 ```
 
 An ordinary user's exported variables are not automatically passed through `sudo`.
+
+Each time a CA file is loaded, every PEM block it skips logs one line: `CA bundle "PATH": skipped block N:
+reason=CLASS`, with N counted from 1 and CLASS `x509_parse_error` (the block does not parse as a certificate),
+`not_certificate` (another PEM type) or `pem_headers` (a certificate block with PEM headers). The line carries no
+content from the block. Fix or remove block N before relying on that root, for example during CA rotation. The other
+loadable roots stay in use; a bundle with no loadable certificate is refused as local credentials (exit 78).
 
 On A, section 2's spec must list **both** nodes, with data/control addresses from the table above. Keep v1's
 4 GiB geometry and initial placement `s1/r1`. In `/etc/sw-block/blockmaster.env`, keep section 2's topology,
