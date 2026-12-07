@@ -1,13 +1,17 @@
 package master
 
 import (
+	"fmt"
 	"log"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 )
 
@@ -97,21 +101,182 @@ func TestAFencedReplaceSurvivesNewerFactsItDoesNotDependOn(t *testing.T) {
 	}
 }
 
+// A member the fencing round counted that is not the target carries no
+// promotion evidence: only its FenceCounted marker says the decision
+// depends on its process. RF3 sync_quorum counts both survivors at floor
+// 2; r2 holds the highest end (10) and is the target, r3 (end 5) is
+// counted only. A new process of r3 alone drops the decision. Control
+// (the marker's mutant): the same snapshot with r3's marker cleared is
+// decided, so the drop comes from the marker.
+func TestANewProcessOfACountedOnlyMemberDropsTheFencedReplace(t *testing.T) {
+	t1 := time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(500 * time.Millisecond)
+	plain := PromotionProbeResult{AckProfile: "sync_quorum", SyncAckKnown: true, Candidates: []PromotionCandidateEvidence{
+		{ReplicaID: "r2", Ready: true, DurableLSN: 10},
+		{ReplicaID: "r3", Ready: true, DurableLSN: 5},
+	}}
+	fenced := fencedAs(
+		PromotionCandidateEvidence{ReplicaID: "r2", Ready: true, DurableLSN: 10, Floor: 2, TableValid: true},
+		PromotionCandidateEvidence{ReplicaID: "r3", Ready: true, DurableLSN: 5, Floor: 2, TableValid: true})
+	for _, c := range []struct {
+		name        string
+		clearMarker bool
+		want        string
+	}{
+		{"a new process of r3: dropped", false, `decision=replace\(fenced_at=2\) controller: no ask: superseded slot facts`},
+		{"control, r3's marker cleared: decided", true, `decision=replace\(fenced_at=2\) controller: enqueued Reassign r2 \(failover\)`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctrl, pub, stop := lossCluster(t, authority.TopologyControllerConfig{})
+			stop()
+			h, buf := lossMaster(t, &fenceProbe{plain: plain, fenced: fenced})
+			h.ctrl = ctrl
+			line, _ := pub.VolumeAuthorityLine("vol-rf3")
+			gated := lossTicks(h)
+			gated.Volumes[0].Authority = line
+			stampFacts(&gated, t1)
+			r2, r3 := gated.Volumes[0].Slots[1], &gated.Volumes[0].Slots[2]
+			if r2.ReplicaID != "r2" || !r2.FenceCounted || r2.PromotionEvidence.Kind == 0 {
+				t.Fatalf("fixture: r2 %+v; want the counted target with promotion evidence", r2)
+			}
+			if r3.ReplicaID != "r3" || !r3.FenceCounted || r3.PromotionEvidence != (adapter.PrimaryEvidence{}) {
+				t.Fatalf("fixture: r3 %+v; want counted, without promotion evidence", *r3)
+			}
+			if c.clearMarker {
+				r3.FenceCounted = false
+			}
+			bg := silentPrimary()
+			bg.Volumes[0].Authority = line
+			stampFacts(&bg, t1)
+			bg.Volumes[0].Slots[2].ObservedAt, bg.Volumes[0].Slots[2].Incarnation = t2, "r3-b"
+			if err := ctrl.SubmitClusterSnapshot(bg); err != nil {
+				t.Fatal(err)
+			}
+			outcomes, err := ctrl.SubmitObservedStateOutcomes(gated, authority.SupportabilityReport{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.reportReplaces("", nil, outcomes)
+			if !regexp.MustCompile(c.want).MatchString(buf.String()) {
+				t.Fatalf("no line matching %q:\n%s", c.want, buf.String())
+			}
+		})
+	}
+}
+
+// cleanupTB is the part of testing.TB that startHeld needs.
+type cleanupTB interface{ Cleanup(func()) }
+
+// heldExit stops the test binary when a held call outlives its join bound
+// (a variable so the harness test can observe it).
+var heldExit = func(msg string) {
+	fmt.Fprintln(os.Stderr, msg)
+	os.Exit(1)
+}
+
+// startHeld runs call on its own goroutine. Before the call starts it
+// registers a cleanup that releases the hold (once) and joins the call
+// within limit; registered after the fixture's own cleanups, it runs before
+// them, so the call never outlives the fixture. A call that does not end
+// within limit after the release stops the test binary. The returned
+// channel carries the call's error.
+func startHeld(tb cleanupTB, release func(), call func() error, limit time.Duration) (<-chan error, func()) {
+	var once sync.Once
+	rel := func() { once.Do(release) }
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	tb.Cleanup(func() {
+		rel()
+		select {
+		case <-finished:
+		case <-time.After(limit):
+			heldExit(fmt.Sprintf("held call did not end within %v of its release", limit))
+		}
+	})
+	go func() {
+		done <- call()
+		close(finished)
+	}()
+	return done, rel
+}
+
+// within receives from ch within limit, or fails the test.
+func within[T any](t *testing.T, ch <-chan T, limit time.Duration, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(limit):
+		t.Fatalf("%s: nothing within %v", what, limit)
+		panic("unreachable")
+	}
+}
+
+type fakeCleanups struct {
+	mu  sync.Mutex
+	fns []func()
+}
+
+func (f *fakeCleanups) Cleanup(fn func()) { f.mu.Lock(); f.fns = append(f.fns, fn); f.mu.Unlock() }
+
+// run runs the cleanups last-registered first, as testing does.
+func (f *fakeCleanups) run() {
+	for i := len(f.fns) - 1; i >= 0; i-- {
+		f.fns[i]()
+	}
+}
+
+// The held-call harness: a test that fails before releasing still releases
+// and joins the call before the fixture's cleanup, and a call that never
+// ends stops the binary before the fixture is cleaned up.
+func TestAHeldCallIsReleasedAndJoinedBeforeTheFixtureCleanup(t *testing.T) {
+	t.Run("an early failure: released, joined, then the fixture", func(t *testing.T) {
+		var order []string
+		var mu sync.Mutex
+		note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+		f := &fakeCleanups{}
+		f.Cleanup(func() { note("fixture") })
+		hold := make(chan struct{})
+		startHeld(f, func() { note("release"); close(hold) }, func() error { <-hold; note("call ended"); return nil }, time.Second)
+		f.run() // the test failed before it released
+		if got := strings.Join(order, ","); got != "release,call ended,fixture" {
+			t.Fatalf("cleanup order %q", got)
+		}
+	})
+	t.Run("a call that never ends: the binary stops before the fixture", func(t *testing.T) {
+		var order []string
+		saved := heldExit
+		t.Cleanup(func() { heldExit = saved })
+		heldExit = func(string) { order = append(order, "exit") }
+		f := &fakeCleanups{}
+		f.Cleanup(func() { order = append(order, "fixture") })
+		stuck := make(chan struct{})
+		defer close(stuck) // ends the call after the test
+		startHeld(f, func() {}, func() error { <-stuck; return nil }, 20*time.Millisecond)
+		f.run()
+		if got := strings.Join(order, ","); got != "exit,fixture" {
+			t.Fatalf("order %q; want the binary stopped before the fixture cleanup", got)
+		}
+	})
+}
+
 // The same through the production tick: a survivor heartbeat that the
 // background observation host submits while the gate's probe is in flight
 // does not keep the volume on a primary the gate replaced.
 func TestAProductTickReplaceSurvivesASurvivorHeartbeatDuringTheProbe(t *testing.T) {
 	buf := &lockedBuffer{}
 	h := newBootGraceMaster(t, Config{Logger: log.New(buf, "", 0)})
-	defer closeTestMaster(t, h)
+	t.Cleanup(func() { closeTestMaster(t, h) }) // after the held tick is joined
 	p := probeOf(t, h)
 	ineligible := restarting
 	ineligible.eligible = false
 	ingestRF3Incarnations(t, h, ineligible, readySlot("r2-a"), readySlot("r3-a"))
 	p.holdNext()
-	done := make(chan error, 1)
-	go func() { _, err := h.RunLifecycleProductTick(); done <- err }()
-	<-p.entered // the tick's snapshot is taken
+	p.mu.Lock()
+	entered, hold := p.entered, p.release
+	p.mu.Unlock()
+	done, release := startHeld(t, func() { close(hold) }, func() error { _, err := h.RunLifecycleProductTick(); return err }, 10*time.Second)
+	within(t, entered, 5*time.Second, "the tick's probe") // the tick's snapshot is taken
 	time.Sleep(2 * time.Millisecond)
 	ingestRF3Incarnations(t, h, silent, readySlot("r2-a"), readySlot("r3-a"))
 	topo, ok := acceptedTopologyFromPlacementIntents(h.Lifecycle().Placements.ListPlacements())
@@ -122,8 +287,8 @@ func TestAProductTickReplaceSurvivesASurvivorHeartbeatDuringTheProbe(t *testing.
 	if err := h.ctrl.SubmitObservedState(bg.Snapshot, bg.Report); err != nil {
 		t.Fatal(err)
 	}
-	close(p.release)
-	if err := <-done; err != nil {
+	release()
+	if err := within(t, done, 10*time.Second, "the product tick"); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
 	waitLogLine(t, buf, `promotion gate volume=vol-rf3 decision=replace\(fenced_at=2\) controller: `, 5*time.Second)
