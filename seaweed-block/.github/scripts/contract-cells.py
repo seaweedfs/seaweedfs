@@ -1,38 +1,44 @@
-"""The filer contract's disposition per cell, read from the go test -v log of
-the real-filer integration run and checked against the declared cell set
-(the contractCells table of core/frontend/chunkstore/contract_suite_test.go).
+"""The filer contract's disposition per cell, settled from the go test -json
+events of the real-filer integration run and checked against the declared
+cell set (the contractCells table of
+core/frontend/chunkstore/contract_suite_test.go).
 
-Each declared cell is
-  PASS        its terminal line says PASS
-  FAIL        its terminal line says FAIL
-  UNKNOWN     it skipped: the cell could not show its row (such as E9 on a
-              release whose master retries an unplaceable assign until the
-              deadline)
-  INCOMPLETE  it started (=== RUN) and no terminal line was read
-  MISSING     no trace of it in the log
-and a terminal line for a name the table does not declare is UNDECLARED.
-Only a cell's own terminal line counts (an inner subtest is not a cell), by
-its full name, so interleaved records settle correctly.
+A cell is the event Test "TestIntegration_FilerContract_Weed/<name>" of the
+chunkstore package; only its Action settles it, never Output text, so a
+t.Log line that prints a result is no result. Each declared cell is
+  PASS        its terminal event is pass
+  FAIL        its terminal event is fail
+  UNKNOWN     its terminal event is skip: the cell could not show its row
+              (such as E9 on a release whose master retries an unplaceable
+              assign until the deadline)
+  INCOMPLETE  it has a run event and no terminal event
+  MISSING     it has no event
+and a terminal event for a name the table does not declare is UNDECLARED.
+An inner subtest is not a cell.
 
-The suite's own PASS and go's exit status never stand for every cell
+The event file is the job's (record-go-test.sh appends every run to it):
+--since-byte names where this run's events begin. Lines that are not
+events are skipped.
+
+The suite's own pass and go's exit status never stand for every cell
 passing: "every contract cell PASS" is printed only when every declared
 cell is PASS. The table goes to the job summary. A skip does not fail the
 step; lost evidence does (INCOMPLETE, MISSING or UNDECLARED, or a suite run
-with no cell line), and so does a table that declares no cell.
+with no cell event), and so does a table that declares no cell.
 
-  contract-cells.py --cells contract_suite_test.go INTEGRATION.log
+  contract-cells.py --cells contract_suite_test.go [--since-byte N] go-test.json
 """
 import argparse
+import json
 import os
 import re
 import sys
 
 SUITE = 'TestIntegration_FilerContract_Weed'
-CELL = re.compile(r'^\s*--- (PASS|FAIL|SKIP): ' + SUITE + r'/([^/\s]+) \(')
-SUITE_LINE = re.compile(r'^--- (PASS|FAIL|SKIP): ' + SUITE + r' \(')
-RUN = re.compile(r'^=== (RUN|CONT|PAUSE)\s+' + SUITE + r'/([^/\s]+)\s*$')
+PACKAGE = 'github.com/seaweedfs/seaweed-block/core/frontend/chunkstore'
 TABLE_START = re.compile(r'^var contractCells = \[\]contractCell\{')
 TABLE_ROW = re.compile(r'^\s*\{"([A-Za-z0-9_]+)",')
+TERMINAL = {'pass': 'PASS', 'fail': 'FAIL', 'skip': 'UNKNOWN'}
 LOST = ('INCOMPLETE', 'MISSING', 'UNDECLARED')
 
 
@@ -52,42 +58,59 @@ def declared(path):
     return names
 
 
+def read_events(path, since, package):
+    """This run's events of the suite in the package."""
+    with open(path, 'rb') as f:
+        f.seek(since)
+        text = f.read().decode('utf-8', errors='replace')
+    out = []
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get('Package') != package:
+            continue
+        t = e.get('Test')
+        if isinstance(t, str) and (t == SUITE or t.startswith(SUITE + '/')):
+            out.append(e)
+    return out
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--cells', required=True, help='the Go file holding the contractCells table')
-    ap.add_argument('log')
+    ap.add_argument('--since-byte', type=int, default=0, help='where this run begins in the event file')
+    ap.add_argument('--package', default=PACKAGE)
+    ap.add_argument('events', help='the go test -json event file')
     a = ap.parse_args(argv)
     names = declared(a.cells)
     if not names:
         print('filer contract: no declared contract cell in %s: the cells cannot be qualified' % a.cells)
         return 1
-    with open(a.log, encoding='utf-8', errors='replace') as f:
-        lines = f.read().splitlines()
-    terminal, started, reasons, suite, current = {}, set(), {}, None, None
-    for line in lines:
-        m = RUN.match(line)
-        if m:
-            started.add(m.group(2))
-            current = m.group(2)
+    terminal, started, reasons, suite = {}, set(), {}, None
+    for e in read_events(a.events, a.since_byte, a.package):
+        t, act = e['Test'], e.get('Action')
+        if t == SUITE:
+            if act in TERMINAL:
+                suite = act
+            elif suite is None:
+                suite = 'started'
             continue
-        m = CELL.match(line)
-        if m:
-            terminal[m.group(2)] = {'PASS': 'PASS', 'FAIL': 'FAIL', 'SKIP': 'UNKNOWN'}[m.group(1)]
-            current = None
-            continue
-        m = SUITE_LINE.match(line)
-        if m:
-            suite = m.group(1)
-            current = None
-            continue
-        if current and line.startswith('    ') and current not in reasons and '.go:' in line:
-            reasons[current] = line.strip()
+        name = t[len(SUITE) + 1:]
+        if '/' in name:
+            continue                      # an inner subtest is not a cell
+        if act == 'run':
+            started.add(name)
+        elif act in TERMINAL:
+            terminal[name] = TERMINAL[act]
+        elif act == 'output' and name not in reasons and '.go:' in (e.get('Output') or ''):
+            reasons[name] = e['Output'].strip()
     if suite is None and not terminal and not started:
-        print('filer contract: the suite did not run in this log (nothing to qualify)')
+        print('filer contract: the suite did not run in these events (nothing to qualify)')
         return 0
     if not terminal:
-        print('filer contract: the suite reported %s but no contract cell line was read: the cells are not qualified'
-              % (suite or 'nothing'))
+        print('filer contract: the suite reported %s but no contract cell ended: the cells are not qualified' % (suite or 'nothing'))
         return 1
     cells = {}
     for n in names:
@@ -116,7 +139,7 @@ def main(argv):
                 f.write('| %s | %s |\n' % (n, cells[n]))
     lost = [n for n in order if cells[n] in LOST]
     if lost:
-        print('filer contract: evidence lost for %s: the log does not settle every declared cell' % ', '.join(lost))
+        print('filer contract: evidence lost for %s: the events do not settle every declared cell' % ', '.join(lost))
         return 1
     return 0
 
