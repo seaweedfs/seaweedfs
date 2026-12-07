@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -35,7 +36,7 @@ func (c *BCatalog) snapshotDeleteLogicalStep(ctx context.Context, v VolumeRef, s
 	}
 	if changed {
 		if h.List != nil {
-			return layout.ErrBusy
+			return listSlotAnswer(layout.ListSlotRefusal(ctx, st, h))
 		}
 		cursor, err := c.stageSnapshotDeleteIntent(ctx, v, st, op, h, target)
 		if err != nil {
@@ -68,6 +69,21 @@ func (c *BCatalog) snapshotDeleteLogicalStep(ctx context.Context, v VolumeRef, s
 	_, err = st.AdvanceSnapshotOperation(ctx, op, "succeeded", raw, "")
 	return err
 }
+
+// listSlotAnswer types an intent that lost its page (OBS T7): a definite
+// answer, not retryable, naming the intent. Any other refusal is returned
+// as it is.
+func listSlotAnswer(err error) error {
+	if !errors.Is(err, layout.ErrIntentPageGone) {
+		return err
+	}
+	return &CatalogError{Code: CodeDeleteIntentStuck, Message: err.Error() + stuckIntentAdvice, Err: layout.ErrIntentPageGone}
+}
+
+// stuckIntentAdvice names the known issue and the only safe course.
+const stuckIntentAdvice = `; this is the known issue "resuming an interrupted snapshot delete can stop the volume's snapshot deletes and cleaning": ` +
+	"the volume's snapshot deletes and cleaning stay blocked until the intent is repaired; its data and other snapshots stay readable. " +
+	"Do not retry, and take no destructive step: do not delete, move or edit the volume's metadata or objects by hand; wait for the repair"
 
 // stageSnapshotDeleteIntent streams candidates in bounded pages. A page's
 // identity uses the immutable operation instance/sequence, not HEAD's CAS base
