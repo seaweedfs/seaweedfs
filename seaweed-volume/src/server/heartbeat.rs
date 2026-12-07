@@ -912,23 +912,26 @@ async fn queue_heartbeat(
     silenced: &mut tokio::sync::watch::Receiver<Option<Duration>>,
     current_master: &str,
 ) -> Option<Result<Option<String>, Box<dyn std::error::Error>>> {
-    let queued = tokio::select! {
-        sent = tx.send(heartbeat) => sent.is_ok(),
+    let room = tokio::select! {
+        room = tx.reserve() => room.ok(),
         Ok(after) = silenced.wait_for(Option::is_some) => {
             let after = (*after).unwrap_or_default();
             return Some(Err(master_silent(current_master, after)));
         }
     };
-    if queued {
-        return None;
-    }
-    // The stream ends once the reader finds the master silent, so the queue
-    // can close with the silence before the select above sees it.
+    // The select can take the room that frees up after the silence is
+    // recorded, and the stream ends once the reader finds the master silent,
+    // so the queue can also close with the silence before the select sees
+    // it: either way the silence is what ends the attempt.
     let silent_for = *silenced.borrow();
-    Some(match silent_for {
-        Some(after) => Err(master_silent(current_master, after)),
-        None => Ok(None),
-    })
+    match (room, silent_for) {
+        (_, Some(after)) => Some(Err(master_silent(current_master, after))),
+        (Some(room), None) => {
+            room.send(heartbeat);
+            None
+        }
+        (None, None) => Some(Ok(None)),
+    }
 }
 
 fn master_silent(master: &str, after: Duration) -> Box<dyn std::error::Error> {
@@ -3168,6 +3171,36 @@ mod tests {
                     other.map(|r| r.map_err(|e| e.to_string()))
                 ),
             }
+        }
+    }
+
+    // Once the silence is recorded, a heartbeat is not queued on the stream
+    // even when the queue has room, whichever of the two the select sees
+    // first.
+    #[tokio::test]
+    async fn test_queue_heartbeat_queues_nothing_once_the_silence_is_recorded() {
+        let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
+        silenced_tx.send(Some(Duration::from_millis(300))).unwrap();
+        for _ in 0..64 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            match queue_heartbeat(
+                &tx,
+                master_pb::Heartbeat::default(),
+                &mut silenced,
+                "master:9333",
+            )
+            .await
+            {
+                Some(Err(e)) => assert!(e.to_string().contains(MASTER_SILENT_MESSAGE), "{}", e),
+                other => panic!(
+                    "want the silence, the heartbeat ended with {:?}",
+                    other.map(|r| r.map_err(|e| e.to_string()))
+                ),
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "a heartbeat was queued after the silence was recorded"
+            );
         }
     }
 
