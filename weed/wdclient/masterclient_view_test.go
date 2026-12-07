@@ -1,6 +1,7 @@
 package wdclient
 
 import (
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -58,13 +59,14 @@ func (m *viewMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer)
 }
 
 // lateJoinMaster leads: it tells a client that connects about one volume
-// server and pulses, and a while later tells of a second server joining,
-// together with a cluster node update.
+// server and pulses, and once release is closed tells of a second server
+// joining, together with a cluster node update.
 type lateJoinMaster struct {
 	master_pb.UnimplementedSeaweedServer
+	release chan struct{}
 }
 
-func (lateJoinMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+func (m *lateJoinMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
@@ -77,7 +79,7 @@ func (lateJoinMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer
 		}
 	}
 	select {
-	case <-time.After(300 * time.Millisecond):
+	case <-m.release:
 	case <-stream.Context().Done():
 		return nil
 	}
@@ -169,23 +171,47 @@ func TestMasterClientVolumeServerViewKeepsAServerJustRemoved(t *testing.T) {
 // moves on only once the message is in the vid map, so a view taken meanwhile
 // is not newer than what it holds.
 func TestMasterClientVolumeServerViewMovesOnOnlyOnceAMessageIsApplied(t *testing.T) {
-	mc := newTestMasterClient(startFakeMasterServer(t, lateJoinMaster{}))
-	ages := make(chan time.Duration, 1)
+	leader := &lateJoinMaster{release: make(chan struct{})}
+	mc := newTestMasterClient(startFakeMasterServer(t, leader))
+	heard := make(chan time.Time, 1)
 	mc.SetOnPeerUpdateFn(func(*master_pb.ClusterNodeUpdate, time.Time) {
 		select {
-		case ages <- time.Since(mc.VolumeServerView().HeardAt):
+		case heard <- mc.VolumeServerView().HeardAt:
 		default:
 		}
 	})
 	keepConnected(t, mc)
+	before := waitForView(t, mc, 5*time.Second).HeardAt
+	close(leader.release)
 
 	select {
-	case age := <-ages:
-		if age < 200*time.Millisecond {
-			t.Fatalf("while the late message was applied, the view was last heard %v before, as of that message", age)
+	case during := <-heard:
+		if !during.Equal(before) {
+			t.Fatalf("while the late message was applied, the view was heard at %v, want %v, as of the message before", during, before)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("test setup: the late message was not applied")
+	}
+}
+
+// A removal noted while a message is applied counts in the view however long
+// applying the message takes: the view is as of when the message arrived.
+func TestMasterClientVolumeServerViewKeepsARemovalFromAMessageSlowToApply(t *testing.T) {
+	mc := newTestMasterClient("localhost:9333")
+	arrived := time.Now().Add(-2 * viewRemovalGrace)
+	mc.view = volumeServerView{
+		master:     "localhost:9333",
+		generation: mc.vidMapClient.currentGeneration(),
+		wholeSince: arrived.Add(-time.Second),
+		heardAt:    arrived.Add(-time.Second),
+		// Noted as the message, which arrived two grace periods ago, began
+		// to be applied.
+		removedAt: map[string]time.Time{"10.0.0.2:8080": arrived},
+	}
+
+	mc.heardWholeView("localhost:9333", arrived)
+	if got := mc.VolumeServerView().Servers; !slices.ContainsFunc(got, pb.ServerAddress("10.0.0.2:8080").Equals) {
+		t.Fatalf("view names %v, want the server whose removal the slow message brought", got)
 	}
 }
 
