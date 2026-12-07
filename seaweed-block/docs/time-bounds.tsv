@@ -6,6 +6,7 @@
 path	func	kind	n	class	model	note
 cmd/blockcsi/main.go	run	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockmaster/main.go	run	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
+cmd/blockvolume/last_exit.go	beginExitDiagnosticsUsing	time.NewTimer	1	control-timer	NONE: observational exit diagnostics, no model transition	one shared diagnostic budget from the exit decision; never delays cleanup or changes the selected code
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	2	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	3	per-call	NONE: no model row maps this file yet	one shutdown or startup step
@@ -26,7 +27,7 @@ cmd/blockvolume/main.go	runVolume	context.WithTimeout	17	per-call	NONE: no model
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	18	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	19	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	waitFaultedDurableRecovery	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
-cmd/blockvolume/process_exit.go	superviseProcess	time.NewTimer	1	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
+cmd/blockvolume/process_exit.go	superviseProcessFor	time.NewTimer	1	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
 cmd/blockvolume/process_exit.go	finishWorkspaceLease	time.After	1	availability-contract	NONE: no model row maps this file yet	lease closeout on exit, bounded
 cmd/blockvolume/ready_latch.go	handleReadyAssignment	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 cmd/blockvolume/snapshot_operation_shutdown.go	stopSnapshotOperationsForShutdown	context.WithTimeout	1	per-call	SnapOps.Stall	one RPC or request

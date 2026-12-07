@@ -140,7 +140,11 @@ func TestHolderLastExitRecordAndFinalLineAgree(t *testing.T) {
 				mode = "arguments"
 			}
 			line, _ := holderLastExitChild(t, mode, root, tc.code, tc.reason, nil)
-			raw, err := os.ReadFile(filepath.Join(root, "last-exit.json"))
+			recordName := "volume-a.last-exit.json"
+			if tc.code == 2 {
+				recordName = "last-exit.json"
+			}
+			raw, err := os.ReadFile(filepath.Join(root, recordName))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -169,6 +173,48 @@ func TestHolderLastExitRecordAndFinalLineAgree(t *testing.T) {
 	}
 }
 
+func TestHolderExitRegistryMatchesPublishedClasses(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/holder-exit-record.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(raw), "\n") {
+		cells := strings.Split(line, "|")
+		if len(cells) != 4 {
+			continue
+		}
+		code, err := strconv.Atoi(strings.TrimSpace(cells[1]))
+		if err != nil {
+			continue
+		}
+		for _, value := range strings.Split(cells[2], ",") {
+			reason := strings.Trim(strings.TrimSpace(value), "`")
+			if registered, ok := holderExitReasons[reason]; !ok || registered != code || seen[reason] {
+				t.Errorf("published reason %q class=%d registered=%d present=%v duplicate=%v", reason, code, registered, ok, seen[reason])
+			}
+			seen[reason] = true
+		}
+	}
+	for reason := range holderExitReasons {
+		if !seen[reason] {
+			t.Errorf("reason %q has no published class", reason)
+		}
+	}
+}
+
+func TestHolderLastExitNamesRemainInsideEachVolumeState(t *testing.T) {
+	root := t.TempDir()
+	for volume, want := range map[string]string{
+		"a": filepath.Join(root, "a.last-exit.json"), "b": filepath.Join(root, "b.last-exit.json"),
+		"": filepath.Join(root, "last-exit.json"), "../escape": "", `..\escape`: "", ".": "", "..": "",
+	} {
+		if got := lastExitPath(flags{durableRoot: root, volumeID: volume}); got != want {
+			t.Errorf("volume=%q path=%q want=%q", volume, got, want)
+		}
+	}
+}
+
 func TestHolderLastExitUnwritableStatePreservesStatus(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "not-a-directory")
 	if err := os.WriteFile(root, []byte("existing file"), 0600); err != nil {
@@ -181,7 +227,7 @@ func TestHolderLastExitUnwritableStatePreservesStatus(t *testing.T) {
 	if !bytes.Contains(line, []byte("last-exit record unavailable:")) {
 		t.Fatalf("missing failed-record diagnostic: %s", line)
 	}
-	if _, err := os.Stat(filepath.Join(root, "last-exit.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(root, "volume-a.last-exit.json")); err == nil {
 		t.Fatal("a refused write created a record")
 	}
 }
@@ -198,7 +244,7 @@ func TestHolderLastExitBlockedStderrPreservesStatus(t *testing.T) {
 	if elapsed < exitDiagnosticBudget/2 || elapsed > exitDiagnosticBudget+2*time.Second {
 		t.Fatalf("blocked final line did not use the fixed budget: %s", elapsed)
 	}
-	if _, err := os.Stat(filepath.Join(root, "last-exit.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "volume-a.last-exit.json")); err != nil {
 		t.Fatalf("blocked logging prevented independent file output: %v", err)
 	}
 }
@@ -234,7 +280,7 @@ func TestHolderLastExitStorageErrorsAndStalledWritePreserveStatus(t *testing.T) 
 			if elapsed > exitDiagnosticBudget+2*time.Second || bytes.Count(line, []byte("last-exit record unavailable:")) != 1 {
 				t.Fatalf("unbounded or missing diagnostic: %s %s", elapsed, line)
 			}
-			if _, err := os.Stat(filepath.Join(root, "last-exit.json")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(root, "volume-a.last-exit.json")); !os.IsNotExist(err) {
 				t.Fatalf("write failure left a record: %v", err)
 			}
 		})
@@ -252,7 +298,7 @@ func TestHolderLastExitStaleOrGarbageDoesNotDecideStartup(t *testing.T) {
 	for _, previous := range []string{"", `{"code":79,"reason":"revoked"}`, "not JSON"} {
 		root := t.TempDir()
 		if previous != "" {
-			if err := os.WriteFile(filepath.Join(root, "last-exit.json"), []byte(previous), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, "volume-a.last-exit.json"), []byte(previous), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -260,7 +306,7 @@ func TestHolderLastExitStaleOrGarbageDoesNotDecideStartup(t *testing.T) {
 		if !bytes.Contains(line, []byte("durable recovered:")) {
 			t.Fatalf("startup did not reach durable recovery: %s", line)
 		}
-		raw, err := os.ReadFile(filepath.Join(root, "last-exit.json"))
+		raw, err := os.ReadFile(filepath.Join(root, "volume-a.last-exit.json"))
 		if err != nil {
 			t.Fatal(err)
 		}

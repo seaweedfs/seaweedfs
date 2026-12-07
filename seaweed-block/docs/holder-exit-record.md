@@ -1,6 +1,6 @@
 # Holder last-exit records
 
-From v1.1.3, a holder attempts to replace `last-exit.json` in its resolved
+From v1.1.3, a holder attempts to replace `<volume>.last-exit.json` in its resolved
 `--durable-root` directory when it decides to exit. With `--layout-id`, that is
 the volume's identity directory beneath the supplied root. The record has
 version 1, `code`, `reason`, `detail`, `facts`, and `decided_at`. Facts include
@@ -15,6 +15,10 @@ read the JSON file directly after the process ends. Compare its process id and
 decision time with the unit invocation being investigated: an older record is
 not an explanation for the current invocation. Missing, stale or malformed
 records mean **no record** for that invocation, not an inferred exit reason.
+
+Several volumes sharing a legacy root have separate files. An argument error before
+a volume is known uses `last-exit.json` if the supplied directory is usable.
+Invalid volume path components produce only the final line.
 
 Records are diagnostics only. Startup never reads them, and they authorize no
 lease, placement, recovery or serving action. Temporary files use mode 0600;

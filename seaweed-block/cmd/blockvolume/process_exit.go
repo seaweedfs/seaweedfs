@@ -182,10 +182,15 @@ func durableOpenFatalExit(err error) (int, string) {
 }
 
 func workspaceRetryOutcome(reason string, h *volume.Host, claimSuperseded bool) workspaceExit {
-	if claimSuperseded || h.IsCurrentReplicaSuperseded() {
-		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded", facts: holderExitFacts{Superseded: true}}
+	facts := holderExitFacts{}
+	if h != nil {
+		facts.Epoch = h.Adapter().Projection().Epoch
 	}
-	return workspaceExit{code: exitWorkspaceRetry, reason: reason}
+	if claimSuperseded || h.IsCurrentReplicaSuperseded() {
+		facts.Superseded = true
+		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded", facts: facts}
+	}
+	return workspaceExit{code: exitWorkspaceRetry, reason: reason, facts: facts}
 }
 
 // M2 startup outcome; INV-WS-STARTUP-RETRY-001. Workspace chunk primaries only.
@@ -254,7 +259,7 @@ func waitWorkspaceStop(e *processExit, f flags, h *volume.Host, requests <-chan 
 		if !h.WorkspaceLeaseRevoking() {
 			out = workspaceRetryOutcome("lease_expired", h, false)
 		}
-		out.facts.Epoch = request.id.Epoch
+		out.facts.Epoch = request.id.GetEpoch()
 		if out.code != 0 {
 			e.choose(out)
 		}
@@ -280,7 +285,7 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 	select {
 	case err := <-done:
 		if err == nil {
-			e.choose(workspaceExit{reason: "revoked"})
+			e.choose(workspaceExit{reason: "revoked", facts: holderExitFacts{ACKConfirmed: true, Epoch: h.Adapter().Projection().Epoch}})
 			return
 		}
 		// A signal stopped the process: the lease worker's stop request ended
@@ -342,5 +347,8 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	}
 	out.facts.Generation = gen
 	out.facts.Superseded = out.reason == "superseded"
+	if h != nil {
+		out.facts.Epoch = h.Adapter().Projection().Epoch
+	}
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
 }

@@ -40,6 +40,9 @@ func TestHolderExitCensus(t *testing.T) {
 				return true
 			}
 			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+				if path == "last_exit.go" && (selector.Sel.Name == "Sync" || selector.Sel.Name == "Fsync" || selector.Sel.Name == "Syncfs") {
+					t.Errorf("%s: diagnostic persistence adds a durability barrier", fset.Position(call.Pos()))
+				}
 				if owner, ok := selector.X.(*ast.Ident); ok {
 					if owner.Name == "log" && (selector.Sel.Name == "Fatal" || selector.Sel.Name == "Fatalf" || selector.Sel.Name == "Fatalln") {
 						t.Errorf("%s: fatal logger bypasses typed exit", fset.Position(call.Pos()))
@@ -74,6 +77,15 @@ func TestHolderExitCensus(t *testing.T) {
 					}
 				}
 			}
+			if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "workspaceRetryOutcome" && len(call.Args) > 0 {
+				reason := ""
+				if value, ok := call.Args[0].(*ast.BasicLit); ok {
+					reason, _ = strconv.Unquote(value.Value)
+				}
+				if code, ok := holderExitReasons[reason]; !ok || code != 75 {
+					t.Errorf("%s: unregistered retry reason %q", fset.Position(call.Pos()), reason)
+				}
+			}
 			return true
 		})
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -85,6 +97,7 @@ func TestHolderExitCensus(t *testing.T) {
 			if !ok || kind.Name != "workspaceExit" {
 				return true
 			}
+			code, knownCode, reason, hasReason := 0, true, "", false
 			for _, field := range literal.Elts {
 				pair, ok := field.(*ast.KeyValueExpr)
 				if !ok {
@@ -93,11 +106,37 @@ func TestHolderExitCensus(t *testing.T) {
 				}
 				key, _ := pair.Key.(*ast.Ident)
 				value, _ := pair.Value.(*ast.BasicLit)
+				if key != nil && key.Name == "code" {
+					knownCode = false
+					if value != nil && value.Kind == token.INT {
+						code, _ = strconv.Atoi(value.Value)
+						knownCode = true
+					}
+					if name, ok := pair.Value.(*ast.Ident); ok {
+						if number, ok := map[string]int{"exitWorkspaceRetry": 75, "exitWorkspaceSuperseded": 78, "exitWorkspaceRevoked": 79}[name.Name]; ok {
+							code, knownCode = number, true
+						}
+					}
+				}
+				if key != nil && key.Name == "reason" {
+					hasReason = true
+				}
 				if key != nil && key.Name == "reason" && value != nil {
-					reason, _ := strconv.Unquote(value.Value)
+					reason, _ = strconv.Unquote(value.Value)
 					if _, ok := holderExitReasons[reason]; !ok {
 						t.Errorf("%s: unregistered exit reason %q", fset.Position(value.Pos()), reason)
 					}
+				}
+			}
+			if !hasReason {
+				t.Errorf("%s: exit has no reason", fset.Position(literal.Pos()))
+			}
+			if reason != "" && knownCode {
+				if reason == "revoked" && code == 0 {
+					reason = "released"
+				}
+				if want, ok := holderExitReasons[reason]; !ok || code != want {
+					t.Errorf("%s: exit reason %q has class %d, registry class %d", fset.Position(literal.Pos()), reason, code, want)
 				}
 			}
 			return true

@@ -43,6 +43,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/transport"
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
 	"github.com/seaweedfs/seaweed-block/internal/logging"
+	rpcstatus "google.golang.org/grpc/status"
 )
 
 type flags struct {
@@ -950,7 +951,7 @@ func runVolume(f flags, exits *processExit) int {
 				refuse.facts.LocalStore = exists
 				refuse.facts.RecordListed = rec.GetListed()
 				refuse.facts.CreationEnded = rec.GetCreationEnded()
-				refuse.facts.MasterError = fmt.Sprintf("%T", qerr)
+				refuse.facts.MasterError = rpcstatus.Code(qerr).String()
 				exits.result(*refuse)
 				_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 				if status != nil {

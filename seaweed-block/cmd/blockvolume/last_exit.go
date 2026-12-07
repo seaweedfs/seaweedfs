@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,6 +53,7 @@ type holderExitFacts struct {
 	RecordListed   bool   `json:"master_record_listed,omitempty"`
 	CreationEnded  bool   `json:"creation_ended,omitempty"`
 	MasterError    string `json:"master_error_class,omitempty"`
+	ACKConfirmed   bool   `json:"revoke_ack_confirmed,omitempty"`
 }
 
 type holderExitRecord struct {
@@ -66,7 +69,13 @@ func lastExitPath(f flags) string {
 	if f.durableRoot == "" {
 		return "" // nonpersistent holders have only the parseable final line
 	}
-	return filepath.Join(f.durableRoot, "last-exit.json")
+	if f.volumeID == "" {
+		return filepath.Join(f.durableRoot, "last-exit.json") // argument failure before a volume is known
+	}
+	if f.volumeID == "." || f.volumeID == ".." || strings.ContainsAny(f.volumeID, "/\\") {
+		return "" // invalid arguments must never create a diagnostic outside the supplied root
+	}
+	return filepath.Join(f.durableRoot, f.volumeID+".last-exit.json")
 }
 
 // This diagnostic file is never read by startup, and is deliberately not
@@ -74,6 +83,9 @@ func lastExitPath(f flags) string {
 func writeLastExit(path string, data []byte, deadline time.Time) error {
 	if path == "" {
 		return nil
+	}
+	if !time.Now().Before(deadline) {
+		return fmt.Errorf("last-exit diagnostic deadline")
 	}
 	temp, err := os.CreateTemp(filepath.Dir(path), ".last-exit-*.tmp")
 	if err != nil {
@@ -103,55 +115,68 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 	done := make(chan struct{})
 	decided := time.Now()
 	deadline := decided.Add(exitDiagnosticBudget)
-	reason := out.reason
-	if out.code == 0 && reason == "revoked" {
-		reason = "released"
+	var reported atomic.Bool
+	reportFailure := func(err error) <-chan struct{} {
+		finished := make(chan struct{})
+		if !reported.CompareAndSwap(false, true) {
+			close(finished)
+			return finished
+		}
+		go func() {
+			defer close(finished)
+			fmt.Fprintf(stderr, "blockvolume: last-exit record unavailable: %v\n", err)
+		}()
+		return finished
 	}
-	facts := out.facts
-	facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
-	facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
-	facts.PID, facts.WorkspaceLease = os.Getpid(), f.workspaceLease
-	record := holderExitRecord{Version: 1, Code: out.code, Reason: reason, Detail: out.detail, Facts: facts, DecidedAt: decided}
-	data, _ := json.Marshal(record)
-	data = append(data, '\n')
 	go func() {
 		defer close(done)
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
-		written := make(chan error, 1)
-		logged := make(chan struct{}, 1)
-		var diagnostic <-chan struct{}
-		diagnosed := false
-		go func() { written <- write(lastExitPath(f), data, deadline) }()
+		completed := make(chan struct{})
 		go func() {
-			// Keep the existing status/reason prefix for journal consumers;
-			// record= carries exactly the same JSON as last-exit.json.
-			fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
-			logged <- struct{}{}
-		}()
-		for written != nil || logged != nil || diagnostic != nil {
-			select {
-			case err := <-written:
-				written = nil
-				if err != nil {
-					diagnosed = true
-					finished := make(chan struct{})
-					diagnostic = finished
-					go func() {
-						defer close(finished)
-						fmt.Fprintf(stderr, "blockvolume: last-exit record unavailable: %v\n", err)
-					}()
-				}
-			case <-logged:
-				logged = nil
-			case <-diagnostic:
-				diagnostic = nil
-			case <-timer.C:
-				if !diagnosed {
-					go fmt.Fprintln(stderr, "blockvolume: exit diagnostic deadline; record or final line unavailable")
-				}
+			defer close(completed)
+			reason := out.reason
+			if out.code == 0 && reason == "revoked" {
+				reason = "released"
+			}
+			facts := out.facts
+			facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
+			facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
+			facts.PID, facts.WorkspaceLease = os.Getpid(), f.workspaceLease
+			record := holderExitRecord{Version: 1, Code: out.code, Reason: reason, Detail: out.detail, Facts: facts, DecidedAt: decided}
+			data, err := json.Marshal(record)
+			if err != nil {
+				<-reportFailure(err)
 				return
 			}
+			data = append(data, '\n')
+			written := make(chan error, 1)
+			logged := make(chan struct{}, 1)
+			var diagnostic <-chan struct{}
+			go func() { written <- write(lastExitPath(f), data, deadline) }()
+			go func() {
+				// Retain the journal prefix; record= carries the file's exact JSON.
+				fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
+				logged <- struct{}{}
+			}()
+			for written != nil || logged != nil || diagnostic != nil {
+				select {
+				case err := <-written:
+					written = nil
+					if err != nil {
+						diagnostic = reportFailure(err)
+					}
+				case <-logged:
+					logged = nil
+				case <-diagnostic:
+					diagnostic = nil
+				}
+			}
+		}()
+		select {
+		case <-completed:
+		case <-timer.C:
+			reportFailure(fmt.Errorf("exit diagnostic deadline; record or final line unavailable"))
 		}
 	}()
 	return done
