@@ -426,6 +426,12 @@ async fn leader_other_than(
         if left.is_zero() {
             break;
         }
+        // A master asked because every master was skipped is skipped again
+        // once another's skip runs out: asking it would only use up the time
+        // left.
+        if silent_master.skips(&config.master_addresses, peer) {
+            continue;
+        }
         let share = left / (others.len() - i) as u32;
         let grpc_addr = to_grpc_address(peer);
         let lookup = try_get_master_configuration(&grpc_addr, tls);
@@ -3968,6 +3974,43 @@ mod tests {
             down,
             "a master still skipped once the other master's skip ran out during the lookup was published"
         );
+    }
+
+    // A master asked because every master was skipped, and skipped again
+    // once another master's skip runs out during the lookup, is not asked any
+    // more: it would only use up the time left. Mirrors Go's
+    // TestHeartbeatDoesNotAskAMasterSkippedAgainDuringTheLookup.
+    #[tokio::test]
+    async fn test_heartbeat_does_not_ask_a_master_skipped_again_during_the_lookup() {
+        // Never accepted: a lookup there waits out its whole share.
+        let unresponsive = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = unresponsive.local_addr().unwrap().port();
+        let unresponsive_addr = format!("127.0.0.1:{}.{}", port, port);
+        let (slow, gate) = start_gated_naming_follower(&unresponsive_addr).await;
+        let mut config = test_config();
+        config.master_addresses = vec![slow.clone(), unresponsive_addr.clone()];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let mut silent_master = SilentMasterSkip::new(Duration::from_secs(3600));
+        let now = tokio::time::Instant::now();
+        let slow_skip_until = now + Duration::from_secs(1);
+        silent_master
+            .left
+            .insert(to_http_address(&slow).into_owned(), slow_skip_until);
+        silent_master.left.insert(
+            to_http_address(&unresponsive_addr).into_owned(),
+            now + Duration::from_secs(3600),
+        );
+
+        let lookup = tokio::spawn(async move {
+            leader_other_than(&config, &state, &silent_master, "", Duration::from_secs(10)).await
+        });
+        release_once_skip_is_over(&gate, slow_skip_until).await;
+        tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .expect("the lookup went on to ask the master skipped again during it")
+            .unwrap();
+        drop(unresponsive);
     }
 
     // Each master left for silence keeps its own skip: when a second one goes

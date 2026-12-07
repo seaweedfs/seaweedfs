@@ -1070,6 +1070,34 @@ func TestHeartbeatStopsPublishingTheSilentMasterWithEveryMasterSkipped(t *testin
 	}
 }
 
+// A master asked because every master was skipped, and skipped again once
+// another master's skip runs out during the lookup, is not asked any more: it
+// would only use up the time left.
+func TestHeartbeatDoesNotAskAMasterSkippedAgainDuringTheLookup(t *testing.T) {
+	unresponsive := startUnresponsiveMaster(t)
+	slow := gatedFollower(unresponsive)
+	slowAddr := startFakeMasterServerForLeaderLookup(t, slow)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{slowAddr, unresponsive}
+	slowSkipUntil := time.Now().Add(time.Second)
+	vs.silentMasters = map[string]time.Time{
+		slowAddr.ToHttpAddress():     slowSkipUntil,
+		unresponsive.ToHttpAddress(): time.Now().Add(time.Hour),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		vs.leaderOtherThan("", 10*time.Second)
+	}()
+	releaseOnceSkipIsOver(t, slow, slowSkipUntil)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the lookup went on to ask the master skipped again during it")
+	}
+}
+
 // downMaster returns the address of a master whose port refuses connections.
 func downMaster(t *testing.T) pb.ServerAddress {
 	t.Helper()
