@@ -31,6 +31,7 @@ type flags struct {
 	insecureExternalBind                  bool
 	authorityStore                        string
 	lifecycleStore                        string
+	stateFSCheck                          string
 	lifecyclePlacementSeed                string
 	clusterSpec                           string
 	listen                                string
@@ -99,6 +100,7 @@ func parseFlags(args []string) (flags, error) {
 	})
 	fs.StringVar(&f.authorityStore, "authority-store", "", "durable authority store directory (required)")
 	fs.StringVar(&f.lifecycleStore, "lifecycle-store", "", "optional G9D product lifecycle registration store directory (desired volumes, node inventory, placement intents); read-only with respect to assignment publication")
+	fs.StringVar(&f.stateFSCheck, "state-fs-check", "warn", "at start, compare the device ids of --authority-store, --lifecycle-store and /: warn logs one WARNING line when a store is on the root filesystem; refuse exits 78 (reason state_fs_shared) instead; off skips the check")
 	fs.StringVar(&f.lifecyclePlacementSeed, "lifecycle-placement-seed", "", "placement-only seed JSON; lifecycle volumes must already be registered (CreateVolume)")
 	fs.StringVar(&f.clusterSpec, "cluster-spec", "", "cluster spec YAML; positive size_bytes imports desired volumes before topology/placement publication")
 	fs.StringVar(&f.listen, "listen", "127.0.0.1:0", "gRPC listen address (e.g. 127.0.0.1:9180); non-loopback requires mutual TLS (--tls-cert, --tls-key, --tls-client-ca, --role-file)")
@@ -176,6 +178,11 @@ func parseFlags(args []string) (flags, error) {
 	}
 	if f.authorityStore == "" {
 		return flags{}, fmt.Errorf("--authority-store is required")
+	}
+	switch f.stateFSCheck {
+	case "warn", "refuse", "off":
+	default:
+		return flags{}, fmt.Errorf("--state-fs-check=%q invalid; want warn, refuse, or off", f.stateFSCheck)
 	}
 	// The promotion gate reads every frontier rule from this profile: an
 	// unknown one is refused here, as blockvolume refuses its own.
@@ -255,6 +262,13 @@ type readyLine struct {
 }
 
 func run(f flags) int {
+	// Before any store opens: refuse leaves nothing behind.
+	if line, code := checkStateFS(f.stateFSCheck, f.authorityStore, f.lifecycleStore); line != "" || code != 0 {
+		fmt.Fprintln(os.Stderr, line)
+		if code != 0 {
+			return code
+		}
+	}
 	topo, clusterImport, err := loadProductInputs(f)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "blockmaster:", err)
