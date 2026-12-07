@@ -184,7 +184,7 @@ func runWorkspaceForceMove(args []string, stdout, stderr io.Writer) (exitCode in
 	fs.StringVar(&m.Confirm, "confirm-forced", "", "exactly <volume>@<expected epoch>")
 	fs.BoolVar(&dryRun, "dry-run", false, "advisory preview only; writes nothing")
 	fs.Bool("json", false, "print typed admission, barrier, refusal code and issued move id")
-	jsonOutput = jsonRequested(args)
+	jsonOutput = jsonRequestedFor(fs, args)
 	fs.DurationVar(&timeout, "timeout", wsDefaultTimeout, "bound for the RPCs")
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally

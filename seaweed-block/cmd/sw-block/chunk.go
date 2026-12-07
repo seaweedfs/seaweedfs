@@ -240,7 +240,7 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		}
 		return ops.VolumeStatusExitOK
 	}
-	var e chunkErrBody
+	var e chunkErrorReply
 	if json.Unmarshal(out, &e) != nil || e.Code == "" {
 		return responseFailure(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))))
 	}
@@ -442,6 +442,16 @@ const (
 	codeDetachAbortedCLI = "detach_aborted"
 )
 
+// chunkErrorReply is the input contract. Unknown extensions, including a
+// legacy error string, must not participate in typed refusal decoding.
+type chunkErrorReply struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// chunkErrBody is output-only; its additive error is never decoded from HTTP.
 type chunkErrBody struct {
 	Error     *cliJSONError `json:"error,omitempty"`
 	Code      string        `json:"code"`

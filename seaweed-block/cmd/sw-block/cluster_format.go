@@ -128,7 +128,7 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	// arguments as a whole, read before parsing, so a bad option in any
 	// position cannot leave it half-parsed.
 	fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, listed, format_level, message")
-	jsonMode := jsonRequested(args)
+	jsonMode := jsonRequestedFor(fs, args)
 	jsonOut := &jsonMode
 	answer := finalizeAnswer{Hosts: []finalizeHost{}, Listed: []finalizeHost{}}
 	defer func() {
@@ -205,36 +205,6 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	return finalizeExitOK
 }
 
-// jsonRequested says whether args ask for JSON output (-json, --json, or
-// either with =true), read before flag parsing; the last one counts, and
-// nothing after a "--" terminator does.
-func jsonRequested(args []string) bool {
-	want := false
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		name := strings.TrimLeft(a, "-")
-		if name == a {
-			continue // not an option
-		}
-		val := ""
-		if i := strings.IndexByte(name, '='); i >= 0 {
-			name, val = name[:i], name[i+1:]
-		}
-		if name != "json" {
-			continue
-		}
-		switch val {
-		case "", "1", "t", "T", "true", "TRUE", "True":
-			want = true
-		default:
-			want = false
-		}
-	}
-	return want
-}
-
 // metadataHosts reads the hosts keyed by prefix from the refusal's typed
 // metadata, sorted by server id.
 func metadataHosts(md map[string]string, prefix string) []finalizeHost {
@@ -275,7 +245,7 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 	// Declared for parsing and help only; the mode is read from the
 	// arguments as a whole, so a bad option in any position cannot half-parse it.
 	fs.Bool("json", false, "print the typed answer as JSON: result, reason, server, volumes, message")
-	jsonMode := jsonRequested(args)
+	jsonMode := jsonRequestedFor(fs, args)
 	answer := retireAnswer{Volumes: []string{}}
 	defer func() {
 		if jsonMode {

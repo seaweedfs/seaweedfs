@@ -20,7 +20,7 @@ import (
 // command with a relative --expires with the replay that matches the
 // original.
 func snapshotRelativeConflictLine(code int, answer []byte, statusAddr, volumeID, name, requestID string, stderr io.Writer) {
-	var e chunkErrBody
+	var e chunkErrorReply
 	if code == 0 || json.Unmarshal(answer, &e) != nil || e.Code != "operation_conflict" {
 		return
 	}

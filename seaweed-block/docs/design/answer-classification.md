@@ -304,3 +304,12 @@ log collection and completed verify findings remain result data; an incomplete
 verify invocation retains its partial `verify` object alongside `error`.
 An unusable output writer receives no retry: stderr records the write failure
 and each path retains its prior exit behavior.
+
+
+HTTP error input is decoded independently of the output envelope: unknown
+extensions cannot change a typed refusal or its original identity. Output
+selection consumes the registered flag values, so a request ID such as
+`--json=false` remains an identity. An incomplete final verification
+confirmation also adds `error` while retaining its original top-level partial
+result and exit 1. Its typed read cause is carried only as diagnostic metadata,
+omitted from JSON; a completed verify with findings remains unchanged.

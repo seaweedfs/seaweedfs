@@ -46,7 +46,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) (exitCode in
 	// Declared for parsing and help only; the mode is read from the arguments
 	// as a whole, so a bad option in any position cannot half-parse it.
 	fs.Bool("json", false, "print the typed answer: issued, refusal code and reason, issued move")
-	jsonOutput = jsonRequested(args)
+	jsonOutput = jsonRequestedFor(fs, args)
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally
 	}

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
@@ -141,4 +142,15 @@ func inspectionJSONRequested(line string) bool {
 		}
 	}
 	return mode == "json"
+}
+
+// Consume option values exactly as the registered FlagSet does before using
+// the selector for an early parse-error answer. A request ID is never a flag.
+func jsonRequestedFor(fs *flag.FlagSet, args []string) bool {
+	value := selectedStringOption(fs, args, "json", "false")
+	if value == "" {
+		return true
+	}
+	selected, err := strconv.ParseBool(value)
+	return err == nil && selected
 }
