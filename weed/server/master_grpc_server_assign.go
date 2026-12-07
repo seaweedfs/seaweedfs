@@ -150,6 +150,10 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					growBlocker = ms.Topo.GrowthBlocker(option)
 				}
 				if growBlocker != nil {
+					if unserved := ms.unservedLayoutError(err, req, option); unserved != nil {
+						assignUnservedLayoutWarning.Do(option.String(), unserved)
+						return nil, ms.warmingUpOr(unserved)
+					}
 					// The blocker's slot counts can predate an in-flight grow's
 					// delivery by a heartbeat: a volume minted on the last slot
 					// still registers writable a moment later. Give a pending
@@ -178,15 +182,12 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					// the first write rides out the startup window instead of
 					// failing outright.
 					if ms.Topo.CapacityForAnyDisk() > 0 {
-						if ms.Topo.CapacityFor(option) <= 0 {
-							// Wrapped here, not beside the "no free volumes left"
-							// wrap above, so followers and growth-disabled
-							// masters name the unserved medium too — the
-							// initiator block is skipped for both.
-							// The empty disk type is the legacy unlabeled
-							// layout; naming it "hdd" here sends operators
-							// looking for servers that were never labeled.
-							lastErr = fmt.Errorf("%s and no volume server carries the %s disk layout for %s%s", err.Error(), describeDiskLayout(req.DiskType), option.String(), unservedLayoutHint(req.DiskType))
+						// Wrapped here, not beside the "no free volumes left"
+						// wrap above, so followers and growth-disabled
+						// masters name the unserved medium too — the
+						// initiator block is skipped for both.
+						if unserved := ms.unservedLayoutError(err, req, option); unserved != nil {
+							lastErr = unserved
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
 						}
@@ -301,6 +302,17 @@ func describeDiskLayout(reqDiskType string) string {
 		return "default (unlabeled)"
 	}
 	return fmt.Sprintf("%q", strings.ToLower(reqDiskType))
+}
+
+// unservedLayoutError names the disk layout of option when volume servers
+// have registered capacity but none for that layout, and is nil otherwise. The
+// empty disk type is the legacy unlabeled layout; naming it "hdd" would send
+// operators looking for servers that were never labeled.
+func (ms *MasterServer) unservedLayoutError(err error, req *master_pb.AssignRequest, option *topology.VolumeGrowOption) error {
+	if ms.Topo.CapacityForAnyDisk() <= 0 || ms.Topo.CapacityFor(option) > 0 {
+		return nil
+	}
+	return fmt.Errorf("%s and no volume server carries the %s disk layout for %s%s", err.Error(), describeDiskLayout(req.DiskType), option.String(), unservedLayoutHint(req.DiskType))
 }
 
 // unservedLayoutHint tells how to serve a write that carries no disk type once
