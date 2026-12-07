@@ -421,6 +421,9 @@ func TestAssignFailsFastWhenDiskTypeUnserved(t *testing.T) {
 		{"growth disabled", func(t *testing.T, ms *MasterServer, req *master_pb.AssignRequest) {
 			ms.option.VolumeGrowthDisabled = true
 		}},
+		{"data center constraint", func(t *testing.T, ms *MasterServer, req *master_pb.AssignRequest) {
+			req.DataCenter = "dc1"
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
