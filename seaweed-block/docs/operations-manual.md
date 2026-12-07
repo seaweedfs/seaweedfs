@@ -1142,9 +1142,10 @@ In every v1.1.x:
     recovery.
   - **A plain detach** stops guest I/O while its final cut runs, then answers `cut_stalled` with the text
     `detach outcome unknown; I/O stays stopped`, or `outcome_unknown` when the command's observation window or
-    its `--deadline` ends first. Either answer leaves the outcome open and I/O stopped.
-    - That answer describes its moment. Next, the volume host settles the detach, with one of three
-      outcomes:
+    its `--deadline` ends first. Either answer says the outcome was open and I/O stopped when it was given; the
+    command's window runs on its own clock, so by then the host may already have settled the detach and resumed
+    serving. Read the settlement log line below before acting.
+    - The volume host settles the detach, with one of three outcomes:
       - It proves that nothing was published, resumes serving and logs
         `durable: detach of volume=V aborted, nothing published; serving resumed`. This is a log-confirmed abort, as in
         [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach). After the outage, wait
