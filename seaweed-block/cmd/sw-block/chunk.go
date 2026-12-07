@@ -334,12 +334,22 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 		requestID = newRequestID()
 		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request id %s (reuse it to retry)\n", requestID)
 	}
+	if expires > 0 {
+		// Fixed once here; a replay passes it with --expires-at-ns.
+		fmt.Fprintf(stderr, "sw-block ops chunk snapshot: request id %s: this attempt's absolute expiry is %d (if this attempt's outcome is unknown, retry it with --request-id %s --expires-at-ns %d)\n", requestID, expiresAtNs, requestID, expiresAtNs)
+	}
 	body := map[string]any{"volumeID": volumeID, "name": name,
 		"requestID": requestID, "labels": map[string]string(labels), "consistency": consistency, "expiresAtNs": expiresAtNs}
 	if class != "" {
 		body["class"] = class // only when set: the request otherwise keeps its spec fields
 	}
-	return chunkObserveSnapshot(statusAddr, timeout, body, noWait, stdout, stderr)
+	if expires == 0 {
+		return chunkObserveSnapshot(statusAddr, timeout, body, noWait, stdout, stderr)
+	}
+	var answer bytes.Buffer
+	code := chunkObserveSnapshot(statusAddr, timeout, body, noWait, io.MultiWriter(stdout, &answer), stderr)
+	snapshotRelativeConflictLine(code, answer.Bytes(), statusAddr, volumeID, name, requestID, stderr)
+	return code
 }
 
 func chunkDetach(args []string, stdout, stderr io.Writer) int {
