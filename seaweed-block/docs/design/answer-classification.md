@@ -285,3 +285,27 @@ retryable, exit 3. Recovery depends on the operation:
 Documented contract-specific legacy exits remain in the single exit projection.
 Listed statuses retain their existing policies, including 401/403 auth
 refusals and 501 unsupported. A typed domain reply remains authoritative.
+
+
+## External runtime HTTP refusal contract
+
+The HTTP authority-rebuild, failback and frontend-publication runtime adapters
+interpret bare 409, 412 and 428 responses as `not_admitted`, non-retryable,
+exit 1. A runtime may return one of these statuses only if it has performed
+none of the requested work. The operator must resolve the reported conflict
+or precondition before submitting the operation again.
+
+A runtime that may have started work must not disguise that uncertainty as a
+bare precondition refusal. A 503 response retains `outcome_unknown` and requires
+inspection of the existing operation before retrying. An asynchronous protocol
+can instead use 202 plus an operation-status resource, or a typed answer whose
+contract describes the ongoing work. The current three adapters consume a
+completed JSON result; they do not implement generic Location polling or a
+new typed-error protocol. Deploying such an asynchronous runtime requires a
+matching client protocol first. A 202 alone does not make that support exist.
+
+This runtime contract follows [RFC 9110 sections 15.5.10 and 15.5.13](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.10)
+and [RFC 6585 section 3](https://www.rfc-editor.org/rfc/rfc6585.html#section-3).
+It does not replace an owned protocol's typed answer. In particular, the holder's
+chunk 409 responses can describe an existing operation; their typed-body and
+unusable-body handling above remains authoritative at that caller.

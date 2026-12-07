@@ -1173,6 +1173,18 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 - **75** transient (retry);
 - **78** final (do not retry).
 
+### External runtime HTTP answers
+
+For external authority-rebuild, failback and frontend-publication runtimes,
+HTTP 409, 412 and 428 mean that none of the requested work was performed.
+They are reported as `not_admitted`, non-retryable, exit 1: resolve the
+runtime's conflict or missing precondition before submitting again. A runtime
+that might have started the work must report uncertainty instead, for example
+with a 503 answer. Inspect the existing operation before retrying such an
+unknown outcome. These adapters expect a completed JSON result and do not
+provide generic 202/Location polling; an asynchronous runtime needs a matching
+client protocol. See the [runtime contract](design/answer-classification.md#external-runtime-http-refusal-contract).
+
 ## 11. Known limitations
 
 As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)); the items
