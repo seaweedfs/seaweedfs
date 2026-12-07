@@ -102,6 +102,8 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	cluster := startWorkspaceWeedWith(t, t.TempDir(), w4WeedOpts{VolumeSizeLimitMB: 256, Volumes: vols})
 	// The harness's readiness probe asks for the default placement; wait
 	// until a 020 placement is writable too (every server registered).
+	// One absolute deadline (weedtest.BoundedPoll): each put ends by it, and
+	// a put that succeeds after it does not count.
 	await020 := func(within time.Duration) (time.Duration, error) {
 		start := time.Now()
 		probe, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: cluster.filerGRPC, Collection: "swblock", Replication: "020", AssignPath: "/swblock/vols/probe"})
@@ -109,17 +111,20 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 			return 0, err
 		}
 		defer probe.Close()
-		for end := start.Add(within); ; time.Sleep(500 * time.Millisecond) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		last := errors.New("no put finished")
+		p := weedtest.BoundedPoll(start.Add(within), time.Now, time.Sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			_, err := probe.Put(ctx, []byte("probe-020"))
 			cancel()
-			if err == nil {
-				return time.Since(start), nil
+			return time.Time{}, func() (bool, time.Duration) {
+				last = err
+				return err == nil, 500 * time.Millisecond
 			}
-			if time.Now().After(end) {
-				return time.Since(start), err
-			}
+		})
+		if p.OK {
+			return time.Since(start), nil
 		}
+		return time.Since(start), fmt.Errorf("%s: %w", p.Why, last)
 	}
 	if _, err := await020(60 * time.Second); err != nil {
 		t.Fatalf("no 020 placement writable within 60s of the cluster start: %v", err)
@@ -305,16 +310,23 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	// stop is unsettled; with the filer answering, the holder writes a
 	// stop-abort HEAD (nothing published) and serving resumes. A guest write
 	// is tried every 2 s until one completes or 30 s pass.
+	// One absolute deadline, 30 s on (weedtest.BoundedPoll): each probe ends
+	// by the earlier of its own 10 s and that deadline, and a completion
+	// observed after it is late, not a completion.
 	settleStart := time.Now()
 	var probes []string
-	completed := false
-	for !completed && time.Since(settleStart) < 30*time.Second {
-		bound := min(10*time.Second, 30*time.Second-time.Since(settleStart))
-		r := e9WriteProbe(env, bound)
-		probes = append(probes, r)
-		if completed = r == "completed"; !completed {
-			time.Sleep(2 * time.Second)
+	settle := weedtest.BoundedPoll(settleStart.Add(30*time.Second), time.Now, time.Sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
+		by := time.Now().Add(10 * time.Second)
+		if deadline.Before(by) {
+			by = deadline
 		}
+		r := e9WriteProbe(env, by)
+		probes = append(probes, r)
+		return time.Time{}, func() (bool, time.Duration) { return r == "completed", 2 * time.Second }
+	})
+	completed := settle.OK
+	if !completed {
+		probes = append(probes, settle.Why)
 	}
 	lsn7 := e9WrittenLSN(t, status)
 	h7 := head()
@@ -499,8 +511,8 @@ func e9HasDependent(deps []string, vol string) bool {
 // block within bound. It answers "completed", or how the write did not
 // complete: the connect's error, the write's typed error, or no answer
 // within bound.
-func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
-	return e9WriteProbeAt(env.hosts["s1"].nvme, bound)
+func e9WriteProbe(env *handoffEnv, deadline time.Time) string {
+	return e9WriteProbeAt(env.hosts["s1"].nvme, deadline)
 }
 
 // e9Now is the clock the E9 helpers judge a late answer by: an answer
@@ -509,15 +521,20 @@ func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
 var e9Now = time.Now
 
 // e9ProbeResult is the write probe's answer r as observed at e9Now: past
-// deadline it is late, never a completion (stub: not judged yet).
-func e9ProbeResult(deadline time.Time, r string) string { return r }
+// deadline it is late, never a completion.
+func e9ProbeResult(deadline time.Time, r string) string {
+	if at := e9Now(); at.After(deadline) {
+		return fmt.Sprintf("answered %s after the deadline: %s", at.Sub(deadline), r)
+	}
+	return r
+}
 
 // e9WriteProbeAt is e9WriteProbe against the NVMe/TCP listener at addr. It
-// ends by bound: the dial and the handshake are bounded by it, and at the
-// bound the probe closes what it opened and returns without waiting for
-// its worker (a connection the worker opens later is closed as it opens).
-func e9WriteProbeAt(addr string, bound time.Duration) string {
-	deadline := time.Now().Add(bound)
+// ends by deadline: the dial, the handshake and the write are bounded by
+// it; at the deadline the probe closes what it opened and returns without
+// waiting for its worker (a connection the worker opens later is closed as
+// it opens); an answer observed after it is late.
+func e9WriteProbeAt(addr string, deadline time.Time) string {
 	done := make(chan string, 1)
 	// Closed once the probe answers or gives up; a dial that completes
 	// later is closed as it registers.
@@ -534,13 +551,15 @@ func e9WriteProbeAt(addr string, bound time.Duration) string {
 		}
 		done <- "completed"
 	}()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
 	select {
 	case r := <-done:
 		conns.closeAll()
-		return r
-	case <-time.After(time.Until(deadline)):
+		return e9ProbeResult(deadline, r)
+	case <-timer.C:
 		conns.closeAll()
-		return fmt.Sprintf("no answer within %s", bound)
+		return "no answer by the deadline"
 	}
 }
 
@@ -553,20 +572,16 @@ func e9DialNVMe(addr, subNQN string, opened func(net.Conn), deadline time.Time) 
 	var cntlID uint16
 	for qid := uint32(0); qid <= 1; qid++ {
 		dctx, cancel := context.WithDeadline(context.Background(), deadline)
-		conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dctx, "tcp", addr)
+		conn, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
 		cancel()
 		if err != nil {
 			return nil, err
 		}
 		opened(conn)
-		// Bounded even when the probe's close comes before this connection
-		// opened: 15 s, and never past the probe's deadline.
-		end := time.Now().Add(15 * time.Second)
-		if deadline.Before(end) {
-			end = deadline
-		}
-		_ = conn.SetDeadline(end)
-		c.ioBound = time.Until(deadline)
+		// Bounded by the probe's deadline even when the probe's close came
+		// before this connection opened; the write's command keeps it too.
+		_ = conn.SetDeadline(deadline)
+		c.ioDeadline = deadline
 		r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
 		if err := w.SendHeaderOnly(0x0, &nvme.ICRequest{PDUMaxR2T: 1}, 120); err != nil {
 			return nil, fmt.Errorf("ICReq: %w", err)
@@ -663,7 +678,7 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Timeout: e9Window + time.Minute}
+	client := &http.Client{} // every request carries ctx's deadline
 	type reply struct {
 		Handle  string `json:"handle"`
 		State   string `json:"state"`
@@ -705,6 +720,9 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 		}
 		t.Fatalf("snapshot %s admission: %v", name, err)
 	}
+	if at := e9Now(); at.After(deadline) {
+		return noAnswer("admission", fmt.Sprintf("the admission answer (HTTP %d) read %s after the deadline", httpStatus, at.Sub(deadline)))
+	}
 	if httpStatus != http.StatusAccepted && httpStatus != http.StatusOK {
 		return e9SnapAnswer{status: httpStatus, code: r.Code, state: "admission refused", message: r.Message, at: time.Since(start)}
 	}
@@ -739,8 +757,8 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 			}
 			t.Fatalf("snapshot %s: read handle: %v", name, err)
 		}
-		if time.Now().After(deadline) {
-			return noAnswer(state, fmt.Sprintf("a handle answer (%s) read after the deadline", r.State))
+		if at := e9Now(); at.After(deadline) {
+			return noAnswer(state, fmt.Sprintf("a handle answer (%s) read %s after the deadline", r.State, at.Sub(deadline)))
 		}
 		if httpStatus != http.StatusOK {
 			return e9SnapAnswer{status: httpStatus, code: r.Code, state: "handle refused", message: r.Message, at: time.Since(start)}
@@ -788,7 +806,7 @@ func e9CLIBy(t *testing.T, env *handoffEnv, deadline time.Time, args ...string) 
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	out, errOut, rc, err := runCLI(ctx, env.h, args...)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || e9Now().After(deadline) {
 		return e9CLIAnswer{exit: -1, code: "no_answer", message: fmt.Sprintf("%v %s", err, firstLine(strings.TrimSpace(errOut))), at: time.Since(start)}
 	}
 	if err != nil {
@@ -849,8 +867,7 @@ func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The admission holds its reply up to the handle's window.
-	client := &http.Client{Timeout: e9Window + time.Minute}
+	client := &http.Client{} // every request carries ctx's deadline
 	type reply struct {
 		Code      string  `json:"code"`
 		Message   string  `json:"message"`
@@ -890,6 +907,9 @@ func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline 
 		}
 		t.Fatalf("%s admission: %v", route, err)
 	}
+	if at := e9Now(); at.After(deadline) {
+		return noAnswer(fmt.Sprintf("the admission answer (HTTP %d) read %s after the deadline", httpStatus, at.Sub(deadline)))
+	}
 	id := r.CutID
 	for httpStatus == http.StatusAccepted && r.Code == "in_progress" {
 		if id == "" {
@@ -918,6 +938,9 @@ func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline 
 				return noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err))
 			}
 			t.Fatalf("%s: read handle %s: %v", route, id, err)
+		}
+		if at := e9Now(); at.After(deadline) {
+			return noAnswer(fmt.Sprintf("a handle answer (HTTP %d) read %s after the deadline", httpStatus, at.Sub(deadline)))
 		}
 	}
 	a := e9Answer{status: httpStatus, code: r.Code, message: r.Message, retryable: r.Retryable, headGen: r.HeadGen, at: time.Since(start)}

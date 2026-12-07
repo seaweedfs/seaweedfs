@@ -65,8 +65,8 @@ func TestE9WriteProbeReturnsAtItsBound(t *testing.T) {
 		}
 	}()
 	t0 := time.Now()
-	r := e9WriteProbeAt(ln.Addr().String(), 300*time.Millisecond)
-	if took := time.Since(t0); !strings.HasPrefix(r, "no answer within") || took > 600*time.Millisecond {
+	r := e9WriteProbeAt(ln.Addr().String(), t0.Add(300*time.Millisecond))
+	if took := time.Since(t0); r != "no answer by the deadline" || took > 600*time.Millisecond {
 		t.Fatalf("probe %q after %s; want no answer, ended by its 300ms bound", r, took)
 	}
 }
