@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -31,6 +32,13 @@ func TestHolderExitCensus(t *testing.T) {
 		file, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
 			t.Fatal(err)
+		}
+		problems, err := holderExitExpressionProblems(sourceForExitCensus(t, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, position := range problems {
+			t.Errorf("%s: expression return bypasses the typed first-outcome latch", position)
 		}
 		// Inventory every file, not just today's shutdown functions: adding a
 		// second direct Exit/Fatal must fail this census rather than bypass it.
@@ -204,4 +212,13 @@ func TestHolderExitCensus(t *testing.T) {
 			})
 		}
 	}
+}
+
+func sourceForExitCensus(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
