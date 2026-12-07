@@ -848,10 +848,12 @@ func TestHeartbeatAsksPastAFollowerThatStillNamesTheSilentMaster(t *testing.T) {
 // this server lost.
 type selfNamingMaster struct {
 	pulsingHeartbeatMaster
-	self pb.ServerAddress
+	self    pb.ServerAddress
+	lookups atomic.Int32
 }
 
 func (m *selfNamingMaster) GetMasterConfiguration(context.Context, *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+	m.lookups.Add(1)
 	return &master_pb.GetMasterConfigurationResponse{Leader: string(m.self)}, nil
 }
 
@@ -872,5 +874,86 @@ func TestHeartbeatDoesNotPublishTheSilentMaster(t *testing.T) {
 	vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0)
 	if got := vs.getCurrentMaster(); got.Equals(silentAddr) {
 		t.Fatalf("currentMaster = %q, the master the server just left for silence", got)
+	}
+}
+
+// downMaster returns the address of a master whose port refuses connections.
+func downMaster(t *testing.T) pb.ServerAddress {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	down := fakeMasterAddress(lis.Addr())
+	lis.Close()
+	return down
+}
+
+// skipSilentMaster has vs skip silent as if a stream to it had just gone
+// silent.
+func skipSilentMaster(vs *VolumeServer, silent pb.ServerAddress) {
+	vs.silentMaster, vs.silentMasterUntil = silent, time.Now().Add(time.Hour)
+}
+
+// While a master is skipped for silence, the lookup after another master
+// fails does not ask it or publish it either.
+func TestHeartbeatAsksAroundTheSilentMasterWhenAnotherMasterFails(t *testing.T) {
+	silent := &selfNamingMaster{pulsingHeartbeatMaster: pulsingHeartbeatMaster{period: 100 * time.Millisecond, pulses: -1}}
+	silentAddr := startFakeMasterServerForLeaderLookup(t, silent)
+	silent.self = silentAddr
+	successor := pb.ServerAddress("successor.example.com:9333.19333")
+	knowing := &namingFollower{}
+	knowing.name(successor)
+	failing := downMaster(t)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, failing, startFakeMasterServerForLeaderLookup(t, knowing)}
+	vs.pulsePeriod = 200 * time.Millisecond
+	skipSilentMaster(vs, silentAddr)
+
+	if named, _ := vs.heartbeatOnce(failing, vs.grpcDialOption, 0); !named.Equals(successor) {
+		t.Fatalf("the lookup after the failed master named %q, want the successor %q", named, successor)
+	}
+	if n := silent.lookups.Load(); n != 0 {
+		t.Fatalf("the master skipped for silence was asked %d times who leads", n)
+	}
+	if got := vs.getCurrentMaster(); !got.Equals(successor) {
+		t.Fatalf("currentMaster = %q, want the successor %q", got, successor)
+	}
+}
+
+// A follower that still names the master skipped for silence redirects the
+// loop to it, which then asks about it, but lookups are not sent there.
+func TestHeartbeatDoesNotPublishARedirectToTheSilentMaster(t *testing.T) {
+	silentAddr := downMaster(t)
+	follower := &namingFollower{}
+	follower.name(silentAddr)
+	followerAddr := startFakeMasterServerForLeaderLookup(t, follower)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, followerAddr}
+	vs.pulsePeriod = 200 * time.Millisecond
+	skipSilentMaster(vs, silentAddr)
+
+	if named, _ := vs.heartbeatOnce(followerAddr, vs.grpcDialOption, 0); !named.Equals(silentAddr) {
+		t.Fatalf("the follower's redirect named %q, want %q", named, silentAddr)
+	}
+	if got := vs.getCurrentMaster(); got.Equals(silentAddr) {
+		t.Fatalf("currentMaster = %q, the master skipped for silence", got)
+	}
+}
+
+// A master that takes the lookup and never answers uses up only its share of
+// the time, so the master after it, which names the new leader, is asked too.
+func TestHeartbeatAsksPastAMasterThatNeverAnswersTheLookup(t *testing.T) {
+	silentAddr := downMaster(t)
+	successor := pb.ServerAddress("successor.example.com:9333.19333")
+	knowing := &namingFollower{}
+	knowing.name(successor)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, startUnresponsiveMaster(t), startFakeMasterServerForLeaderLookup(t, knowing)}
+	vs.pulsePeriod = time.Second
+	skipSilentMaster(vs, silentAddr)
+
+	if named := vs.askAboutSilentMaster(silentAddr); !named.Equals(successor) {
+		t.Fatalf("asking about the silent master named %q, want the successor %q the last master names", named, successor)
 	}
 }
