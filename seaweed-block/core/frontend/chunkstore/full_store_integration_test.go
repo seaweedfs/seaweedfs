@@ -41,6 +41,35 @@ func TestIntegration_FullStoreAnswersRemoteFull(t *testing.T) {
 	}
 	t.Logf("full: %v", filled)
 
+	// A full store still admits the metadata-only startup probe. Its first
+	// subsequent data write must keep capacity distinct from a probe timeout.
+	startup, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	cat, started, err := DialBCatalog(startup, SWFSConfig{FilerGRPC: c.filerGRPC, Collection: "swblock", AssignPath: "/swblock/vols"})
+	cancelStartup()
+	if err != nil || cat == nil {
+		t.Fatalf("catalog startup on a full store: %v", err)
+	}
+	defer started.Close()
+	// One write operation may retry a plain assign failure while another
+	// assign owns volume growth; only its capacity answer counts as full.
+	for attempt := 0; attempt < 3; attempt++ {
+		firstWrite, cancelWrite := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err = started.Put(firstWrite, obj)
+		cancelWrite()
+		if err == nil {
+			t.Fatal("full store accepted the first write after startup")
+		}
+		if errors.Is(err, storage.ErrChunkRemoteFull) {
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if !errors.Is(err, storage.ErrChunkRemoteFull) {
+		t.Fatalf("first write after startup never observed remote_full within three attempts: %v", err)
+	}
+
 	const rounds, uploads = 4, 8
 	for r := 0; r < rounds; r++ {
 		var (

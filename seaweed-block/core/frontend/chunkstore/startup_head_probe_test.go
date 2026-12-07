@@ -33,6 +33,9 @@ type conditionalProbeServer struct {
 }
 
 func (f *conditionalProbeServer) CreateEntry(ctx context.Context, r *filerpb.CreateEntryRequest) (*filerpb.CreateEntryResponse, error) {
+	if f.mode == "create-deadline" {
+		return nil, status.Error(codes.DeadlineExceeded, "probe waited behind assign retries")
+	}
 	f.mu.Lock()
 	f.creates = append(f.creates, r)
 	f.mu.Unlock()
@@ -384,5 +387,67 @@ func TestCatalogStartupDoesNotWaitForUndeletableProbe(t *testing.T) {
 	}
 	if _, err := f.store.LookupEntry(ctx, "/blocks", leftover); err != nil {
 		t.Fatalf("undeletable leftover disappeared: %v", err)
+	}
+}
+
+// The actual DialBCatalog path must retain the timed-out RPC cause so the
+// holder can distinguish a retryable startup probe timeout from capacity.
+func TestCatalogStartupProbePreservesDeadlineCause(t *testing.T) {
+	srv := grpc.NewServer()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &conditionalProbeServer{store: newFakeFiler(), mode: "create-deadline"}
+	filerpb.RegisterSeaweedFilerServer(srv, f)
+	joined := make(chan struct{})
+	go func() { defer close(joined); _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Error("filer did not stop")
+		}
+	})
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	f.masters = []string{startMaster(t, &nodesMaster{filers: []string{"127.0.0.1:8888." + port}})}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: lis.Addr().String(), AssignPath: "/blocks"})
+	if client != nil {
+		defer client.Close()
+	}
+	if cat != nil || !errors.Is(err, ErrConditionalHead) || status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("startup lost deadline cause: catalog=%v err=%v code=%s", cat, err, status.Code(err))
+	}
+}
+
+// An unavailable filer fails the census before any conditional HEAD probe.
+func TestCatalogStartupUnreachableFilerKeepsTransportCause(t *testing.T) {
+	srv := grpc.NewServer()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filerpb.RegisterSeaweedFilerServer(srv, &configFiler{err: status.Error(codes.Unavailable, "filer unreachable")})
+	joined := make(chan struct{})
+	go func() { defer close(joined); _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		select {
+		case <-joined:
+		case <-time.After(time.Second):
+			t.Error("filer did not stop")
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: lis.Addr().String(), AssignPath: "/blocks"})
+	if client != nil {
+		defer client.Close()
+	}
+	if cat != nil || !errors.Is(err, ErrNotSingleFiler) || errors.Is(err, ErrConditionalHead) || status.Code(err) != codes.Unavailable {
+		t.Fatalf("unreachable filer lost its own phase/cause: catalog=%v error=%v code=%s", cat, err, status.Code(err))
 	}
 }

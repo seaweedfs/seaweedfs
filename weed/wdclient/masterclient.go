@@ -210,6 +210,111 @@ type MasterClient struct {
 	// there are other masters to try. Only the goroutine that keeps the
 	// client connected uses it.
 	silentMasters map[string]time.Time
+
+	// view is the whole view of the volume servers the vid map holds, from
+	// the leader's first pulse, which follows the volume locations a leader
+	// tells a client that connects, until the map resets for another leader.
+	viewLock sync.Mutex
+	view     volumeServerView
+}
+
+type volumeServerView struct {
+	master     pb.ServerAddress
+	generation uint64 // the vid map generation the view fills
+	wholeSince time.Time
+	heardAt    time.Time
+	// removedAt is when the leader last told of volumes leaving a server.
+	removedAt map[string]time.Time
+}
+
+// viewRemovalGrace is how shortly before the view ends a server may have had
+// volumes removed and still count as in it: a leader that shuts down drops
+// each server's volumes from its topology, and tells its clients, as it
+// closes the server's stream.
+const viewRemovalGrace = constants.MasterPulsePeriod
+
+// VolumeServerView is the whole view of the volume servers a master client
+// holds.
+type VolumeServerView struct {
+	// Servers hold volumes or ec shards in the view, or had some removed
+	// within viewRemovalGrace before HeardAt.
+	Servers []pb.ServerAddress
+	// From is the leader that told it, WholeSince when its first pulse
+	// arrived, and HeardAt when the client last heard from it.
+	From       pb.ServerAddress
+	WholeSince time.Time
+	HeardAt    time.Time
+}
+
+// VolumeServerView returns the whole view of the volume servers the vid map
+// holds, or nothing while it holds none.
+func (mc *MasterClient) VolumeServerView() VolumeServerView {
+	// Held over the vid map read as well: a removal is noted before the
+	// server's locations leave the map, so it is in one read or the other.
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	view := mc.view
+	var removed []pb.ServerAddress
+	for server, at := range view.removedAt {
+		if view.heardAt.Sub(at) <= viewRemovalGrace {
+			removed = append(removed, pb.ServerAddress(server))
+		}
+	}
+	if view.heardAt.IsZero() {
+		return VolumeServerView{}
+	}
+	servers, current := mc.vidMapClient.serversLearnedIn(view.generation)
+	if current != view.generation {
+		return VolumeServerView{}
+	}
+	for _, server := range removed {
+		if !slices.ContainsFunc(servers, server.Equals) {
+			servers = append(servers, server)
+		}
+	}
+	return VolumeServerView{Servers: servers, From: view.master, WholeSince: view.wholeSince, HeardAt: view.heardAt}
+}
+
+// heardWholeView notes that a message from master after its first pulse,
+// which arrived at heardAt, has been applied: the vid map holds the whole view
+// master told, as of heardAt. Not as of the end of applying it, however long
+// that took, which would age out the removals the message brought.
+func (mc *MasterClient) heardWholeView(master pb.ServerAddress, heardAt time.Time) {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	if mc.view.heardAt.IsZero() || !mc.view.master.Equals(master) {
+		mc.view = volumeServerView{master: master, generation: mc.vidMapClient.currentGeneration(), wholeSince: heardAt}
+	}
+	mc.view.heardAt = heardAt
+}
+
+// forgetView drops the whole view, which then counts only once a leader's
+// first pulse starts it over.
+func (mc *MasterClient) forgetView() {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	mc.view = volumeServerView{}
+}
+
+// noteRemoval notes that the leader of the whole view told of volumes leaving
+// server.
+func (mc *MasterClient) noteRemoval(server pb.ServerAddress) {
+	mc.viewLock.Lock()
+	defer mc.viewLock.Unlock()
+	if mc.view.heardAt.IsZero() {
+		return
+	}
+	if mc.view.removedAt == nil {
+		mc.view.removedAt = make(map[string]time.Time)
+	}
+	// A removal VolumeServerView no longer counts never counts again, as the
+	// view is only heard later.
+	for gone, at := range mc.view.removedAt {
+		if mc.view.heardAt.Sub(at) > viewRemovalGrace {
+			delete(mc.view.removedAt, gone)
+		}
+	}
+	mc.view.removedAt[server.ToHttpAddress()] = time.Now()
 }
 
 // SetAnnounceCh sets a channel that must be closed before this client
@@ -321,6 +426,9 @@ func (mc *MasterClient) SetOnVidMapResetFn(fn func()) {
 // resetVidMap starts a new vid map generation and tells OnVidMapReset.
 func (mc *MasterClient) resetVidMap() {
 	mc.vidMapClient.resetVidMap()
+	mc.viewLock.Lock()
+	mc.view = volumeServerView{}
+	mc.viewLock.Unlock()
 	mc.OnVidMapResetLock.RLock()
 	fn := mc.OnVidMapReset
 	mc.OnVidMapResetLock.RUnlock()
@@ -522,11 +630,13 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		silence := time.AfterFunc(silenceTimeout, func() { cancel(errMasterSilent) })
 		defer silence.Stop()
 		pulsing := false
+		var receivedAt time.Time // when the message recv last returned arrived
 		recv := func() (*master_pb.KeepConnectedResponse, error) {
 			if pulsing {
 				silence.Reset(silenceTimeout)
 			}
 			resp, err := stream.Recv()
+			receivedAt = time.Now()
 			silence.Stop()
 			if err == nil && proto.Size(resp) == 0 {
 				pulsing = true
@@ -544,6 +654,13 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 				}
 			case isCanceledErr(err) || ctx.Err() != nil:
 				glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
+			case status.Code(err) == codes.ResourceExhausted:
+				// The master dropped an update to this client, so the vid
+				// map misses it: the view no longer counts, not even until
+				// the next stream starts it over.
+				glog.V(0).Infof("%s.%s masterClient missed updates from %s, reconnecting: %v", mc.FilerGroup, mc.clientType, master, err)
+				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
+				mc.forgetView()
 			default:
 				glog.V(0).Infof("%s.%s masterClient failed to receive from %s: %v", mc.FilerGroup, mc.clientType, master, err)
 				stats.MasterClientConnectCounter.WithLabelValues(stats.FailedToReceive).Inc()
@@ -593,6 +710,11 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 					glog.V(1).Infof("currentMaster %v redirected to leader %v", currentMaster, resp.VolumeLocation.Leader)
 					nextHintedLeader = pb.ServerAddress(resp.VolumeLocation.Leader)
 					stats.MasterClientConnectCounter.WithLabelValues(stats.RedirectedToLeader).Inc()
+					// A master that stopped leading may have dropped an update
+					// to this client, or left one undelivered, just before it
+					// said so. The leader it names is elected already, so a
+					// warm-up that could use this view has taken it.
+					mc.forgetView()
 					return nil
 				}
 				mc.updateVidMap(resp)
@@ -623,6 +745,11 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 					}
 				}
 				mc.OnLockRingUpdateLock.RUnlock()
+			}
+			// Only once the message is applied does the vid map hold the
+			// whole view as of when it arrived.
+			if pulsing {
+				mc.heardWholeView(master, receivedAt)
 			}
 			if err := ctx.Err(); err != nil {
 				if isCanceledErr(err) {
@@ -691,6 +818,9 @@ func (mc *MasterClient) updateVidMap(resp *master_pb.KeepConnectedResponse) {
 		PublicUrl:  resp.VolumeLocation.PublicUrl,
 		DataCenter: resp.VolumeLocation.DataCenter,
 		GrpcPort:   int(resp.VolumeLocation.GrpcPort),
+	}
+	if len(resp.VolumeLocation.DeletedVids) > 0 || len(resp.VolumeLocation.DeletedEcVids) > 0 {
+		mc.noteRemoval(loc.ServerAddress())
 	}
 	stillOnServer := addedVids(resp.VolumeLocation.NewVids, resp.VolumeLocation.DeletedVids)
 	// RemoteVids repeats ids NewVids already carries, so the tier is settled

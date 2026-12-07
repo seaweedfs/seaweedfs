@@ -38,15 +38,22 @@ func startWeedWith(t *testing.T, security string) *weedCluster {
 // process took) is started again on fresh ports.
 func startWeedSized(t *testing.T, security string, sizeMB, max int) *weedCluster {
 	t.Helper()
+	return startWeedOptions(t, "", weedtest.Options{SizeMB: sizeMB, Max: max, Security: security})
+}
+
+// startWeedOptions starts the cluster o shapes, ready once an assign with
+// replication (empty: the master's default) succeeds. o.Ready is set here.
+func startWeedOptions(t *testing.T, replication string, o weedtest.Options) *weedCluster {
+	t.Helper()
 	weed := os.Getenv("CHUNKSTORE_WEED")
 	if weed == "" {
 		t.Skip("CHUNKSTORE_WEED not set")
 	}
 	c := weedtest.Start(t, weed, t.TempDir(), weedtest.Options{
-		SizeMB: sizeMB, Max: max, Security: security,
+		SizeMB: o.SizeMB, Max: o.Max, Security: o.Security, Volumes: o.Volumes,
 		// Ready once an assign succeeds (volume registered, volumes growable).
 		Ready: func(filerGRPC string) error {
-			cl, err := DialSWFS(SWFSConfig{FilerGRPC: filerGRPC, Collection: "swblock", AssignPath: "/swblock/vols/probe"})
+			cl, err := DialSWFS(SWFSConfig{FilerGRPC: filerGRPC, Collection: "swblock", Replication: replication, AssignPath: "/swblock/vols/probe"})
 			if err != nil {
 				return err
 			}

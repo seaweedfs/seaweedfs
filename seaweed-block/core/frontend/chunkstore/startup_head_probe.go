@@ -121,7 +121,7 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	}
 	h := layout.Unclaimed(id, nil)
 	if err := st.UpdateHead(ctx, 0, h, layout.CauseCreate); err != nil {
-		return fmt.Errorf("%w: create disposable %s: %v", ErrConditionalHead, root, err)
+		return fmt.Errorf("%w: create disposable %s: %w", ErrConditionalHead, root, err)
 	}
 	// Only a successful exclusive create establishes cleanup ownership. Cleanup
 	// has its own bounded context, even when the exchange's context expires.
@@ -140,11 +140,17 @@ func (c *BCatalog) checkConditionalHead(ctx context.Context) error {
 	// be refused, not acknowledged. A concurrent sweep may instead make this
 	// probe fail closed; it can never establish conditional support by deletion.
 	err = st.UpdateHead(ctx, 2, h, layout.CauseCreate)
+	if err != nil && !errors.Is(wire.updateError, ErrPrecondition) {
+		return fmt.Errorf("%w: wrong-generation update of %s: %w", ErrConditionalHead, root, err)
+	}
 	if !errors.Is(wire.updateError, ErrPrecondition) {
 		return fmt.Errorf("%w: wrong-generation update of %s was not definitely refused: %v", ErrConditionalHead, root, err)
 	}
 	got, found, err := st.ReadHead(ctx)
-	if err != nil || !found || got.Gen != 1 {
+	if err != nil {
+		return fmt.Errorf("%w: confirm unchanged %s: %w", ErrConditionalHead, root, err)
+	}
+	if !found || got.Gen != 1 {
 		return fmt.Errorf("%w: confirm unchanged %s: found=%v generation=%d error=%v", ErrConditionalHead, root, found, got.Gen, err)
 	}
 	before, _ := h.Encode()

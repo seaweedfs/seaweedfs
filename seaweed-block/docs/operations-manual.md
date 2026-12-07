@@ -431,6 +431,49 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
 `sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
 follow the state-storage and low-write-load guidance in section 1 before restarting.
 
+**The restart budget.** Running volumes keep serving through a blockmaster restart only if blockmaster serves again
+before their leases run out. With the default settings, a holder may serve until 20 s after the start of its last
+successful renewal (the 30 s lease less half the 20 s clock-skew bound), and it schedules the next renewal after a
+third of the time left when the reply arrives. A renewal's round trip, up to its 2 s timeout, comes off that time,
+so when blockmaster stops on a finalized cluster (format level 1, section 7), a holder whose renewals were
+succeeding until then has between about 12 s (13.3 s when renewals answer at once) and 20 s left. On a cluster not
+yet finalized (format level 0) a renewal is also capped at the persisted lease horizon, so a holder can have less. A
+holder whose renewals were already failing, because blockmaster was unhealthy before it stopped, can have less too.
+While blockmaster is away, the holder retries its renewal each time after a third of the time it has left (at least
+50 ms apart), and its link reconnects up to about 2.4 s after blockmaster serves again (its reconnect back-off is
+capped at 2 s, plus jitter). The first retry after that starts with at least two thirds of the time left at the
+reconnect and renews only if its round trip ends before the lease does. So at format level 1 a restart that serves
+again within about 9 s interrupts no holder that was renewing normally when blockmaster answers renewals at once
+after it serves again. When its answers take up to the 2 s timeout, the budget is about 4.5 s: a renewal that starts
+while the link is still connecting waits for the connection with its 2 s deadline running, so it can use up its
+whole timeout before the next retry starts. After 20 s every running volume has fenced. At format level 0 a holder
+can have less time left, so these budgets can be shorter. This assumes blockmaster accepts connections promptly once
+it serves again: a connection attempt that stalls instead of being refused can take up to 5 s more (the link's
+minimum connect timeout), which shortens the budget to about 4 s when blockmaster answers at once and leaves no safe
+restart time when its answers take up to 2 s. A fenced volume stops I/O, its holder exits 75 and is started again by
+its unit 5 s later, and it serves again with its data once blockmaster renews its lease. At format level 1 that is
+at once if the renewal arrives before the volume's lease deadline on blockmaster (30 s after it loads its state at
+startup, later if it renewed the lease since), otherwise at the re-grant barrier: that deadline plus the 20 s
+clock-skew bound, 50 s after the load for a lease not renewed since. On a cluster not yet finalized after an upgrade
+(format level 0), a renewal of a live lease is granted up to the persisted lease horizon and is not delayed for it;
+an expired lease waits for the re-grant barrier, which also waits for the persisted lease horizon plus the
+clock-skew bound, so its recovery can take longer than these figures.
+
+The time to serve again grows with the number of volumes in the cluster spec and with the write load on the
+filesystem that holds blockmaster's state directory. Measured restarts to serving on test hosts:
+
+| Version | State filesystem | Volumes in the cluster spec | Restart to serving |
+|---|---|---|---|
+| v1.1.1 | quiet (no extra write load) | 33 | 7.2 s |
+| v1.1.1 | quiet (no extra write load) | 999 | 44.6 s (every running volume fenced) |
+| v1.1.2 | quiet (no extra write load) | 999 | 5.9 s |
+| v1.1.2 | dedicated, under the buffered-write load of section 1 | not recorded | warm 1.6 s, cold 2.5 s (medians; warm maximum 13.2 s) |
+| v1.1.2 | shared, under the same load | not recorded | warm 31.3 s, cold 122.9 s (medians) |
+
+The budget holds only with the state directory on its own filesystem: on a shared filesystem under write load, a
+restart outlasts every lease. These are measurements, not a promise. Keep the state directory on its own filesystem
+(section 1), restart at low write load on it, and with many volumes in the spec restart in a maintenance window.
+
 blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
 or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
 record and error, ending with `exiting so the supervisor restarts from durable state`,
@@ -525,6 +568,7 @@ Sizes and start time:
 - **`--recover-timeout`** (default 30 s) is a no-progress window, not a total deadline. Each completed recovery step
   renews it, and it pauses while the volume waits for blockmaster. A full window without progress reports
   `recovery_stalled` (section 10).
+- **Startup probe timeout.** Exit 75 with `startup_probe_timeout` means the filer did not complete the startup HEAD probe in time; check the filer is reachable and has free capacity (assign errors); the unit relaunches. In our tests on weed 4.52 and 4.56, after about 17 minutes of create load on a full store (two 1 MB volumes, about 100 creates/s), the filer metadata stalled, so deletes through the filer timed out too. The timing depends on the load. Recover by adding capacity (a volume server or a larger `-max`), not by deleting. A timeout is not a `remote_full` answer.
 - **One live process per volume per host.** A host lock keeps a second process for the same volume out. The
   assignment and the lease keep two hosts apart.
 
@@ -1074,7 +1118,8 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
 | `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
 | `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
-| `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
+| `remote_full` | cuts, snapshots | The chunk store has no space, including when the cut also exhausts its progress window. | Add capacity, then retry. |
+| `cut_stalled` | cuts | The progress window expired without a full-store cause. A full store is reported as `remote_full` instead. | Check store reachability and progress; for a full store, follow `remote_full` above. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
 | `no_progress` (retryable) | snapshot, snapshot-delete | The operation has not settled: a snapshot stalled (for example right after a finalize, section 7), or a snapshot delete's work did not finish in this call. Retrying a snapshot with the same request id settles it, which can take several minutes. | For snapshot, keep retrying with the same id. For snapshot-delete, every run prints its own line `chunkstore: metadata change guard:`, and the first run also prints `snapshot-delete NAME@G request id ...`. Repeat it with the same request id and `--gen G` only if all of these hold: the volume's holder reports `metadata_guard` `filer_chunk_condition` in its `/status/chunk`, and so did every holder process of this volume since the first run; no run of this delete came from a v1.1.1 `sw-block`; every run so far printed `filer_chunk_condition` (SeaweedFS 4.41 or later). Otherwise, or as soon as a run prints `page_reread_only` or no such line, do not repeat it by hand: a resume can stop the volume's snapshot deletes and cleaning (see the snapshot delete known issue in the [v1.1.2 notes](releases/v1.1.2.md)). Without `--gen` a repeat whose original receipt has retired resolves NAME again and can delete a newer snapshot of the same name. |
@@ -1159,6 +1204,57 @@ In every v1.1.x:
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
+- **SeaweedFS rack or data center outage (SeaweedFS releases up to 4.56).** When a SeaweedFS data center or rack is down
+  and the chunk replication cannot be placed, SeaweedFS does not refuse the upload; each upload waits until it times out.
+
+  - **Guest I/O** continues.
+  - **Checkpoints and snapshots** cannot complete:
+    - a cut answers `cut_stalled` (retryable) after its progress window;
+    - a snapshot reports `no_progress`; repeat it with the same `--request-id` after recovery (if it used
+      `--expires`, follow **Snapshots with `--expires`** under "After an unknown outcome" in section 10: a repeated
+      `--expires` computes a new expiry, which the holder refuses as a changed request);
+    - nothing partial is published.
+  - **A restore** answers `outcome_unknown` and leaves its target pending; resume it with the same request ID after
+    recovery.
+  - **A plain detach** stops guest I/O while its final cut runs, then answers `cut_stalled` with the text
+    `detach outcome unknown; I/O stays stopped`, or `outcome_unknown` when the command's observation window or
+    its `--deadline` ends first. Either answer says the outcome was open and I/O stopped when it was given; the
+    command's window runs on its own clock, so by then the host may already have settled the detach and resumed
+    serving. Read the settlement log line below before acting.
+    - The volume host settles the detach, with one of three outcomes:
+      - It proves that nothing was published, resumes serving and logs
+        `durable: detach of volume=V aborted, nothing published; serving resumed`. This is a log-confirmed abort, as in
+        [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach). After the outage, wait
+        for the old handle's retention to expire, repeat steps 1 and 2 and detach again.
+      - It finds that the detach was published and logs `durable: unknown stop of volume=V resolved: detached`; it
+        reports no seal. Check the sealed HEAD with `ops chunk show` and continue the hand-over as that section
+        describes.
+      - It finds another holder's or a newer HEAD and logs `durable: unknown stop of volume=V resolved: fenced`. It
+        stops retrying and does not resume serving. This does not tell whether the original detach was published
+        before the HEAD changed. Keep the writer stopped and investigate who owns the HEAD before any hand-over.
+    - While it logs `durable: unknown stop of volume=V waiting for filer: ...` (for example, because the filer is
+      also unreachable), keep the writer stopped and leave the volume host running. It keeps retrying the settlement
+      until the filer answers with one of the outcomes above.
+    - If no settlement line appears (the holder can also complete the detach itself after the command gave up), follow
+      [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach): query the original cut
+      handle if the command printed a cut id, and check the HEAD with `ops chunk show` against the holder, epoch and
+      HEAD claim saved before the detach.
+
+  Do not start plain detaches or restores during the outage. SeaweedFS releases that carry degraded volume growth
+  complete these operations with fewer copies, but only for a placement of three or more copies and only while the
+  surviving servers fit one of its smaller placements: at least two copies, each on its own server, in no more data
+  centers than the placement asks for. So a two-copy placement such as `010` (section 0) still stalls while its second
+  rack is down, and so does `011` on two racks when the rack with two of its servers is down and one server remains,
+  or when the survivors are one server in each of two data centers.
+- **Fewer copies during a SeaweedFS topology outage** (from the first SeaweedFS release that grows degraded volumes
+  (#13178; not in 4.56 or earlier)). While a data center, rack or server is down, SeaweedFS can
+  grow a volume with fewer copies than `--chunk-replication` asks for (at least 2, each on its own surviving server, so
+  only a placement of three or more copies, such as `200` or `011`, has a fallback), so checkpoints taken then hold
+  fewer copies until `volume.fix.replication -apply` runs: after `lock` in `weed shell`, or from the default admin
+  script job when `weed admin` runs with a worker. Without `-apply` the command only lists these volumes as under
+  replicated. A placement that fails for lack of free volume slots still fails. After `-apply`, run the command again
+  without `-apply`: a volume it still lists is still under replicated (with no free slot, `-apply` prints `no progress
+  made on N under replicated volumes` and stops); add capacity, then run `-apply` again.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
 - **The finalize is one-way** (section 7).
@@ -1353,6 +1449,12 @@ export SW_BLOCK_TLS_CA=/etc/sw-block/tls/ca.crt
 ```
 
 An ordinary user's exported variables are not automatically passed through `sudo`.
+
+Each time a CA file is loaded, every PEM block it skips logs one line: `CA bundle "PATH": skipped block N:
+reason=CLASS`, with N counted from 1 and CLASS `x509_parse_error` (the block does not parse as a certificate),
+`not_certificate` (another PEM type) or `pem_headers` (a certificate block with PEM headers). The line carries no
+content from the block. Fix or remove block N before relying on that root, for example during CA rotation. The other
+loadable roots stay in use; a bundle with no loadable certificate is refused as local credentials (exit 78).
 
 On A, section 2's spec must list **both** nodes, with data/control addresses from the table above. Keep v1's
 4 GiB geometry and initial placement `s1/r1`. In `/etc/sw-block/blockmaster.env`, keep section 2's topology,

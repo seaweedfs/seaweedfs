@@ -12,6 +12,13 @@ func (entry *Entry) IsInRemoteOnly() bool {
 	return len(entry.GetChunks()) == 0 && entry.Remote != nil && entry.Remote.RemoteSize > 0
 }
 
+// sameRemoteObject reports whether two stamps describe the same generation of
+// a remote object.
+func sameRemoteObject(a, b *filer_pb.RemoteEntry) bool {
+	return a != nil && b != nil && a.RemoteETag == b.RemoteETag &&
+		a.RemoteMtime == b.RemoteMtime && a.RemoteSize == b.RemoteSize
+}
+
 // MergeRemoteContentEncoding stamps the remote object's Content-Encoding into the
 // entry extended attributes so HTTP and S3 reads return the header. An unset
 // remote value (a listing that does not report encodings) leaves the attribute

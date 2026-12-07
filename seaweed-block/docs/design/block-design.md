@@ -407,6 +407,8 @@ payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
 cut returns `cut_stalled` and retains completed immutable work for retry,
+unless the error chain contains a full-store cause: that answers `remote_full`
+so the operator can add capacity,
 provided no publication is uncertain. An observed manual worker settles a
 lost publish answer by reading HEAD within the same window. A completed
 read of its own proposal renews W and raises its sequence only while authority

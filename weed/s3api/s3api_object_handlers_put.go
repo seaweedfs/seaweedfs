@@ -754,6 +754,13 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if checksumErrCode != s3err.ErrNone {
 		return "", checksumErrCode, SSEResponseMetadata{}
 	}
+	// S3 attaches a CRC64NVME to every object uploaded without a checksum:
+	// https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+	// PutObject returns it; UploadPart returns a checksum only when one was sent.
+	echoChecksum := checksumAlgo != ChecksumAlgorithmNone || !isMultipartPartRequest(r)
+	if checksumAlgo == ChecksumAlgorithmNone {
+		checksumAlgo, checksumHeaderName = ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME
+	}
 	var checksumHash hash.Hash
 	if checksumAlgo != ChecksumAlgorithmNone {
 		checksumHash = getCheckSumWriter(checksumAlgo)
@@ -1062,6 +1069,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(checksumHeaderName)
 		entry.Extended[s3_constants.ExtChecksumValue] = []byte(checksumBase64)
+		if !isMultipartPartRequest(r) {
+			// A single PUT's checksum covers the whole object, whatever the algorithm.
+			entry.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeFullObject)
+		}
 		glog.V(3).Infof("putToFiler: stored checksum %s=%s for %s", checksumHeaderName, checksumBase64, filePath)
 	}
 
@@ -1096,9 +1107,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 	}
 
-	// Copy user metadata and standard headers
+	// Copy user metadata and standard headers. An empty user metadata value is
+	// kept, as S3 does and as CreateMultipartUpload and CopyObject already do.
 	for k, v := range r.Header {
-		if len(v) > 0 && len(v[0]) > 0 {
+		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
 			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
 				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
 				// We store them as they come in (after canonicalization) to preserve the user's intent
@@ -1357,10 +1369,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	BucketTrafficReceived(chunkResult.TotalSize, r)
 
 	// Build SSE response metadata with encryption details
-	responseMetadata := SSEResponseMetadata{
-		SSEType:            sseType,
-		ChecksumHeaderName: checksumHeaderName,
-		ChecksumValue:      checksumBase64,
+	responseMetadata := SSEResponseMetadata{SSEType: sseType}
+	if echoChecksum {
+		responseMetadata.ChecksumHeaderName = checksumHeaderName
+		responseMetadata.ChecksumValue = checksumBase64
 	}
 
 	// For SSE-KMS, include key ID and bucket-key-enabled flag from stored metadata

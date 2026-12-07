@@ -6,6 +6,7 @@ import (
 	stdpath "path"
 	"strings"
 
+	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
@@ -24,6 +25,19 @@ const (
 	PermAdmin     = "admin"
 	PermReadWrite = "readwrite"
 )
+
+// errPermissionDenied is os.ErrPermission that clients also see as
+// SSH_FX_PERMISSION_DENIED. pkg/sftp maps only syscall errors to that status
+// and answers a bare os.ErrPermission with SSH_FX_FAILURE.
+var errPermissionDenied error = permissionDenied{}
+
+type permissionDenied struct{}
+
+func (permissionDenied) Error() string { return os.ErrPermission.Error() }
+
+func (permissionDenied) Unwrap() []error {
+	return []error{os.ErrPermission, sftp.ErrSSHFxPermissionDenied}
+}
 
 // Entry represents a filesystem entry with attributes
 type Entry struct {
@@ -57,7 +71,7 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 
 	if fs.user == nil {
 		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 
 	// Special case for "create" or "write" permissions on non-existent paths
@@ -69,7 +83,7 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 		if err == os.ErrNotExist {
 			parentPath := stdpath.Dir(path)
 			if parentPath == path {
-				return os.ErrPermission
+				return errPermissionDenied
 			}
 			// Check if user can write to the parent directory
 			return fs.CheckFilePermission(parentPath, perm)
@@ -84,7 +98,7 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
 	if fs.user == nil {
 		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	var err error
 
@@ -124,7 +138,7 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 		}
 	}
 	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", fs.user.Username, path, perm)
-	return os.ErrPermission
+	return errPermissionDenied
 }
 
 // pathWithin reports whether candidate is base itself or a descendant of base,
