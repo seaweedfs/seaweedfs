@@ -99,7 +99,7 @@ require (
 	github.com/tidwall/match v1.2.0
 	github.com/tikv/client-go/v2 v2.0.7
 	github.com/tsuna/gohbase v0.0.0-20201125011725-348991136365
-	github.com/twmb/avro v1.9.0
+	github.com/twmb/avro v1.11.0
 	github.com/twpayne/go-geom v1.6.1
 	github.com/tylertreat/BoomFilters v0.0.0-20210315201527-1a82519a3e43
 	github.com/valyala/bytebufferpool v1.0.0
