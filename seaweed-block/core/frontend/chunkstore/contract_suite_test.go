@@ -746,6 +746,7 @@ func cellFullStoreProbeUnderAssignLoad(t *testing.T, tg contractTarget, dir stri
 	stop := make(chan struct{})
 	var mu sync.Mutex
 	classes := map[string]int{}
+	sample := map[string]string{} // the first text of each failing class
 	var slowest time.Duration
 	var wg sync.WaitGroup
 	for w := 0; w < k; w++ {
@@ -777,6 +778,9 @@ func cellFullStoreProbeUnderAssignLoad(t *testing.T, tg contractTarget, dir stri
 				}
 				mu.Lock()
 				classes[class]++
+				if _, seen := sample[class]; !seen && err != nil {
+					sample[class] = err.Error()
+				}
 				if took > slowest {
 					slowest = took
 				}
@@ -801,7 +805,7 @@ func cellFullStoreProbeUnderAssignLoad(t *testing.T, tg contractTarget, dir stri
 		class = "error"
 	}
 	t.Logf("E5xE6 probe with %d writers on a full store: %s after %s (ErrConditionalHead=%v): %v", k, class, wait.Round(time.Millisecond), errors.Is(perr, ErrConditionalHead), perr)
-	t.Logf("E5xE6 writers' answers: %v; slowest put %s", classes, slowest.Round(time.Millisecond))
+	t.Logf("E5xE6 writers' answers: %v; slowest put %s; first text per class: %q", classes, slowest.Round(time.Millisecond), sample)
 	if classes["ok"] > 0 {
 		t.Fatalf("a full store accepted %d puts under load; the cell needs a store that stays full", classes["ok"])
 	}
