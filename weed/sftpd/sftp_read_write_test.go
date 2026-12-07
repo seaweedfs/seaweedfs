@@ -360,26 +360,29 @@ func TestTruncateThenGrowReadsZeros(t *testing.T) {
 	}
 }
 
-// A cached remote-backed file truncated to nothing reads as empty: with its
-// local copy gone it looks remote-only, and opening it must not fetch the
-// object the truncate replaced.
-func TestTruncatedRemoteFileReadsEmpty(t *testing.T) {
+// A cached remote-backed file cut by a truncate reads as zeros, also once it
+// grows again: with its local copy gone it looks remote-only, and opening it
+// must not fetch the object the truncate replaced.
+func TestTruncatedRemoteFileReadsZeros(t *testing.T) {
 	rw := newRWTest(t, PermAll)
 	rw.fake.mu.Lock()
 	rw.fake.entries["/buckets/b/rw.txt"].RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 6}
 	rw.fake.mu.Unlock()
-	if err := rw.client.Truncate("/b/rw.txt", 0); err != nil {
-		t.Fatalf("truncate: %v", err)
-	}
-	rw.fake.mu.Lock()
-	rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
-	rw.fake.mu.Unlock()
-	f, err := rw.client.Open("/b/rw.txt")
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer f.Close()
-	if got, err := io.ReadAll(f); err != nil || len(got) != 0 {
-		t.Fatalf("read %q (err=%v), want empty", got, err)
+	for _, size := range []int64{0, 3} {
+		if err := rw.client.Truncate("/b/rw.txt", size); err != nil {
+			t.Fatalf("truncate to %d: %v", size, err)
+		}
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
+		rw.fake.mu.Unlock()
+		f, err := rw.client.Open("/b/rw.txt")
+		if err != nil {
+			t.Fatalf("open at %d bytes: %v", size, err)
+		}
+		got, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil || string(got) != strings.Repeat("\x00", int(size)) {
+			t.Fatalf("read %q (err=%v), want %d zeros", got, err, size)
+		}
 	}
 }

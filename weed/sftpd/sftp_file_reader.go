@@ -46,8 +46,7 @@ func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry
 	if entry.SSEType() != filer_pb.SSEType_NONE {
 		return nil, errEncryptedContent
 	}
-	// a remote-only entry truncated to nothing holds no content to fetch
-	if len(entry.Content) == 0 && entry.IsInRemoteOnly() && entry.GetAttributes().GetFileSize() > 0 {
+	if isDroppedLocalCopy(entry) {
 		var err error
 		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
 			return nil, err
@@ -79,6 +78,13 @@ func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry
 		return nil, fmt.Errorf("read %s: %w", absPath, err)
 	}
 	return chunkReaderAt{ctx, group, size}, nil
+}
+
+// isDroppedLocalCopy reports an entry whose content only its remote object
+// holds. A truncate drops the local chunks too but moves the size off the
+// object's, as filer.remote.sync tells them apart, and then reads as zeros.
+func isDroppedLocalCopy(entry *filer_pb.Entry) bool {
+	return !filer.HasData(entry) && entry.IsInRemoteOnly() && entry.GetAttributes().GetFileSize() == uint64(entry.RemoteEntry.RemoteSize)
 }
 
 // downloadRemoteEntry has the filer copy content only a remote store holds
