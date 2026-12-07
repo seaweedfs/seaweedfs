@@ -107,7 +107,9 @@ systemd and root access.
    `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. To size the
    host, see [size a host](operator-guide.md#size-a-host). If that directory is on its own mount, order each volume
    unit after it: `sudo systemctl edit sw-blockvolume@<volume>` and add `[Unit]` `RequiresMountsFor=<durable-root>`.
-   A volume started on an unmounted directory finds its local root empty and exits 78 `missing_local_root`.
+   This orders the unit after the mount; it is not a check that the data filesystem is mounted. A workspace-chunk
+   volume restarted with a fresh root while live HEAD still names its assigned holder at the same epoch exits 78
+   `missing_local_root`.
 
 4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Two limits
    apply to any layout:
