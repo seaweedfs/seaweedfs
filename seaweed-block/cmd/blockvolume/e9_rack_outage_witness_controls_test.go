@@ -32,9 +32,9 @@ func (c *e9FakeClock) sleep(d time.Duration) {
 
 // e9Script is a probe answering a fixed sequence, each probe taking cost
 // on the clock; past the end it answers a deadline.
-func e9Script(clk *e9FakeClock, cost time.Duration, seq ...e9AssignResult) (func() (e9AssignResult, string), *int) {
+func e9Script(clk *e9FakeClock, cost time.Duration, seq ...e9AssignResult) (func(time.Time) (e9AssignResult, string), *int) {
 	n := 0
-	return func() (e9AssignResult, string) {
+	return func(time.Time) (e9AssignResult, string) {
 		clk.t = clk.t.Add(cost)
 		r := e9AssignDeadline
 		if n < len(seq) {
@@ -85,6 +85,71 @@ func TestE9AssignWitness(t *testing.T) {
 			}
 		})
 	}
+}
+
+// e9TimedProbe is one scripted probe: its answer and how long it takes.
+type e9TimedProbe struct {
+	r    e9AssignResult
+	cost time.Duration
+}
+
+// e9TimedScript answers seq in order, each probe taking its own cost on
+// the clock, and records the deadline each probe was handed and the
+// budget it had left (deadline minus the clock at dispatch).
+func e9TimedScript(clk *e9FakeClock, seq ...e9TimedProbe) (func(time.Time) (e9AssignResult, string), *[]time.Duration) {
+	var budgets []time.Duration
+	n := 0
+	return func(deadline time.Time) (e9AssignResult, string) {
+		budgets = append(budgets, deadline.Sub(clk.t))
+		p := e9TimedProbe{e9AssignDeadline, time.Second}
+		if n < len(seq) {
+			p = seq[n]
+		}
+		n++
+		clk.t = clk.t.Add(p.cost)
+		return p.r, fmt.Sprintf("probe %d", n)
+	}, &budgets
+}
+
+// The witness's bound is absolute: no probe is dispatched at or after it,
+// each probe is handed it to bound its own call, a refusal answered after
+// it is late and does not count, and a deadline answered a hair after it
+// (the probe's own clamped timeout) still counts, so three deadlines stay
+// UNKNOWN.
+func TestE9AssignWitnessBoundIsAbsolute(t *testing.T) {
+	const bound = 10 * time.Second
+	t.Run("no dispatch at the deadline", func(t *testing.T) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		probe, budgets := e9TimedScript(clk, e9TimedProbe{rD, 5 * time.Second}, e9TimedProbe{rD, 5 * time.Second}, e9TimedProbe{rR, time.Second})
+		got, w := e9AwaitAssignRefusal(bound, clk.now, clk.sleep, probe)
+		if got != e9AssignFail || len(*budgets) != 2 {
+			t.Fatalf("verdict %v after %d probes (%v), want fail after 2: a probe dispatched at the deadline", got, len(*budgets), w)
+		}
+	})
+	t.Run("each probe is handed the time left", func(t *testing.T) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		probe, budgets := e9TimedScript(clk, e9TimedProbe{rD, 4 * time.Second}, e9TimedProbe{rD, 4 * time.Second}, e9TimedProbe{rD, 2 * time.Second})
+		got, _ := e9AwaitAssignRefusal(bound, clk.now, clk.sleep, probe)
+		want := []time.Duration{10 * time.Second, 6 * time.Second, 2 * time.Second}
+		if got != e9AssignUnknown || fmt.Sprint(*budgets) != fmt.Sprint(want) {
+			t.Fatalf("verdict %v, budgets %v, want UNKNOWN and %v", got, *budgets, want)
+		}
+	})
+	t.Run("a refusal answered after the deadline does not count", func(t *testing.T) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		probe, budgets := e9TimedScript(clk, e9TimedProbe{rR, time.Second}, e9TimedProbe{rR, 8 * time.Second}, e9TimedProbe{rR, 3 * time.Second})
+		got, w := e9AwaitAssignRefusal(bound, clk.now, clk.sleep, probe)
+		if got != e9AssignFail || len(*budgets) != 3 || w.late != 1 {
+			t.Fatalf("verdict %v after %d probes, late %d (%v), want fail after 3 with the third late", got, len(*budgets), w.late, w)
+		}
+	})
+	t.Run("a deadline a hair late still counts", func(t *testing.T) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		probe, _ := e9TimedScript(clk, e9TimedProbe{rD, 4 * time.Second}, e9TimedProbe{rD, 4 * time.Second}, e9TimedProbe{rD, 2*time.Second + time.Millisecond})
+		if got, w := e9AwaitAssignRefusal(bound, clk.now, clk.sleep, probe); got != e9AssignUnknown {
+			t.Fatalf("verdict %v (%v), want UNKNOWN", got, w)
+		}
+	})
 }
 
 // A deadline does not count as a refusal: three refusals with deadlines

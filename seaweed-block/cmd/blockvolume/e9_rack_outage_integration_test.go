@@ -190,7 +190,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = assignConn.Close() })
 	assignClient := filerpb.NewSeaweedFilerClient(assignConn)
-	assign := func() (e9AssignResult, string) {
+	assign := func(deadline time.Time) (e9AssignResult, string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
@@ -200,7 +200,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	// With every rack up the same probe is granted: a refusal after the stop
 	// is the outage's, not the probe's.
-	if r, text := assign(); r != e9AssignGranted {
+	if r, text := assign(time.Now().Add(30 * time.Second)); r != e9AssignGranted {
 		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", r, text)
 	}
 	cluster.stopProc(t, w4VolumeProc(len(racks)-1))

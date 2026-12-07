@@ -67,6 +67,7 @@ func e9ClassifyAssign(ar *filerpb.AssignVolumeResponse, err error) (e9AssignResu
 // row end it UNKNOWN.
 type e9AssignWitness struct {
 	refused, deadlineRun       int
+	late                       int // refusals answered after the bound, not counted
 	probes, deadlines, granted int
 	unanswered                 []string
 	lastRefusal, lastDeadline  string
@@ -111,14 +112,14 @@ func (w *e9AssignWitness) String() string {
 // refusals in a row), is unknown (three deadlines in a row), or the bound
 // passes before either (fail). A probe is started only before the bound;
 // after a granted or unanswered probe it waits 500 ms.
-func e9AwaitAssignRefusal(bound time.Duration, now func() time.Time, sleep func(time.Duration), probe func() (e9AssignResult, string)) (e9AssignVerdict, *e9AssignWitness) {
+func e9AwaitAssignRefusal(bound time.Duration, now func() time.Time, sleep func(time.Duration), probe func(deadline time.Time) (e9AssignResult, string)) (e9AssignVerdict, *e9AssignWitness) {
 	w := &e9AssignWitness{}
 	deadline := now().Add(bound)
 	for {
 		if now().After(deadline) {
 			return e9AssignFail, w
 		}
-		r, text := probe()
+		r, text := probe(deadline)
 		if v := w.observe(r, text); v != e9AssignContinue {
 			return v, w
 		}
