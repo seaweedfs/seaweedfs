@@ -39,12 +39,41 @@ func (a *volumeDeleteAuthority) reserveLocked(ctx context.Context) error {
 	if h.lifecycle == nil {
 		return errors.New("workspace delete: lifecycle store unavailable")
 	}
+	// persist runs under the publisher's lock: each durable write's line,
+	// with the epoch, is written once the reservation returns. Only a write
+	// that changed the reservation is a step (after a master restart the same
+	// delete persists its unchanged reservation again).
+	before, held := h.lifecycle.Deletions.Get(a.volume)
+	var admitted, committed *lifecycle.DeletionReservation
+	var admittedAt, committedAt time.Time
+	defer func() {
+		if admitted == nil && committed == nil {
+			return
+		}
+		epoch := h.authorityEpoch(a.volume)
+		if admitted != nil {
+			h.logDeleteStep(deleteStepRecorded, a.volume, admitted.Tokens, epoch, admitted.State, admittedAt)
+		}
+		if committed != nil {
+			h.logDeleteStep(deleteStepCommitted, a.volume, committed.Tokens, epoch, committed.State, committedAt)
+		}
+	}()
 	persist := func() error {
-		if _, err := h.lifecycle.Deletions.Admit(a.volume, a.token); err != nil {
+		r, err := h.lifecycle.Deletions.Admit(a.volume, a.token)
+		if err != nil {
 			return err
 		}
-		_, err := h.lifecycle.Deletions.Commit(a.volume, a.token)
-		return err
+		if recorded, _ := newReservationSteps(before, held, r, a.token); recorded {
+			admitted, admittedAt = &r, time.Now()
+		}
+		c, err := h.lifecycle.Deletions.Commit(a.volume, a.token)
+		if err != nil {
+			return err
+		}
+		if _, now := newReservationSteps(before, held, c, a.token); now {
+			committed, committedAt = &c, time.Now()
+		}
+		return nil
 	}
 	// The delete without the holder's acknowledgement (a live lease does
 	// not refuse the reservation, which stops every grant) is admitted only

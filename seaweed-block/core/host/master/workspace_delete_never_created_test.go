@@ -2,6 +2,7 @@ package master
 
 import (
 	"context"
+	"log"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,13 @@ import (
 // primary holds a live lease, and, when established, records its stores.
 func neverCreatedVolume(t *testing.T, established bool) (*Host, control.LifecycleServiceClient, control.WorkspaceServiceClient, *control.WorkspaceIdentity, *atomic.Int64) {
 	t.Helper()
+	return neverCreatedVolumeLogged(t, established, nil)
+}
+
+// neverCreatedVolumeLogged is neverCreatedVolume whose master logs to lg (nil:
+// the default), installed before the master starts.
+func neverCreatedVolumeLogged(t *testing.T, established bool, lg *log.Logger) (*Host, control.LifecycleServiceClient, control.WorkspaceServiceClient, *control.WorkspaceIdentity, *atomic.Int64) {
+	t.Helper()
 	// The lease clock is the master's (server configuration): the test
 	// moves it past the lease horizon.
 	nowNS := &atomic.Int64{}
@@ -25,6 +33,9 @@ func neverCreatedVolume(t *testing.T, established bool) (*Host, control.Lifecycl
 		return authority.WorkspaceHead{Gen: 2}, authority.ErrWorkspaceHeadUnclaimed
 	}, func(h *Host) {
 		authority.WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, nowNS.Load()) })(h.Publisher())
+		if lg != nil {
+			h.log = lg
+		}
 	})
 	reviewCreate(t, conn, ctx, "v")
 	ws := control.NewWorkspaceServiceClient(conn)
