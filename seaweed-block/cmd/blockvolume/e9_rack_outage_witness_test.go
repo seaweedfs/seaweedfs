@@ -177,51 +177,45 @@ type e9Repeat struct {
 	why          string   // why the repeat ended without a recovery
 }
 
-// e9RepeatWithin repeats attempt every `every` while it answers retryable,
+// e9RepeatWithin repeats attempt (on weedtest.BoundedPoll) every `every` while it answers retryable,
 // with one deadline bounding all of it: no attempt is dispatched at or past
 // the deadline, attempt is handed the deadline to bound its own requests,
 // the wait between tries ends by the deadline, and a success answered after
 // the deadline is recorded as late, not as a recovery.
 func e9RepeatWithin(deadline time.Time, every time.Duration, now func() time.Time, sleep func(time.Duration), attempt func(deadline time.Time) e9Try) e9Repeat {
 	var res e9Repeat
-	for {
+	p := weedtest.BoundedPoll(deadline, now, sleep, func(d time.Time) (time.Time, func() (bool, time.Duration)) {
 		start := now()
-		if !start.Before(deadline) {
-			res.why = fmt.Sprintf("the deadline passed before try %d", res.tries+1)
-			return res
-		}
-		res.tries++
-		r := attempt(deadline)
+		r := attempt(d)
 		at := now()
+		res.tries++
 		if res.tries == 1 {
 			res.first = r
 		}
 		res.last = r
-		late := at.After(deadline)
-		switch {
-		case late:
-			res.observations = append(res.observations, fmt.Sprintf("try %d answered %s after the deadline: %s", res.tries, at.Sub(deadline), r.summary))
-		case !r.answered:
-			res.observations = append(res.observations, fmt.Sprintf("try %d unanswered after %s: %s", res.tries, at.Sub(start), r.summary))
+		if at.After(d) {
+			res.observations = append(res.observations, fmt.Sprintf("try %d answered %s after the deadline: %s", res.tries, at.Sub(d), r.summary))
+			return at, nil // late: BoundedPoll never applies it
 		}
-		switch {
-		case late:
-			res.why = fmt.Sprintf("try %d answered after the deadline", res.tries)
-			return res
-		case r.ok:
-			res.ok = true
-			return res
-		case !r.retryable:
-			res.why = fmt.Sprintf("try %d answered not retryable", res.tries)
-			return res
+		return at, func() (bool, time.Duration) {
+			if !r.answered {
+				res.observations = append(res.observations, fmt.Sprintf("try %d unanswered after %s: %s", res.tries, at.Sub(start), r.summary))
+			}
+			switch {
+			case r.ok:
+				res.ok = true
+				return true, 0
+			case !r.retryable:
+				res.why = fmt.Sprintf("try %d answered not retryable", res.tries)
+				return true, 0
+			}
+			return false, every
 		}
-		wait := min(every, deadline.Sub(now()))
-		if wait <= 0 {
-			res.why = fmt.Sprintf("the deadline passed after try %d", res.tries)
-			return res
-		}
-		sleep(wait)
+	})
+	if !p.OK {
+		res.why = p.Why
 	}
+	return res
 }
 
 // e9ConnSet is the connections a write probe opened. Once closed, a

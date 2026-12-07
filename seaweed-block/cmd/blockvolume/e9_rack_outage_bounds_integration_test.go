@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -148,5 +149,117 @@ func TestNVMeIOCommandBound(t *testing.T) {
 	d.ioCmd(0x1, 0, 1)
 	if left := plain.deadline.Sub(t0); left < nvmeIODeadline-time.Second {
 		t.Fatalf("an I/O command without a bound got %s; want the default %s", left, nvmeIODeadline)
+	}
+}
+
+// e9HandleServer admits a snapshot (202, running) and a cut (202,
+// in_progress) and answers each handle read with read(n, running), n
+// counting the reads from 1; running is the body of a read that finds the
+// operation still running (200 on a snapshot handle, 202 on a cut's).
+func e9HandleServer(t *testing.T, read func(n int64, w http.ResponseWriter, running func())) (string, *atomic.Int64) {
+	var reads atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/chunk/snapshot":
+			w.Header().Set("Location", "/h")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"handle":"/h","state":"running"}`))
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"code":"in_progress","cutID":"c1"}`))
+		default:
+			read(reads.Add(1), w, func() {
+				if r.URL.Path == "/h" {
+					_, _ = w.Write([]byte(`{"state":"running"}`))
+					return
+				}
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"code":"in_progress"}`))
+			})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://"), &reads
+}
+
+// The handle reads repeat under the call's one deadline: an operation
+// still running at the deadline is no answer, reached by the deadline after
+// more than one read.
+func TestE9HandleReadsEndByTheDeadline(t *testing.T) {
+	addr, reads := e9HandleServer(t, func(_ int64, _ http.ResponseWriter, running func()) { running() })
+	for _, c := range []struct {
+		name string
+		call func(deadline time.Time) (code, message string)
+	}{
+		{"snapshot", func(d time.Time) (string, string) { a := e9SnapshotBy(t, addr, "s", d); return a.code, a.message }},
+		{"cut", func(d time.Time) (string, string) {
+			a := e9HandleBy(t, addr, "/chunk/cut", map[string]any{"volumeID": "v1"}, d)
+			return a.code, a.message
+		}},
+	} {
+		reads.Store(0)
+		t0 := time.Now()
+		code, msg := c.call(t0.Add(2500 * time.Millisecond))
+		took := time.Since(t0)
+		if code != "no_answer" || !strings.Contains(msg, "at the deadline") || took > 3*time.Second {
+			t.Errorf("%s: %s %q after %s; want no_answer at the 2.5s deadline", c.name, code, msg, took)
+		}
+		if n := reads.Load(); n < 2 {
+			t.Errorf("%s: %d handle reads, want the read repeated", c.name, n)
+		}
+	}
+}
+
+// An answer a handle read gives in time is taken: a success, and a refusal
+// of the handle read as a refusal.
+func TestE9HandleReadsTakeTheAnswerInTime(t *testing.T) {
+	addr, _ := e9HandleServer(t, func(n int64, w http.ResponseWriter, running func()) {
+		if n%2 == 1 {
+			running()
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":"","state":"succeeded","headGen":7}`))
+	})
+	deadline := time.Now().Add(time.Minute)
+	if a := e9SnapshotBy(t, addr, "s", deadline); a.code != "ok" || a.state != "succeeded" {
+		t.Errorf("snapshot: %+v, want succeeded", a)
+	}
+	if a := e9HandleBy(t, addr, "/chunk/cut", map[string]any{"volumeID": "v1"}, deadline); a.code != "ok" || a.headGen == nil || *a.headGen != 7 {
+		t.Errorf("cut: %+v, want ok at HEAD gen 7", a)
+	}
+
+	refused, _ := e9HandleServer(t, func(_ int64, w http.ResponseWriter, _ func()) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"no_handle","message":"gone"}`))
+	})
+	if a := e9SnapshotBy(t, refused, "s", deadline); a.state != "handle refused" || a.status != http.StatusNotFound {
+		t.Errorf("snapshot: %+v, want the handle read refused (404)", a)
+	}
+}
+
+// A handle answer read after the deadline is late: never taken, even a
+// success, and the call says so.
+func TestE9LateHandleAnswerIsNoAnswer(t *testing.T) {
+	var late atomic.Bool
+	old := e9Now
+	e9Now = func() time.Time {
+		if late.Load() {
+			return time.Now().Add(time.Hour)
+		}
+		return time.Now()
+	}
+	t.Cleanup(func() { e9Now = old })
+	addr, _ := e9HandleServer(t, func(_ int64, w http.ResponseWriter, _ func()) {
+		late.Store(true) // the clock reads past the deadline from this answer on
+		_, _ = w.Write([]byte(`{"code":"","state":"succeeded"}`))
+	})
+	deadline := time.Now().Add(time.Minute)
+	if a := e9SnapshotBy(t, addr, "s", deadline); a.code != "no_answer" || !strings.Contains(a.message, "after the deadline") {
+		t.Errorf("snapshot: %+v, want no_answer naming the late handle answer", a)
+	}
+	late.Store(false)
+	if a := e9HandleBy(t, addr, "/chunk/cut", map[string]any{"volumeID": "v1"}, deadline); a.code != "no_answer" || !strings.Contains(a.message, "after the deadline") {
+		t.Errorf("cut: %+v, want no_answer naming the late handle answer", a)
 	}
 }

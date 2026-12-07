@@ -551,13 +551,13 @@ func e9WriteProbeAt(addr string, deadline time.Time) string {
 		}
 		done <- "completed"
 	}()
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
 	select {
 	case r := <-done:
 		conns.closeAll()
 		return e9ProbeResult(deadline, r)
-	case <-timer.C:
+	case <-ctx.Done():
 		conns.closeAll()
 		return "no answer by the deadline"
 	}
@@ -729,39 +729,59 @@ func e9SnapshotBy(t *testing.T, addr, name string, deadline time.Time) e9SnapAns
 	if location == "" {
 		location = r.Handle
 	}
-	for r.State != "succeeded" && r.State != "refused" && r.State != "stalled" {
+	terminal := func(state string) bool { return state == "succeeded" || state == "refused" || state == "stalled" }
+	if !terminal(r.State) {
 		if location == "" {
 			t.Fatalf("snapshot %s: state %q without a handle", name, r.State)
 		}
-		wait := min(time.Second, time.Until(deadline))
-		if wait <= 0 {
-			return noAnswer(r.State, "still "+r.State+" at the deadline")
+		// The handle is read once a second under the same deadline; an
+		// answer read after it is late and never taken.
+		state, late := r.State, ""
+		var out *e9SnapAnswer
+		stop := func(a e9SnapAnswer) (time.Time, func() (bool, time.Duration)) {
+			out = &a
+			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
 		}
-		time.Sleep(wait)
-		get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+location, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		state := r.State
-		resp, err := client.Do(get)
-		if err != nil {
-			if ctx.Err() != nil {
-				return noAnswer(state, fmt.Sprintf("still %s; handle read unanswered by the deadline: %v", state, err))
+		p := weedtest.BoundedPoll(deadline, e9Now, time.Sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
+			get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+location, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			t.Fatalf("snapshot %s: read handle: %v", name, err)
-		}
-		httpStatus = resp.StatusCode
-		if r, err = read(resp); err != nil {
-			if ctx.Err() != nil {
-				return noAnswer(state, fmt.Sprintf("still %s; handle read unanswered by the deadline: %v", state, err))
+			resp, err := client.Do(get)
+			if err != nil {
+				if ctx.Err() != nil {
+					return stop(noAnswer(state, fmt.Sprintf("still %s; handle read unanswered by the deadline: %v", state, err)))
+				}
+				t.Fatalf("snapshot %s: read handle: %v", name, err)
 			}
-			t.Fatalf("snapshot %s: read handle: %v", name, err)
-		}
-		if at := e9Now(); at.After(deadline) {
-			return noAnswer(state, fmt.Sprintf("a handle answer (%s) read %s after the deadline", r.State, at.Sub(deadline)))
-		}
-		if httpStatus != http.StatusOK {
-			return e9SnapAnswer{status: httpStatus, code: r.Code, state: "handle refused", message: r.Message, at: time.Since(start)}
+			got := resp.StatusCode
+			hr, err := read(resp)
+			if err != nil {
+				if ctx.Err() != nil {
+					return stop(noAnswer(state, fmt.Sprintf("still %s; handle read unanswered by the deadline: %v", state, err)))
+				}
+				t.Fatalf("snapshot %s: read handle: %v", name, err)
+			}
+			at := e9Now()
+			if at.After(deadline) {
+				late = fmt.Sprintf("a handle answer (%s) read %s after the deadline", hr.State, at.Sub(deadline))
+			}
+			return at, func() (bool, time.Duration) {
+				if got != http.StatusOK {
+					out = &e9SnapAnswer{status: got, code: hr.Code, state: "handle refused", message: hr.Message, at: time.Since(start)}
+					return true, 0
+				}
+				r, state = hr, hr.State
+				return terminal(hr.State), time.Second
+			}
+		})
+		switch {
+		case out != nil:
+			return *out
+		case !p.OK && late != "":
+			return noAnswer(state, late)
+		case !p.OK:
+			return noAnswer(state, "still "+state+" at the deadline")
 		}
 	}
 	a := e9SnapAnswer{status: http.StatusOK, code: "ok", state: r.State, message: r.Message, at: time.Since(start)}
@@ -911,36 +931,56 @@ func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline 
 		return noAnswer(fmt.Sprintf("the admission answer (HTTP %d) read %s after the deadline", httpStatus, at.Sub(deadline)))
 	}
 	id := r.CutID
-	for httpStatus == http.StatusAccepted && r.Code == "in_progress" {
+	inProgress := func(status int, code string) bool { return status == http.StatusAccepted && code == "in_progress" }
+	if inProgress(httpStatus, r.Code) {
 		if id == "" {
 			t.Fatalf("%s: in_progress without a handle id", route)
 		}
-		wait := min(time.Second, time.Until(deadline))
-		if wait <= 0 {
+		// The handle is read once a second under the same deadline; an
+		// answer read after it is late and never taken.
+		late := ""
+		var out *e9Answer
+		stop := func(a e9Answer) (time.Time, func() (bool, time.Duration)) {
+			out = &a
+			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
+		}
+		p := weedtest.BoundedPoll(deadline, e9Now, time.Sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
+			q := url.Values{"volumeID": {"v1"}, "cutID": {id}}
+			get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/chunk/cut?"+q.Encode(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(get)
+			if err != nil {
+				if ctx.Err() != nil {
+					return stop(noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err)))
+				}
+				t.Fatalf("%s: read handle %s: %v", route, id, err)
+			}
+			got := resp.StatusCode
+			hr, err := read(resp)
+			if err != nil {
+				if ctx.Err() != nil {
+					return stop(noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err)))
+				}
+				t.Fatalf("%s: read handle %s: %v", route, id, err)
+			}
+			at := e9Now()
+			if at.After(deadline) {
+				late = fmt.Sprintf("a handle answer (HTTP %d) read %s after the deadline", got, at.Sub(deadline))
+			}
+			return at, func() (bool, time.Duration) {
+				httpStatus, r = got, hr
+				return !inProgress(got, hr.Code), time.Second
+			}
+		})
+		switch {
+		case out != nil:
+			return *out
+		case !p.OK && late != "":
+			return noAnswer(late)
+		case !p.OK:
 			return noAnswer("still in_progress at the deadline")
-		}
-		time.Sleep(wait)
-		q := url.Values{"volumeID": {"v1"}, "cutID": {id}}
-		get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/chunk/cut?"+q.Encode(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := client.Do(get)
-		if err != nil {
-			if ctx.Err() != nil {
-				return noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err))
-			}
-			t.Fatalf("%s: read handle %s: %v", route, id, err)
-		}
-		httpStatus = resp.StatusCode
-		if r, err = read(resp); err != nil {
-			if ctx.Err() != nil {
-				return noAnswer(fmt.Sprintf("still in_progress; handle read unanswered by the deadline: %v", err))
-			}
-			t.Fatalf("%s: read handle %s: %v", route, id, err)
-		}
-		if at := e9Now(); at.After(deadline) {
-			return noAnswer(fmt.Sprintf("a handle answer (HTTP %d) read %s after the deadline", httpStatus, at.Sub(deadline)))
 		}
 	}
 	a := e9Answer{status: httpStatus, code: r.Code, message: r.Message, retryable: r.Retryable, headGen: r.HeadGen, at: time.Since(start)}
@@ -966,8 +1006,12 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 		err := f()
 		return time.Since(start), err
 	}
-	end := time.Now().Add(d)
-	for n := 0; time.Now().Before(end); n++ {
+	// The load's end bounds when a command is dispatched, not its answer
+	// (each command has its own ioBound), so every dispatched command is
+	// counted: the poll is handed its dispatch time.
+	n := 0
+	weedtest.BoundedPoll(time.Now().Add(d), time.Now, time.Sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
+		dispatched := time.Now()
 		ch, i := (n/cutCrashPer)%cutCrashChunks, n%cutCrashPer
 		lba := uint64(ch*ladderChunkBlocks + i)
 		took, err := op(func() error { return c.tryWrite(lba, cutCrashBlock(img, lba)) })
@@ -980,19 +1024,22 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 				flushes = append(flushes, took)
 			}
 		}
-		if err != nil {
-			errs++
-			if firstErr == nil {
-				firstErr = err
+		n++
+		return dispatched, func() (bool, time.Duration) {
+			if err != nil {
+				errs++
+				if firstErr == nil {
+					firstErr = err
+				}
+				var ne interface{ Timeout() bool }
+				if errors.As(err, &ne) && ne.Timeout() {
+					timeouts++
+					return true, 0 // the connection is unusable
+				}
 			}
-			var ne interface{ Timeout() bool }
-			if errors.As(err, &ne) && ne.Timeout() {
-				timeouts++
-				break
-			}
+			return false, 5 * time.Millisecond
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	})
 	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v",
 		d, e9Latency(writes), e9Latency(flushes), errs, timeouts, firstErr)
 }
