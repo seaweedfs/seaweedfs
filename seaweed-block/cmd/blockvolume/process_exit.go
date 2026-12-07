@@ -334,7 +334,7 @@ func reportDurableStartupFailure(err error) int {
 	code, reason := durableOpenFatalExit(err)
 	switch reason {
 	case "startup_probe_timeout":
-		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "check store Free capacity and filer assign errors, then relaunch"})
+		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "check the filer is reachable and has free capacity (assign errors); the unit relaunches"})
 	case "remote_unavailable":
 		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "restore filer connectivity, then relaunch"})
 	case "store_lost":

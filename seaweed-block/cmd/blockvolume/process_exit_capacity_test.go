@@ -57,7 +57,7 @@ func TestDurableStartupProbeReportsRetryReasonAndCure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `blockvolume: exiting status=75 reason=startup_probe_timeout cure="check store Free capacity and filer assign errors, then relaunch"`
+	want := `blockvolume: exiting status=75 reason=startup_probe_timeout cure="check the filer is reachable and has free capacity (assign errors); the unit relaunches"`
 	if code != 75 || strings.TrimSpace(string(raw)) != want {
 		t.Fatalf("exit=%d diagnostic=%q", code, raw)
 	}
