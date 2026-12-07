@@ -175,6 +175,10 @@ func (s *services) RenewWorkspaceLease(ctx context.Context, q *control.Workspace
 	if errors.Is(err, authority.ErrWorkspaceRevoked) {
 		return nil, leaseRefusal(fmt.Sprintf("volume %s was moved or revoked; inspect sw-block ops workspace show --master MASTER --volume %s, complete the intended move, and leave this old unit stopped", q.GetVolumeId(), q.GetVolumeId()), control.WorkspaceLeaseRefusal_FINAL, 0)
 	}
+	if errors.Is(err, authority.ErrWorkspaceWriterBusy) {
+		// An advisory delay, matching the holder's fast poll after a barrier.
+		return nil, leaseRefusal(err.Error(), control.WorkspaceLeaseRefusal_BUSY, 200*time.Millisecond)
+	}
 	var barrier *authority.LeaseBarrierError
 	if errors.As(err, &barrier) {
 		return nil, leaseRefusal(err.Error(), control.WorkspaceLeaseRefusal_BARRIER, barrier.RetryAfter)
