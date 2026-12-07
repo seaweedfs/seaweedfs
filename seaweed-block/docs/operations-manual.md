@@ -1159,6 +1159,57 @@ In every v1.1.x:
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
+- **SeaweedFS rack or data center outage (SeaweedFS releases up to 4.56).** When a SeaweedFS data center or rack is down
+  and the chunk replication cannot be placed, SeaweedFS does not refuse the upload; each upload waits until it times out.
+
+  - **Guest I/O** continues.
+  - **Checkpoints and snapshots** cannot complete:
+    - a cut answers `cut_stalled` (retryable) after its progress window;
+    - a snapshot reports `no_progress`; repeat it with the same `--request-id` after recovery (if it used
+      `--expires`, follow **Snapshots with `--expires`** under "After an unknown outcome" in section 10: a repeated
+      `--expires` computes a new expiry, which the holder refuses as a changed request);
+    - nothing partial is published.
+  - **A restore** answers `outcome_unknown` and leaves its target pending; resume it with the same request ID after
+    recovery.
+  - **A plain detach** stops guest I/O while its final cut runs, then answers `cut_stalled` with the text
+    `detach outcome unknown; I/O stays stopped`, or `outcome_unknown` when the command's observation window or
+    its `--deadline` ends first. Either answer says the outcome was open and I/O stopped when it was given; the
+    command's window runs on its own clock, so by then the host may already have settled the detach and resumed
+    serving. Read the settlement log line below before acting.
+    - The volume host settles the detach, with one of three outcomes:
+      - It proves that nothing was published, resumes serving and logs
+        `durable: detach of volume=V aborted, nothing published; serving resumed`. This is a log-confirmed abort, as in
+        [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach). After the outage, wait
+        for the old handle's retention to expire, repeat steps 1 and 2 and detach again.
+      - It finds that the detach was published and logs `durable: unknown stop of volume=V resolved: detached`; it
+        reports no seal. Check the sealed HEAD with `ops chunk show` and continue the hand-over as that section
+        describes.
+      - It finds another holder's or a newer HEAD and logs `durable: unknown stop of volume=V resolved: fenced`. It
+        stops retrying and does not resume serving. This does not tell whether the original detach was published
+        before the HEAD changed. Keep the writer stopped and investigate who owns the HEAD before any hand-over.
+    - While it logs `durable: unknown stop of volume=V waiting for filer: ...` (for example, because the filer is
+      also unreachable), keep the writer stopped and leave the volume host running. It keeps retrying the settlement
+      until the filer answers with one of the outcomes above.
+    - If no settlement line appears (the holder can also complete the detach itself after the command gave up), follow
+      [Recover an unknown plain detach](volume-lifecycle.md#recover-an-unknown-plain-detach): query the original cut
+      handle if the command printed a cut id, and check the HEAD with `ops chunk show` against the holder, epoch and
+      HEAD claim saved before the detach.
+
+  Do not start plain detaches or restores during the outage. SeaweedFS releases that carry degraded volume growth
+  complete these operations with fewer copies, but only for a placement of three or more copies and only while the
+  surviving servers fit one of its smaller placements: at least two copies, each on its own server, in no more data
+  centers than the placement asks for. So a two-copy placement such as `010` (section 0) still stalls while its second
+  rack is down, and so does `011` on two racks when the rack with two of its servers is down and one server remains,
+  or when the survivors are one server in each of two data centers.
+- **Fewer copies during a SeaweedFS topology outage** (from the first SeaweedFS release that grows degraded volumes
+  (#13178; not in 4.56 or earlier)). While a data center, rack or server is down, SeaweedFS can
+  grow a volume with fewer copies than `--chunk-replication` asks for (at least 2, each on its own surviving server, so
+  only a placement of three or more copies, such as `200` or `011`, has a fallback), so checkpoints taken then hold
+  fewer copies until `volume.fix.replication -apply` runs: after `lock` in `weed shell`, or from the default admin
+  script job when `weed admin` runs with a worker. Without `-apply` the command only lists these volumes as under
+  replicated. A placement that fails for lack of free volume slots still fails. After `-apply`, run the command again
+  without `-apply`: a volume it still lists is still under replicated (with no free slot, `-apply` prints `no progress
+  made on N under replicated volumes` and stops); add capacity, then run `-apply` again.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
 - **The finalize is one-way** (section 7).
