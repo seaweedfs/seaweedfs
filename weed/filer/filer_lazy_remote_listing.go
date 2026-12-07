@@ -144,6 +144,10 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 						remoteEntry = stamped
 					} else {
 						if len(existingEntry.GetChunks()) > 0 || len(existingEntry.Content) > 0 {
+							if len(existingEntry.HardLinkId) > 0 {
+								// the other names share this copy
+								return nil
+							}
 							// the local copy is the previous remote object
 							staleCopy = existingEntry.ShallowClone()
 							existingEntry.Extended = maps.Clone(existingEntry.Extended)
