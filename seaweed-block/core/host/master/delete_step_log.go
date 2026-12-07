@@ -16,6 +16,8 @@ import (
 //   - reservation_committed: the reservation is permanent (the delete's
 //     committed answer);
 //   - volume_retired: the master's metadata of the deleted volume is removed.
+//     It is written once the removals return; the stores do not sync the
+//     directory, so after a power loss the records can return.
 //
 // Every line has the same fields: volume, request_id (the reservation's
 // tokens), epoch (the volume's authority line once the step's write is done,
