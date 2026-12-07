@@ -179,6 +179,15 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 						return chunkExitFailed
 					}
 					return chunkExitFailed
+				} else if name == "detach" && answer.Code == codeDetachAbortedCLI && resp.StatusCode != http.StatusAccepted && answer.ID != "" && (id == "" || answer.ID == id) {
+					// The holder proved this detach published nothing and serves
+					// again: a definite answer, first or polled, never unknown.
+					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
+					if err := writeAll(stdout, raw); err != nil {
+						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
+						return chunkExitFailed
+					}
+					return chunkExitFailed
 				} else if answer.Code == "unknown_cut_id" && answer.ID == id && id != "" {
 					return unknown("holder no longer knows this id")
 				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
