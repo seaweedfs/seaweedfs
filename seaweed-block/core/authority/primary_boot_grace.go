@@ -29,8 +29,12 @@ import "time"
 // grace, or end one. A superseded fact (older, or equal-time with a
 // different incarnation) is not a decision input either. In the
 // controller this is enforced once, at ingestion: a supported snapshot
-// that carries any superseded slot fact is a stale snapshot, and no
-// decision branch runs on it (supersededFactsLocked). The master's
+// that carries a superseded slot fact its decision depends on is a stale
+// snapshot, and no decision branch runs on it (supersededFactsLocked).
+// The decision depends on the current primary's fact, and on the process
+// of every replica the gate's evidence came from; other superseded facts
+// defer to the newest recorded one, which keeps the gate's decision when a
+// survivor reports during its probe. The master's
 // promotion gates read the observation store, which keeps only the
 // newest fact per server; for them a superseded fact defers to the
 // newest recorded one and its endpoint is never used. A slot without an incarnation (an older volume
@@ -48,10 +52,21 @@ type primaryBootGrace struct {
 
 func bootGraceKey(volumeID, replicaID string) string { return volumeID + "/" + replicaID }
 
-// supersededFactsLocked reports whether any slot fact in vol is older
-// than the newest fact recorded for that replica, or has the same
-// observation time with another incarnation. Such a snapshot is stale:
-// it must neither change history nor drive any decision.
+// supersededFactsLocked reports whether vol carries a superseded slot fact
+// (older than the newest fact recorded for that replica, or the same
+// observation time with another incarnation) that its decision depends
+// on. Such a snapshot is stale: it must neither change history nor drive
+// any decision. The decision depends on:
+//   - the current primary's fact: a primary that reported again may no
+//     longer be the one the gate replaced;
+//   - the process of a replica the gate's evidence came from (it carries
+//     promotion evidence, or the fencing round counted it): a newer fact
+//     of another incarnation means that process no longer exists.
+//
+// Any other superseded fact (a survivor of the same process reporting
+// again, or a survivor the decision did not use restarting) defers to the
+// newest recorded one: it records nothing (recordBootFactLocked keeps only
+// newer facts) and does not hold the decision back.
 func (c *TopologyController) supersededFactsLocked(vol VolumeTopologySnapshot) bool {
 	for _, slot := range vol.Slots {
 		if slot.Incarnation == "" || slot.ObservedAt.IsZero() {
@@ -61,8 +76,16 @@ func (c *TopologyController) supersededFactsLocked(vol VolumeTopologySnapshot) b
 		if g == nil {
 			continue
 		}
-		if slot.ObservedAt.Before(g.lastObservedAt) ||
-			(slot.ObservedAt.Equal(g.lastObservedAt) && slot.Incarnation != g.incarnation) {
+		superseded := slot.ObservedAt.Before(g.lastObservedAt) ||
+			(slot.ObservedAt.Equal(g.lastObservedAt) && slot.Incarnation != g.incarnation)
+		if !superseded {
+			continue
+		}
+		if slot.ReplicaID == vol.Authority.ReplicaID {
+			return true
+		}
+		evidenceFrom := slot.FenceCounted || slot.PromotionEvidence.Kind != 0
+		if evidenceFrom && slot.Incarnation != g.incarnation {
 			return true
 		}
 	}
