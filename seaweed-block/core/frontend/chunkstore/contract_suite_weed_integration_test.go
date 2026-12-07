@@ -154,6 +154,10 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 				t.Fatal(err)
 			}
 		},
+		settled: func(t *testing.T, racks []string) string {
+			t.Helper()
+			return weedtest.AwaitMasterSettled(c.Master, racks, 60*time.Second)
+		},
 		degradedGrowth: degradedGrowth,
 	}
 }

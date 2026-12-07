@@ -104,22 +104,31 @@ func (w *e9AssignWitness) observe(r e9AssignResult, text string) e9AssignVerdict
 }
 
 func (w *e9AssignWitness) String() string {
-	return fmt.Sprintf("%d probes: %d deadlines, %d granted, other calls with no answer %q; last refusal %q; last deadline %q",
-		w.probes, w.deadlines, w.granted, w.unanswered, w.lastRefusal, w.lastDeadline)
+	return fmt.Sprintf("%d probes: %d deadlines, %d granted, %d refusals after the bound, other calls with no answer %q; last refusal %q; last deadline %q",
+		w.probes, w.deadlines, w.granted, w.late, w.unanswered, w.lastRefusal, w.lastDeadline)
 }
 
 // e9AwaitAssignRefusal probes until the witness passes (three answered
 // refusals in a row), is unknown (three deadlines in a row), or the bound
-// passes before either (fail). A probe is started only before the bound;
-// after a granted or unanswered probe it waits 500 ms.
+// passes before either (fail). The bound is absolute: a probe is dispatched
+// only before it, is handed it to end its own call by it, and a refusal
+// answered after it is late and not counted (a deadline answered after it,
+// the probe's own call timing out at the bound, still counts). After a
+// granted or unanswered probe it waits 500 ms.
 func e9AwaitAssignRefusal(bound time.Duration, now func() time.Time, sleep func(time.Duration), probe func(deadline time.Time) (e9AssignResult, string)) (e9AssignVerdict, *e9AssignWitness) {
 	w := &e9AssignWitness{}
 	deadline := now().Add(bound)
 	for {
-		if now().After(deadline) {
+		if !now().Before(deadline) {
 			return e9AssignFail, w
 		}
 		r, text := probe(deadline)
+		if r == e9AssignRefused && now().After(deadline) {
+			w.probes++
+			w.late++
+			w.refused = 0
+			continue
+		}
 		if v := w.observe(r, text); v != e9AssignContinue {
 			return v, w
 		}

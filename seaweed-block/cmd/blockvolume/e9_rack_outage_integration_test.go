@@ -190,8 +190,14 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = assignConn.Close() })
 	assignClient := filerpb.NewSeaweedFilerClient(assignConn)
+	// Each probe's call ends by the witness's bound: its own 30 s, clamped
+	// to the time the bound leaves.
 	assign := func(deadline time.Time) (e9AssignResult, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		end := time.Now().Add(30 * time.Second)
+		if deadline.Before(end) {
+			end = deadline
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), end)
 		defer cancel()
 		ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
 			Count: 1, Collection: "swblock", Replication: "020", Path: "/swblock/vols/probe", ExpectedDataSize: 8,
@@ -203,8 +209,16 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	if r, text := assign(time.Now().Add(30 * time.Second)); r != e9AssignGranted {
 		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", r, text)
 	}
+	// The witness starts only on a settled master (a leader, and a data
+	// node listed in each rack still up): a deadline before then is setup.
+	if why := weedtest.AwaitMasterSettled(cluster.master, racks, 60*time.Second); why != "" {
+		t.Fatalf("step 3 setup: the weed master did not settle before the stop within 60s: %s", why)
+	}
 	cluster.stopProc(t, w4VolumeProc(len(racks)-1))
 	downAt := time.Now()
+	if why := weedtest.AwaitMasterSettled(cluster.master, racks[:len(racks)-1], 60*time.Second); why != "" {
+		t.Fatalf("step 3 setup: the weed master did not settle after the stop within 60s: %s", why)
+	}
 	verdict, witness := e9AwaitAssignRefusal(90*time.Second, time.Now, time.Sleep, assign)
 	t.Logf("E9-OUTAGE step 3 assign witness after the stop: %v after %s; %s", verdict, time.Since(downAt).Round(time.Millisecond), witness)
 	switch verdict {
