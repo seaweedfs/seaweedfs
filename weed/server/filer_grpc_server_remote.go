@@ -115,7 +115,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	resp := &filer_pb.CacheRemoteObjectToLocalClusterResponse{LogTsNs: logTsNs, LogSignature: fs.filer.Signature}
 
 	// Early return if not a remote-only object or already cached
-	if entry.Remote == nil || entry.Remote.RemoteSize == 0 {
+	if entry.Remote == nil || entry.Remote.RemoteSize == 0 || filer_pb.IsRemoteCut(entry.Extended, entry.Remote) {
 		resp.Entry = entry.ToProtoEntry()
 		return resp, nil
 	}

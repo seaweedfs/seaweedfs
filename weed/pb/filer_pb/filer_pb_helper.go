@@ -21,7 +21,34 @@ import (
 const cutoffTimeNewEmptyDir = 3
 
 func (entry *Entry) IsInRemoteOnly() bool {
-	return len(entry.GetChunks()) == 0 && entry.RemoteEntry != nil && entry.RemoteEntry.RemoteSize > 0
+	return len(entry.GetChunks()) == 0 && entry.RemoteEntry != nil && entry.RemoteEntry.RemoteSize > 0 &&
+		!IsRemoteCut(entry.Extended, entry.RemoteEntry)
+}
+
+// ExtRemoteCutKey names the remote stamp a truncate to zero cut: while the
+// entry still carries that stamp, its content is local and empty or zeros,
+// not the remote object.
+const ExtRemoteCutKey = "Seaweed-X-Remote-Cut"
+
+func remoteStampId(remote *RemoteEntry) []byte {
+	return fmt.Appendf(nil, "%s:%d:%d", remote.RemoteETag, remote.RemoteMtime, remote.RemoteSize)
+}
+
+func IsRemoteCut(extended map[string][]byte, remote *RemoteEntry) bool {
+	cut, found := extended[ExtRemoteCutKey]
+	return found && remote != nil && string(cut) == string(remoteStampId(remote))
+}
+
+// MarkRemoteCut records that the entry's local copy was cut, so a later
+// grow back to the remote size is not read as a dropped local copy.
+func (entry *Entry) MarkRemoteCut() {
+	if entry.RemoteEntry == nil || entry.RemoteEntry.RemoteSize == 0 {
+		return
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[ExtRemoteCutKey] = remoteStampId(entry.RemoteEntry)
 }
 
 // SSEType reports which S3 server-side encryption the stored bytes use,

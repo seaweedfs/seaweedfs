@@ -9,7 +9,8 @@ import (
 )
 
 func (entry *Entry) IsInRemoteOnly() bool {
-	return len(entry.GetChunks()) == 0 && entry.Remote != nil && entry.Remote.RemoteSize > 0
+	return len(entry.GetChunks()) == 0 && entry.Remote != nil && entry.Remote.RemoteSize > 0 &&
+		!filer_pb.IsRemoteCut(entry.Extended, entry.Remote)
 }
 
 // sameRemoteObject reports whether two stamps describe the same generation of

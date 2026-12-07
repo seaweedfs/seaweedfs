@@ -3555,3 +3555,16 @@ func TestAdmitUntilMountEndsDrainsBeforeTheExit(t *testing.T) {
 		})
 	}
 }
+
+func TestCutRemoteEntryGrownBackIsNotADroppedCopy(t *testing.T) {
+	entry := &filer_pb.Entry{
+		Name:        "f",
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 0},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteETag: "etag", RemoteMtime: 1, RemoteSize: 6},
+	}
+	entry.MarkRemoteCut()
+	entry.Attributes.FileSize = 6
+	if isRemoteOnly(entry) || isDroppedLocalCopy(entry) {
+		t.Fatalf("a cut entry grown back to the remote size is a dropped copy")
+	}
+}
