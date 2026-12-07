@@ -48,9 +48,10 @@ func TestIntegration_FilerContract_Weed(t *testing.T) {
 			cond:               cl,
 			blobs:              cl,
 			applyAfterDeadline: proxy.arm,
-			capped: func(t *testing.T) Blobs {
+			capped: func(t *testing.T) cappedStore {
 				full := startWeedSized(t, "", 1, 2)
-				return full.client(t, "/swblock/vols/contract-full")
+				c := full.client(t, "/swblock/vols/contract-full")
+				return cappedStore{filer: c, blobs: c}
 			},
 			topology: func(t *testing.T, kind topologyKind) contractTopology {
 				return weedTopology(t, kind, degraded)

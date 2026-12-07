@@ -59,13 +59,20 @@ type contractTarget struct {
 	// applyAfterDeadline arms the next n mutations to be applied while the
 	// caller only sees its deadline pass (nil: not available).
 	applyAfterDeadline func(n int)
-	// capped returns blobs of a separate store with a small capacity, so a
-	// few puts fill it (nil: not available).
-	capped func(t *testing.T) Blobs
+	// capped returns a separate store with a small capacity, so a few puts
+	// fill it: its blobs and its own filer (nil: not available).
+	capped func(t *testing.T) cappedStore
 	// topology returns a separate store on three volume servers, one in each
 	// of rackA, rackB and rackC, whose puts ask for placement 020: one copy
 	// in each of three racks (nil: not available).
 	topology func(t *testing.T, kind topologyKind) contractTopology
+}
+
+// cappedStore is a separate small store: the filer of its metadata and the
+// blobs that fill its capacity.
+type cappedStore struct {
+	filer Filer
+	blobs Blobs
 }
 
 type topologyKind int
@@ -116,6 +123,7 @@ var contractCells = []contractCell{
 	{"E1_LateFreeAfterDelete", cellLateFreeAfterDelete},
 	{"E1_LateFreeAfterDroppingUpdate", cellLateFreeAfterDroppingUpdate},
 	{"E5_CapacityRefusal", cellCapacityRefusal},
+	{"E5_FullStoreMetadata", cellFullStoreMetadata},
 	{"E2_UpdateAppliedAfterDeadline", cellUpdateAppliedAfterDeadline},
 	{"E2_DeleteAppliedAfterDeadline", cellDeleteAppliedAfterDeadline},
 	{"E9_RackLossAssign", cellRackLossAssign},
@@ -177,11 +185,11 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool) contractTarget {
 		tg.applyAfterDeadline = a.ApplyAfterDeadline
 	}
 	if _, ok := x.(interface{ SetCap(int64, int) }); ok {
-		tg.capped = func(t *testing.T) Blobs {
+		tg.capped = func(t *testing.T) cappedStore {
 			c := NewMemFiler()
 			var y any = c
 			y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
-			return y.(interface{ Blobs() Blobs }).Blobs()
+			return cappedStore{filer: c, blobs: y.(interface{ Blobs() Blobs }).Blobs()}
 		}
 	}
 	if _, ok := x.(memTopology); ok {
@@ -581,7 +589,13 @@ func cellCapacityRefusal(t *testing.T, tg contractTarget, dir string) {
 	if tg.capped == nil {
 		needMode(t, tg, "capacity cap")
 	}
-	b := tg.capped(t)
+	ctFillToFull(t, tg, tg.capped(t).blobs)
+}
+
+// ctFillToFull puts objects until the store refuses one for capacity, and
+// checks that refusal is the typed answer with the filer's own text.
+func ctFillToFull(t *testing.T, tg contractTarget, b Blobs) {
+	t.Helper()
 	obj := make([]byte, 256<<10)
 	deadline := time.Now().Add(2 * time.Minute)
 	var others []string
@@ -612,6 +626,74 @@ func cellCapacityRefusal(t *testing.T, tg contractTarget, dir string) {
 		}
 	}
 }
+
+// E5 at holder start: on a store already full, the metadata calls a start
+// makes before any chunk upload: the startup probe's directory create, an
+// exclusive create of a HEAD-sized inline entry (the largest HEAD and a
+// typical one), and a conditional update of it. A real filer's outcomes are
+// recorded per version, not asserted: they name which start call a full
+// store fails, if any. A fake must answer as the real filer was measured to.
+func cellFullStoreMetadata(t *testing.T, tg contractTarget, dir string) {
+	if tg.capped == nil {
+		needMode(t, tg, "capacity cap")
+	}
+	s := tg.capped(t)
+	ctFillToFull(t, tg, s.blobs)
+	base := "/swblock/vols/contract-full-meta"
+	inline := func(name string, n int, gen string) *filerpb.Entry {
+		e := ctEntry(name, map[string]string{"gen": gen})
+		e.Content = make([]byte, n)
+		e.Attributes.FileSize = uint64(n)
+		return e
+	}
+	type call struct {
+		name string
+		do   func(ctx context.Context) error
+	}
+	calls := []call{
+		{"probe directory create", func(ctx context.Context) error {
+			d := &filerpb.Entry{Name: startupProbePrefix + "e5", IsDirectory: true, Attributes: &filerpb.FuseAttributes{FileMode: uint32(0o755) | 1<<31, Mtime: time.Now().Unix(), Crtime: time.Now().Unix()}}
+			return s.filer.CreateEntry(ctx, base, d, true)
+		}},
+		{"HEAD inline create 4 KiB", func(ctx context.Context) error {
+			return s.filer.CreateEntry(ctx, base, inline("head-4k", 4<<10, "1"), true)
+		}},
+		{"HEAD inline create 64 KiB", func(ctx context.Context) error {
+			return s.filer.CreateEntry(ctx, base, inline("head-64k", 64<<10, "1"), true)
+		}},
+		{"HEAD conditional update", func(ctx context.Context) error {
+			return s.filer.UpdateEntry(ctx, base, inline("head-4k", 4<<10, "2"), ctExp("gen", "1"))
+		}},
+	}
+	var bad []string
+	for _, c := range calls {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		began := time.Now()
+		err := c.do(ctx)
+		cancel()
+		class := "ok"
+		switch {
+		case err == nil:
+		case errors.Is(err, storage.ErrChunkRemoteFull):
+			class = "remote_full"
+		case ctIsDeadline(err):
+			class = "deadline"
+		default:
+			class = "error"
+		}
+		t.Logf("E5 full store, %s: %s after %s: %v", c.name, class, time.Since(began).Round(time.Millisecond), err)
+		if tg.fake && class != fullStoreMetadataMeasured {
+			bad = append(bad, fmt.Sprintf("%s: %s (%v), the real filer measured %s", c.name, class, err, fullStoreMetadataMeasured))
+		}
+	}
+	if len(bad) > 0 {
+		t.Fatalf("the fake on a full store differs from the real filer: %s", strings.Join(bad, "; "))
+	}
+}
+
+// fullStoreMetadataMeasured is what weed answered every metadata call of
+// cellFullStoreMetadata on a full store (see the cell's log per version).
+const fullStoreMetadataMeasured = "ok"
 
 // E2: a mutation whose caller saw its deadline pass may still be applied: a
 // timeout is UNKNOWN until a read names its effect, and the same conditional
