@@ -33,6 +33,26 @@ const (
 	// volume's authority line has no recorded clean release (its holder has
 	// not released it).
 	ReasonHolderNotReleased = "HOLDER_NOT_RELEASED"
+	// ReasonLifecycleStoreNotConfigured: a volume create was refused because
+	// blockmaster runs without --lifecycle-store.
+	ReasonLifecycleStoreNotConfigured = "LIFECYCLE_STORE_NOT_CONFIGURED"
+	// ReasonVolumeIDReserved: a volume create was refused because a delete
+	// reserved the name (admitted or committed); a deleted id is never reused.
+	ReasonVolumeIDReserved = "VOLUME_ID_RESERVED"
+	// ReasonReplicatedNeedsProductLoop: a replicated volume create was refused
+	// because the lifecycle product loop is off, and only that loop binds and
+	// promotes a replicated volume.
+	ReasonReplicatedNeedsProductLoop = "REPLICATED_NEEDS_PRODUCT_LOOP"
+	// ReasonReplicationFactorMismatch: a replicated volume create was refused
+	// because its replication factor differs from the master's
+	// --expected-slots-per-volume (one replicated factor per cluster).
+	ReasonReplicationFactorMismatch = "REPLICATION_FACTOR_MISMATCH"
+	// ReasonRestoreSourceNotReady: a restore was refused because its source
+	// volume is not store-ready (unknown, or its store not yet created).
+	ReasonRestoreSourceNotReady = "RESTORE_SOURCE_NOT_READY"
+	// ReasonRestoreReplicatedUnsupported: a restore was refused because the
+	// source or the target has more than one replica.
+	ReasonRestoreReplicatedUnsupported = "RESTORE_REPLICATED_UNSUPPORTED"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in
