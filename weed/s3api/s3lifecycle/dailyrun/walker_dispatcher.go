@@ -82,6 +82,7 @@ func (d *WalkerDispatcher) Delete(ctx context.Context, action *engine.CompiledAc
 		s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK:
 		return nil
 	case s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED:
+		d.Stats.recordNoopReason(resp.Reason)
 		glog.V(1).Infof("walker dispatch: %s %s on %s/%s %s",
 			resp.Outcome, resp.Reason, action.Bucket, objectPath, action.Key.ActionKind)
 		return nil

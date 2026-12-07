@@ -24,6 +24,7 @@ type fakeLifecycleClient struct {
 
 type scriptedResp struct {
 	outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+	reason  string
 	err     error
 }
 
@@ -37,7 +38,7 @@ func (c *fakeLifecycleClient) LifecycleDelete(_ context.Context, _ *s3_lifecycle
 	if r.err != nil {
 		return nil, r.err
 	}
-	return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: r.outcome}, nil
+	return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: r.outcome, Reason: r.reason}, nil
 }
 
 func sampleMatch() router.Match {

@@ -827,6 +827,7 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 		case s3_lifecycle_pb.LifecycleDeleteOutcome_DONE,
 			s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK:
 		case s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED:
+			cfg.Stats.recordNoopReason(resp.Reason)
 			glog.V(1).Infof("daily_run: %s %s on %s/%s %s",
 				resp.Outcome, resp.Reason, m.Bucket, m.ObjectKey, m.Key.ActionKind)
 		case s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER,
