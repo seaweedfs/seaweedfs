@@ -503,6 +503,15 @@ func e9WriteProbe(env *handoffEnv, bound time.Duration) string {
 	return e9WriteProbeAt(env.hosts["s1"].nvme, bound)
 }
 
+// e9Now is the clock the E9 helpers judge a late answer by: an answer
+// observed after its deadline is no answer. A var only so a control can
+// make an answer late.
+var e9Now = time.Now
+
+// e9ProbeResult is the write probe's answer r as observed at e9Now: past
+// deadline it is late, never a completion (stub: not judged yet).
+func e9ProbeResult(deadline time.Time, r string) string { return r }
+
 // e9WriteProbeAt is e9WriteProbe against the NVMe/TCP listener at addr. It
 // ends by bound: the dial and the handshake are bounded by it, and at the
 // bound the probe closes what it opened and returns without waiting for

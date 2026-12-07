@@ -41,14 +41,78 @@ func TestE9SnapshotByCountsNoAnswerAfterItsDeadline(t *testing.T) {
 	}
 }
 
-// A write probe whose dial hangs (TEST-NET-1, RFC 5737: no host answers,
-// where the network does not refuse it at once) ends at its bound, not
-// after the dial's own 5 s, and not after the handshake's.
+// A write probe against a listener that accepts and never answers its
+// handshake ends at its bound with no answer.
 func TestE9WriteProbeReturnsAtItsBound(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	held := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			held <- c // accepted, never answered
+		}
+	}()
+	defer func() {
+		for len(held) > 0 {
+			_ = (<-held).Close()
+		}
+	}()
 	t0 := time.Now()
-	r := e9WriteProbeAt("192.0.2.1:4420", 300*time.Millisecond)
-	if took := time.Since(t0); took > 600*time.Millisecond {
-		t.Fatalf("probe %q after %s; want it ended by its 300ms bound", r, took)
+	r := e9WriteProbeAt(ln.Addr().String(), 300*time.Millisecond)
+	if took := time.Since(t0); !strings.HasPrefix(r, "no answer within") || took > 600*time.Millisecond {
+		t.Fatalf("probe %q after %s; want no answer, ended by its 300ms bound", r, took)
+	}
+}
+
+// e9Late makes every answer the E9 helpers observe late: e9Now reads an
+// hour on, past any deadline a control sets.
+func e9Late(t *testing.T) {
+	old := e9Now
+	e9Now = func() time.Time { return time.Now().Add(time.Hour) }
+	t.Cleanup(func() { e9Now = old })
+}
+
+// A write probe's completion observed after its deadline is late, never a
+// completion.
+func TestE9WriteProbeLateCompletionIsNotACompletion(t *testing.T) {
+	deadline := time.Now().Add(time.Minute)
+	if r := e9ProbeResult(deadline, "completed"); r != "completed" {
+		t.Fatalf("an answer in time: %q, want completed", r)
+	}
+	e9Late(t)
+	if r := e9ProbeResult(deadline, "completed"); r == "completed" || !strings.Contains(r, "after the deadline") {
+		t.Fatalf("an answer after the deadline: %q, want it late", r)
+	}
+}
+
+// An admission answered after the deadline is no answer, on the snapshot's
+// and the handle's first response as on every later read.
+func TestE9FirstAnswerAfterTheDeadlineIsNoAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/chunk/snapshot" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"snapshot_exists","message":"x"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":"","message":"ok","cutID":"c1"}`))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	e9Late(t)
+	deadline := time.Now().Add(time.Minute)
+	if a := e9SnapshotBy(t, addr, "s", deadline); a.code != "no_answer" {
+		t.Errorf("snapshot admission answered after the deadline: %+v, want no_answer", a)
+	}
+	if a := e9HandleBy(t, addr, "/chunk/cut", map[string]any{"volumeID": "v1"}, deadline); a.code != "no_answer" {
+		t.Errorf("cut admission answered after the deadline: %+v, want no_answer", a)
 	}
 }
 
