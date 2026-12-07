@@ -188,6 +188,7 @@ func TestHeadGenerationComparedOnlyByConditionalUpdate(t *testing.T) {
 		"core/frontend/chunkstore/clean_b.go RemoveUnreachableAll opened.Gen != base.Gen+1": 1, // refuse stale preparation after begin; TestMaintenanceBatchDropsReachabilityAfterPublication
 		"core/frontend/chunkstore/layout/remove.go removePlanned h.Gen != batch.base.Gen":   2, // close read/view race before preparing; TestMaintenanceBatchDropsReachabilityAfterPublication
 		"core/frontend/chunkstore/layout_verify.go VerifyLayout head.Gen != heads[p].Gen":   1, // read-only observation window; TestVerifyLayoutRequiresStableHeadForMissingAndOrphans
+		"core/frontend/chunkstore/layout/list_chain.go ListSlotRefusal now.Gen != h.Gen":    1, // read-only same-generation confirm that HEAD still names an intent whose page is gone; it only types a refusal and is no write precondition; TestListSlotRefusalNeedsHeadToStillNameTheIntent
 
 		"core/storage/chunk_head_belt.go confirmChunkHead got.Gen != want.Gen":         1, // publication confirmation
 		"core/storage/chunk_layer.go captureInvocationLocked sc.headGen == l.head.Gen": 1, // staged image cache
