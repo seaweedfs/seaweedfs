@@ -547,3 +547,40 @@ func TestAssignPoolSpendsOnlyTheBytesTheMasterCounted(t *testing.T) {
 		t.Fatalf("the first batch took %d bytes of uploads, but the master counted %d for it", spent, counted)
 	}
 }
+
+// Batches too small for the current uploads must not hide a later one that
+// can take them, nor count toward the uploads the kind can still take.
+func TestAssignPoolFindsTheBatchThatFitsTheUpload(t *testing.T) {
+	p := newTestAssignPool(8)
+	small := uploadRequest()
+	small.ExpectedDataSize = 1 << 20
+	for i := 0; i < assignPoolVolumes; i++ {
+		r := *small
+		if _, err := p.Assign(context.Background(), nil, &r, nil); err != nil {
+			t.Fatal(err)
+		}
+		p.runRefills()
+	}
+	sp := p.shapes[shapeOf(small)]
+	if len(sp.batches) < assignPoolVolumes {
+		t.Fatalf("%d batches of small uploads, want %d", len(sp.batches), assignPoolVolumes)
+	}
+
+	large := uploadRequest()
+	large.ExpectedDataSize = 64 << 20
+	r := *large
+	if _, err := p.Assign(context.Background(), nil, &r, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := sp.remaining(); got >= sp.batchSize(p.batchBytes())*assignPoolVolumes/2 {
+		t.Fatalf("the batches can take %d more uploads of 64 MiB by their ids, but their bytes take fewer", got)
+	}
+	calls := p.master.callCount()
+	r = *large
+	if _, err := p.Assign(context.Background(), nil, &r, nil); err != nil {
+		t.Fatal(err)
+	}
+	if p.master.callCount() != calls {
+		t.Fatalf("a batch drawn for 64 MiB uploads was not used for the next one: the master was asked again")
+	}
+}

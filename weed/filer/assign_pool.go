@@ -199,9 +199,15 @@ func uploadSizeOf(r *operation.VolumeAssignRequest) uint64 {
 	return assignPoolChunkSize
 }
 
+// remaining is how many more uploads of the kind's size its batches can take,
+// by their ids and their bytes.
 func (sp *assignShapePool) remaining() (n uint64) {
 	for _, b := range sp.batches {
-		n += b.count - b.used
+		ids := b.count - b.used
+		if sp.uploadSize > 0 && b.bytesLeft/sp.uploadSize < ids {
+			ids = b.bytesLeft / sp.uploadSize
+		}
+		n += ids
 	}
 	return n
 }
@@ -356,9 +362,6 @@ func (p *assignPool) takeLocked(sp *assignShapePool, now time.Time, size uint64)
 		return !p.usableLocked(b, now)
 	})
 	turns := len(sp.batches)
-	if turns > assignPoolVolumes {
-		turns = assignPoolVolumes
-	}
 	if turns == 0 {
 		return nil
 	}
