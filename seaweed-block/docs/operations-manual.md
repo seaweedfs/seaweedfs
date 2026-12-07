@@ -1449,6 +1449,12 @@ export SW_BLOCK_TLS_CA=/etc/sw-block/tls/ca.crt
 
 An ordinary user's exported variables are not automatically passed through `sudo`.
 
+Each time a CA file is loaded, every PEM block it skips logs one line: `CA bundle "PATH": skipped block N:
+reason=CLASS`, with N counted from 1 and CLASS `x509_parse_error` (the block does not parse as a certificate),
+`not_certificate` (another PEM type) or `pem_headers` (a certificate block with PEM headers). The line carries no
+content from the block. Fix or remove block N before relying on that root, for example during CA rotation. The other
+loadable roots stay in use; a bundle with no loadable certificate is refused as local credentials (exit 78).
+
 On A, section 2's spec must list **both** nodes, with data/control addresses from the table above. Keep v1's
 4 GiB geometry and initial placement `s1/r1`. In `/etc/sw-block/blockmaster.env`, keep section 2's topology,
 expected-slots and workspace settings, and replace the following two lines (literal addresses, no markers):

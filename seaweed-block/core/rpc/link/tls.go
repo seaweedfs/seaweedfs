@@ -46,7 +46,7 @@ func (f TLSFiles) pool() (*x509.CertPool, error) {
 	if err != nil {
 		return nil, answer.LocalCredential(fmt.Errorf("TLS CA: %w", err))
 	}
-	p, err := answer.CertificatePool(raw, time.Now())
+	p, err := answer.CertificatePool(f.CA, raw, time.Now())
 	if err != nil {
 		return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s: %w", f.CA, err))
 	}
