@@ -343,6 +343,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.basicAuth.Store(basicAuth)
 	fs.basicAuthFile = basicAuthFile
 	fs.volumeGuard = security.NewGuard([]string{}, volumeSigningKey, volumeExpiresAfterSec, volumeReadSigningKey, volumeReadExpiresAfterSec, "", "")
+	fs.filer.SetVolumeGuard(fs.volumeGuard)
 
 	fs.loadGrpcScopeConfig(v)
 	fs.grpcScope = newFilerGrpcScope(scopeConfig{
@@ -509,6 +510,7 @@ func (fs *FilerServer) checkWithMaster() {
 					return fmt.Errorf("get master %s configuration: %v", master, err)
 				}
 				fs.metricsAddress, fs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
+				fs.filer.SetVolumeSizeLimit(uint64(resp.VolumeSizeLimitMB) << 20)
 				return nil
 			})
 			if readErr == nil {
