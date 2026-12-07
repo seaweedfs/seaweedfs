@@ -70,6 +70,14 @@ type MetadataFollowOption struct {
 	// never surface on this stream, so without it a pinned event waits for an
 	// unrelated source-stream reconnect (or a restart) to be replayed.
 	Resubscribe <-chan struct{}
+	// decodeOnFiler makes subscriptions ask the filer to decode the persisted
+	// log itself instead of sending its chunks, until one gets past the
+	// position where the direct read failed. A direct read sets it when a log
+	// file's volume lookup got no answer: looked up through a filer, a volume
+	// the master no longer knows gets that same answer, so the client cannot
+	// tell a log file that is gone from one it could not reach. The filer asks
+	// the master itself and skips only the first.
+	decodeOnFiler bool
 }
 
 // ErrResubscribe ends a metadata follow when the consumer asked for the
@@ -131,6 +139,14 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 		} else {
 			subscribeCtx = security.WithMetadataSubscriptionCredentials(subscribeCtx, option.FilerJwtProvider)
 		}
+		directRead := option.LogFileReaderFn != nil && !option.decodeOnFiler
+		if option.decodeOnFiler {
+			defer func(from int64) {
+				if option.StartTsNs > from {
+					option.decodeOnFiler = false
+				}
+			}(option.StartTsNs)
+		}
 		stream, err := client.SubscribeMetadata(subscribeCtx, &filer_pb.SubscribeMetadataRequest{
 			ClientName:                   option.ClientName,
 			PathPrefix:                   option.PathPrefix,
@@ -142,7 +158,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			ClientEpoch:                  option.ClientEpoch,
 			UntilNs:                      option.StopTsNs,
 			ClientSupportsBatching:       true,
-			ClientSupportsMetadataChunks: option.LogFileReaderFn != nil,
+			ClientSupportsMetadataChunks: directRead,
 			ClientSupportsIdleHeartbeat:  option.OnIdleHeartbeat != nil,
 		})
 		if err != nil {
@@ -295,6 +311,9 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				},
 				processEventFn, progressFn)
 			if readErr != nil {
+				if errors.Is(readErr, ErrLookupUnanswered) {
+					option.decodeOnFiler = true
+				}
 				return fmt.Errorf("%w: %w", ErrLogFileRead, readErr)
 			}
 			// lastTs is the last settled entry's own timestamp; never rewind

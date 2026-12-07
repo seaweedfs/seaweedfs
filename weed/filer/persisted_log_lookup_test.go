@@ -259,7 +259,7 @@ func TestReplayStopsWhenTheMasterGivesNoAnswer(t *testing.T) {
 	if err == nil {
 		t.Fatalf("replay without answers from the master ended cleanly with %v: the files were skipped", got)
 	}
-	if !errors.Is(err, wdclient.ErrLookupUnanswered) {
+	if !errors.Is(err, pb.ErrLookupUnanswered) {
 		t.Fatalf("replay error %q is not marked as an unanswered lookup", err)
 	}
 	if len(got) != 0 || reads.Load() != 0 {
