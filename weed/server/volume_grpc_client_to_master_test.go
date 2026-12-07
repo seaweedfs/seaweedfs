@@ -725,7 +725,8 @@ func TestHeartbeatLeavesAMasterThatNeverAnswers(t *testing.T) {
 // to configuration lookups alike.
 type namingFollower struct {
 	master_pb.UnimplementedSeaweedServer
-	leader atomic.Value // pb.ServerAddress
+	leader atomic.Value  // pb.ServerAddress
+	delay  time.Duration // before answering a lookup
 }
 
 func (f *namingFollower) name(leader pb.ServerAddress) { f.leader.Store(leader) }
@@ -735,7 +736,12 @@ func (f *namingFollower) named() string {
 	return string(leader)
 }
 
-func (f *namingFollower) GetMasterConfiguration(context.Context, *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+func (f *namingFollower) GetMasterConfiguration(ctx context.Context, _ *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
+	select {
+	case <-time.After(f.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return &master_pb.GetMasterConfigurationResponse{Leader: f.named()}, nil
 }
 
@@ -946,6 +952,45 @@ func TestHeartbeatKeepsSkippingASilentMasterWhenAnotherGoesSilent(t *testing.T) 
 		if vs.skipsSilentMaster(m) {
 			t.Fatalf("with every master left for silence, %s is still skipped", m)
 		}
+	}
+}
+
+// A skip that runs out while a lookup waits no longer holds back an answer
+// naming that master: answers are checked against the skips as they come.
+func TestHeartbeatAcceptsAnAnswerNamingAMasterWhoseSkipRanOutDuringTheLookup(t *testing.T) {
+	recovered := pb.ServerAddress("recovered.example.com:9333.19333")
+	slow := &namingFollower{delay: 300 * time.Millisecond}
+	slow.name(recovered)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{recovered, startFakeMasterServerForLeaderLookup(t, slow)}
+	vs.pulsePeriod = 2 * time.Second
+	vs.silentMasters = map[string]time.Time{recovered.ToHttpAddress(): time.Now().Add(100 * time.Millisecond)}
+
+	if named := vs.askAboutSilentMaster(); !named.Equals(recovered) {
+		t.Fatalf("the lookup named %q, want %q, whose skip ran out while the answer was on its way", named, recovered)
+	}
+}
+
+// With every master skipped none is and all are asked, but a skip that runs
+// out during the lookup makes the others skipped again: an answer naming one
+// of them is passed over, not published.
+func TestHeartbeatPassesOverAMasterSkippedAgainDuringTheLookup(t *testing.T) {
+	down := downMaster(t)
+	slow := &namingFollower{delay: 300 * time.Millisecond}
+	slow.name(down)
+	slowAddr := startFakeMasterServerForLeaderLookup(t, slow)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.SeedMasterNodes = []pb.ServerAddress{slowAddr, down}
+	vs.pulsePeriod = 2 * time.Second
+	now := time.Now()
+	vs.silentMasters = map[string]time.Time{
+		slowAddr.ToHttpAddress(): now.Add(100 * time.Millisecond),
+		down.ToHttpAddress():     now.Add(time.Hour),
+	}
+
+	vs.heartbeatOnce(down, vs.grpcDialOption, 0)
+	if got := vs.getCurrentMaster(); got.Equals(down) {
+		t.Fatalf("currentMaster = %q, still skipped once the other master's skip ran out during the lookup", got)
 	}
 }
 
