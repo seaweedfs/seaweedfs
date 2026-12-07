@@ -430,6 +430,9 @@ type chunkErrBody struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
+	// Reason is the master's typed refusal reason, when it gave one (for
+	// example VOLUME_ID_RESERVED from a restore's create).
+	Reason string `json:"reason,omitempty"`
 }
 
 // chunkFail reports a failure (B9 W2 appendix): the error body
@@ -443,12 +446,18 @@ func chunkFail(name string, stdout, stderr io.Writer, exit int, code, message st
 
 // chunkWriteFailure only renders an already-decided policy or server answer.
 func chunkWriteFailure(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool) int {
+	return chunkWriteFailureWithReason(name, stdout, stderr, exit, code, message, retryable, "")
+}
+
+// chunkWriteFailureWithReason is chunkWriteFailure with the master's typed
+// reason in the body ("" leaves it out).
+func chunkWriteFailureWithReason(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool, reason string) int {
 	prefix := "sw-block ops chunk"
 	if name != "" {
 		prefix += " " + name
 	}
 	fmt.Fprintf(stderr, "%s: %s: %s\n", prefix, code, message)
-	body, _ := json.Marshal(chunkErrBody{Code: code, Message: message, Retryable: retryable})
+	body, _ := json.Marshal(chunkErrBody{Code: code, Message: message, Retryable: retryable, Reason: reason})
 	if err := writeAll(stdout, append(body, '\n')); err != nil {
 		fmt.Fprintf(stderr, "%s: write the error: %v\n", prefix, err)
 	}
