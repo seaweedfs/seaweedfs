@@ -707,7 +707,7 @@ A deleted name is never created again. To delete the restored volume `v2`:
      A missing step line is not evidence that the step did not happen: read the store or the command's typed answer,
      never count these lines. For a missing `volume_retired` line, use the retirement checks above (the volume gone
      from status, and `ops workspace show` no longer knowing the name): the committed reservation stays after
-     retirement, and the delete's `state":"deleted"` answer comes before it.
+     retirement, and the delete's `"state":"deleted"` answer comes before it.
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
