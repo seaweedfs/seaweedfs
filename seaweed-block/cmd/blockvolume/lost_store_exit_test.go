@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -150,10 +151,20 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	defer srv.Stop()
 	root, locks := t.TempDir(), t.TempDir()
 	store := filepath.Join(root, "v1.bin")
-	empty := func(t *testing.T) {
+	empty := func(t *testing.T, code int, reason string) {
 		t.Helper()
-		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
-			t.Fatalf("the refused holder wrote into its state directory: %v %v", entries, err)
+		const name = ".last-exit-7631.json" // v1; no store or recovery metadata is allowed
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) != 1 || entries[0].Name() != name || entries[0].IsDir() {
+			t.Fatalf("the refused holder wrote store/recovery metadata: %v %v", entries, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(root, name))
+		var record holderExitRecord
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &record); err != nil || record.Code != code || record.Reason != reason {
+			t.Fatalf("refusal diagnostic = %s, want %d/%s: %v", raw, code, reason, err)
 		}
 	}
 
@@ -177,18 +188,18 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceSuperseded || !strings.Contains(out, "store_lost") {
 		t.Fatalf("a wiped state directory after creation ended: exit %d\n%s", code, out)
 	}
-	empty(t)
+	empty(t, exitWorkspaceSuperseded, "store_lost")
 	m.set("ended-unrecorded") // no attestation for this replica: creation ended is what counts
 	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceSuperseded || !strings.Contains(out, "store_lost") {
 		t.Fatalf("a wiped state directory, creation ended with no recorded store: exit %d\n%s", code, out)
 	}
-	empty(t)
+	empty(t, exitWorkspaceSuperseded, "store_lost")
 
 	for mode, reason := range map[string]string{"older": "master_too_old", "unavailable": "store_record_unreadable"} {
 		m.set(mode)
 		if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, reason) {
 			t.Fatalf("%s master, empty state: exit %d, want 75 %s\n%s", mode, code, reason, out)
 		}
-		empty(t)
+		empty(t, exitWorkspaceRetry, reason)
 	}
 }

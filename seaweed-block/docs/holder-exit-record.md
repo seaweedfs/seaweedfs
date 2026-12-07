@@ -1,12 +1,14 @@
 # Holder last-exit records
 
-From v1.1.3, a holder attempts to replace `<volume>.last-exit.json` in its resolved
+From v1.1.3, a holder attempts to replace `.last-exit-<hex-volume>.json` in its resolved
 `--durable-root` directory when it decides to exit. With `--layout-id`, that is
 the volume's identity directory beneath the supplied root. The record has
 version 1, `code`, `reason`, `detail`, `facts`, and `decided_at`. Facts include
 the process id and configured volume, replica, server and layout identities;
 where available they also include the deciding startup generation, fence or
 store-admission facts. The registry below assigns each reason to one code.
+
+Parser notices and help retain their plain multiline form in the bounded output worker; they are not embedded in the record's detail.
 
 The unit's final journal line retains `blockvolume: exiting status=... reason=...`
 and adds `record=` followed by the same JSON object. It can be read through
@@ -17,8 +19,8 @@ not an explanation for the current invocation. Missing, stale or malformed
 records mean **no record** for that invocation, not an inferred exit reason.
 
 Several volumes sharing a legacy root have separate files. An argument error before
-a volume is known uses `last-exit.json` if the supplied directory is usable.
-Invalid volume path components produce only the final line.
+a volume is known uses `.last-exit.json` if the supplied directory is usable.
+The volume name is UTF-8 bytes encoded as lowercase hex, so the diagnostic cannot be mistaken for another volume's chunk sidecar. Invalid volume path components produce only the final line. An argument failure with a supplied layout identity omits the file because validation may have stopped before the identity directory was resolved.
 
 Records are diagnostics only. Startup never reads them, and they authorize no
 lease, placement, recovery or serving action. Temporary files use mode 0600;
@@ -35,7 +37,7 @@ it never identifies the cause of termination.
 The record and final line share `exitDiagnosticBudget`, one second from the
 exit decision. The existing resource-cleanup bound is separate. A failed or
 stalled write, a full or read-only filesystem, and stderr that does not drain
-cannot change the selected code or hold the exit beyond the diagnostic budget.
+cannot change the selected code or hold the exit beyond the diagnostic budget. On Unix, diagnostic writes use a private descriptor above stderr so a closed pipe returns an error instead of replacing the selected status with SIGPIPE. Ordinary stdout and stderr writes are unchanged.
 A failed write attempts one diagnostic within that same budget. A blocked sink
 may prevent delivery; termination takes precedence. No record write creates a
 missing state directory, fsyncs it, or changes the supervisor's restart policy.

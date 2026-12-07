@@ -47,6 +47,7 @@ import (
 )
 
 type flags struct {
+	parserOutput   string // buffered notices/help, emitted only by a bounded worker
 	walHold        frontend.WALHoldConfig
 	logLevel       string
 	cpuProfileDir  string
@@ -199,8 +200,11 @@ func parseFlags(args []string) (flags, error) {
 func parseFlagsForExit(args []string) (flags, error) {
 	var diagnostic bytes.Buffer
 	f, err := parseFlagsWithOutput(args, os.ReadFile, &diagnostic)
-	if err != nil && diagnostic.Len() != 0 {
-		err = fmt.Errorf("%s%w", diagnostic.String(), err)
+	f.parserOutput = diagnostic.String()
+	if err != nil && f.layoutID != "" {
+		// Argument validation may have ended before the identity directory
+		// was resolved. Never put a diagnostic in its unresolved base root.
+		f.durableRoot = ""
 	}
 	return f, err
 }
@@ -443,7 +447,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		// operators don't misread the auto-enable as an
 		// invisible side effect.
 		if !f.enableT1Readiness {
-			fmt.Fprintln(os.Stderr, "blockvolume: iscsi enabled: t1-readiness auto-enabled")
+			fmt.Fprintln(output, "blockvolume: iscsi enabled: t1-readiness auto-enabled")
 		}
 		f.enableT1Readiness = true
 		if (f.iscsiCHAPUser == "") != (f.iscsiCHAPSecret == "") {
@@ -480,7 +484,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		// identical so the closure report doesn't have to
 		// explain asymmetry.
 		if !f.enableT1Readiness {
-			fmt.Fprintln(os.Stderr, "blockvolume: nvme enabled: t1-readiness auto-enabled")
+			fmt.Fprintln(output, "blockvolume: nvme enabled: t1-readiness auto-enabled")
 		}
 		f.enableT1Readiness = true
 	} else if f.nvmeMaxH2C != 0 {
@@ -496,7 +500,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 		// Like iSCSI and NVMe: the device serves only through a healthy
 		// projection.
 		if !f.enableT1Readiness {
-			fmt.Fprintln(os.Stderr, "blockvolume: ublk enabled: t1-readiness auto-enabled")
+			fmt.Fprintln(output, "blockvolume: ublk enabled: t1-readiness auto-enabled")
 		}
 		f.enableT1Readiness = true
 	} else if f.ublkDevice < -1 {
@@ -617,8 +621,9 @@ func isLocalhostOrLoopbackHost(host string) bool {
 func main() {
 	f, err := parseFlagsForExit(os.Args[1:])
 	if err != nil {
-		exitWithDiagnostics(f, workspaceExit{code: 2, reason: "invalid_arguments", detail: err.Error()})
+		exitWithDiagnostics(f, workspaceExit{code: 2, reason: "invalid_arguments", detail: err.Error(), output: f.parserOutput})
 	}
+	writeBoundedParserOutput(f.parserOutput)
 	if f.version {
 		fmt.Println(buildinfo.Version("blockvolume"))
 		return

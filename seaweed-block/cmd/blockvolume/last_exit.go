@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -71,12 +72,12 @@ func lastExitPath(f flags) string {
 		return "" // nonpersistent holders have only the parseable final line
 	}
 	if f.volumeID == "" {
-		return filepath.Join(f.durableRoot, "last-exit.json") // argument failure before a volume is known
+		return filepath.Join(f.durableRoot, ".last-exit.json") // argument failure before a volume is known
 	}
 	if f.volumeID == "." || f.volumeID == ".." || strings.ContainsAny(f.volumeID, "/\\") {
 		return "" // invalid arguments must never create a diagnostic outside the supplied root
 	}
-	return filepath.Join(f.durableRoot, f.volumeID+".last-exit.json")
+	return filepath.Join(f.durableRoot, ".last-exit-"+hex.EncodeToString([]byte(f.volumeID))+".json")
 }
 
 // This diagnostic file is never read by startup, and is deliberately not
@@ -113,6 +114,7 @@ func beginExitDiagnostics(f flags, out workspaceExit, stderr io.Writer) <-chan s
 }
 
 func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, write func(string, []byte, time.Time) error) <-chan struct{} {
+	stderr = diagnosticOutput(stderr)
 	done := make(chan struct{})
 	decided := time.Now()
 	deadline := decided.Add(exitDiagnosticBudget)
@@ -158,16 +160,19 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 			}
 			data = append(data, '\n')
 			written := make(chan error, 1)
-			logged := make(chan struct{}, 1)
+			logged := make(chan error, 1)
 			var diagnostic <-chan struct{}
 			go func() { written <- write(lastExitPath(f), data, deadline) }()
 			go func() {
 				if invalidReason {
 					fmt.Fprintf(stderr, "blockvolume: ERROR unregistered exit reason %q for status=%d\n", originalReason, out.code)
 				}
+				if out.output != "" {
+					fmt.Fprint(stderr, out.output)
+				}
 				// Retain the journal prefix; record= carries the file's exact JSON.
-				fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
-				logged <- struct{}{}
+				_, err := fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
+				logged <- err
 			}()
 			for written != nil || logged != nil || diagnostic != nil {
 				select {
@@ -176,8 +181,11 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 					if err != nil {
 						diagnostic = reportFailure(err)
 					}
-				case <-logged:
+				case err := <-logged:
 					logged = nil
+					if err != nil {
+						diagnostic = reportFailure(err)
+					}
 				case <-diagnostic:
 					diagnostic = nil
 				}
@@ -202,4 +210,20 @@ func geometryExitReason(code int) string {
 		return "volume_record_unavailable"
 	}
 	return "geometry_refused"
+}
+
+// Successful parses retain their notices without letting an undrained sink
+// hold startup. Failed parses use the exit decision's existing budget instead.
+func writeBoundedParserOutput(text string) {
+	if text == "" {
+		return
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); fmt.Fprint(diagnosticOutput(os.Stderr), text) }()
+	timer := time.NewTimer(exitDiagnosticBudget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }

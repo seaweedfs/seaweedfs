@@ -35,6 +35,7 @@ const (
 )
 
 type workspaceExit struct {
+	output string // human-readable parser output, not an exit fact
 	code   int
 	reason string
 	// detail is the operator's cure, printed on the final exit line.
