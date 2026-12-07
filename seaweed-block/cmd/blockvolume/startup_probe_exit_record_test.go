@@ -126,7 +126,7 @@ func TestStartupProbeTimeoutLastExitRecord(t *testing.T) {
 	if fixture.probes.Load() != 1 {
 		t.Fatalf("startup HEAD RPC count=%d; test did not reach its intended boundary", fixture.probes.Load())
 	}
-	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
 	if err != nil {
 		t.Fatalf("probe timeout did not retain a last-exit record: %v; output=%s", err, output.Bytes())
 	}

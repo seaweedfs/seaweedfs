@@ -907,14 +907,15 @@ func runVolume(f flags, exits *processExit) int {
 			err = chunkErr
 		}
 		if err != nil {
-			exits.failure("provider_open_failed", err)
+			out := durableStartupFailure(err, "provider_open_failed")
+			exits.result(out)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
 				shutCancel()
 			}
 			_ = h.Close()
-			return exits.failure("provider_open_failed", err)
+			return exits.result(out)
 		}
 		durableProv = dp
 		watchCtx, stopWatch := context.WithCancel(exits.parent)
@@ -990,14 +991,8 @@ func runVolume(f flags, exits *processExit) int {
 		chooseChunkStartupExit(exits, f, h, dp)
 		switch outcome {
 		case durableStartupFatal:
-			code, reason := durableOpenFatalExit(sErr)
-			detail := sErr.Error()
-			if reason == "store_lost" {
-				detail = lostStoreDetail
-			} else if reason == "store_format_newer" {
-				detail = "the local store was written by a newer version: run a newer binary"
-			}
-			exits.result(workspaceExit{code: code, reason: reason, detail: detail})
+			out := durableStartupFailure(sErr, "storage_open_failed")
+			exits.result(out)
 			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1005,7 +1000,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			return exits.result(workspaceExit{code: code, reason: reason, detail: detail})
+			return exits.result(out)
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
 			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence, exits)

@@ -382,20 +382,23 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	return p.ChooseChunkStartupExit(f.volumeID, gen, func() { e.chooseChunkStartup(out) })
 }
 
-// Both catalog construction and durable open report classified startup failures
-// after their resource owners close. The final line gives a retry its reason.
-func reportDurableStartupFailure(err error) int {
+// Both startup branches latch this outcome before cleanup. Only the process
+// supervisor owns the diagnostic file and final line.
+func durableStartupFailure(err error, fallbackReason string) workspaceExit {
 	code, reason := durableOpenFatalExit(err)
+	if reason == "storage_open_failed" {
+		reason = fallbackReason
+	}
+	out := workspaceExit{code: code, reason: reason, detail: err.Error()}
 	switch reason {
 	case "startup_probe_timeout":
-		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store full for more than about 15 minutes also stalls the filer metadata; add capacity"})
+		out.detail = "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store full for more than about 15 minutes also stalls the filer metadata; add capacity"
 	case "remote_unavailable":
-		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "restore filer connectivity, then relaunch"})
+		out.detail = "restore filer connectivity, then relaunch"
 	case "store_lost":
-		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
+		out.detail = lostStoreDetail
 	case "store_format_newer":
-		return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
-	default:
-		return code
+		out.detail = "the local store was written by a newer version: run a newer binary"
 	}
+	return out
 }

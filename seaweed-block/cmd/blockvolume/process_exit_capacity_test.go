@@ -2,10 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"strings"
+	"path/filepath"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -35,31 +36,16 @@ func TestDurableStartupProbeDoesNotInventCapacity(t *testing.T) {
 		}
 	}
 	code, reason := durableOpenFatalExit(context.DeadlineExceeded)
-	if code != 1 || reason != "" {
+	if code != 1 || reason != "storage_open_failed" {
 		t.Fatalf("unrelated deadline misclassified: %d/%s", code, reason)
 	}
 }
 
 func TestDurableStartupProbeReportsRetryReasonAndCure(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), "startup-stderr")
-	if err != nil {
-		t.Fatal(err)
-	}
-	original := os.Stderr
-	os.Stderr = f
-	t.Cleanup(func() { os.Stderr = original; _ = f.Close() })
-	code := reportDurableStartupFailure(fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded))
-	os.Stderr = original
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(f.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := `blockvolume: exiting status=75 reason=startup_probe_timeout cure="check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store full for more than about 15 minutes also stalls the filer metadata; add capacity"`
-	if code != 75 || strings.TrimSpace(string(raw)) != want {
-		t.Fatalf("exit=%d diagnostic=%q", code, raw)
+	out := durableStartupFailure(fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded), "provider_open_failed")
+	want := "check the filer is reachable and has free capacity (assign errors); the unit relaunches; a store full for more than about 15 minutes also stalls the filer metadata; add capacity"
+	if out.code != 75 || out.reason != "startup_probe_timeout" || out.detail != want {
+		t.Fatalf("classified startup outcome lost reason or cure: %+v", out)
 	}
 }
 
@@ -72,5 +58,32 @@ func TestDurableStartupUnreachableFilerKeepsReason(t *testing.T) {
 		if code != exitWorkspaceRetry || reason != "remote_unavailable" {
 			t.Errorf("unreachable filer exit=%d reason=%q; want 75/remote_unavailable", code, reason)
 		}
+	}
+}
+
+// A signal received after the startup error is selected may stop cleanup;
+// it cannot replace the selected retry with a successful signal exit.
+func TestStartupProbeLatchSurvivesCleanupCancellation(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := flags{durableRoot: root, volumeID: "volume-a"}
+	code := superviseProcessFor(ctx, f, func(exits *processExit) int {
+		out := durableStartupFailure(fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, context.DeadlineExceeded), "provider_open_failed")
+		exits.result(out)
+		cancel() // the process supervisor's signal context during cleanup
+		<-ctx.Done()
+		return exits.result(out)
+	})
+	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-7fcee37a07499603ba45ee100d8e667e.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record holderExitRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	if code != 75 || record.Code != 75 || record.Reason != "startup_probe_timeout" {
+		t.Fatalf("cleanup cancellation replaced startup failure: exit=%d record=%s", code, raw)
 	}
 }
