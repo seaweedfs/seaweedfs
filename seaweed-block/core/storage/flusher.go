@@ -68,6 +68,9 @@ type flusher struct {
 	afterExtentSyncForTest func()
 	// Pauses after checkpoint/reuse publication, before the outer DM cleanup.
 	afterCheckpointForTest func()
+	// Pauses after the checkpoint is persisted (the WAL floor may have
+	// advanced), before the cycle records its reclaimed bytes. Tests only.
+	afterCheckpointPublishForTest func()
 	// Runs before each extent write of a cycle (a slow disk). Tests only.
 	beforeExtentWriteForTest func()
 
@@ -416,6 +419,9 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		cpBefore := store.CheckpointLSN()
 
 		publishErr = store.persistCheckpointV3(maxLSN, recoveryGen)
+		if f.afterCheckpointPublishForTest != nil {
+			f.afterCheckpointPublishForTest()
+		}
 
 		f.instr.recordCheckpoint(publishErr, cpBefore, store.CheckpointLSN(), time.Now())
 		if _, floorAfter, ok := store.v3.pub.walSnapshotV3(); ok && floorOK && floorAfter > floorBefore {
