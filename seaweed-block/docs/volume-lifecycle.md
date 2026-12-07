@@ -159,9 +159,10 @@ and the lease, not by this lock.
 An existing local root attaches only if its durable position reaches the
 `Position` of HEAD. A root that is behind (a copy taken before a later cut)
 is refused, never serves, and its process exits 78 (no automatic restart) with
-`reason=superseded cure="the local root may hold acknowledged writes the
-published image lacks: do not delete it; with its process stopped, move it
-aside under a new name, report it, and start again to attach fresh from HEAD"`. A power loss does not cause this: a cut makes its position durable
+`reason=superseded cure="this directory is not the volume's current copy
+(...); it may hold acknowledged writes the published image lacks: do not
+delete it; with its process stopped, move it aside under a new name, report
+it, and start again on a fresh root"`. A power loss does not cause this: a cut makes its position durable
 locally before it publishes it.
 
 Before you move a local root aside, make sure its process is gone:
@@ -738,7 +739,7 @@ running; restore filer connectivity if its logs say it is waiting for the filer.
 | `blockvolume: exiting status=78 reason=moved` | blockmaster refused the lease: the volume moved to another host at a newer epoch. Not restarted | The volume serves elsewhere. If it is later moved back to this host, start the unit again (`systemctl start`); otherwise disable it |
 | `blockvolume: exiting status=78 reason=deleted` | blockmaster refused the lease: the volume's delete is committed. Not restarted | Disable the unit and remove its settings |
 | `blockvolume: exiting status=79 reason=revoked` | The volume was moved or revoked and this holder's revocation ACK is recorded. Not restarted | Inspect `sw-block ops workspace show --master MASTER --volume V`, complete the intended move and leave the old unit stopped; start it again only after an operator places the volume there with a fresh grant |
-| `durable: refusing to attach volume=v1 root=...: HEAD holder=... is not this holder ... (... do not delete it; with its process stopped, move it aside under a new name, report it ...)` | This host's local copy is older than a HEAD another holder published | When the process is gone (see the rule above), move `<durable-root>/v1.bin` and the files `v1.bin.chunk*` beside it into another directory, then start again: it starts fresh from HEAD |
+| `durable: chunk layer for volume=v1: durable: layout Start: layout: local root is from an earlier claim (layout: not the holder at HEAD's epoch): ... (final refusal)`, then `blockvolume: exiting status=... reason=... cure="this directory is not the volume's current copy (...); it may hold acknowledged writes the published image lacks: do not delete it; with its process stopped, move it aside under a new name, report it, and start again on a fresh root"` | This host's local root is not the volume's current copy: it is behind HEAD's position, or HEAD names another claim (a move away and back, a forced move, a filer rollback) | When the process is gone (see the rule above), move `<durable-root>/v1.bin` and the files `v1.bin.chunk*` beside it aside under a new name, report it, then start again: it starts fresh from HEAD |
 | `force-move: ... admissible at <time>, master clock` | The barrier has not passed | Wait until that time, rerun the same command |
 
 ## What this release does not do

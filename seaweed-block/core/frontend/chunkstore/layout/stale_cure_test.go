@@ -6,27 +6,59 @@ import (
 	"testing"
 )
 
+// staleCureRequired are the parts of the complete instruction: the
+// prohibition, the stopped process, the movement, the new name, the report.
+var staleCureRequired = []string{"do not delete it", "process stopped", "move it aside", "new name", "report it"}
+
+// staleCureClearing are the words that advise clearing the root.
+var staleCureClearing = []string{"clear", "remove", "delete", "wipe", "discard"}
+
 // clearingAdvice lists what an operator-visible stale-root cure gets wrong
-// (the same rule as the durable package's staleCureFaults): it states the
-// complete instruction (the process stopped, move aside, under a new name,
-// report) and, after each exact "do not delete it" is taken out, no clearing
-// word remains. A stale root may hold acknowledged writes the published
-// image lacks (a filer rollback past its seal, a forced move away and back).
+// (the same rule as the durable package's StaleCureFaults): it states every
+// part of the complete instruction and, after each exact "do not delete it"
+// is taken out, no clearing word remains. A stale root may hold
+// acknowledged writes the published image lacks (a filer rollback past its
+// seal, a forced move away and back).
 func clearingAdvice(cure string) []string {
 	var bad []string
 	low := strings.ToLower(cure)
 	rest := strings.ReplaceAll(low, "do not delete it", "")
-	for _, w := range []string{"clear", "remove", "delete", "wipe", "discard"} {
+	for _, w := range staleCureClearing {
 		if strings.Contains(rest, w) {
 			bad = append(bad, "advises "+w)
 		}
 	}
-	for _, w := range []string{"process", "stopped", "aside", "new name", "report"} {
+	for _, w := range staleCureRequired {
 		if !strings.Contains(low, w) {
 			bad = append(bad, "lacks "+w)
 		}
 	}
 	return bad
+}
+
+// The helper's own controls on the approved literal text: it passes; with
+// any one required part dropped it fails; with any clearing word appended
+// to the otherwise complete text it fails.
+func TestClearingAdviceControls(t *testing.T) {
+	const ok = "this directory is not the volume's current copy; it may hold acknowledged writes the published image lacks: do not delete it; with its process stopped, move it aside under a new name, report it, and start again on a fresh root"
+	if bad := clearingAdvice(ok); len(bad) != 0 {
+		t.Fatalf("the approved text fails: %v", bad)
+	}
+	for _, frag := range staleCureRequired {
+		mut := strings.Replace(ok, frag, "", 1)
+		if mut == ok {
+			t.Fatalf("control broken: %q not in the approved text", frag)
+		}
+		if len(clearingAdvice(mut)) == 0 {
+			t.Errorf("passes without %q: %q", frag, mut)
+		}
+	}
+	for _, w := range staleCureClearing {
+		mut := ok + "; then " + w + " it"
+		if len(clearingAdvice(mut)) == 0 {
+			t.Errorf("passes with %q appended: %q", w, mut)
+		}
+	}
 }
 
 // The filer rolls HEAD back past a claim change: this host's root carries

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -103,7 +104,7 @@ func TestRolledBackCopyBelowHeadLSNIsRefused(t *testing.T) {
 	if cure := b.ChunkStartupCure("v1", gen); cure != layout.StaleLocalRootCure {
 		t.Errorf("the startup end carries cure %q, want %q for the final exit line", cure, layout.StaleLocalRootCure)
 	}
-	if bad := staleCureFaults(b.ChunkStartupCure("v1", gen)); len(bad) != 0 {
+	if bad := durable.StaleCureFaults(b.ChunkStartupCure("v1", gen)); len(bad) != 0 {
 		t.Errorf("the exit line's cure for a same-claim root behind HEAD: %v", bad)
 	}
 	if after := layoutHead(t, fixture); after.Gen != head.Gen || after.Epoch != head.Epoch || after.Holder != head.Holder || fixture.Blobs.Puts() != puts {
