@@ -1699,6 +1699,39 @@ func TestMaybeLazyListFromRemote_KeepsUnsyncedLocalWrite(t *testing.T) {
 	assert.Equal(t, "old-etag", kept.Remote.RemoteETag)
 }
 
+func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
+	changed := &filer_pb.RemoteEntry{RemoteMtime: 1700000099, RemoteSize: 200, RemoteETag: "new-etag", StorageName: "mergestore"}
+	sameWithEncoding := &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 100, RemoteETag: "old-etag", StorageName: "mergestore", RemoteContentEncoding: proto.String("gzip")}
+
+	truncated := cachedRemoteEntry(nil, 0)
+	truncated.FileSize = 0
+	unsyncedWrite := cachedRemoteEntry([]*filer_pb.FileChunk{{FileId: "1,def456", Size: 30}}, 0)
+	unsyncedWrite.FileSize = 30
+	syncedInline := cachedRemoteEntry(nil, time.Unix(1700000050, 0).UnixNano())
+	syncedInline.Content = []byte("inline")
+	syncedInline.FileSize = 6
+
+	for name, tc := range map[string]struct {
+		listed   *filer_pb.RemoteEntry
+		existing *Entry
+		wantSize uint64
+		wantETag string
+	}{
+		"truncate, remote changed":       {changed, truncated, 0, "old-etag"},
+		"unsynced write, encoding known": {sameWithEncoding, unsyncedWrite, 30, "old-etag"},
+		"synced inline, remote changed":  {changed, syncedInline, 200, "new-etag"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, store, _ := newListMergeFiler(t, "stub_lazy_list_pending_"+strings.ReplaceAll(name, " ", "_"), tc.listed, tc.existing)
+			f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+			got := store.getEntry("/buckets/mybucket/cached.txt")
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantSize, got.FileSize)
+			assert.Equal(t, tc.wantETag, got.Remote.RemoteETag)
+		})
+	}
+}
+
 func TestMaybeLazyListFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
 	const storageType = "stub_lazy_list_guard"
 	stub := &stubRemoteClient{}
