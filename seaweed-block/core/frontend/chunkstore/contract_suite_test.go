@@ -23,6 +23,7 @@ package chunkstore
 // a real target that cannot provide it yet.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -259,6 +260,18 @@ func ctEntry(name string, ext map[string]string, fids ...string) *filerpb.Entry 
 	return e
 }
 
+// ctReadsBack requires that fid was put (non-empty) and reads back as want.
+func ctReadsBack(t *testing.T, b Blobs, fid string, want []byte, what string) {
+	t.Helper()
+	if fid == "" {
+		t.Fatalf("%s: none: the store refused before any put succeeded", what)
+	}
+	got, err := b.Get(ctCtx(t), fid)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("%s %s: read back %d bytes, %v; want the %d bytes put", what, fid, len(got), err, len(want))
+	}
+}
+
 func ctExp(kv ...string) map[string][]byte {
 	m := map[string][]byte{}
 	for i := 0; i+1 < len(kv); i += 2 {
@@ -455,13 +468,23 @@ func cellExpectedExtended(t *testing.T, tg contractTarget, dir string) {
 		{"a present empty value expected empty", ctExp("gen", "2", "mark", ""), true},
 		{"a present non-empty value expected empty", ctExp("gen", ""), false},
 	}
-	for _, c := range cases {
-		err := f.UpdateEntry(ctx, dir, next, c.expected)
+	// Each case writes a new note: an applied update must show it, a refused
+	// one must leave the previous note in place.
+	note := ""
+	for i, c := range cases {
+		want := fmt.Sprintf("case-%d", i)
+		err := f.UpdateEntry(ctx, dir, ctEntry("h", map[string]string{"gen": "2", "mark": "", "note": want}), c.expected)
 		if c.ok && err != nil {
 			t.Fatalf("update with %s: %v, want applied", c.why, err)
 		}
 		if !c.ok && !errors.Is(err, ErrPrecondition) {
 			t.Fatalf("update with %s: %v, want ErrPrecondition", c.why, err)
+		}
+		if c.ok {
+			note = want
+		}
+		if got := ctLookupExt(t, tg, dir, "h", "note"); got != note {
+			t.Fatalf("after the update with %s: note=%q, want %q", c.why, got, note)
 		}
 	}
 	if err := f.DeleteEntry(ctx, dir, "h", ctExp("gen", "1")); !errors.Is(err, ErrPrecondition) {
@@ -576,6 +599,9 @@ func cellLateFreeAfterDroppingUpdate(t *testing.T, tg contractTarget, dir string
 	if err := tg.filer.CreateEntry(ctx, dir, ctEntry("o", nil, c), false); err != nil {
 		t.Fatalf("plain create over the entry: %v", err)
 	}
+	if e, err := tg.filer.LookupEntry(ctx, dir, "o"); err != nil || len(e.GetChunks()) != 1 || e.GetChunks()[0].GetFileId() != c {
+		t.Fatalf("lookup after the plain create over the entry: %v %v, want chunks [%s]", e, err, c)
+	}
 	if tg.lateFreeHeld {
 		ctLive(t, tg, b, "a chunk a create replaced, before the free queue runs")
 	}
@@ -599,18 +625,26 @@ func ctFillToFull(t *testing.T, tg contractTarget, b Blobs) {
 	obj := make([]byte, 256<<10)
 	deadline := time.Now().Add(2 * time.Minute)
 	var others []string
+	var first string
+	var firstData []byte
 	for i := 0; ; i++ {
 		if time.Now().After(deadline) || i > 4096 {
 			t.Fatalf("%s: the store never answered full after %d objects; other errors: %q", tg.name, i, others)
 		}
 		obj[0], obj[1] = byte(i), byte(i>>8)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, err := b.Put(ctx, obj)
+		fid, err := b.Put(ctx, obj)
 		cancel()
 		if err == nil {
+			if first == "" {
+				first, firstData = fid, append([]byte(nil), obj...)
+			}
 			continue
 		}
 		if errors.Is(err, storage.ErrChunkRemoteFull) {
+			// Capacity, not an unusable store: at least one put succeeded
+			// before the refusal and still reads back.
+			ctReadsBack(t, b, first, firstData, "a full store's first object")
 			if !strings.Contains(strings.ToLower(err.Error()), seaweedNoFreeVolumes) {
 				t.Fatalf("a full store's refusal lacks the filer's text %q: %v", seaweedNoFreeVolumes, err)
 			}
@@ -698,6 +732,13 @@ const fullStoreMetadataMeasured = "ok"
 // E2: a mutation whose caller saw its deadline pass may still be applied: a
 // timeout is UNKNOWN until a read names its effect, and the same conditional
 // write repeated is refused by the effect it already had.
+//
+// Ordering, on both targets: the write is applied BEFORE the caller's
+// deadline and only its reply is held past it (MemFiler.ApplyAfterDeadline;
+// the weed deadline proxy applies under its own context, then waits for the
+// caller's to end). The cell's first read comes after the caller's error, so
+// it shows the effect landed; it does not show a write applied after the
+// deadline, which the caller cannot tell apart and must read the same way.
 func cellUpdateAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string) {
 	if tg.applyAfterDeadline == nil {
 		needMode(t, tg, "apply-after-deadline")
@@ -716,6 +757,7 @@ func cellUpdateAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string)
 	if got := ctLookupExt(t, tg, dir, "h", "gen"); got != "2" {
 		t.Fatalf("the read after a timed-out update: gen=%q, want 2 (applied)", got)
 	}
+	t.Logf("E2 update: applied before the caller's deadline, reply held past it; caller saw %q; first read after the error: gen=2", err.Error())
 	if err := tg.filer.UpdateEntry(ctCtx(t), dir, ctEntry("h", map[string]string{"gen": "2"}), ctExp("gen", "1")); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("repeating the timed-out conditional update: %v, want ErrPrecondition", err)
 	}
@@ -737,6 +779,7 @@ func cellDeleteAppliedAfterDeadline(t *testing.T, tg contractTarget, dir string)
 	if _, err := tg.filer.LookupEntry(ctCtx(t), dir, "h"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the read after a timed-out delete: %v, want ErrNotFound (applied)", err)
 	}
+	t.Logf("E2 delete: applied before the caller's deadline, reply held past it; caller saw %q; first read after the error: not found", err.Error())
 	if err := tg.filer.DeleteEntry(ctCtx(t), dir, "h", ctExp("gen", "1")); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("repeating the timed-out conditional delete: %v, want ErrPrecondition", err)
 	}
@@ -784,6 +827,11 @@ func cellParentDirectories(t *testing.T, tg contractTarget, dir string) {
 	t.Logf("non-recursive delete of a directory with children, full text: %q", err.Error())
 	if _, err := f.LookupEntry(ctx, dir+"/p", "q"); err != nil {
 		t.Fatalf("a refused directory delete removed it: %v", err)
+	}
+	for _, n := range []string{"f", "g"} {
+		if _, err := f.LookupEntry(ctx, dir+"/p/q", n); err != nil {
+			t.Fatalf("a refused directory delete removed its child %s: %v", n, err)
+		}
 	}
 	for _, n := range []string{"f", "g"} {
 		if err := f.DeleteEntry(ctx, dir+"/p/q", n, nil); err != nil {
@@ -882,18 +930,31 @@ func cellSlotCapacityTwin(t *testing.T, tg contractTarget, dir string) {
 	obj := make([]byte, 256<<10)
 	deadline := time.Now().Add(2 * time.Minute)
 	var others []string
+	var first string
+	var firstData []byte
 	for i := 0; ; i++ {
 		if time.Now().After(deadline) || i > 4096 {
 			t.Fatalf("%s: the placed store never answered full after %d objects; other errors: %q", tg.name, i, others)
 		}
 		obj[0], obj[1] = byte(i), byte(i>>8)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, err := tp.blobs.Put(ctx, obj)
+		fid, err := tp.blobs.Put(ctx, obj)
 		cancel()
 		if err == nil {
+			if first == "" {
+				first, firstData = fid, append([]byte(nil), obj...)
+			}
 			continue
 		}
 		if errors.Is(err, storage.ErrChunkRemoteFull) {
+			// The placement fitted before the slots ran out: a put succeeded,
+			// reads back, and holds one copy in each of the three racks.
+			ctReadsBack(t, tp.blobs, first, firstData, "the placed store's first object")
+			racks := append([]string(nil), tp.copyRacks(t, first, 3)...)
+			sort.Strings(racks)
+			if strings.Join(racks, ",") != "rackA,rackB,rackC" {
+				t.Fatalf("the placed store's first object %s has copies in %v, want one in each of rackA, rackB, rackC", first, racks)
+			}
 			t.Logf("E9 slot-capacity refusal after %d objects, full text: %q", i, err.Error())
 			return
 		}
