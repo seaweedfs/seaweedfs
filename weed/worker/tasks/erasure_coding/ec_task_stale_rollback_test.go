@@ -25,7 +25,7 @@ import (
 // later job re-encodes the same volume with a newer generation. When the stale
 // attempt then fails and rolls back, its teardown must not wipe the newer
 // job's shards: the newer job may already have deleted the source volume, so
-// those shards can be the only copy of the data (issue #13537).
+// those shards can be the only copy of the data.
 func TestRollbackDistributeKeepsNewerGenerationShards(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -260,8 +260,8 @@ func TestRemainingEcShardHolderReportsUnreachableNode(t *testing.T) {
 }
 
 // A cancelled attempt must not mark the source writable: the admin may already
-// have dispatched a newer encode that marked it readonly and is copying it
-// (issue #13537, second path). A live attempt still restores it.
+// have dispatched a newer encode that marked it readonly and is copying it.
+// A live attempt still restores it.
 func TestRollbackReadonlyLeavesSourceReadonlyWhenCancelled(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")

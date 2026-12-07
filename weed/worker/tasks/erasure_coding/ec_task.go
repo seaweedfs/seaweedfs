@@ -456,7 +456,7 @@ func lateBindSourceToWorkerHost(current, workerAddress string, locs []wdclient.L
 // owns the volume: the admin may already have dispatched a newer encode that
 // marked the source readonly and is copying it. Marking the source writable
 // then would accept writes that the newer encode's shards do not contain, and
-// the newer encode deletes the source after verifying those shards (#13537).
+// the newer encode deletes the source after verifying those shards.
 // So a cancelled attempt leaves the source readonly. That loses no data: new
 // writes go to other volumes, and the next encode (or an operator) settles it.
 func (t *ErasureCodingTask) rollbackReadonly(taskCtx context.Context) {
@@ -829,7 +829,7 @@ func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string
 //
 // Transfers are bounded by ctx: an attempt the admin has cancelled (its
 // deadline passed) must stop instead of writing shards while a newer attempt
-// for the same volume may already be running (#13537).
+// for the same volume may already be running.
 func (t *ErasureCodingTask) distributeEcShards(ctx context.Context, shardFiles map[string]string) error {
 	assignment, err := erasure_coding.DistributeEcShards(t.volumeID, t.collection, t.targets, shardFiles, t.grpcDialOption, t.GetLogger(), &erasure_coding.ShardDistributionOptions{
 		MaxShardTransfers: t.maxShardTransfers,
@@ -1159,7 +1159,7 @@ func (t *ErasureCodingTask) rollbackDistribute(taskCtx context.Context) {
 	// job passed its deadline keeps running steps that ignore the context, and
 	// meanwhile a later job may re-encode the volume, commit, and delete the
 	// source. A blanket teardown from this stale attempt would then wipe the
-	// only remaining copy (#13537). Fence the teardown on this attempt's own
+	// only remaining copy. Fence the teardown on this attempt's own
 	// generation: wipe same-or-older shards (this attempt's, and a prior
 	// attempt of the same job, which shares the generation), preserve strictly
 	// newer ones. Shards with an unreadable .vif are preserved too; the next

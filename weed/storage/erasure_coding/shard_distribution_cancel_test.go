@@ -14,7 +14,7 @@ import (
 
 // A cancelled encode attempt must stop distributing: its in-flight transfer is
 // cancelled and no further shard is sent, so it cannot keep writing shards
-// while a newer attempt for the same volume runs (#13537).
+// while a newer attempt for the same volume runs.
 func TestDistributeEcShardsStopsWhenContextIsCancelled(t *testing.T) {
 	for _, tc := range []struct {
 		name string
