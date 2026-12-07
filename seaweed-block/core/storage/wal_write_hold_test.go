@@ -198,25 +198,109 @@ func TestWALWriteHoldIsAdmittedWhenReclaimFreedSpaceBeforeTheWindowEnds(t *testi
 	})
 }
 
+// The FIFO wait, for real: a writer queued behind the head of the FIFO waits
+// in waitForTicket, and at its stall boundary its fresh sample (a.walUsed)
+// waits for the store lock, held here. A fault latched, or the command cap
+// reached, while it waits is its answer once the lock is released, never
+// wal_reclaim_stalled. Real time (a goroutine blocked on a mutex does not let
+// a synctest clock advance): about 5.5 s for the fault, 6.5 s for the cap.
+func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real-time stall boundary")
+	}
+	fault := errors.New("injected physical persistence fault")
+	for _, c := range []struct {
+		name    string
+		maxHold time.Duration // the queued writer's command cap
+		held    time.Duration // how long the store lock stays held from just before the boundary
+		latch   bool
+		want    error
+		reason  string
+	}{
+		{"a fault latches", 25 * time.Second, 500 * time.Millisecond, true, fault, ""},
+		{"the command cap ends", 6 * time.Second, 1500 * time.Millisecond, false, ErrWALHoldCap, "wal_hold_cap"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := admissionPressureV3(t, 15)
+			// The head of the FIFO: a final-protocol hold (30 s window), so it
+			// keeps the head while the queued writer reaches its boundary.
+			headCtx, stopHead := WithWALWriteHold(context.Background(), s, time.Now(), 0, true)
+			headDone := make(chan error, 1)
+			go func() {
+				_, err := s.WriteContext(headCtx, 16, blk(16))
+				FinishWALWriteHold(headCtx, err)
+				headDone <- err
+			}()
+			time.Sleep(100 * time.Millisecond) // the head holds the first ticket and the hard mark
+			start := time.Now()
+			ctx, cancel := WithWALWriteHold(context.Background(), s, start, c.maxHold, false)
+			queued := make(chan error, 1)
+			go func() {
+				_, err := s.WriteContext(ctx, 17, blk(17))
+				FinishWALWriteHold(ctx, err)
+				queued <- err
+			}()
+			released := false
+			t.Cleanup(func() {
+				if !released {
+					s.mu.Unlock()
+				}
+				cancel()
+				stopHead()
+				for _, ch := range []chan error{queued, headDone} {
+					select {
+					case <-ch:
+					case <-time.After(30 * time.Second):
+						t.Error("a writer did not end")
+					}
+				}
+			})
+			time.Sleep(time.Until(start.Add(walReclaimWindow - 200*time.Millisecond)))
+			s.mu.Lock() // the queued writer's boundary sample will wait for it
+			time.Sleep(c.held)
+			if c.latch {
+				s.latchV3(fault)
+			}
+			s.mu.Unlock()
+			released = true
+			var err error
+			select {
+			case err = <-queued:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the queued writer did not answer")
+			}
+			queued <- err // for the cleanup's join
+			if !errors.Is(err, c.want) || errors.Is(err, ErrWALReclaimStalled) {
+				t.Fatalf("the queued writer answered %v; want %v", err, c.want)
+			}
+			if st := s.WALHoldStatus(); c.reason != "" && st.LastReason != c.reason {
+				t.Fatalf("recorded reason %q; want %q", st.LastReason, c.reason)
+			}
+		})
+	}
+}
+
 // At the stall boundary the hold takes a fresh sample of the WAL before it
 // answers wal_reclaim_stalled. That sample waits for the store lock; a fault
 // latched or the command cap reached meanwhile answers first: never
 // wal_reclaim_stalled over it, and the cap's reason is not overwritten. The
-// contextual sample returns it itself (its budget check); the FIFO wait's raw
-// sample reports no error, so the hold re-checks after any sample.
+// contextual sample returns it itself (its budget check); a raw sample (the
+// shape the FIFO wait uses) reports no error, so the hold re-checks after any
+// sample. These drive check directly; the FIFO wait itself is
+// TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits.
 func TestWALWriteHoldAnswersTheFreshSamplesFaultOrCapNotAStall(t *testing.T) {
 	fault := errors.New("injected physical persistence fault")
 	for _, c := range []struct {
 		name   string
 		during func(s *WALStore) // while the fresh sample waits for the store lock
-		raw    bool              // the FIFO wait's sample (a.walUsed, no error) instead of the contextual one
+		raw    bool              // a raw sample (a.walUsed, no error) instead of the contextual one
 		want   error
 		reason string // the hold's recorded answer, "" for a fault
 	}{
 		{"a fault latches", func(s *WALStore) { s.latchV3(fault) }, false, fault, ""},
 		{"the command cap ends", func(*WALStore) { time.Sleep(25 * time.Second) }, false, ErrWALHoldCap, "wal_hold_cap"},
-		{"a fault latches during the FIFO sample", func(s *WALStore) { s.latchV3(fault) }, true, fault, ""},
-		{"the command cap ends during the FIFO sample", func(*WALStore) { time.Sleep(25 * time.Second) }, true, ErrWALHoldCap, "wal_hold_cap"},
+		{"a fault latches before a raw sample", func(s *WALStore) { s.latchV3(fault) }, true, fault, ""},
+		{"the command cap ends before a raw sample", func(*WALStore) { time.Sleep(25 * time.Second) }, true, ErrWALHoldCap, "wal_hold_cap"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := admissionPressureV3(t, 15)
