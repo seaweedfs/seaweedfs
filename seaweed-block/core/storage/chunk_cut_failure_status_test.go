@@ -165,3 +165,80 @@ func TestChunkUploadKeepsTheFullStoreAnswer(t *testing.T) {
 		t.Fatalf("a batch with a full-store failure answered %v", err)
 	}
 }
+
+// The expired progress window adds an observation, not a replacement cause.
+func TestCutFailureCodeFullStoreOutranksWindowExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"full-then-stall", errors.Join(ErrChunkRemoteFull, ErrCutStalled), "remote_full"},
+		{"stall-then-full", errors.Join(ErrCutStalled, ErrChunkRemoteFull), "remote_full"},
+		{"wrapped", fmt.Errorf("cut failed: %w", errors.Join(ErrCutStalled, ErrChunkRemoteFull)), "remote_full"},
+		{"full-only", ErrChunkRemoteFull, "remote_full"},
+		{"stall-only", ErrCutStalled, "cut_stalled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cutFailureCode(tc.err, "upload"); got != tc.want {
+				t.Fatalf("code=%s want=%s error=%v", got, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+// Expire only after the store has actually answered full. This avoids making
+// capture preparation or scheduler latency part of the joined-cause witness.
+type fullThenExpiredRemote struct {
+	*fakeChunkRemote
+	once sync.Once
+}
+
+func (r *fullThenExpiredRemote) Put(ctx context.Context, key string, data []byte) error {
+	err := r.fakeChunkRemote.Put(ctx, key, data)
+	if errors.Is(err, ErrChunkRemoteFull) {
+		r.once.Do(func() {
+			w := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+			w.mu.Lock()
+			w.timer.Stop()
+			w.last = time.Now().Add(-w.window)
+			w.mu.Unlock()
+			w.expire()
+		})
+	}
+	return err
+}
+
+func TestChunkCutFailureStatusKeepsFullStoreAfterProgressWindow(t *testing.T) {
+	s, _ := newChunkTestStore(t)
+	remote := &fullThenExpiredRemote{fakeChunkRemote: newFakeChunkRemote()}
+	layer := mustAttach(t, s, remote, ctConfig(1))
+	newWriteLog().write(t, s, 5, 0x62)
+	mustSyncFlush(t, s)
+	remote.mu.Lock()
+	remote.failPut = fmt.Errorf("%w: no free volumes left", ErrChunkRemoteFull)
+	remote.mu.Unlock()
+	parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx, stop := WithCutProgressWindow(parent, time.Hour)
+	defer stop()
+	_, err := layer.Capture(ctx)
+	if !errors.Is(err, ErrChunkRemoteFull) || !errors.Is(err, ErrCutStalled) {
+		t.Fatalf("cut did not exercise joined full/window outcome: %v", err)
+	}
+	failure := layer.Stats().LastCutFailure
+	if failure == nil || failure.Code != "remote_full" || !strings.Contains(failure.Cause, "no free volumes left") {
+		t.Fatalf("full cut status=%+v", failure)
+	}
+	remote.mu.Lock()
+	remote.failPut = nil
+	remote.mu.Unlock()
+	retry, release := context.WithTimeout(context.Background(), 2*time.Second)
+	defer release()
+	if _, err := layer.Capture(retry); err != nil {
+		t.Fatalf("capacity restored: %v", err)
+	}
+	if failure := layer.Stats().LastCutFailure; failure != nil {
+		t.Fatalf("successful retry retained failure: %+v", failure)
+	}
+}
