@@ -597,6 +597,13 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
 			return errEncryptedContent
 		}
+		// Resized without its content, a remote-only file reads as zeros to
+		// every reader, remote.sync included, so the content is cached first.
+		if flags.Size && attrs.Size > 0 && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && isDroppedLocalCopy(entry) {
+			if entry, err = fs.downloadRemoteEntry(context.Background(), absPath); err != nil {
+				return err
+			}
+		}
 		read := proto.Clone(entry).(*filer_pb.Entry)
 		// a size change of a file, as every reader but SFTP sees it, or a cut of
 		// content those readers serve even when the recorded size stays
