@@ -159,8 +159,10 @@ and the lease, not by this lock.
 An existing local root attaches only if its durable position reaches the
 `Position` of HEAD. A root that is behind (a copy taken before a later cut)
 is refused, never serves, and its process exits 78 (no automatic restart) with
-`reason=superseded cure="remove or quarantine the local root to attach fresh
-from HEAD"`. A power loss does not cause this: a cut makes its position durable
+`reason=superseded cure="this directory is not the volume's current copy
+(...); it may hold acknowledged writes the published image lacks: do not
+delete it; with its process stopped, move it aside under a new name, report
+it, and start again on a fresh root"`. A power loss does not cause this: a cut makes its position durable
 locally before it publishes it.
 
 Before you move a local root aside, make sure its process is gone:
@@ -737,7 +739,8 @@ running; restore filer connectivity if its logs say it is waiting for the filer.
 | `blockvolume: exiting status=78 reason=moved` | blockmaster refused the lease: the volume moved to another host at a newer epoch. Not restarted | The volume serves elsewhere. If it is later moved back to this host, start the unit again (`systemctl start`); otherwise disable it |
 | `blockvolume: exiting status=78 reason=deleted` | blockmaster refused the lease: the volume's delete is committed. Not restarted | Disable the unit and remove its settings |
 | `blockvolume: exiting status=79 reason=revoked` | The volume was moved or revoked and this holder's revocation ACK is recorded. Not restarted | Inspect `sw-block ops workspace show --master MASTER --volume V`, complete the intended move and leave the old unit stopped; start it again only after an operator places the volume there with a fresh grant |
-| `durable: refusing to attach volume=v1 root=...: HEAD holder=... is not this holder ... (remove or quarantine the local root)` | This host's local copy is older than a HEAD another holder published | When the process is gone (see the rule above), move `<durable-root>/v1.bin` and the files `v1.bin.chunk*` beside it into another directory, then start again: it starts fresh from HEAD |
+| `durable: chunk layer for volume=v1: durable: layout Start: layout: local root is from an earlier claim (layout: not the holder at HEAD's epoch): ... (final refusal)`, then `blockvolume: exiting status=78 reason=superseded cure="this directory is not the volume's current copy (...); it may hold acknowledged writes the published image lacks: do not delete it; with its process stopped, move it aside under a new name, report it, and start again on a fresh root"` | This host's local root is not the volume's current copy: it is behind HEAD's position, or HEAD names another claim (a move away and back, a forced move, a filer rollback). Not restarted | When the process is gone (see the rule above), move `<durable-root>/v1.bin` and the files `v1.bin.chunk*` beside it aside under a new name and report it. Then start the unit again. If the lease the start receives is at a newer epoch than HEAD's (after a move or a forced move), it claims and starts fresh from HEAD. If HEAD still names this holder at its own epoch, the fresh root exits 78 `reason=missing_local_root` (next row). Its forced move is then the only way to serve again, and it records everything after HEAD's position as lost. Run it only after the moved-aside copy is reported and judged not to hold acknowledged writes the published image lacks; until then keep the volume stopped and keep the copy. |
+| `blockvolume: exiting status=78 reason=missing_local_root cure="check for a wrong or unmounted data directory; if the local data is gone, a forced move (also to the same host) records the lost range and restarts from the published image"` | HEAD names this holder at its own epoch, but its local root is empty: the data directory is wrong or not mounted, or its data is gone. Not restarted | Check the mount and the `--durable-root` directory first, then start the unit again. Only if the data is gone, run the forced move (also to the same host): it records the lost range and restarts from the published image. Do not run it while a root moved aside under the previous row may hold acknowledged writes the published image lacks. |
 | `force-move: ... admissible at <time>, master clock` | The barrier has not passed | Wait until that time, rerun the same command |
 
 ## What this release does not do
