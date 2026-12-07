@@ -117,7 +117,12 @@ func (a *walAdmission) waitForTicket(ctx context.Context, deadline *time.Timer, 
 			} else {
 				hold.endWait()
 			}
-			if err := hold.check(); err != nil {
+			if err := hold.check(a.belowHard(func() (float64, error) {
+				if hook := a.beforeFIFOBoundarySampleForTest; hook != nil {
+					hook()
+				}
+				return a.walUsed(), nil
+			})); err != nil {
 				return err
 			}
 		}
@@ -160,7 +165,7 @@ func (a *walAdmission) commandWaitError(ctx context.Context, fallback error) err
 		return context.Canceled
 	}
 	if h := admissionHold(ctx, a); h != nil {
-		if err := h.check(); err != nil {
+		if err := h.check(nil); err != nil {
 			return err
 		}
 	}
