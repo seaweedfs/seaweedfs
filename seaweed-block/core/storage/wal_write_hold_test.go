@@ -377,8 +377,10 @@ func TestWALWriteHoldAnswersTheFreshSamplesFaultOrCapNotAStall(t *testing.T) {
 	}{
 		{"a fault latches", func(s *WALStore) { s.latchV3(fault) }, false, fault, ""},
 		{"the command cap ends", func(*WALStore) { time.Sleep(25 * time.Second) }, false, ErrWALHoldCap, "wal_hold_cap"},
+		{"reclaim progresses (renewed, not stalled)", func(s *WALStore) { s.flusher.instr.extentWriteBytes.Add(4096) }, false, nil, ""},
 		{"a fault latches before a raw sample", func(s *WALStore) { s.latchV3(fault) }, true, fault, ""},
 		{"the command cap ends before a raw sample", func(*WALStore) { time.Sleep(25 * time.Second) }, true, ErrWALHoldCap, "wal_hold_cap"},
+		{"reclaim progresses before a raw sample (renewed, not stalled)", func(s *WALStore) { s.flusher.instr.extentWriteBytes.Add(4096) }, true, nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := admissionPressureV3(t, 15)

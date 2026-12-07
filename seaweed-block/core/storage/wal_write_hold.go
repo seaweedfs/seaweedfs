@@ -229,13 +229,26 @@ func (h *walWriteHold) check(freed func() (bool, error)) error {
 				if fault := h.store.stickyIOFault(); fault != nil {
 					return fault
 				}
-				if h.window.expired(time.Now()) == walHoldCap {
+				// Reclaim progress made while the sample waited renews the
+				// window like any other progress (the contextual sample's own
+				// budget check may already have renewed it); the window is
+				// then judged again: the cap first, then the stall.
+				after := time.Now()
+				if p := h.store.ReclaimProgress(); p.ReclaimedBytes > h.progress.ReclaimedBytes || p.ExtentBytes > h.progress.ExtentBytes {
+					h.progress = p
+					h.window.observeProgress(after)
+				}
+				switch h.window.expired(after) {
+				case walHoldCap:
 					h.reason = walHoldCap
 					return ErrWALHoldCap
-				}
-				if below {
-					h.window.observeProgress(now)
-					return nil
+				case walReclaimStalled:
+					if below {
+						h.window.observeProgress(after)
+						return nil
+					}
+				default:
+					return nil // renewed while the sample waited
 				}
 			}
 			h.reason = walReclaimStalled
