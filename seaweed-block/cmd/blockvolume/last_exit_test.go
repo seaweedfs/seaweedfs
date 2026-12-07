@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -29,6 +31,9 @@ func TestHolderLastExitChild(t *testing.T) {
 	if mode == "" {
 		return
 	}
+	// Each child models a fresh holder, independent of any terminal choice
+	// made by an earlier test in the parent process.
+	signal.Reset(syscall.SIGPIPE)
 	root := os.Getenv("HOLDER_LAST_EXIT_ROOT")
 	if strings.HasPrefix(mode, "arguments") {
 		os.Args = []string{"blockvolume", "--durable-root", root, "--log-level", "invalid"}
@@ -102,7 +107,11 @@ func TestHolderLastExitChild(t *testing.T) {
 				})
 			}
 		}
-		return e.result(workspaceExit{code: code, reason: reason, detail: detail, facts: holderExitFacts{Generation: 19}})
+		selected := e.result(workspaceExit{code: code, reason: reason, detail: detail, facts: holderExitFacts{Generation: 19}})
+		if mode == "cleanup log" {
+			log.Printf("cleanup after terminal holder decision")
+		}
+		return selected
 	})
 	os.Exit(status)
 }
@@ -388,6 +397,17 @@ func TestHolderInvalidLayoutArgumentsDoNotWriteBaseRoot(t *testing.T) {
 func TestHolderExitRecordCannotBecomeChunkMetadata(t *testing.T) {
 	root := t.TempDir()
 	holderLastExitChild(t, "arguments sidecar", root, 2, "invalid_arguments", nil)
+	data, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d612e62696e2e6368756e6b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded holderExitRecord
+	if err := json.Unmarshal(data, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded.Version != 1 || recorded.Code != 2 || recorded.Reason != "invalid_arguments" || recorded.Facts.VolumeID != "volume-a.bin.chunk" {
+		t.Fatalf("missing sidecar-like volume diagnostic: %+v", recorded)
+	}
 	line, _ := holderLastExitChild(t, "startup", root, 0, "signal", nil)
 	if !bytes.Contains(line, []byte("durable recovered:")) {
 		t.Fatalf("diagnostic blocked walstore startup: %s", line)

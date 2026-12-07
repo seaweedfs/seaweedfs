@@ -37,7 +37,7 @@ it never identifies the cause of termination.
 The record and final line share `exitDiagnosticBudget`, one second from the
 exit decision. The existing resource-cleanup bound is separate. A failed or
 stalled write, a full or read-only filesystem, and stderr that does not drain
-cannot change the selected code or hold the exit beyond the diagnostic budget. On Unix, diagnostic writes use a private descriptor above stderr so a closed pipe returns an error instead of replacing the selected status with SIGPIPE. Ordinary stdout and stderr writes are unchanged.
+cannot change the selected code or hold the exit beyond the diagnostic budget. On Unix, diagnostic writes use a private descriptor above stderr so a closed pipe returns an error instead of replacing the selected status with SIGPIPE. At the terminal decision, SIGPIPE is ignored so concurrent cleanup logging cannot replace the selected status. Ordinary output before that decision is unchanged.
 A failed write attempts one diagnostic within that same budget. A blocked sink
 may prevent delivery; termination takes precedence. No record write creates a
 missing state directory, fsyncs it, or changes the supervisor's restart policy.

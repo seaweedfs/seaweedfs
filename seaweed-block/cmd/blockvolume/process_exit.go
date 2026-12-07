@@ -79,6 +79,7 @@ func (e *processExit) chooseChunkStartup(out workspaceExit) {
 
 func (e *processExit) choose(out workspaceExit) {
 	e.once.Do(func() {
+		signal.Ignore(syscall.SIGPIPE) // Cleanup output must not replace the chosen status.
 		if e.parent.Err() != nil {
 			out = workspaceExit{reason: "signal"}
 		}

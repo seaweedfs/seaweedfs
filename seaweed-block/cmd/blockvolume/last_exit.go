@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -201,6 +203,7 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 }
 
 func exitWithDiagnostics(f flags, out workspaceExit) {
+	signal.Ignore(syscall.SIGPIPE)
 	<-beginExitDiagnostics(f, out, os.Stderr)
 	os.Exit(out.code)
 }

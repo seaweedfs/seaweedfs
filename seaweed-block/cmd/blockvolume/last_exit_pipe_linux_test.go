@@ -56,3 +56,29 @@ func TestHolderFlagNoticeOnFullStderrIsBounded(t *testing.T) {
 		t.Fatalf("notice delayed argument exit: %s", elapsed)
 	}
 }
+
+func TestHolderCleanupLogWithClosedStderrKeepsChosenStatus(t *testing.T) {
+	for _, tc := range []struct {
+		code   int
+		reason string
+	}{{75, "lease_expired"}, {78, "superseded"}} {
+		t.Run(tc.reason, func(t *testing.T) {
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader.Close()
+			defer writer.Close()
+			root := t.TempDir()
+			holderLastExitChild(t, "cleanup log", root, tc.code, tc.reason, writer)
+			raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record holderExitRecord
+			if err := json.Unmarshal(raw, &record); err != nil || record.Code != tc.code || record.Reason != tc.reason {
+				t.Fatalf("cleanup changed selected record: %s %v", raw, err)
+			}
+		})
+	}
+}
