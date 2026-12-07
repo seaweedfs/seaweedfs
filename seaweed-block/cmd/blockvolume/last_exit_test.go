@@ -393,3 +393,24 @@ func TestHolderExitRecordCannotBecomeChunkMetadata(t *testing.T) {
 		t.Fatalf("diagnostic blocked walstore startup: %s", line)
 	}
 }
+func TestHolderParserNoticesUseSuppliedWriter(t *testing.T) {
+	t.Setenv("SW_BLOCK_ISCSI_CHAP_USERNAME", "")
+	t.Setenv("SW_BLOCK_ISCSI_CHAP_SECRET", "")
+	required := []string{"--master", "127.0.0.1:1", "--server-id", "s", "--volume-id", "v", "--replica-id", "r", "--data-addr", "127.0.0.1:0", "--ctrl-addr", "127.0.0.1:0"}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"iscsi", []string{"--iscsi-listen", "127.0.0.1:0", "--iscsi-iqn", "iqn.example"}},
+		{"nvme", []string{"--nvme-listen", "127.0.0.1:0", "--nvme-subsysnqn", "nqn.example"}},
+		{"ublk", []string{"--ublk-device", "0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			_, err := parseFlagsWithOutput(append(append([]string{}, required...), tc.args...), os.ReadFile, &output)
+			if err != nil || !strings.Contains(output.String(), tc.name+" enabled: t1-readiness auto-enabled") {
+				t.Fatalf("successful parser lost its notice: %v %s", err, output.String())
+			}
+		})
+	}
+}

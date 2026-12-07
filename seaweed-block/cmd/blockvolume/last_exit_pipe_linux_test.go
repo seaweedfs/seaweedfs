@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -15,7 +17,16 @@ func TestHolderClosedStderrPreservesSelectedStatus(t *testing.T) {
 	}
 	reader.Close()
 	defer writer.Close()
-	holderLastExitChild(t, "decision", t.TempDir(), 75, "lease_expired", writer)
+	root := t.TempDir()
+	holderLastExitChild(t, "decision", root, 75, "lease_expired", writer)
+	raw, err := os.ReadFile(filepath.Join(root, ".last-exit-766f6c756d652d61.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record holderExitRecord
+	if err := json.Unmarshal(raw, &record); err != nil || record.Code != 75 || record.Reason != "lease_expired" {
+		t.Fatalf("closed stderr changed the record: %s %v", raw, err)
+	}
 }
 func TestHolderFlagNoticeOnFullStderrIsBounded(t *testing.T) {
 	reader, writer, err := os.Pipe()

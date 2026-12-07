@@ -103,7 +103,7 @@ func runHolder(t *testing.T, bin, master, root, locks string, until func() bool,
 // the volume is creating an empty state directory creates the store; once
 // creation ended, a store other than the recorded one, and a wiped state
 // directory, exit 78 store_lost; an older master (no GetReplicaStore) and an
-// unreadable record exit 75 with an empty state directory left empty.
+// unreadable record exit 75 without creating store or recovery metadata.
 func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the blockvolume binary")

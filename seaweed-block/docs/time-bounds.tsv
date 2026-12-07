@@ -7,6 +7,7 @@ path	func	kind	n	class	model	note
 cmd/blockcsi/main.go	run	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockmaster/main.go	run	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/last_exit.go	beginExitDiagnosticsUsing	time.NewTimer	1	control-timer	NONE: observational exit diagnostics, no model transition	one shared diagnostic budget from the exit decision; never delays cleanup or changes the selected code
+cmd/blockvolume/last_exit.go	writeBoundedParserOutput	time.NewTimer	1	control-timer	NONE: observational parser output, no model transition	best-effort successful-parse notices; a blocked sink cannot hold startup beyond the diagnostic budget
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	2	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	3	per-call	NONE: no model row maps this file yet	one shutdown or startup step
