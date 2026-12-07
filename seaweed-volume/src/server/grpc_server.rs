@@ -435,6 +435,7 @@ impl VolumeGrpcService {
         &self,
         info: &MasterVolumeInfo,
         is_readonly: bool,
+        can_delete: bool,
     ) -> Result<(), Status> {
         // VolumeMarkReadonly mutates raft-replicated master topology, so it must
         // reach the leader the heartbeat confirmed. On "Not current leader",
@@ -448,7 +449,7 @@ impl VolumeGrpcService {
             return Err(Status::unavailable("no master leader known"));
         }
         match self
-            .volume_mark_readonly_on_master(&master_url, info, is_readonly)
+            .volume_mark_readonly_on_master(&master_url, info, is_readonly, can_delete)
             .await
         {
             Err(e) if is_not_leader_status(&e) => {
@@ -463,7 +464,7 @@ impl VolumeGrpcService {
                         master_url
                     ))
                 })?;
-                self.volume_mark_readonly_on_master(&leader, info, is_readonly)
+                self.volume_mark_readonly_on_master(&leader, info, is_readonly, can_delete)
                     .await
             }
             result => result,
@@ -475,6 +476,7 @@ impl VolumeGrpcService {
         master_url: &str,
         info: &MasterVolumeInfo,
         is_readonly: bool,
+        can_delete: bool,
     ) -> Result<(), Status> {
         let grpc_addr = parse_grpc_address(master_url).map_err(|e| {
             Status::internal(format!("invalid master address {}: {}", master_url, e))
@@ -497,6 +499,7 @@ impl VolumeGrpcService {
                 ttl: info.ttl,
                 disk_type: info.disk_type.clone(),
                 is_readonly,
+                can_delete: is_readonly.then_some(can_delete),
                 ..Default::default()
             })
             .await
@@ -539,7 +542,8 @@ impl VolumeGrpcService {
         };
 
         // Step 1: stop master from redirecting traffic here
-        self.notify_master_volume_readonly(&info, true).await?;
+        self.notify_master_volume_readonly(&info, true, can_delete)
+            .await?;
 
         // Step 2: mark local volume readonly; Go's MarkVolumeReadonly errors
         // when the volume left the store during the step-1 master round trip.
@@ -562,7 +566,8 @@ impl VolumeGrpcService {
         self.state.volume_state_notify.notify_one();
 
         // Step 3: notify master again to cover heartbeat race
-        self.notify_master_volume_readonly(&info, true).await?;
+        self.notify_master_volume_readonly(&info, true, can_delete)
+            .await?;
         Ok(())
     }
 
@@ -2212,7 +2217,8 @@ impl VolumeServer for VolumeGrpcService {
         // Step 2: Go returns early if marking failed (L198-200), before notifying master.
         mark_result?;
         // Step 3: enable master to redirect traffic here
-        self.notify_master_volume_readonly(&info, false).await?;
+        self.notify_master_volume_readonly(&info, false, false)
+            .await?;
         Ok(Response::new(
             volume_server_pb::VolumeMarkWritableResponse {},
         ))

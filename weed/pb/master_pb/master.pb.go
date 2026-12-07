@@ -3653,8 +3653,10 @@ type VolumeMarkReadonlyRequest struct {
 	Ttl              uint32                 `protobuf:"varint,8,opt,name=ttl,proto3" json:"ttl,omitempty"`
 	DiskType         string                 `protobuf:"bytes,9,opt,name=disk_type,json=diskType,proto3" json:"disk_type,omitempty"`
 	IsReadonly       bool                   `protobuf:"varint,10,opt,name=is_readonly,json=isReadonly,proto3" json:"is_readonly,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// set with is_readonly: whether the mark still takes deletes
+	CanDelete     *bool `protobuf:"varint,11,opt,name=can_delete,json=canDelete,proto3,oneof" json:"can_delete,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VolumeMarkReadonlyRequest) Reset() {
@@ -3746,6 +3748,13 @@ func (x *VolumeMarkReadonlyRequest) GetDiskType() string {
 func (x *VolumeMarkReadonlyRequest) GetIsReadonly() bool {
 	if x != nil {
 		return x.IsReadonly
+	}
+	return false
+}
+
+func (x *VolumeMarkReadonlyRequest) GetCanDelete() bool {
+	if x != nil && x.CanDelete != nil {
+		return *x.CanDelete
 	}
 	return false
 }
@@ -5633,7 +5642,7 @@ const file_master_proto_rawDesc = "" +
 	"\x15DisableVacuumResponse\"2\n" +
 	"\x13EnableVacuumRequest\x12\x1b\n" +
 	"\tby_plugin\x18\x01 \x01(\bR\bbyPlugin\"\x16\n" +
-	"\x14EnableVacuumResponse\"\x93\x02\n" +
+	"\x14EnableVacuumResponse\"\xc6\x02\n" +
 	"\x19VolumeMarkReadonlyRequest\x12\x0e\n" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x1b\n" +
@@ -5647,7 +5656,10 @@ const file_master_proto_rawDesc = "" +
 	"\tdisk_type\x18\t \x01(\tR\bdiskType\x12\x1f\n" +
 	"\vis_readonly\x18\n" +
 	" \x01(\bR\n" +
-	"isReadonly\"\x1c\n" +
+	"isReadonly\x12\"\n" +
+	"\n" +
+	"can_delete\x18\v \x01(\bH\x00R\tcanDelete\x88\x01\x01B\r\n" +
+	"\v_can_delete\"\x1c\n" +
 	"\x1aVolumeMarkReadonlyResponse\"\x1f\n" +
 	"\x1dGetMasterConfigurationRequest\"\xe0\x03\n" +
 	"\x1eGetMasterConfigurationResponse\x12'\n" +
@@ -5989,6 +6001,7 @@ func file_master_proto_init() {
 		return
 	}
 	file_master_proto_msgTypes[1].OneofWrappers = []any{}
+	file_master_proto_msgTypes[48].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
