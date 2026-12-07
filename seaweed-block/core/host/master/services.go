@@ -106,10 +106,10 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 		}
 		source, ok := stores.Volumes.GetVolume(spec.SourceVolume)
 		if !ok || !source.StoreReady {
-			return nil, status.Errorf(codes.FailedPrecondition, "restore source %q is not store-ready", spec.SourceVolume)
+			return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "restore source %q is not store-ready", spec.SourceVolume), lifecycleclient.ReasonRestoreSourceNotReady).Err()
 		}
 		if source.Spec.ReplicationFactor != 1 || spec.ReplicationFactor > 1 {
-			return nil, status.Error(codes.FailedPrecondition, "restore of an RF>1 volume is not supported")
+			return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "restore of an RF>1 volume is not supported"), lifecycleclient.ReasonRestoreReplicatedUnsupported).Err()
 		}
 		if s.host.cfg.LayoutReadVolume == nil || s.host.cfg.LayoutReadHead == nil || s.host.cfg.LayoutCreateTarget == nil {
 			return nil, status.Error(codes.FailedPrecondition, "master has no restore store")

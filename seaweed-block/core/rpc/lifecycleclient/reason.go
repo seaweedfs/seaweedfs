@@ -47,6 +47,12 @@ const (
 	// because its replication factor differs from the master's
 	// --expected-slots-per-volume (one replicated factor per cluster).
 	ReasonReplicationFactorMismatch = "REPLICATION_FACTOR_MISMATCH"
+	// ReasonRestoreSourceNotReady: a restore was refused because its source
+	// volume is not store-ready (unknown, or its store not yet created).
+	ReasonRestoreSourceNotReady = "RESTORE_SOURCE_NOT_READY"
+	// ReasonRestoreReplicatedUnsupported: a restore was refused because the
+	// source or the target has more than one replica.
+	ReasonRestoreReplicatedUnsupported = "RESTORE_REPLICATED_UNSUPPORTED"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in
