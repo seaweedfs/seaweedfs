@@ -47,8 +47,8 @@ func stateFSDevOf(dir string) (uint64, bool) {
 // store (when set) and "/": an existence stat and a device stat per path,
 // plus an existence stat per missing ancestor. It reads nothing else and
 // writes nothing. Paths are quoted, so the line stays one line. It
-// returns the one line to log ("" when every store is on its own filesystem)
-// and the exit code: 0 to continue, exitStateFSShared for refuse.
+// returns the one line to log ("" when every store is on its own filesystem;
+// a store without a device id is named not_checked) and the exit code: 0 to continue, exitStateFSShared for refuse.
 func checkStateFS(mode, authorityStore, lifecycleStore string) (string, int) {
 	if mode == "off" {
 		return "", 0
@@ -77,6 +77,11 @@ func checkStateFS(mode, authorityStore, lifecycleStore string) (string, int) {
 		return "", 0
 	}
 	what := strings.Join(shared, " and ") + " on the root filesystem (dev " + fmt.Sprint(root) + ")"
+	if len(unknown) > 0 {
+		// The other store went unchecked: say so in the same line. The exit
+		// decision rests on the store seen shared.
+		what += " not_checked=" + strings.Join(unknown, ",")
+	}
 	if mode == "refuse" {
 		return fmt.Sprintf("blockmaster: exiting status=%d reason=state_fs_shared %s cure=%q", exitStateFSShared, what, stateFSCure), exitStateFSShared
 	}

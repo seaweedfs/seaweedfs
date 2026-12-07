@@ -226,3 +226,28 @@ func TestStateFSCheckLineStaysOneLine(t *testing.T) {
 		t.Fatalf("line %q; want one line with the quoted path", line)
 	}
 }
+
+// One store on / and the other without a device id: the one line names the
+// shared store and the unchecked one, in warn and in refuse; refuse still
+// exits on the shared store.
+func TestStateFSCheckMixedResultNamesTheUncheckedStore(t *testing.T) {
+	base := filepath.Clean(t.TempDir())
+	auth, life := filepath.Join(base, "authority"), filepath.Join(base, "lifecycle")
+	fakeStat(t, nil)
+	fakeDevs(t, map[string]uint64{filepath.Clean("/"): 1, auth: 1})
+	for _, c := range []struct {
+		mode     string
+		wantCode int
+		prefix   string
+	}{
+		{"warn", 0, "blockmaster: WARNING reason=state_fs_shared"},
+		{"refuse", exitStateFSShared, "blockmaster: exiting status=78 reason=state_fs_shared"},
+	} {
+		line, code := checkStateFS(c.mode, auth, life)
+		if code != c.wantCode || !strings.HasPrefix(line, c.prefix) || strings.Count(line, "\n") != 0 ||
+			!strings.Contains(line, "authority store "+strconv.Quote(auth)+" on the root filesystem") ||
+			!strings.Contains(line, "not_checked=lifecycle store "+strconv.Quote(life)) {
+			t.Fatalf("%s: line %q code %d; want one line naming the shared authority store and not_checked= the lifecycle store, code %d", c.mode, line, code, c.wantCode)
+		}
+	}
+}
