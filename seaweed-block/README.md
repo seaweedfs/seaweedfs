@@ -176,7 +176,7 @@ For the checkpointed mode:
 | Named snapshot | a snapshot command answers ok | SeaweedFS, kept by name | a restore into a new volume at that point (in v1.1.x, not for a snapshot of a restored volume) |
 
 These levels assume that SeaweedFS keeps acknowledged writes across a power loss of its own hosts, which needs
-replication across hosts or a sync on every write: see [durability depends on SeaweedFS](docs/releases/v1.1.2.md#durability-depends-on-seaweedfs-keeping-acknowledged-writes) (from the code, not yet measured).
+replication across hosts or a sync on every write: see [durability depends on SeaweedFS](docs/releases/v1.1.2.md#durability-depends-on-seaweedfs-keeping-acknowledged-writes) (measured for the filer; for chunk uploads, from the code).
 
 - **Writes since the last confirmed checkpoint are lost if the host is lost.**
 - **The default schedule is one snapshot a day.** It is attempted, not guaranteed, and it is not a recovery-point
