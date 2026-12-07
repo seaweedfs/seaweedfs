@@ -156,11 +156,61 @@ func TestRetireSnapshot_Closure(t *testing.T) {
 	}
 }
 
+// RetireSnapshotAt retires only the incarnation the plan read: the name at
+// its planned generation retires as RetireSnapshot does (pins and dependents
+// still refuse); the name at another generation is ErrSnapshotReplaced with
+// nothing changed; a name already gone is a replay; a legacy snapshot
+// (generation 0 planned and now) retires by name.
+func TestRetireSnapshotAt_Closure(t *testing.T) {
+	rn := RootName{Hash: Sum([]byte("r"))}
+	h := idleHead()
+	h.Snapshots = map[string]Snapshot{
+		"auto":    {Root: rn, Gen: 7, Meta: SnapshotMeta{CreatedNs: 1, Class: ClassSemantic}},
+		"pinned":  {Root: rn, Gen: 7, Meta: SnapshotMeta{CreatedNs: 1, Class: ClassPinned}},
+		"depends": {Root: rn, Gen: 7, Dependents: deps(rn, "t1")},
+		"legacy":  {Root: rn, Meta: SnapshotMeta{CreatedNs: 1, Class: ClassSemantic}},
+	}
+	if next, changed, err := h.RetireSnapshotAt("auto", 7, 50); err != nil || !changed || len(next.Snapshots) != 3 {
+		t.Fatalf("retire the planned incarnation: %t %v", changed, err)
+	}
+	if next, changed, err := h.RetireSnapshotAt("auto", 5, 50); !errors.Is(err, ErrSnapshotReplaced) || changed || next.Snapshots != nil {
+		t.Fatalf("retire a name at another generation: %t %v; want ErrSnapshotReplaced and no change", changed, err)
+	}
+	if _, _, err := h.RetireSnapshotAt("pinned", 7, 50); !errors.Is(err, ErrPinned) {
+		t.Fatalf("retire a pinned planned incarnation: %v; want ErrPinned", err)
+	}
+	if _, _, err := h.RetireSnapshotAt("depends", 7, 50); !errors.Is(err, ErrHasDependents) {
+		t.Fatalf("retire a depended-on planned incarnation: %v", err)
+	}
+	if _, changed, err := h.RetireSnapshotAt("gone", 7, 50); err != nil || changed {
+		t.Fatalf("retire a missing name: %t %v; want a replay", changed, err)
+	}
+	if _, changed, err := h.RetireSnapshotAt("legacy", 0, 50); err != nil || !changed {
+		t.Fatalf("retire a legacy snapshot by name: %t %v", changed, err)
+	}
+	if _, _, err := h.RetireSnapshotAt("legacy", 7, 50); !errors.Is(err, ErrSnapshotReplaced) {
+		t.Fatalf("a legacy snapshot where the plan read a stamped one: %v; want ErrSnapshotReplaced", err)
+	}
+}
+
 func TestRunRetireSnapshot_InterruptAtEveryStep(t *testing.T) {
 	rn := RootName{Hash: Sum([]byte("r"))}
 	h := idleHead()
 	h.Snapshots = map[string]Snapshot{"auto": {Root: rn, Meta: SnapshotMeta{CreatedNs: 1}}}
 	interruptHead(t, h, func(st HeadStore) error { _, err := RunRetireSnapshot(context.Background(), st, "auto", 2); return err },
+		func(t *testing.T, h Head) {
+			if _, ok := h.Snapshots["auto"]; ok {
+				t.Fatal("snapshot still in HEAD")
+			}
+		})
+}
+
+func TestRunRetireSnapshotAt_InterruptAtEveryStep(t *testing.T) {
+	rn := RootName{Hash: Sum([]byte("r"))}
+	h := idleHead()
+	h.Version = HeadVersion1
+	h.Snapshots = map[string]Snapshot{"auto": {Root: rn, Gen: 7, Meta: SnapshotMeta{CreatedNs: 1}}}
+	interruptHead(t, h, func(st HeadStore) error { _, err := RunRetireSnapshotAt(context.Background(), st, "auto", 7, 2); return err },
 		func(t *testing.T, h Head) {
 			if _, ok := h.Snapshots["auto"]; ok {
 				t.Fatal("snapshot still in HEAD")
