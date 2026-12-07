@@ -78,6 +78,9 @@ type MemFiler struct {
 	// unplaceableWaits: an assign the topology cannot place is not refused;
 	// it waits out the caller's deadline (SetUnplaceableWaits).
 	unplaceableWaits bool
+	// assignHangs: every assign waits out the caller's deadline, placeable
+	// or not (SetAssignHangs).
+	assignHangs bool
 	copies         map[string][]string
 }
 
@@ -215,6 +218,15 @@ func (m *MemFiler) SetUnplaceableWaits(on bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.unplaceableWaits = on
+}
+
+// SetAssignHangs makes every assign wait out the caller's deadline whatever
+// the topology: a filer or master that stopped answering, which a caller
+// sees exactly as it sees a master retrying an unplaceable assign's growth.
+func (m *MemFiler) SetAssignHangs(on bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.assignHangs = on
 }
 
 // SetFreeDelay sets when a chunk an entry drops is freed: 0 at once (the
@@ -587,6 +599,9 @@ func (m *MemFiler) assignOnly(size int) error {
 // as a full SeaweedFS store answers it, or when the topology cannot place
 // it; else the racks of its copies.
 func (m *MemFiler) assignLocked(size int) ([]string, error) {
+	if m.assignHangs {
+		return nil, fmt.Errorf("chunkstore: assign: %w", context.DeadlineExceeded)
+	}
 	if (m.capObjects > 0 && m.occupiedObjects+1 > m.capObjects) || (m.capBytes > 0 && m.occupiedBytes+int64(size) > m.capBytes) {
 		return nil, assignErr("chunkstore: assign", errors.New(memFullText))
 	}

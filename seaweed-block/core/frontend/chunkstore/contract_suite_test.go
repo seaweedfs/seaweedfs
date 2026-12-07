@@ -169,7 +169,7 @@ func runContractCells(t *testing.T, prefix string, open func(t *testing.T) contr
 // memContractTarget is MemFiler as a contract target. The modes are found
 // by their method sets so the suite reports a missing mode as a cell failure.
 func memContractTarget(t *testing.T) contractTarget {
-	return memContractTargetWith(t, false, false)
+	return memContractTargetWith(t, false, "")
 }
 
 // memTopology is the fake's topology mode, found by its method set.
@@ -180,7 +180,13 @@ type memTopology interface {
 
 // memContractTargetWith is the mem target; degradedGrowth sets its
 // topology mode to grow with fewer racks, as a store with #13178.
-func memContractTargetWith(t *testing.T, degradedGrowth, unplaceableWaits bool) contractTarget {
+// The fake's assign modes for the E9 deadline controls.
+const (
+	memAssignUnplaceableWaits = "unplaceable-waits" // a released master: an unplaceable assign waits out the deadline
+	memAssignHangsAfterStop   = "hangs-after-stop"  // every assign after rackC stops waits out the deadline
+)
+
+func memContractTargetWith(t *testing.T, degradedGrowth bool, assignMode string) contractTarget {
 	m := NewMemFiler()
 	tg := contractTarget{name: "mem", fake: true, filer: m}
 	var x any = m
@@ -221,7 +227,7 @@ func memContractTargetWith(t *testing.T, degradedGrowth, unplaceableWaits bool) 
 			var y any = NewMemFiler()
 			mt := y.(memTopology)
 			mt.SetTopology([]string{"rackA", "rackB", "rackC"}, 3, degradedGrowth)
-			if unplaceableWaits {
+			if assignMode == memAssignUnplaceableWaits {
 				y.(interface{ SetUnplaceableWaits(bool) }).SetUnplaceableWaits(true)
 			}
 			if kind == topologySlotFull {
@@ -230,7 +236,12 @@ func memContractTargetWith(t *testing.T, degradedGrowth, unplaceableWaits bool) 
 			tp := contractTopology{
 				blobs:          y.(interface{ Blobs() Blobs }).Blobs(),
 				copyRacks:      func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
-				stopRackC:      func(*testing.T) { mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth) },
+				stopRackC: func(*testing.T) {
+					mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth)
+					if assignMode == memAssignHangsAfterStop {
+						y.(interface{ SetAssignHangs(bool) }).SetAssignHangs(true)
+					}
+				},
 				degradedGrowth: degradedGrowth,
 			}
 			// The fake answers every assign itself: it has no transport to
@@ -259,21 +270,30 @@ func TestFilerContract_Mem(t *testing.T) {
 // built with #13178 does.
 func TestFilerContract_MemDegradedGrowth(t *testing.T) {
 	runContractCells(t, "E9_", func(t *testing.T) contractTarget {
-		tg := memContractTargetWith(t, true, false)
+		tg := memContractTargetWith(t, true, "")
 		tg.name = "mem-degraded"
 		return tg
 	})
 }
 
-// The E9 cells again on a fake whose master retries an unplaceable assign
-// until the caller's deadline, as the released 4.52 and 4.56 do: the cell
-// must take that deadline as the assign not placed, and record it.
-func TestFilerContract_MemUnplaceableWaits(t *testing.T) {
-	runContractCells(t, "E9_", func(t *testing.T) contractTarget {
-		tg := memContractTargetWith(t, false, true)
-		tg.name = "mem-unplaceable-waits"
-		return tg
-	})
+// A deadline is never an E9 pass: a master retrying an unplaceable assign
+// until the caller's deadline (the released 4.52 and 4.56) and a filer that
+// stops answering every assign after the rack stops look the same to the
+// caller, so neither shows the placement refused. On both the cell must
+// end UNKNOWN (skipped, with the deadlines recorded), never PASS.
+func TestE9DeadlinesAreNeverAPass(t *testing.T) {
+	for _, mode := range []string{memAssignUnplaceableWaits, memAssignHangsAfterStop} {
+		skipped := false
+		t.Run(mode, func(t *testing.T) {
+			defer func() { skipped = t.Skipped() }()
+			tg := memContractTargetWith(t, false, mode)
+			tg.name = "mem-" + mode
+			cellRackLossAssign(t, tg, "/contract/"+tg.name+"/E9_RackLossAssign")
+		})
+		if !skipped {
+			t.Errorf("%s: E9 ended without the UNKNOWN skip: deadlines alone earned the cell", mode)
+		}
+	}
 }
 
 // needMode fails a fake that lacks a mode and skips a real target.
