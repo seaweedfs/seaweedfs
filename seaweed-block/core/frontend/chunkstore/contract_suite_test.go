@@ -30,6 +30,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -125,6 +126,7 @@ var contractCells = []contractCell{
 	{"E1_LateFreeAfterDroppingUpdate", cellLateFreeAfterDroppingUpdate},
 	{"E5_CapacityRefusal", cellCapacityRefusal},
 	{"E5_FullStoreMetadata", cellFullStoreMetadata},
+	{"E5_FullStoreProbeUnderAssignLoad", cellFullStoreProbeUnderAssignLoad},
 	{"E2_UpdateAppliedAfterDeadline", cellUpdateAppliedAfterDeadline},
 	{"E2_DeleteAppliedAfterDeadline", cellDeleteAppliedAfterDeadline},
 	{"E9_RackLossAssign", cellRackLossAssign},
@@ -724,6 +726,93 @@ func cellFullStoreMetadata(t *testing.T, tg contractTarget, dir string) {
 		t.Fatalf("the fake on a full store differs from the real filer: %s", strings.Join(bad, "; "))
 	}
 }
+
+// E5 x E6: on a full store, K writers keep putting (every put is an assign
+// the store refuses) while a holder start runs its conditional HEAD probe
+// (BCatalog.checkConditionalHead, bounded by startupProbeTimeout). The cell
+// records the probe's answer and wait, and the writers' answers. It runs
+// the probe only: the holder's exit for a failed probe is not run here.
+func cellFullStoreProbeUnderAssignLoad(t *testing.T, tg contractTarget, dir string) {
+	if tg.capped == nil {
+		needMode(t, tg, "capacity cap")
+	}
+	s := tg.capped(t)
+	ctFillToFull(t, tg, s.blobs)
+	cat, err := NewBCatalog(s.filer, s.blobs, "/swblock/vols/contract-full-probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const k = 16
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	classes := map[string]int{}
+	var slowest time.Duration
+	var wg sync.WaitGroup
+	for w := 0; w < k; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			obj := make([]byte, 64<<10)
+			obj[0] = byte(w)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				began := time.Now()
+				_, err := s.blobs.Put(ctx, obj)
+				took := time.Since(began)
+				cancel()
+				class := "ok"
+				switch {
+				case err == nil:
+				case errors.Is(err, storage.ErrChunkRemoteFull):
+					class = "remote_full"
+				case ctIsDeadline(err):
+					class = "deadline"
+				default:
+					class = "error"
+				}
+				mu.Lock()
+				classes[class]++
+				if took > slowest {
+					slowest = took
+				}
+				mu.Unlock()
+			}
+		}(w)
+	}
+	time.Sleep(time.Second) // the writers' assigns are in flight
+	began := time.Now()
+	perr := cat.checkConditionalHead(context.Background())
+	wait := time.Since(began)
+	close(stop)
+	wg.Wait()
+	class := "ok"
+	switch {
+	case perr == nil:
+	case ctIsDeadline(perr):
+		class = "deadline"
+	case errors.Is(perr, ErrConditionalHead):
+		class = "probe_failed"
+	default:
+		class = "error"
+	}
+	t.Logf("E5xE6 probe with %d writers on a full store: %s after %s (ErrConditionalHead=%v): %v", k, class, wait.Round(time.Millisecond), errors.Is(perr, ErrConditionalHead), perr)
+	t.Logf("E5xE6 writers' answers: %v; slowest put %s", classes, slowest.Round(time.Millisecond))
+	if classes["ok"] > 0 {
+		t.Fatalf("a full store accepted %d puts under load; the cell needs a store that stays full", classes["ok"])
+	}
+	if tg.fake && class != fullStoreProbeUnderLoadMeasured {
+		t.Fatalf("the fake's probe under assign load: %s (%v), the real filer measured %s", class, perr, fullStoreProbeUnderLoadMeasured)
+	}
+}
+
+// fullStoreProbeUnderLoadMeasured is what weed's start probe answered in
+// cellFullStoreProbeUnderAssignLoad (see the cell's log per version).
+const fullStoreProbeUnderLoadMeasured = "ok"
 
 // fullStoreMetadataMeasured is what weed answered every metadata call of
 // cellFullStoreMetadata on a full store (see the cell's log per version).
