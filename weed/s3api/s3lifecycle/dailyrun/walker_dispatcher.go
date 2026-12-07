@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_lifecycle_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
@@ -78,8 +79,11 @@ func (d *WalkerDispatcher) Delete(ctx context.Context, action *engine.CompiledAc
 	countDispatch(d.Stats, action.Bucket, kindLabel, resp.Outcome.String())
 	switch resp.Outcome {
 	case s3_lifecycle_pb.LifecycleDeleteOutcome_DONE,
-		s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED,
 		s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK:
+		return nil
+	case s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED:
+		glog.V(1).Infof("walker dispatch: %s %s on %s/%s %s",
+			resp.Outcome, resp.Reason, action.Bucket, objectPath, action.Key.ActionKind)
 		return nil
 	default:
 		// RETRY_LATER / BLOCKED / UNSPECIFIED: surface as error so the

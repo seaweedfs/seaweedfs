@@ -56,7 +56,8 @@ func dispatchWithRetryFast(t *testing.T, ctx context.Context, c LifecycleClient,
 	// We can't override the package-private constants, but every test
 	// path here uses small attempt counts so even the production
 	// backoff is fine.
-	return dispatchWithRetry(ctx, c, nil, m, 0)
+	resp, err := dispatchWithRetry(ctx, c, nil, m, 0)
+	return resp.GetOutcome(), err
 }
 
 func TestDispatch_FirstAttemptSucceeds(t *testing.T) {

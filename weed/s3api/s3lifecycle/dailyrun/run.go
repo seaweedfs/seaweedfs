@@ -812,7 +812,7 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			skippedAny = true
 			continue
 		}
-		outcome, dispatchErr := dispatchWithRetry(ctx, cfg.Client, cfg.Limiter, m, cfg.DeleteTimeout)
+		resp, dispatchErr := dispatchWithRetry(ctx, cfg.Client, cfg.Limiter, m, cfg.DeleteTimeout)
 		if dispatchErr != nil {
 			glog.V(1).Infof("daily_run: transport error on %s/%s %s: %v",
 				m.Bucket, m.ObjectKey, m.Key.ActionKind, dispatchErr)
@@ -822,18 +822,20 @@ func processMatches(ctx context.Context, cfg Config, runNow time.Time, ev *reade
 			countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), "RPC_ERROR")
 			return skippedAny, true, fmt.Errorf("%s/%s %s: %w", m.Bucket, m.ObjectKey, m.Key.ActionKind, dispatchErr)
 		}
-		countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), outcome.String())
-		switch outcome {
+		countDispatch(cfg.Stats, m.Bucket, m.Key.ActionKind.String(), resp.Outcome.String())
+		switch resp.Outcome {
 		case s3_lifecycle_pb.LifecycleDeleteOutcome_DONE,
-			s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED,
 			s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK:
+		case s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED:
+			glog.V(1).Infof("daily_run: %s %s on %s/%s %s",
+				resp.Outcome, resp.Reason, m.Bucket, m.ObjectKey, m.Key.ActionKind)
 		case s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER,
 			s3_lifecycle_pb.LifecycleDeleteOutcome_BLOCKED:
-			glog.V(1).Infof("daily_run: %s on %s/%s %s",
-				outcome, m.Bucket, m.ObjectKey, m.Key.ActionKind)
+			glog.V(1).Infof("daily_run: %s %s on %s/%s %s",
+				resp.Outcome, resp.Reason, m.Bucket, m.ObjectKey, m.Key.ActionKind)
 			return skippedAny, true, nil
 		default:
-			glog.V(1).Infof("daily_run: unknown outcome %v on %s/%s", outcome, m.Bucket, m.ObjectKey)
+			glog.V(1).Infof("daily_run: unknown outcome %v on %s/%s", resp.Outcome, m.Bucket, m.ObjectKey)
 			return skippedAny, true, nil
 		}
 		_ = ev
