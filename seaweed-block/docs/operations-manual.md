@@ -431,6 +431,49 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
 `sudo systemctl restart sw-blockmaster`. A restart that outlasts the running volumes' leases makes them fence;
 follow the state-storage and low-write-load guidance in section 1 before restarting.
 
+**The restart budget.** Running volumes keep serving through a blockmaster restart only if blockmaster serves again
+before their leases run out. With the default settings, a holder may serve until 20 s after the start of its last
+successful renewal (the 30 s lease less half the 20 s clock-skew bound), and it schedules the next renewal after a
+third of the time left when the reply arrives. A renewal's round trip, up to its 2 s timeout, comes off that time,
+so when blockmaster stops on a finalized cluster (format level 1, section 7), a holder whose renewals were
+succeeding until then has between about 12 s (13.3 s when renewals answer at once) and 20 s left. On a cluster not
+yet finalized (format level 0) a renewal is also capped at the persisted lease horizon, so a holder can have less. A
+holder whose renewals were already failing, because blockmaster was unhealthy before it stopped, can have less too.
+While blockmaster is away, the holder retries its renewal each time after a third of the time it has left (at least
+50 ms apart), and its link reconnects up to about 2.4 s after blockmaster serves again (its reconnect back-off is
+capped at 2 s, plus jitter). The first retry after that starts with at least two thirds of the time left at the
+reconnect and renews only if its round trip ends before the lease does. So at format level 1 a restart that serves
+again within about 9 s interrupts no holder that was renewing normally when blockmaster answers renewals at once
+after it serves again. When its answers take up to the 2 s timeout, the budget is about 4.5 s: a renewal that starts
+while the link is still connecting waits for the connection with its 2 s deadline running, so it can use up its
+whole timeout before the next retry starts. After 20 s every running volume has fenced. At format level 0 a holder
+can have less time left, so these budgets can be shorter. This assumes blockmaster accepts connections promptly once
+it serves again: a connection attempt that stalls instead of being refused can take up to 5 s more (the link's
+minimum connect timeout), which shortens the budget to about 4 s when blockmaster answers at once and leaves no safe
+restart time when its answers take up to 2 s. A fenced volume stops I/O, its holder exits 75 and is started again by
+its unit 5 s later, and it serves again with its data once blockmaster renews its lease. At format level 1 that is
+at once if the renewal arrives before the volume's lease deadline on blockmaster (30 s after it loads its state at
+startup, later if it renewed the lease since), otherwise at the re-grant barrier: that deadline plus the 20 s
+clock-skew bound, 50 s after the load for a lease not renewed since. On a cluster not yet finalized after an upgrade
+(format level 0), a renewal of a live lease is granted up to the persisted lease horizon and is not delayed for it;
+an expired lease waits for the re-grant barrier, which also waits for the persisted lease horizon plus the
+clock-skew bound, so its recovery can take longer than these figures.
+
+The time to serve again grows with the number of volumes in the cluster spec and with the write load on the
+filesystem that holds blockmaster's state directory. Measured restarts to serving on test hosts:
+
+| Version | State filesystem | Volumes in the cluster spec | Restart to serving |
+|---|---|---|---|
+| v1.1.1 | quiet (no extra write load) | 33 | 7.2 s |
+| v1.1.1 | quiet (no extra write load) | 999 | 44.6 s (every running volume fenced) |
+| v1.1.2 | quiet (no extra write load) | 999 | 5.9 s |
+| v1.1.2 | dedicated, under the buffered-write load of section 1 | not recorded | warm 1.6 s, cold 2.5 s (medians; warm maximum 13.2 s) |
+| v1.1.2 | shared, under the same load | not recorded | warm 31.3 s, cold 122.9 s (medians) |
+
+The budget holds only with the state directory on its own filesystem: on a shared filesystem under write load, a
+restart outlasts every lease. These are measurements, not a promise. Keep the state directory on its own filesystem
+(section 1), restart at low write load on it, and with many volumes in the spec restart in a maintenance window.
+
 blockmaster must run under systemd or an equivalent restart supervisor. A node, placement
 or volume lifecycle record write or recovery-directory sync failure attempts one `ERROR` naming the store,
 record and error, ending with `exiting so the supervisor restarts from durable state`,
