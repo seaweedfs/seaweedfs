@@ -59,7 +59,7 @@ func newServices(h *Host) *services {
 func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 	stores := s.host.Lifecycle()
 	if stores == nil {
-		return nil, status.Error(codes.FailedPrecondition, "lifecycle store is not configured")
+		return nil, lifecycleclient.WithReason(status.New(codes.FailedPrecondition, "lifecycle store is not configured"), lifecycleclient.ReasonLifecycleStoreNotConfigured).Err()
 	}
 	spec := lifecycleSpecFromWire(req)
 	// A reserved id (a chunk volume delete admitted or committed) is never
@@ -70,7 +70,7 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	s.host.workspaceMu.Lock()
 	defer s.host.workspaceMu.Unlock()
 	if stores.Deletions.Reserved(spec.VolumeID) {
-		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s is being deleted or was deleted; its id is never reused", spec.VolumeID)
+		return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %s is being deleted or was deleted; its id is never reused", spec.VolumeID), lifecycleclient.ReasonVolumeIDReserved).Err()
 	}
 	// One replicated factor per cluster: the controller validates every
 	// replicated volume it decides against the master's one slot count and
@@ -80,10 +80,10 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 	// A replicated lifecycle volume is bound, minted and promoted only by the
 	// lifecycle product loop: with it off the volume never gets a primary.
 	if spec.ReplicationFactor > 1 && !s.host.cfg.LifecycleProductLoop {
-		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s has replication factor %d but --lifecycle-product-loop-interval is 0 (off): a replicated volume is bound and promoted only by that loop; set --lifecycle-product-loop-interval (for example 100ms)", spec.VolumeID, spec.ReplicationFactor)
+		return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %s has replication factor %d but --lifecycle-product-loop-interval is 0 (off): a replicated volume is bound and promoted only by that loop; set --lifecycle-product-loop-interval (for example 100ms)", spec.VolumeID, spec.ReplicationFactor), lifecycleclient.ReasonReplicatedNeedsProductLoop).Err()
 	}
 	if c := s.host.ctrl; c != nil && spec.ReplicationFactor > 1 && spec.ReplicationFactor != c.ExpectedSlotsPerVolume() {
-		return nil, status.Errorf(codes.FailedPrecondition, "create volume: %s has replication factor %d, but this master decides replicated volumes of %d replicas (--expected-slots-per-volume); one replicated factor per cluster", spec.VolumeID, spec.ReplicationFactor, c.ExpectedSlotsPerVolume())
+		return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "create volume: %s has replication factor %d, but this master decides replicated volumes of %d replicas (--expected-slots-per-volume); one replicated factor per cluster", spec.VolumeID, spec.ReplicationFactor, c.ExpectedSlotsPerVolume()), lifecycleclient.ReasonReplicationFactorMismatch).Err()
 	}
 	// A retry may carry a different restore tuple. The target's durable
 	// binding decides that conflict before looking up the caller's new source
