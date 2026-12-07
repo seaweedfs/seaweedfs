@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -317,4 +318,51 @@ func TestAProductTickReplaceSurvivesASurvivorHeartbeatDuringTheProbe(t *testing.
 		t.Fatalf("the survivor heartbeat dropped the gate's replace:\n%s", buf.String())
 	}
 	expectFailoverToR2(t, h, "fenced survivors")
+}
+
+// A delayed ungated build (the background host's snapshot built before the
+// tick, submitted after it) carries older survivor facts and no gate
+// evidence; it reads the replaced primary as acceptable and decides
+// nothing. It must not discard the fenced replace the tick queued.
+func TestADelayedUngatedIntakeKeepsTheQueuedFencedReplace(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC)
+	t1, t2 := t0.Add(400*time.Millisecond), t0.Add(800*time.Millisecond)
+	ctrl, pub, stop := lossCluster(t, authority.TopologyControllerConfig{})
+	stop() // the queued ask stays queued
+	h, buf := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+	h.ctrl = ctrl
+	line, _ := pub.VolumeAuthorityLine("vol-rf3")
+	gated := lossTicks(h)
+	gated.Volumes[0].Authority = line
+	stampFacts(&gated, t2)
+	gated.Volumes[0].Slots[0].ObservedAt = t0 // the lost primary's last fact
+	outcomes, err := ctrl.SubmitObservedStateOutcomes(gated, authority.SupportabilityReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.reportReplaces("", nil, outcomes)
+	if !regexp.MustCompile(`decision=replace\(fenced_at=2\) controller: enqueued Reassign r[23] \(failover\)`).MatchString(buf.String()) {
+		t.Fatalf("fixture: the tick did not queue the fenced replace:\n%s", buf.String())
+	}
+	delayed := silentPrimary()
+	delayed.Volumes[0].Authority = line
+	stampFacts(&delayed, t1)
+	delayed.Volumes[0].Slots[0].ObservedAt = t0
+	if err := ctrl.SubmitClusterSnapshot(delayed); err != nil {
+		t.Fatal(err)
+	}
+	d, ok := ctrl.DesiredFor("vol-rf3")
+	if !ok || d.Ask.Intent != authority.IntentReassign {
+		t.Fatalf("the delayed ungated intake replaced the queued fenced replace (outcome %q, desired %+v %t)", ctrl.LastOutcome("vol-rf3"), d, ok)
+	}
+	if o := ctrl.LastOutcome("vol-rf3"); !strings.HasPrefix(o, "no ask: superseded slot facts, desired kept") {
+		t.Fatalf("outcome %q; want the desired kept", o)
+	}
+	// The queued ask itself is still the fenced Reassign.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ask, err := ctrl.Next(ctx)
+	if err != nil || ask.Intent != authority.IntentReassign || ask.ReplicaID == "r1" {
+		t.Fatalf("queued ask %+v (%v); want the fenced Reassign", ask, err)
+	}
 }

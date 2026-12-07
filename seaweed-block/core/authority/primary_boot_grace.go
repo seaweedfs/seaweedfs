@@ -73,15 +73,7 @@ func bootGraceKey(volumeID, replicaID string) string { return volumeID + "/" + r
 // newer facts) and does not hold the decision back.
 func (c *TopologyController) supersededFactsLocked(vol VolumeTopologySnapshot) bool {
 	for _, slot := range vol.Slots {
-		if slot.Incarnation == "" || slot.ObservedAt.IsZero() {
-			continue
-		}
-		g := c.bootGrace[bootGraceKey(vol.VolumeID, slot.ReplicaID)]
-		if g == nil {
-			continue
-		}
-		superseded := slot.ObservedAt.Before(g.lastObservedAt) ||
-			(slot.ObservedAt.Equal(g.lastObservedAt) && slot.Incarnation != g.incarnation)
+		g, superseded := c.slotSupersededLocked(vol.VolumeID, slot)
 		if !superseded {
 			continue
 		}
@@ -94,6 +86,34 @@ func (c *TopologyController) supersededFactsLocked(vol VolumeTopologySnapshot) b
 		}
 	}
 	return false
+}
+
+// anySupersededFactLocked reports whether vol carries any superseded slot
+// fact, including one that defers to the newest recorded fact. Such an
+// intake is behind a newer one: it never clears or replaces a desired
+// action (processSupportedVolumeLocked).
+func (c *TopologyController) anySupersededFactLocked(vol VolumeTopologySnapshot) bool {
+	for _, slot := range vol.Slots {
+		if _, superseded := c.slotSupersededLocked(vol.VolumeID, slot); superseded {
+			return true
+		}
+	}
+	return false
+}
+
+// slotSupersededLocked reports whether slot's fact is older than the
+// newest fact recorded for its replica, or has the same observation time
+// with another incarnation, and returns that record.
+func (c *TopologyController) slotSupersededLocked(volumeID string, slot ReplicaCandidate) (*primaryBootGrace, bool) {
+	if slot.Incarnation == "" || slot.ObservedAt.IsZero() {
+		return nil, false
+	}
+	g := c.bootGrace[bootGraceKey(volumeID, slot.ReplicaID)]
+	if g == nil {
+		return nil, false
+	}
+	return g, slot.ObservedAt.Before(g.lastObservedAt) ||
+		(slot.ObservedAt.Equal(g.lastObservedAt) && slot.Incarnation != g.incarnation)
 }
 
 // observeIncarnationsLocked records each slot's boot fact.
