@@ -2997,10 +2997,10 @@ func (l *chunkLayerImpl) noteCutFailureLocked(err error, abortReason string) {
 // first, then an unreachable one, then a local abort's reason.
 func cutFailureCode(err error, abortReason string) string {
 	switch {
-	case errors.Is(err, ErrCutStalled):
-		return "cut_stalled"
 	case errors.Is(err, errChunkRemoteFull):
 		return "remote_full"
+	case errors.Is(err, ErrCutStalled):
+		return "cut_stalled"
 	case abortReason != "" && abortReason != "upload":
 		return abortReason
 	case errors.Is(err, errChunkRemoteUnavailable):
