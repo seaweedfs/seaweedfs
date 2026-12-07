@@ -779,8 +779,8 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 	var curBodySentAt atomic.Pointer[atomic.Int64]
 	bodySentAt := &atomic.Int64{}
 	curBodySentAt.Store(bodySentAt)
-	// progressAt is when the transport last took a piece of the body, 0 until
-	// it starts on it.
+	// progressAt is when, on uploadClock, the transport last took a piece of
+	// the body, 0 until it starts on it.
 	var curProgressAt atomic.Pointer[atomic.Int64]
 	progressAt := &atomic.Int64{}
 	curProgressAt.Store(progressAt)
@@ -907,7 +907,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 					wait.Reset(noProgressTimeout)
 					continue
 				}
-				if idle := time.Since(time.Unix(0, last)); idle < noProgressTimeout {
+				if idle := time.Duration(uploadClockNow() - last); idle < noProgressTimeout {
 					wait.Reset(noProgressTimeout - idle)
 					continue
 				}
@@ -1132,6 +1132,16 @@ func uploadObservedBps(size int64, elapsed time.Duration) int64 {
 	return int64(float64(size) / elapsed.Seconds())
 }
 
+// uploadClock is the origin body progress is timed from: a duration since it
+// carries Go's monotonic reading, which a wall clock step cannot move.
+var uploadClock = time.Now()
+
+// uploadClockNow is the time since uploadClock in nanoseconds, never 0, which
+// stands for no progress yet.
+func uploadClockNow() int64 {
+	return int64(time.Since(uploadClock)) + 1
+}
+
 // watchdogBody records when the transport drains the request body: before that
 // a stuck send blames the conn; after it the wait is the server's. It also
 // records when the transport last took a piece of it.
@@ -1144,7 +1154,7 @@ type watchdogBody struct {
 func (b *watchdogBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.progressAt.Store(time.Now().UnixNano())
+		b.progressAt.Store(uploadClockNow())
 	}
 	if err == io.EOF {
 		b.sentAt.Store(time.Now().UnixNano())
