@@ -199,6 +199,9 @@ func TestBCatalog_RetainKeepsASnapshotNamedAgainDuringThePass(t *testing.T) {
 	if names(got.Deleted) != "" {
 		t.Fatalf("retain deleted %s; want nothing (old is a new incarnation)", names(got.Deleted))
 	}
+	if len(got.Refused) != 0 {
+		t.Fatalf("retain refused %s; want nothing (old is kept, neither deleted nor refused)", names(got.Refused))
+	}
 	h, _, _ = c.ReadHead(ctx, v)
 	s, ok := h.Snapshots["old"]
 	if !ok || s.Gen == planned || s.Meta.CreatedNs != now.UnixNano() {
