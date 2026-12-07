@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const xattrRemoteListingSyncedAt = "remote.listing.synced_at"
@@ -126,6 +127,16 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			}
 
 			if existingEntry != nil {
+				if !isDirectory && remoteEntry != nil && sameRemoteObject(existingEntry.Remote, remoteEntry) {
+					listed, stored := remoteEntry.RemoteContentEncoding, existingEntry.Remote.RemoteContentEncoding
+					if listed == nil || (stored != nil && *stored == *listed) {
+						return nil
+					}
+					// the same object with a newly reported encoding: keep the cache stamp
+					stamped := proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
+					stamped.LastLocalSyncTsNs = existingEntry.Remote.LastLocalSyncTsNs
+					remoteEntry = stamped
+				}
 				// Merge: update remote metadata while preserving local state
 				// (Chunks, Extended, Uid/Gid/Mode, etc.)
 				existingEntry.Remote = remoteEntry
