@@ -202,6 +202,7 @@ async fn heartbeat_once(
         pulse,
         shutdown_rx,
         &mut confirmed_leader,
+        silent_master.active(&config.master_addresses),
     )
     .await
     .map_err(|e| e.to_string());
@@ -261,11 +262,11 @@ async fn heartbeat_once(
             // to it.
             let retry_at = tokio::time::Instant::now() + pulse;
             let unregistered_or_just_lost = leader_lost_at.is_none_or(|at| at.elapsed() < pulse);
-            let leader = if silent_master.skips(&config.master_addresses, target_addr) {
-                // Asked last, a master that stopped answering would hold the
+            let leader = if let Some(silent) = silent_master.active(&config.master_addresses) {
+                // Asked at all, a master that stopped answering would hold the
                 // lookup until it times out, and the others' answers can
-                // still name it.
-                leader_other_than(config, state, target_addr, pulse).await
+                // still name it, whichever master this stream was to.
+                leader_other_than(config, state, silent, target_addr, pulse).await
             } else {
                 refresh_leader_from_peers(config, state, target_addr, pulse).await
             };
@@ -324,12 +325,24 @@ impl SilentMasterSkip {
         ));
     }
 
-    /// Whether `target` is that master, with other masters to ask.
+    /// The HTTP address of that master while its skip lasts and other
+    /// masters remain to ask.
+    fn active(&self, masters: &[String]) -> Option<&str> {
+        self.left
+            .as_ref()
+            .filter(|(master, until)| {
+                tokio::time::Instant::now() < *until
+                    && masters
+                        .iter()
+                        .any(|m| to_http_address(m) != master.as_str())
+            })
+            .map(|(master, _)| master.as_str())
+    }
+
+    /// Whether `target` is that master.
     fn skips(&self, masters: &[String], target: &str) -> bool {
-        let target_http = to_http_address(target);
-        self.left.as_ref().is_some_and(|(master, until)| {
-            *master == target_http && tokio::time::Instant::now() < *until
-        }) && masters.iter().any(|m| to_http_address(m) != target_http)
+        self.active(masters)
+            .is_some_and(|silent| to_http_address(target) == silent)
     }
 }
 
@@ -344,21 +357,24 @@ async fn ask_about_silent_master(
     silent: &str,
     timeout: Duration,
 ) -> Option<String> {
-    if let Some(leader) = leader_other_than(config, state, silent, timeout).await {
+    if let Some(leader) = leader_other_than(config, state, silent, "", timeout).await {
         return Some(leader);
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     None
 }
 
-/// Asks the other masters who leads, passing over answers that still name
-/// `silent`, and publishes and returns the first other leader named. Without
-/// one within `timeout` it publishes no leader, as `refresh_leader_from_peers`
-/// does without an answer. Mirrors Go's leaderOtherThan.
+/// Asks the other masters who leads, `last` last, passing over answers that
+/// still name `silent`, and publishes and returns the first other leader
+/// named. Each master gets its share of what is left of `timeout`, so one
+/// that takes the call and never answers does not keep the rest unasked.
+/// Without a leader it publishes none, as `refresh_leader_from_peers` does
+/// without an answer. Mirrors Go's leaderOtherThan.
 async fn leader_other_than(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
     silent: &str,
+    last: &str,
     timeout: Duration,
 ) -> Option<String> {
     let silent_http = to_http_address(silent).into_owned();
@@ -368,24 +384,32 @@ async fn leader_other_than(
         .filter(|m| to_http_address(m) != silent_http.as_str())
         .cloned()
         .collect();
+    let others = masters_asking_last(&others, last);
     let tls = state.outgoing_grpc_tls.as_ref();
-    let scan = async {
-        for peer in &others {
-            if let Ok(resp) = try_get_master_configuration(&to_grpc_address(peer), tls).await
-                && !resp.leader.is_empty()
-                && to_http_address(&resp.leader) != silent_http.as_str()
-            {
-                return Some(resp.leader);
-            }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut leader = None;
+    for (i, peer) in others.iter().enumerate() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
         }
-        None
-    };
-    match tokio::time::timeout(timeout, scan).await {
-        Ok(Some(leader)) => {
+        let share = left / (others.len() - i) as u32;
+        let grpc_addr = to_grpc_address(peer);
+        let lookup = try_get_master_configuration(&grpc_addr, tls);
+        if let Ok(Ok(resp)) = tokio::time::timeout(share, lookup).await
+            && !resp.leader.is_empty()
+            && to_http_address(&resp.leader) != silent_http.as_str()
+        {
+            leader = Some(resp.leader);
+            break;
+        }
+    }
+    match leader {
+        Some(leader) => {
             publish_current_master(state, &leader).await;
             Some(leader)
         }
-        _ => {
+        None => {
             state.current_master_url.write().await.clear();
             None
         }
@@ -686,6 +710,7 @@ fn forget_reported_ec_deletions(
 }
 
 /// Perform one heartbeat session with a master server.
+#[allow(clippy::too_many_arguments)]
 async fn do_heartbeat(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
@@ -694,6 +719,7 @@ async fn do_heartbeat(
     pulse: Duration,
     shutdown_rx: &mut broadcast::Receiver<()>,
     confirmed_leader: &mut bool,
+    skipped: Option<&str>,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let channel = connect_channel(
         grpc_addr,
@@ -775,7 +801,17 @@ async fn do_heartbeat(
                             if super::volume_server::to_http_address(current_master)
                                 != super::volume_server::to_http_address(&hb_resp.leader)
                             {
-                                publish_current_master(state, &hb_resp.leader).await;
+                                // A follower that has not seen the election yet
+                                // can still name the master just left for
+                                // silence; the loop asks about that one instead
+                                // of dialing it, so lookups must not go there
+                                // either. Mirrors Go.
+                                if skipped.is_none_or(|silent| {
+                                    super::volume_server::to_http_address(&hb_resp.leader)
+                                        != silent
+                                }) {
+                                    publish_current_master(state, &hb_resp.leader).await;
+                                }
                                 return Ok(Some(hb_resp.leader));
                             }
                         } else if !*confirmed_leader {
@@ -3189,6 +3225,7 @@ mod tests {
             pulse,
             &mut shutdown_rx,
             &mut confirmed_leader,
+            None,
         );
         tokio::time::timeout(within, heartbeat)
             .await
@@ -3471,6 +3508,107 @@ mod tests {
             "left the master after {:?}, want about the 600ms first-answer window",
             elapsed
         );
+    }
+
+    // While a master is skipped for silence, the lookup after another master
+    // fails does not ask it or publish it either. Mirrors Go's
+    // TestHeartbeatAsksAroundTheSilentMasterWhenAnotherMasterFails.
+    #[tokio::test]
+    async fn test_heartbeat_asks_around_the_silent_master_when_another_master_fails() {
+        let (silent, names) = start_naming_follower("").await;
+        *names.lock().unwrap() = silent.clone();
+        let successor = "successor.example.com:9333.19333".to_string();
+        let (knowing, _) = start_naming_follower(&successor).await;
+        let failing = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            format!("127.0.0.1:{}.{}", port, port)
+        };
+        let mut config = test_config();
+        config.master_addresses = vec![silent.clone(), failing.clone(), knowing];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        let mut leader_lost_at = None;
+        let mut duplicate_retry_count = 0;
+        let mut silent_master = SilentMasterSkip::new(Duration::from_secs(3600));
+        silent_master.left(&silent);
+
+        let named = heartbeat_once(
+            &config,
+            &state,
+            &failing,
+            Duration::from_millis(200),
+            &mut shutdown_rx,
+            &mut leader_lost_at,
+            &mut duplicate_retry_count,
+            &mut silent_master,
+        )
+        .await;
+        assert_eq!(named.as_deref(), Some(successor.as_str()));
+        assert_eq!(state.current_master().await, successor);
+    }
+
+    // A follower that still names the master skipped for silence redirects the
+    // loop to it, but lookups are not sent there. Mirrors Go's
+    // TestHeartbeatDoesNotPublishARedirectToTheSilentMaster.
+    #[tokio::test]
+    async fn test_heartbeat_does_not_publish_a_redirect_to_the_silent_master() {
+        let silent = start_silent_master(Silent::Mute).await;
+        let (follower, _) = start_naming_follower(&silent).await;
+        let mut config = test_config();
+        config.master_addresses = vec![silent.clone(), follower.clone()];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        let mut leader_lost_at = None;
+        let mut duplicate_retry_count = 0;
+        let mut silent_master = SilentMasterSkip::new(Duration::from_secs(3600));
+        silent_master.left(&silent);
+
+        let named = heartbeat_once(
+            &config,
+            &state,
+            &follower,
+            Duration::from_millis(200),
+            &mut shutdown_rx,
+            &mut leader_lost_at,
+            &mut duplicate_retry_count,
+            &mut silent_master,
+        )
+        .await;
+        assert_eq!(named.as_deref(), Some(silent.as_str()));
+        assert_ne!(
+            state.current_master().await,
+            silent,
+            "the redirect to the master skipped for silence was published"
+        );
+    }
+
+    // A master that takes the lookup and never answers uses up only its share
+    // of the time, so the master after it, which names the new leader, is
+    // asked too. Mirrors Go's TestHeartbeatAsksPastAMasterThatNeverAnswersTheLookup.
+    #[tokio::test]
+    async fn test_heartbeat_asks_past_a_master_that_never_answers_the_lookup() {
+        let silent = start_silent_master(Silent::Mute).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        let unresponsive = format!("127.0.0.1:{}.{}", port, port);
+        let successor = "successor.example.com:9333.19333".to_string();
+        let (knowing, _) = start_naming_follower(&successor).await;
+        let mut config = test_config();
+        config.master_addresses = vec![silent.clone(), unresponsive, knowing];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+
+        let named = ask_about_silent_master(&config, &state, &silent, Duration::from_secs(1)).await;
+        assert_eq!(named.as_deref(), Some(successor.as_str()));
     }
 
     // A slow handler is not a silent master: answers are timed only while
