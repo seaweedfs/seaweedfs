@@ -126,7 +126,7 @@ func TestReserveVolumeDeletionLiveLeaseIsDefiniteAndKeepsRenewing(t *testing.T) 
 	h, conn, ctx := reviewBindingHost(t)
 	reviewLegacyBind(t, h, conn, ctx, "live-delete")
 	establishVolume(t, h, "live-delete") // a volume past creation keeps the live-lease refusal
-	if _, err := h.Publisher().RenewWorkspaceLease(ctx, "live-delete", "r1", 1); err != nil {
+	if _, err := h.Publisher().RenewWorkspaceLease(ctx, "live-delete", "r1", 1, h.formatReadProof("live-delete", "r1", "node-a", 1)); err != nil {
 		t.Fatal(err)
 	}
 	lc := control.NewLifecycleServiceClient(conn)
@@ -136,7 +136,7 @@ func TestReserveVolumeDeletionLiveLeaseIsDefiniteAndKeepsRenewing(t *testing.T) 
 	if h.lifecycle.Deletions.Reserved("live-delete") {
 		t.Fatal("refusal persisted a reservation")
 	}
-	if _, err := h.Publisher().RenewWorkspaceLease(ctx, "live-delete", "r1", 1); err != nil {
+	if _, err := h.Publisher().RenewWorkspaceLease(ctx, "live-delete", "r1", 1, h.formatReadProof("live-delete", "r1", "node-a", 1)); err != nil {
 		t.Fatalf("refused delete interrupted renewal: %v", err)
 	}
 }

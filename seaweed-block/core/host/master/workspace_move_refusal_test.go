@@ -120,6 +120,7 @@ func TestWorkspaceMoveRefusalNamesTheMissingPrecondition(t *testing.T) {
 	}
 	// Slot-0 and slot-1 targets on the node's host pass these preconditions
 	// (they fail later, at the clean-move ACK check, for a different reason).
+	m.reads.note("node-b", "placed", "", 1) // isolate the endpoint and clean-ACK checks
 	for _, data := range []string{"127.0.0.1:19301", "127.0.0.1:19311"} {
 		_, err = ws.MoveWorkspace(ctx, move("placed", "node-b", data, "127.0.0.1:19312"))
 		if err == nil || strings.Contains(err.Error(), "move target") || strings.Contains(err.Error(), "move source") {

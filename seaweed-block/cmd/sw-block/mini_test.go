@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -57,6 +58,9 @@ func fakeMiniChild(mode string) int {
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
 	if mode == "die-"+name {
+		if marker := os.Getenv("SWB_MINI_FAKE_RAN"); marker != "" {
+			_ = os.WriteFile(marker, []byte(name), 0o644)
+		}
 		time.Sleep(500 * time.Millisecond)
 		return 9
 	}
@@ -145,7 +149,9 @@ func TestMiniWalstoreFlagsAreThePage(t *testing.T) {
 			}
 		}
 		for f := range got {
-			if _, ok := page[f]; !ok {
+			// mini keeps the volume lock under --dir, so it needs no root
+			// (the page's unit uses the host lock directory).
+			if _, ok := page[f]; !ok && f != "--volume-lock-dir-test-only" {
 				t.Errorf("%s: mini passes %s; the page's swb_start does not", c.binary, f)
 			}
 		}
@@ -328,7 +334,7 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 		}
 	})
 	waitOutput(t, out, "sw-block mini: running")
-	for _, want := range []string{"+ " + filepath.Join(c.Bin, "blockmaster") + " ", "+ " + filepath.Join(c.Bin, "blockvolume") + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "sudo nvme disconnect -n nqn.test:v1",
+	for _, want := range []string{"+ " + shQuote(filepath.Join(c.Bin, "blockmaster")) + " ", "+ " + shQuote(filepath.Join(c.Bin, "blockvolume")) + " ", "sudo nvme connect -t tcp -a 127.0.0.1 -s " + strconv.Itoa(c.Ports.NVMe) + " -n nqn.test:v1", "sudo nvme disconnect -n nqn.test:v1",
 		"sw-block mini: no chunk store: snapshots unavailable", "trial setup: one host, loopback, no authentication"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output lacks %q:\n%s", want, out.String())
@@ -344,7 +350,12 @@ func TestMiniInterruptStopsEveryChild(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("mini did not stop")
 	}
-	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "  " + miniResume(c) + "\n"} {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := miniResume(miniConfig{Dir: c.Dir, Self: self})
+	for _, want := range []string{"if v1 is connected: unmount it, then sudo nvme disconnect -n nqn.test:v1", "The data stays in " + c.Dir, "  " + resume + "\n"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("at stop, output lacks %q:\n%s", want, out.String())
 		}
@@ -442,7 +453,8 @@ func wantChunkCommands(dir, id string) map[string][]string {
 			"--data-addr", "127.0.0.1:9201", "--ctrl-addr", "127.0.0.1:9202", "--status-addr", "127.0.0.1:9203",
 			"--durable-root", filepath.Join(dir, "vol"), "--durable-impl", "walstore-chunk", "--durable-blocks", "65536", "--durable-blocksize", "4096",
 			"--chunk-filer", "127.0.0.1:18888", "--chunk-path", "/swblock/chunks", "--chunk-control-endpoint", "--workspace-lease", "--layout-id", id,
-			"--nvme-listen", "127.0.0.1:4420", "--nvme-subsysnqn", "nqn.2026-05.io.seaweedfs:v1"},
+			"--nvme-listen", "127.0.0.1:4420", "--nvme-subsysnqn", "nqn.2026-05.io.seaweedfs:v1",
+			"--volume-lock-dir-test-only", filepath.Join(dir, "locks"), "--chunk-snapshot-schedule", "off"},
 	}
 }
 
@@ -574,6 +586,52 @@ func TestMiniWeedDyingDuringStartupStopsTheRest(t *testing.T) {
 		if processAlive(pid) {
 			t.Fatalf("%s (pid %d) still runs", s[1], pid)
 		}
+	}
+}
+
+func TestMiniRelativeWeedIsRecordedAndPrintedAbsolutely(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals and listening children: Linux")
+	}
+	t.Setenv("SWB_MINI_FAKE_CHILD", "die-weed")
+	ran := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("SWB_MINI_FAKE_RAN", ran)
+	bin := fakeBin(t)
+	abs := filepath.Join(bin, "weed")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: bin, Weed: rel, NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out := &syncBuf{}
+	code, err := mini(ctx, c, out, io.Discard)
+	if code == 0 || err == nil {
+		t.Fatalf("fixture must reach the dying weed: code=%d err=%v", code, err)
+	}
+	b, err := os.ReadFile(filepath.Join(c.Dir, miniRecordFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record miniRecord
+	if err := json.Unmarshal(b, &record); err != nil {
+		t.Fatal(err)
+	}
+	selected, selectedErr := os.Stat(abs)
+	recorded, recordedErr := os.Stat(record.Weed)
+	if selectedErr != nil || recordedErr != nil || !filepath.IsAbs(record.Weed) || !os.SameFile(selected, recorded) {
+		t.Errorf("record weed=%q changed selected executable %q", record.Weed, abs)
+	}
+	if !strings.Contains(out.String(), "+ "+shQuote(record.Weed)+" ") {
+		t.Errorf("relative weed command: %s", out.String())
+	}
+	if _, err := os.Stat(ran); err != nil {
+		t.Errorf("the selected weed did not run: %v", err)
 	}
 }
 
@@ -798,5 +856,109 @@ func TestMiniPrintedResumeRunsOnASpacedDir(t *testing.T) {
 	raw := "sw-block mini --dir " + dir + " --reuse"
 	if code, e := runLine(raw); strings.Contains(e, dir+" is in use") {
 		t.Fatalf("control: the unquoted line reached the dir too (exit %d)", code)
+	}
+}
+
+// mini started from a systemd service's process tree (a CI runner unit, a
+// terminal server) inherits INVOCATION_ID; blockvolume refuses the lock-dir
+// override under it, so mini's children must start without it.
+func TestMiniChildrenStartWithoutInvocationID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix child environment and signals")
+	}
+	t.Setenv("INVOCATION_ID", "0123456789abcdef")
+	dir := t.TempDir()
+	r := &miniRun{cfg: miniConfig{Dir: dir}, out: io.Discard, log: io.Discard}
+	c, err := r.start("env", "/bin/sh", []string{"-c", `echo "id=${INVOCATION_ID-unset}"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := false
+	stop := func() {
+		if joined {
+			return
+		}
+		_ = c.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-c.done:
+			joined = true
+			return
+		case <-time.After(2 * time.Second):
+		}
+		_ = c.cmd.Process.Kill()
+		select {
+		case <-c.done:
+			joined = true
+		case <-time.After(2 * time.Second):
+			fmt.Fprintln(os.Stderr, "mini child did not join; stopping tests before directory cleanup")
+			os.Exit(86)
+		}
+	}
+	t.Cleanup(stop)
+	select {
+	case <-c.done:
+		joined = true
+	case <-time.After(2 * time.Second):
+		stop()
+		t.Fatal("mini environment child did not finish")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "env.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(b)); got != "id=unset" {
+		t.Fatalf("mini's child saw %q", got)
+	}
+}
+
+// An empty filtered environment must be explicit: nil would inherit again.
+func TestMiniOnlyInvocationIDDoesNotLeak(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix environment child")
+	}
+	saved := os.Environ()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, kv := range saved {
+			key, value, _ := strings.Cut(kv, "=")
+			_ = os.Setenv(key, value)
+		}
+	})
+	os.Clearenv()
+	TestMiniChildrenStartWithoutInvocationID(t)
+}
+
+// Assert the actual weed-hint call site, not only the quoting helper. This
+// stays sensitive if formatting is correct but the hint stops calling it.
+func TestMiniProductionWeedHintQuotesItsExecutable(t *testing.T) {
+	var out bytes.Buffer
+	miniNextSteps(&out, miniConfig{WeedPath: "/tmp/weed's tools/weed"}, true)
+	const want = `SeaweedFS itself: '/tmp/weed'\''s tools/weed' shell -master=`
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("production weed hint lacks %q:\n%s", want, out.String())
+	}
+}
+
+// A run that stops on a failure offers the --reuse command for its dir
+// first; removing the dir is named only with the warning that it deletes
+// the trial volume's data, never as a plain "start fresh".
+func TestMiniFailureOffersReuseBeforeRemoval(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals and listening children: Linux")
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SWB_MINI_FAKE_CHILD", "die-blockvolume")
+	c := miniConfig{Dir: filepath.Join(t.TempDir(), "run"), Bin: fakeBin(t), NQN: "n", SizeBytes: 1 << 20, Ports: freePorts(t)}
+	errb := &syncBuf{}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if code, _ := mini(ctx, c, io.Discard, errb); code == 0 {
+		t.Fatal("a dead blockvolume: exit 0")
+	}
+	text := errb.String()
+	reuse := strings.Index(text, " --reuse")
+	warn := strings.Index(text, "deletes the trial volume's data")
+	if reuse < 0 || warn < 0 || warn < reuse || strings.Contains(text, "start fresh") {
+		t.Fatalf("failure text %q: want the --reuse command first and removal only with the data warning", text)
 	}
 }
