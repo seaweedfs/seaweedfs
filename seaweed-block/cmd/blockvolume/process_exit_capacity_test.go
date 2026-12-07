@@ -1,33 +1,39 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
-	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// This pins only the known typed capacity refusal's exit projection. The
-// full-store holder-start integration must separately prove how it arises.
-func TestDurableOpenCapacityRefusalHasTypedExit(t *testing.T) {
-	for _, err := range []error{storage.ErrChunkRemoteFull, fmt.Errorf("startup open: %w", storage.ErrChunkRemoteFull)} {
+func TestDurableStartupProbeTimeoutHasTypedExit(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "probe waited behind assign retries")} {
+		err := fmt.Errorf("%w: create disposable HEAD: %w", chunkstore.ErrConditionalHead, cause)
 		code, reason := durableOpenFatalExit(err)
-		if code != exitWorkspaceRetry || reason != "remote_full" {
-			t.Fatalf("capacity refusal exit=%d reason=%q; want 75/remote_full (cause=%v)", code, reason, err)
+		if code != exitWorkspaceRetry || reason != "startup_probe_timeout" {
+			t.Errorf("probe timeout exit=%d reason=%q; want 75/startup_probe_timeout", code, reason)
 		}
 	}
 }
 
-func TestDurableOpenOutageDoesNotInventCapacityRefusal(t *testing.T) {
-	for _, err := range []error{
-		status.Error(codes.Unavailable, "filer unavailable"),
-		status.Error(codes.DeadlineExceeded, "filer did not answer before deadline"),
-	} {
+func TestDurableStartupProbeDoesNotInventCapacity(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, status.Error(codes.Unavailable, "filer unreachable"), errors.New("wrong generation was accepted")} {
+		err := fmt.Errorf("%w: %w", chunkstore.ErrConditionalHead, cause)
 		_, reason := durableOpenFatalExit(err)
 		if reason == "remote_full" {
-			t.Fatalf("outage misclassified as capacity: %v", err)
+			t.Fatalf("non-capacity answer misclassified: %v", err)
 		}
+		if !errors.Is(cause, context.DeadlineExceeded) && reason == "startup_probe_timeout" {
+			t.Fatalf("non-timeout misclassified: %v", err)
+		}
+	}
+	code, reason := durableOpenFatalExit(context.DeadlineExceeded)
+	if code != 1 || reason != "" {
+		t.Fatalf("unrelated deadline misclassified: %d/%s", code, reason)
 	}
 }
