@@ -216,7 +216,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		entry.Attributes.FileSize = size
 		if size == 0 {
-			clearS3Encryption(entry)
+			entry.ClearSSE()
 			if fh != nil {
 				fh.entry.sseCheck = sync.Once{}
 			}
