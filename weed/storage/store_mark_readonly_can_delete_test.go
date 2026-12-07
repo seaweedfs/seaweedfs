@@ -87,8 +87,22 @@ func TestMarkVolumeReadonlyCanDelete(t *testing.T) {
 	// -writable clears the state again.
 	require.NoError(t, store2.MarkVolumeWritable(vid))
 	require.False(t, v2.IsReadOnly())
-	_, err = store2.WriteVolumeNeedle(vid, newRandomNeedle(5), true, false)
+	n5 := newRandomNeedle(5)
+	_, err = store2.WriteVolumeNeedle(vid, n5, true, false)
 	require.NoError(t, err)
+
+	// The master's transient canDelete mark keeps a strict freeze it raced,
+	// but still applies to a writable volume.
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.True(t, v2.noWriteOrDelete)
+	require.False(t, v2.noWriteCanDelete)
+	_, err = store2.DeleteVolumeNeedle(vid, n5, false)
+	require.Error(t, err, "the strict freeze must keep rejecting deletes")
+	require.NoError(t, store2.MarkVolumeWritable(vid))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.False(t, v2.noWriteOrDelete)
+	require.True(t, v2.noWriteCanDelete)
 	store2.Close()
 }
 
@@ -119,37 +133,6 @@ func TestMarkVolumeReadonlyCanDelete_AfterReadonlyBoot(t *testing.T) {
 	_, err = store2.DeleteVolumeNeedle(vid, n, false)
 	require.NoError(t, err, "deletes must land once canDelete is set")
 	store2.Close()
-}
-
-// The master's transient canDelete mark arriving after a strict freeze keeps
-// the freeze; a persisted canDelete mark still relaxes it.
-func TestMarkVolumeReadonlyTransientCanDeleteKeepsStrictFreeze(t *testing.T) {
-	store := newSingleDirStore(t, t.TempDir())
-	t.Cleanup(store.Close)
-	const vid = needle.VolumeId(14)
-	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
-	n := newRandomNeedle(1)
-	_, err := store.WriteVolumeNeedle(vid, n, true, false)
-	require.NoError(t, err)
-
-	require.NoError(t, store.MarkVolumeReadonly(vid, false, false))
-	require.NoError(t, store.MarkVolumeReadonly(vid, true, false))
-	v := store.GetVolume(vid)
-	require.True(t, v.noWriteOrDelete)
-	require.False(t, v.noWriteCanDelete)
-	_, err = store.DeleteVolumeNeedle(vid, n, false)
-	require.Error(t, err, "the strict freeze must keep rejecting deletes")
-
-	require.NoError(t, store.MarkVolumeReadonly(vid, true, true))
-	require.False(t, v.noWriteOrDelete)
-	require.True(t, v.noWriteCanDelete)
-	_, err = store.DeleteVolumeNeedle(vid, n, false)
-	require.NoError(t, err)
-
-	require.NoError(t, store.MarkVolumeWritable(vid))
-	require.NoError(t, store.MarkVolumeReadonly(vid, true, false))
-	require.False(t, v.noWriteOrDelete)
-	require.True(t, v.noWriteCanDelete, "a transient canDelete mark still applies to a writable volume")
 }
 
 func TestMountVolumeAnnouncesReadOnlyState(t *testing.T) {
