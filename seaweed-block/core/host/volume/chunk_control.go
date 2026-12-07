@@ -28,7 +28,10 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/hostlimit"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ChunkControl is what the /chunk/* routes call for the served volume.
@@ -466,6 +469,10 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, chunkstore.CodeRemoteUnavailable, true
 	case errors.Is(err, durable.ErrNotChunkVolume), errors.Is(err, durable.ErrVolumeNotOpen):
 		return http.StatusConflict, chunkstore.CodeNotChunkVolume, false
+	case chunkRPCOutcomeUnknown(err):
+		// A remote commit reply may be lost after publication. Preserve the
+		// shared policy's admission evidence rather than claiming refusal.
+		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusServiceUnavailable, chunkstore.CodeDeadlineExceeded, true
 	// Every host cut slot held (host admission, --host-limit-dir): a wait
@@ -485,6 +492,17 @@ func chunkErrorCode(err error) (int, string, bool) {
 	default:
 		return http.StatusInternalServerError, codeInternal, false
 	}
+}
+
+// Only remote RPC loss enters this projection; typed domain answers above
+// keep precedence. Missing evidence is conservative, never proof of no send.
+func chunkRPCOutcomeUnknown(err error) bool {
+	code := status.Code(err)
+	if code != codes.Unavailable && code != codes.DeadlineExceeded {
+		return false
+	}
+	policy, lookupErr := answer.PolicyOf(answer.EnsureEvidence(answer.PossiblyAdmitted, err))
+	return lookupErr == nil && policy.Code == chunkstore.CodeOutcomeUnknown
 }
 
 func catalogStatus(code string) int {
