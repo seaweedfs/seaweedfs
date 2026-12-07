@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJSONRefusalEntriesKeepLegacyFieldsAndExit(t *testing.T) {
@@ -169,4 +173,48 @@ func assertJSONEntryFailure(t *testing.T, exit int, out, diag string, wantExit i
 	if exit != wantExit || body.Error == nil || body.Error.Code != wantCode || body.Error.ExitCode != wantExit || body.Error.Message == "" {
 		t.Fatalf("exit=%d body=%+v output=%s diagnostic=%s", exit, body, out, diag)
 	}
+}
+
+func TestJSONChunkTerminalErrorKeepsRawFactsAndPolicy(t *testing.T) {
+	for _, row := range []struct {
+		code  string
+		retry bool
+		exit  int
+	}{
+		{"bad_request", false, 2}, {"remote_unavailable", true, 75}, {"outcome_unknown", true, 3},
+	} {
+		t.Run(row.code, func(t *testing.T) {
+			reply := `{"code":"` + row.code + `","retryable":` + map[bool]string{true: "true", false: "false"}[row.retry] + `,"message":"original request req-1","requestID":"req-1","future":9007199254740993}`
+			server, requests := chunkServer(t, http.StatusServiceUnavailable, reply)
+			var out, diag bytes.Buffer
+			exit := chunkPostUntil("snapshot", server.URL, "/chunk/snapshot", time.Second, time.Now().Add(2*time.Second), map[string]any{"requestID": "req-1"}, &out, &diag)
+			assertJSONEntryFailure(t, exit, out.String(), diag.String(), row.exit, row.code)
+			if len(*requests) != 1 {
+				t.Fatalf("requests=%d", len(*requests))
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if string(raw["future"]) != "9007199254740993" || string(raw["requestID"]) != `"req-1"` || !strings.Contains(out.String(), "original request req-1") {
+				t.Fatalf("identity/facts changed: %s", out.String())
+			}
+		})
+	}
+	t.Run("partial verify", func(t *testing.T) {
+		var out, diag bytes.Buffer
+		exit := verifyIncomplete(layout.VerifyResult{}, answer.Record(answer.PossiblyAdmitted, status.Error(codes.Unavailable, "partial read lost")), &out, &diag)
+		assertJSONEntryFailure(t, exit, out.String(), diag.String(), 1, "outcome_unknown")
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(out.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["verify"] == nil {
+			t.Fatalf("partial verify lost: %s", out.String())
+		}
+	})
+	t.Run("local refusal", func(t *testing.T) {
+		exit, out, diag := runCLI([]string{"ops", "chunk", "not-a-command"})
+		assertJSONEntryFailure(t, exit, out, diag, 2, "bad_request")
+	})
 }
