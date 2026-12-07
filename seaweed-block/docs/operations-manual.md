@@ -105,7 +105,9 @@ systemd and root access.
 
 3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
    `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. To size the
-   host, see [size a host](operator-guide.md#size-a-host).
+   host, see [size a host](operator-guide.md#size-a-host). If that directory is on its own mount, order each volume
+   unit after it: `sudo systemctl edit sw-blockvolume@<volume>` and add `[Unit]` `RequiresMountsFor=<durable-root>`.
+   A volume started on an unmounted directory finds its local root empty and exits 78 `missing_local_root`.
 
 4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Two limits
    apply to any layout:
@@ -1026,6 +1028,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `binary_too_old` | The holder's binary reads an older format than the cluster's, so it gets no assignment. | Upgrade that host to v1.1 (section 7). |
 | `wal_corrupt` | The local WAL failed an integrity check. | Do not delete the store. Collect logs and status, and report it. |
 | `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
+| `missing_local_root` (exit 78, v1.1.3; before, 75 `assignment_timeout`) | HEAD names this holder at its own epoch, but its local root is empty: a wrong or unmounted data directory, or lost data. | Check the mount and the data directory, then start the unit again. Only if the data is gone, run the forced move: it records the lost range. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 | `head_fenced` (exit 78) | The volume's HEAD is no longer the one this process published: another process took the volume over, or the filer lost acknowledged HEAD updates (for example, its host lost power without the fsync rule). | Check that no other process serves the volume, then restart it. After a filer loss, the restart publishes its local data again if HEAD still names this process's claim. Snapshots confirmed after the filer's last durable point may be gone, and later generation numbers repeat earlier ones, so take a new snapshot and do not compare by generation across the restart. If the restart is refused with "local root is from an earlier claim", the directory may still hold acknowledged writes that the volume lacks, for example after a forced move, or after the filer host lost power or crashed and rolled back past this host's claim. Whatever the cause, keep the directory, moved aside under a new name, and report it. Delete it only after you have confirmed that it holds no acknowledged writes that the volume lacks; verifying the volume alone does not show that. |
 

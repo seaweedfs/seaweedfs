@@ -273,7 +273,7 @@ func finishWorkspaceLease(e *processExit, f flags, h *volume.Host, done <-chan e
 
 // staleLocalRootCure reports a cure latched by a stale local root refusal
 // (the layout one, or the chunk one without a foreign claim). A missing
-// local root's cure is not one.
+// local root's cure is not one: it has its own exit reason.
 func staleLocalRootCure(cure string) bool {
 	return cure != "" && (cure == layout.StaleLocalRootCure || cure == durable.ChunkStaleLocalRootCure)
 }
@@ -307,14 +307,19 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	}
 	// A stale local root is permanent for this root: a restart finds the
 	// same directory and is refused again. Exit 78 superseded with its cure,
-	// never the restartable 75. A master final reason below still names the
-	// exit.
+	// never the restartable 75. A missing local root is permanent too: the
+	// process cannot tell an unmounted directory from lost data, and the
+	// lost case needs a forced move (an operator decision a restart loop
+	// must not hide). A master final reason below still names the exit.
 	cure := ""
 	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {
 		cure = c.ChunkStartupCure(f.volumeID, gen)
 	}
-	if staleLocalRootCure(cure) {
+	switch {
+	case staleLocalRootCure(cure):
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
+	case cure != "" && cure == layout.MissingLocalRootCure:
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "missing_local_root"}
 	}
 	if h != nil {
 		// Typed MOVED/DELETED refusals exit 78 and a recorded revocation
