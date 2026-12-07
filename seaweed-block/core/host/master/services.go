@@ -398,10 +398,9 @@ func (s *services) MarkVolumeDeleting(ctx context.Context, req *control.MarkVolu
 	if r, held := before, wasHeld; held && (r.State == lifecycle.ReservationCommitted || slices.Contains(r.Tokens, req.GetToken())) {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
 		if persistErr != nil {
-			s.host.noteUnconfirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken())
 			return nil, status.Errorf(codes.Unavailable, "mark volume deleting: %v", persistErr)
 		}
-		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); s.host.confirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken(), recorded) {
+		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); recorded {
 			at := time.Now()
 			s.host.logDeleteStep(deleteStepRecorded, vol, res.Tokens, s.host.authorityEpoch(vol), res.State, at)
 		}
@@ -413,10 +412,9 @@ func (s *services) MarkVolumeDeleting(ctx context.Context, req *control.MarkVolu
 	err = s.host.Publisher().RecordWorkspaceDeletion(ctx, vol, bound && placed, head, owner, func() error {
 		res, persistErr = stores.Deletions.Admit(vol, req.GetToken())
 		if persistErr != nil {
-			s.host.noteUnconfirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken())
 			return persistErr
 		}
-		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); s.host.confirmedDeleteStepLocked(deleteStepRecorded, vol, req.GetToken(), recorded) {
+		if recorded, _ := newReservationSteps(before, wasHeld, res, req.GetToken()); recorded {
 			recordedAt = time.Now()
 		}
 		return nil
@@ -492,9 +490,6 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 	before, wasHeld := stores.Deletions.Get(req.GetVolumeId())
 	res, err := apply(stores.Deletions, req.GetVolumeId(), req.GetToken())
 	appliedAt := time.Now()
-	if err != nil && op == "commit" {
-		s.host.noteUnconfirmedDeleteStepLocked(deleteStepCommitted, req.GetVolumeId(), req.GetToken())
-	}
 	switch {
 	case errors.Is(err, lifecycle.ErrReservationCommitted), errors.Is(err, lifecycle.ErrReservationToken):
 		return nil, status.Errorf(codes.FailedPrecondition, "%s volume deleting: %v", op, err)
@@ -502,7 +497,7 @@ func (s *services) settleVolumeDeleting(ctx context.Context, req *control.MarkVo
 		return nil, status.Errorf(codes.Unavailable, "%s volume deleting: %v", op, err)
 	}
 	s.host.log.Printf("blockmaster: %s VolumeDeleting volume=%q state=%s", op, req.GetVolumeId(), res.State)
-	if _, committed := newReservationSteps(before, wasHeld, res, req.GetToken()); op == "commit" && s.host.confirmedDeleteStepLocked(deleteStepCommitted, req.GetVolumeId(), req.GetToken(), committed) {
+	if _, committed := newReservationSteps(before, wasHeld, res, req.GetToken()); op == "commit" && committed {
 		s.host.logDeleteStep(deleteStepCommitted, req.GetVolumeId(), res.Tokens, s.host.authorityEpoch(req.GetVolumeId()), res.State, appliedAt)
 	}
 	state := res.State

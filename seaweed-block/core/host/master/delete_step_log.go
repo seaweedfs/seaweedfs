@@ -21,6 +21,14 @@ import (
 // tokens), epoch (the volume's authority line once the step's write is done,
 // 0 with none), state (the reservation's state after the step, or retired) and
 // at (when the step's write completed, captured at that write).
+//
+// The lines are diagnostics, written only after a confirmed durable write; the
+// deletion reservation store is the record. A write whose outcome is unknown
+// writes none, and the store keeps its protective change in memory, so a
+// retry that then succeeds reads the reservation unchanged and writes none
+// either: that step's line can be missing. A missing line is not evidence
+// that the step did not happen: checkers read the store or the typed answer,
+// never count these lines.
 const (
 	deleteStepRecorded  = "reservation_recorded"
 	deleteStepCommitted = "reservation_committed"
@@ -40,28 +48,6 @@ func newReservationSteps(before lifecycle.DeletionReservation, held bool, after 
 	recorded = !(held && slices.Contains(before.Tokens, token)) && slices.Contains(after.Tokens, token)
 	committed = !(held && before.State == lifecycle.ReservationCommitted) && after.State == lifecycle.ReservationCommitted
 	return recorded, committed
-}
-
-func deleteStepKey(step, volume, token string) string { return step + "|" + volume + "|" + token }
-
-// noteUnconfirmedDeleteStepLocked records a step whose reservation write
-// failed: with an unknown outcome the store keeps the change in memory, so a
-// later write of the same step reads as unchanged. Callers hold workspaceMu.
-func (h *Host) noteUnconfirmedDeleteStepLocked(step, volume, token string) {
-	if h.deleteStepsUnconfirmed == nil {
-		h.deleteStepsUnconfirmed = map[string]bool{}
-	}
-	h.deleteStepsUnconfirmed[deleteStepKey(step, volume, token)] = true
-}
-
-// confirmedDeleteStepLocked reports whether a confirmed reservation write
-// logs step: it changed the reservation (took), or an earlier write of the
-// same step ended unconfirmed. Callers hold workspaceMu.
-func (h *Host) confirmedDeleteStepLocked(step, volume, token string, took bool) bool {
-	k := deleteStepKey(step, volume, token)
-	unconfirmed := h.deleteStepsUnconfirmed[k]
-	delete(h.deleteStepsUnconfirmed, k)
-	return took || unconfirmed
 }
 
 // authorityEpoch is the epoch of the volume's authority line, 0 with none.

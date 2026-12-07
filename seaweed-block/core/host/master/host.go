@@ -188,11 +188,6 @@ type Host struct {
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
 	workspaceMu sync.Mutex
-	// deleteStepsUnconfirmed holds the delete steps whose reservation write
-	// ended without a confirmed outcome (the store may keep the change in
-	// memory): the step's next confirmed write logs it (delete_step_log.go).
-	// Guarded by workspaceMu; in memory only.
-	deleteStepsUnconfirmed map[string]bool
 	// specDesired is configured before Start; only spec-removed names retire.
 	specDesired map[string]bool
 	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.

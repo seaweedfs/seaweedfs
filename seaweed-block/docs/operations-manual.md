@@ -700,6 +700,12 @@ A deleted name is never created again. To delete the restored volume `v2`:
      --volume v2` answers `workspace move requires an existing RF1 volume` (exit 1): the name is no longer known.
      Skipped retirement work is logged with its reason. A `reason=not_reserved` line names a volume that was not
      deleted, and is normal for every running volume.
+   - From v1.1.3, blockmaster logs one `blockmaster: delete step=` line after each durable step of the delete
+     (`reservation_recorded`, `reservation_committed`, `volume_retired`), with `volume`, `request_id`, `epoch`,
+     `state` and `at`. The lines are diagnostics, written only after a confirmed durable write; a retry after a
+     write whose outcome was unknown can leave a step's line out, and the deletion reservation store is the record.
+     A missing step line is not evidence that the step did not happen: read the store or the command's typed answer,
+     never count these lines.
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the

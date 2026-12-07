@@ -33,11 +33,13 @@ func TestDeleteStepsAreLoggedOncePerTransition(t *testing.T) {
 		deleteStepRecorded+" state=admitted", deleteStepCommitted+" state=committed")
 }
 
-// A step whose write ends with an unknown outcome (the directory sync after
-// the rename fails) logs no line: it is not confirmed. The store keeps the
-// protective change in memory, so the retry reads the reservation unchanged;
-// the retry's confirmed write still logs the step. Mark and Commit both.
-func TestADeleteStepWhoseWriteWasUnconfirmedIsLoggedByItsRetry(t *testing.T) {
+// The documented limit: the step lines are diagnostics written only after a
+// confirmed durable write, and the reservation store is the record. A write
+// whose outcome is unknown (the directory sync after the rename fails) logs
+// no line; the store keeps its protective change in memory, so the retry
+// that then succeeds reads the reservation unchanged and logs none either.
+// The store still holds the committed reservation. Mark and Commit both.
+func TestAnUnconfirmedDeleteStepWriteAndItsRetryLogNoLineTheStoreIsTheRecord(t *testing.T) {
 	logs := &lockedBuffer{}
 	h, conn, ctx := reviewBindingHostBeforeStart(t, func(context.Context, string) (authority.WorkspaceHead, error) {
 		return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", RemoteLSN: 42, Detached: true}, nil
@@ -62,8 +64,10 @@ func TestADeleteStepWhoseWriteWasUnconfirmedIsLoggedByItsRetry(t *testing.T) {
 			t.Fatalf("%s retry: %v", call.name, err)
 		}
 	}
-	requireDeleteSteps(t, logs.String(), "gone", "d1", 0,
-		deleteStepRecorded+" state=admitted", deleteStepCommitted+" state=committed")
+	requireDeleteSteps(t, logs.String(), "gone", "d1", 0)
+	if !h.lifecycle.Deletions.CommittedSnapshot("gone") {
+		t.Fatal("the store does not hold the committed reservation: it is the record")
+	}
 }
 
 // A step's time is its own write's: the admission of a workspace delete is
