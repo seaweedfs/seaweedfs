@@ -32,7 +32,7 @@ func (s *WALStore) lockFastWALAppend(ctx context.Context, deadline time.Time, bl
 	if s.closed {
 		return false, errVolumeClosed
 	}
-	if err := s.writeBudgetError(ctx, deadline); err != nil {
+	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
 		return false, err
 	}
 	w := s.v3.w
