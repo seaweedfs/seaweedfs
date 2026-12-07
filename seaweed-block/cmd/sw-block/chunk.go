@@ -434,6 +434,9 @@ const (
 	codeBadRequestCLI  = "bad_request"
 	codeInternalCLI    = "internal"
 	codeUnavailableCLI = "remote_unavailable"
+	// codeDetachAbortedCLI: the holder proved the detach published nothing
+	// and the volume serves again.
+	codeDetachAbortedCLI = "detach_aborted"
 )
 
 type chunkErrBody struct {
