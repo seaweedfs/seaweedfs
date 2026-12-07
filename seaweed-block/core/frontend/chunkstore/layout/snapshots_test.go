@@ -210,7 +210,10 @@ func TestRunRetireSnapshotAt_InterruptAtEveryStep(t *testing.T) {
 	h := idleHead()
 	h.Version = HeadVersion1
 	h.Snapshots = map[string]Snapshot{"auto": {Root: rn, Gen: 7, Meta: SnapshotMeta{CreatedNs: 1}}}
-	interruptHead(t, h, func(st HeadStore) error { _, err := RunRetireSnapshotAt(context.Background(), st, "auto", 7, 2); return err },
+	interruptHead(t, h, func(st HeadStore) error {
+		_, err := RunRetireSnapshotAt(context.Background(), st, "auto", 7, 2)
+		return err
+	},
 		func(t *testing.T, h Head) {
 			if _, ok := h.Snapshots["auto"]; ok {
 				t.Fatal("snapshot still in HEAD")
