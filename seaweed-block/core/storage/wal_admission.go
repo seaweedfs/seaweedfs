@@ -50,6 +50,10 @@ type walAdmission struct {
 	faultFn     func() error // lock-free terminal fault lookup; nil for controllers without a store
 
 	sleepFn func(time.Duration) // replaceable for tests
+	// beforeFIFOBoundarySampleForTest, when set (tests only, before any
+	// writer starts), runs in waitForTicket when its hold takes the fresh
+	// sample at the stall boundary, before that sample takes the store lock.
+	beforeFIFOBoundarySampleForTest func()
 
 	softPressureWaitNs atomic.Int64
 	hardPressureWaitNs atomic.Int64

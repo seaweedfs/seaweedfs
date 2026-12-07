@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -200,10 +203,14 @@ func TestWALWriteHoldIsAdmittedWhenReclaimFreedSpaceBeforeTheWindowEnds(t *testi
 
 // The FIFO wait, for real: a writer queued behind the head of the FIFO waits
 // in waitForTicket, and at its stall boundary its fresh sample (a.walUsed)
-// waits for the store lock, held here. A fault latched, or the command cap
-// reached, while it waits is its answer once the lock is released, never
-// wal_reclaim_stalled. Real time (a goroutine blocked on a mutex does not let
-// a synctest clock advance): about 5.5 s for the fault, 6.5 s for the cap.
+// waits for the store lock. A fault latched, or the command cap reached,
+// while it waits is its answer once the lock is released, never
+// wal_reclaim_stalled. Every step is witnessed, not timed: the head is seen
+// holding the hard mark before the writer queues, and the writer's boundary
+// sample is seen starting (the test hook parks it until the test holds the
+// lock) before the fault or the cap is injected. Real time (a goroutine
+// blocked on a mutex does not let a synctest clock advance): about 5.5 s for
+// the fault, 6.5 s for the cap.
 func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real-time stall boundary")
@@ -212,66 +219,115 @@ func TestWALWriteHoldFIFOWaiterAnswersAFaultOrCapThatLandsWhileItsSampleWaits(t 
 	for _, c := range []struct {
 		name    string
 		maxHold time.Duration // the queued writer's command cap
-		held    time.Duration // how long the store lock stays held from just before the boundary
 		latch   bool
 		want    error
 		reason  string
 	}{
-		{"a fault latches", 25 * time.Second, 500 * time.Millisecond, true, fault, ""},
-		{"the command cap ends", 6 * time.Second, 1500 * time.Millisecond, false, ErrWALHoldCap, "wal_hold_cap"},
+		{"a fault latches", 25 * time.Second, true, fault, ""},
+		{"the command cap ends", 6 * time.Second, false, ErrWALHoldCap, "wal_hold_cap"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s := admissionPressureV3(t, 15)
+			// The store and its directory are this test's own: closed and
+			// removed only once both writers have ended; a writer that does
+			// not end fails the test and leaves them, never closing a store
+			// in use.
+			dir, err := os.MkdirTemp("", "fifo-hold-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := createMappedWALStoreV3ForTest(filepath.Join(dir, "volume"), 32, 4096, 64*1024, WModeStrict, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.DisableAutoFlushForRecoveryTest()
+			for i := 0; i < 15; i++ {
+				if _, err := s.Write(uint32(i), blk(byte(i+1))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			sampling, proceed := make(chan struct{}, 1), make(chan struct{})
+			var letGo sync.Once
+			release := func() { letGo.Do(func() { close(proceed) }) }
+			s.admission.beforeFIFOBoundarySampleForTest = func() {
+				select {
+				case sampling <- struct{}{}:
+				default:
+				}
+				<-proceed
+			}
+			headCtx, stopHead := WithWALWriteHold(context.Background(), s, time.Now(), 0, true)
+			var ctx context.Context
+			cancel := func() {}
+			headDone, queued := make(chan error, 1), make(chan error, 1)
+			queuedStarted, locked := false, false
+			t.Cleanup(func() {
+				release()
+				if locked {
+					s.mu.Unlock()
+				}
+				cancel()
+				stopHead()
+				for _, ch := range []chan error{headDone, queued} {
+					if ch == queued && !queuedStarted {
+						continue
+					}
+					select {
+					case <-ch:
+					case <-time.After(30 * time.Second):
+						t.Fatal("a writer did not end: the store and its directory are left open")
+					}
+				}
+				_ = s.Close()
+				_ = os.RemoveAll(dir)
+			})
 			// The head of the FIFO: a final-protocol hold (30 s window), so it
 			// keeps the head while the queued writer reaches its boundary.
-			headCtx, stopHead := WithWALWriteHold(context.Background(), s, time.Now(), 0, true)
-			headDone := make(chan error, 1)
 			go func() {
 				_, err := s.WriteContext(headCtx, 16, blk(16))
 				FinishWALWriteHold(headCtx, err)
 				headDone <- err
 			}()
-			time.Sleep(100 * time.Millisecond) // the head holds the first ticket and the hard mark
-			start := time.Now()
-			ctx, cancel := WithWALWriteHold(context.Background(), s, start, c.maxHold, false)
-			queued := make(chan error, 1)
+			for end := time.Now().Add(5 * time.Second); !s.admission.hardBlocked.Load(); time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("the head never held the hard mark")
+				}
+			}
+			ctx, cancel = WithWALWriteHold(context.Background(), s, time.Now(), c.maxHold, false)
+			arrival := time.Now()
+			queuedStarted = true
 			go func() {
 				_, err := s.WriteContext(ctx, 17, blk(17))
 				FinishWALWriteHold(ctx, err)
 				queued <- err
 			}()
-			released := false
-			t.Cleanup(func() {
-				if !released {
-					s.mu.Unlock()
-				}
-				cancel()
-				stopHead()
-				for _, ch := range []chan error{queued, headDone} {
-					select {
-					case <-ch:
-					case <-time.After(30 * time.Second):
-						t.Error("a writer did not end")
-					}
-				}
-			})
-			time.Sleep(time.Until(start.Add(walReclaimWindow - 200*time.Millisecond)))
-			s.mu.Lock() // the queued writer's boundary sample will wait for it
-			time.Sleep(c.held)
+			select {
+			case <-sampling: // the queued writer's boundary sample has started, parked in the hook
+			case <-time.After(walReclaimWindow + 10*time.Second):
+				t.Fatal("the queued writer never took its boundary sample in waitForTicket")
+			}
+			s.mu.Lock() // the sample, let go below, waits for it
+			locked = true
+			release()
 			if c.latch {
+				time.Sleep(50 * time.Millisecond) // the sample is waiting for the lock
 				s.latchV3(fault)
+			} else {
+				time.Sleep(time.Until(arrival.Add(c.maxHold + 200*time.Millisecond)))
 			}
 			s.mu.Unlock()
-			released = true
-			var err error
+			locked = false
+			var got error
 			select {
-			case err = <-queued:
+			case got = <-queued:
 			case <-time.After(30 * time.Second):
 				t.Fatal("the queued writer did not answer")
 			}
-			queued <- err // for the cleanup's join
-			if !errors.Is(err, c.want) || errors.Is(err, ErrWALReclaimStalled) {
-				t.Fatalf("the queued writer answered %v; want %v", err, c.want)
+			queued <- got // for the cleanup's join
+			if !errors.Is(got, c.want) || errors.Is(got, ErrWALReclaimStalled) {
+				t.Fatalf("the queued writer answered %v; want %v", got, c.want)
 			}
 			if st := s.WALHoldStatus(); c.reason != "" && st.LastReason != c.reason {
 				t.Fatalf("recorded reason %q; want %q", st.LastReason, c.reason)
