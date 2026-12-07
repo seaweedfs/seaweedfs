@@ -6,6 +6,8 @@ import (
 	"io"
 	"math"
 
+	"github.com/pkg/sftp"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -30,14 +32,30 @@ func newDownloads(options *SFTPServiceOptions) *downloads {
 	return &downloads{fc, filer.NewReaderCacheBudget(256 << 20)}
 }
 
+// errEncryptedContent refuses the content of an object S3 stored with
+// server-side encryption: only the S3 gateway holds the keys, so the filer
+// would hand out ciphertext. A mount refuses these reads too; its -sseS3Read
+// option borrows one set of S3 credentials, which SFTP's many accounts don't
+// have. SFTP also refuses writes that start from the stored bytes, and size
+// changes, since both would mix plain bytes into the ciphertext.
+var errEncryptedContent = fmt.Errorf("S3 server-side encrypted object: only S3 can access its content: %w", sftp.ErrSSHFxOpUnsupported)
+
 // newFileReaderAt reads FileSize bytes of the file, with zeros where no
 // chunk or inline content stores data.
 func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, error) {
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return nil, errEncryptedContent
+	}
 	// a remote-only entry truncated to nothing holds no content to fetch
 	if len(entry.Content) == 0 && entry.IsInRemoteOnly() && entry.GetAttributes().GetFileSize() > 0 {
 		var err error
 		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
 			return nil, err
+		}
+		// The filer returns the path's current entry, which S3 may have
+		// replaced with an encrypted object since the lookup.
+		if entry.SSEType() != filer_pb.SSEType_NONE {
+			return nil, errEncryptedContent
 		}
 	}
 	size := int64(entry.GetAttributes().GetFileSize())

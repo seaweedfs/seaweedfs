@@ -920,6 +920,7 @@ func (wfs *WFS) ackedBase(resp *filer_pb.CreateEntryResponse, requested *filer_p
 		return requested
 	}
 	base := proto.Clone(stored).(*filer_pb.Entry)
+	filer_pb.AfterEntryDeserialization(base.Chunks)
 	wfs.mapPbIdFromFilerToLocal(base)
 	return base
 }

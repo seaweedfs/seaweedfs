@@ -163,6 +163,10 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if entry.IsDirectory {
 		return "", errors.New("is a directory")
 	}
+	// before the stored MD5, so an encrypted object reports no hash at all
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return "", errEncryptedContent
+	}
 	// the filer keeps the MD5 of files uploaded in one piece, and writers
 	// clear it when they change the content; it is the same MD5 the S3 and
 	// WebDAV ETags report

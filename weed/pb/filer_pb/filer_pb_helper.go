@@ -24,6 +24,52 @@ func (entry *Entry) IsInRemoteOnly() bool {
 	return len(entry.GetChunks()) == 0 && entry.RemoteEntry != nil && entry.RemoteEntry.RemoteSize > 0
 }
 
+// SSEType reports which S3 server-side encryption the stored bytes use,
+// from the object metadata or any chunk, or SSEType_NONE for plain data.
+// Only the S3 gateway holds the keys, so other readers must not serve the
+// bytes of an encrypted entry. An algorithm header without its key is a
+// leftover and means plain data. Any type other than SSE-S3 wins, since
+// only SSE-S3 has a reader outside S3 (a mount's -sseS3Read).
+func (entry *Entry) SSEType() SSEType {
+	metadata := entry.GetExtended()
+	algorithm := string(metadata[s3_constants.AmzServerSideEncryption])
+	_, sseC := metadata[s3_constants.SeaweedFSSSEIV]
+	_, sseKMS := metadata[s3_constants.SeaweedFSSSEKMSKey]
+	_, sseS3 := metadata[s3_constants.SeaweedFSSSES3Key]
+	sse := SSEType_NONE
+	switch {
+	case sseC && metadata[s3_constants.AmzServerSideEncryptionCustomerAlgorithm] != nil:
+		sse = SSEType_SSE_C
+	case sseKMS && algorithm == s3_constants.SSEAlgorithmKMS:
+		sse = SSEType_SSE_KMS
+	case sseS3 && algorithm == s3_constants.SSEAlgorithmAES256:
+		sse = SSEType_SSE_S3
+	}
+	for _, chunk := range entry.GetChunks() {
+		if t := chunk.GetSseType(); t != SSEType_NONE && (sse == SSEType_NONE || sse == SSEType_SSE_S3) {
+			sse = t
+		}
+	}
+	return sse
+}
+
+// ClearSSE drops the S3 encryption markers. Call it when the encrypted
+// payload is gone, such as a truncate to zero, so the plain data written
+// afterwards is not taken for ciphertext.
+func (entry *Entry) ClearSSE() {
+	for _, key := range []string{
+		s3_constants.SeaweedFSSSEIV,
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
+		s3_constants.SeaweedFSSSEKMSKey,
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
+		s3_constants.SeaweedFSSSES3Key,
+		s3_constants.AmzServerSideEncryption,
+	} {
+		delete(entry.Extended, key)
+	}
+}
+
 func (entry *Entry) IsDirectoryKeyObject() bool {
 	// Also true for a file promoted to a directory by a child write, which keeps its
 	// chunks/content, or its remote entry when the file was tiered to remote storage.

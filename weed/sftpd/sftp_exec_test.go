@@ -383,18 +383,6 @@ func TestSetstatShrinkCutsContent(t *testing.T) {
 		t.Errorf("directory mtime %d, want 5 kept", got.Mtime)
 	}
 
-	// a file cut to nothing no longer holds an encrypted S3 payload
-	sse, sseFake := newLockTestServer(t, map[string]*filer_pb.Entry{
-		"/buckets/b":   {Name: "b", IsDirectory: true},
-		"/buckets/b/f": {Name: "f", Chunks: []*filer_pb.FileChunk{chunk(1, 0, 4)}, Attributes: &filer_pb.FuseAttributes{FileSize: 4}, Extended: map[string][]byte{s3_constants.AmzServerSideEncryption: []byte("AES256"), s3_constants.SeaweedFSSSES3Key: []byte("k"), "keep": []byte("v")}},
-	})
-	if err := sse.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 0}); err != nil {
-		t.Fatal(err)
-	}
-	if got := sseFake.lastUpdate.Entry.Extended; len(got) != 1 || string(got["keep"]) != "v" {
-		t.Errorf("extended after cutting to 0 = %q, want only the unrelated key", got)
-	}
-
 	// times the client sends with the size win
 	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
 		"/buckets/b":   {Name: "b", IsDirectory: true},

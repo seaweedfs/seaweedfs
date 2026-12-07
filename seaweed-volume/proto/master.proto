@@ -149,6 +149,11 @@ message HeartbeatResponse {
   // The leader's cluster identity; a different value reported back later
   // means the master's state was rebuilt.
   string topology_id = 11;
+  // While it leads, the master sends a response on the stream at least this
+  // often (milliseconds), however long it takes over a heartbeat, so a server
+  // that hears nothing for a few of these can take the master as gone and
+  // look for the leader. Older masters leave it zero.
+  uint32 pulse_period_ms = 12;
 }
 
 message VolumeInformationMessage {

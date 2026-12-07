@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -118,21 +117,4 @@ func expandManifestAt(manifest *filer_pb.FileChunk, size int64, resolve func(*fi
 // CutGoesThrough reports whether chunk is a manifest a cut at size divides.
 func CutGoesThrough(chunk *filer_pb.FileChunk, size int64) bool {
 	return chunk.IsChunkManifest && chunk.Offset < size && chunkEnd(chunk) > size
-}
-
-// ClearS3Encryption drops an S3 object's server-side encryption headers. A
-// file cut to zero bytes no longer holds the encrypted payload they describe,
-// and bytes written to it later are plaintext.
-func ClearS3Encryption(entry *filer_pb.Entry) {
-	for _, key := range []string{
-		s3_constants.SeaweedFSSSEIV,
-		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
-		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
-		s3_constants.SeaweedFSSSEKMSKey,
-		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
-		s3_constants.SeaweedFSSSES3Key,
-		s3_constants.AmzServerSideEncryption,
-	} {
-		delete(entry.Extended, key)
-	}
 }
