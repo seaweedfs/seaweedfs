@@ -386,3 +386,41 @@ func TestTruncatedRemoteFileReadsZeros(t *testing.T) {
 		}
 	}
 }
+
+// A write open without truncate of a cached remote-backed file cut by a
+// truncate starts from what the truncate left, not from the remote object.
+func TestTruncatedRemoteFileTakesWrites(t *testing.T) {
+	for _, size := range []int64{0, 3} {
+		rw := newRWTest(t, PermAll)
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/rw.txt"].RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 6}
+		rw.fake.mu.Unlock()
+		for _, cut := range []int64{0, size} {
+			if err := rw.client.Truncate("/b/rw.txt", cut); err != nil {
+				t.Fatalf("truncate to %d: %v", cut, err)
+			}
+			rw.fake.mu.Lock()
+			rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
+			rw.fake.mu.Unlock()
+		}
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_RDWR)
+		if err != nil {
+			t.Fatalf("open at %d bytes: %v", size, err)
+		}
+		if _, err := f.WriteAt([]byte("z"), size); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		r, err := rw.client.Open("/b/rw.txt")
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		got, err := io.ReadAll(r)
+		_ = r.Close()
+		if want := strings.Repeat("\x00", int(size)) + "z"; err != nil || string(got) != want {
+			t.Fatalf("read %q (err=%v), want %q", got, err, want)
+		}
+	}
+}
