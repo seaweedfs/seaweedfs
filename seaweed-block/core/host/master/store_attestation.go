@@ -205,7 +205,10 @@ func (s *storeAttestations) finalize() (already bool, err error) {
 	}
 	s.enveloped = true
 	if err := s.persist(s.vols); err != nil {
-		s.enveloped = false
+		var uncertain *attestationWriteUncertain
+		if !errors.As(err, &uncertain) {
+			s.enveloped = false
+		}
 		return false, err
 	}
 	return false, nil
@@ -537,8 +540,16 @@ func (s *storeAttestations) persist(vols map[string]attestedStores) error {
 		_ = os.Remove(temp)
 		return fmt.Errorf("store attestations: %w", werr)
 	}
-	return syncAttestationDir(filepath.Dir(s.path))
+	if err := syncAttestationDir(filepath.Dir(s.path)); err != nil {
+		return &attestationWriteUncertain{err}
+	}
+	return nil
 }
+
+// attestationWriteUncertain means the rename landed but its durability is unknown.
+type attestationWriteUncertain struct{ error }
+
+func (e *attestationWriteUncertain) Unwrap() error { return e.error }
 
 // ingestStoreAttestation records a heartbeat's attestation when the
 // reporting server holds the volume's published primary line at the

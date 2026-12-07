@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
@@ -191,6 +192,11 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 		}
 		o.filerErr = err
 	}
+	o.masterErr, o.lifecycleErr, o.filerErr = inspectionError(o.masterErr), inspectionError(o.lifecycleErr), inspectionError(o.filerErr)
+	for i := range o.volumes {
+		v := &o.volumes[i]
+		v.leaseErr, v.holderErr, v.durableErr = inspectionError(v.leaseErr), inspectionError(v.holderErr), inspectionError(v.durableErr)
+	}
 	rows := make([]inspectionResult, 0, len(inspectionChecks))
 	code := 0
 	for _, c := range inspectionChecks {
@@ -297,7 +303,7 @@ func (s inspectionShell) readHolderAt(ctx context.Context, addr, path, volume st
 		return err
 	}
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("status redirects are refused") }}
-	resp, err := client.Do(req)
+	resp, err := answer.DoHTTP(client, req, answer.Unsent)
 	if err != nil {
 		return err
 	}

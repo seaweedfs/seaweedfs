@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
@@ -95,15 +96,7 @@ func (m *masterAuthority) NoLiveLease(ctx context.Context) error {
 // Anything else (unavailable, deadline, a lost response) leaves
 // the outcome unknown and a rerun decides.
 func authorityErr(err error) error {
-	// A serving holder can renew its horizon indefinitely. A clean stop is
-	// distinguished by the master's typed detail, never by a dated message.
-	result := finalLeaseBarrierErr(err)
-	var refusal *chunkstore.CatalogError
-	if errors.As(result, &refusal) && refusal.Code == "not_admitted" && refusal.Retryable && !deleteLeaseBarrierDetail(err) {
-		refusal.Retryable = false
-		refusal.Message = "stop the volume first"
-	}
-	return result
+	return leaseRefusal(err, false)
 }
 
 func deleteLeaseBarrierDetail(err error) bool {
@@ -118,6 +111,12 @@ func deleteLeaseBarrierDetail(err error) bool {
 // finalLeaseBarrierErr projects the dated deletion barrier. Reserve callers
 // additionally require the clean-stop detail before allowing timed retry.
 func finalLeaseBarrierErr(err error) error {
+	return leaseRefusal(err, true)
+}
+
+// Translate the master's dated refusal and the admission step into facts.
+// Retry policy and cure text belong to the shared registry.
+func leaseRefusal(err error, committed bool) error {
 	switch status.Code(err) {
 	case codes.OK:
 		return nil
@@ -127,7 +126,15 @@ func finalLeaseBarrierErr(err error) error {
 		if _, rest, ok := strings.Cut(status.Convert(err).Message(), "workspace delete: live until "); ok {
 			if stamp, reason, ok := strings.Cut(rest, ": "); ok && reason != "" {
 				if until, parseErr := time.Parse(time.RFC3339Nano, stamp); parseErr == nil {
-					return &chunkstore.CatalogError{Code: "not_admitted", Message: "retry the same --request-id after " + until.UTC().Format(time.RFC3339Nano), Retryable: true, Err: fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)}
+					kind := answer.LeaseBarrier(until.UTC().Format(time.RFC3339Nano))
+					if !committed && !deleteLeaseBarrierDetail(err) {
+						kind = answer.Guard("delete_live_holder")
+					}
+					policy, check := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, kind))
+					if check != nil {
+						return fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, check)
+					}
+					return &chunkstore.CatalogError{Code: policy.Code, Message: policy.Cure, Retryable: policy.Retryable, Err: fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)}
 				}
 			}
 		}
@@ -227,7 +234,10 @@ func deleteVolumeWithProgress(ctx context.Context, cat *chunkstore.BCatalog, ref
 			}
 			return all, nil
 		}
-		transient := errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded || status.Code(err) == codes.Unavailable
+		policy, _ := chunkAnswer(err)
+		// This is reconciliation of the same full volume ID under the same
+		// deletion reservation, never admission of a second operation.
+		transient := policy.Retryable && (chunkTransportFailure(err) || errors.Is(err, context.DeadlineExceeded))
 		if !transient {
 			return nil, err
 		}

@@ -78,8 +78,9 @@ func (p *DurableProvider) endChunkStartup(h *volHandle, gen uint64, cause error)
 	}
 }
 
-// ChunkStaleLocalRootCure is the operator's cure of a stale local root.
-const ChunkStaleLocalRootCure = "remove or quarantine the local root to attach fresh from HEAD"
+// ChunkStaleLocalRootCure is the operator's cure of a stale local root. Like
+// layout.StaleLocalRootCure it never advises clearing the root.
+const ChunkStaleLocalRootCure = "the local root may hold acknowledged writes the published image lacks: do not delete it; with its process stopped, move it aside under a new name, report it, and start again to attach fresh from HEAD"
 
 // ChunkStartupCure is the operator's cure of this exact recovery's startup
 // end ("" when none), for the process's final exit line.

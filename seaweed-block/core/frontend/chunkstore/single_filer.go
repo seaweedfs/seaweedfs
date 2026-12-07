@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
@@ -293,13 +294,20 @@ func grpcAddress(a string) (string, error) {
 // Inspect one owned context's completion before its immutable winning cause.
 // Do not mix the parent's pre-expiry cause with the child's later Err.
 func singleFilerContextError(ctx context.Context, err error) error {
+	if answer.DefiniteAnswer(err) {
+		return err
+	}
 	done := ctx.Err()
 	if done == nil {
 		return err
 	}
 	cause := context.Cause(ctx)
 	if errors.Is(cause, ErrSingleFilerWindowExpired) {
-		return fmt.Errorf("%w: %w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), cause, err)
+		return answer.Rekind(fmt.Errorf("%w: %w: %w", status.Error(codes.Unavailable, "filer transport unavailable"), cause, err), answer.Connection)
 	}
-	return fmt.Errorf("%w: %w: %v", done, cause, err)
+	kind := answer.Canceled
+	if done == context.DeadlineExceeded {
+		kind = answer.CallerDeadline
+	}
+	return answer.Rekind(fmt.Errorf("%w: %w: %w", done, cause, err), kind)
 }

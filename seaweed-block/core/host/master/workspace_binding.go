@@ -281,18 +281,40 @@ func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
-	// The format gate at the grant: an authority line is published
-	// only to a server whose own report reads the cluster's level; no report
-	// means no grant (the ask waits for it), and an ask decided on
-	// observations taken before its server reported a lower level is not
-	// published.
-	// A line with no recorded owner (a static topology's) goes to the process
-	// the facts show at the ask's endpoints; its server is the one judged.
-	grantServer := server
-	if grantServer == "" && h.obs != nil {
-		grantServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
+	// Publication places an authority line; only a renewal reply authorizes
+	// serving. During finalize and at level 1, place only refuses known-old
+	// targets. Resolve the target at the ask's endpoints, not another source.
+	placeServer := ""
+	if h.obs != nil {
+		placeServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
 	}
-	if why := h.grantTooOld(grantServer, ask.VolumeID); why != "" {
+	if placeServer == "" {
+		placeServer = server
+	}
+	why := h.placementTooOld(placeServer)
+	// A same-owner endpoint refresh, or a reassign (heal, failover) to the
+	// replica's committed holder, gives no new placement to this server.
+	// Judge this volume's process rather than an unrelated sibling process.
+	// Publisher still checks ExpectCurrent atomically before changing the line.
+	line, ok := h.Publisher().VolumeAuthorityLine(ask.VolumeID)
+	held := ok && line.Assigned && h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, line.Epoch) == placeServer
+	if ask.Intent == authority.IntentRefreshEndpoint && ask.ExpectCurrent != nil {
+		expected := ask.ExpectCurrent
+		held = held && line.ReplicaID == ask.ReplicaID &&
+			line.Epoch == expected.Epoch && line.ReplicaID == expected.ReplicaID &&
+			line.DataAddr == ask.DataAddr && line.CtrlAddr == ask.CtrlAddr &&
+			line.DataAddr == expected.DataAddr && line.CtrlAddr == expected.CtrlAddr
+	} else if ask.Intent != authority.IntentReassign {
+		held = false
+	}
+	if held {
+		reads, reported := h.reads.entry(placeServer, ask.VolumeID, h.servedBy(placeServer))
+		why = ""
+		if reported && reads < h.admissionFormatLevel() {
+			why = fmt.Sprintf("node %q's process for volume %q reads format level %d (binary_too_old)", placeServer, ask.VolumeID, reads)
+		}
+	}
+	if why != "" {
 		return fmt.Errorf("workspace publication: %s", why)
 	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}

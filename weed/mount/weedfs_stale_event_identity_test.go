@@ -243,14 +243,59 @@ func TestDeleteOfTheFileHeldStillMarksIt(t *testing.T) {
 	}
 }
 
-// A file this mount knows by another number than its creator stored, as when
-// the table kept the number of a name it still mapped, is still moved by a
-// rename of it: the table knows no file by the event's number.
-func TestRenameOfAFileTheTableKnowsByAnotherNumberStillMoves(t *testing.T) {
+// After a takeover the new mount process replays the events its predecessor had
+// not acknowledged, this mount's own renames of earlier rounds among them. By
+// then the kernel has forgotten such a round's file, displaced from the status
+// name by the next rename, and the table no longer knows its number. Its
+// delayed rename still leaves the next tmp file at its name, held by no handle
+// between its close and its own rename.
+func TestDelayedRenameOfAForgottenEarlierFileLeavesTheNextOne(t *testing.T) {
+	wfs, _ := staleRenameRound(t, false)
+	wfs.inodeToPath.Forget(staleEarlierInode, 1, nil, nil)
+	if wfs.inodeToPath.HasInode(staleEarlierInode) {
+		t.Fatal("setup: the earlier file is still in the table")
+	}
+	applySubscribed(t, wfs, staleRenameEvent(staleEarlierInode, staleEarlierCrt))
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("round k+1's tmp file now answers to %q, want the tmp name it was created at", got)
+	}
+	if got, found := wfs.inodeToPath.GetInode("/dir/0100.json"); found && got == staleLaterInode {
+		t.Fatal("the status name resolves to round k+1's tmp file")
+	}
+}
+
+// With -nfsExport the table keeps the path of a file the kernel forgot, so the
+// next tmp file can still be at its name, forgotten between its close and its
+// own rename, when the delayed rename of the earlier file arrives.
+func TestDelayedRenameOfAnEarlierFileLeavesTheNextForgottenOne(t *testing.T) {
+	wfs, _ := staleRenameRound(t, false)
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(staleLaterInode, 1, nil, nil)
+	applySubscribed(t, wfs, staleRenameEvent(staleEarlierInode, staleEarlierCrt))
+	if got, _ := wfs.inodeToPath.GetForgottenPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("round k+1's forgotten tmp file is retained at %q, want the tmp name", got)
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleEarlierInode); got != "/dir/0100.json" {
+		t.Fatalf("round k's file answers to %q, want the status name", got)
+	}
+	own := staleRenameEvent(staleLaterInode, staleLaterCrt)
+	own.TsNs++
+	applySubscribed(t, wfs, own)
+	if got, _ := wfs.inodeToPath.GetForgottenPath(staleLaterInode); got != "/dir/0100.json" {
+		t.Fatalf("round k+1's own rename left its forgotten file retained at %q, want the status name", got)
+	}
+}
+
+// A peer's rename names a file by the number its creator stored, which says
+// nothing about the numbers here, so it moves whatever the table has at the
+// source: here a file the table knows by another number.
+func TestPeerRenameOfAFileTheTableKnowsByAnotherNumberMoves(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
 	const kept = uint64(4242)
 	wfs.inodeToPath.Lookup("/dir/0100.json.tmp-7", staleLaterCrt, false, false, kept, true)
-	applySubscribed(t, wfs, staleRenameEvent(staleLaterInode, staleLaterCrt))
+	event := staleRenameEvent(staleLaterInode, staleLaterCrt)
+	event.EventNotification.Signatures = []int32{5}
+	applySubscribed(t, wfs, event)
 	if got, _ := wfs.inodeToPath.GetPath(kept); got != "/dir/0100.json" {
 		t.Fatalf("renamed file answers to %q, want /dir/0100.json", got)
 	}
