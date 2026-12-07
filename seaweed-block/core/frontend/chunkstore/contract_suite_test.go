@@ -1199,14 +1199,14 @@ func cellChildUnderFilePromotesIt(t *testing.T, tg contractTarget, dir string) {
 // outcome the product gives (remote_full or not), never asserting which.
 // The refusal is probed on the assign alone (AssignVolume, no upload): an
 // assign can still name a volume grown before the stop while its upload
-// fails because a replica is gone, so an upload failure never counts. The
-// assign is not placed when the store refuses it, or when it waits out the
-// caller's deadline: the released masters (4.52, 4.56, measured) retry
-// volume growth until the caller gives up rather than refusing. The cell
-// counts both and records which; any other call with no answer, or a
-// granted assign, breaks the run. The assign with every rack up, before the
-// stop, shows the store assigns at all, so a deadline after the stop is the
-// placement's.
+// fails because a replica is gone, so an upload failure never counts. Only
+// an answered refusal shows the placement refused: the cell passes on three
+// in a row. A deadline is no answer: the released masters (4.52, 4.56,
+// measured) retry volume growth until the caller gives up, and a filer or
+// master that stopped answering looks the same to the caller, so three
+// deadlines in a row end the cell UNKNOWN (skipped, the counts recorded),
+// never PASS. Any other call with no answer, or a granted assign, breaks
+// the run of refusals; a granted assign after the stop is recorded.
 // A store with degraded growth (#13178) places it with exactly two copies,
 // one in rackA and one in rackB (degradedPlacements tries two copies in two
 // racks, 010, first). The expectation flips when a pinned release contains
@@ -1237,39 +1237,45 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 			needMode(t, tg, "assign probe")
 		}
 		// Volumes grown before the stop leave the writable list once the
-		// master drops rackC's server: wait for three assigns in a row not
-		// placed (refused, or the caller's deadline). Any other call with no
-		// answer breaks the run and is kept as a sample.
-		var last error
+		// master drops rackC's server: wait for three answered refusals in a
+		// row. Deadlines and other calls with no answer break the run and
+		// are counted; three deadlines in a row end the cell UNKNOWN.
+		var last, lastDeadline error
 		var unanswered []string
-		refusals, deadlines := 0, 0
-		for notPlaced := 0; notPlaced < 3; {
+		deadlines, deadlineRun, granted := 0, 0, 0
+		for refused := 0; refused < 3; {
+			if deadlineRun == 3 {
+				t.Skipf("%s: E9 UNKNOWN: three assigns in a row waited out the caller's deadline (%d deadlines, %d granted, other calls with no answer %q; last %q): a released master retrying the placement's growth and a filer that stopped answering look the same, so the placement is not shown refused",
+					tg.name, deadlines, granted, unanswered, lastDeadline.Error())
+			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: an assign whose placement the topology cannot hold was not left unplaced three times in a row (refused or the caller's deadline; last %v; other calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, unanswered)
+				t.Fatalf("%s: an assign whose placement the topology cannot hold was not refused three times in a row (last refusal %v; %d deadlines, %d granted; other calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, deadlines, granted, unanswered)
 			}
 			r, err := tp.assign(t)
 			switch {
 			case err != nil && ctIsDeadline(err):
-				notPlaced++
 				deadlines++
-				last = err
+				deadlineRun++
+				lastDeadline = err
+				refused = 0
 			case err != nil:
 				if len(unanswered) < 8 {
 					unanswered = append(unanswered, err.Error())
 				}
-				notPlaced = 0
+				refused, deadlineRun = 0, 0
 				time.Sleep(500 * time.Millisecond)
 			case r == nil:
-				notPlaced = 0
+				granted++
+				refused, deadlineRun = 0, 0
 				time.Sleep(500 * time.Millisecond)
 			default:
-				notPlaced++
-				refusals++
+				refused++
+				deadlineRun = 0
 				last = r
 			}
 		}
-		t.Logf("E9 (no degraded growth): the unplaceable assign is not placed: %d refused, %d the caller's deadline; remote_full=%v deadline=%v last full text: %q",
-			refusals, deadlines, errors.Is(last, storage.ErrChunkRemoteFull), ctIsDeadline(last), last.Error())
+		t.Logf("E9 (no degraded growth): the unplaceable assign is refused (%d deadlines and %d granted before the run of refusals); remote_full=%v full text: %q",
+			deadlines, granted, errors.Is(last, storage.ErrChunkRemoteFull), last.Error())
 		return
 	}
 	var last error
