@@ -221,13 +221,14 @@ func (p *deadlineProxy) take() bool {
 
 // mutate forwards one mutation; held, it is applied under a context the
 // caller cannot cancel and answered only after the caller's context ends.
+// It takes its turn before it consumes an arm, so the call that consumes it
+// is the one being applied, and no call issued later can overtake it.
 func mutate[R any](p *deadlineProxy, ctx context.Context, call func(context.Context) (R, error)) (R, error) {
+	p.order.Lock()
 	if !p.take() {
-		p.order.Lock()
 		defer p.order.Unlock()
 		return call(ctx)
 	}
-	p.order.Lock()
 	applyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	r, err := call(applyCtx)
 	done := time.Now()
