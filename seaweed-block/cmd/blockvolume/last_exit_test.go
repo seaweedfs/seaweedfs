@@ -1,0 +1,247 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+)
+
+// The process boundary is the judge: the parent neither drains a blocked
+// stderr pipe nor substitutes its timeout for the child's selected exit.
+func TestHolderLastExitChild(t *testing.T) {
+	mode := os.Getenv("HOLDER_LAST_EXIT_CHILD")
+	if mode == "" {
+		return
+	}
+	root := os.Getenv("HOLDER_LAST_EXIT_ROOT")
+	if mode == "arguments" {
+		os.Args = []string{"blockvolume", "--durable-root", root, "--log-level", "invalid"}
+		main()
+		return
+	}
+	if mode == "startup" {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		master := grpc.NewServer()
+		control.RegisterLifecycleServiceServer(master, &storeRecordMaster{mode: "creating"})
+		go master.Serve(listener)
+		f, err := parseFlags([]string{"--master", listener.Addr().String(), "--server-id", "server-a",
+			"--volume-id", "volume-a", "--replica-id", "replica-a", "--data-addr", "127.0.0.1:0",
+			"--ctrl-addr", "127.0.0.1:0", "--durable-root", root, "--durable-impl", "walstore",
+			"--volume-lock-dir-test-only", filepath.Join(root, "locks"), "--status-addr", "127.0.0.1:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := os.Stderr
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = writer
+		go func() {
+			scanner := bufio.NewScanner(reader)
+			for scanner.Scan() {
+				line := scanner.Text()
+				fmt.Fprintln(original, line)
+				if strings.Contains(line, "durable recovered:") {
+					process, _ := os.FindProcess(os.Getpid())
+					_ = process.Signal(os.Interrupt)
+				}
+			}
+		}()
+		os.Exit(run(f))
+	}
+	code, _ := strconv.Atoi(os.Getenv("HOLDER_LAST_EXIT_CODE"))
+	reason := os.Getenv("HOLDER_LAST_EXIT_REASON")
+	detail := "the deciding condition"
+	if mode == "blocked stderr" {
+		detail = strings.Repeat("detail ", 65536)
+	}
+	f := flags{durableRoot: root, volumeID: "volume-a", serverID: "server-a", replicaID: "replica-a", workspaceLease: true}
+	status := superviseProcessFor(context.Background(), f, func(e *processExit) int {
+		if mode == "write error" || mode == "blocked write" {
+			e.observe = func(out workspaceExit) <-chan struct{} {
+				return beginExitDiagnosticsUsing(f, out, os.Stderr, func(string, []byte, time.Time) error {
+					if mode == "blocked write" {
+						select {}
+					}
+					errno, _ := strconv.Atoi(os.Getenv("HOLDER_LAST_EXIT_ERRNO"))
+					return syscall.Errno(errno)
+				})
+			}
+		}
+		return e.result(workspaceExit{code: code, reason: reason, detail: detail, facts: holderExitFacts{Generation: 19}})
+	})
+	os.Exit(status)
+}
+
+func holderLastExitChild(t *testing.T, mode, root string, code int, reason string, stderr io.Writer) ([]byte, time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHolderLastExitChild$")
+	cmd.Env = append(os.Environ(), "HOLDER_LAST_EXIT_CHILD="+mode, "HOLDER_LAST_EXIT_ROOT="+root,
+		"HOLDER_LAST_EXIT_CODE="+strconv.Itoa(code), "HOLDER_LAST_EXIT_REASON="+reason)
+	var stdout, captured bytes.Buffer
+	cmd.Stdout = &stdout
+	if stderr == nil {
+		cmd.Stderr = &captured
+	} else {
+		cmd.Stderr = stderr
+	}
+	start := time.Now()
+	err := cmd.Run()
+	elapsed := time.Since(start)
+	got := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("child did not exit itself: %v %s", err, captured.Bytes())
+		}
+		got = exit.ExitCode()
+	}
+	if ctx.Err() != nil || got != code {
+		t.Fatalf("child exit=%d want=%d elapsed=%s parent=%v: %s", got, code, elapsed, ctx.Err(), captured.Bytes())
+	}
+	return captured.Bytes(), elapsed
+}
+
+func TestHolderLastExitRecordAndFinalLineAgree(t *testing.T) {
+	for _, tc := range []struct {
+		code   int
+		reason string
+	}{{0, "signal"}, {0, "revoked"}, {1, "storage_open_failed"}, {74, "durability_unknown"},
+		{75, "lease_expired"}, {78, "superseded"}, {79, "revoked"}, {2, "invalid_arguments"}} {
+		t.Run(fmt.Sprintf("%d-%s", tc.code, tc.reason), func(t *testing.T) {
+			root := t.TempDir()
+			mode := "decision"
+			if tc.code == 2 {
+				mode = "arguments"
+			}
+			line, _ := holderLastExitChild(t, mode, root, tc.code, tc.reason, nil)
+			raw, err := os.ReadFile(filepath.Join(root, "last-exit.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record holderExitRecord
+			if err := json.Unmarshal(raw, &record); err != nil {
+				t.Fatal(err)
+			}
+			reason := tc.reason
+			if tc.code == 0 && reason == "revoked" {
+				reason = "released"
+			}
+			if record.Code != tc.code || record.Reason != reason || record.Detail == "" || record.Facts.PID <= 0 || record.DecidedAt.IsZero() {
+				t.Fatalf("lost decision fields: %+v", record)
+			}
+			if got, ok := holderExitReasons[record.Reason]; !ok || got != record.Code {
+				t.Fatalf("record not in registry: %+v", record)
+			}
+			at := bytes.Index(line, []byte("record="))
+			if at < 0 || !bytes.Equal(bytes.TrimSpace(line[at+len("record="):]), bytes.TrimSpace(raw)) {
+				t.Fatalf("final line differs from record: %s / %s", line, raw)
+			}
+			if tc.code != 2 && (record.Facts.VolumeID != "volume-a" || record.Facts.Generation != 19 || record.Facts.ServerID != "server-a") {
+				t.Fatalf("deciding facts missing: %+v", record.Facts)
+			}
+		})
+	}
+}
+
+func TestHolderLastExitUnwritableStatePreservesStatus(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(root, []byte("existing file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	line, elapsed := holderLastExitChild(t, "decision", root, 75, "lease_expired", nil)
+	if elapsed > exitDiagnosticBudget+2*time.Second {
+		t.Fatalf("failed record delayed exit: %s", elapsed)
+	}
+	if !bytes.Contains(line, []byte("last-exit record unavailable:")) {
+		t.Fatalf("missing failed-record diagnostic: %s", line)
+	}
+	if _, err := os.Stat(filepath.Join(root, "last-exit.json")); err == nil {
+		t.Fatal("a refused write created a record")
+	}
+}
+
+func TestHolderLastExitBlockedStderrPreservesStatus(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close() // deliberately never read from it
+	defer writer.Close()
+	root := t.TempDir()
+	_, elapsed := holderLastExitChild(t, "blocked stderr", root, 79, "revoked", writer)
+	if elapsed < exitDiagnosticBudget/2 || elapsed > exitDiagnosticBudget+2*time.Second {
+		t.Fatalf("blocked final line did not use the fixed budget: %s", elapsed)
+	}
+	if _, err := os.Stat(filepath.Join(root, "last-exit.json")); err != nil {
+		t.Fatalf("blocked logging prevented independent file output: %v", err)
+	}
+}
+
+func TestHolderLastExitStorageErrorsAndStalledWritePreserveStatus(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ENOSPC, syscall.EROFS, syscall.EIO} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			t.Setenv("HOLDER_LAST_EXIT_ERRNO", strconv.Itoa(int(errno)))
+			root := t.TempDir()
+			line, elapsed := holderLastExitChild(t, "write error", root, 74, "durability_unknown", nil)
+			if elapsed > exitDiagnosticBudget+2*time.Second || bytes.Count(line, []byte("last-exit record unavailable:")) != 1 {
+				t.Fatalf("unbounded or missing diagnostic: %s %s", elapsed, line)
+			}
+			if _, err := os.Stat(filepath.Join(root, "last-exit.json")); !os.IsNotExist(err) {
+				t.Fatalf("write failure left a record: %v", err)
+			}
+		})
+	}
+	root := t.TempDir()
+	_, elapsed := holderLastExitChild(t, "blocked write", root, 78, "superseded", nil)
+	if elapsed < exitDiagnosticBudget/2 || elapsed > exitDiagnosticBudget+2*time.Second {
+		t.Fatalf("stalled file write delayed exit: %s", elapsed)
+	}
+}
+
+func TestHolderLastExitStaleOrGarbageDoesNotDecideStartup(t *testing.T) {
+	// The same durable startup and signal shutdown must complete whether the state directory
+	// has no diagnostic, a previous permanent exit, or unreadable JSON.
+	for _, previous := range []string{"", `{"code":79,"reason":"revoked"}`, "not JSON"} {
+		root := t.TempDir()
+		if previous != "" {
+			if err := os.WriteFile(filepath.Join(root, "last-exit.json"), []byte(previous), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		line, _ := holderLastExitChild(t, "startup", root, 0, "signal", nil)
+		if !bytes.Contains(line, []byte("durable recovered:")) {
+			t.Fatalf("startup did not reach durable recovery: %s", line)
+		}
+		raw, err := os.ReadFile(filepath.Join(root, "last-exit.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got holderExitRecord
+		if err := json.Unmarshal(raw, &got); err != nil || got.Code != 0 || got.Reason != "signal" {
+			t.Fatalf("old record affected start: %s / %v", raw, err)
+		}
+	}
+}

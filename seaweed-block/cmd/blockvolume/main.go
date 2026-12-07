@@ -4,11 +4,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -188,10 +190,19 @@ func printVisibleUsage(fs *flag.FlagSet) {
 }
 
 func parseFlags(args []string) (flags, error) {
-	return parseFlagsWithCgroup(args, os.ReadFile)
+	var diagnostic bytes.Buffer
+	f, err := parseFlagsWithOutput(args, os.ReadFile, &diagnostic)
+	if err != nil && diagnostic.Len() != 0 {
+		err = fmt.Errorf("%s%w", diagnostic.String(), err)
+	}
+	return f, err
 }
 
 func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) (flags, error) {
+	return parseFlagsWithOutput(args, readFile, io.Discard)
+}
+
+func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), output io.Writer) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
 	writePolicy := frontend.DefaultWALHoldConfig()
@@ -285,7 +296,7 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 			"sync-* modes fail foreground writes when required replica acknowledgement is unavailable.")
 	fs.BoolVar(&f.version, "version", false, "print build provenance and exit")
 	fs.StringVar(&f.volumeLockDirTestOnly, volumeLockDirTestOnlyFlag, "", "")
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(output)
 	fs.Usage = func() { printVisibleUsage(fs) }
 	if err := fs.Parse(args); err != nil {
 		return f, err
@@ -929,7 +940,12 @@ func runVolume(f flags, exits *processExit) int {
 			qcancel()
 			admission, refuse := decideStoreAdmission(rec, qerr, exists)
 			if refuse != nil {
-				fmt.Fprintln(os.Stderr, "blockvolume: durable storage open refused:", refuse.reason, refuse.detail)
+				refuse.facts.AdmissionRead = true
+				refuse.facts.LocalStore = exists
+				refuse.facts.RecordListed = rec.GetListed()
+				refuse.facts.CreationEnded = rec.GetCreationEnded()
+				refuse.facts.MasterError = fmt.Sprintf("%T", qerr)
+				exits.result(*refuse)
 				_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -963,7 +979,13 @@ func runVolume(f flags, exits *processExit) int {
 		switch outcome {
 		case durableStartupFatal:
 			code, reason := durableOpenFatalExit(sErr)
-			exits.result(workspaceExit{code: code, reason: reason, detail: sErr.Error()})
+			detail := sErr.Error()
+			if reason == "store_lost" {
+				detail = lostStoreDetail
+			} else if reason == "store_format_newer" {
+				detail = "the local store was written by a newer version: run a newer binary"
+			}
+			exits.result(workspaceExit{code: code, reason: reason, detail: detail})
 			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -971,13 +993,7 @@ func runVolume(f flags, exits *processExit) int {
 				shutCancel()
 			}
 			_ = h.Close()
-			if reason == "store_lost" {
-				return exits.result(workspaceExit{code: code, reason: reason, detail: lostStoreDetail})
-			}
-			if reason == "store_format_newer" {
-				return exits.result(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
-			}
-			return exits.result(workspaceExit{code: code, reason: reason, detail: sErr.Error()})
+			return exits.result(workspaceExit{code: code, reason: reason, detail: detail})
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
 			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence, exits)

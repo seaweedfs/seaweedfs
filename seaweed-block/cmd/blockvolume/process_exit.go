@@ -123,7 +123,8 @@ func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) i
 				reason = "process_failed"
 			}
 			e.choose(workspaceExit{code: code, reason: reason})
-			return code
+			out = <-e.decision
+			return out.code
 		}
 	case <-ctx.Done():
 		e.choose(workspaceExit{reason: "signal"})
@@ -177,12 +178,12 @@ func durableOpenFatalExit(err error) (int, string) {
 	if errors.Is(err, durable.ErrLostStore) {
 		return exitWorkspaceSuperseded, "store_lost"
 	}
-	return holderExitReasons["storage_open_failed"], "storage_open_failed"
+	return 1, "storage_open_failed"
 }
 
 func workspaceRetryOutcome(reason string, h *volume.Host, claimSuperseded bool) workspaceExit {
 	if claimSuperseded || h.IsCurrentReplicaSuperseded() {
-		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
+		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded", facts: holderExitFacts{Superseded: true}}
 	}
 	return workspaceExit{code: exitWorkspaceRetry, reason: reason}
 }
@@ -225,7 +226,7 @@ func watchChunkRuntimeFence(ctx context.Context, e *processExit, f flags, p chun
 	}
 	for {
 		if p.ChunkRuntimeFenced(f.volumeID) {
-			e.choose(workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced"})
+			e.choose(workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced", facts: holderExitFacts{HeadFenced: true}})
 			return
 		}
 		select {
@@ -253,6 +254,7 @@ func waitWorkspaceStop(e *processExit, f flags, h *volume.Host, requests <-chan 
 		if !h.WorkspaceLeaseRevoking() {
 			out = workspaceRetryOutcome("lease_expired", h, false)
 		}
+		out.facts.Epoch = request.id.Epoch
 		if out.code != 0 {
 			e.choose(out)
 		}

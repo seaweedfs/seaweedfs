@@ -44,6 +44,13 @@ type holderExitFacts struct {
 	WorkspaceLease bool   `json:"workspace_lease"`
 	Generation     uint64 `json:"generation,omitempty"`
 	Superseded     bool   `json:"superseded,omitempty"`
+	Epoch          uint64 `json:"epoch,omitempty"`
+	HeadFenced     bool   `json:"head_fenced,omitempty"`
+	AdmissionRead  bool   `json:"admission_read,omitempty"`
+	LocalStore     bool   `json:"local_store_present,omitempty"`
+	RecordListed   bool   `json:"master_record_listed,omitempty"`
+	CreationEnded  bool   `json:"creation_ended,omitempty"`
+	MasterError    string `json:"master_error_class,omitempty"`
 }
 
 type holderExitRecord struct {
@@ -89,6 +96,10 @@ func writeLastExit(path string, data []byte, deadline time.Time) error {
 // Both I/O workers are independent of the owner and of each other. Even an
 // uninterruptible filesystem call or a full stderr pipe cannot hold the exit.
 func beginExitDiagnostics(f flags, out workspaceExit, stderr io.Writer) <-chan struct{} {
+	return beginExitDiagnosticsUsing(f, out, stderr, writeLastExit)
+}
+
+func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, write func(string, []byte, time.Time) error) <-chan struct{} {
 	done := make(chan struct{})
 	decided := time.Now()
 	deadline := decided.Add(exitDiagnosticBudget)
@@ -109,25 +120,36 @@ func beginExitDiagnostics(f flags, out workspaceExit, stderr io.Writer) <-chan s
 		defer timer.Stop()
 		written := make(chan error, 1)
 		logged := make(chan struct{}, 1)
-		go func() { written <- writeLastExit(lastExitPath(f), data, deadline) }()
+		var diagnostic <-chan struct{}
+		diagnosed := false
+		go func() { written <- write(lastExitPath(f), data, deadline) }()
 		go func() {
 			// Keep the existing status/reason prefix for journal consumers;
 			// record= carries exactly the same JSON as last-exit.json.
 			fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q record=%s", out.code, reason, out.detail, data)
 			logged <- struct{}{}
 		}()
-		for written != nil || logged != nil {
+		for written != nil || logged != nil || diagnostic != nil {
 			select {
 			case err := <-written:
 				written = nil
 				if err != nil {
-					// This writer may block too, so it never joins the owner.
-					go fmt.Fprintf(stderr, "blockvolume: last-exit record unavailable: %v\n", err)
+					diagnosed = true
+					finished := make(chan struct{})
+					diagnostic = finished
+					go func() {
+						defer close(finished)
+						fmt.Fprintf(stderr, "blockvolume: last-exit record unavailable: %v\n", err)
+					}()
 				}
 			case <-logged:
 				logged = nil
+			case <-diagnostic:
+				diagnostic = nil
 			case <-timer.C:
-				go fmt.Fprintln(stderr, "blockvolume: exit diagnostic deadline; record or final line unavailable")
+				if !diagnosed {
+					go fmt.Fprintln(stderr, "blockvolume: exit diagnostic deadline; record or final line unavailable")
+				}
 				return
 			}
 		}

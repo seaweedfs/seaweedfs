@@ -32,6 +32,76 @@ func TestHolderExitCensus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Inventory every file, not just today's shutdown functions: adding a
+		// second direct Exit/Fatal must fail this census rather than bypass it.
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+				if owner, ok := selector.X.(*ast.Ident); ok {
+					if owner.Name == "log" && (selector.Sel.Name == "Fatal" || selector.Sel.Name == "Fatalf" || selector.Sel.Name == "Fatalln") {
+						t.Errorf("%s: fatal logger bypasses typed exit", fset.Position(call.Pos()))
+					}
+					if owner.Name == "os" && selector.Sel.Name == "Exit" {
+						if len(call.Args) != 1 {
+							t.Errorf("%s: unknown Exit shape", fset.Position(call.Pos()))
+							return true
+						}
+						valid := false
+						if value, ok := call.Args[0].(*ast.SelectorExpr); ok {
+							base, _ := value.X.(*ast.Ident)
+							valid = path == "last_exit.go" && base != nil && base.Name == "out" && value.Sel.Name == "code"
+						}
+						if run, ok := call.Args[0].(*ast.CallExpr); ok {
+							name, _ := run.Fun.(*ast.Ident)
+							valid = path == "main.go" && name != nil && name.Name == "run"
+						}
+						if !valid {
+							t.Errorf("%s: exit can bypass or replace the selected status", fset.Position(call.Pos()))
+						}
+					}
+				}
+				if selector.Sel.Name == "failure" && len(call.Args) == 2 {
+					literal, _ := call.Args[0].(*ast.BasicLit)
+					reason := ""
+					if literal != nil {
+						reason, _ = strconv.Unquote(literal.Value)
+					}
+					if code, ok := holderExitReasons[reason]; !ok || code != 1 {
+						t.Errorf("%s: fatal reason %q missing from class 1 registry", fset.Position(call.Pos()), reason)
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(file, func(node ast.Node) bool {
+			literal, ok := node.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			kind, ok := literal.Type.(*ast.Ident)
+			if !ok || kind.Name != "workspaceExit" {
+				return true
+			}
+			for _, field := range literal.Elts {
+				pair, ok := field.(*ast.KeyValueExpr)
+				if !ok {
+					t.Errorf("%s: positional exit hides its reason", fset.Position(field.Pos()))
+					continue
+				}
+				key, _ := pair.Key.(*ast.Ident)
+				value, _ := pair.Value.(*ast.BasicLit)
+				if key != nil && key.Name == "reason" && value != nil {
+					reason, _ := strconv.Unquote(value.Value)
+					if _, ok := holderExitReasons[reason]; !ok {
+						t.Errorf("%s: unregistered exit reason %q", fset.Position(value.Pos()), reason)
+					}
+				}
+			}
+			return true
+		})
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
 			if !ok || function.Body == nil {
@@ -52,7 +122,17 @@ func TestHolderExitCensus(t *testing.T) {
 					if number, ok := ret.Results[0].(*ast.BasicLit); ok && number.Kind == token.INT {
 						value, _ := strconv.Atoi(number.Value)
 						if value != 0 {
-							t.Errorf("%s: bare process status %d has no registry reason", fset.Position(ret.Pos()), value)
+							registered := false
+							if len(ret.Results) == 2 {
+								if reason, ok := ret.Results[1].(*ast.BasicLit); ok {
+									name, _ := strconv.Unquote(reason.Value)
+									code, ok := holderExitReasons[name]
+									registered = ok && code == value
+								}
+							}
+							if !registered {
+								t.Errorf("%s: bare process status %d has no registry reason", fset.Position(ret.Pos()), value)
+							}
 						}
 					}
 				}
