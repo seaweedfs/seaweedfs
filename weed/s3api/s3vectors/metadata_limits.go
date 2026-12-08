@@ -143,16 +143,22 @@ func metadataEntrySize(k string, v interface{}) (int, error) {
 	return len(encodedKey) + 1 + len(encodedValue) + 1, nil
 }
 
-// oversizedString reports the byte length of a string value, or of the first
-// list element, longer than filterableStringMaxBytes.
+// oversizedString reports the byte length of the first string in a value, at
+// any nesting depth, longer than filterableStringMaxBytes.
 func oversizedString(v interface{}) (int, bool) {
 	switch v := v.(type) {
 	case string:
 		return len(v), len(v) > filterableStringMaxBytes
 	case []interface{}:
 		for _, item := range v {
-			if s, ok := item.(string); ok && len(s) > filterableStringMaxBytes {
-				return len(s), true
+			if n, over := oversizedString(item); over {
+				return n, true
+			}
+		}
+	case map[string]interface{}:
+		for _, item := range v {
+			if n, over := oversizedString(item); over {
+				return n, true
 			}
 		}
 	}

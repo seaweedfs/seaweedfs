@@ -72,6 +72,10 @@ func TestToPutVectorMetadataLimits(t *testing.T) {
 			"tags": []interface{}{strings.Repeat("x", 1500), strings.Repeat("y", 1500)},
 		}), true},
 		{"nested filterable counted", vectorWithMetadata("a", map[string]interface{}{"tags": stringList(21, 2000)}), false},
+		{"nested object string under 2KB", vectorWithMetadata("a", map[string]interface{}{"doc": map[string]interface{}{"text": strings.Repeat("x", filterableStringMaxBytes)}}), true},
+		{"nested object string over 2KB", vectorWithMetadata("a", map[string]interface{}{"doc": map[string]interface{}{"text": strings.Repeat("x", filterableStringMaxBytes+1)}}), false},
+		{"nested list string over 2KB", vectorWithMetadata("a", map[string]interface{}{"tags": []interface{}{[]interface{}{strings.Repeat("x", filterableStringMaxBytes+1)}}}), false},
+		{"non-filterable nested string over 2KB", vectorWithMetadata("a", map[string]interface{}{"body": map[string]interface{}{"text": strings.Repeat("x", 30*1024)}}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := toPutVector(tc.v, 3, cfg); (err == nil) != tc.ok {
