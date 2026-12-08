@@ -1211,7 +1211,8 @@ impl VectorServer {
         let dataset = self.open_to_read(&table).await?;
         // Lease the resolved version so maintenance cannot reclaim its files
         // while this query runs against it.
-        let _lease = self.leases.try_pin(&dataset).await.map_err(internal)?;
+        // A live page lease keeps cleanup off its version, so check it before
+        // pinning that version.
         if !req.page_lease.is_empty() {
             maintenance::check_page_lease(&dataset, &req.page_lease, &req.request_digest)
                 .await
@@ -1221,6 +1222,7 @@ impl VectorServer {
                     PageLeaseError::Unavailable(_) => Status::unavailable(err.to_string()),
                 })?;
         }
+        let _lease = self.leases.try_pin(&dataset).await.map_err(internal)?;
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()
@@ -1273,7 +1275,11 @@ impl VectorServer {
         };
         // Ties go by key, so every page of a query re-run at one version sees
         // one order.
-        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.key.cmp(&b.key)));
+        hits.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.key.cmp(&b.key))
+        });
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.
         let mut metas: std::collections::HashMap<String, Option<Struct>> =
