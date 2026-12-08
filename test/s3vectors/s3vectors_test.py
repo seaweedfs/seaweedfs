@@ -237,6 +237,31 @@ def test_metadata_and_arn(vectors, index):
     assert vectors.list_vectors(**arn)["vectors"] == []
 
 
+def test_index_modes(vectors, index):
+    assert vectors.get_index(**index)["index"]["indexMode"] == "ENHANCED"
+    bucket = {"vectorBucketName": index["vectorBucketName"]}
+    assert vectors.get_vector_bucket(**bucket)["vectorBucket"]["defaultIndexMode"] == "ENHANCED"
+    vectors.update_index_mode(**index, indexMode="ENHANCED")
+    vectors.put_vector_bucket_default_index_mode(**bucket, defaultIndexMode="ENHANCED")
+    expect_error("ValidationException", vectors.update_index_mode, **index, indexMode="CLASSIC")
+    expect_error("ValidationException", vectors.put_vector_bucket_default_index_mode, **bucket, defaultIndexMode="CLASSIC")
+    expect_error("NotFoundException", vectors.update_index_mode, vectorBucketName=index["vectorBucketName"],
+                 indexName="missing", indexMode="ENHANCED")
+
+
+def test_enhanced_metadata_limits(vectors, index):
+    def put(metadata):
+        vectors.put_vectors(**index, vectors=[{"key": "k", "data": {"float32": [1, 0, 0, 0]}, "metadata": metadata}])
+
+    put({f"k{i:02d}": "x" * 2000 for i in range(20)})
+    put({"tags": ["x" * 2048, "y" * 2048]})
+    put({"private": "x" * 90 * 1024})
+    expect_error("ValidationException", put, metadata={"genre": "x" * 2049})
+    expect_error("ValidationException", put, metadata={"tags": ["a", "x" * 2049]})
+    expect_error("ValidationException", put, metadata={f"k{i:02d}": "x" * 2000 for i in range(21)})
+    expect_error("ValidationException", put, metadata={"private": "x" * 101 * 1024})
+
+
 def test_list_pagination_and_segments(vectors, index):
     rows = [{"key": f"key-{i:02}", "data": {"float32": [i, 1, 0, 0]}, "metadata": {"row": i}} for i in range(17)]
     vectors.put_vectors(**index, vectors=rows)
