@@ -325,6 +325,18 @@ pub async fn update(
     add: &[(String, String)],
     delete: &[String],
 ) -> Result<()> {
+    // Fields a sort's overwrite dropped take their slots back first, so a
+    // change cannot claim them.
+    crate::jobs::sort::recover_text_fields(dataset).await?;
+    apply(dataset, add, delete).await
+}
+
+/// [`update`] without first applying a sort's pending record.
+pub(crate) async fn apply(
+    dataset: &mut Dataset,
+    add: &[(String, String)],
+    delete: &[String],
+) -> Result<()> {
     for attempt in 1.. {
         match update_once(dataset, add, delete).await {
             Err(err) if attempt < UPDATE_ATTEMPTS && conflicted(&err) => {

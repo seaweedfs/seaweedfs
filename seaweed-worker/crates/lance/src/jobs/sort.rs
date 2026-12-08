@@ -116,7 +116,7 @@ pub async fn recover_text_fields(dataset: &mut lance::Dataset) -> Result<bool> {
             .map(|f| (f.key, f.language))
             .collect();
         if !lost.is_empty() {
-            crate::text_index::update(dataset, &lost, &[]).await?;
+            crate::text_index::apply(dataset, &lost, &[]).await?;
         }
     }
     dataset
@@ -659,6 +659,25 @@ mod tests {
         assert_eq!(fields[0].status(), Some(text_index::BUILDING));
         assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
         assert!(!recover_text_fields(&mut sorted).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_change_waits_for_the_fields_a_sort_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        let mut sorted = overwrite_checked_at(&dataset, checked).await;
+        let ten: Vec<(String, String)> = (0..text_index::MAX_FIELDS)
+            .map(|i| (format!("k{i}"), String::new()))
+            .collect();
+        assert!(text_index::update(&mut sorted, &ten, &[]).await.is_err());
+        let fields = text_index::fields_of(&sorted);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].key, "author");
+        assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
     }
 
     #[tokio::test]
