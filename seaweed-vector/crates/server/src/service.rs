@@ -1324,6 +1324,7 @@ impl VectorServer {
             sampled
         };
         let deadline = from + budget;
+        let incoming = req.page_lease.clone();
         match tokio::time::timeout_at(
             deadline,
             self.query_within(req, indexed_only, started, Some(deadline)),
@@ -1333,6 +1334,11 @@ impl VectorServer {
             Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
             // The lease the response hands out must still be live as it is
             // accepted.
+            // A later page's own lease, read on the wall clock, must also have
+            // held through the read.
+            Ok(Ok(_)) if !incoming.is_empty() && !live(&incoming, std::time::SystemTime::now()) => {
+                Err(expired)
+            }
             Ok(Ok(response))
                 if !response.get_ref().page_lease.is_empty()
                     && !live(&response.get_ref().page_lease, std::time::SystemTime::now()) =>
@@ -1405,8 +1411,14 @@ impl VectorServer {
         let cut = req.top_k as usize;
         let mut query = Query {
             vector: req.query_vector,
-            // Rows past the cut, so a tie running across it is cut by key.
-            k: cut.saturating_add(cut.min(TIE_MARGIN)),
+            // A paged query fetches rows past the cut, so a tie running
+            // across it is cut by key; an unpaged one fetches exactly top_k,
+            // so a short fetch still means ANN could not fill it.
+            k: if paged {
+                cut.saturating_add(cut.min(TIE_MARGIN))
+            } else {
+                cut
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
