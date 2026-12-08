@@ -267,4 +267,24 @@ func TestRecursiveListingStaysInTheBucket(t *testing.T) {
 			require.NotContains(t, c.Key, "other", "prefix %q marker %q", tc.prefix, tc.marker)
 		}
 	}
+
+	// a "." marker names no directory: the bucket's own entry does not shadow its child "test"
+	tree = filerTreeOf("/buckets/test", []string{"a"}, []string{"test"})
+	tree["/buckets"] = filerTreeOf("/buckets", nil, []string{"test"})["/buckets"]
+	for _, e := range tree["/buckets/test"] {
+		if e.Name == "test" {
+			e.Attributes.Mime = s3_constants.FolderMimeType
+			e.Content = []byte("body")
+		}
+	}
+	filer.entriesByDir = tree
+	for _, marker := range []string{".", ".."} {
+		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", marker: marker, requestMarker: marker, maxKeys: 1000})
+		require.NoError(t, err)
+		var keys []string
+		for _, c := range response.Contents {
+			keys = append(keys, c.Key)
+		}
+		require.Equal(t, []string{"a", "test/"}, keys, "marker %q", marker)
+	}
 }

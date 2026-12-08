@@ -1371,7 +1371,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			if i == len(markerName) || markerName[i] <= '/' {
 				candidate := markerName[:i]
 				blockKey := candidate + "/"
-				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) {
+				if s3_constants.IsValidPathSegment(candidate) && strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) {
 					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate})
 					if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 						continue
