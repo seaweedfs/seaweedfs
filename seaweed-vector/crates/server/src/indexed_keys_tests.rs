@@ -999,7 +999,7 @@ async fn a_paged_pin_of_a_removed_version_is_an_expired_lease() {
     let status = crate::service::pin_status(&old, err(), true).await;
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     let status = crate::service::pin_status(&old, err(), false).await;
-    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
     let status = crate::service::pin_status(&latest, err(), true).await;
     assert_eq!(status.code(), tonic::Code::Internal);
 }

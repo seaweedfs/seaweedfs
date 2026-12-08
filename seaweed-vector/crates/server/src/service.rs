@@ -91,10 +91,12 @@ pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: boo
         Ok(_) => false,
         Err(err) => open_status(err.into()).code() == tonic::Code::NotFound,
     };
-    if paged && removed {
-        return Status::failed_precondition(format!("the page lease has expired: {err:#}"));
+    match (removed, paged) {
+        (true, true) => Status::failed_precondition(format!("the page lease has expired: {err:#}")),
+        // Cleanup removed the latest version between its open and its pin.
+        (true, false) => Status::unavailable(format!("the version was replaced; retry: {err:#}")),
+        _ => internal(err),
     }
-    internal(err)
 }
 
 fn open_status(err: anyhow::Error) -> Status {
