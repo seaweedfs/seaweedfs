@@ -110,6 +110,12 @@ func TestShouldFallBackToRemote(t *testing.T) {
 	t.Run("size mismatch is not served as identical bytes", func(t *testing.T) {
 		assert.False(t, server().shouldFallBackToRemote(remoteEntry(), size+1, ""))
 	})
+
+	t.Run("cut and grown back to the remote size", func(t *testing.T) {
+		cut := remoteEntry()
+		cut.MarkRemoteCut()
+		assert.False(t, server().shouldFallBackToRemote(cut, size, ""))
+	})
 }
 
 // The fake filer does not implement LookupVolume, so every chunk read through

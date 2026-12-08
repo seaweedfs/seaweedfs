@@ -37,10 +37,9 @@ func FileSize(entry *filer_pb.Entry) (size uint64) {
 		return 0
 	}
 	fileSize := entry.Attributes.FileSize
-	if entry.RemoteEntry != nil {
-		if entry.RemoteEntry.RemoteMtime > entry.Attributes.Mtime {
-			fileSize = maxUint64(fileSize, uint64(entry.RemoteEntry.RemoteSize))
-		}
+	if entry.RemoteEntry != nil && entry.RemoteEntry.RemoteMtime > entry.Attributes.Mtime &&
+		!filer_pb.IsRemoteCut(entry.Extended, entry.RemoteEntry) {
+		fileSize = maxUint64(fileSize, uint64(entry.RemoteEntry.RemoteSize))
 	}
 	return maxUint64(TotalSize(entry.GetChunks()), fileSize)
 }

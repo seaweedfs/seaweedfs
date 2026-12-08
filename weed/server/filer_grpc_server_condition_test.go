@@ -294,6 +294,17 @@ func TestStoredEntryETag(t *testing.T) {
 	if got := storedEntryETag(remoteOnly); got != "remote-etag" {
 		t.Errorf("remote etag: got %q", got)
 	}
+	remoteCut := &filer.Entry{
+		Attr:   filer.Attr{FileSize: 10},
+		Remote: &filer_pb.RemoteEntry{RemoteETag: `"remote-etag"`, RemoteSize: 10},
+	}
+	remoteCut.Extended = map[string][]byte{filer_pb.ExtRemoteCutKey: []byte(`"remote-etag":0:10`)}
+	if !filer_pb.IsRemoteCut(remoteCut.Extended, remoteCut.Remote) {
+		t.Fatal("test entry does not carry the cut mark")
+	}
+	if got := storedEntryETag(remoteCut); got == "remote-etag" {
+		t.Errorf("cut and grown back: got the remote etag %q", got)
+	}
 	remoteStale := &filer.Entry{
 		Attr:   filer.Attr{FileSize: 10, Md5: []byte{0xab}},
 		Remote: &filer_pb.RemoteEntry{RemoteETag: `"remote-etag"`, RemoteSize: 99},

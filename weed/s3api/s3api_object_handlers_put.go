@@ -3013,11 +3013,13 @@ func objectETag(entry *filer_pb.Entry) string {
 	// holds the remote bytes: a synced cache fill, or a remote-only entry
 	// with no local content. Content changes made through the filer clear
 	// the sync stamp (Filer.UpdateEntry) or add chunks or inline content;
-	// resizes without new bytes show up in FileSize. Metadata-only updates
-	// like utimens keep the remote bytes, so Mtime is not part of the check.
+	// resizes without new bytes show up in FileSize, and a cut to zero in the
+	// cut mark. Metadata-only updates like utimens keep the remote bytes, so
+	// Mtime is not part of the check.
 	if remote := entry.RemoteEntry; remote != nil && remote.RemoteETag != "" &&
 		entry.GetAttributes().GetFileSize() == uint64(remote.RemoteSize) &&
-		(remote.LastLocalSyncTsNs > 0 || (len(entry.Chunks) == 0 && len(entry.Content) == 0)) {
+		(remote.LastLocalSyncTsNs > 0 || (len(entry.Chunks) == 0 && len(entry.Content) == 0)) &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote) {
 		return quoteETag(remote.RemoteETag)
 	}
 	// Check for Md5 in Attributes (matches filer.ETag behavior)

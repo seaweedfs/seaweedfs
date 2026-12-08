@@ -224,6 +224,34 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 	}
 }
 
+// A size change is a content change: it moves mtime, as truncate(2) does, so
+// a remote sync that compares mtimes uploads it.
+func TestSetstatSizeMovesMtime(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/b":   {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1}},
+	})
+	req := sftp.NewRequest("Setstat", "/b/f")
+	req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
+	req.Attrs = binary.BigEndian.AppendUint64(nil, 0)
+	if err := fs.setFileStat("/buckets/b/f", req.AttrFlags(), req.Attributes()); err != nil {
+		t.Fatalf("setstat size 0: %v", err)
+	}
+	if got := fake.lastUpdate.Entry.Attributes.Mtime; got <= 1 {
+		t.Errorf("setstat size 0 kept mtime %d", got)
+	}
+}
+
+// The upload's own size-only update after the client's saved attributes
+// keeps the mtime the client set.
+func TestApplyFileStatSizeKeepsMtime(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 5}}
+	applyFileStat(entry, sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 9})
+	if entry.Attributes.FileSize != 9 || entry.Attributes.Mtime != 5 {
+		t.Errorf("size-only update: FileSize=%d Mtime=%d, want 9 and 5", entry.Attributes.FileSize, entry.Attributes.Mtime)
+	}
+}
+
 func TestSetstatRejectsOutOfRangeSize(t *testing.T) {
 	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
 		"/buckets/b":   {Name: "b", IsDirectory: true},

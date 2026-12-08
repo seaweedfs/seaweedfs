@@ -709,6 +709,9 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
 			entry.Attributes.Md5 = nil
+			if size == 0 {
+				entry.MarkRemoteCut()
+			}
 		}
 	}
 }

@@ -1375,18 +1375,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				s3err.WriteErrorResponse(w, r, s3err.ErrServiceUnavailable)
 				return newStreamErrorWithResponse(fmt.Errorf("remote object not cached yet, will be available on retry"))
 			}
-		} else if totalSize > 0 && len(entry.Content) == 0 {
-			// Not a remote entry but has size without content - this is a data integrity issue
-			glog.Errorf("streamFromVolumeServers: Data integrity error - entry reports size %d but has no content or chunks", totalSize)
-			// Write S3-compliant XML error response
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return newStreamErrorWithResponse(fmt.Errorf("data integrity error: size %d reported but no content available", totalSize))
-		} else {
+		} else if totalSize <= 0 || len(entry.Content) > 0 {
 			// Empty object - set headers and write status
 			s3a.setResponseHeaders(w, r, entry, totalSize)
 			w.WriteHeader(http.StatusOK)
 			return nil
 		}
+		// A sparse file, truncated up or cut and grown back: the chunk reader
+		// serves its zeros, as the mount and the filer do.
 	}
 
 	// Log chunk details (verbose only - high frequency)
@@ -1545,7 +1541,8 @@ func (s3a *S3ApiServer) shouldFallBackToRemote(entry *filer_pb.Entry, totalSize 
 		return false
 	}
 	remote := entry.GetRemoteEntry()
-	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize
+	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote)
 }
 
 // the context-honoring read of filer.ChunkReadAt, so probeReadable can bound it
@@ -1784,8 +1781,10 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 	// Full Range Optimization: Use ViewFromChunks to only fetch/decrypt needed chunks
 	tDecryptSetup := time.Now()
 
-	// Use range-aware chunk resolution (like filer does)
-	if isRangeRequest {
+	// Use range-aware chunk resolution (like filer does). It also zero-fills a
+	// sparse entry, such as a copy of one, which holds no ciphertext at all.
+	sparse := totalSize > 0 && len(entry.GetChunks()) == 0 && len(entry.Content) == 0 && !entry.IsInRemoteOnly()
+	if isRangeRequest || sparse {
 		glog.V(2).Infof("Using range-aware SSE decryption for offset=%d size=%d", offset, size)
 		streamFetchTime = 0 // No full stream fetch in range-aware path
 		written, err := s3a.streamDecryptedRangeFromChunks(r.Context(), body, entry, offset, size, sseType, decryptionKey)

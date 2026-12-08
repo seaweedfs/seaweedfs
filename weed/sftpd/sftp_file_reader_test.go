@@ -200,3 +200,38 @@ func TestResizedRemoteOnlyFileKeepsContent(t *testing.T) {
 		}
 	}
 }
+
+// A remote-backed file cut to zero and grown back to the remote size holds
+// zeros, not the remote object it was cut from.
+func TestDownloadCutRemoteFileGrownBackReadsZeros(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("AAAAAAAAAA"))
+	}))
+	t.Cleanup(volume.Close)
+	rw.fs.downloads = newDownloads(&SFTPServiceOptions{Filer: rw.fs.filerAddr, GrpcDialOption: rw.fs.grpcDialOption})
+	remote := &filer_pb.RemoteEntry{RemoteETag: "etag", RemoteMtime: 1, RemoteSize: 10}
+	cached := chunkedEntry(10, fileChunk("3,01", 0, 10))
+	cached.RemoteEntry = remote
+	rw.fake.mu.Lock()
+	rw.fake.volume = volume.Listener.Addr().String()
+	rw.fake.entries["/buckets/b/remote"] = &filer_pb.Entry{Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 10, FileMode: 0o644}, RemoteEntry: remote}
+	rw.fake.remote = map[string]*filer_pb.Entry{"/buckets/b/remote": cached}
+	rw.fake.mu.Unlock()
+	for _, size := range []int64{0, 10} {
+		if err := rw.client.Truncate("/b/remote", size); err != nil {
+			t.Fatalf("truncate to %d: %v", size, err)
+		}
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/remote"] = rw.fake.lastUpdate.Entry
+		rw.fake.mu.Unlock()
+	}
+	f, err := rw.client.Open("/b/remote")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+	if got, err := io.ReadAll(f); err != nil || !bytes.Equal(got, make([]byte, 10)) {
+		t.Errorf("read %q (err %v), want ten zeros", got, err)
+	}
+}
