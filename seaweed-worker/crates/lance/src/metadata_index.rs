@@ -965,8 +965,8 @@ pub(crate) async fn build_segments(
     let read_version = dataset.version().version;
     let mut built = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        // Replace only lifts the name check: the commit below removes no
-        // segment.
+        // Replace only lifts the name check: the commit below removes just
+        // the segments `replacing` names.
         let mut segment = dataset
             .create_index_builder(&[column], index_type, params)
             .name(name.clone())
