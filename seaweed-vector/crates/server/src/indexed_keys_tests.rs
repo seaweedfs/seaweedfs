@@ -1069,6 +1069,9 @@ fn a_paged_read_stops_at_its_token_expiry() {
     assert_eq!(after, Duration::ZERO);
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(!live(forged, now));
+    let (after, status) = read_deadline(0, "weed-vector-page-x", now).unwrap();
+    assert_eq!(after, Duration::ZERO);
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
 #[tokio::test]
@@ -1088,4 +1091,26 @@ async fn a_page_request_names_a_lease_or_asks_for_one() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn an_expired_lease_fails_before_the_table_opens() {
+    let server = VectorServer::new().with_schemes(&["shared-memory"]);
+    let err = server
+        .query_vectors(Request::new(pb::QueryVectorsRequest {
+            table: Some(pb::Table {
+                id: vec!["b".into(), "vector".into(), "x".into()],
+                location: "file:///not-allowed".into(),
+                version: 1,
+                ..Default::default()
+            }),
+            query_vector: vector_of(0),
+            top_k: 10,
+            page_lease: "weed-vector-page-1-ab12-x".into(),
+            request_digest: "ab12".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 }
