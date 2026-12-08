@@ -2532,4 +2532,32 @@ networkPolicy:
   #           ports:
   #             - protocol: TCP
   #               port: 5432
+  #
+  # Rules only ever add access. To restrict a component to the sources you
+  # list, set allowReleasePods: false on it: its policy then drops the rule
+  # admitting every pod of the release and keeps only the global and its own
+  # extraIngress (none at all denies all ingress). Re-admit any peers it still
+  # needs - workers, for example, dial admin's gRPC port (and legacyPort +
+  # 10000 while legacyPort is set):
+  #
+  #   components:
+  #     admin:
+  #       allowReleasePods: false
+  #       extraIngress:
+  #         - from:
+  #             - podSelector:
+  #                 matchLabels:
+  #                   app.kubernetes.io/name: oauth2-proxy
+  #           ports:
+  #             - protocol: TCP
+  #               port: 12535
+  #         - from:
+  #             - podSelector:
+  #                 matchLabels:
+  #                   app.kubernetes.io/component: worker
+  #           ports:
+  #             - protocol: TCP
+  #               port: 22535
+  #             - protocol: TCP
+  #               port: 33646
   components: {}
