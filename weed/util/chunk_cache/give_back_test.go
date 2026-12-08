@@ -551,3 +551,26 @@ func TestAFrontFileThatFailedToResetOpensAgainForTheNextChunk(t *testing.T) {
 		t.Errorf("front file still closed")
 	}
 }
+
+func TestNoFileEmptiedOnceShutdownBegan(t *testing.T) {
+	disk := useFakeDisk(t, 100<<20, 50<<20)
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	defer cache.Shutdown()
+	if cache.stopGivingBack == nil {
+		t.Fatal("the cache started no loop giving disk space back")
+	}
+
+	next := fillFiles(t, cache, 1, 1)
+	// Shutdown begins while a give-back waits for the cache's lock: the
+	// stop signal is closed, and the loop has ended.
+	cache.stopOnce.Do(func() { close(cache.stopGivingBack) })
+	<-cache.givingBackDone
+
+	disk.setFree(10<<20 - 1)
+	if _, ok := cache.emptyOldestFile(1); ok {
+		t.Errorf("a file was emptied after Shutdown began")
+	}
+	if got, want := cachedChunks(cache, 1, next), next-1; got != want {
+		t.Errorf("%d of the %d chunks left", got, want)
+	}
+}

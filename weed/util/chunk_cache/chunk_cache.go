@@ -145,8 +145,9 @@ func (c *TieredChunkCache) giveBackSpace() {
 }
 
 // emptyOldestFile empties the disk file holding the oldest chunks and reports
-// how much disk space that gave back, or false when no file holds any. The
-// cache's lock is held for that one file, so readers wait one file at a time.
+// how much disk space that gave back, or false when no file holds any or
+// Shutdown has begun. The cache's lock is held for that one file, so readers
+// wait one file at a time.
 // A file that fails to reset stays in its place, closed. It gave its space
 // back if its data was truncated before the failure, and nothing if the
 // truncation itself failed: then it still holds the space, and is tried again
@@ -154,6 +155,12 @@ func (c *TieredChunkCache) giveBackSpace() {
 func (c *TieredChunkCache) emptyOldestFile(short uint64) (given uint64, ok bool) {
 	c.Lock()
 	defer c.Unlock()
+	// Shutdown may have begun while this waited for the lock.
+	select {
+	case <-c.stopGivingBack:
+		return 0, false
+	default:
+	}
 	layer, i := c.oldestHeldFile()
 	if layer == nil {
 		return 0, false
