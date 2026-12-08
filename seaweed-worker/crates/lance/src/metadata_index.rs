@@ -623,6 +623,18 @@ pub(crate) async fn commit_metadata(
     Ok(())
 }
 
+/// The version the oldest column add still to be reconciled read: cleanup
+/// keeps it and every later version, so the add can be reconciled.
+pub fn recovery_floor(dataset: &Dataset) -> Option<u64> {
+    dataset
+        .schema()
+        .fields
+        .iter()
+        .filter(|f| f.metadata.contains_key(RESTORE_FIELD_META))
+        .filter_map(|f| f.metadata.get(READ_VERSION_FIELD_META)?.parse().ok())
+        .min()
+}
+
 /// The earliest version kept that has `column`: the add's, unless a cleanup
 /// removed it. None for a column added without the record.
 async fn added_version(dataset: &Dataset, column: &str) -> Result<Option<Dataset>> {
