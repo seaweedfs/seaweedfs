@@ -114,6 +114,9 @@ func queryDigest(identity, index string, created time.Time, req *QueryVectorsReq
 	if req.QueryVector != nil {
 		_ = binary.Write(h, binary.LittleEndian, req.QueryVector.Float32)
 	}
+	for _, text := range req.QueryTexts {
+		fmt.Fprintf(h, "text%d:%s%d:%s", len(text.MetadataKey), text.MetadataKey, len(text.Text), text.Text)
+	}
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
