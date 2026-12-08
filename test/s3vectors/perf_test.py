@@ -36,6 +36,18 @@ one more index per locality, each row with an `author` key, and queries
     PERF_FILTER_ROUNDS    rounds; each round runs every author and locality in
                           turn (1)
 
+Each scenario times PERF_QUERIES queries after one untimed call and reports
+the eligible rows, p50/p95, recall@k of every query against an exact cosine
+search over the eligible rows (numpy, the same tie rule as `recall`), the
+results per query (including fewer than topK), hits without a finite
+distance, responses without a `vectors` field (counted, and the test fails
+after every scenario ran; results and recall then come from the same query
+repeated, untimed, without returnDistance), and the reads per query: the engine's cache_requests_total misses,
+storage_read_seconds count and storage_read_bytes_total (immutable files
+only) and the volume server's request_total (every request,
+manifests included). The engine does not expose the partitions a query
+probed.
+
 The hybrid workload (test_hybrid_workload) writes passages to one more index
 with text-search fields `title` and `body` and compares vector-only, text-only
 and hybrid queries on them:
@@ -61,18 +73,6 @@ publishes segments and every scenario runs over them; without the worker
 every scenario runs on unindexed passages. Hybrid queries take each ranking's
 candidates from a window of clamp(4 x topK, 100, 10000), which the engine
 fixes.
-
-Each scenario times PERF_QUERIES queries after one untimed call and reports
-the eligible rows, p50/p95, recall@k of every query against an exact cosine
-search over the eligible rows (numpy, the same tie rule as `recall`), the
-results per query (including fewer than topK), hits without a finite
-distance, responses without a `vectors` field (counted, and the test fails
-after every scenario ran; results and recall then come from the same query
-repeated, untimed, without returnDistance), and the reads per query: the engine's cache_requests_total misses,
-storage_read_seconds count and storage_read_bytes_total (immutable files
-only) and the volume server's request_total (every request,
-manifests included). The engine does not expose the partitions a query
-probed.
 
 Each timed scenario starts with one untimed call. Timings only report; the
 assertions check correctness (recall against an exact client-side search,
