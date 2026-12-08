@@ -102,10 +102,12 @@ func (fs *SftpServer) OpenFile(req *sftp.Request) (sftp.WriterAtReaderAt, error)
 		}
 		if _, err := fs.getEntry(absPath); !errors.Is(err, os.ErrNotExist) {
 			r, err := fs.readFile(req)
-			if err != nil {
+			if err == nil {
+				return readOnlyFile{r}, nil
+			}
+			if !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
-			return readOnlyFile{r}, nil
 		}
 	}
 	w, err := fs.newFileWriter(req)
