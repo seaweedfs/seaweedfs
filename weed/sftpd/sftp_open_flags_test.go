@@ -203,3 +203,30 @@ func TestReadCreateOpenOfMissingFileCreates(t *testing.T) {
 		t.Errorf("read-only open with create did not create the file")
 	}
 }
+
+// The parent grants write but not read, so a file removed after OpenFile
+// finds it fails the read's permission check rather than reporting not-exist.
+func TestReadCreateOpenCreatesFileRemovedAfterLookup(t *testing.T) {
+	rw := newRWTest(t, PermWrite)
+	rw.fs.user.Permissions["/buckets/b/rw.txt"] = []string{PermRead}
+	removed := false
+	rw.fake.afterLookup = func(key string) {
+		if key == "/buckets/b/rw.txt" && !removed {
+			removed = true
+			delete(rw.fake.entries, key)
+		}
+	}
+	f, err := rw.client.OpenFile("/b/rw.txt", os.O_RDONLY|os.O_CREATE)
+	if err != nil {
+		t.Fatalf("open of a file removed after the lookup: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if !removed {
+		t.Fatalf("the file was never looked up")
+	}
+	if e := rw.entry("/buckets/b/rw.txt"); e == nil || len(e.GetContent()) != 0 {
+		t.Errorf("entry after open = %v, want a new empty file", e)
+	}
+}

@@ -105,7 +105,9 @@ func (fs *SftpServer) OpenFile(req *sftp.Request) (sftp.WriterAtReaderAt, error)
 			if err == nil {
 				return readOnlyFile{r}, nil
 			}
-			if !errors.Is(err, os.ErrNotExist) {
+			// A file removed since the lookup fails the read with not-exist,
+			// or with the parent's read permission: create it instead.
+			if _, lookupErr := fs.getEntry(absPath); !errors.Is(lookupErr, os.ErrNotExist) {
 				return nil, err
 			}
 		}
