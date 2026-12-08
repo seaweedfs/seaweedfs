@@ -64,7 +64,7 @@ Each S3 vector index occupies one Lance dataset under `/buckets/<bucket>/vector/
 ```text
 /buckets/manuals/vector/repair-guides/      # catalog record in directory attributes
 ├── data/
-│   └── <file-id>.lance                    # columnar data for many passages
+│   └── <data-file>.lance                  # columnar data for many passages
 ├── _versions/
 │   └── <version>.manifest                 # schema, live fragments and index coverage
 ├── _transactions/                         # Lance commit records
