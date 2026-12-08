@@ -284,10 +284,10 @@ fn merged(parts: &[Hits]) -> Hits {
 #[track_caller]
 fn assert_hits(got: &Hits, want: &Hits) {
     let near = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
-    let wanted: HashMap<&str, f32> = want.iter().map(|(k, s)| (k.as_str(), *s)).collect();
+    let mut wanted: HashMap<&str, f32> = want.iter().map(|(k, s)| (k.as_str(), *s)).collect();
     let scores: Option<Vec<f32>> = got
         .iter()
-        .map(|(k, s)| wanted.get(k.as_str()).filter(|w| near(*s, **w)).copied())
+        .map(|(k, s)| wanted.remove(k.as_str()).filter(|w| near(*s, *w)))
         .collect();
     let close = got.len() == want.len()
         && scores.is_some_and(|scores| {
