@@ -68,15 +68,17 @@ func (s *Server) queryTextVectors(w http.ResponseWriter, r *http.Request, arns v
 	case status.Code(err) == codes.Unimplemented:
 		err = status.Error(codes.Unavailable, "full-text search requires an updated vector engine")
 	case page != nil:
-		switch status.Code(err) {
-		case codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound:
+		switch {
+		case pageLeaseRefused(err):
 			writeError(w, http.StatusBadRequest, "ValidationException", "nextToken has expired or does not match this request")
 			return
-		case codes.OK:
+		case err == nil:
 			if resp.Version != page.Version {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}
 		}
+	case err == nil && query.PageLeaseSeconds > 0:
+		page, err = firstPage(resp.Version, resp.PageLease, len(resp.Vectors), resp.TotalHits)
 	}
 	if err != nil {
 		vectorErr(w, r, arns, err)

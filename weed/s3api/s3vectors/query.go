@@ -153,6 +153,19 @@ func checkQueryMode(mode string) error {
 	return fmt.Errorf("queryMode must be ENHANCED, not %q", mode)
 }
 
+// firstPage is the page a first request's token continues from once the
+// engine took a lease. An engine older than paging reports no version and
+// answers in full; its hits go out as they are, without a token.
+func firstPage(version uint64, lease string, returned int, total uint32) (*queryPage, error) {
+	if version == 0 {
+		return nil, nil
+	}
+	if lease == "" && returned < int(total) {
+		return nil, status.Error(codes.Unavailable, "paged queries require an updated vector engine")
+	}
+	return &queryPage{Lease: lease, Version: version}, nil
+}
+
 // pageLeaseRefused tells the engine's refusals of a later page's lease or
 // version from its other errors: an expired lease or a removed version, or a
 // lease that does not match the request.
