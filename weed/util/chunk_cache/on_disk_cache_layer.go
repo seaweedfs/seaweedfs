@@ -20,6 +20,7 @@ func NewOnDiskCacheLayer(dir, namePrefix string, diskSize int64, segmentCount in
 	c := &OnDiskCacheLayer{diskSpace: diskSpace}
 	if diskSize <= 0 {
 		// no room for this layer: it keeps no files and caches nothing
+		diskSpace.removeFilesFrom(namePrefix, 0)
 		return c
 	}
 
@@ -27,6 +28,7 @@ func NewOnDiskCacheLayer(dir, namePrefix string, diskSize int64, segmentCount in
 	if volumeCount < segmentCount {
 		volumeCount, volumeSize = segmentCount, diskSize/int64(segmentCount)
 	}
+	diskSpace.removeFilesFrom(namePrefix, volumeCount)
 
 	for i := 0; i < volumeCount; i++ {
 		fileName := path.Join(dir, fmt.Sprintf("%s_%d", namePrefix, i))
