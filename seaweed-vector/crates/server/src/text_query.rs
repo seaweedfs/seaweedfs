@@ -291,6 +291,11 @@ impl VectorServer {
         if query.top_k == 0 {
             return Err(Status::invalid_argument("top_k must be positive"));
         }
+        if query.postfilter {
+            return Err(Status::invalid_argument(
+                "a text or hybrid query filters before ranking; postfilter is not supported",
+            ));
+        }
         let top_k = query.top_k as usize;
         let (dataset, query_lease) = self
             .read_leased(table, &query.page_lease, &query.request_digest)

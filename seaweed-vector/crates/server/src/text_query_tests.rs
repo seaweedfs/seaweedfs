@@ -651,3 +651,27 @@ async fn text_and_vector_rankings_filter_typed_values_alike() {
         assert_eq!(text, vector, "{query_vector:?}");
     }
 }
+
+#[tokio::test]
+async fn a_text_query_refuses_postfilter() {
+    let fixture = Fixture::new(&["title"]).await;
+    let err = fixture
+        .server
+        .query_text_vectors(Request::new(pb::QueryTextVectorsRequest {
+            query: Some(pb::QueryVectorsRequest {
+                table: Some(fixture.table.clone()),
+                query_vector: vec![1.0, 0.0],
+                top_k: 1,
+                postfilter: true,
+                ..Default::default()
+            }),
+            texts: vec![pb::QueryText {
+                metadata_key: "title".into(),
+                text: "reset".into(),
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("postfilter"), "{}", err.message());
+}
