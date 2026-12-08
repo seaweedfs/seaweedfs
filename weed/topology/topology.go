@@ -65,6 +65,7 @@ type Topology struct {
 
 	chanFullVolumes    chan storage.VolumeInfo
 	chanCrowdedVolumes chan storage.VolumeInfo
+	writableChanges    *writableChanges
 
 	Configuration *Configuration
 
@@ -447,6 +448,7 @@ func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, puls
 
 	t.chanFullVolumes = make(chan storage.VolumeInfo)
 	t.chanCrowdedVolumes = make(chan storage.VolumeInfo)
+	t.writableChanges = newWritableChanges()
 
 	t.allocationDeferral.Store(-1)
 
@@ -1120,6 +1122,7 @@ func (t *Topology) GetVolumeLayout(collectionName string, rp *super_block.Replic
 	return t.collectionMap.Get(collectionName, func() interface{} {
 		c := NewCollection(collectionName, t.volumeSizeLimit, t.replicationAsMin)
 		c.maxWritableVolumes = t.maxWritableVolumes
+		c.writableChanges = t.writableChanges
 		return c
 	}).(*Collection).GetOrCreateVolumeLayout(rp, ttl, diskType)
 }

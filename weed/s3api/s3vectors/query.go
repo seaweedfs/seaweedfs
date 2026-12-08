@@ -141,6 +141,18 @@ func (p *queryPage) next(n int, total uint32) string {
 	return queryPage{Lease: p.Lease, Version: p.Version, Offset: p.Offset + n}.token()
 }
 
+// checkQueryMode accepts the ENHANCED mode every index runs in; AWS refuses
+// CLASSIC for an ENHANCED index.
+func checkQueryMode(mode string) error {
+	switch mode {
+	case "", "ENHANCED":
+		return nil
+	case "CLASSIC":
+		return errors.New("queryMode CLASSIC is not supported for an ENHANCED index")
+	}
+	return fmt.Errorf("queryMode must be ENHANCED, not %q", mode)
+}
+
 // pageLeaseRefused tells the engine's refusals of a later page's lease or
 // version from its other errors: an expired lease or a removed version, or a
 // lease that does not match the request.

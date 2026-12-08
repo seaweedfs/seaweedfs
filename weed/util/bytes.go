@@ -8,8 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"math"
-	"strconv"
+	"math/big"
 	"strings"
 	"unicode"
 )
@@ -233,18 +232,19 @@ func ParseBytes(s string) (uint64, error) {
 		num = strings.Replace(num, ",", "", -1)
 	}
 
-	f, err := strconv.ParseFloat(num, 64)
-	if err != nil {
-		return 0, err
+	f, ok := new(big.Rat).SetString(num)
+	if !ok {
+		return 0, fmt.Errorf("invalid byte size: %q", s)
 	}
 
 	extra := strings.ToLower(strings.TrimSpace(s[lastDigit:]))
 	if m, ok := bytesSizeTable[extra]; ok {
-		f *= float64(m)
-		if f >= math.MaxUint64 {
+		f.Mul(f, new(big.Rat).SetInt(new(big.Int).SetUint64(m)))
+		v := new(big.Int).Quo(f.Num(), f.Denom())
+		if !v.IsUint64() {
 			return 0, fmt.Errorf("too large: %v", s)
 		}
-		return uint64(f), nil
+		return v.Uint64(), nil
 	}
 
 	return 0, fmt.Errorf("unhandled size name: %v", extra)
