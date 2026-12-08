@@ -288,22 +288,33 @@ func TestRecursiveListingStaysInTheBucket(t *testing.T) {
 		require.Equal(t, []string{"a", "test/"}, keys, "marker %q", marker)
 	}
 
-	// a backslash directory a marker resumes inside, when keys keep backslashes
-	s3_constants.SetAllowBackslashInObjectKey(true)
+	// backslash directories are literal filer names, in either key mode
+	filer.entriesByDir = filerTreeOf("/buckets/test", []string{`a\b/1`, `a\b/2`, `f\../a`, `f\../b`, "z"}, nil)
 	defer s3_constants.SetAllowBackslashInObjectKey(false)
-	filer.entriesByDir = filerTreeOf("/buckets/test", []string{`a\b/1`, `a\b/2`, "z"}, nil)
-	for _, fromStore := range []bool{false, true} {
-		if !fromStore {
-			s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
-		} else {
-			s3a.recursiveListDeclined.Delete("test")
+	for _, allowBackslash := range []bool{false, true} {
+		s3_constants.SetAllowBackslashInObjectKey(allowBackslash)
+		for _, fromStore := range []bool{false, true} {
+			if !fromStore {
+				s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+			} else {
+				s3a.recursiveListDeclined.Delete("test")
+			}
+			for _, tc := range []struct {
+				prefix, marker string
+				want           []string
+			}{
+				{"", `a\b/1`, []string{`a\b/2`, `f\../a`, `f\../b`, "z"}},
+				{"", `f\../a`, []string{`f\../b`, "z"}},
+				{`f\../`, "", []string{`f\../a`, `f\../b`}},
+			} {
+				response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, marker: tc.marker, requestMarker: tc.marker, maxKeys: 1000})
+				require.NoError(t, err)
+				var keys []string
+				for _, c := range response.Contents {
+					keys = append(keys, c.Key)
+				}
+				require.Equal(t, tc.want, keys, "allow backslash %v from store %v prefix %q marker %q", allowBackslash, fromStore, tc.prefix, tc.marker)
+			}
 		}
-		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", marker: `a\b/1`, requestMarker: `a\b/1`, maxKeys: 1000})
-		require.NoError(t, err)
-		var keys []string
-		for _, c := range response.Contents {
-			keys = append(keys, c.Key)
-		}
-		require.Equal(t, []string{`a\b/2`, "z"}, keys, "from store %v", fromStore)
 	}
 }
