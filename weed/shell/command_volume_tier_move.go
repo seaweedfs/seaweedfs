@@ -35,6 +35,10 @@ type volumeTierMoveJob struct {
 	alreadyPlaced bool
 }
 
+// tierMoveQueueLength is how many moves a destination's queue holds ahead of
+// its worker.
+const tierMoveQueueLength = 64
+
 type commandVolumeTierMove struct {
 	activeServers sync.Map
 	queues        map[pb.ServerAddress]chan volumeTierMoveJob
@@ -142,45 +146,31 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 		return fmt.Errorf("no volume server found with disk type %s%s", toDiskType.ReadableString(), dataCenterSuffix(*toDataCenter))
 	}
 
-	if len(allLocations) > 0 && *parallelLimit > 0 && *parallelLimit < len(allLocations) {
-		allLocations = allLocations[:*parallelLimit]
-	}
-
-	wg := sync.WaitGroup{}
-	bufferLen := len(allLocations)
+	// every destination keeps a queue, so a queue's buffer must not grow with
+	// the number of destinations
 	c.queues = make(map[pb.ServerAddress]chan volumeTierMoveJob)
-
 	for _, dst := range allLocations {
-		destServerAddress := pb.NewServerAddressFromDataNode(dst.dataNode)
-		c.queues[destServerAddress] = make(chan volumeTierMoveJob, bufferLen)
-
-		wg.Add(1)
-		go func(dst location, jobs <-chan volumeTierMoveJob, applyChanges bool) {
-			defer wg.Done()
-			for job := range jobs {
-				if job.alreadyPlaced {
-					fmt.Fprintf(writer, "completing move of volume %d already on %s ...\n", job.vid, dst.dataNode.Id)
-				} else {
-					fmt.Fprintf(writer, "moving volume %d from %s to %s with disk type %s ...\n", job.vid, job.src, dst.dataNode.Id, toDiskType.ReadableString())
-				}
-
-				locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(job.vid))
-				if !found {
-					fmt.Printf("volume %d not found", job.vid)
-					continue
-				}
-
-				unlock := c.Lock(job.src)
-
-				if applyChanges {
-					if err := c.doMoveOneVolume(commandEnv, writer, job.vid, toDiskType, *toDataCenter, locations, job.src, dst, *ioBytePerSecond, replicationString, job.alreadyPlaced); err != nil {
-						fmt.Fprintf(writer, "move volume %d %s => %s: %v\n", job.vid, job.src, dst.dataNode.Id, err)
-					}
-				}
-				unlock()
-			}
-		}(dst, c.queues[destServerAddress], *applyChange)
+		c.queues[pb.NewServerAddressFromDataNode(dst.dataNode)] = make(chan volumeTierMoveJob, tierMoveQueueLength)
 	}
+	wait := startTierMoveWorkers(allLocations, c.queues, *parallelLimit, c.Lock, func(dst location, job volumeTierMoveJob) {
+		if job.alreadyPlaced {
+			fmt.Fprintf(writer, "completing move of volume %d already on %s ...\n", job.vid, dst.dataNode.Id)
+		} else {
+			fmt.Fprintf(writer, "moving volume %d from %s to %s with disk type %s ...\n", job.vid, job.src, dst.dataNode.Id, toDiskType.ReadableString())
+		}
+
+		locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(job.vid))
+		if !found {
+			fmt.Printf("volume %d not found", job.vid)
+			return
+		}
+
+		if *applyChange {
+			if err := c.doMoveOneVolume(commandEnv, writer, job.vid, toDiskType, *toDataCenter, locations, job.src, dst, *ioBytePerSecond, replicationString, job.alreadyPlaced); err != nil {
+				fmt.Fprintf(writer, "move volume %d %s => %s: %v\n", job.vid, job.src, dst.dataNode.Id, err)
+			}
+		}
+	})
 
 	for _, vid := range volumeIds {
 		collection := volumeIdToCollection[vid]
@@ -193,9 +183,43 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 		close(c.queues[key])
 	}
 
-	wg.Wait()
+	wait()
 
 	return nil
+}
+
+// startTierMoveWorkers starts one worker per destination. A worker drains its
+// destination's queue in order, so a destination takes one first copy at a
+// time. Each move takes its source's lock, then one of parallelLimit slots, so
+// a move waiting for a busy source never holds a slot. parallelLimit > 0 caps
+// how many moves run at once across all workers. It must not narrow the
+// destinations: cutting the list to the first N servers would send every move
+// of the run to those N servers.
+func startTierMoveWorkers(destinations []location, queues map[pb.ServerAddress]chan volumeTierMoveJob, parallelLimit int, lockSource func(pb.ServerAddress) func(), process func(dst location, job volumeTierMoveJob)) (wait func()) {
+	var slots chan struct{}
+	if parallelLimit > 0 {
+		slots = make(chan struct{}, parallelLimit)
+	}
+	var wg sync.WaitGroup
+	for _, dst := range destinations {
+		jobs := queues[pb.NewServerAddressFromDataNode(dst.dataNode)]
+		wg.Add(1)
+		go func(dst location, jobs <-chan volumeTierMoveJob) {
+			defer wg.Done()
+			for job := range jobs {
+				func() {
+					unlock := lockSource(job.src)
+					defer unlock()
+					if slots != nil {
+						slots <- struct{}{}
+						defer func() { <-slots }()
+					}
+					process(dst, job)
+				}()
+			}
+		}(dst, jobs)
+	}
+	return wg.Wait
 }
 
 func (c *commandVolumeTierMove) Lock(key pb.ServerAddress) func() {
