@@ -65,7 +65,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return writeErrorToFuseStatus(err)
 	}
 	entry.Attributes.FileSize = newFileSize
-	entry.ClearContentDigest()
+	fh.GetEntry().ClearContentDigest()
 	// The writes that fill the range will not grow the file, so they charge
 	// nothing; the growth is counted here or the quota never sees it.
 	wfs.AddUncommittedBytes(int64(newFileSize - oldFileSize))

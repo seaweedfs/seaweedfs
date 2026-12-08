@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -94,6 +95,36 @@ func TestContentChangeClearsMd5(t *testing.T) {
 		require.Equal(t, fuse.OK, status)
 		requireContentDigestsCleared(t, dst.GetEntry().GetEntry())
 	})
+}
+
+// getxattr reads an open handle's Extended map under the entry lock alone,
+// while a write or fallocate drops the S3 digests from it.
+func TestContentDigestClearRacesGetXAttr(t *testing.T) {
+	wfs, fh := openHandleWithMd5(t, 10)
+	header := &fuse.InHeader{NodeId: fh.inode}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dest := make([]byte, 64)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				wfs.GetXAttr(nil, header, "user.k", dest)
+			}
+		}
+	}()
+	for i := uint64(0); i < 200; i++ {
+		_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: i, Size: 1}, []byte("x"))
+		require.Equal(t, fuse.OK, status)
+		require.Equal(t, fuse.OK, wfs.Fallocate(nil, &fuse.FallocateIn{Fh: uint64(fh.fh), Offset: 4096 * (i + 1), Length: 1}))
+	}
+	close(done)
+	wg.Wait()
+	requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
 }
 
 func TestTruncateClearsMd5(t *testing.T) {
