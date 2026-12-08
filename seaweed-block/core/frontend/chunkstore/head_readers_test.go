@@ -232,7 +232,7 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := layout.InspectDeleteIntent(ctx, st, func(error) bool { return false }); !errors.Is(err, layout.ErrHeadAbsent) {
+		if _, err := layout.InspectDeleteIntent(ctx, st); !errors.Is(err, layout.ErrHeadAbsent) {
 			t.Fatalf("inspect absent HEAD: %v", err)
 		}
 	})

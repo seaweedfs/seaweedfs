@@ -182,10 +182,22 @@ func (f *repairFaultFiler) LookupEntry(ctx context.Context, dir, name string) (*
 	}
 }
 
+func (f *repairFaultFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, exclusive bool) error {
+	if dir == f.target && e.Name == layout.HeadName {
+		f.writes++
+	}
+	return f.memChunkStore.CreateEntry(ctx, dir, e, exclusive)
+}
+
 func (f *repairFaultFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
 	if dir == f.target && e.Name == layout.HeadName {
 		f.writes++
 		if f.writeErr != nil {
+			if status.Code(f.writeErr) == codes.Internal {
+				if err := f.memChunkStore.UpdateEntry(ctx, dir, e, expected); err != nil {
+					return err
+				}
+			}
 			return f.writeErr
 		}
 	}
@@ -209,9 +221,10 @@ func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
 			}, Attributes: &filerpb.FuseAttributes{FileSize: 1}, Chunks: []*filerpb.FileChunk{{FileId: "1,missing", Size: 1}}}
 		}, 0, "internal"},
 		{"lost reply", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.Internal, "reply lost") }, 1, "outcome_unknown"},
+		{"write denied", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.PermissionDenied, "write denied") }, 1, "not_authorized"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			mem, v, _, h := testStuckDeleteIntent(t)
+			mem, v, st, h := testStuckDeleteIntent(t)
 			args := cliArgs("", volArgs("volume", v))[1:]
 			code, out, diag := runChunk(append([]string{"repair-intent", "inspect"}, args...)...)
 			var report struct{ Expect json.RawMessage }
@@ -233,6 +246,18 @@ func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
 			if code == 0 || f.writes != row.writes || chunkErrorOut(t, out).Code != row.code {
 				t.Fatalf("writes=%d want=%d exit=%d code want=%s: %s %s", f.writes, row.writes, code, row.code, out, diag)
 			}
+			got, found, err := st.ReadHead(context.Background())
+			if err != nil || !found {
+				t.Fatalf("read final HEAD: %v %v", found, err)
+			}
+			if row.name == "lost reply" {
+				if got.Gen != h.Gen+1 || got.List != nil {
+					t.Fatalf("lost reply did not follow a landed clear: %+v", got)
+				}
+			} else if !reflect.DeepEqual(h, got) {
+				t.Fatalf("refusal changed HEAD: %+v", got)
+			}
+
 		})
 	}
 }

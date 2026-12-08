@@ -1412,8 +1412,7 @@ func cellRepairDeleteIntent(t *testing.T, tg contractTarget, dir string) {
 	if err := tg.filer.DeleteEntry(ctx, dir, name, nil); err != nil {
 		t.Fatal(err)
 	}
-	missing := func(err error) bool { return errors.Is(err, ErrBlobNotFound) }
-	expect, err := layout.InspectDeleteIntent(ctx, st, missing)
+	expect, err := layout.InspectDeleteIntent(ctx, st)
 	if err != nil || expect.Gen != h.Gen {
 		t.Fatalf("inspect: %+v %v", expect, err)
 	}
@@ -1424,18 +1423,18 @@ func cellRepairDeleteIntent(t *testing.T, tg contractTarget, dir string) {
 	}}
 	raceStore := *st
 	raceStore.f = raced
-	if _, err := layout.RunRepairDeleteIntent(ctx, &raceStore, expect, missing); !errors.Is(err, layout.ErrPrecondition) {
+	if _, err := layout.RunRepairDeleteIntent(ctx, &raceStore, expect); !errors.Is(err, layout.ErrPrecondition) {
 		t.Fatalf("stale CAS: %v", err)
 	}
-	expect, err = layout.InspectDeleteIntent(ctx, st, missing)
+	expect, err = layout.InspectDeleteIntent(ctx, st)
 	if err != nil || expect.Gen != h.Gen+1 {
 		t.Fatalf("inspect after race: %+v %v", expect, err)
 	}
-	after, err := layout.RunRepairDeleteIntent(ctx, st, expect, missing)
+	after, err := layout.RunRepairDeleteIntent(ctx, st, expect)
 	if err != nil || after.Gen != expect.Gen+1 || after.List != nil {
 		t.Fatalf("repair: %+v %v", after, err)
 	}
-	if _, err = layout.RunRepairDeleteIntent(ctx, st, expect, missing); !errors.Is(err, layout.ErrPrecondition) {
+	if _, err = layout.RunRepairDeleteIntent(ctx, st, expect); !errors.Is(err, layout.ErrPrecondition) {
 		t.Fatalf("stale replay: %v", err)
 	}
 	if got, err := st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); err != nil || got.State != "succeeded" {

@@ -42,7 +42,7 @@ func TestRepairDeleteIntent_Closure(t *testing.T) {
 			s, expected, page := repairFixture(t)
 			row.setup(s, &expected, page)
 			before := s.h.clone()
-			_, err := RunRepairDeleteIntent(ctx, s, expected, func(error) bool { return false })
+			_, err := RunRepairDeleteIntent(ctx, s, expected)
 			if !errors.Is(err, row.want) {
 				t.Fatalf("repair: %v, want %v", err, row.want)
 			}
@@ -70,7 +70,7 @@ func (s repairTestCAS) UpdateHead(ctx context.Context, gen uint64, next Head, ca
 			return err
 		}
 	}
-	return context.DeadlineExceeded
+	return errors.Join(ErrRepairOutcomeUnknown, context.DeadlineExceeded)
 }
 
 func TestRunRepairDeleteIntent_InterruptAtEveryStep(t *testing.T) {
@@ -78,8 +78,7 @@ func TestRunRepairDeleteIntent_InterruptAtEveryStep(t *testing.T) {
 	for _, landed := range []bool{false, true} {
 		s, expected, _ := repairFixture(t)
 		st := repairTestCAS{s, landed}
-		missing := func(error) bool { return false }
-		if _, err := RunRepairDeleteIntent(ctx, st, expected, missing); !errors.Is(err, ErrRepairOutcomeUnknown) {
+		if _, err := RunRepairDeleteIntent(ctx, st, expected); !errors.Is(err, ErrRepairOutcomeUnknown) {
 			t.Fatalf("landed=%v returned %v", landed, err)
 		}
 		if landed {
@@ -87,10 +86,10 @@ func TestRunRepairDeleteIntent_InterruptAtEveryStep(t *testing.T) {
 			s.h.Gen++
 			s.h.List = expected.Cursor.clone()
 			s.h.List.Target.Gen++
-			if _, err := RunRepairDeleteIntent(ctx, s, expected, missing); !errors.Is(err, ErrPrecondition) || s.h.List == nil {
+			if _, err := RunRepairDeleteIntent(ctx, s, expected); !errors.Is(err, ErrPrecondition) || s.h.List == nil {
 				t.Fatalf("replay over newer intent: %v", err)
 			}
-		} else if _, err := RunRepairDeleteIntent(ctx, s, expected, missing); err != nil || s.h.List != nil {
+		} else if _, err := RunRepairDeleteIntent(ctx, s, expected); err != nil || s.h.List != nil {
 			t.Fatalf("replay over original intent: %v", err)
 		}
 	}

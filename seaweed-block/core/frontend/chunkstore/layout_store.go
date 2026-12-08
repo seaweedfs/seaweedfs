@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 const (
@@ -122,7 +123,14 @@ func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next l
 	if expectedGen == 0 {
 		err = s.f.CreateEntry(ctx, s.root, e, true)
 	} else {
+		if ctx.Err() != nil && cause == layout.CauseRepairDeleteIntent {
+			return ctx.Err()
+		}
 		err = s.f.UpdateEntry(ctx, s.root, e, map[string][]byte{layoutGen: []byte(strconv.FormatUint(expectedGen, 10)), layoutVolume: []byte(s.id.String())})
+		if cause == layout.CauseRepairDeleteIntent && err != nil &&
+			!errors.Is(layoutError(err), layout.ErrPrecondition) && !answer.DefiniteAnswer(err) {
+			err = fmt.Errorf("%w: %w", layout.ErrRepairOutcomeUnknown, err)
+		}
 	}
 	if err == nil {
 		s.headWrites.record(cause)

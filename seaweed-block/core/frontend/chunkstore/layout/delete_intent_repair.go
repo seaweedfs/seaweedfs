@@ -3,7 +3,6 @@ package layout
 import (
 	"context"
 	"errors"
-	"fmt"
 )
 
 var ErrRepairOutcomeUnknown = errors.New("layout: delete intent repair outcome unknown")
@@ -19,7 +18,7 @@ type RepairIntentExpectation struct {
 
 // InspectDeleteIntent returns an expectation only on positive missing-page
 // evidence while HEAD still names the same cursor.
-func InspectDeleteIntent(ctx context.Context, st ListChainStore, blobNotFound func(error) bool) (RepairIntentExpectation, error) {
+func InspectDeleteIntent(ctx context.Context, st ListChainStore) (RepairIntentExpectation, error) {
 	h, found, err := st.ReadHead(ctx)
 	if err != nil {
 		return RepairIntentExpectation{}, err
@@ -33,7 +32,7 @@ func InspectDeleteIntent(ctx context.Context, st ListChainStore, blobNotFound fu
 	}
 	if _, err := readListPage(ctx, st, h.VolumeID, *c); err == nil {
 		return RepairIntentExpectation{}, ErrRepairPagePresent
-	} else if !errors.Is(err, ErrListPageMissing) && !blobNotFound(err) {
+	} else if !errors.Is(err, ErrListPageMissing) {
 		return RepairIntentExpectation{}, err
 	}
 	now, found, err := st.ReadHead(ctx)
@@ -48,8 +47,8 @@ func InspectDeleteIntent(ctx context.Context, st ListChainStore, blobNotFound fu
 
 // RunRepairDeleteIntent clears only the proven missing cursor via one HEAD
 // CAS. It neither consumes a page nor authorizes any physical collection.
-func RunRepairDeleteIntent(ctx context.Context, st ListChainStore, want RepairIntentExpectation, blobNotFound func(error) bool) (Head, error) {
-	seen, err := InspectDeleteIntent(ctx, st, blobNotFound)
+func RunRepairDeleteIntent(ctx context.Context, st ListChainStore, want RepairIntentExpectation) (Head, error) {
+	seen, err := InspectDeleteIntent(ctx, st)
 	if err != nil {
 		return Head{}, err
 	}
@@ -70,13 +69,4 @@ func RunRepairDeleteIntent(ctx context.Context, st ListChainStore, want RepairIn
 		next.List = nil
 		return next, true, nil
 	})
-}
-
-func repairDeleteIntentWriteError(err error) error {
-	if errors.Is(err, ErrPrecondition) {
-		return err
-	}
-	// The write was attempted. A later HEAD cannot attribute a clear to
-	// this invocation, so retain uncertainty if its reply was lost.
-	return fmt.Errorf("%w: %w", ErrRepairOutcomeUnknown, err)
 }
