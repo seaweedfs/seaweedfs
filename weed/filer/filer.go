@@ -153,7 +153,7 @@ type Filer struct {
 	flushCtx    context.Context
 	flushCancel context.CancelFunc
 	// assignPool hands out the file ids of uploads, drawn from the master in
-	// batches. Nil for Filer literals built without NewFiler.
+	// batches. Nil until InitAssignPool.
 	assignPool *assignPool
 }
 
@@ -177,7 +177,6 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 		directoryCreateLock: util.NewLockTable[util.FullPath](),
 	}
 	f.flushCtx, f.flushCancel = context.WithCancel(context.Background())
-	f.initAssignPool()
 	if f.UniqueFilerId < 0 {
 		f.UniqueFilerId = -f.UniqueFilerId
 	}

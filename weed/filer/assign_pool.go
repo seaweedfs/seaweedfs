@@ -51,9 +51,9 @@ const (
 	assignPoolRefillTimeout = 30 * time.Second
 )
 
-// initAssignPool makes the pool Assign hands file ids out of. The master
+// InitAssignPool makes the pool Assign hands file ids out of. The master
 // client tells it when a volume leaves a server.
-func (f *Filer) initAssignPool() {
+func (f *Filer) InitAssignPool() {
 	f.assignPool = newAssignPool(func(ctx context.Context, grpcDialOption grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
 		return operation.Assign(ctx, f.GetMaster, grpcDialOption, requests[0], requests[1:]...)
 	}, func(vid uint32) ([]wdclient.Location, bool) {
