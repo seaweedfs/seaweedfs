@@ -184,6 +184,16 @@ type GetIndexResponse struct {
 	Index *Index `json:"index"`
 }
 
+type UpdateIndexModeRequest struct {
+	IndexArn         string `json:"indexArn"`
+	IndexMode        string `json:"indexMode"`
+	IndexName        string `json:"indexName"`
+	VectorBucketName string `json:"vectorBucketName"`
+	VectorBucketArn  string `json:"vectorBucketArn"`
+}
+
+type UpdateIndexModeResponse struct{}
+
 type ListIndexesRequest struct {
 	MaxResults       *int   `json:"maxResults"`
 	NextToken        string `json:"nextToken"`

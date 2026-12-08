@@ -30,3 +30,25 @@ func TestIndexAndBucketReportEnhancedMode(t *testing.T) {
 		t.Fatalf("defaultIndexMode = %q, want ENHANCED", bucket.VectorBucket.DefaultIndexMode)
 	}
 }
+
+func TestUpdateIndexModeAcceptsOnlyEnhanced(t *testing.T) {
+	s, c := newTagClient(t)
+	c.setup("vec-bucket", "idx")
+
+	code, body := c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{VectorBucketName: "vec-bucket", IndexName: "idx", IndexMode: "ENHANCED"})
+	mustStatus(t, "ENHANCED by name", code, body, http.StatusOK)
+	if body != "{}" && body != "{}\n" {
+		t.Fatalf("UpdateIndexMode body = %q, want {}", body)
+	}
+	code, body = c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{IndexArn: s.indexArn("vec-bucket", "idx"), IndexMode: "ENHANCED"})
+	mustStatus(t, "ENHANCED by ARN", code, body, http.StatusOK)
+
+	for _, mode := range []string{"CLASSIC", "", "enhanced"} {
+		code, body = c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{VectorBucketName: "vec-bucket", IndexName: "idx", IndexMode: mode})
+		mustStatus(t, "mode "+mode, code, body, http.StatusBadRequest)
+	}
+	code, body = c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{VectorBucketName: "vec-bucket", IndexName: "missing", IndexMode: "ENHANCED"})
+	mustStatus(t, "missing index", code, body, http.StatusNotFound)
+	code, body = c.op("stranger", "UpdateIndexMode", &UpdateIndexModeRequest{VectorBucketName: "vec-bucket", IndexName: "idx", IndexMode: "ENHANCED"})
+	mustStatus(t, "stranger", code, body, http.StatusForbidden)
+}

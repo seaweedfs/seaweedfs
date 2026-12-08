@@ -38,6 +38,7 @@ var handlers = map[string]func(*Server, http.ResponseWriter, *http.Request){
 	"GetIndex":                 (*Server).handleGetIndex,
 	"ListIndexes":              (*Server).handleListIndexes,
 	"DeleteIndex":              (*Server).handleDeleteIndex,
+	"UpdateIndexMode":          (*Server).handleUpdateIndexMode,
 	"PutVectors":               (*Server).handlePutVectors,
 	"GetVectors":               (*Server).handleGetVectors,
 	"ListVectors":              (*Server).handleListVectors,
