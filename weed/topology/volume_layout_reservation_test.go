@@ -158,3 +158,23 @@ func TestHeartbeatBetweenChargeAndReservationCountsTheDrawOnce(t *testing.T) {
 		t.Fatalf("effective size %d, want the draw counted once on top of 2000", got)
 	}
 }
+
+func TestReservationPastTheLimitTakesTheVolumeOut(t *testing.T) {
+	_, vl := setupPickTest(t, reservationLayout, 10000)
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 8000, 0, true)
+	if got := effectiveSizeOf(vl); got != 8000 {
+		t.Fatalf("effective size %d, want the reported 8000", got)
+	}
+	if vl.RecordAssign(1, 1000) {
+		t.Fatalf("a charge under the limit marked the volume full")
+	}
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 9500, 0, true)
+	if !vl.reserveAssign(1, 1000) {
+		t.Fatalf("a reservation that commits the volume past its limit left it writable")
+	}
+	if w, _ := vl.GetWritableVolumeCount(); w != 0 {
+		t.Fatalf("a volume committed past its limit is still writable")
+	}
+}

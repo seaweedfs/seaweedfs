@@ -572,6 +572,12 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 	if pendingDelta > 0 {
 		st.effectiveSize += uint64(pendingDelta)
 	}
+	return vl.checkAssignedCapacity(vid, st)
+}
+
+// checkAssignedCapacity takes a volume whose estimate an assign just raised off
+// the writable list once it is full, or marks it crowded.
+func (vl *VolumeLayout) checkAssignedCapacity(vid needle.VolumeId, st *volumeSizeTracking) (reachedCapacity bool) {
 	if st.effectiveSize >= vl.volumeSizeLimit {
 		if vl.removeFromWritable(vid) {
 			st.fullSince = time.Now()
@@ -591,12 +597,12 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 // by RecordAssign, pending while its holder may still place writes from it.
 // Raising the estimate to the floor rather than adding to it keeps a heartbeat
 // landing in between from counting the draw twice.
-func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) {
+func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) (reachedCapacity bool) {
 	vl.accessLock.Lock()
 	defer vl.accessLock.Unlock()
 	st := vl.sizeTracking[vid]
 	if st == nil || size == 0 {
-		return
+		return false
 	}
 	now := time.Now()
 	until := now.Add(batchReservationTTL)
@@ -606,6 +612,7 @@ func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) {
 		st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, until: until})
 	}
 	st.effectiveSize = max(st.effectiveSize, st.reservedFloor(now))
+	return vl.checkAssignedCapacity(vid, st)
 }
 
 // AdjustActiveVolumeCountForFull decrements the active volume count on each
