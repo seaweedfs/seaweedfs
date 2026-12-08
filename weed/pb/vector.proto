@@ -136,6 +136,13 @@ message QueryVectorsRequest {
   bool return_metadata = 6;
   bool return_distance = 7;
   bool return_data = 8;
+  // A page lease the read must find on table.version, carrying
+  // request_digest; every later page of a paged query names the first's.
+  string page_lease = 9;
+  // Take a page lease on the version read, lasting this many seconds.
+  uint32 page_lease_seconds = 10;
+  // Lowercase hex digest of the paged request, recorded in its page lease.
+  string request_digest = 11;
 }
 
 message QueryResult {
@@ -147,6 +154,10 @@ message QueryResult {
 
 message QueryVectorsResponse {
   repeated QueryResult vectors = 1;
+  // The dataset version the query read.
+  uint64 version = 2;
+  // The page lease taken for page_lease_seconds.
+  string page_lease = 3;
 }
 
 message FilterStatsRequest {
