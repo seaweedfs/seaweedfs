@@ -24,7 +24,10 @@ const (
 	// 40 KB on CLASSIC).
 	vectorMetadataMaxBytes = 100 * 1024
 	// vectorFilterableMetadataMaxBytes is the filterable metadata size per vector.
-	vectorFilterableMetadataMaxBytes = 2 * 1024
+	vectorFilterableMetadataMaxBytes = 40 * 1024
+	// filterableStringMaxBytes bounds each filterable string value, including
+	// each element of a string list.
+	filterableStringMaxBytes = 2 * 1024
 	// vectorMetadataMaxKeys is the number of metadata keys per vector.
 	vectorMetadataMaxKeys = 50
 	// indexNonFilterableMaxKeys and nonFilterableKeyMaxLength bound
@@ -111,6 +114,10 @@ func checkVectorMetadata(key string, metadata map[string]interface{}, cfg *Metad
 		total += size
 		if !slices.Contains(nonFilterable, k) {
 			filterable += size
+			if n, over := oversizedString(v); over {
+				return fmt.Errorf("vector %q metadata %q has a %d-byte string, the maximum for a filterable value is %d; declare large keys in nonFilterableMetadataKeys",
+					key, k, n, filterableStringMaxBytes)
+			}
 		}
 	}
 	if total > vectorMetadataMaxBytes {
@@ -134,4 +141,20 @@ func metadataEntrySize(k string, v interface{}) (int, error) {
 		return 0, err
 	}
 	return len(encodedKey) + 1 + len(encodedValue) + 1, nil
+}
+
+// oversizedString reports the byte length of a string value, or of the first
+// list element, longer than filterableStringMaxBytes.
+func oversizedString(v interface{}) (int, bool) {
+	switch v := v.(type) {
+	case string:
+		return len(v), len(v) > filterableStringMaxBytes
+	case []interface{}:
+		for _, item := range v {
+			if s, ok := item.(string); ok && len(s) > filterableStringMaxBytes {
+				return len(s), true
+			}
+		}
+	}
+	return 0, false
 }
