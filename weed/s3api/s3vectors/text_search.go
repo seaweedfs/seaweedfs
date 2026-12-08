@@ -190,27 +190,30 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "ValidationException", update.Delete[0]+" is not a text-search field")
 		return
 	}
-	if _, err := s.vectors.UpdateTextSearchFields(r.Context(), update); err != nil && !s.addApplied(r.Context(), update, err) {
-		if status.Code(err) == codes.Unimplemented {
-			err = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
-		}
-		vectorErr(w, r, arns, err)
-		return
+	_, engineErr := s.vectors.UpdateTextSearchFields(r.Context(), update)
+	if engineErr != nil && s.addApplied(r.Context(), update, engineErr) {
+		engineErr = nil
 	}
 	// An index deleted and created again under the name meanwhile took the
-	// added field unmarked.
+	// added field unmarked, whatever the reply: an add whose reply was lost
+	// may have committed, and a marker on an index without fields only
+	// costs GetIndex an engine call.
 	if len(update.Add) > 0 {
 		current, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
-		if err != nil && !strings.HasPrefix(catalogErrCode(err), "NoSuch") {
-			catalogErr(w, err)
+		if err == nil && !hasTextSearch(current) {
+			err = s.markTextSearch(r.Context(), arns, current)
+		}
+		if err != nil && !strings.HasPrefix(catalogErrCode(err), "NoSuch") && engineErr == nil {
+			markErr(w, err)
 			return
 		}
-		if err == nil && !hasTextSearch(current) {
-			if err := s.markTextSearch(r.Context(), arns, current); err != nil {
-				markErr(w, err)
-				return
-			}
+	}
+	if engineErr != nil {
+		if status.Code(engineErr) == codes.Unimplemented {
+			engineErr = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
 		}
+		vectorErr(w, r, arns, engineErr)
+		return
 	}
 	writeJSON(w, http.StatusOK, &UpdateMetadataConfigurationResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
