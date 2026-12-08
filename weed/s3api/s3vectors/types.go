@@ -96,6 +96,7 @@ type VectorBucket struct {
 	VectorBucketName        string                 `json:"vectorBucketName"`
 	CreationTime            time.Time              `json:"creationTime"`
 	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	DefaultIndexMode        string                 `json:"defaultIndexMode"`
 }
 
 type ListVectorBucketsRequest struct {
@@ -173,6 +174,7 @@ type Index struct {
 	Dimension             int32                  `json:"dimension"`
 	DistanceMetric        string                 `json:"distanceMetric"`
 	IndexArn              string                 `json:"indexArn"`
+	IndexMode             string                 `json:"indexMode"`
 	IndexName             string                 `json:"indexName"`
 	MetadataConfiguration *MetadataConfiguration `json:"metadataConfiguration,omitempty"`
 	VectorBucketName      string                 `json:"vectorBucketName"`

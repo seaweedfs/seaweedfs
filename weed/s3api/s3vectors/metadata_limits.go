@@ -12,8 +12,11 @@ import (
 // metadata configuration, and on a query's filter, from
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-limitations.html.
 // Where AWS differs by index mode the ENHANCED value applies: this
-// implementation prefilters, as ENHANCED indexes do, and takes no indexMode.
+// implementation prefilters, as ENHANCED indexes do, so every index and
+// bucket reports that mode.
 const (
+	indexModeEnhanced = "ENHANCED"
+
 	// vectorKeyMaxLength is the PutInputVector key length limit.
 	vectorKeyMaxLength = 1024
 	// vectorMetadataMaxBytes is the total metadata size per vector, which

@@ -344,6 +344,7 @@ func (s *Server) handleGetVectorBucket(w http.ResponseWriter, r *http.Request) {
 		VectorBucketArn:  s.vectorBucketArn(arns.bucket),
 		VectorBucketName: arns.bucket,
 		CreationTime:     record.CreatedAt,
+		DefaultIndexMode: indexModeEnhanced,
 	}
 	if cfg, ok := record.EncryptionConfiguration["sseAlgorithm"]; ok {
 		bucket.EncryptionConfiguration = map[string]interface{}{"sseType": cfg}
@@ -1317,6 +1318,7 @@ func indexFromRecord(s *Server, bucket, name string, m map[string]interface{}) *
 		IndexName:        name,
 		VectorBucketName: bucket,
 		DataType:         "float32",
+		IndexMode:        indexModeEnhanced,
 	}
 	if created, ok := m["createdAt"].(string); ok {
 		idx.CreationTime, _ = time.Parse(time.RFC3339, created)
