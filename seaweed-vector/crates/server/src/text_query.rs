@@ -261,6 +261,7 @@ impl VectorServer {
             &page_lease,
             started,
             self.query_text_within(req),
+            |response: &pb::QueryTextVectorsResponse| response.page_lease.as_str(),
         )
         .await
     }

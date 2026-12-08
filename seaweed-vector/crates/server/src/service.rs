@@ -54,8 +54,10 @@ pub(crate) fn read_deadline(
             Status::unavailable("the query outran the token it would issue; retry it"),
         ));
     }
-    let (expiry, _) = page_lease::parts(page_lease)?;
-    let Some(at) = expires_at(expiry) else {
+    if page_lease.is_empty() {
+        return None;
+    }
+    let Some(at) = page_lease::parts(page_lease).and_then(|(expiry, _)| expires_at(expiry)) else {
         return Some((
             Duration::ZERO,
             Status::invalid_argument(PageLeaseError::Invalid.to_string()),
@@ -89,6 +91,7 @@ pub(crate) async fn within_deadline<T>(
     page_lease: &str,
     started: std::time::Instant,
     request: impl std::future::Future<Output = Result<T, Status>>,
+    issued: impl Fn(&T) -> &str,
 ) -> Result<T, Status> {
     if !page_lease.is_empty() && lease_seconds > 0 {
         return Err(Status::invalid_argument(
@@ -100,9 +103,22 @@ pub(crate) async fn within_deadline<T>(
     else {
         return request.await;
     };
+    if budget.is_zero() {
+        return Err(expired);
+    }
     let deadline = tokio::time::Instant::from_std(started) + budget;
     match tokio::time::timeout_at(deadline, request).await {
         Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
+        // The lease the response hands out must still be live as it is
+        // accepted.
+        Ok(Ok(response))
+            if !issued(&response).is_empty()
+                && !live(issued(&response), std::time::SystemTime::now()) =>
+        {
+            Err(Status::unavailable(
+                "the page lease expired as it was taken; retry",
+            ))
+        }
         Ok(result) => result,
         Err(_) => Err(expired),
     }
@@ -1563,6 +1579,7 @@ impl VectorServer {
             &page_lease,
             started,
             self.query_within(req, indexed_only, started),
+            |response: &Response<pb::QueryVectorsResponse>| response.get_ref().page_lease.as_str(),
         )
         .await
     }
