@@ -25,10 +25,16 @@ func TestClearCacheDirStopsTheChunkCache(t *testing.T) {
 	// test. A second Shutdown after ClearCacheDir does nothing.
 	t.Cleanup(cache.Shutdown)
 	wfs.chunkCache = cache
+	// A cache with a floor gives disk space back exactly when its layers got
+	// room, and then it keeps disk files. With no room above the floor, no
+	// part of a file fits in it.
+	if cache.GetMaxFilePartSizeInCache() == 0 {
+		wfs.ClearCacheDir()
+		t.Skip("no room above the floor on this disk, so the cache keeps no disk files and gives nothing back")
+	}
 	// The loop runs in a goroutine of its own, which may not have started yet.
 	if !waitForGivingBack(cache, true) {
-		wfs.ClearCacheDir()
-		t.Skip("the cache keeps no disk files here (no room above the floor), so it gives nothing back")
+		t.Fatal("the cache keeps disk files, but its loop giving disk space back never started")
 	}
 
 	wfs.ClearCacheDir()
