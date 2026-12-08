@@ -960,6 +960,11 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
 	}
+	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+		// an id made from the clock reserves none after it: the next one
+		// can be this one plus one
+		count = 1
+	}
 	// Track estimated assigned bytes to spread load between heartbeats. A flat
 	// fallback overcharges a small-file workload enough to mark near-empty
 	// volumes full, so prefer the volume's own average.
@@ -1155,11 +1160,32 @@ func (t *Topology) DecayQuietVolumeSizes() {
 	}
 }
 
+func (s *VolumeLayoutStats) Add(other VolumeLayoutStats) {
+	s.TotalSize += other.TotalSize
+	s.UsedSize += other.UsedSize
+	s.LogicalUsedSize += other.LogicalUsedSize
+	s.FileCount += other.FileCount
+}
+
 // CollectionVolumeStats aggregates stats across all volume layouts and EC
 // volumes of one collection, or across every collection when collectionName is
 // empty.
 func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutStats {
 	ret := &VolumeLayoutStats{}
+	for _, stats := range t.volumeStatsByCollection(collectionName) {
+		ret.Add(stats)
+	}
+	return ret
+}
+
+// VolumeStatsByCollection is CollectionVolumeStats of every collection, from
+// one walk of the topology.
+func (t *Topology) VolumeStatsByCollection() map[string]VolumeLayoutStats {
+	return t.volumeStatsByCollection("")
+}
+
+func (t *Topology) volumeStatsByCollection(collectionName string) map[string]VolumeLayoutStats {
+	ret := make(map[string]VolumeLayoutStats)
 	var collections []*Collection
 	if collectionName == "" {
 		for _, c := range t.collectionMap.Items() {
@@ -1169,21 +1195,19 @@ func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutSta
 		collections = append(collections, c)
 	}
 	for _, c := range collections {
+		stats := ret[c.Name]
 		for _, vl := range c.GetAllVolumeLayouts() {
-			stats := vl.Stats()
-			ret.TotalSize += stats.TotalSize
-			ret.UsedSize += stats.UsedSize
-			ret.LogicalUsedSize += stats.LogicalUsedSize
-			ret.FileCount += stats.FileCount
+			stats.Add(*vl.Stats())
 		}
+		ret[c.Name] = stats
 	}
 	// EC volumes live outside collectionMap, so a collection whose volumes are
 	// all encoded has no layout left to report them
-	ecStats := t.CollectionEcVolumeStats(collectionName)
-	ret.TotalSize += ecStats.TotalSize
-	ret.UsedSize += ecStats.UsedSize
-	ret.LogicalUsedSize += ecStats.LogicalUsedSize
-	ret.FileCount += ecStats.FileCount
+	for name, ecStats := range t.ecVolumeStatsByCollection(collectionName) {
+		stats := ret[name]
+		stats.Add(ecStats)
+		ret[name] = stats
+	}
 	return ret
 }
 
@@ -1359,11 +1383,11 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	}
 	quarantine := func(n *DataNode, vl *VolumeLayout) {
 		q := quarantinedVolume{n.Id(), v.Id}
+		t.quarantineLock.Lock()
 		reported := false
 		if vi, err := n.GetVolumesById(v.Id); err == nil {
 			reported = vi.ReadOnly
 		}
-		t.quarantineLock.Lock()
 		_, loaded := t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
 		if vl != nil {
 			vl.SetVolumeQuarantined(n, v.Id)

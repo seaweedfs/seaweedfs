@@ -1149,7 +1149,7 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
   refuses the same request id as a changed request (`operation_conflict`, exit 1), and the command names the replay to
   run. For a replay, replace `--expires` with `--expires-at-ns N`, using the first run's printed value and all the other original
   parameters. If it was not recorded, read the holder's snapshot list
-  (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`): the entry whose `operationID` is the request id
+  (`GET http://STATUS_ADDR/chunk/snapshots?volume=VOLUME&prefix=NAME`): the entry named NAME whose `operationID` is the request id
   carries that request's `expiresAtNs`. Or use `ops chunk show --master MASTER --volume VOLUME --chunk-filer FILER
   --chunk-path CHUNK_PATH` to read the named entry under `head.Snapshots`; only when its `Meta.Operation.id` matches the
   original request id may you take its `Meta.ExpiresNs` as that request's expiry. If the matching published entry is

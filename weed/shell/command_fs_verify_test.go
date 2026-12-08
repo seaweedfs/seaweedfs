@@ -201,7 +201,7 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		verified, missing, _ := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("expected verification failure for missing needle")
 		}
@@ -217,7 +217,7 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc, loc)
 
-		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		verified, missing, _ := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if !verified || len(missing) != 0 {
 			t.Errorf("verified=%v missing=%d, want verified and none missing", verified, len(missing))
 		}
@@ -234,7 +234,7 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		defer missingCleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, missingLoc, healthyLoc)
 
-		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		verified, missing, _ := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("a replica missing the needle must fail verification")
 		}
@@ -252,7 +252,7 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 		concurrency := 2
 		c.concurrency = &concurrency
 
-		verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
+		verified, missing, _ := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{deadChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified || len(missing) != 1 {
 			t.Errorf("concurrent verification = (%v, %d missing), want (false, 1)", verified, len(missing))
 		}
@@ -270,14 +270,14 @@ func TestFsVerifyRestoreChecksChunksPastAnUnknownVolume(t *testing.T) {
 	defer cleanup()
 	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-	verified, missing := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
+	verified, missing, _ := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
 	if verified || len(missing) != 0 {
 		t.Fatalf("without a restore source: verified=%v missing=%d, want the scan to stop", verified, len(missing))
 	}
 	c.restore = &restoreSource{}
-	verified, missing = c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
-	if verified || len(missing) != 1 || missing[0] != lost {
-		t.Fatalf("with a restore source: verified=%v missing=%v, want the lost chunk", verified, missing)
+	verified, missing, unknownVolume := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
+	if verified || len(missing) != 1 || missing[0] != lost || !unknownVolume {
+		t.Fatalf("with a restore source: verified=%v missing=%v unknownVolume=%v, want the lost chunk and the unknown volume reported", verified, missing, unknownVolume)
 	}
 }
 
@@ -407,7 +407,7 @@ func TestFsVerifyManifestResolutionFailure(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-		verified, missing := c.resolveAndVerify("/buckets/b/file",
+		verified, missing, _ := c.resolveAndVerify("/buckets/b/file",
 			[]*filer_pb.FileChunk{manifestChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("entry with an unresolvable manifest must not count as verified")
@@ -431,7 +431,7 @@ func TestFsVerifyManifestResolutionFailure(t *testing.T) {
 		defer cleanup()
 		c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-		verified, missing := c.resolveAndVerify("/buckets/b/file",
+		verified, missing, _ := c.resolveAndVerify("/buckets/b/file",
 			[]*filer_pb.FileChunk{manifestChunk}, atomic.NewUint64(0), &sync.WaitGroup{})
 		if verified {
 			t.Error("entry with a missing manifest needle must not count as verified")
@@ -457,7 +457,7 @@ func TestFsVerifyIgnoresChunksPastAManifestSpan(t *testing.T) {
 	commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
 	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-	verified, missing := c.resolveAndVerify("/buckets/b/file",
+	verified, missing, _ := c.resolveAndVerify("/buckets/b/file",
 		[]*filer_pb.FileChunk{shortened}, atomic.NewUint64(0), &sync.WaitGroup{})
 	if !verified || len(missing) != 0 {
 		t.Fatalf("verified=%v missing=%d, want the needle past the span ignored", verified, len(missing))
@@ -482,7 +482,7 @@ func TestFsVerifyFindsMissingNestedManifest(t *testing.T) {
 	commandEnv.MasterClient = wdclient.NewMasterClient(grpc.WithTransportCredentials(insecure.NewCredentials()), "", "shell", "", "", "", pb.ServerDiscovery{})
 	c := newFsVerifyTestCommand(t, commandEnv, &bytes.Buffer{}, loc)
 
-	verified, missing := c.resolveAndVerify("/buckets/b/file", []*filer_pb.FileChunk{parent}, atomic.NewUint64(0), &sync.WaitGroup{})
+	verified, missing, _ := c.resolveAndVerify("/buckets/b/file", []*filer_pb.FileChunk{parent}, atomic.NewUint64(0), &sync.WaitGroup{})
 	if verified || len(missing) != 1 || missing[0].GetFileIdString() != nested.GetFileIdString() {
 		t.Fatalf("verified=%v missing=%v, want only the nested manifest missing", verified, missing)
 	}

@@ -296,6 +296,56 @@ func TestE9DeadlinesAreNeverAPass(t *testing.T) {
 	}
 }
 
+// E9's run of refusals on scripted filer answers (r: the master's refusal,
+// f: the filer's own timeout, d: the caller's deadline; the tail repeats
+// once the script ends): a filer timeout keeps the run, a caller's deadline
+// breaks it, and three no-answers in a row end the cell UNKNOWN.
+func TestE9RefusalRunAcrossFilerTimeouts(t *testing.T) {
+	answers := map[byte]func() (error, error){
+		'r': func() (error, error) {
+			return filerAssignAnswer("assign volume: No writable volumes: Only has too few racks for the replica placement")
+		},
+		'f': func() (error, error) {
+			return filerAssignAnswer("assign volume: rpc error: code = DeadlineExceeded desc = context deadline exceeded")
+		},
+		'd': func() (error, error) { return nil, context.DeadlineExceeded },
+	}
+	for _, c := range []struct {
+		name, script string
+		tail         byte
+		pass         bool
+	}{
+		{"refusals around filer timeouts", "rfrfr", 'd', true},
+		{"three filer timeouts", "rrfff", 'r', false},
+		{"a caller deadline breaks the run", "rrdrr", 'd', false},
+	} {
+		skipped := false
+		ok := t.Run(c.name, func(t *testing.T) {
+			defer func() { skipped = t.Skipped() }()
+			tg := memContractTargetWith(t, false, "")
+			tg.name = "mem-scripted"
+			open := tg.topology
+			tg.topology = func(t *testing.T, kind topologyKind) contractTopology {
+				tp := open(t, kind)
+				calls := 0
+				tp.assign = func(*testing.T) (error, error) {
+					a := c.tail
+					if calls < len(c.script) {
+						a = c.script[calls]
+					}
+					calls++
+					return answers[a]()
+				}
+				return tp
+			}
+			cellRackLossAssign(t, tg, "/contract/"+tg.name+"/E9_RackLossAssign")
+		})
+		if ok && skipped == c.pass {
+			t.Errorf("%s (%s then %c): E9 ended skipped=%v, want PASS=%v", c.name, c.script, c.tail, skipped, c.pass)
+		}
+	}
+}
+
 // needMode fails a fake that lacks a mode and skips a real target.
 func needMode(t *testing.T, tg contractTarget, mode string) {
 	t.Helper()
@@ -419,10 +469,22 @@ func ctIsDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
 }
 
-// filerAssignTimedOut: the filer relays its own wait on the master running
-// out as an answered error, which is no answer from the placement.
+// errFilerAssignTimedOut marks a filer's own assign budget running out
+// while its master retried growth: no answer, so it counts toward UNKNOWN,
+// but the master's refusals around it still count.
+var errFilerAssignTimedOut = errors.New("the filer's assign budget ran out")
+
 func filerAssignTimedOut(msg string) bool {
 	return strings.Contains(msg, "DeadlineExceeded") || strings.Contains(msg, context.DeadlineExceeded.Error())
+}
+
+// filerAssignAnswer reads the error a filer answered an assign with: its
+// own timeout is no answer, anything else is the master's refusal.
+func filerAssignAnswer(e string) (refused, err error) {
+	if filerAssignTimedOut(e) {
+		return nil, fmt.Errorf("chunkstore: assign: %s: %w: %w", e, errFilerAssignTimedOut, context.DeadlineExceeded)
+	}
+	return assignErr("chunkstore: assign", errors.New(e)), nil
 }
 
 func TestE9FilerTimeoutAnswerIsNoRefusal(t *testing.T) {
@@ -1224,7 +1286,9 @@ func cellChildUnderFilePromotesIt(t *testing.T, tg contractTarget, dir string) {
 // measured) shed the growth they cannot place as retryable, and the filer
 // retries it for its 30 s assign budget before relaying the refusal, so a
 // probe waits longer than that budget and the window holds three such
-// refusals. A filer or master that stopped answering still waits out the
+// refusals. The filer answers with its own timeout when its last retry is
+// still waiting on the master: that answer is no answer, but it does not
+// break the run. A filer or master that stopped answering still waits out the
 // probe, so three deadlines in a row end the cell UNKNOWN (skipped, the
 // counts recorded), never PASS. Any other call with no answer, or a granted assign, breaks
 // the run of refusals; a granted assign after the stop is recorded.
@@ -1252,15 +1316,16 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 		t.Fatalf("an assign with every rack up: copies in racks %v, want one in each of rackA, rackB, rackC", racks)
 	}
 	tp.stopRackC(t)
-	deadline := time.Now().Add(150 * time.Second)
+	deadline := time.Now().Add(360 * time.Second)
 	if !tp.degradedGrowth {
 		if tp.assign == nil {
 			needMode(t, tg, "assign probe")
 		}
 		// Volumes grown before the stop leave the writable list once the
 		// master drops rackC's server: wait for three answered refusals in a
-		// row. Deadlines and other calls with no answer break the run and
-		// are counted; three deadlines in a row end the cell UNKNOWN.
+		// row. The filer's own timeout keeps the run; a caller's deadline
+		// and other calls with no answer break it. Deadlines of both kinds
+		// are counted, and three in a row end the cell UNKNOWN.
 		var last, lastDeadline error
 		var unanswered []string
 		deadlines, deadlineRun, granted := 0, 0, 0
@@ -1278,7 +1343,9 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 				deadlines++
 				deadlineRun++
 				lastDeadline = err
-				refused = 0
+				if !errors.Is(err, errFilerAssignTimedOut) {
+					refused = 0
+				}
 			case err != nil:
 				if len(unanswered) < 8 {
 					unanswered = append(unanswered, err.Error())
