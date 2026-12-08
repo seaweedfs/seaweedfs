@@ -58,22 +58,19 @@ type sizeReservation struct {
 // batchReservationTTL covers the longest a filer hands out ids from one draw.
 const batchReservationTTL = 2 * time.Minute
 
-// reservedFloor drops the reservations that ran out and returns the size the
-// volume reaches once the live ones are written.
+// reservedFloor drops the reservations that ran out and returns the least size
+// the volume reaches once the live ones are written: each draw's bytes and
+// those of the draws after it land on top of the size it saw.
 func (st *volumeSizeTracking) reservedFloor(now time.Time) (floor uint64) {
 	st.reservations = slices.DeleteFunc(st.reservations, func(r sizeReservation) bool {
 		return !now.Before(r.until)
 	})
-	if len(st.reservations) == 0 {
-		return 0
-	}
-	floor = st.reservations[0].base
 	var reserved uint64
-	for _, r := range st.reservations {
-		floor = min(floor, r.base)
-		reserved += r.size
+	for i := len(st.reservations) - 1; i >= 0; i-- {
+		reserved += st.reservations[i].size
+		floor = max(floor, st.reservations[i].base+reserved)
 	}
-	return floor + reserved
+	return floor
 }
 
 // capacityRecoveryDelay is the minimum time a volume must stay out of the

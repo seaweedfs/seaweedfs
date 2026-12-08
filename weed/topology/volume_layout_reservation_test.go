@@ -128,3 +128,22 @@ func TestMergedDrawsKeepTheFirstExpiry(t *testing.T) {
 		t.Fatalf("reservations %+v: a draw merged into another must not push its expiry out", rs)
 	}
 }
+
+func TestLaterDrawKeepsItsOwnBase(t *testing.T) {
+	_, vl := setupPickTest(t, reservationLayout, 100000)
+	vl.reserveAssign(1, 100)
+	vl.RecordAssign(1, 100)
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 3000, 0, true)
+
+	vl.accessLock.Lock()
+	vl.sizeTracking[1].reservations[0].until = time.Now().Add(batchReservationTTL - 2*time.Second)
+	vl.accessLock.Unlock()
+	vl.reserveAssign(1, 100)
+	vl.RecordAssign(1, 100)
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 3000, 0, true)
+	if got := effectiveSizeOf(vl); got < 3100 {
+		t.Fatalf("effective size %d decayed a live batch drawn at 3000, want at least 3100", got)
+	}
+}
