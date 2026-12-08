@@ -1399,3 +1399,19 @@ func TestGetServesOneVersion(t *testing.T) {
 	assert.Equal(t, `"`+util.Md5String([]byte(old))+`"`, etag)
 	assert.Equal(t, old, string(body))
 }
+
+// A file gone by the time GET loads the entry it serves answers 404.
+func TestGetFileRemovedAfterOpen(t *testing.T) {
+	fs, fake := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b/blob": {Name: "blob", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 1}},
+	})
+	removing := afterOpenFS{FileSystem: fs, afterOpen: func() {
+		fake.mu.Lock()
+		delete(fake.entries, "/buckets/b/blob")
+		fake.mu.Unlock()
+	}}
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: removing, LockSystem: webdav.NewMemLS()}}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/buckets/b/blob", nil))
+	assert.Equal(t, http.StatusNotFound, w.Code)
+}

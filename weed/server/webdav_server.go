@@ -341,9 +341,13 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 		return file, err
 	}
 	// the entry Read serves, so the type, size and ETag belong to the bytes sent
-	entry, _, _, lookupErr := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name))
-	if lookupErr != nil || entry == nil {
-		return file, err
+	entry, _, _, err := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name))
+	if err != nil || entry == nil {
+		wf.Close()
+		if err == nil || err == filer_pb.ErrNotFound {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
 	}
 	wf.entry = entry
 	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
