@@ -46,7 +46,7 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 	var unfence func()
 	for {
 		c = t.getOrCreateCollection(collectionName)
-		unfence = c.FenceGrowth()
+		unfence = t.fence(c)
 		if published, stillFound := t.FindCollection(collectionName); stillFound && published == c {
 			break
 		}
@@ -65,11 +65,24 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 		if deleted {
 			c.growth.deleted.Store(true)
 			t.DeleteCollection(collectionName)
+			// unpublished with its fence up, which no longer counts
+			t.fences.Add(-1)
 		} else {
 			unfence()
 		}
 		c.growth.deleteLock.Unlock()
 	}, true
+}
+
+// fence raises c's fence, counted among the topology's from before it goes up
+// until after the returned func lets growth back in.
+func (t *Topology) fence(c *Collection) (unfence func()) {
+	t.fences.Add(1)
+	letIn := c.FenceGrowth()
+	return func() {
+		letIn()
+		t.fences.Add(-1)
+	}
 }
 
 func (c *Collection) isDeleting() bool {
@@ -82,6 +95,9 @@ func (c *Collection) isDeleting() bool {
 // there with file ids it was handed before the fence, as the filer's assign
 // pool would.
 func (t *Topology) MarkFencedVolumesReadOnly(locations ...*master_pb.VolumeLocation) {
+	if t.fences.Load() == 0 {
+		return
+	}
 	var fenced []*Collection
 	for _, item := range t.collectionMap.Items() {
 		if c := item.(*Collection); c.isDeleting() {

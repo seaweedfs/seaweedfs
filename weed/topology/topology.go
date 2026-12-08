@@ -47,6 +47,10 @@ type Topology struct {
 	ecShardMap     map[needle.VolumeId]*EcShardLocations
 	ecShardMapLock sync.RWMutex
 
+	// fences counts the collection fences FenceGrowth holds up, so a
+	// broadcast skips looking for fenced collections while there are none.
+	fences atomic.Int32
+
 	pulse int64
 
 	volumeSizeLimit          uint64
