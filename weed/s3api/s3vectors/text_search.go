@@ -3,6 +3,7 @@ package s3vectors
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -97,9 +98,17 @@ func (s *Server) checkTextSearchEngines(ctx context.Context, arns vectorBucketAR
 	return status.Error(codes.Unavailable, "could not confirm the vector engine supports text-search fields: "+status.Convert(err).Message())
 }
 
+// errIndexInitializing refuses a text-field change while CreateIndex has
+// not finished the index: the change would move the catalog version the
+// create commits against and the schema its retry expects.
+var errIndexInitializing = errors.New("the index is still being created; retry once CreateIndex has finished")
+
 // markTextSearch records on the index that it has text-search fields.
 func (s *Server) markTextSearch(ctx context.Context, arns vectorBucketARNs, record map[string]interface{}) error {
 	for attempt := 0; ; attempt++ {
+		if indexInitializing(record) {
+			return errIndexInitializing
+		}
 		if hasTextSearch(record) {
 			return nil
 		}
@@ -128,6 +137,14 @@ func (s *Server) markTextSearch(ctx context.Context, arns vectorBucketARNs, reco
 	}
 }
 
+func markErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, errIndexInitializing) {
+		writeError(w, http.StatusConflict, "ConflictException", err.Error())
+		return
+	}
+	catalogErr(w, err)
+}
+
 func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *http.Request) {
 	var req UpdateMetadataConfigurationRequest
 	if err := readJSON(r, &req); err != nil {
@@ -154,6 +171,10 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		catalogErr(w, err)
 		return
 	}
+	if indexInitializing(record) {
+		writeError(w, http.StatusConflict, "ConflictException", errIndexInitializing.Error())
+		return
+	}
 	if len(update.Add) > 0 {
 		if err := s.checkTextSearchEngines(r.Context(), arns); err != nil {
 			vectorErr(w, r, arns, err)
@@ -162,7 +183,7 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		// Marked before the engine records the change, so GetIndex never
 		// hides a field the engine holds.
 		if err := s.markTextSearch(r.Context(), arns, record); err != nil {
-			catalogErr(w, err)
+			markErr(w, err)
 			return
 		}
 	} else if !hasTextSearch(record) {
@@ -186,7 +207,7 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		}
 		if err == nil && !hasTextSearch(current) {
 			if err := s.markTextSearch(r.Context(), arns, current); err != nil {
-				catalogErr(w, err)
+				markErr(w, err)
 				return
 			}
 		}
