@@ -872,8 +872,13 @@ impl VectorServer {
             version => dataset.checkout_version(version).await,
         };
         moved.map(Some).map_err(|err| {
-            self.handles.invalidate(&key);
-            open_status(err.into())
+            let status = open_status(err.into());
+            // A version gone from the table, such as an expired page token's,
+            // leaves the handle good for every other read.
+            if table.version == 0 || status.code() != tonic::Code::NotFound {
+                self.handles.invalidate(&key);
+            }
+            status
         })
     }
 
