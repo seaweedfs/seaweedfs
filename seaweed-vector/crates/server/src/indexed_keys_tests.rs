@@ -1221,20 +1221,18 @@ async fn a_tie_wider_than_the_fetch_cap_cannot_be_paged() {
 }
 
 #[tokio::test]
-async fn an_unpaged_query_cuts_a_tie_by_key() {
+async fn an_unpaged_query_cuts_a_short_tie_by_key() {
     let fixture = Fixture::new().await;
-    fixture
-        .put(
-            (0..20)
-                .rev()
-                .map(|i| pb::Vector {
-                    key: format!("t{i:03}"),
-                    data: vector_of(0),
-                    metadata: None,
-                })
-                .collect(),
-        )
-        .await;
+    let mut rows: Vec<pb::Vector> = (0..5)
+        .rev()
+        .map(|i| pb::Vector {
+            key: format!("t{i:03}"),
+            data: vector_of(0),
+            metadata: None,
+        })
+        .collect();
+    rows.extend((1..10).map(|i| row(i, None)));
+    fixture.put(rows).await;
     let hits = fixture
         .server
         .query_vectors(Request::new(pb::QueryVectorsRequest {
