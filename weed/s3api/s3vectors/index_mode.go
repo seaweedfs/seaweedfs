@@ -42,3 +42,25 @@ func (s *Server) handleUpdateIndexMode(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, &UpdateIndexModeResponse{})
 }
+
+func (s *Server) handlePutVectorBucketDefaultIndexMode(w http.ResponseWriter, r *http.Request) {
+	var req PutVectorBucketDefaultIndexModeRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if err := checkIndexMode("defaultIndexMode", req.DefaultIndexMode); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:PutVectorBucketDefaultIndexMode", arns.bucket, ""); err != nil {
+		catalogErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, &PutVectorBucketDefaultIndexModeResponse{})
+}
