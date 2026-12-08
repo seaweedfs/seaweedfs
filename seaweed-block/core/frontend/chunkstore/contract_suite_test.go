@@ -413,6 +413,58 @@ func ctLive(t *testing.T, tg contractTarget, fid, why string) {
 	}
 }
 
+// e9Outcome is one E9 assign probe's outcome after the rack stop.
+type e9Outcome int
+
+const (
+	e9Refused    e9Outcome = iota // an answered refusal of the placement
+	e9Deadline                    // the probe's deadline, or the filer relaying its own retry budget's expiry
+	e9Granted                     // the assign named a volume
+	e9Unanswered                  // any other call with no answer
+)
+
+// e9Verdict is the cell's verdict so far.
+type e9Verdict int
+
+const (
+	e9Open e9Verdict = iota
+	e9Pass
+	e9Unknown
+	e9Fail
+)
+
+// e9Run folds the probes' outcomes into the cell's run of refusals: three
+// answered refusals in a row pass; three deadlines in a row are UNKNOWN; a
+// grant, a deadline or any other call with no answer breaks the run.
+type e9Run struct{ refused, deadlineRun, deadlines, granted int }
+
+func (r *e9Run) step(o e9Outcome) e9Verdict {
+	switch o {
+	case e9Refused:
+		r.refused++
+		r.deadlineRun = 0
+	case e9Deadline:
+		r.deadlines++
+		r.deadlineRun++
+		r.refused = 0
+	case e9Granted:
+		r.granted++
+		r.refused, r.deadlineRun = 0, 0
+	case e9Unanswered:
+		r.refused, r.deadlineRun = 0, 0
+	}
+	switch {
+	case r.refused >= 3:
+		return e9Pass
+	case r.deadlineRun >= 3:
+		return e9Unknown
+	}
+	return e9Open
+}
+
+// end is the verdict when the cell's window closes with the run open.
+func (r *e9Run) end() e9Verdict { return e9Fail }
+
 // ctIsDeadline is how the product recognises a request that ran out of
 // time (maintenance_request.go): the context's error or gRPC's code.
 func ctIsDeadline(err error) bool {
@@ -1263,40 +1315,36 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 		// are counted; three deadlines in a row end the cell UNKNOWN.
 		var last, lastDeadline error
 		var unanswered []string
-		deadlines, deadlineRun, granted := 0, 0, 0
-		for refused := 0; refused < 3; {
-			if deadlineRun == 3 {
+		var run e9Run
+		for verdict := e9Open; verdict != e9Pass; {
+			if verdict == e9Unknown {
 				t.Skipf("%s: E9 UNKNOWN: three assigns in a row waited out the caller's deadline (%d deadlines, %d granted, other calls with no answer %q; last %q): a released master retrying the placement's growth and a filer that stopped answering look the same, so the placement is not shown refused",
-					tg.name, deadlines, granted, unanswered, lastDeadline.Error())
+					tg.name, run.deadlines, run.granted, unanswered, lastDeadline.Error())
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: an assign whose placement the topology cannot hold was not refused three times in a row (last refusal %v; %d deadlines, %d granted; other calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, deadlines, granted, unanswered)
+				t.Fatalf("%s: an assign whose placement the topology cannot hold was not refused three times in a row (last refusal %v; %d deadlines, %d granted; other calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, run.deadlines, run.granted, unanswered)
 			}
 			r, err := tp.assign(t)
 			switch {
 			case err != nil && ctIsDeadline(err):
-				deadlines++
-				deadlineRun++
 				lastDeadline = err
-				refused = 0
+				verdict = run.step(e9Deadline)
 			case err != nil:
 				if len(unanswered) < 8 {
 					unanswered = append(unanswered, err.Error())
 				}
-				refused, deadlineRun = 0, 0
+				verdict = run.step(e9Unanswered)
 				time.Sleep(500 * time.Millisecond)
 			case r == nil:
-				granted++
-				refused, deadlineRun = 0, 0
+				verdict = run.step(e9Granted)
 				time.Sleep(500 * time.Millisecond)
 			default:
-				refused++
-				deadlineRun = 0
 				last = r
+				verdict = run.step(e9Refused)
 			}
 		}
 		t.Logf("E9 (no degraded growth): the unplaceable assign is refused (%d deadlines and %d granted before the run of refusals); remote_full=%v full text: %q",
-			deadlines, granted, errors.Is(last, storage.ErrChunkRemoteFull), last.Error())
+			run.deadlines, run.granted, errors.Is(last, storage.ErrChunkRemoteFull), last.Error())
 		return
 	}
 	var last error
