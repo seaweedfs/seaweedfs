@@ -23,9 +23,9 @@ use lance::dataset::{
 };
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
-use lance_table::format::IndexMetadata;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
 pub const COLUMN_PREFIX: &str = "_mk_";
@@ -624,15 +624,22 @@ pub(crate) async fn commit_metadata(
     Ok(())
 }
 
-/// The version the oldest column add still to be reconciled read: cleanup
-/// keeps it and every later version, so the add can be reconciled.
+/// The oldest version a reconciliation still needs: the one a column add
+/// not yet reconciled read, or the one a sort checked before an overwrite
+/// whose text-search fields are not yet requested again. Cleanup keeps it
+/// and every later version.
 pub fn recovery_floor(dataset: &Dataset) -> Option<u64> {
+    let sorted = dataset
+        .config()
+        .get(crate::jobs::sort::TEXT_FIELDS_CHECKED_KEY)
+        .and_then(|v| v.parse::<u64>().ok());
     dataset
         .schema()
         .fields
         .iter()
         .filter(|f| f.metadata.contains_key(RESTORE_FIELD_META))
         .filter_map(|f| f.metadata.get(READ_VERSION_FIELD_META)?.parse().ok())
+        .chain(sorted)
         .min()
 }
 

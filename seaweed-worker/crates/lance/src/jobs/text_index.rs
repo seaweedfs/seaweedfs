@@ -356,7 +356,7 @@ impl JobHandler for TextIndexHandler {
             if !is_vector_table(&id) {
                 continue;
             }
-            let table = match dataset::open(&client, &id, &storage).await {
+            let mut table = match dataset::open(&client, &id, &storage).await {
                 Ok(table) => table,
                 Err(err) => {
                     if let Some(counters) = &self.metrics {
@@ -376,6 +376,11 @@ impl JobHandler for TextIndexHandler {
                 }
                 self.waited(encoded, column, segments)
             };
+            // A sort that stopped after its overwrite left its text-search
+            // fields to request again.
+            if let Err(err) = super::sort::recover_text_fields(&mut table.dataset).await {
+                warn!("{encoded}: requesting again the fields a sort dropped failed: {err:#}");
+            }
             let work = match pending(&table.dataset, &thresholds, &waited).await {
                 Ok(work) => work,
                 Err(err) => {
