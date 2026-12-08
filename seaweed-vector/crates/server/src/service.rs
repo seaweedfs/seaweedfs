@@ -83,6 +83,18 @@ pub(crate) fn live(tag: &str, now: std::time::SystemTime) -> bool {
 
 /// Candidates a paged query fetches past top_k, at most top_k more.
 const TIE_MARGIN: usize = 100;
+/// The most candidates a paged query fetches to see a run of equal
+/// distances at its cut end.
+const MAX_TIE_FETCH: usize = 100_000;
+
+/// Whether a fetch of `fetched` candidates, sorted, may end inside the run
+/// of equal distances at `cut`, so a wider fetch could change the cut.
+pub(crate) fn ties_past_fetch(hits: &[query::Hit], cut: usize, fetched: usize) -> bool {
+    cut > 0
+        && hits.len() >= fetched
+        && hits.len() > cut
+        && hits[cut - 1].distance == hits[hits.len() - 1].distance
+}
 
 /// A paged request whose version cleanup removed once its page lease
 /// expired gets the expired-lease error; any other pin failure is internal.
@@ -1379,7 +1391,8 @@ impl VectorServer {
             return Err(Status::invalid_argument("top_k must be positive"));
         }
         let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
-        let query = Query {
+        let cut = req.top_k as usize;
+        let mut query = Query {
             vector: req.query_vector,
             k: if paged {
                 (req.top_k as usize).saturating_add((req.top_k as usize).min(TIE_MARGIN))
@@ -1398,34 +1411,41 @@ impl VectorServer {
             fragments: None,
             exact_match_limit: self.exact_match_limit,
         };
-        let (mut hits, excluded) = if indexed_only {
-            query::indexed_only(&dataset, &resolved, &query)
-                .await
-                .map_err(|err| {
-                    if err.is::<query::IndexedOnlyError>() {
-                        invalid(err)
-                    } else {
-                        internal(err)
-                    }
-                })?
-        } else {
-            (
-                query::ann(&dataset, &resolved, &query)
+        let (mut hits, excluded) = loop {
+            let (mut hits, excluded) = if indexed_only {
+                query::indexed_only(&dataset, &resolved, &query)
                     .await
-                    .map_err(internal)?,
-                0,
-            )
+                    .map_err(|err| {
+                        if err.is::<query::IndexedOnlyError>() {
+                            invalid(err)
+                        } else {
+                            internal(err)
+                        }
+                    })?
+            } else {
+                (
+                    query::ann(&dataset, &resolved, &query)
+                        .await
+                        .map_err(internal)?,
+                    0,
+                )
+            };
+            // Ties go by key, so every page of a query re-run at one version
+            // sees one order.
+            hits.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            // A paged query widens its fetch until the run of equal distances
+            // at the cut ends inside it, so the cut falls by key alike on
+            // every page.
+            if !paged || !ties_past_fetch(&hits, cut, query.k) || query.k >= MAX_TIE_FETCH {
+                break (hits, excluded);
+            }
+            query.k = query.k.saturating_mul(2).min(MAX_TIE_FETCH);
         };
-        // Ties go by key, so every page of a query re-run at one version sees
-        // one order.
-        hits.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        // A paged query fetched past top_k, so the cut through a run of
-        // equal distances falls by key on every page alike.
-        hits.truncate(req.top_k as usize);
+        hits.truncate(cut);
         let total_hits = hits.len();
         let more = if req.page_size > 0 {
             let start = (req.page_offset as usize).min(total_hits);
