@@ -19,7 +19,11 @@ use crate::jobs::vector_index::{
     EXECUTION_TIMEOUT_SECONDS, declare_build_runtime, is_vector_table,
 };
 use crate::jobs::{clamp, string_list, table_id};
-use crate::metadata_index::{self, DEFAULT_MIN_UNINDEXED_ROWS, DEFAULT_SEGMENT_ROWS, State};
+use crate::metadata_index::{
+    self, DEFAULT_MIN_UNINDEXED_ROWS, DEFAULT_SEGMENT_ROWS, Kind as ColumnKind, METADATA_KEYS,
+    State,
+};
+use crate::text_index;
 
 pub const JOB_TYPE: &str = "lance_metadata_index";
 
@@ -101,7 +105,7 @@ pub async fn pending(
 }
 
 /// Whether `fragments` hold a row whose `column` is NULL.
-async fn has_nulls(
+pub(crate) async fn has_nulls(
     dataset: &lance::Dataset,
     column: &str,
     fragments: &[(u32, u64)],
@@ -131,15 +135,46 @@ pub async fn run(
     min_unindexed_rows: u64,
     grace: std::time::Duration,
 ) -> Result<String> {
-    let column = metadata_index::keys_of(dataset)
+    run_in(
+        &METADATA_KEYS,
+        dataset,
+        key,
+        action,
+        segment_rows,
+        min_unindexed_rows,
+        grace,
+    )
+    .await
+}
+
+/// [`run`] for a `kind` column.
+pub async fn run_in(
+    kind: &ColumnKind,
+    dataset: &mut lance::Dataset,
+    key: &str,
+    action: Action,
+    segment_rows: u64,
+    min_unindexed_rows: u64,
+    grace: std::time::Duration,
+) -> Result<String> {
+    let column = metadata_index::keys_in(kind, dataset)
         .into_iter()
         .find(|k| k.key == key);
     match (action, column) {
         (Action::Add, None) => {
-            if !metadata_index::requests(dataset).iter().any(|k| k == key) {
+            let Some((_, request)) = metadata_index::requests_in(kind, dataset)
+                .into_iter()
+                .find(|(k, _)| k == key)
+            else {
                 return Ok(format!("{key} is no longer requested"));
-            }
-            let added = metadata_index::add_column(dataset, key).await?;
+            };
+            let meta = if kind == &text_index::TEXT_FIELDS {
+                text_index::column_meta(&request)
+            } else {
+                Vec::new()
+            };
+            let meta: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let added = metadata_index::add_column_in(kind, dataset, key, &meta).await?;
             if added.state != Some(State::Building) {
                 return Ok(format!(
                     "{key} was withdrawn while {} was added",
@@ -233,7 +268,10 @@ fn settings(values: &HashMap<String, ConfigValue>) -> (u64, u64) {
     )
 }
 
-fn string_param(parameters: &HashMap<String, ConfigValue>, name: &str) -> Option<String> {
+pub(crate) fn string_param(
+    parameters: &HashMap<String, ConfigValue>,
+    name: &str,
+) -> Option<String> {
     match parameters.get(name)?.kind.as_ref()? {
         Kind::StringValue(s) => Some(s.clone()),
         _ => None,

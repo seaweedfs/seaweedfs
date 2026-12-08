@@ -1,0 +1,693 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use arrow_array::{Array, ListArray, StringArray};
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use seaweed_worker_core::config_form::{form, int_or, int_value, number_field, string_value};
+use seaweed_worker_core::pb::{
+    AdminRuntimeDefaults, ConfigValue, DetectionComplete, DetectionProposals, ExecuteJobRequest,
+    JobCompleted, JobProgressUpdate, JobProposal, JobResult, JobTypeCapability, JobTypeDescriptor,
+    RunDetectionRequest,
+};
+use seaweed_worker_core::{DetectionSender, ExecutionSender, JobHandler};
+use tracing::warn;
+
+use crate::admin_cluster::AdminCluster;
+use crate::catalog::parse_id;
+use crate::dataset;
+use crate::jobs::metadata_index::{Action, has_nulls, run_in, string_param};
+use crate::jobs::vector_index::{
+    EXECUTION_TIMEOUT_SECONDS, declare_build_runtime, is_vector_table,
+};
+use crate::jobs::{clamp, string_list, table_id};
+use crate::metadata_index::{self, DEFAULT_SEGMENT_ROWS, RACE_GRACE, State};
+use crate::text_index::TEXT_FIELDS;
+
+pub const JOB_TYPE: &str = "lance_text_index";
+
+const SEGMENT_ROWS_FLOOR: i64 = 1_000;
+const SEGMENT_ROWS_CEILING: i64 = 1_000_000_000;
+pub const DEFAULT_MIN_UNINDEXED_ROWS: u64 = 10_000;
+pub const DEFAULT_MIN_UNINDEXED_BYTES: u64 = 64 << 20;
+pub const DEFAULT_MAX_UNINDEXED_AGE: Duration = Duration::from_secs(600);
+
+/// When the rows no segment of a ready field covers get a segment of their
+/// own: once there are `rows` of them, their text reaches `bytes`, or the
+/// oldest has waited `age`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thresholds {
+    pub rows: u64,
+    pub bytes: u64,
+    pub age: Duration,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            rows: DEFAULT_MIN_UNINDEXED_ROWS,
+            bytes: DEFAULT_MIN_UNINDEXED_BYTES,
+            age: DEFAULT_MAX_UNINDEXED_AGE,
+        }
+    }
+}
+
+/// The work a table asks for of its text-search fields, with a note on each:
+/// requested and `building` fields to add, `off` ones to remove, and `ready`
+/// ones whose uncovered rows reach a [`Thresholds`] bound. `waited` reports
+/// how long a column has had uncovered rows, told whether it has any now.
+pub async fn pending(
+    dataset: &lance::Dataset,
+    thresholds: &Thresholds,
+    waited: &(dyn Fn(&str, bool) -> Duration + Sync),
+) -> Result<Vec<(String, Action, String)>> {
+    let mut out: Vec<(String, Action, String)> = metadata_index::requests_in(&TEXT_FIELDS, dataset)
+        .into_iter()
+        .map(|(key, _)| (key, Action::Add, String::new()))
+        .collect();
+    for key in metadata_index::keys_in(&TEXT_FIELDS, dataset) {
+        let action = match key.state {
+            Some(State::Building) => Action::Add,
+            Some(State::Off) => Action::Remove,
+            Some(State::Ready) => {
+                let segments = metadata_index::segments(dataset, &key.column).await?;
+                let uncovered = metadata_index::unindexed(dataset, &segments);
+                let rows: u64 = uncovered.iter().map(|(_, rows)| rows).sum();
+                let waited = waited(&key.column, rows > 0);
+                if rows == 0 {
+                    continue;
+                }
+                let mut note =
+                    format!("{rows} uncovered rows, oldest waited {}s", waited.as_secs());
+                let due = segments.is_empty()
+                    || rows >= thresholds.rows
+                    || waited >= thresholds.age
+                    || has_nulls(dataset, &key.column, &uncovered).await?
+                    || {
+                        let bytes = text_bytes(dataset, &key.column, &uncovered).await?;
+                        note.push_str(&format!(", {bytes} text bytes"));
+                        bytes >= thresholds.bytes
+                    };
+                if !due {
+                    continue;
+                }
+                out.push((key.key, Action::Maintain, note));
+                continue;
+            }
+            None => continue,
+        };
+        out.push((key.key, action, String::new()));
+    }
+    Ok(out)
+}
+
+/// The bytes of text `column` holds in `fragments`.
+async fn text_bytes(
+    dataset: &lance::Dataset,
+    column: &str,
+    fragments: &[(u32, u64)],
+) -> Result<u64> {
+    let ids: Vec<u64> = fragments.iter().map(|(id, _)| *id as u64).collect();
+    let mut scanner = dataset.scan();
+    scanner.project(&[column])?.with_fragments(
+        dataset
+            .fragments()
+            .iter()
+            .filter(|f| ids.contains(&f.id))
+            .cloned()
+            .collect(),
+    );
+    let mut stream = scanner.try_into_stream().await?;
+    let mut bytes = 0u64;
+    while let Some(batch) = stream.try_next().await? {
+        let Some(lists) = batch.column(0).as_any().downcast_ref::<ListArray>() else {
+            bail!("{column} is not a list of strings");
+        };
+        if let Some(values) = lists.values().as_any().downcast_ref::<StringArray>() {
+            bytes += values.value_data().len() as u64;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Carries out `action` on text-search field `key`, as the table now
+/// records it. A maintenance pass indexes whatever is uncovered: detection
+/// already judged it due.
+pub async fn run(
+    dataset: &mut lance::Dataset,
+    key: &str,
+    action: Action,
+    segment_rows: u64,
+    grace: Duration,
+) -> Result<String> {
+    run_in(&TEXT_FIELDS, dataset, key, action, segment_rows, 0, grace).await
+}
+
+/// Adds, maintains and removes the text-search fields of S3 Vectors
+/// indexes, as each index's table records them.
+pub struct TextIndexHandler {
+    cluster: Arc<AdminCluster>,
+    metrics: Option<crate::metrics::LanceMetrics>,
+    /// When each table column was first seen with uncovered rows.
+    waiting: Mutex<HashMap<String, Instant>>,
+}
+
+impl TextIndexHandler {
+    pub fn new(cluster: Arc<AdminCluster>) -> Self {
+        Self {
+            cluster,
+            metrics: None,
+            waiting: Mutex::default(),
+        }
+    }
+
+    pub fn with_metrics(mut self, metrics: Option<crate::metrics::LanceMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    fn waited(&self, table: &str, column: &str, uncovered: bool) -> Duration {
+        let Ok(mut waiting) = self.waiting.lock() else {
+            return Duration::ZERO;
+        };
+        let key = format!("{table}/{column}");
+        if !uncovered {
+            waiting.remove(&key);
+            return Duration::ZERO;
+        }
+        waiting.entry(key).or_insert_with(Instant::now).elapsed()
+    }
+}
+
+fn settings(values: &HashMap<String, ConfigValue>) -> (u64, Thresholds) {
+    let defaults = Thresholds::default();
+    (
+        clamp(
+            int_or(values, "segment_rows", DEFAULT_SEGMENT_ROWS as i64),
+            SEGMENT_ROWS_FLOOR,
+            SEGMENT_ROWS_CEILING,
+        ) as u64,
+        Thresholds {
+            rows: clamp(
+                int_or(values, "min_unindexed_rows", defaults.rows as i64),
+                1,
+                100_000_000,
+            ) as u64,
+            bytes: clamp(
+                int_or(values, "min_unindexed_bytes", defaults.bytes as i64),
+                1,
+                1 << 40,
+            ) as u64,
+            age: Duration::from_secs(clamp(
+                int_or(
+                    values,
+                    "max_unindexed_age_seconds",
+                    defaults.age.as_secs() as i64,
+                ),
+                0,
+                7 * 24 * 3600,
+            ) as u64),
+        },
+    )
+}
+
+#[async_trait]
+impl JobHandler for TextIndexHandler {
+    fn capability(&self) -> JobTypeCapability {
+        JobTypeCapability {
+            job_type: JOB_TYPE.to_string(),
+            can_detect: true,
+            can_execute: true,
+            max_detection_concurrency: 1,
+            max_execution_concurrency: 1,
+            display_name: "Lance Text Index".to_string(),
+            description: "Add, maintain and remove the text-search fields of S3 Vectors indexes"
+                .to_string(),
+            weight: 40,
+        }
+    }
+
+    fn descriptor(&self) -> JobTypeDescriptor {
+        let defaults_of = Thresholds::default();
+        let mut defaults: HashMap<String, ConfigValue> = HashMap::new();
+        defaults.insert(
+            "segment_rows".to_string(),
+            int_value(DEFAULT_SEGMENT_ROWS as i64),
+        );
+        defaults.insert(
+            "min_unindexed_rows".to_string(),
+            int_value(defaults_of.rows as i64),
+        );
+        defaults.insert(
+            "min_unindexed_bytes".to_string(),
+            int_value(defaults_of.bytes as i64),
+        );
+        defaults.insert(
+            "max_unindexed_age_seconds".to_string(),
+            int_value(defaults_of.age.as_secs() as i64),
+        );
+        JobTypeDescriptor {
+            job_type: JOB_TYPE.to_string(),
+            display_name: "Lance Text Index".to_string(),
+            description:
+                "Keep an inverted index for each text-search field an S3 Vectors index asks for"
+                    .to_string(),
+            icon: "fas fa-font".to_string(),
+            descriptor_version: 1,
+            worker_config_form: Some(form(
+                "lance-text-index-worker",
+                "Text index",
+                vec![
+                    number_field(
+                        "segment_rows",
+                        "Segment rows",
+                        "Rows an index segment covers at most",
+                        SEGMENT_ROWS_FLOOR,
+                        SEGMENT_ROWS_CEILING,
+                    ),
+                    number_field(
+                        "min_unindexed_rows",
+                        "Uncovered rows",
+                        "Rows no segment covers that start a new segment",
+                        1,
+                        100_000_000,
+                    ),
+                    number_field(
+                        "min_unindexed_bytes",
+                        "Uncovered text bytes",
+                        "Bytes of uncovered text that start a new segment",
+                        1,
+                        1 << 40,
+                    ),
+                    number_field(
+                        "max_unindexed_age_seconds",
+                        "Uncovered age",
+                        "Seconds uncovered rows wait before a new segment starts anyway",
+                        0,
+                        7 * 24 * 3600,
+                    ),
+                ],
+                defaults.clone(),
+            )),
+            worker_default_values: defaults,
+            admin_runtime_defaults: Some(AdminRuntimeDefaults {
+                job_type_max_runtime_seconds: EXECUTION_TIMEOUT_SECONDS,
+                execution_timeout_seconds: EXECUTION_TIMEOUT_SECONDS,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn detect(
+        &self,
+        request: &RunDetectionRequest,
+        sender: &dyn DetectionSender,
+    ) -> Result<()> {
+        let (_, thresholds) = settings(&request.worker_config_values);
+        let max_results = usize::try_from(request.max_results).unwrap_or(0);
+        let client = self.cluster.client()?;
+        let storage = self.cluster.storage()?;
+        let mut proposals = Vec::new();
+        let mut has_more = false;
+        'tables: for encoded in &client.list_all_tables().await? {
+            let id = parse_id(encoded);
+            if !is_vector_table(&id) {
+                continue;
+            }
+            let table = match dataset::open(&client, &id, &storage).await {
+                Ok(table) => table,
+                Err(err) => {
+                    if let Some(counters) = &self.metrics {
+                        counters.worker.object_skipped(JOB_TYPE, "open");
+                    }
+                    warn!("skipping {encoded}: {err:#}");
+                    continue;
+                }
+            };
+            if let Some(counters) = &self.metrics {
+                counters.worker.object_seen(JOB_TYPE);
+            }
+            let waited = |column: &str, uncovered: bool| self.waited(encoded, column, uncovered);
+            let work = match pending(&table.dataset, &thresholds, &waited).await {
+                Ok(work) => work,
+                Err(err) => {
+                    warn!("skipping {encoded}: reading its text-search fields failed: {err:#}");
+                    continue;
+                }
+            };
+            for (key, action, note) in work {
+                if max_results > 0 && proposals.len() >= max_results {
+                    has_more = true;
+                    break 'tables;
+                }
+                proposals.push(proposal(&id, encoded, &key, action, &note));
+            }
+        }
+        let total = proposals.len() as i32;
+        sender.send_proposals(DetectionProposals {
+            request_id: request.request_id.clone(),
+            job_type: JOB_TYPE.to_string(),
+            proposals,
+            has_more,
+        })?;
+        sender.send_complete(DetectionComplete {
+            request_id: request.request_id.clone(),
+            job_type: JOB_TYPE.to_string(),
+            success: true,
+            error_message: String::new(),
+            total_proposals: total,
+            skipped_reason: String::new(),
+            eligible_after: None,
+        })?;
+        Ok(())
+    }
+
+    async fn execute(
+        &self,
+        request: &ExecuteJobRequest,
+        sender: &dyn ExecutionSender,
+    ) -> Result<()> {
+        let job = request
+            .job
+            .as_ref()
+            .ok_or_else(|| anyhow!("execute request carried no job"))?;
+        let id = table_id(&job.parameters)
+            .ok_or_else(|| anyhow!("job {} carried no table_id", job.job_id))?;
+        if !is_vector_table(&id) {
+            bail!("{} is not an S3 Vectors index", id.join("/"));
+        }
+        let key = string_param(&job.parameters, "key")
+            .ok_or_else(|| anyhow!("job {} carried no key", job.job_id))?;
+        let action = string_param(&job.parameters, "action")
+            .as_deref()
+            .and_then(Action::parse)
+            .ok_or_else(|| anyhow!("job {} carried no valid action", job.job_id))?;
+        let (segment_rows, _) = settings(&request.worker_config_values);
+        sender.send_progress(JobProgressUpdate {
+            request_id: request.request_id.clone(),
+            job_id: job.job_id.clone(),
+            job_type: JOB_TYPE.to_string(),
+            progress_percent: 10.0,
+            stage: format!("{} {key}", action.as_str()),
+            ..Default::default()
+        })?;
+        let client = self.cluster.client()?;
+        let storage = self.cluster.storage()?;
+        let mut table = dataset::open(&client, &id, &storage).await?;
+        let summary = run(&mut table.dataset, &key, action, segment_rows, RACE_GRACE).await?;
+        sender.send_completed(JobCompleted {
+            request_id: request.request_id.clone(),
+            job_id: job.job_id.clone(),
+            job_type: JOB_TYPE.to_string(),
+            success: true,
+            result: Some(JobResult {
+                summary,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+}
+
+fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str) -> JobProposal {
+    let mut parameters: HashMap<String, ConfigValue> = HashMap::new();
+    parameters.insert("table_id".to_string(), string_list(id));
+    parameters.insert("key".to_string(), string_value(key));
+    parameters.insert("action".to_string(), string_value(action.as_str()));
+    declare_build_runtime(&mut parameters);
+    let dedupe = format!("{JOB_TYPE}:{encoded}:{key}:{}", action.as_str());
+    let mut summary = format!("{} text-search field {key} of {encoded}", action.as_str());
+    if !note.is_empty() {
+        summary.push_str(&format!(" ({note})"));
+    }
+    JobProposal {
+        proposal_id: dedupe.clone(),
+        dedupe_key: dedupe,
+        job_type: JOB_TYPE.to_string(),
+        summary,
+        parameters,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_index::tests::lifecycle::{table, upsert};
+    use crate::text_index;
+    use lance::Dataset;
+    use lance::dataset::optimize::{CompactionOptions, compact_files};
+    use lance_index::scalar::FullTextSearchQuery;
+
+    fn none_waited(_: &str, _: bool) -> Duration {
+        Duration::ZERO
+    }
+
+    const NEVER: Thresholds = Thresholds {
+        rows: u64::MAX,
+        bytes: u64::MAX,
+        age: Duration::MAX,
+    };
+
+    async fn search(dataset: &Dataset, column: &str, text: &str) -> Vec<String> {
+        let mut scan = dataset.scan();
+        scan.project(&["key"]).unwrap();
+        scan.full_text_search(
+            FullTextSearchQuery::new(text.to_string())
+                .with_column(column.to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut keys = Vec::new();
+        let mut stream = scan.try_into_stream().await.unwrap();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            let col = batch.column_by_name("key").unwrap();
+            let col = col.as_any().downcast_ref::<StringArray>().unwrap();
+            keys.extend(col.iter().map(|k| k.unwrap().to_string()));
+        }
+        keys.sort();
+        keys
+    }
+
+    fn rare(range: std::ops::Range<usize>) -> Vec<String> {
+        let mut keys: Vec<String> = range
+            .filter(|i| i % 10 < 2)
+            .map(|i| format!("k{i}"))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Asks for `author` as a text-search field and builds it.
+    async fn add_author(dataset: &mut Dataset, language: &str) -> String {
+        text_index::update(dataset, &[("author".into(), language.into())], &[])
+            .await
+            .unwrap();
+        let work = pending(dataset, &Thresholds::default(), &none_waited)
+            .await
+            .unwrap();
+        assert_eq!(work, [("author".to_string(), Action::Add, String::new())]);
+        run(dataset, "author", Action::Add, 1_000_000, Duration::ZERO)
+            .await
+            .unwrap();
+        let field = text_index::fields_of(dataset).remove(0);
+        assert_eq!(
+            (field.language.as_str(), field.status()),
+            (language, Some(text_index::ACTIVE))
+        );
+        assert!(metadata_index::requests_in(&TEXT_FIELDS, dataset).is_empty());
+        field.column.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_requested_field_is_built_searchable_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 2).await;
+        let column = add_author(&mut dataset, "en").await;
+        assert_eq!(
+            metadata_index::segments(&dataset, &column)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..2000));
+        assert_eq!(search(&dataset, &column, "RARE").await, rare(0..2000));
+        assert!(
+            pending(&dataset, &Thresholds::default(), &none_waited)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(metadata_index::keys_of(&dataset).is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncovered_rows_wait_for_a_threshold_then_get_a_new_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let before = metadata_index::segments(&dataset, &column).await.unwrap();
+        let files = index_files(&dir, before[0].uuid);
+        dataset = upsert(dataset, 1000..1020).await;
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1020));
+
+        assert!(
+            pending(&dataset, &NEVER, &none_waited)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for due in [
+            Thresholds { rows: 20, ..NEVER },
+            Thresholds { bytes: 40, ..NEVER },
+            Thresholds {
+                age: Duration::from_secs(5),
+                ..NEVER
+            },
+        ] {
+            let waited = |_: &str, uncovered: bool| {
+                assert!(uncovered);
+                Duration::from_secs(5)
+            };
+            let work = pending(&dataset, &due, &waited).await.unwrap();
+            assert_eq!(work.len(), 1, "{due:?}");
+            assert_eq!(work[0].1, Action::Maintain);
+            assert!(work[0].2.starts_with("20 uncovered rows"), "{}", work[0].2);
+        }
+
+        run(
+            &mut dataset,
+            "author",
+            Action::Maintain,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let after = metadata_index::segments(&dataset, &column).await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].uuid, before[0].uuid);
+        assert_eq!(index_files(&dir, before[0].uuid), files);
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1020));
+        let waited = |_: &str, uncovered: bool| {
+            assert!(!uncovered);
+            Duration::ZERO
+        };
+        assert!(
+            pending(&dataset, &Thresholds { rows: 1, ..NEVER }, &waited)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The files of index segment `uuid`, with their sizes.
+    fn index_files(dir: &tempfile::TempDir, uuid: uuid::Uuid) -> Vec<(String, u64)> {
+        let mut files: Vec<(String, u64)> =
+            std::fs::read_dir(dir.path().join("_indices").join(uuid.to_string()))
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().into_string().unwrap(),
+                        e.metadata().unwrap().len(),
+                    )
+                })
+                .collect();
+        files.sort();
+        assert!(!files.is_empty());
+        files
+    }
+
+    #[tokio::test]
+    async fn a_removed_field_loses_its_index_and_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        text_index::update(&mut dataset, &[], &["author".into()])
+            .await
+            .unwrap();
+        let work = pending(&dataset, &Thresholds::default(), &none_waited)
+            .await
+            .unwrap();
+        assert_eq!(
+            work,
+            [("author".to_string(), Action::Remove, String::new())]
+        );
+        run(
+            &mut dataset,
+            "author",
+            Action::Remove,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(dataset.schema().field(&column).is_none());
+        assert!(
+            metadata_index::segments(&dataset, &column)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(text_index::fields_of(&dataset).is_empty());
+    }
+
+    #[tokio::test]
+    async fn compaction_and_purge_keep_the_text_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 2).await;
+        let column = add_author(&mut dataset, "").await;
+        dataset.delete("key = 'k0' OR key = 'k1001'").await.unwrap();
+        let mut live = rare(0..2000);
+        live.retain(|k| k != "k0" && k != "k1001");
+        assert_eq!(search(&dataset, &column, "rare").await, live);
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !metadata_index::segments(&dataset, &column)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            metadata_index::unindexed(
+                &dataset,
+                &metadata_index::segments(&dataset, &column).await.unwrap()
+            )
+            .is_empty()
+        );
+        assert_eq!(search(&dataset, &column, "rare").await, live);
+
+        dataset.delete("key = 'k10'").await.unwrap();
+        live.retain(|k| k != "k10");
+        crate::jobs::purge::purge(&mut dataset, "t1").await.unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        assert!(!segments.is_empty());
+        assert!(metadata_index::unindexed(&dataset, &segments).is_empty());
+        assert_eq!(search(&dataset, &column, "rare").await, live);
+    }
+
+    #[tokio::test]
+    async fn the_sort_job_refuses_a_table_with_text_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        assert_eq!(crate::jobs::sort::refuses(&dataset), None);
+        add_author(&mut dataset, "").await;
+        assert!(crate::jobs::sort::refuses(&dataset).is_some());
+    }
+}

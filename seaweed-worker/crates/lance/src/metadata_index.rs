@@ -1326,9 +1326,11 @@ pub(crate) mod tests {
             meta: &dyn Fn(usize) -> serde_json::Value,
         ) -> Dataset {
             let mut schema = base_schema();
-            let fields: Vec<Field> = indexed_keys(&Schema::from(dataset.schema()))
+            let fields: Vec<Field> = Schema::from(dataset.schema())
+                .fields()
                 .iter()
-                .map(|k| field(&k.column, &k.key, State::Building))
+                .filter(|f| derived_key(f).is_some())
+                .map(|f| f.as_ref().clone())
                 .collect();
             let mut all: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
             all.extend(fields);
