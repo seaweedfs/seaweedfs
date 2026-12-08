@@ -20,6 +20,7 @@ use weed_lance_worker::dataset;
 use weed_lance_worker::direct_read::{DirectReads, Wrappers};
 use weed_lance_worker::jobs::vector_index::is_vector_table;
 use weed_lance_worker::metadata_index;
+use weed_lance_worker::text_index::{self, UpdateError};
 use weed_vector_core::index;
 use weed_vector_core::indexed_filter;
 use weed_vector_core::maintenance::SharedLeases;
@@ -101,12 +102,77 @@ pub(crate) fn schema_for(
     ]))
 }
 
+/// The checked (key, language) pairs of `fields`.
+fn text_fields_of(fields: &[pb::TextSearchField]) -> Result<Vec<(String, String)>, Status> {
+    let pairs: Vec<(String, String)> = fields
+        .iter()
+        .map(|f| (f.key.clone(), f.language.clone()))
+        .collect();
+    if !pairs.is_empty() {
+        text_index::check_update(&[], &pairs, &[])
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    }
+    Ok(pairs)
+}
+
+/// The ACTIVE text-field columns a new table starts with.
+fn text_columns(fields: &[(String, String)]) -> Vec<Field> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(n, (key, language))| {
+            text_index::field(
+                &format!("{}{n}", text_index::COLUMN_PREFIX),
+                key,
+                language,
+                metadata_index::State::Ready,
+            )
+        })
+        .collect()
+}
+
+fn text_search_response(dataset: &Dataset) -> pb::TextSearchFieldsResponse {
+    pb::TextSearchFieldsResponse {
+        fields: text_index::fields_of(dataset)
+            .into_iter()
+            .filter_map(|f| {
+                Some(pb::TextSearchField {
+                    status: f.status()?.to_string(),
+                    key: f.key,
+                    language: f.language,
+                })
+            })
+            .collect(),
+        version: dataset.version().version,
+    }
+}
+
+fn update_status(err: anyhow::Error) -> Status {
+    match err.downcast_ref::<UpdateError>() {
+        Some(UpdateError::Busy(m)) => Status::aborted(m.clone()),
+        Some(UpdateError::Invalid(m)) => Status::invalid_argument(m.clone()),
+        None => internal(err),
+    }
+}
+
 fn matches_index_schema(
     dataset: &Dataset,
     dimension: usize,
     metric: pb::DistanceMetric,
     non_filterable: &[String],
+    text_fields: &[(String, String)],
 ) -> bool {
+    let mut stored_text: Vec<(String, String)> =
+        text_index::columns(&Schema::from(dataset.schema()))
+            .into_iter()
+            .map(|f| (f.key, f.language))
+            .collect();
+    let mut requested_text = text_fields.to_vec();
+    stored_text.sort();
+    requested_text.sort();
+    if stored_text != requested_text {
+        return false;
+    }
     let Ok(layout) = VectorTable::resolve(dataset, Some(VECTOR_COLUMN), Some(KEY_COLUMN)) else {
         return false;
     };
@@ -198,7 +264,7 @@ fn batch_of(vectors: &[pb::Vector], dimension: usize, schema: Arc<Schema>) -> Re
             KEY_COLUMN => Ok(keys.clone()),
             VECTOR_COLUMN => Ok(vectors_array.clone()),
             METADATA_COLUMN => Ok(metadata_array.clone()),
-            name => match metadata_index::indexed_key(field) {
+            name => match metadata_index::derived_key(field) {
                 Some(indexed) => Ok(metadata_index::column_from_json(
                     json.iter().map(Option::as_ref),
                     &indexed.key,
@@ -268,7 +334,7 @@ pub(crate) async fn heal_columns(
 ) -> Result<Dataset> {
     for _ in 0..HEAL_ATTEMPTS {
         let schema: Schema = dataset.schema().into();
-        let missing: Vec<metadata_index::IndexedKey> = metadata_index::indexed_keys(&schema)
+        let missing: Vec<metadata_index::IndexedKey> = metadata_index::derived_keys(&schema)
             .into_iter()
             .filter(|k| written.field_with_name(&k.column).is_err())
             .collect();
@@ -902,9 +968,12 @@ impl VectorService for VectorServer {
         }
         // The gateway has already created the table through the catalog.
         let description = self.describe(&table)?;
+        let text_fields = text_fields_of(&req.text_search_fields)?;
         let schema = schema_for(dimension, metric, &req.non_filterable_metadata_keys);
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        fields.extend(text_columns(&text_fields));
         let schema = Arc::new(Schema::new_with_metadata(
-            schema.fields().clone(),
+            fields,
             HashMap::from([(
                 TABLE_ID_KEY.to_string(),
                 uuid::Uuid::new_v4().simple().to_string(),
@@ -934,6 +1003,7 @@ impl VectorService for VectorServer {
                         dimension,
                         metric,
                         &req.non_filterable_metadata_keys,
+                        &text_fields,
                     ) =>
                 {
                     existing
@@ -1180,6 +1250,38 @@ impl VectorService for VectorServer {
         Ok(Response::new(
             metadata_keys(&dataset).await.map_err(internal)?,
         ))
+    }
+
+    async fn text_search_fields(
+        &self,
+        request: Request<pb::TextSearchFieldsRequest>,
+    ) -> Result<Response<pb::TextSearchFieldsResponse>, Status> {
+        let table = request
+            .into_inner()
+            .table
+            .ok_or_else(|| Status::invalid_argument("missing table"))?;
+        let dataset = self.open_to_read(&table).await?;
+        Ok(Response::new(text_search_response(&dataset)))
+    }
+
+    async fn update_text_search_fields(
+        &self,
+        request: Request<pb::UpdateTextSearchFieldsRequest>,
+    ) -> Result<Response<pb::TextSearchFieldsResponse>, Status> {
+        let req = request.into_inner();
+        let table = req
+            .table
+            .ok_or_else(|| Status::invalid_argument("missing table"))?;
+        let mut dataset = self.open(&table).await?;
+        let add: Vec<(String, String)> = req
+            .add
+            .iter()
+            .map(|f| (f.key.clone(), f.language.clone()))
+            .collect();
+        text_index::update(&mut dataset, &add, &req.delete)
+            .await
+            .map_err(update_status)?;
+        Ok(Response::new(text_search_response(&dataset)))
     }
 
     async fn filter_stats(
