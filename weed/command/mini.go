@@ -2450,12 +2450,16 @@ func printWelcomeMessage() {
 		fmt.Fprintf(&sb, "    WebDAV:          http://%s:%d\n", webDavIP, *miniWebDavOptions.port)
 	}
 	if *miniEnableS3 {
-		fmt.Fprintf(&sb, "    S3 Endpoint:     http://%s:%d\n", *miniIp, *miniS3Options.port)
+		scheme := "http"
+		if miniS3Options.catalogTLS() {
+			scheme = "https"
+		}
+		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s:%d\n", scheme, *miniIp, *miniS3Options.port)
 		if miniS3Options.portIceberg != nil && *miniS3Options.portIceberg > 0 {
-			fmt.Fprintf(&sb, "    Iceberg Catalog: http://%s:%d\n", *miniIp, *miniS3Options.portIceberg)
+			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portIceberg)
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
-			fmt.Fprintf(&sb, "    Lance Namespace: http://%s:%d\n", *miniIp, *miniS3Options.portLance)
+			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portLance)
 		}
 		if addr := miniMqBrokerAddress(); addr != "" {
 			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)
