@@ -39,17 +39,21 @@ fn invalid(err: impl Into<anyhow::Error>) -> Status {
     Status::invalid_argument(format!("{:#}", err.into()))
 }
 
-/// How long a paged read may run and how it fails past that: a first page
-/// until the token it issues expires, retryable; a later page until its
-/// lease expires, as an expired token.
+/// How much longer a paged read may run, `elapsed` after its request
+/// started, and how it fails past that: a first page until the token it
+/// issues expires, retryable; a later page until its lease expires, as an
+/// expired token.
 pub(crate) fn read_deadline(
     lease_seconds: u32,
     page_lease: &str,
     now: u64,
+    elapsed: Duration,
 ) -> Option<(Duration, Status)> {
     if lease_seconds > 0 {
         return Some((
-            Duration::from_secs(lease_seconds.into()).min(maintenance::MAX_PAGE_LEASE),
+            Duration::from_secs(lease_seconds.into())
+                .min(maintenance::MAX_PAGE_LEASE)
+                .saturating_sub(elapsed),
             Status::unavailable("the query outran the token it would issue; retry it"),
         ));
     }
@@ -1277,6 +1281,7 @@ impl VectorServer {
             req.page_lease_seconds,
             &req.page_lease,
             page_lease::unix_seconds(),
+            started.elapsed(),
         );
         let read = async move {
             let resolved =
@@ -1459,11 +1464,9 @@ impl VectorServer {
         // The read stops at the token's expiry, well before another engine
         // may reap the query lease that holds its version.
         match deadline {
-            Some((after, expired)) => {
-                tokio::time::timeout(after.saturating_sub(started.elapsed()), read)
-                    .await
-                    .unwrap_or(Err(expired))
-            }
+            Some((after, expired)) => tokio::time::timeout(after, read)
+                .await
+                .unwrap_or(Err(expired)),
             None => read.await,
         }
     }

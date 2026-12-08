@@ -1049,15 +1049,16 @@ async fn a_page_returns_its_slice_and_leases_only_when_hits_remain() {
 
 #[test]
 fn a_paged_read_stops_at_its_token_expiry() {
+    use crate::service::read_deadline;
     use std::time::Duration;
-    let (after, status) = crate::service::read_deadline(300, "", 1000).unwrap();
-    assert_eq!(after, Duration::from_secs(300));
+    let setup = Duration::from_secs(4);
+    let (after, status) = read_deadline(300, "", 1000, setup).unwrap();
+    assert_eq!(after, Duration::from_secs(296));
     assert_eq!(status.code(), tonic::Code::Unavailable);
-    let (after, status) =
-        crate::service::read_deadline(0, "weed-vector-page-1120-ab12-x", 1000).unwrap();
-    assert_eq!(after, Duration::from_secs(120));
+    let (after, status) = read_deadline(0, "weed-vector-page-1010-ab12-x", 1000, setup).unwrap();
+    assert_eq!(after, Duration::from_secs(10));
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    assert!(crate::service::read_deadline(0, "", 1000).is_none());
-    let (after, _) = crate::service::read_deadline(u32::MAX, "", 1000).unwrap();
+    assert!(read_deadline(0, "", 1000, setup).is_none());
+    let (after, _) = read_deadline(u32::MAX, "", 1000, Duration::ZERO).unwrap();
     assert_eq!(after, weed_vector_core::maintenance::MAX_PAGE_LEASE);
 }
