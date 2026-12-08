@@ -13,8 +13,8 @@ a larger profile:
     PERF_RECALL       queries checked against an exact search (20)
     PERF_REPORT       JSON report path (perf-results.json in the cluster dir)
     PERF_INDEX        1 builds the vector index after ingest with weed-vector-cli,
-                      so the queries run through it (PERF_PARTITIONS overrides
-                      the partition count)
+                      on the hybrid table too, so the queries run through it
+                      (PERF_PARTITIONS overrides the partition count)
     PERF_CLUSTERS     draw vectors around this many shared centres instead of
                       independently (0); PERF_NOISE is the spread around a
                       centre (0.3). Independent Gaussian vectors have no
@@ -582,14 +582,16 @@ def test_hybrid_workload(perf):
         report = perf["report"]["hybrid"] = {
             "rows": TEXT_ROWS, "topics": TEXT_TOPICS, "queries": TEXT_QUERIES, "tenants": planted,
             "window": "clamp(4 x topK, 100, 10000), fixed by the engine",
-            "ingest_seconds": time.perf_counter() - start, "runs": []}
+            "ingest_seconds": time.perf_counter() - start, "runs": [],
+            "vector_index": build_index(perf, args["indexName"]) if INDEXED else None}
+        vectors = "indexed" if INDEXED else "flat"
 
         def scenarios(state, modes, ks, filters):
             for k in ks:
                 for tenant in filters:
                     for mode in modes:
-                        row = {"state": state, **hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant,
-                                                                 tenants)}
+                        run = hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants)
+                        row = {"state": state, "vectors": vectors, **run}
                         report["runs"].append(row)
                         print(json.dumps(row))
 
