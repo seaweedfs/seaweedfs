@@ -809,9 +809,9 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 func contentETag(entry *filer_pb.Entry) string {
 	if inlineContentResized(entry) {
 		h := util.NewMd5()
-		fmt.Fprintf(h, "resized;%d;", filer.FileSize(entry))
+		fmt.Fprintf(h, "%d;", filer.FileSize(entry))
 		h.Write(entry.Content)
-		return fmt.Sprintf("%x", h.Sum(nil))
+		return fmt.Sprintf("resized-%x", h.Sum(nil))
 	}
 	if entry.Attributes == nil || entry.Attributes.Md5 == nil {
 		if len(entry.Content) > 0 {

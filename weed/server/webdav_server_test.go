@@ -102,6 +102,14 @@ func TestToFileInfoETag(t *testing.T) {
 	if etag := toFileInfo("/f", stored).etag; etag == util.Md5String(stored.Content) {
 		t.Errorf("inline content cut by a size change kept the stored md5 %q", etag)
 	}
+	// whole inline content never gets a resized file's tag, whatever it spells
+	for _, content := range []string{"resized;9;hello", "9;hello"} {
+		whole := file()
+		whole.Content, whole.Attributes.FileSize = []byte(content), uint64(len(content))
+		if etag := toFileInfo("/f", whole).etag; etag == sized(9) {
+			t.Errorf("inline content %q got the etag of hello resized to 9: %q", content, etag)
+		}
+	}
 	withMd5 := file("")
 	withMd5.Attributes.Md5 = []byte{0xab}
 	if etag := toFileInfo("/f", withMd5).etag; etag != "ab" {
