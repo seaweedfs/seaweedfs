@@ -538,7 +538,8 @@ def hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants):
 
 
 def run_text_job(cluster):
-    """Has the lance_text_index job build segments over every uncovered row."""
+    """Has the lance_text_index job build segments over every uncovered row of
+    both text-search fields, one job each, and checks that none is left."""
     def call(path, method="GET", body=None):
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(f"{cluster['admin']}/api/plugin/job-types/lance_text_index{path}",
@@ -550,7 +551,9 @@ def run_text_job(cluster):
     call("/config", "PUT", {"admin_runtime": {"enabled": True},
                             "worker_config_values": {"min_unindexed_rows": {"int64_value": "1"}}})
     seconds, run = timed(lambda: call("/run", "POST", {"timeout_seconds": 1790}))
-    assert run["error_count"] == 0, run
+    assert run["success_count"] == 2 and run["error_count"] == 0, run
+    again = call("/run", "POST", {"timeout_seconds": 60})
+    assert again["detected_count"] == 0, again
     return {"seconds": seconds, "jobs": run["success_count"]}
 
 
