@@ -558,37 +558,91 @@ func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 	}
 }
 
-// statCountingRemoteClient counts the remote stats a create makes; the remote
-// holds nothing.
+// txnCountingStore is conflictRefusingStore telling whether a transaction is
+// open, so a test can see what runs inside one.
+type txnCountingStore struct {
+	conflictRefusingStore
+	open atomic.Int32
+}
+
+type txnCountingKey struct{}
+
+func (s *txnCountingStore) BeginTransaction(ctx context.Context) (context.Context, error) {
+	ctx, err := s.conflictRefusingStore.BeginTransaction(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	s.open.Add(1)
+	return context.WithValue(ctx, txnCountingKey{}, &atomic.Bool{}), nil
+}
+
+// end closes the transaction once: a refused commit is rolled back after it.
+func (s *txnCountingStore) end(ctx context.Context) {
+	if ended, _ := ctx.Value(txnCountingKey{}).(*atomic.Bool); ended != nil && ended.CompareAndSwap(false, true) {
+		s.open.Add(-1)
+	}
+}
+
+func (s *txnCountingStore) CommitTransaction(ctx context.Context) error {
+	defer s.end(ctx)
+	return s.conflictRefusingStore.CommitTransaction(ctx)
+}
+
+func (s *txnCountingStore) RollbackTransaction(ctx context.Context) error {
+	defer s.end(ctx)
+	return s.conflictRefusingStore.RollbackTransaction(ctx)
+}
+
+// statCountingRemoteClient counts the remote stats a create makes, and those
+// made while a transaction is open. The remote holds objects, by remote path.
 type statCountingRemoteClient struct {
 	*renameRemoteClient
-	stats atomic.Int32
+	store      *txnCountingStore
+	objects    map[string]*filer_pb.RemoteEntry
+	stats      atomic.Int32
+	statsInTxn atomic.Int32
 }
 
 func (c *statCountingRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
 	c.stats.Add(1)
+	if c.store.open.Load() > 0 {
+		c.statsInTxn.Add(1)
+	}
+	if object, found := c.objects[loc.Path]; found {
+		return object, nil
+	}
 	return c.renameRemoteClient.StatFile(loc)
 }
 
-// A create under a remote mount asks the remote about its path once, in the
-// lookup before the transaction. Inside the transaction it reads only the
-// store: a remote stat there would hold the transaction open on the remote,
-// past the five seconds FoundationDB gives one.
-func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
+// remoteMountServer is a filer server on a conflict-refusing store, with
+// /data/m mounted on a remote holding objects (remote paths start at /m).
+func remoteMountServer(t *testing.T, objects map[string]*filer_pb.RemoteEntry) (*FilerServer, *renameTestStore, *statCountingRemoteClient) {
+	t.Helper()
+	client := &statCountingRemoteClient{renameRemoteClient: &renameRemoteClient{}, objects: objects}
+	server, base := newRenameRemoteTestServer(t, client)
+	client.store = &txnCountingStore{conflictRefusingStore: conflictRefusingStore{&txnRenameStore{renameTestStore: base}}}
+	server.filer.Store = filer.NewFilerStoreWrapper(client.store)
+	swapNotificationQueue(t, &captureQueue{})
+	return server, base, client
+}
+
+// A create under a remote mount asks the remote about its path, and about a
+// parent it makes, before the transaction, never inside it: a remote stat
+// there would hold the transaction open on the remote, past the five seconds
+// FoundationDB gives one.
+func TestCreateInTransactionStatsTheRemoteOnlyBeforeTheTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		exclusive bool
 		directory string
+		stats     int32
 	}{
-		{"conditional", false, "/buckets/b/dst"},
-		{"exclusive", true, "/buckets/b/dst"},
-		{"under a directory the create makes", false, "/data/m/newdir"},
+		{"conditional", false, "/data/m", 1},
+		{"exclusive", true, "/data/m", 1},
+		{"under a directory the create makes", false, "/data/m/newdir", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &statCountingRemoteClient{renameRemoteClient: &renameRemoteClient{}}
-			server, base := newRenameRemoteTestServer(t, client)
-			server.filer.Store = filer.NewFilerStoreWrapper(conflictRefusingStore{&txnRenameStore{renameTestStore: base}})
-			swapNotificationQueue(t, &captureQueue{})
+			server, base, client := remoteMountServer(t, nil)
 			req := &filer_pb.CreateEntryRequest{
 				Directory: tc.directory,
 				Entry:     &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}},
@@ -603,13 +657,46 @@ func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
 			if err != nil || resp.Error != "" {
 				t.Fatalf("CreateEntry: %v %v", err, resp)
 			}
-			if stats := client.stats.Load(); stats != 1 {
-				t.Fatalf("%d remote stats, want the one of the lookup before the transaction", stats)
+			if inTxn := client.statsInTxn.Load(); inTxn != 0 {
+				t.Fatalf("%d remote stats inside the transaction, want none", inTxn)
+			}
+			if stats := client.stats.Load(); stats != tc.stats {
+				t.Fatalf("%d remote stats, want %d", stats, tc.stats)
 			}
 			if _, err := base.FindEntry(context.Background(), util.FullPath(tc.directory).Child("new")); err != nil {
 				t.Fatalf("the created entry: %v", err)
 			}
 		})
+	}
+}
+
+// A remote object stored at the key of a parent the create makes stays
+// readable: fetched before the transaction, it is promoted to a prefix object
+// instead of hidden behind a plain directory.
+func TestCreateInTransactionPromotesARemoteObjectAtItsParentsKey(t *testing.T) {
+	server, base, client := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
+		"/m/reports": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"reports"`},
+	})
+	req := &filer_pb.CreateEntryRequest{
+		Directory: "/data/m/reports",
+		Entry:     &filer_pb.Entry{Name: "2026.csv", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}},
+		Condition: ifNotExists(),
+	}
+
+	resp, err := server.CreateEntry(context.Background(), req)
+
+	if err != nil || resp.Error != "" {
+		t.Fatalf("CreateEntry: %v %v", err, resp)
+	}
+	parent, err := base.FindEntry(context.Background(), "/data/m/reports")
+	if err != nil {
+		t.Fatalf("the parent: %v", err)
+	}
+	if !parent.IsDirectory() || string(parent.Extended[s3_constants.SeaweedFSPrefixObject]) != "true" || parent.Remote.GetRemoteSize() != 10 {
+		t.Fatalf("the parent is %+v, want the remote object promoted to a prefix object", parent)
+	}
+	if inTxn := client.statsInTxn.Load(); inTxn != 0 {
+		t.Fatalf("%d remote stats inside the transaction, want none", inTxn)
 	}
 }
 

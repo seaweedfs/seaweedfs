@@ -856,10 +856,12 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 	glog.V(4).InfofCtx(ctx, "find uncached directory: %s", dirPath)
 	findCtx := ctx
 	if ctx.Value(storeTransactionKey{}) != nil {
-		// Inside a store transaction the lookup reads the store only, as a
+		// Inside a store transaction the lookups read the store only, as a
 		// non-exclusive create's own does: a remote stat would hold the
-		// transaction open on the remote, and a missing parent is made here
-		// either way.
+		// transaction open on the remote. A caller that writes in one fetches
+		// missing parents from a remote mount before it begins
+		// (FetchMissingRemoteParents), so a remote object at a parent's key is
+		// found here, and promoted.
 		findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
 	}
 	dirEntry, findErr := f.FindEntry(findCtx, util.FullPath(dirPath))
@@ -924,7 +926,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		unlock()
 		if mkdirErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			if fEntry, err := f.FindEntry(ctx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
+			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %v", dirPath, mkdirErr)
 			}
