@@ -11,6 +11,13 @@
 // lock: every later write waits for it until the database is closed, and when
 // OpenTransaction failed, so does the Close a reopen begins with. The database
 // then stays stuck after the storage recovers.
+//
+// A journal sync that fails stops the database's writes until the handle has
+// reopened it. goleveldb counts a write's sequence numbers only after its
+// journal record is written and, if the write asks for it, synced, so after a
+// failed sync the record is in the journal and the next write would take the
+// same numbers: the journal replay of the next open drops that write as out of
+// sequence.
 package leveldb_handle
 
 import (
@@ -95,7 +102,7 @@ func withoutBatchTransactions(o *opt.Options) *opt.Options {
 
 func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error) {
 	if !leveldb_errors.IsCorrupted(cause) {
-		db, err := leveldb.Open(stor, o)
+		db, err := leveldb.Open(&journalGuard{Storage: stor}, o)
 		if !leveldb_errors.IsCorrupted(err) {
 			return db, err
 		}
@@ -103,7 +110,7 @@ func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error
 	if err := rebuildDamagedTables(stor, o); err != nil {
 		return nil, err
 	}
-	return leveldb.Recover(stor, o)
+	return leveldb.Recover(&journalGuard{Storage: stor}, o)
 }
 
 func (d *DB) Get(key []byte, ro *opt.ReadOptions) ([]byte, error) {
