@@ -283,13 +283,8 @@ impl VectorServer {
             return Err(Status::invalid_argument("top_k must be positive"));
         }
         let top_k = query.top_k as usize;
-        let (dataset, _lease) = self
-            .read_leased(
-                table,
-                &query.page_lease,
-                &query.request_digest,
-                query.page_lease_seconds,
-            )
+        let (dataset, query_lease) = self
+            .read_leased(table, &query.page_lease, &query.request_digest)
             .await?;
         let paged =
             query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
@@ -373,6 +368,7 @@ impl VectorServer {
             query.page_lease_seconds,
             &query.request_digest,
             more,
+            query_lease.is_some(),
         )
         .await?;
         Ok(pb::QueryTextVectorsResponse {

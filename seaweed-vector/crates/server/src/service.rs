@@ -1492,9 +1492,17 @@ pub(crate) async fn take_page_lease(
     seconds: u32,
     digest: &str,
     more: bool,
+    leased: bool,
 ) -> Result<String, Status> {
     if seconds == 0 || !more {
         return Ok(String::new());
+    }
+    // A query that issues a token reads its version under a query lease,
+    // which outlives the token by far.
+    if !leased {
+        return Err(Status::unavailable(
+            "a paged query needs a version lease this storage identity cannot write",
+        ));
     }
     let lease = maintenance::take_page_lease(dataset, Duration::from_secs(seconds.into()), digest)
         .await
@@ -1522,7 +1530,6 @@ impl VectorServer {
         table: &pb::Table,
         page_lease: &str,
         digest: &str,
-        lease_seconds: u32,
     ) -> Result<(Dataset, Option<Arc<SharedLease>>), Status> {
         let dataset = self.open_to_read(table).await?;
         if !page_lease.is_empty() {
@@ -1540,13 +1547,6 @@ impl VectorServer {
             Ok(lease) => lease,
             Err(err) => return Err(pin_status(&dataset, err, !page_lease.is_empty()).await),
         };
-        // A query that issues a token reads its version under a query lease,
-        // which outlives the token by far.
-        if lease_seconds > 0 && lease.is_none() {
-            return Err(Status::unavailable(
-                "a paged query needs a version lease this storage identity cannot write",
-            ));
-        }
         Ok((dataset, lease))
     }
 
@@ -1576,13 +1576,8 @@ impl VectorServer {
         let table = req
             .table
             .ok_or_else(|| Status::invalid_argument("missing table"))?;
-        let (dataset, _lease) = self
-            .read_leased(
-                &table,
-                &req.page_lease,
-                &req.request_digest,
-                req.page_lease_seconds,
-            )
+        let (dataset, query_lease) = self
+            .read_leased(&table, &req.page_lease, &req.request_digest)
             .await?;
         let paged = req.page_size > 0 || !req.page_lease.is_empty() || req.page_lease_seconds > 0;
         let nprobes = paged_probes(&dataset, paged).await?;
@@ -1660,8 +1655,14 @@ impl VectorServer {
                 data: data_map.remove(&hit.key).unwrap_or_default(),
             });
         }
-        let page_lease =
-            take_page_lease(&dataset, req.page_lease_seconds, &req.request_digest, more).await?;
+        let page_lease = take_page_lease(
+            &dataset,
+            req.page_lease_seconds,
+            &req.request_digest,
+            more,
+            query_lease.is_some(),
+        )
+        .await?;
         let index = table.id.join("/");
         self.filter_stats
             .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
