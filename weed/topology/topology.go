@@ -960,6 +960,11 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
 	}
+	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+		// an id made from the clock reserves none after it: the next one
+		// can be this one plus one
+		count = 1
+	}
 	// Track estimated assigned bytes to spread load between heartbeats. A flat
 	// fallback overcharges a small-file workload enough to mark near-empty
 	// volumes full, so prefer the volume's own average.
