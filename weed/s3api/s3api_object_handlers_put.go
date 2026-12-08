@@ -2987,6 +2987,27 @@ func parseConditionalHeaders(r *http.Request) (conditionalHeaders, s3err.ErrorCo
 	return headers, s3err.ErrNone
 }
 
+// parseConditionalHeadersForReads extracts the conditional headers of a GET or
+// HEAD. A read ignores a date it cannot use rather than refusing the request,
+// as S3 does and as RFC 7232 sections 3.3 and 3.4 ask: an If-Modified-Since or
+// If-Unmodified-Since that is not an HTTP-date, and an If-Modified-Since later
+// than the server's current time.
+func parseConditionalHeadersForReads(r *http.Request) conditionalHeaders {
+	headers := conditionalHeaders{
+		ifMatch:     r.Header.Get(s3_constants.IfMatch),
+		ifNoneMatch: r.Header.Get(s3_constants.IfNoneMatch),
+	}
+	if t, err := parseHTTPDate(r.Header.Get(s3_constants.IfModifiedSince)); err == nil && !t.After(time.Now()) {
+		headers.ifModifiedSince = t
+	}
+	if t, err := parseHTTPDate(r.Header.Get(s3_constants.IfUnmodifiedSince)); err == nil {
+		headers.ifUnmodifiedSince = t
+	}
+	headers.isSet = headers.ifMatch != "" || headers.ifNoneMatch != "" ||
+		!headers.ifModifiedSince.IsZero() || !headers.ifUnmodifiedSince.IsZero()
+	return headers
+}
+
 // S3ApiServer implements EntryGetter interface
 func (s3a *S3ApiServer) getObjectETag(entry *filer_pb.Entry) string {
 	return objectETag(entry)
@@ -3274,10 +3295,7 @@ func (s3a *S3ApiServer) checkConditionalHeadersForReads(r *http.Request, bucket,
 	// Fast path: if no conditional headers are present, skip object resolution entirely.
 	// This avoids expensive lookups (especially getLatestObjectVersion retries in versioned buckets)
 	// for the common case where no conditions are specified.
-	headers, errCode := parseConditionalHeaders(r)
-	if errCode != s3err.ErrNone {
-		return ConditionalHeaderResult{ErrorCode: errCode}
-	}
+	headers := parseConditionalHeadersForReads(r)
 	if !headers.isSet {
 		return ConditionalHeaderResult{ErrorCode: s3err.ErrNone, Entry: nil}
 	}
