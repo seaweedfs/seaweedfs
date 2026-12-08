@@ -30,8 +30,9 @@ import (
 // deletionVectorSet is what compaction knows about the vectors of a snapshot,
 // keyed by the normalized path of the data file each one covers.
 type deletionVectorSet struct {
-	// positions decoded from each vector, sorted; filled only when read
-	positions map[string][]int64
+	// each vector's positions, kept as the bitmap it was decoded into; filled
+	// only when read
+	positions map[string]*dv.RoaringPositionBitmap
 	// the vector entries, for the commit that removes a consumed vector
 	entries map[string]iceberg.ManifestEntry
 	// deleted-row count from the manifest (a DV's record_count is its
@@ -46,7 +47,7 @@ type deletionVectorSet struct {
 // and is kept out of compaction rather than merged with either.
 func indexDeletionVectors(deleteEntries []iceberg.ManifestEntry, bucketName, dataPath string) (*deletionVectorSet, error) {
 	set := &deletionVectorSet{
-		positions:   map[string][]int64{},
+		positions:   map[string]*dv.RoaringPositionBitmap{},
 		entries:     map[string]iceberg.ManifestEntry{},
 		cardinality: map[string]int64{},
 		unusable:    map[string]bool{},
@@ -88,8 +89,7 @@ func (s *deletionVectorSet) covers(key string) bool {
 // read decodes the vectors of the given data files (keyed like the set, each
 // with its record count), each checked against its manifest cardinality
 // (dv.DeserializeDV checks length, magic and CRC too). A vector naming more rows
-// than its file has is not loaded at all: its cardinality is what decoding
-// allocates. A vector that cannot be read marks its file unusable; it never
+// than its file has is not loaded at all. A vector that cannot be read marks its file unusable; it never
 // fails the run, and it never lets the file merge without its deletes.
 func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
 	bucketName, dataPath string, covered map[string]int64) {
@@ -121,7 +121,7 @@ func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.Seawe
 }
 
 func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string, df iceberg.DataFile, cache map[string][]byte) ([]int64, error) {
+	bucketName, dataPath string, df iceberg.DataFile, cache map[string][]byte) (*dv.RoaringPositionBitmap, error) {
 	data, ok := cache[df.FilePath()]
 	if !ok {
 		var err error
@@ -139,12 +139,7 @@ func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerCl
 	if err != nil {
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
-	positions := make([]int64, 0, bitmap.Cardinality())
-	for pos := range bitmap.Positions() {
-		positions = append(positions, int64(pos))
-	}
-	sort.Slice(positions, func(i, j int) bool { return positions[i] < positions[j] })
-	return positions, nil
+	return bitmap, nil
 }
 
 // deletedShare is the share (0..1) of a data file's rows its vector deletes,
@@ -174,7 +169,15 @@ func (s *deletionVectorSet) coversWholeFile(key string, records int64) bool {
 	if !decoded {
 		return true
 	}
-	return int64(len(positions)) == records && records > 0 && positions[0] == 0 && positions[len(positions)-1] == records-1
+	if records <= 0 || positions.Cardinality() != records {
+		return false
+	}
+	for pos := range positions.Positions() {
+		if pos >= uint64(records) {
+			return false
+		}
+	}
+	return true
 }
 
 // splitDeleteHeavy separates the files compaction rewrites because of their

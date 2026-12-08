@@ -183,7 +183,7 @@ func TestEqualityDeletesApplyOnlyWithinTheirPartition(t *testing.T) {
 		if err != nil {
 			t.Fatalf("eqDeleteGroupsForBin %s: %v", entry.DataFile().FilePath(), err)
 		}
-		out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{entry}, nil, groups, schema, 0, false)
+		out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{entry}, nil, nil, groups, schema, 0, false)
 		if err != nil {
 			t.Fatalf("mergeParquetFiles %s: %v", entry.DataFile().FilePath(), err)
 		}
@@ -230,13 +230,13 @@ func TestEqualityDeletesWithoutSequenceNumbersAreRefused(t *testing.T) {
 	}
 	size := putIDNameDataFile(t, fs, "d.parquet", []idNameRow{{1, "x"}, {2, "y"}})
 	unsequencedData := entryWithSeq(t, spec, iceberg.EntryContentData, "data/d.parquet", map[int]any{}, 2, size, nil, nil)
-	if _, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{unsequencedData}, nil, groups, schema, 0, false); err == nil ||
+	if _, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{unsequencedData}, nil, nil, groups, schema, 0, false); err == nil ||
 		!strings.Contains(err.Error(), "sequence number") {
 		t.Errorf("merge of a data file without a sequence number: err = %v, want a sequence number error", err)
 	}
 	// control: the same file with its sequence number merges, the delete applied
 	sequencedData := entryWithSeq(t, spec, iceberg.EntryContentData, "data/d.parquet", map[int]any{}, 2, size, &one, nil)
-	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{sequencedData}, nil, groups, schema, 0, false)
+	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{sequencedData}, nil, nil, groups, schema, 0, false)
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestEqualityDeleteUnderAnAllVoidSpecAppliesEverywhere(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collectEqualityDeletes: %v", err)
 	}
-	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{data}, nil, groups, schema, 0, false)
+	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", []iceberg.ManifestEntry{data}, nil, nil, groups, schema, 0, false)
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestEqualityDeletesMatchTheirPartitionByTypedValue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("eqDeleteGroupsForBin: %v", err)
 	}
-	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", bin.Entries, nil, binGroups, schema, 0, false)
+	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", bin.Entries, nil, nil, binGroups, schema, 0, false)
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}
@@ -435,7 +435,7 @@ func TestEqualityDeleteGroupsOfDifferentScopesDoNotCollide(t *testing.T) {
 	if err != nil {
 		t.Fatalf("eqDeleteGroupsForBin: %v", err)
 	}
-	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", bin.Entries, nil, binGroups, schema, 0, false)
+	out, _, err := mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl", bin.Entries, nil, nil, binGroups, schema, 0, false)
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}

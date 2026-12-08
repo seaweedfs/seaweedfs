@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"path"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -732,6 +733,40 @@ func TestCompactSkipsVectorLargerThanItsFile(t *testing.T) {
 	}
 }
 
+// A vector whose data file claims as many rows is applied by membership: the
+// merge never holds a position per deleted row.
+func TestCompactAppliesLargeVectorWithoutExpandingIt(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	rows := []lineageDataRow{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}}
+	for _, name := range []string{"f1.parquet", "f2.parquet", "f3.parquet"} {
+		putDataFileRows(t, fs, name, rows)
+	}
+	bitmap := dv.NewRoaringPositionBitmap()
+	bitmap.SetRange(1, 1<<28)
+	writeV3Table(t, fs, setup,
+		[]iceberg.ManifestEntry{dvDataEntry(t, "f1.parquet", 1<<28), dvDataEntry(t, "f2.parquet", 4), dvDataEntry(t, "f3.parquet", 4)},
+		[]iceberg.ManifestEntry{putDeletionVectorBitmap(t, fs, setup, "dv.puffin", "data/f1.parquet", bitmap)}, 0, 12)
+	config := Config{TargetFileSizeBytes: 4096, MinInputFiles: 2, ApplyDeletes: true}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("compactDataFiles: %v", err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 256<<20 {
+		t.Fatalf("compaction allocated %d bytes for a vector of %d positions", allocated, bitmap.Cardinality())
+	}
+	if !strings.Contains(result, "compacted 3 files into 1") {
+		t.Fatalf("unexpected result: %q", result)
+	}
+	data, deletes := liveFiles(t, client, setup)
+	if len(data) != 1 || data[0].Count() != 9 || len(deletes) != 0 {
+		t.Fatalf("live data %v, deletes %d; want one 9-row file and no vector", data, len(deletes))
+	}
+}
+
 // A covered file at the target size enters no bin, so its vector is not read.
 func TestCompactSkipsVectorOfFileAtTargetSize(t *testing.T) {
 	fs, client := startFakeFiler(t)
@@ -757,7 +792,7 @@ func TestCompactSkipsVectorOfFileAtTargetSize(t *testing.T) {
 // A file whose count says every row is deleted but whose positions do not is
 // rewritten, and packs by its whole size rather than by zero live bytes.
 func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
-	dvs := &deletionVectorSet{cardinality: map[string]int64{}, positions: map[string][]int64{}}
+	dvs := &deletionVectorSet{cardinality: map[string]int64{}, positions: map[string]*dv.RoaringPositionBitmap{}}
 	var entries []iceberg.ManifestEntry
 	for _, name := range []string{"a.parquet", "b.parquet"} {
 		dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "data/"+name,
@@ -772,7 +807,8 @@ func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
 			t.Fatal(err)
 		}
 		dvs.cardinality[key] = 4
-		dvs.positions[key] = []int64{4, 5, 6, 7}
+		dvs.positions[key] = dv.NewRoaringPositionBitmap()
+		dvs.positions[key].SetRange(4, 8)
 	}
 	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 0, nil, nil, "test-bucket", "ns/tbl")
 	if err != nil {

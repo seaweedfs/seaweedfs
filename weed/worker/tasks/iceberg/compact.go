@@ -11,13 +11,13 @@ import (
 	"io"
 	"os"
 	"path"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/dv"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -194,8 +194,8 @@ func (h *Handler) compactDataFiles(
 	}
 
 	// Read the deletion vectors of the candidates; a file whose
-	// vector cannot be read stays out of every bin. The positions join the
-	// Parquet position deletes the merge already applies.
+	// vector cannot be read stays out of every bin. The merge skips the rows
+	// a vector names, besides the Parquet position deletes.
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	if dvs != nil && len(dvs.entries) > 0 {
 		covered := map[string]int64{}
@@ -214,14 +214,6 @@ func (h *Handler) compactDataFiles(
 			}
 		}
 		dvs.read(ctx, filerClient, bucketName, dataPath, covered)
-		if positionDeletes == nil {
-			positionDeletes = map[string][]int64{}
-		}
-		for key, positions := range dvs.positions {
-			merged := append(append([]int64(nil), positionDeletes[key]...), positions...)
-			sort.Slice(merged, func(i, j int) bool { return merged[i] < merged[j] })
-			positionDeletes[key] = slices.Compact(merged) // a legacy position delete may name a row the vector does
-		}
 	}
 	heavyEntries, candidateEntries, err := splitDeleteHeavy(candidateEntries, dvs, config.DeleteRatioThresholdPercent, targetSize, bucketName, dataPath)
 	if err != nil {
@@ -366,17 +358,17 @@ func (h *Handler) compactDataFiles(
 			goto binDone
 		}
 		if rewritePlan.sorts() {
-			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage)
+			mergedData, recordCount, err = mergeParquetFilesSorted(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rewritePlan, rowGroupRows, lineage)
 			// a bin the spatial order cannot be laid over (a projected column
 			// whose files carry no bounds, a geometry column the merge cannot
 			// find) is bin-packed, in bin-pack row groups
 			if errors.Is(err, errSpatialOrderUnavailable) {
 				glog.V(1).Infof("iceberg compact: bin %d bin-packed: %v", binIdx, err)
 				fellBack = true
-				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage)
+				mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowsPerRowGroup(bin, config), lineage)
 			}
 		} else {
-			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, binEqDeleteGroups, schema, rowGroupRows, lineage)
+			mergedData, recordCount, err = mergeParquetFiles(ctx, filerClient, bucketName, dataPath, bin.Entries, positionDeletes, dvs, binEqDeleteGroups, schema, rowGroupRows, lineage)
 		}
 		if err != nil {
 			glog.Warningf("iceberg compact: failed to merge bin %d (%d files): %v", binIdx, len(bin.Entries), err)
@@ -571,7 +563,7 @@ func (h *Handler) compactDataFiles(
 	// Position deletes reference specific data files — if all those files
 	// were compacted, the deletes are fully consumed. Equality deletes
 	// apply broadly, so they're only consumed if all data files were compacted.
-	carryDeletes := !config.ApplyDeletes || (len(positionDeletes) == 0 && len(eqDeleteGroups) == 0)
+	carryDeletes := !config.ApplyDeletes || (len(positionDeletes) == 0 && (dvs == nil || len(dvs.positions) == 0) && len(eqDeleteGroups) == 0)
 	if !carryDeletes {
 		// Deletes still apply to any file that wasn't compacted.
 		for _, entry := range allEntries {
@@ -1292,6 +1284,7 @@ func mergeParquetFiles(
 	bucketName, dataPath string,
 	entries []iceberg.ManifestEntry,
 	positionDeletes map[string][]int64,
+	dvs *deletionVectorSet,
 	eqDeleteGroups []equalityDeleteGroup,
 	icebergSchema *iceberg.Schema,
 	rowGroupRows int64,
@@ -1310,7 +1303,7 @@ func mergeParquetFiles(
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		out, rows, err := mergeParquetFilesInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes,
+		out, rows, err := mergeParquetFilesInto(ctx, filerClient, bucketName, dataPath, entries, positionDeletes, dvs,
 			eqDeleteGroups, icebergSchema, rowGroupRows, lineage, target)
 		var wider *widerSchemaError
 		if errors.As(err, &wider) && attempt < len(entries) {
@@ -1371,6 +1364,7 @@ func mergeParquetFilesInto(
 	bucketName, dataPath string,
 	entries []iceberg.ManifestEntry,
 	positionDeletes map[string][]int64,
+	dvs *deletionVectorSet,
 	eqDeleteGroups []equalityDeleteGroup,
 	icebergSchema *iceberg.Schema,
 	rowGroupRows int64,
@@ -1449,7 +1443,7 @@ func mergeParquetFilesInto(
 			reader.Close()
 			return 0, err
 		}
-		return copyFileRows(ctx, reader, entry, layout, bucketName, dataPath, positionDeletes, groups, eqDeleteGroups, icebergSchema, func(filtered []parquet.Row) error {
+		return copyFileRows(ctx, reader, entry, layout, bucketName, dataPath, positionDeletes, dvs, groups, eqDeleteGroups, icebergSchema, func(filtered []parquet.Row) error {
 			if conv != nil {
 				if _, err := conv.Convert(filtered); err != nil {
 					return fmt.Errorf("convert rows from %s: %w", source, err)
@@ -1548,6 +1542,7 @@ func visitFilteredParquetRows(
 	reader *parquet.Reader,
 	source, bucketName, dataPath string,
 	positionDeletes map[string][]int64,
+	dvs *deletionVectorSet,
 	resolvedEqGroups []resolvedEqDeleteGroup,
 	dataSeq int64, // the file's data sequence number: only later deletes apply to it
 	onRows func(rows []parquet.Row, positions []int64) error,
@@ -1565,6 +1560,10 @@ func visitFilteredParquetRows(
 	}
 	posDeletes := positionDeletes[normalizedSource]
 	posDeleteIdx := 0
+	var vector *dv.RoaringPositionBitmap
+	if dvs != nil {
+		vector = dvs.positions[normalizedSource]
+	}
 	var absolutePos int64
 	var totalRows int64
 
@@ -1586,6 +1585,9 @@ func visitFilteredParquetRows(
 				}
 				if posDeleteIdx < len(posDeletes) && posDeletes[posDeleteIdx] == rowPos {
 					posDeleteIdx++
+					continue
+				}
+				if vector != nil && vector.Contains(uint64(rowPos)) {
 					continue
 				}
 
@@ -1628,6 +1630,7 @@ func mergeParquetFilesSorted(
 	bucketName, dataPath string,
 	entries []iceberg.ManifestEntry,
 	positionDeletes map[string][]int64,
+	dvs *deletionVectorSet,
 	eqDeleteGroups []equalityDeleteGroup,
 	icebergSchema *iceberg.Schema,
 	rewritePlan *compactionRewritePlan,
@@ -1757,7 +1760,7 @@ func mergeParquetFilesSorted(
 	var keyedValues []parquet.Value // backing store of keyed, reused per batch: the writer copies the values it is handed
 	writeRows := func(reader *parquet.Reader, entry iceberg.ManifestEntry) (_ int64, err error) {
 		defer recoverRead(&err, entry.DataFile().FilePath())
-		return copyFileRows(ctx, reader, entry, layout, bucketName, dataPath, positionDeletes, resolvedEqGroups, eqDeleteGroups, icebergSchema, func(filtered []parquet.Row) error {
+		return copyFileRows(ctx, reader, entry, layout, bucketName, dataPath, positionDeletes, dvs, resolvedEqGroups, eqDeleteGroups, icebergSchema, func(filtered []parquet.Row) error {
 			if keyer != nil {
 				// the key goes after each row's values in a buffer of our own, never into the reader's or the mapper's
 				need := 0
