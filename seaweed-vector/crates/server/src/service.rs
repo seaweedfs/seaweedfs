@@ -1314,13 +1314,6 @@ impl VectorServer {
             Ok(lease) => lease,
             Err(err) => return Err(pin_status(&dataset, err, !req.page_lease.is_empty()).await),
         };
-        // A query that issues a token reads its version under a query lease,
-        // which outlives the token by far.
-        if req.page_lease_seconds > 0 && query_lease.is_none() {
-            return Err(Status::unavailable(
-                "a paged query needs a version lease this storage identity cannot write",
-            ));
-        }
         // Lance admits extra IVF probes in completion order; a paged query
         // probes a fixed count so every page of it sees one candidate set.
         let paged = req.page_size > 0 || !req.page_lease.is_empty() || req.page_lease_seconds > 0;
@@ -1471,6 +1464,13 @@ impl VectorServer {
             });
         }
         let page_lease = if req.page_lease_seconds > 0 && more {
+            // A query that issues a token reads its version under a query
+            // lease, which outlives the token by far.
+            if query_lease.is_none() {
+                return Err(Status::unavailable(
+                    "a paged query needs a version lease this storage identity cannot write",
+                ));
+            }
             maintenance::take_page_lease(
                 &dataset,
                 Duration::from_secs(req.page_lease_seconds.into()),
