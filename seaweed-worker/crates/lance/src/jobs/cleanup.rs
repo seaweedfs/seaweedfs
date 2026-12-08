@@ -303,6 +303,9 @@ impl JobHandler for CleanupVersionsHandler {
         let client = self.cluster.client()?;
         let storage = self.cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
+        // A sort that stopped after its overwrite holds versions back until
+        // its text-search fields are requested again.
+        crate::jobs::sort::recover_text_fields(&mut table.dataset).await?;
         let before = table.stats().await?;
 
         if let Some(token) = purge::pending(table.dataset.config()) {

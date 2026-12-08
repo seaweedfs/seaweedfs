@@ -67,6 +67,14 @@ fn text_check_record(id: &[String], checked: u64) -> Option<(String, String)> {
         .then(|| (TEXT_FIELDS_CHECKED_KEY.to_string(), checked.to_string()))
 }
 
+/// Why `dataset` must not be sorted now, after applying the record an
+/// earlier sort's overwrite left, so a second sort neither overwrites it nor
+/// drops the fields it restores.
+pub async fn sort_refusal(dataset: &mut lance::Dataset) -> Result<Option<&'static str>> {
+    recover_text_fields(dataset).await?;
+    Ok(refuses(dataset))
+}
+
 /// Requests again the text-search fields a sort's overwrite dropped and
 /// clears the record the overwrite left: right after the sort, or on a later
 /// pass when the worker stopped first. Returns whether there was a record.
@@ -421,8 +429,8 @@ impl JobHandler for SortHandler {
         // Re-resolve rather than trusting what detection saw: the table may have
         // been repointed, its declared order changed, and the vended credentials
         // have expired.
-        let table = dataset::open(&client, &id, &storage).await?;
-        if let Some(reason) = refuses(&table.dataset) {
+        let mut table = dataset::open(&client, &id, &storage).await?;
+        if let Some(reason) = sort_refusal(&mut table.dataset).await? {
             bail!("{} not sorted: {reason}", id.join("/"));
         }
         let before = table.stats().await?;
@@ -651,6 +659,21 @@ mod tests {
         assert_eq!(fields[0].status(), Some(text_index::BUILDING));
         assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
         assert!(!recover_text_fields(&mut sorted).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_second_sort_applies_the_record_first_and_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        let mut sorted = overwrite_checked_at(&dataset, checked).await;
+        assert_eq!(super::refuses(&sorted), None);
+        assert!(super::sort_refusal(&mut sorted).await.unwrap().is_some());
+        assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
+        assert_eq!(text_index::fields_of(&sorted)[0].key, "author");
     }
 
     #[test]
