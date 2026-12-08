@@ -3,6 +3,7 @@ package s3vectors
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -352,24 +353,57 @@ func TestVectorDiscoveryRefreshesMasterSnapshot(t *testing.T) {
 	_ = d.Close()
 }
 
-func TestVectorDiscoverySendsATextSearchUpdateOnce(t *testing.T) {
-	servers := func([]pb.ServerAddress, grpc.DialOption) []string {
-		return []string{"127.0.0.1:9301", "127.0.0.1:9302"}
+// unavailableEngine answers every text-search call Unavailable and counts
+// them.
+type unavailableEngine struct {
+	vector_pb.UnimplementedVectorServiceServer
+	updates, reads atomic.Int32
+}
+
+func (e *unavailableEngine) UpdateTextSearchFields(context.Context, *vector_pb.UpdateTextSearchFieldsRequest) (*vector_pb.TextSearchFieldsResponse, error) {
+	e.updates.Add(1)
+	return nil, status.Error(codes.Unavailable, "down")
+}
+
+func (e *unavailableEngine) TextSearchFields(context.Context, *vector_pb.TextSearchFieldsRequest) (*vector_pb.TextSearchFieldsResponse, error) {
+	e.reads.Add(1)
+	return nil, status.Error(codes.Unavailable, "down")
+}
+
+func serveUnavailableEngine(t *testing.T) (string, *unavailableEngine) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
+	engine := &unavailableEngine{}
+	server := grpc.NewServer()
+	vector_pb.RegisterVectorServiceServer(server, engine)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return listener.Addr().String(), engine
+}
+
+func TestVectorDiscoverySendsATextSearchUpdateOnce(t *testing.T) {
+	first, a := serveUnavailableEngine(t)
+	second, b := serveUnavailableEngine(t)
+	servers := func([]pb.ServerAddress, grpc.DialOption) []string { return []string{first, second} }
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	d := &vectorDiscovery{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), discover: servers}
-	if _, err := d.UpdateTextSearchFields(ctx, &vector_pb.UpdateTextSearchFieldsRequest{}); err == nil {
-		t.Fatal("an update reached a server that is not there")
+	defer d.Close()
+	if _, err := d.UpdateTextSearchFields(ctx, &vector_pb.UpdateTextSearchFieldsRequest{}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("update: %v", err)
 	}
-	if d.failed != "127.0.0.1:9301" {
-		t.Fatalf("the update was sent again, to %s", d.failed)
+	if a.updates.Load()+b.updates.Load() != 1 || d.failed != first {
+		t.Fatalf("the update was sent %d+%d times, last failed at %s", a.updates.Load(), b.updates.Load(), d.failed)
 	}
 	reads := &vectorDiscovery{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), discover: servers}
-	if _, err := reads.TextSearchFields(ctx, &vector_pb.TextSearchFieldsRequest{}); err == nil {
-		t.Fatal("a read reached a server that is not there")
+	defer reads.Close()
+	if _, err := reads.TextSearchFields(ctx, &vector_pb.TextSearchFieldsRequest{}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("read: %v", err)
 	}
-	if reads.failed != "127.0.0.1:9302" {
-		t.Fatalf("the read was not retried on another server: %s", reads.failed)
+	if a.reads.Load() != 1 || b.reads.Load() != 1 || reads.failed != second {
+		t.Fatalf("the read was tried %d+%d times, last failed at %s", a.reads.Load(), b.reads.Load(), reads.failed)
 	}
 }

@@ -152,6 +152,9 @@ type Filer struct {
 	// Nil for Filer literals built without NewFiler.
 	flushCtx    context.Context
 	flushCancel context.CancelFunc
+	// assignPool hands out the file ids of uploads, drawn from the master in
+	// batches. Nil until InitAssignPool.
+	assignPool *assignPool
 }
 
 func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb.ServerAddress, filerGroup string, collection string, replication string, dataCenter string, maxFilenameLength uint32, notifyFn func()) *Filer {

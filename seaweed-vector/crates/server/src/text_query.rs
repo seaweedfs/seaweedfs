@@ -328,13 +328,9 @@ impl VectorServer {
             let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
-                // One candidate past the window shows whether a tie runs
-                // through its cut.
-                k: if paged {
-                    window.saturating_add(window.min(TIE_MARGIN))
-                } else {
-                    window.saturating_add(1)
-                },
+                // Candidates past the window, so a tie running across its cut
+                // is cut by key.
+                k: window.saturating_add(window.min(TIE_MARGIN)),
                 filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                 postfilter: false,
                 distance: index::distance_metric(&dataset, VECTOR_COLUMN),
@@ -354,19 +350,18 @@ impl VectorServer {
                         .total_cmp(&b.distance)
                         .then_with(|| a.key.cmp(&b.key))
                 });
-                if !ties_past_fetch(&hits, window, ann.k) {
+                // Only a paged query searches again, since its pages must
+                // agree; an unpaged one keeps its single search.
+                if !paged || !ties_past_fetch(&hits, window, ann.k) {
                     break hits;
                 }
+                // Lance kept an arbitrary part of the tie, so no page order
+                // would hold.
                 if ann.k >= self.max_tie_fetch {
-                    // Lance kept an arbitrary part of the tie, so no page
-                    // order would hold.
-                    if paged {
-                        return Err(Status::invalid_argument(format!(
-                            "more than {} vectors tie at the page cut; query with a smaller topK",
-                            self.max_tie_fetch
-                        )));
-                    }
-                    break hits;
+                    return Err(Status::invalid_argument(format!(
+                        "more than {} vectors tie at the page cut; query with a smaller topK",
+                        self.max_tie_fetch
+                    )));
                 }
                 ann.k = ann.k.saturating_mul(2).min(self.max_tie_fetch);
             };

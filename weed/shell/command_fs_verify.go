@@ -211,8 +211,9 @@ type fsVerifyCounts struct {
 }
 
 // repairEntry restores an entry's missing needles when a restore source is
-// set, and prunes it when none of them is restorable.
-func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAttributes, rawChunks, missingChunks []*filer_pb.FileChunk, counts *fsVerifyCounts) {
+// set, and prunes it when none of them is restorable and no chunk sits on a
+// volume the cluster does not know, whose loss is unconfirmed.
+func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAttributes, rawChunks, missingChunks []*filer_pb.FileChunk, unknownVolume bool, counts *fsVerifyCounts) {
 	if len(missingChunks) == 0 {
 		return
 	}
@@ -228,6 +229,10 @@ func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAtt
 	if !*c.pruneEntries {
 		return
 	}
+	if unknownVolume {
+		fmt.Fprintf(c.writer, "skip pruning %s: a chunk is on a volume the cluster does not know\n", path)
+		return
+	}
 	pruned, pruneErr := c.pruneEntry(path, attr, rawChunks)
 	if pruneErr != nil {
 		fmt.Fprintf(c.writer, "prune %s failed: %v\n", path, pruneErr)
@@ -241,7 +246,7 @@ func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAtt
 // An unresolvable manifest is an entry-level failure even when raw chunks are
 // healthy; the readable chunks are still checked so a missing manifest needle
 // can be pruned.
-func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.FileChunk, errorChunksCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk) {
+func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.FileChunk, errorChunksCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk, unknownVolume bool) {
 	dataChunks := chunks
 	manifestResolveFailed := false
 	if resolved, manifestChunks, resolveErr := filer.ResolveChunkManifest(context.Background(), filer.LookupFn(c.env), chunks, 0, math.MaxInt64, nil, true); resolveErr == nil {
@@ -251,13 +256,13 @@ func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.
 		fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying readable chunks\n", entryPath, resolveErr)
 		dataChunks = readableChunks(filer.LookupFn(c.env), chunks, math.MaxInt64)
 	}
-	verified, missingChunks = c.verifyEntry(entryPath, dataChunks, errorChunksCount, wg)
+	verified, missingChunks, unknownVolume = c.verifyEntry(entryPath, dataChunks, errorChunksCount, wg)
 	if manifestResolveFailed && verified {
 		// an unreadable manifest is an entry-level failure even with healthy raw needles
 		verified = false
 		errorChunksCount.CompareAndSwap(0, 1)
 	}
-	return verified, missingChunks
+	return verified, missingChunks, unknownVolume
 }
 
 func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup) (counts fsVerifyCounts, err error) {
@@ -272,7 +277,7 @@ func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup)
 		}
 		entryPath := fmt.Sprintf("%s/%s", message.NewParentPath, message.NewEntry.Name)
 		errorChunksCount := atomic.NewUint64(0)
-		verified, missingChunks := c.resolveAndVerify(entryPath, message.NewEntry.Chunks, errorChunksCount, wg)
+		verified, missingChunks, unknownVolume := c.resolveAndVerify(entryPath, message.NewEntry.Chunks, errorChunksCount, wg)
 		if !verified {
 			if err = c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 				entryResp, errReq := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
@@ -290,7 +295,7 @@ func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup)
 					fmt.Fprintf(c.writer, "file: %s needles:%d failed:%d\n", entryPath, chunkCount, errorChunksCount.Load())
 					counts.errors++
 					c.repairEntry(util.NewFullPath(message.NewParentPath, message.NewEntry.Name),
-						message.NewEntry.Attributes, message.NewEntry.Chunks, missingChunks, &counts)
+						message.NewEntry.Attributes, message.NewEntry.Chunks, missingChunks, unknownVolume, &counts)
 				}
 				return nil
 			}); err != nil {
@@ -374,7 +379,7 @@ func isNeedleMissingError(err error) bool {
 // any chunk failed. missingChunks are the chunks whose needle is missing from
 // every volume location holding its volume, i.e. the data is lost rather than
 // a transient or routing error.
-func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk, errorCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk) {
+func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk, errorCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk, unknownVolume bool) {
 	fileMsg := fmt.Sprintf("file:%s", path)
 	itemIsVerifed := atomic.NewBool(true)
 	// tracks this entry's in-flight verifications so the missing-needle
@@ -440,6 +445,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 				missingChunks = append(missingChunks, chunk)
 			}
 		} else {
+			unknownVolume = true
 			if !*c.metadataFromLog {
 				err := fmt.Errorf("volumeId %d not found", chunk.Fid.VolumeId)
 				fmt.Fprintf(c.writer, "%s failed verify fileId %s: %+v\n",
@@ -454,7 +460,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 			}
 		}
 	}
-	return itemIsVerifed.Load(), missingChunks
+	return itemIsVerifed.Load(), missingChunks, unknownVolume
 }
 
 // deleteEntryCutoff splits an entry mtime into the conditional-delete fields:
@@ -619,7 +625,7 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 			for itemEntry := range outputChan {
 				i := itemEntry.(*ItemEntry)
 				itemPath := string(i.path)
-				verified, missingChunks := c.verifyEntry(itemPath, i.chunks, itemErrCount, &wg)
+				verified, missingChunks, unknownVolume := c.verifyEntry(itemPath, i.chunks, itemErrCount, &wg)
 				if verified && i.manifestUnresolved {
 					verified = false
 					itemErrCount.Add(1)
@@ -630,7 +636,7 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 					}
 					counts.verified++
 				} else {
-					c.repairEntry(i.path, i.attr, i.rawChunks, missingChunks, &counts)
+					c.repairEntry(i.path, i.attr, i.rawChunks, missingChunks, unknownVolume, &counts)
 				}
 			}
 			wg.Wait()

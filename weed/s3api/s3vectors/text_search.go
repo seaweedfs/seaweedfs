@@ -87,10 +87,14 @@ func (s *Server) checkTextSearchEngines(ctx context.Context, arns vectorBucketAR
 		return nil
 	}
 	_, err := backend.TextSearchFields(ctx, &vector_pb.TextSearchFieldsRequest{Table: tableID(arns.bucket, arns.index)})
-	if status.Code(err) == codes.Unimplemented {
+	switch status.Code(err) {
+	case codes.OK, codes.InvalidArgument, codes.NotFound:
+		// An engine with the RPC refuses the table it cannot resolve.
+		return nil
+	case codes.Unimplemented:
 		return status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
 	}
-	return nil
+	return status.Error(codes.Unavailable, "could not confirm the vector engine supports text-search fields: "+status.Convert(err).Message())
 }
 
 // markTextSearch records on the index that it has text-search fields.

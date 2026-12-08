@@ -2,7 +2,6 @@ package s3api
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -114,9 +113,7 @@ func startFilerAuthTestServer(t *testing.T, serverImpl *filerAuthTestServer) pb.
 		grpcServer.Stop()
 		_ = listener.Close()
 	})
-	address := pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", listener.Addr().(*net.TCPAddr).Port))
-	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
-	return address
+	return fakeFilerAddress(listener)
 }
 
 func startProtectedFilerAuthTestServer(t *testing.T, delegate filer_pb.SeaweedFilerServer) (*filerAuthTestServer, pb.ServerAddress) {
@@ -146,7 +143,7 @@ func startProtectedFilerAuthTestServer(t *testing.T, delegate filer_pb.SeaweedFi
 		grpcServer.Stop()
 		_ = listener.Close()
 	})
-	return auth, pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", listener.Addr().(*net.TCPAddr).Port))
+	return auth, fakeFilerAddress(listener)
 }
 
 func setFilerAuthTestKey(t *testing.T, key string) {
