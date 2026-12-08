@@ -18,8 +18,8 @@ use weed_vector_core::text_search;
 
 use crate::pb::vector as pb;
 use crate::service::{
-    KEY_COLUMN, MAX_TIE_FETCH, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid,
-    page, paged_probes, take_page_lease, ties_past_fetch, within_deadline,
+    KEY_COLUMN, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page,
+    paged_probes, take_page_lease, ties_past_fetch, within_deadline,
 };
 
 const RRF_K: f64 = 60.0;
@@ -354,10 +354,21 @@ impl VectorServer {
                         .total_cmp(&b.distance)
                         .then_with(|| a.key.cmp(&b.key))
                 });
-                if !ties_past_fetch(&hits, window, ann.k) || ann.k >= MAX_TIE_FETCH {
+                if !ties_past_fetch(&hits, window, ann.k) {
                     break hits;
                 }
-                ann.k = ann.k.saturating_mul(2).min(MAX_TIE_FETCH);
+                if ann.k >= self.max_tie_fetch {
+                    // Lance kept an arbitrary part of the tie, so no page
+                    // order would hold.
+                    if paged {
+                        return Err(Status::invalid_argument(format!(
+                            "more than {} vectors tie at the page cut; query with a smaller topK",
+                            self.max_tie_fetch
+                        )));
+                    }
+                    break hits;
+                }
+                ann.k = ann.k.saturating_mul(2).min(self.max_tie_fetch);
             };
             hits.truncate(window);
             let vector: Vec<VectorHit> = hits
