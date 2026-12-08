@@ -1287,6 +1287,16 @@ impl VectorServer {
         match tokio::time::timeout_at(deadline, self.query_within(req, indexed_only, started)).await
         {
             Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
+            // The lease the response hands out must still be live as it is
+            // accepted.
+            Ok(Ok(response))
+                if !response.get_ref().page_lease.is_empty()
+                    && !live(&response.get_ref().page_lease, std::time::SystemTime::now()) =>
+            {
+                Err(Status::unavailable(
+                    "the page lease expired as it was taken; retry",
+                ))
+            }
             Ok(result) => result,
             Err(_) => Err(expired),
         }
