@@ -1405,10 +1405,11 @@ impl VectorServer {
         let cut = req.top_k as usize;
         let mut query = Query {
             vector: req.query_vector,
+            // One row past the cut shows whether a tie runs across it.
             k: if paged {
-                (req.top_k as usize).saturating_add((req.top_k as usize).min(TIE_MARGIN))
+                cut.saturating_add(cut.min(TIE_MARGIN))
             } else {
-                req.top_k as usize
+                cut.saturating_add(1)
             },
             filter: if req.filter.is_empty() {
                 None
@@ -1448,10 +1449,13 @@ impl VectorServer {
                     .total_cmp(&b.distance)
                     .then_with(|| a.key.cmp(&b.key))
             });
-            // A paged query widens its fetch until the run of equal distances
-            // at the cut ends inside it, so the cut falls by key alike on
-            // every page.
-            if !paged || !ties_past_fetch(&hits, cut, query.k) {
+            // A query widens its fetch until the run of equal distances at
+            // the cut ends inside it, so the cut falls by key, alike on every
+            // page and with or without paging.
+            if !ties_past_fetch(&hits, cut, query.k) {
+                break (hits, excluded);
+            }
+            if query.k >= self.max_tie_fetch && !paged {
                 break (hits, excluded);
             }
             // Lance kept an arbitrary part of the tie, so no page order would
