@@ -32,7 +32,7 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 	}
 	resp := &vector_pb.QueryVectorsResponse{Version: f.version, TotalHits: uint32(f.hits)}
 	start, end := 0, f.hits
-	if req.PageSize > 0 {
+	if req.PageSize > 0 && f.version > 0 {
 		start = min(int(req.PageOffset), f.hits)
 		end = min(start+int(req.PageSize), f.hits)
 	}
@@ -137,7 +137,6 @@ func TestQueryVectorsRejectsUnservablePageTokens(t *testing.T) {
 		{"other engine error", token, &pagedFake{err: status.Error(codes.InvalidArgument, "index coverage is unknown for vector")}, http.StatusBadRequest, "coverage is unknown"},
 		{"version gone", token, &pagedFake{err: status.Error(codes.NotFound, "version not found")}, http.StatusBadRequest, "ValidationException"},
 		{"older engine", token, &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
-		{"older engine first page", "", &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.engine.fakeVectors = newFakeVectors(0)
@@ -245,5 +244,15 @@ func TestQueryVectorsNeedsGetVectorsToFilterOrReadMetadata(t *testing.T) {
 				t.Fatalf("%d %s, want %d", w.Code, w.Body.String(), tc.code)
 			}
 		})
+	}
+}
+
+func TestQueryVectorsOlderEngineAnswersInFull(t *testing.T) {
+	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 250}
+	s := pagedServer(t, engine)
+	w := postJSON(t, s.handleQueryVectors, pagedQuery(""))
+	keys, next := queryPageKeys(t, w.Body)
+	if w.Code != http.StatusOK || len(keys) != 250 || next != "" {
+		t.Fatalf("%d, %d hits, nextToken %q", w.Code, len(keys), next)
 	}
 }

@@ -2251,8 +2251,10 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}
 		}
-	} else if err == nil && query.PageLeaseSeconds > 0 {
-		if resp.Version == 0 || (resp.PageLease == "" && len(resp.Vectors) < int(resp.TotalHits)) {
+	} else if err == nil && query.PageLeaseSeconds > 0 && resp.Version > 0 {
+		// An engine older than paging reports no version and answers in
+		// full; its hits go out as they are, without a token.
+		if resp.PageLease == "" && len(resp.Vectors) < int(resp.TotalHits) {
 			err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 		}
 		page = &queryPage{Lease: resp.PageLease, Version: resp.Version}
