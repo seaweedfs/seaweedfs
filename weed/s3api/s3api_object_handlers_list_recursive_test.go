@@ -287,4 +287,23 @@ func TestRecursiveListingStaysInTheBucket(t *testing.T) {
 		}
 		require.Equal(t, []string{"a", "test/"}, keys, "marker %q", marker)
 	}
+
+	// a backslash directory a marker resumes inside, when keys keep backslashes
+	s3_constants.SetAllowBackslashInObjectKey(true)
+	defer s3_constants.SetAllowBackslashInObjectKey(false)
+	filer.entriesByDir = filerTreeOf("/buckets/test", []string{`a\b/1`, `a\b/2`, "z"}, nil)
+	for _, fromStore := range []bool{false, true} {
+		if !fromStore {
+			s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+		} else {
+			s3a.recursiveListDeclined.Delete("test")
+		}
+		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", marker: `a\b/1`, requestMarker: `a\b/1`, maxKeys: 1000})
+		require.NoError(t, err)
+		var keys []string
+		for _, c := range response.Contents {
+			keys = append(keys, c.Key)
+		}
+		require.Equal(t, []string{`a\b/2`, "z"}, keys, "from store %v", fromStore)
+	}
 }
