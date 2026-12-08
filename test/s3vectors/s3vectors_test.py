@@ -868,6 +868,40 @@ def test_vector_index_job(vectors, cluster):
     assert found >= 180, f"recall after retrain {found}/200"
 
 
+@pytest.mark.worker
+def test_text_index_job(vectors, cluster):
+    """The maintenance worker builds a text-search field added to an index that
+    already has data, and the field becomes ACTIVE."""
+    import urllib.request
+
+    index = {"vectorBucketName": "vectors-text-job", "indexName": "passages"}
+    vectors.create_vector_bucket(vectorBucketName=index["vectorBucketName"])
+    vectors.create_index(**index, dataType="float32", dimension=2, distanceMetric="cosine")
+    vectors.put_vectors(**index, vectors=[{"key": f"p{i}", "data": {"float32": [1, i / 100]},
+                                           "metadata": {"title": f"part {i}"}} for i in range(50)])
+    vectors.update_metadata_configuration(
+        **index, add={"textSearchConfigurations": [{"metadataKey": "title", "language": "en"}]})
+    assert text_search_fields(vectors, index) == [("title", "en", "BUILDING")]
+
+    def call(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(f"{cluster['admin']}/api/plugin/job-types/lance_text_index{path}",
+                                         data=data, method=method,
+                                         headers={"Content-Type": "application/json"} if data else {})
+        with urllib.request.urlopen(request, timeout=600) as response:
+            return json.load(response)
+
+    # Off, so the scheduler cannot take the proposal before the manual run.
+    call("/config", "PUT", {"admin_runtime": {"enabled": False}})
+    # The add waits out the window in which a write that opened the table
+    # before the column existed can still commit.
+    run = call("/run", "POST", {"timeout_seconds": 590})
+    assert run["success_count"] == 1 and run["error_count"] == 0, run
+    assert text_search_fields(vectors, index) == [("title", "en", "ACTIVE")]
+    vectors.update_metadata_configuration(**index, delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
+    assert text_search_fields(vectors, index) == []
+
+
 def test_attached_iam_vector_policies(vectors, cluster):
     client = boto3.client("s3vectors", endpoint_url=cluster["endpoint"], region_name="us-east-1",
                           aws_access_key_id="policy-reader", aws_secret_access_key="policy-reader-secret",
