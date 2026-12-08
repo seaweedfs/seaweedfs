@@ -615,3 +615,7 @@ func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
 	defer wfs.readAuth.mu.Unlock()
 	require.Equal(t, util.FullPath("/dir/file"), wfs.readAuth.paths[manifests[0].GetFileIdString()], "its manifest reads with the file's token")
 }
+
+func chunkSpanEnd(chunk *filer_pb.FileChunk) int64 {
+	return chunk.Offset + int64(chunk.Size)
+}

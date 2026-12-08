@@ -993,6 +993,8 @@ jobs:
           s3tests/functional/test_s3.py::test_object_content_encoding_aws_chunked \
           s3tests/functional/test_s3.py::test_object_write_read_update_read_delete \
           s3tests/functional/test_s3.py::test_object_metadata_replaced_on_put \
+          s3tests/functional/test_s3.py::test_object_set_get_metadata_none_to_empty \
+          s3tests/functional/test_s3.py::test_object_set_get_metadata_overwrite_to_empty \
           s3tests/functional/test_s3.py::test_object_write_file \
           s3tests/functional/test_s3.py::test_post_object_invalid_date_format \
           s3tests/functional/test_s3.py::test_post_object_no_key_specified \

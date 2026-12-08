@@ -284,6 +284,39 @@ func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
 	}
 }
 
+// Caching a remote-only file before a resize returns the path's current
+// entry, which another client may have locked or replaced with an encrypted
+// object since setstat checked the one it read.
+func TestResizeRechecksDownloadedEntry(t *testing.T) {
+	encrypted := sseEntries()["sse-s3.bin"]
+	for name, c := range map[string]struct {
+		cached *filer_pb.Entry
+		want   error
+	}{
+		"locked":    {lockedEntry("remote", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}), os.ErrPermission},
+		"encrypted": {encrypted, sftp.ErrSSHFxOpUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote := &filer_pb.RemoteEntry{RemoteSize: 6}
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":        {Name: "b", IsDirectory: true},
+				"/buckets/b/remote": {Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}, RemoteEntry: remote},
+			})
+			cached := c.cached
+			cached.Name, cached.Content, cached.RemoteEntry = "remote", nil, remote
+			cached.Attributes = &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}
+			cached.Chunks = []*filer_pb.FileChunk{fileChunk("3,01", 0, 6)}
+			fake.remote = map[string]*filer_pb.Entry{"/buckets/b/remote": cached}
+			if err := fs.setFileStat("/buckets/b/remote", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 9}); !errors.Is(err, c.want) {
+				t.Fatalf("grow after the download: got %v, want %v", err, c.want)
+			}
+			if fake.updates != 0 {
+				t.Fatalf("resized the downloaded entry: %v", fake.lastUpdate.Entry)
+			}
+		})
+	}
+}
+
 func TestRenameOntoItselfKeepsProtectedEntry(t *testing.T) {
 	p := "/buckets/b/f.versions/v_1"
 	fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{

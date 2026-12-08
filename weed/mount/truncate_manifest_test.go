@@ -66,12 +66,12 @@ func TestExpandManifestsAtOpensOnlyTheManifestTheCutDivides(t *testing.T) {
 	tail := dataChunk(300, 3072, 100)
 	chunks := []*filer_pb.FileChunk{before, divided, after, tail}
 
-	got, expanded, err := expandManifestsAt(chunks, 1500, fixture.resolve)
+	got, expanded, err := filer.ExpandManifestsAt(chunks, 1500, fixture.resolve)
 	require.NoError(t, err)
 	require.True(t, expanded)
 	require.Equal(t, [][3]int64{{0, 1024, 1}, {1024, 256, 0}, {1280, 256, 0}, {1536, 256, 0}, {1792, 256, 0}, {2048, 1024, 1}, {3072, 100, 0}}, spans(got))
 
-	same, expanded, err := expandManifestsAt(chunks, 1024, fixture.resolve)
+	same, expanded, err := filer.ExpandManifestsAt(chunks, 1024, fixture.resolve)
 	require.NoError(t, err)
 	require.False(t, expanded)
 	require.Equal(t, chunks, same, "a cut at a manifest's edge opens nothing")
@@ -85,23 +85,23 @@ func TestExpandManifestsAtOpensNestedAndShortenedManifests(t *testing.T) {
 		11: {dataChunk(3, 800, 400), dataChunk(4, 1200, 400)},
 		12: {manifestChunk(10, 0, 800), manifestChunk(11, 800, 800)},
 	}
-	got, _, err := expandManifestsAt([]*filer_pb.FileChunk{manifestChunk(12, 0, 1600)}, 1000, fixture.resolve)
+	got, _, err := filer.ExpandManifestsAt([]*filer_pb.FileChunk{manifestChunk(12, 0, 1600)}, 1000, fixture.resolve)
 	require.NoError(t, err)
 	require.Equal(t, [][3]int64{{0, 800, 1}, {800, 400, 0}, {1200, 400, 0}}, spans(got))
 
 	// shortened to 1000 by an older truncate: chunk 4 is past it, chunk 3 ends at it
-	got, _, err = expandManifestsAt([]*filer_pb.FileChunk{manifestChunk(11, 800, 200)}, 900, fixture.resolve)
+	got, _, err = filer.ExpandManifestsAt([]*filer_pb.FileChunk{manifestChunk(11, 800, 200)}, 900, fixture.resolve)
 	require.NoError(t, err)
 	require.Equal(t, [][3]int64{{800, 200, 0}}, spans(got))
 	require.Equal(t, uint64(400), fixture[11][0].Size, "the resolved chunks are not changed in place")
 }
 
 func TestExpandManifestsAtFailsWhenAManifestCannotBeRead(t *testing.T) {
-	_, _, err := expandManifestsAt([]*filer_pb.FileChunk{manifestChunk(5, 0, 1000)}, 500, manifestFixture{}.resolve)
+	_, _, err := filer.ExpandManifestsAt([]*filer_pb.FileChunk{manifestChunk(5, 0, 1000)}, 500, manifestFixture{}.resolve)
 	require.Error(t, err)
 
 	loop := manifestFixture{6: {manifestChunk(6, 0, 1000)}}
-	_, _, err = expandManifestsAt([]*filer_pb.FileChunk{manifestChunk(6, 0, 1000)}, 500, loop.resolve)
+	_, _, err = filer.ExpandManifestsAt([]*filer_pb.FileChunk{manifestChunk(6, 0, 1000)}, 500, loop.resolve)
 	require.ErrorContains(t, err, "nested deeper")
 }
 
@@ -200,7 +200,7 @@ func TestMergeRefusesTruncateExpansionOverPeerTruncate(t *testing.T) {
 
 	local := proto.Clone(base).(*filer_pb.Entry)
 	local.Attributes.FileSize = 200
-	cut, expanded, err := expandManifestsAt(base.Chunks, 200, manifestFixture{1: held}.resolve)
+	cut, expanded, err := filer.ExpandManifestsAt(base.Chunks, 200, manifestFixture{1: held}.resolve)
 	require.NoError(t, err)
 	require.True(t, expanded)
 	local.Chunks = cut[:2] // the chunks past 200 bytes are dropped by the truncate

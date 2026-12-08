@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -349,7 +350,7 @@ func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *f
 		return errEncryptedContent
 	}
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
-		if entry.IsInRemoteOnly() {
+		if isDroppedLocalCopy(entry) {
 			return fmt.Errorf("existing content of %s is not readable", absPath)
 		}
 		return writeZeros(dst, size)
@@ -581,27 +582,110 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	if flags.Size && attrs.Size > math.MaxInt64 {
 		return fmt.Errorf("size %d is out of range", attrs.Size)
 	}
-	entry, err := fs.getEntry(absPath)
-	if err != nil {
-		return err
+	dir, _ := util.FullPath(absPath).DirAndName()
+	// The entry is written back whole, chunks included: written over a
+	// write that landed since the read, it would drop that write's chunks.
+	for attempt := 1; ; attempt++ {
+		entry, err := fs.getEntry(absPath)
+		if err != nil {
+			return err
+		}
+		if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
+			return err
+		}
+		// Resized without its content, a remote-only file reads as zeros to
+		// every reader, remote.sync included, so the content is cached first.
+		if flags.Size && attrs.Size > 0 && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && isDroppedLocalCopy(entry) {
+			// The filer keeps caching after a timeout, so a retry joins it.
+			if err = fs.withTimeoutContext(func(ctx context.Context) error {
+				entry, err = fs.downloadRemoteEntry(ctx, absPath)
+				return err
+			}); err != nil {
+				return err
+			}
+			// the filer returns the path's current entry, which may have
+			// been replaced or locked since the checks above
+			if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
+				return err
+			}
+		}
+		read := proto.Clone(entry).(*filer_pb.Entry)
+		// a size change of a file, as every reader but SFTP sees it, or a cut of
+		// content those readers serve even when the recorded size stays
+		var resized bool
+		if flags.Size && !entry.IsDirectory {
+			resized = uint64(attrs.Size) != filer.FileSize(entry)
+			cut, err := fs.truncateContent(absPath, entry, int64(attrs.Size))
+			if err != nil {
+				return err
+			}
+			resized = resized || cut
+		}
+		applyFileStat(entry, flags, attrs)
+		if resized {
+			// as truncate(2) and the mount's setattr do, so caches keyed on the
+			// mtime drop the old content; times the client sends win
+			entry.Attributes.Md5 = nil
+			now := time.Now()
+			entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+			if !flags.Acmodtime {
+				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+			}
+		}
+		err = fs.updateEntry(dir, entry, read)
+		if !errors.Is(err, errEntryChanged) || attempt == setFileStatAttempts {
+			return err
+		}
 	}
+}
+
+const setFileStatAttempts = 3
+
+func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
 		return err
 	}
-	resized := flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize()
 	// A new size would cut the ciphertext or pad it with plain zeros.
-	if resized && entry.SSEType() != filer_pb.SSEType_NONE {
+	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
 		return errEncryptedContent
 	}
-	dir, _ := util.FullPath(absPath).DirAndName()
-	applyFileStat(entry, flags, attrs)
-	if resized && !flags.Acmodtime {
-		// as truncate(2) does
-		now := time.Now()
-		entry.Attributes.Mtime = now.Unix()
-		entry.Attributes.MtimeNs = int32(now.Nanosecond())
+	return nil
+}
+
+// truncateContent cuts entry's inline content and chunks to size, as the
+// mount's setattr does. Lowering only the recorded size would leave the cut
+// bytes in place: the filer, S3 and mount still serve them, a non-truncating
+// open copies them back, and they return as data when the file grows again.
+// Like chunks, inline content past the recorded size is data to the filer,
+// so only what lies past size is cut. cut reports whether any content was.
+func (fs *SftpServer) truncateContent(absPath string, entry *filer_pb.Entry, size int64) (cut bool, err error) {
+	held := len(entry.Content) > 0 || filer.FileSize(entry) > 0
+	if int64(len(entry.Content)) > size {
+		if entry.Content = entry.Content[:size]; size == 0 {
+			entry.Content = nil
+		}
+		cut = true
 	}
-	return fs.updateEntry(dir, entry, nil)
+	if size == 0 && held {
+		entry.ClearSSE()
+	}
+	if uint64(size) >= filer.FileSize(entry) || len(entry.GetChunks()) == 0 {
+		return cut, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	chunks, err := filer.TruncateChunks(entry.GetChunks(), size, func(manifest *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		if fs.downloads == nil {
+			return nil, errors.New("chunk lookups are not set up")
+		}
+		fc := fs.downloads.filerClient
+		return filer.ResolveOneChunkManifest(ctx, fc.GetLookupFileIdFunction(), manifest, fc)
+	})
+	if err != nil {
+		return false, fmt.Errorf("truncate %s: %w", absPath, err)
+	}
+	entry.Chunks = chunks
+	return true, nil
 }
 
 func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) {

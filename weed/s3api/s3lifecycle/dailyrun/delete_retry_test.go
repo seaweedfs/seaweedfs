@@ -25,7 +25,7 @@ func TestDispatch_UnavailableThenSuccess(t *testing.T) {
 	}}
 	out, err := dispatchWithRetry(context.Background(), c, nil, sampleMatch(), 0)
 	require.NoError(t, err)
-	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out)
+	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out.GetOutcome())
 	assert.Equal(t, int32(2), c.calls)
 }
 
@@ -36,7 +36,7 @@ func TestDispatch_ServerDeadlineIsRetried(t *testing.T) {
 	}}
 	out, err := dispatchWithRetry(context.Background(), c, nil, sampleMatch(), time.Minute)
 	require.NoError(t, err)
-	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out)
+	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out.GetOutcome())
 	assert.Equal(t, int32(2), c.calls)
 }
 

@@ -879,6 +879,15 @@ func DetermineUnifiedCopyStrategy(state *EncryptionState, srcMetadata map[string
 		srcKeyID, _ := GetSourceSSEKMSInfo(srcMetadata)
 		dstKeyID := r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
 		if srcKeyID == dstKeyID {
+			// The source's data key stays bound to its own context and
+			// bucket-key flag, so a copy asking for others re-encrypts.
+			_, dstContext, dstBucketKeyEnabled, err := ParseSSEKMSCopyHeaders(r)
+			if err != nil {
+				return CopyStrategyDirect, err
+			}
+			if !srcSSEKMSStateMatchesDest(srcMetadata, dstContext, dstBucketKeyEnabled) {
+				return CopyStrategyReencrypt, nil
+			}
 			return CopyStrategyDirect, nil
 		}
 	}

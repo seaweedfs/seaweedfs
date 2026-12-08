@@ -5021,6 +5021,11 @@ impl Volume {
             // A detached handle must not write .vif for its replacement.
             return Err(VolumeError::NotFound);
         }
+        if can_delete && !persist && self.no_write_flags().0 {
+            // a transient canDelete mark (the master's quarantine) must not
+            // relax a strict freeze, such as an encode's, that it raced
+            return Ok(());
+        }
         if can_delete && !self.has_remote_file() {
             // deletes append tombstones to .idx; a read-only boot attached no writer
             // Go's reopenIdxForWrite holds dataFileAccessLock: the idx swap must
@@ -5086,13 +5091,19 @@ impl Volume {
     /// silently skip the on-disk append and only mutate in-memory state —
     /// surviving until the next restart, then vanishing. Re-attach a writer
     /// here so writes persist again.
-    pub fn set_writable(&self) -> Result<(), VolumeError> {
+    ///
+    /// With `only_can_delete` a mark that refuses deletes too stays, and the
+    /// result is false.
+    pub fn set_writable(&self, only_can_delete: bool) -> Result<bool, VolumeError> {
         if let Some(e) = self.unavailable_error() {
             return Err(e);
         }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
         let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
+        if only_can_delete && was_no_write_or_delete {
+            return Ok(false);
+        }
         // A remote-tiered volume keeps the delete-only mode a load derives: its
         // .dat cannot take appends, so "writable" resolves to can-delete rather
         // than advertising writable with no local data file.
@@ -5126,7 +5137,7 @@ impl Volume {
             return Err(e);
         }
         self.reset_io_error_state();
-        Ok(())
+        Ok(true)
     }
 
     /// The steps that must all succeed before a volume can be left marked
@@ -8599,7 +8610,7 @@ mod tests {
             Err(VolumeError::Unavailable(_))
         ));
         assert!(
-            v.set_writable().is_err(),
+            v.set_writable(false).is_err(),
             "a manual writable transition must not bypass quarantine"
         );
         assert!(v.unavailable_error().is_some());
@@ -12208,7 +12219,7 @@ mod tests {
             .unwrap();
         assert!(v.is_no_write_or_delete());
 
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
 
         assert!(v.is_read_only());
         assert!(!v.no_write_flags().0);
@@ -12563,7 +12574,7 @@ mod tests {
             &VolumeSpec::default(),
         );
         let marked = loaded.map(|v| {
-            let r = v.set_writable();
+            let r = v.set_writable(false);
             (
                 v.no_write_flags().0,
                 v.is_read_only(),
@@ -12917,7 +12928,7 @@ mod tests {
             })
         })
         .unwrap();
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
 
         assert!(v.is_read_only());
         assert!(!v.no_write_flags().0);
@@ -12965,7 +12976,7 @@ mod tests {
             "read-only load should search the on-disk .sdx"
         );
 
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
         assert!(!v.is_read_only());
         assert!(
             !matches!(v.io.read().unwrap().nm, Some(NeedleMap::SortedFile(_))),
@@ -13109,7 +13120,7 @@ mod tests {
         assert!(!v.no_write_flags().1);
 
         // -writable clears the state again.
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
         assert!(!v.is_read_only());
         let mut n = Needle {
             id: NeedleId(5),
@@ -13191,6 +13202,40 @@ mod tests {
 
         let v = reopen();
         assert_eq!(counters(&v), after_deletes);
+    }
+
+    // The master's transient canDelete mark arriving after a strict freeze
+    // keeps the freeze; a persisted canDelete mark still relaxes it.
+    #[test]
+    fn test_transient_can_delete_keeps_strict_freeze() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+
+        v.set_read_only_persist(false, false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(v.no_write_flags(), (true, false));
+
+        v.set_read_only_persist(true, true).unwrap();
+        assert_eq!(v.no_write_flags(), (false, true));
+
+        v.set_writable(false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(
+            v.no_write_flags(),
+            (false, true),
+            "a transient canDelete mark still applies to a writable volume"
+        );
+
+        v.set_read_only_persist(false, false).unwrap();
+        assert!(
+            !v.set_writable(true).unwrap(),
+            "the master's quarantine lift keeps a strict freeze"
+        );
+        assert_eq!(v.no_write_flags(), (true, false));
+        v.set_read_only_persist(true, false).unwrap();
+        v.set_read_only_persist(true, true).unwrap();
+        assert!(v.set_writable(true).unwrap());
+        assert_eq!(v.no_write_flags(), (false, false));
     }
 
     // Upgrading a volume that booted plain persisted-readonly to canDelete
