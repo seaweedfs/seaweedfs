@@ -1252,7 +1252,7 @@ impl VectorServer {
             fragments: None,
             exact_match_limit: self.exact_match_limit,
         };
-        let (hits, excluded) = if indexed_only {
+        let (mut hits, excluded) = if indexed_only {
             query::indexed_only(&dataset, &resolved, &query)
                 .await
                 .map_err(|err| {
@@ -1270,6 +1270,9 @@ impl VectorServer {
                 0,
             )
         };
+        // Ties go by key, so every page of a query re-run at one version sees
+        // one order.
+        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance).then_with(|| a.key.cmp(&b.key)));
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.
         let mut metas: std::collections::HashMap<String, Option<Struct>> =
@@ -1341,9 +1344,6 @@ impl VectorServer {
                 data: data_map.remove(&hit.key).unwrap_or_default(),
             });
         }
-        let index = table.id.join("/");
-        self.filter_stats
-            .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
         let page_lease = if req.page_lease_seconds > 0 {
             maintenance::take_page_lease(
                 &dataset,
@@ -1361,6 +1361,9 @@ impl VectorServer {
         } else {
             String::new()
         };
+        let index = table.id.join("/");
+        self.filter_stats
+            .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
         let mut response = Response::new(pb::QueryVectorsResponse {
             vectors,
             version: dataset.version().version,
