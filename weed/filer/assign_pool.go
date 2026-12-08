@@ -24,13 +24,16 @@ import (
 // new leader assigns nothing until its warm-up (three heartbeats, 15 seconds)
 // is over, on top of the election.
 const (
-	// assignPoolVolumes batches, each on the volume the master picked for it,
-	// take turns, so uploads spread over volumes instead of queueing on one.
-	assignPoolVolumes = 4
-	// A batch holds about assignPoolBatchTime of the recent uploads of its
-	// kind. The batches of a kind are refilled when they hold less than half
-	// of all four, so they keep about 30 seconds of uploads: the warm-up and
-	// the election that comes before it.
+	// At least assignPoolVolumes batches of a kind, each on the volume the
+	// master picked for it, take turns, so uploads spread over volumes instead
+	// of queueing on one. A busy kind with more writable volumes spreads over
+	// up to assignPoolMaxVolumes batches.
+	assignPoolVolumes    = 4
+	assignPoolMaxVolumes = 32
+	// The batches of a kind hold about assignPoolVolumes*assignPoolBatchTime
+	// of its recent uploads together, and are refilled when they hold less
+	// than half of that, so they keep about 30 seconds of uploads: the warm-up
+	// and the election that comes before it.
 	assignPoolBatchTime = 15 * time.Second
 	assignPoolMinBatch  = 8
 	assignPoolMaxBatch  = 1024
@@ -173,8 +176,8 @@ func (sp *assignShapePool) count(now time.Time) {
 }
 
 // batchSize is how many ids the next batch of sp asks for, holding at most
-// batchBytes of uploads.
-func (sp *assignShapePool) batchSize(batchBytes uint64) uint64 {
+// batchBytes of uploads, and how many batches of sp take turns.
+func (sp *assignShapePool) batchSize(batchBytes uint64) (size, batches uint64) {
 	uploadSize := sp.uploadSize
 	if uploadSize == 0 {
 		uploadSize = assignPoolChunkSize
@@ -184,14 +187,53 @@ func (sp *assignShapePool) batchSize(batchBytes uint64) uint64 {
 	if byBytes := batchBytes / uploadSize; byBytes < limit {
 		limit = byBytes
 	}
-	size := uint64(math.Ceil(sp.rate * assignPoolBatchTime.Seconds()))
+	size = uint64(math.Ceil(sp.rate * assignPoolBatchTime.Seconds()))
 	if size > limit {
 		size = limit
 	}
 	if size < assignPoolMinBatch {
 		size = assignPoolMinBatch
 	}
-	return size
+	total := size * assignPoolVolumes
+	batches = sp.fanOut(total / assignPoolMinBatch)
+	size = (total + batches - 1) / batches
+	if size < assignPoolMinBatch {
+		size = assignPoolMinBatch
+	}
+	return size, batches
+}
+
+// fanOut is how many batches of sp take turns, at most limit. The master picks
+// the volume of each batch among the writable volumes of the kind, so batches
+// all on volumes of their own tell there may be more volumes to spread over,
+// and batches sharing volumes tell there are few: sp keeps twice as many
+// batches as it has volumes, which settles at about 1.6 batches per writable
+// volume.
+func (sp *assignShapePool) fanOut(limit uint64) uint64 {
+	if limit > assignPoolMaxVolumes {
+		limit = assignPoolMaxVolumes
+	}
+	if limit <= assignPoolVolumes {
+		return assignPoolVolumes
+	}
+	var seen [assignPoolMaxVolumes / 2]needle.VolumeId
+	volumes := seen[:0]
+	for _, b := range sp.batches {
+		if 2*uint64(len(volumes)) >= limit {
+			return limit
+		}
+		if !slices.Contains(volumes, b.first.VolumeId) {
+			volumes = append(volumes, b.first.VolumeId)
+		}
+	}
+	n := 2 * uint64(len(volumes))
+	if n > limit {
+		n = limit
+	}
+	if n < assignPoolVolumes {
+		n = assignPoolVolumes
+	}
+	return n
 }
 
 // uploadSizeOf is the size an upload says, or assignPoolChunkSize when it does
@@ -334,7 +376,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	batch := *primary
 	drawing := !p.unsignedLocked() && !sp.refilling
 	if drawing {
-		batch.Count = sp.batchSize(p.batchBytes())
+		batch.Count, _ = sp.batchSize(p.batchBytes())
 		batch.ExpectedDataSize = sp.uploadSize
 		sp.refilling = true
 	}
@@ -493,15 +535,15 @@ func canSign(key security.SigningKey, token security.EncodedJwt) bool {
 	return err == nil
 }
 
-// refillLocked draws another batch in the background when sp has fewer than
-// assignPoolVolumes batches or less than half of the ids its batches would
-// hold, and is not drawing one already.
+// refillLocked draws another batch in the background when sp has fewer
+// batches than take turns or less than half of the ids they would hold, and is
+// not drawing one already.
 func (p *assignPool) refillLocked(shape assignShape, sp *assignShapePool, grpcDialOption grpc.DialOption, primary *operation.VolumeAssignRequest) {
 	if sp.refilling || p.unsignedLocked() || p.now().Before(sp.retryAt) {
 		return
 	}
-	size := sp.batchSize(p.batchBytes())
-	if len(sp.batches) >= assignPoolVolumes && sp.remaining() >= size*assignPoolVolumes/2 {
+	size, batches := sp.batchSize(p.batchBytes())
+	if uint64(len(sp.batches)) >= batches && sp.remaining() >= size*batches/2 {
 		return
 	}
 	sp.refilling = true
