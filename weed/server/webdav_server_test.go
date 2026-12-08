@@ -1313,6 +1313,24 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 	}
 }
 
+// a folder deleted while a replacing PUT's body arrives is not brought back
+// by the create at Close
+func TestPutReplaceRechecksParent(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.dirs["/d"] = true
+	filer.files = map[string]bool{"/d/f.txt": true}
+	filer.existing = map[string]*filer_pb.Entry{"/d/f.txt": {
+		Name:       "f.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+	}}
+	body := &cutBody{data: "new-file", err: io.EOF, atEnd: func() { delete(filer.dirs, "/d") }}
+	rec := httptest.NewRecorder()
+	davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, httptest.NewRequest("PUT", "/d/f.txt", body))
+
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	assert.Nil(t, filer.req, "the create at Close brought the folder back")
+}
+
 // deleteRecordingVolume is a volume server's gRPC side that records the
 // chunks deleted from it
 type deleteRecordingVolume struct {
