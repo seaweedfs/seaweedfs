@@ -80,9 +80,14 @@ pub async fn retention_policy(
     min_versions: usize,
 ) -> Result<Option<CleanupPolicy>> {
     page_lease::reap_expired(dataset, page_lease::unix_seconds()).await;
-    let Some(floor) = version_floor(dataset, min_versions).await? else {
+    let Some(mut floor) = version_floor(dataset, min_versions).await? else {
         return Ok(None);
     };
+    // A leased version and every later one stay, so a query or a paged
+    // query's lease delays cleanup instead of failing it.
+    if let Some(leased) = page_lease::oldest_leased(dataset).await? {
+        floor = floor.min(leased);
+    }
     Ok(Some(CleanupPolicy {
         before_timestamp: Some(Utc::now() - Duration::hours(retain_hours)),
         // should_clean() ANDs its clauses, so a version has to be both older
@@ -92,8 +97,8 @@ pub async fn retention_policy(
         // belong to a writer that has not committed yet, and deleting them
         // would corrupt a commit in flight.
         delete_unverified: false,
-        // A tagged version is pinned on purpose, so refuse rather than
-        // silently dropping what someone named.
+        // A version someone tagged is pinned on purpose, so refuse rather
+        // than silently dropping it.
         error_if_tagged_old_versions: true,
         ..Default::default()
     }))

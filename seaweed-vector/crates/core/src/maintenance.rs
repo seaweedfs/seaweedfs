@@ -9,9 +9,10 @@ use anyhow::Result;
 use lance::Dataset;
 use lance::dataset::refs::Ref;
 use uuid::Uuid;
-use weed_lance_worker::page_lease::{self, PREFIX as PAGE_TAG_PREFIX, unix_seconds};
+use weed_lance_worker::page_lease::{
+    self, PREFIX as PAGE_TAG_PREFIX, QUERY_PREFIX as QUERY_TAG_PREFIX, unix_seconds,
+};
 
-const QUERY_TAG_PREFIX: &str = "weed-vector-query-";
 pub const MAX_PAGE_LEASE: Duration = Duration::from_secs(3600);
 /// A lease outliving this is treated as abandoned by a dead or cancelled
 /// request and reaped by the next [`pin`].
