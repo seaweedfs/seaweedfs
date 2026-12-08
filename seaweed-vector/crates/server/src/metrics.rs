@@ -13,6 +13,9 @@ use crate::read_cache::ReadCache;
 /// The gRPC health service an engine reports serving when its writes derive
 /// the indexed metadata key columns.
 pub const METADATA_COLUMNS_CAPABILITY: &str = "weed.vector.capability.metadata_columns";
+/// The gRPC health service an engine reports serving when its writes derive
+/// the text-search field columns.
+pub const TEXT_FIELDS_CAPABILITY: &str = "weed.vector.capability.text_fields";
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -128,6 +131,9 @@ impl Metrics {
             // metadata key while an engine without it could write the table.
             health
                 .set_service_status(METADATA_COLUMNS_CAPABILITY, ServingStatus::Serving)
+                .await;
+            health
+                .set_service_status(TEXT_FIELDS_CAPABILITY, ServingStatus::Serving)
                 .await;
         }
     }
