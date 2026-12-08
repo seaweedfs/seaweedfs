@@ -20,6 +20,56 @@ flowchart LR
 
 For an active field, an acknowledged write enters the text ranking immediately through the uncovered-row scan. When the worker publishes a segment, the manifest moves those fragments into indexed coverage. Each query uses one snapshot and one metadata filter for both rankings. Existing segment files stay in place. A text-only caller can take the BM25 results directly.
 
+## Worked example: submit, index and query three passages
+
+These Python SDK calls illustrate the proposed behavior on a fresh index. Assume `client` is a configured boto3 `s3vectors` client and the `manuals` vector bucket exists. The application supplies two-dimensional vectors here so the distances can be checked by hand.
+
+### Submit the passages
+
+```python
+index = {"vectorBucketName": "manuals", "indexName": "repair-guides"}
+client.create_index(
+    **index, dimension=2, dataType="float32", distanceMetric="euclidean",
+    metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "body"}]},
+)
+
+passages = [
+    ("reset-guide", [1.0, 0.0], "north", "Reset the controller."),
+    ("fault-note",  [1.0, 1.0], "north", "E1234 indicates a relay fault."),
+    ("south-note",  [1.0, 0.0], "south", "E1234 indicates a wiring fault."),
+]
+client.put_vectors(**index, vectors=[
+    {"key": key, "data": {"float32": vector}, "metadata": {"tenant": tenant, "body": body}}
+    for key, vector, tenant, body in passages
+])
+```
+
+### What gets indexed
+
+Each row commits its key, vector and metadata together. The standard analyzer lowercases `E1234` to `e1234`. When the plugin worker indexes this batch, the logical posting for `body/e1234` points to `fault-note` and `south-note`, with one occurrence each. The stored posting uses internal document IDs. The vector branch searches the two float coordinates. The `tenant` field supplies a structured filter.
+
+Run the queries once `GetIndex` reports `body` as `ACTIVE`. For an already active field, newly acknowledged rows also participate before their batch is indexed. The engine scans uncovered rows until the new segment is published.
+
+### Query the same data three ways
+
+```python
+scope = {**index, "filter": {"tenant": {"$eq": "north"}}, "topK": 2}
+vector = {"queryVector": {"float32": [1.0, 0.0]}}
+text = {"queryTexts": [{"metadataKey": "body", "text": "E1234"}]}
+
+nearest = client.query_vectors(**scope, **vector, returnDistance=True)
+matches = client.query_vectors(**scope, **text, returnScores=True)
+hybrid = client.query_vectors(**scope, **vector, **text, returnScores=True)
+```
+
+| Request | Expected keys in order | Reason |
+| --- | --- | --- |
+| Vector only | `reset-guide`, `fault-note` | Euclidean distances are 0 and 1. |
+| Text only | `fault-note` | It is the only north-tenant passage containing the code. |
+| Hybrid | `fault-note`, `reset-guide` | The fault note ranks first for text and second for vector distance. With the proposed RRF constant of 60 it scores `1/61 + 1/62`. The reset guide gets only its first-place vector contribution, `1/61`. |
+
+To exercise an update, repeat `put_vectors` for `fault-note` with the same vector and tenant and the replacement body `"E5678 indicates a relay fault."`. Immediately repeat the north-tenant text query: `E1234` now returns an empty list and `E5678` returns `fault-note`. The worker can still be between batches.
+
 ## Public contract
 
 | Request inputs | Ordering | Optional output with `returnScores: true` |
