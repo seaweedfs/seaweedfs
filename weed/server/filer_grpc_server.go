@@ -479,8 +479,10 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		// included, needs no exclusive lookup from CreateEntry: the commit
 		// refuses it once another writer fills the path, and the lookup before
 		// the transaction asked the remote mount already. Its own would ask
-		// again, inside the transaction.
-		exclusive := req.OExcl && current != nil
+		// again, inside the transaction. What that lookup found and the store
+		// does not hold, a remote object whose fetched entry was not kept, is
+		// asked about again.
+		exclusive := req.OExcl && (current != nil || existing != nil)
 		if err := fs.filer.CreateEntry(writeCtx, newEntry, current, exclusive, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, maxFilenameLength); err != nil {
 			return err
 		}

@@ -611,6 +611,39 @@ func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
 	}
 }
 
+// remoteObjectClient answers every stat with an object.
+type remoteObjectClient struct {
+	*renameRemoteClient
+}
+
+func (c *remoteObjectClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	return &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 3, RemoteMtime: 1700000000}, nil
+}
+
+// An exclusive create fails over the remote object its lookup found, though
+// the store did not keep the entry the lookup fetched for it.
+func TestExclusiveCreateInTransactionRefusesTheRemoteObjectItsLookupFound(t *testing.T) {
+	server, base := newRenameRemoteTestServer(t, &remoteObjectClient{&renameRemoteClient{}})
+	server.filer.Store = filer.NewFilerStoreWrapper(conflictRefusingStore{&txnRenameStore{renameTestStore: base}})
+	swapNotificationQueue(t, &captureQueue{})
+	req := &filer_pb.CreateEntryRequest{
+		Directory: "/buckets/b/dst",
+		Entry:     &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}},
+		OExcl:     true,
+	}
+	found := &filer.Entry{
+		FullPath: "/buckets/b/dst/new",
+		Attr:     filer.Attr{Mode: 0644, FileSize: 3},
+		Remote:   &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 3, RemoteMtime: 1700000000},
+	}
+
+	err := server.createEntryInTransaction(context.Background(), req, filer.FromPbEntry(req.Directory, req.Entry), found, server.filer.MaxFilenameLength)
+
+	if !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		t.Fatalf("exclusive create over the remote object: %v, want ErrEntryAlreadyExists", err)
+	}
+}
+
 // A create that fails for certain deletes the manifests its preparation wrote,
 // which nothing will read; it keeps the request's own chunks and those of the
 // entry it was to replace. One whose commit may have landed keeps them all.
