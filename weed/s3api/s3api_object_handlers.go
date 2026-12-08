@@ -1541,7 +1541,8 @@ func (s3a *S3ApiServer) shouldFallBackToRemote(entry *filer_pb.Entry, totalSize 
 		return false
 	}
 	remote := entry.GetRemoteEntry()
-	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize
+	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote)
 }
 
 // the context-honoring read of filer.ChunkReadAt, so probeReadable can bound it
