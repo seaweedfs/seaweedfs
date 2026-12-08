@@ -76,7 +76,13 @@ pub async fn pending(
                 let segments = metadata_index::segments(dataset, &key.column).await?;
                 let uncovered = metadata_index::unindexed(dataset, &segments);
                 let rows: u64 = uncovered.iter().map(|(_, rows)| rows).sum();
-                let waited = waited(&key.column, (rows > 0).then_some(segments.len()));
+                // A field removed and added again under the column name gets
+                // a new field id, so its wait starts over.
+                let field = dataset.schema().field(&key.column).map_or(-1, |f| f.id);
+                let waited = waited(
+                    &format!("{}#{field}", key.column),
+                    (rows > 0).then_some(segments.len()),
+                );
                 if rows == 0 {
                     continue;
                 }
@@ -320,6 +326,7 @@ impl JobHandler for TextIndexHandler {
         let storage = self.cluster.storage()?;
         let mut proposals = Vec::new();
         let mut has_more = false;
+        let seen = Mutex::new(std::collections::HashSet::new());
         'tables: for encoded in &client.list_all_tables().await? {
             let id = parse_id(encoded);
             if !is_vector_table(&id) {
@@ -338,8 +345,12 @@ impl JobHandler for TextIndexHandler {
             if let Some(counters) = &self.metrics {
                 counters.worker.object_seen(JOB_TYPE);
             }
-            let waited =
-                |column: &str, segments: Option<usize>| self.waited(encoded, column, segments);
+            let waited = |column: &str, segments: Option<usize>| {
+                if let Ok(mut seen) = seen.lock() {
+                    seen.insert(format!("{encoded}/{column}"));
+                }
+                self.waited(encoded, column, segments)
+            };
             let work = match pending(&table.dataset, &thresholds, &waited).await {
                 Ok(work) => work,
                 Err(err) => {
@@ -354,6 +365,11 @@ impl JobHandler for TextIndexHandler {
                 }
                 proposals.push(proposal(&id, encoded, &key, action, &note));
             }
+        }
+        // A pass that saw every table forgets the columns it did not see:
+        // tables and fields removed since.
+        if !has_more && let (Ok(seen), Ok(mut waiting)) = (seen.lock(), self.waiting.lock()) {
+            waiting.retain(|key, _| seen.contains(key));
         }
         let total = proposals.len() as i32;
         sender.send_proposals(DetectionProposals {
@@ -738,6 +754,43 @@ mod tests {
                 .is_empty()
         );
         assert!(text_index::fields_of(&dataset).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_field_added_again_waits_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let waits = |dataset: Dataset| async move {
+            let seen = std::sync::Mutex::new(Vec::new());
+            let waited = |column: &str, _: Option<usize>| {
+                seen.lock().unwrap().push(column.to_string());
+                Duration::ZERO
+            };
+            pending(&dataset, &Thresholds::default(), &waited)
+                .await
+                .unwrap();
+            seen.into_inner().unwrap()
+        };
+        add_author(&mut dataset, "").await;
+        dataset = upsert(dataset, 1000..1001).await;
+        let first = waits(dataset.clone()).await;
+        text_index::update(&mut dataset, &[], &["author".into()])
+            .await
+            .unwrap();
+        run(
+            &mut dataset,
+            "author",
+            Action::Remove,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        add_author(&mut dataset, "").await;
+        dataset = upsert(dataset, 1001..1002).await;
+        let second = waits(dataset).await;
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first, second);
     }
 
     #[tokio::test]
