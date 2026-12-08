@@ -1284,3 +1284,23 @@ async fn an_unpaged_query_cuts_a_short_tie_by_key() {
     let keys: Vec<String> = hits.vectors.iter().map(|v| v.key.clone()).collect();
     assert_eq!(keys, ["t000", "t001", "t002"]);
 }
+
+#[tokio::test]
+async fn a_postfilter_filters_exactly_the_top_k() {
+    let fixture = Fixture::new().await;
+    fixture.put((0..6).map(|i| row(i, None)).collect()).await;
+    let hits = fixture
+        .server
+        .query_vectors(Request::new(pb::QueryVectorsRequest {
+            table: Some(fixture.table.clone()),
+            query_vector: vector_of(0),
+            top_k: 1,
+            filter: "COALESCE(json_extract(`metadata`, '$[\"genre\"]') = '\"g1\"', false)".into(),
+            postfilter: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(hits.vectors.is_empty(), "{:?}", hits.vectors);
+}
