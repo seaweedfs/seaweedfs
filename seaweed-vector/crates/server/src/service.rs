@@ -1719,7 +1719,7 @@ impl VectorServer {
                 })?
             } else {
                 (
-                    query::ann_needing(&dataset, &resolved, &query, None, cut)
+                    query::ann_with_scope(&dataset, &resolved, &query, None, cut)
                         .await
                         .map_err(internal)?,
                     0,

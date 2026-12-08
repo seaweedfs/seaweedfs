@@ -90,7 +90,7 @@ pub async fn flat(dataset: &Dataset, table: &VectorTable, query: &Query) -> Resu
 /// they are scored exactly to begin with. The decision is per scope, so
 /// exact answers of several scopes merge into the exact answer.
 pub async fn ann(dataset: &Dataset, table: &VectorTable, query: &Query) -> Result<Vec<Hit>> {
-    ann_with_scope(dataset, table, query, None).await
+    ann_with_scope(dataset, table, query, None, query.k).await
 }
 
 #[derive(Debug)]
@@ -151,7 +151,7 @@ pub async fn indexed_only(
         };
     }
     let eligible: Vec<u64> = eligible.iter().map(u64::from).collect();
-    let hits = ann_with_scope(dataset, table, query, Some(&eligible)).await?;
+    let hits = ann_with_scope(dataset, table, query, Some(&eligible), query.k).await?;
     Ok((hits, excluded))
 }
 
@@ -191,20 +191,11 @@ async fn indexed_fragments(
     Ok(covered)
 }
 
-/// ANN and exact fallbacks restricted to the supplied fragments.
+/// ANN and exact fallbacks restricted to the supplied fragments. It fetches
+/// `query.k` rows but falls back to exact scoring only when a prefilter leaves
+/// fewer than `needed`, so a caller fetching past its cut to see a tie there
+/// does not pay an exact scan for the extra rows.
 pub async fn ann_with_scope(
-    dataset: &Dataset,
-    table: &VectorTable,
-    query: &Query,
-    restriction: Option<&[u64]>,
-) -> Result<Vec<Hit>> {
-    ann_needing(dataset, table, query, restriction, query.k).await
-}
-
-/// [`ann_with_scope`] that fetches `query.k` rows but counts the result short,
-/// and falls back to exact scoring, only below `needed`: a caller fetching past
-/// its cut to see a tie there does not pay an exact scan for the extra rows.
-pub async fn ann_needing(
     dataset: &Dataset,
     table: &VectorTable,
     query: &Query,

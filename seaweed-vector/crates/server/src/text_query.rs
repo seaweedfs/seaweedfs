@@ -368,7 +368,7 @@ impl VectorServer {
             // The vector fetch widens until the ties at the window's cut end,
             // so the cut falls by key, paged or not.
             let mut hits = loop {
-                let mut hits = query::ann_needing(&dataset, &resolved, &ann, None, window)
+                let mut hits = query::ann_with_scope(&dataset, &resolved, &ann, None, window)
                     .await
                     .map_err(internal)?;
                 hits.sort_by(|a, b| {
