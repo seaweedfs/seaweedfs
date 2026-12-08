@@ -30,6 +30,12 @@ func putDeletionVector(t *testing.T, fs *fakeFilerServer, setup tableSetup, name
 	for _, p := range positions {
 		bitmap.Set(p)
 	}
+	return putDeletionVectorBitmap(t, fs, setup, name, ref, bitmap)
+}
+
+func putDeletionVectorBitmap(t *testing.T, fs *fakeFilerServer, setup tableSetup, name, ref string, bitmap *dv.RoaringPositionBitmap) iceberg.ManifestEntry {
+	t.Helper()
+	cardinality := bitmap.Cardinality()
 	blob, err := dv.SerializeDV(bitmap)
 	if err != nil {
 		t.Fatalf("serialize dv: %v", err)
@@ -37,7 +43,7 @@ func putDeletionVector(t *testing.T, fs *fakeFilerServer, setup tableSetup, name
 	content := append([]byte("PFA1"), blob...)
 	fs.putEntry(dvTestDataDir, name, &filer_pb.Entry{Name: name, Content: content})
 	dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
-		setup.fileRef("data", name), iceberg.PuffinFile, map[int]any{}, nil, nil, int64(len(positions)), int64(len(content)))
+		setup.fileRef("data", name), iceberg.PuffinFile, map[int]any{}, nil, nil, cardinality, int64(len(content)))
 	if err != nil {
 		t.Fatalf("build dv file: %v", err)
 	}
@@ -677,6 +683,47 @@ func TestDeleteHeavyBinsFollowBounds(t *testing.T) {
 		if got := bins[0].Entries[i].DataFile().FilePath(); got != want {
 			t.Fatalf("file %d = %s, want %s", i, got, want)
 		}
+	}
+}
+
+// A vector naming more rows than its data file has is never loaded: its file
+// stays as it is, with its vector, while the other files compact.
+func TestCompactSkipsVectorLargerThanItsFile(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	rows := []lineageDataRow{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}}
+	for _, name := range []string{"f1.parquet", "f2.parquet", "f3.parquet"} {
+		putDataFileRows(t, fs, name, rows)
+	}
+	bitmap := dv.NewRoaringPositionBitmap()
+	bitmap.SetRange(0, 1<<28)
+	writeV3Table(t, fs, setup,
+		[]iceberg.ManifestEntry{dvDataEntry(t, "f1.parquet", 4), dvDataEntry(t, "f2.parquet", 4), dvDataEntry(t, "f3.parquet", 4)},
+		[]iceberg.ManifestEntry{putDeletionVectorBitmap(t, fs, setup, "dv.puffin", "data/f1.parquet", bitmap)}, 0, 12)
+	var read bool
+	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name == "dv.puffin" {
+			read = true
+		}
+	}
+	config := Config{TargetFileSizeBytes: 4096, MinInputFiles: 2, ApplyDeletes: true}
+	result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+	if err != nil {
+		t.Fatalf("compactDataFiles: %v", err)
+	}
+	if read {
+		t.Fatal("loaded a vector naming more rows than its file has")
+	}
+	if !strings.Contains(result, "compacted 2 files into 1") {
+		t.Fatalf("unexpected result: %q", result)
+	}
+	data, deletes := liveFiles(t, client, setup)
+	kept := false
+	for _, df := range data {
+		kept = kept || df.FilePath() == "data/f1.parquet"
+	}
+	if len(data) != 2 || !kept || len(deletes) != 1 {
+		t.Fatalf("live data %v, deletes %d; want f1 with its vector and the merged file", data, len(deletes))
 	}
 }
 

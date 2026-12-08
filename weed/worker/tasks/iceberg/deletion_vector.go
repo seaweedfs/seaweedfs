@@ -85,22 +85,29 @@ func (s *deletionVectorSet) covers(key string) bool {
 	return ok
 }
 
-// read decodes the vectors of the given data files, each checked against its
-// manifest cardinality (dv.DeserializeDV checks length, magic and CRC too). A
-// vector that cannot be read marks its file unusable; it never fails the run,
-// and it never lets the file merge without its deletes.
+// read decodes the vectors of the given data files (keyed like the set, each
+// with its record count), each checked against its manifest cardinality
+// (dv.DeserializeDV checks length, magic and CRC too). A vector naming more rows
+// than its file has is not loaded at all: its cardinality is what decoding
+// allocates. A vector that cannot be read marks its file unusable; it never
+// fails the run, and it never lets the file merge without its deletes.
 func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string, keys []string) {
+	bucketName, dataPath string, covered map[string]int64) {
 	if s == nil {
 		return
 	}
 	puffins := map[string][]byte{}
-	for _, key := range keys {
+	for key, records := range covered {
 		entry, ok := s.entries[key]
 		if !ok || s.unusable[key] {
 			continue
 		}
 		if _, done := s.positions[key]; done {
+			continue
+		}
+		if s.cardinality[key] > records {
+			glog.Warningf("iceberg compact: deletion vector for %s names %d rows of a %d-row file, file left as it is", key, s.cardinality[key], records)
+			s.unusable[key] = true
 			continue
 		}
 		positions, err := readDeletionVector(ctx, filerClient, bucketName, dataPath, entry.DataFile(), puffins)

@@ -198,7 +198,7 @@ func (h *Handler) compactDataFiles(
 	// Parquet position deletes the merge already applies.
 	targetSize := compactionTargetSizeForPlan(config, rewritePlan)
 	if dvs != nil && len(dvs.entries) > 0 {
-		var covered []string
+		covered := map[string]int64{}
 		for _, entry := range candidateEntries {
 			df := entry.DataFile()
 			key, err := normalizeIcebergPath(df.FilePath(), bucketName, dataPath)
@@ -210,7 +210,7 @@ func (h *Handler) compactDataFiles(
 				continue
 			}
 			if dvs.covers(key) {
-				covered = append(covered, key)
+				covered[key] = df.Count()
 			}
 		}
 		dvs.read(ctx, filerClient, bucketName, dataPath, covered)
