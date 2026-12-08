@@ -3,6 +3,7 @@ package topology
 import (
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
@@ -175,20 +176,33 @@ func (dnll *VolumeLocationList) Refresh(freshThreshHold int64) {
 // Stats returns logic size and count. Both subtractions are clamped: the
 // deleted counters are maintained apart from the totals they come off and can
 // transiently exceed them.
+//
+// A location that registered before freshThreshHold is preferred. When none of
+// those has the volume, as after a leader change when every node has just
+// registered, the first location that has it is used instead of counting the
+// volume as empty.
 func (dnll *VolumeLocationList) Stats(vid needle.VolumeId, freshThreshHold int64) (size uint64, fileCount int) {
+	var vinfo storage.VolumeInfo
+	var found bool
 	for _, dnl := range dnll.list {
-		if dnl.LastSeen < freshThreshHold {
-			vinfo, err := dnl.GetVolumesById(vid)
-			if err == nil {
-				if vinfo.Size > vinfo.DeletedByteCount {
-					size = vinfo.Size - vinfo.DeletedByteCount
-				}
-				if vinfo.FileCount > vinfo.DeleteCount {
-					fileCount = int(vinfo.FileCount - vinfo.DeleteCount)
-				}
-				return size, fileCount
-			}
+		settled := dnl.LastSeen < freshThreshHold
+		if found && !settled {
+			continue
+		}
+		v, err := dnl.GetVolumesById(vid)
+		if err != nil {
+			continue
+		}
+		vinfo, found = v, true
+		if settled {
+			break
 		}
 	}
-	return 0, 0
+	if vinfo.Size > vinfo.DeletedByteCount {
+		size = vinfo.Size - vinfo.DeletedByteCount
+	}
+	if vinfo.FileCount > vinfo.DeleteCount {
+		fileCount = int(vinfo.FileCount - vinfo.DeleteCount)
+	}
+	return size, fileCount
 }
