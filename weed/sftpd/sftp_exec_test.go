@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -62,7 +63,7 @@ func newExecTestServer(t *testing.T) *SftpServer {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	return &SftpServer{
+	fs := &SftpServer{
 		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
@@ -73,6 +74,8 @@ func newExecTestServer(t *testing.T) *SftpServer {
 			},
 		},
 	}
+	fs.downloads = newDownloads(&SFTPServiceOptions{Filer: fs.filerAddr, GrpcDialOption: fs.grpcDialOption})
+	return fs
 }
 
 func TestExecCommands(t *testing.T) {
@@ -180,6 +183,54 @@ func TestFileHashStopsWhenCanceled(t *testing.T) {
 		if _, err := fs.fileHash(ctx, "sha1", p); !errors.Is(err, context.Canceled) {
 			t.Fatalf("hash of %s with a canceled context: err = %v, want context.Canceled", p, err)
 		}
+	}
+}
+
+// One user's hashes read content one at a time however many channels they
+// open, so a file grown far past its data keeps at most one CPU busy. A wait
+// ends with its channel, and another user's hash does not wait.
+func TestFileHashTakesTurnsPerUser(t *testing.T) {
+	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
+		"/home/holes.bin": chunkedEntry(1 << 40),
+		"/home/small.bin": chunkedEntry(10),
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	hugeDone := make(chan error, 1)
+	go func() {
+		_, err := fs.fileHash(ctx, "sha1", "/home/holes.bin")
+		hugeDone <- err
+	}()
+
+	waited := false
+	for i := 0; i < 100 && !waited; i++ {
+		short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, err := fs.fileHash(short, "md5", "/home/small.bin")
+		cancel()
+		waited = errors.Is(err, context.DeadlineExceeded)
+	}
+	if !waited {
+		t.Fatal("a second hash by the same user did not wait for the first")
+	}
+
+	bob := &SftpServer{
+		filerAddr:      fs.filerAddr,
+		grpcDialOption: fs.grpcDialOption,
+		user:           &user.User{Username: "bob", Uid: 1001, HomeDir: "/", Permissions: map[string][]string{"/": {"read"}}},
+		downloads:      fs.downloads,
+	}
+	zeros := sha1.Sum(make([]byte, 10))
+	if sum, err := bob.fileHash(context.Background(), "sha1", "/home/small.bin"); err != nil || sum != hex.EncodeToString(zeros[:]) {
+		t.Fatalf("another user's hash = %s, %v", sum, err)
+	}
+
+	stop()
+	if err := <-hugeDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("hash of the grown file: err = %v, want context.Canceled", err)
+	}
+	if sum, err := fs.fileHash(context.Background(), "sha1", "/home/small.bin"); err != nil || sum != hex.EncodeToString(zeros[:]) {
+		t.Fatalf("hash after the turn was released = %s, %v", sum, err)
 	}
 }
 

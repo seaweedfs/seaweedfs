@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -23,13 +25,27 @@ import (
 type downloads struct {
 	filerClient *wdclient.FilerClient
 	budget      *filer.ReaderCacheBudget
+	hashing     sync.Map // username -> *semaphore.Weighted
 }
 
 func newDownloads(options *SFTPServiceOptions) *downloads {
 	fc := wdclient.NewFilerClient([]pb.ServerAddress{options.Filer}, options.GrpcDialOption, options.DataCenter, &wdclient.FilerClientOption{
 		FilerTokenSource: security.FilerAdminToken,
 	})
-	return &downloads{fc, filer.NewReaderCacheBudget(256 << 20)}
+	return &downloads{filerClient: fc, budget: filer.NewReaderCacheBudget(256 << 20)}
+}
+
+// hashTurn waits until none of the user's other md5sum or sha1sum commands
+// is reading content. A hash reads the whole file on the server and sends
+// back only the digest, and a file grown with setstat stores nothing, so
+// without turns every channel a user opens could keep a CPU busy.
+func (dl *downloads) hashTurn(ctx context.Context, username string) (release func(), err error) {
+	v, _ := dl.hashing.LoadOrStore(username, semaphore.NewWeighted(1))
+	turn := v.(*semaphore.Weighted)
+	if err := turn.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { turn.Release(1) }, nil
 }
 
 // errEncryptedContent refuses the content of an object S3 stored with

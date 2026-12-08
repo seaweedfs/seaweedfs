@@ -177,6 +177,14 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
+	if fs.downloads == nil {
+		return "", errors.New("downloads are not set up")
+	}
+	release, err := fs.downloads.hashTurn(ctx, fs.user.Username)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	h := newHash(kind)
 	if err := fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h}); err != nil {
 		return "", err
