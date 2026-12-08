@@ -7,11 +7,12 @@
 //! until the worker adds its column. A `ready` key is ACTIVE; a requested or
 //! `building` one is BUILDING; an `off` one is being removed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use arrow_schema::{Field, Schema};
 use lance::Dataset;
+use lance::dataset::transaction::UpdateMapEntry;
 
 use crate::metadata_index::{self, Kind, State};
 
@@ -186,26 +187,54 @@ pub fn check_update(
     Ok(())
 }
 
-/// Adds or deletes text fields as one checked change: an added key is
-/// requested for the worker to build, a deleted one goes off at once.
+/// Adds or deletes text fields as one checked change, in one commit: an
+/// added key is requested for the worker to build, a deleted one goes off at
+/// once.
 pub async fn update(
     dataset: &mut Dataset,
     add: &[(String, String)],
     delete: &[String],
 ) -> Result<()> {
-    check_update(&fields_of(dataset), add, delete)?;
-    for key in delete {
-        metadata_index::request_removal_in(&TEXT_FIELDS, dataset, key).await?;
+    // An add that stopped before setting again what it overwrote may hide a
+    // request or state this change has to see.
+    for added in metadata_index::derived_keys(&Schema::from(dataset.schema())) {
+        metadata_index::recover_add(dataset, &added).await?;
     }
+    let current = fields_of(dataset);
+    check_update(&current, add, delete)?;
+    let mut schema_updates = Vec::new();
     for (key, language) in add {
         let value = if language.is_empty() {
             STANDARD
         } else {
             language
         };
-        metadata_index::request_in(&TEXT_FIELDS, dataset, key, value).await?;
+        schema_updates.push(metadata_index::map_entry(
+            &format!("{REQUEST_SCHEMA_META_PREFIX}{key}"),
+            Some(value),
+        ));
     }
-    Ok(())
+    let mut field_updates: HashMap<i32, Vec<UpdateMapEntry>> = HashMap::new();
+    for key in delete {
+        let request = format!("{REQUEST_SCHEMA_META_PREFIX}{key}");
+        if dataset.schema().metadata.contains_key(&request) {
+            schema_updates.push(metadata_index::map_entry(&request, None));
+        }
+        let column = current
+            .iter()
+            .find(|f| &f.key == key)
+            .and_then(|f| f.column.as_deref())
+            .and_then(|c| dataset.schema().field(c))
+            .ok_or_else(|| anyhow::anyhow!("{key} has no column"))?;
+        field_updates
+            .entry(column.id)
+            .or_default()
+            .push(metadata_index::map_entry(
+                STATE_FIELD_META,
+                Some(State::Off.as_str()),
+            ));
+    }
+    metadata_index::commit_metadata(dataset, schema_updates, field_updates).await
 }
 
 #[cfg(test)]
@@ -290,9 +319,11 @@ mod tests {
     async fn requests_live_beside_metadata_keys_and_survive_their_adds() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(&dir, 2).await;
+        let before = dataset.version().version;
         update(&mut dataset, &[pair("title", "en"), pair("body", "")], &[])
             .await
             .unwrap();
+        assert_eq!(dataset.version().version, before + 1);
         let fields = fields_of(&dataset);
         assert_eq!(
             fields
@@ -348,7 +379,9 @@ mod tests {
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].status(), Some(ACTIVE));
 
+        let before = dataset.version().version;
         update(&mut dataset, &[], &["title".into()]).await.unwrap();
+        assert_eq!(dataset.version().version, before + 1);
         assert_eq!(fields_of(&dataset)[0].status(), None);
         metadata_index::remove_column(&mut dataset, &title.column)
             .await

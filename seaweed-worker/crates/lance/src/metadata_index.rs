@@ -539,7 +539,7 @@ async fn reapply_metadata(
     Ok(state_of(dataset))
 }
 
-fn map_entry(key: &str, value: Option<&str>) -> UpdateMapEntry {
+pub(crate) fn map_entry(key: &str, value: Option<&str>) -> UpdateMapEntry {
     UpdateMapEntry {
         key: key.to_string(),
         value: value.map(str::to_string),
@@ -595,7 +595,7 @@ fn overwritten(
 }
 
 /// Commits schema and field metadata updates in one UpdateConfig.
-async fn commit_metadata(
+pub(crate) async fn commit_metadata(
     dataset: &mut Dataset,
     schema_updates: Vec<UpdateMapEntry>,
     field_updates: HashMap<i32, Vec<UpdateMapEntry>>,
