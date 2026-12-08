@@ -462,11 +462,13 @@ func TestCreateRerunStartsFromTheRequestedEntry(t *testing.T) {
 	checkNoStampInFlight(t, a, b)
 }
 
-// The root is never written, so a create of it announces nothing.
+// The root is never written, so a create of it announces nothing, whatever
+// stamp the request carried.
 func TestCreateOfTheRootInTransactionAnnouncesNothing(t *testing.T) {
 	a, _, _, queue := twoFilersOnOneStore(t)
 	req := &filer_pb.CreateEntryRequest{Directory: "/", Entry: &filer_pb.Entry{IsDirectory: true}, OExcl: true}
-	root := &filer.Entry{FullPath: "/", Attr: filer.Attr{Mode: os.ModeDir | 0755}}
+	// a stamp the request carries is not one CreateEntry took
+	root := &filer.Entry{FullPath: "/", Attr: filer.Attr{Mode: os.ModeDir | 0755}, CommitTsNs: 1700000000000000000}
 
 	if err := a.createEntryInTransaction(context.Background(), req, root, filer.Root, a.filer.MaxFilenameLength); err != nil {
 		t.Fatalf("createEntryInTransaction: %v", err)
@@ -509,9 +511,11 @@ func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		exclusive bool
+		looked    bool // the lookup before the transaction found the entry, live
 	}{
-		{"conditional", false},
-		{"exclusive", true},
+		{"conditional", false, true},
+		{"exclusive", true, true},
+		{"stored expired by another filer after the lookup", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, store, queue := twoFilersOnOneStore(t)
@@ -519,7 +523,9 @@ func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 			live.Mtime = time.Now()
 			live.TtlSec = 3600
 			live.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
-			store.entries["/ckpt/run/f"] = live
+			if tc.looked {
+				store.entries["/ckpt/run/f"] = live
+			}
 			meanwhile(store, "/ckpt/run/f", 1, func() {
 				expired := live.ShallowClone()
 				expired.Mtime = time.Unix(1700000000, 0)

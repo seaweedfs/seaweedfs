@@ -428,6 +428,9 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	}
 	requested := *newEntry
 	requested.Extended = maps.Clone(newEntry.Extended)
+	// the stamp is the one CreateEntry takes for its write; one the request
+	// carried is nobody's to announce or release, as for the root, not written
+	requested.CommitTsNs = 0
 	var replaced *filer.Entry
 	var parents []*filer.Entry
 	var stamp int64
@@ -457,10 +460,11 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 				return fmt.Errorf("%s: %w", newEntry.FullPath, filer_pb.ErrPreconditionFailed)
 			}
 		}
-		if current == nil && existing != nil {
-			// The entry found before the transaction may have expired since. An
-			// expired entry stays stored inside a transaction, and the write
-			// would go over it unseen: only a lookup outside one removes it.
+		if current == nil {
+			// The path may hold an expired entry: the one the lookup before the
+			// transaction found, expired since, or one another filer stored after
+			// it. An expired entry stays stored inside a transaction, and the
+			// write would go over it unseen: only a lookup outside one removes it.
 			if _, err := fs.filer.FindEntryForOverwrite(ctx, newEntry.FullPath); err == nil {
 				return errExpiredSinceLookup
 			} else if !errors.Is(err, filer_pb.ErrNotFound) {
