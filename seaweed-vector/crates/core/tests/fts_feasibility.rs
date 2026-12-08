@@ -594,7 +594,7 @@ async fn simple_tokenizer_keeps_a_cjk_run_whole() {
 }
 
 #[tokio::test]
-#[ignore = "timing only: cargo test --release -- --ignored --nocapture"]
+#[ignore = "timing only: cargo test --release -p weed-vector-core --test fts_feasibility unindexed_scan_timing -- --ignored --nocapture"]
 async fn unindexed_scan_timing() {
     let dir = tempfile::tempdir().unwrap();
     let mut dataset = write(&dir, &BASE).await;
