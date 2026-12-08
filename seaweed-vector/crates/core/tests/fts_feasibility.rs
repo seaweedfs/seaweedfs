@@ -608,6 +608,7 @@ async fn unindexed_scan_timing() {
     append(&mut dataset, &docs).await;
     let started = std::time::Instant::now();
     let hits = search(&dataset, "title", "page 42").await;
+    assert!(hits.len() >= docs.len(), "{} hits", hits.len());
     eprintln!(
         "50k unindexed rows: {} hits in {:?}",
         hits.len(),
