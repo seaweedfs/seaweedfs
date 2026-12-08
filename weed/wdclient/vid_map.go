@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -527,8 +528,10 @@ func (vc *vidMap) dropSetAsideEntry(vid2Locations map[uint32]*locationsEntry, vi
 // addAnswer caches the locations a lookup answer reported for vid, as
 // addLocation does, unless a failed read has set aside locations of vid that
 // were learned after the lookup was asked, as marked by learnedSoFar. Those
-// are newer than the answer, and adding it would replace them. It reports
-// whether it cached the answer.
+// are newer than the answer, and adding it would replace them. Likewise a
+// location the entry learned since keeps what it learned, flags included, and
+// the answer only adds the locations it lacks. It reports whether it cached
+// the answer.
 func (vc *vidMap) addAnswer(vid uint32, locations []Location, asked uint64) bool {
 	vc.Lock()
 	defer vc.Unlock()
@@ -538,7 +541,14 @@ func (vc *vidMap) addAnswer(vid uint32, locations []Location, asked uint64) bool
 			return false
 		}
 	}
+	var learnedSince []Location
+	if entry, found := vc.vid2Locations[vid]; found && entry.state == entryLearned && entry.generation == vc.generation && entry.learnedAt > asked {
+		learnedSince = entry.locations
+	}
 	for _, location := range locations {
+		if slices.ContainsFunc(learnedSince, func(loc Location) bool { return loc.Url == location.Url }) {
+			continue
+		}
 		glog.V(4).Infof("+ volume id %d: %+v", vid, location)
 		vc.dropSetAsideEntry(vc.ecVid2Locations, vid, vc.learned)
 		vc.addLocationToMap(vc.vid2Locations, vid, location)
