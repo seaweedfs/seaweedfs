@@ -1218,6 +1218,7 @@ impl VectorServer {
                 .map_err(|err| match err {
                     PageLeaseError::Invalid => Status::invalid_argument(err.to_string()),
                     PageLeaseError::Expired => Status::failed_precondition(err.to_string()),
+                    PageLeaseError::Unavailable(_) => Status::unavailable(err.to_string()),
                 })?;
         }
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;

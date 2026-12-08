@@ -132,6 +132,8 @@ pub enum PageLeaseError {
     Invalid,
     /// Past its expiry, or already reaped.
     Expired,
+    /// The lease could not be read.
+    Unavailable(String),
 }
 
 impl std::fmt::Display for PageLeaseError {
@@ -139,6 +141,7 @@ impl std::fmt::Display for PageLeaseError {
         f.write_str(match self {
             Self::Invalid => "the page lease does not match this request",
             Self::Expired => "the page lease has expired",
+            Self::Unavailable(err) => err,
         })
     }
 }
@@ -192,7 +195,8 @@ pub async fn check_page_lease(
     match dataset.tags().get_version(tag).await {
         Ok(version) if version == dataset.version().version => Ok(()),
         Ok(_) => Err(PageLeaseError::Invalid),
-        Err(_) => Err(PageLeaseError::Expired),
+        Err(lance::Error::RefNotFound { .. }) => Err(PageLeaseError::Expired),
+        Err(err) => Err(PageLeaseError::Unavailable(err.to_string())),
     }
 }
 
