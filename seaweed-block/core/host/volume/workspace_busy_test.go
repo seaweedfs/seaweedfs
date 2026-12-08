@@ -20,12 +20,13 @@ func TestMixedVersionWorkspaceBusyRemainsRetryable(t *testing.T) {
 		name  string
 		reply *status.Status
 	}{
-		{"new holder with old master", plain},
-		{"old holder fallback with new master", typed},
+		{"legacy detail-free refusal", plain},
+		{"typed BUSY refusal", typed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The holder decision code is shared by both versions. Its old enum
-			// descriptor's decoding of kind 6 is covered by the master wire control.
+			// Both cases use this checkout's binding and explicitly drive a second
+			// Refresh. The master wire control separately decodes kind 6 with
+			// the legacy descriptor.
 			response := status.FromProto(tc.reply.Proto()).Err()
 			wait := newMasterWait(time.Now, nil)
 			calls := 0

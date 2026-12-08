@@ -69,8 +69,7 @@ func (s *services) workspaceVolumeForRenewal(volume string) error {
 }
 
 // leaseRefusal is a renewal refusal with its typed kind as a status detail
-// (code FailedPrecondition and text as before). Only BARRIER, MOVED and
-// DELETED are sent; a refusal without a detail is OTHER.
+// (code FailedPrecondition and text as before). A refusal without a detail is OTHER.
 func leaseRefusal(text string, kind control.WorkspaceLeaseRefusal_Kind, retryAfter time.Duration) error {
 	st := status.New(codes.FailedPrecondition, text)
 	if d, err := st.WithDetails(&control.WorkspaceLeaseRefusal{Kind: kind, RetryAfterNs: int64(retryAfter)}); err == nil {

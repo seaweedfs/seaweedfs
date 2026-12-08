@@ -34,28 +34,15 @@ func TestExpiredWorkspaceRegrantReportsBusyWhileWriterHeld(t *testing.T) {
 	now.Add(int64(2 * time.Minute))
 
 	holdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	entered := make(chan struct{})
-	writer := make(chan error, 1)
 	released := errors.New("release test writer")
-	go func() {
-		writer <- h.Publisher().ReserveNeverCreatedWorkspaceDeletion(holdCtx, "unrelated", func() error {
+	writer, release := startHeld(t, cancel, func() error {
+		return h.Publisher().ReserveNeverCreatedWorkspaceDeletion(holdCtx, "unrelated", func() error {
 			close(entered)
 			<-holdCtx.Done()
 			return released
 		})
-	}()
-	joined := false
-	defer func() {
-		cancel()
-		if !joined {
-			select {
-			case <-writer:
-			case <-time.After(5 * time.Second):
-				t.Error("writer did not stop after release")
-			}
-		}
-	}()
+	}, 5*time.Second)
 	select {
 	case <-entered:
 	case <-holdCtx.Done():
@@ -69,6 +56,10 @@ func TestExpiredWorkspaceRegrantReportsBusyWhileWriterHeld(t *testing.T) {
 	if fact != nil || text != "workspace lease: authority writer busy; retry" || detail == nil ||
 		detail.GetKind() != control.WorkspaceLeaseRefusal_Kind(6) || detail.GetRetryAfterNs() != int64(200*time.Millisecond) {
 		t.Fatalf("busy refusal: lease=%v message=%q detail=%v", fact, text, detail)
+	}
+	value := detail.GetKind().Descriptor().Values().ByNumber(6)
+	if value == nil || value.Name() != "BUSY" {
+		t.Fatalf("current descriptor must name kind 6 BUSY, got %v", value)
 	}
 	old := oldLeaseRefusalDescriptor(t)
 	raw := status.Convert(err).Proto().GetDetails()
@@ -84,15 +75,9 @@ func TestExpiredWorkspaceRegrantReportsBusyWhileWriterHeld(t *testing.T) {
 		t.Fatalf("old holder should receive an unknown non-final enum value, got %d", n)
 	}
 
-	cancel()
-	select {
-	case err := <-writer:
-		joined = true
-		if !errors.Is(err, released) {
-			t.Fatalf("writer: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("writer did not release")
+	release()
+	if err := within(t, writer, 5*time.Second, "writer release"); !errors.Is(err, released) {
+		t.Fatalf("writer: %v", err)
 	}
 	grant, err := ws.RenewWorkspaceLease(ctx, id)
 	if err != nil || grant.GetEpoch() != id.GetEpoch() || grant.GetValidForNs() <= 0 {
