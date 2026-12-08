@@ -247,6 +247,38 @@ func TestQueryVectorsNeedsGetVectorsToFilterOrReadMetadata(t *testing.T) {
 	}
 }
 
+func TestQueryVectorsLaterPageNeedsGetVectorsToFilterOrReadMetadata(t *testing.T) {
+	token := queryPage{Lease: "weed-vector-page-1-ab-c", Version: 7, Offset: 100}.token()
+	for name, tc := range map[string]struct {
+		edit  func(*QueryVectorsRequest)
+		code  int
+		calls int
+	}{
+		"keys and distances": {func(*QueryVectorsRequest) {}, http.StatusOK, 1},
+		"filter":             {func(q *QueryVectorsRequest) { q.Filter = map[string]interface{}{"a": "x"} }, http.StatusForbidden, 0},
+		"metadata":           {func(q *QueryVectorsRequest) { q.ReturnMetadata = true }, http.StatusForbidden, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := s3tablestest.Start(t)
+			engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 250, version: 7}
+			s := NewServer(s3tables.NewManagerClient(fs.Client), denyAction{action: "s3vectors:GetVectors"}, engine)
+			if w := postJSON(t, s.handleCreateVectorBucket, &CreateVectorBucketRequest{VectorBucketName: "vec-bucket"}); w.Code != http.StatusOK {
+				t.Fatalf("create bucket: %d %s", w.Code, w.Body.String())
+			}
+			if w := postJSON(t, s.handleCreateIndex, &CreateIndexRequest{
+				VectorBucketName: "vec-bucket", IndexName: "idx", DataType: "float32", Dimension: 2, DistanceMetric: "cosine",
+			}); w.Code != http.StatusOK {
+				t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+			}
+			q := pagedQuery(token)
+			tc.edit(q)
+			if w := postJSON(t, s.handleQueryVectors, q); w.Code != tc.code || len(engine.seen) != tc.calls {
+				t.Fatalf("%d %s, %d engine calls; want %d, %d calls", w.Code, w.Body.String(), len(engine.seen), tc.code, tc.calls)
+			}
+		})
+	}
+}
+
 func TestQueryVectorsOlderEngineAnswersInFull(t *testing.T) {
 	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 250}
 	s := pagedServer(t, engine)

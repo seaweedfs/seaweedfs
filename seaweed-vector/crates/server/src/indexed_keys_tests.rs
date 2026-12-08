@@ -1185,3 +1185,37 @@ async fn every_page_of_a_tied_query_has_distinct_keys() {
         (0..10).map(|i| format!("t{i:03}")).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn a_tie_wider_than_the_fetch_cap_cannot_be_paged() {
+    let mut fixture = Fixture::new().await;
+    fixture.server = VectorServer::new()
+        .with_schemes(&["shared-memory"])
+        .with_max_tie_fetch(8);
+    fixture
+        .put(
+            (0..30)
+                .rev()
+                .map(|i| pb::Vector {
+                    key: format!("t{i:03}"),
+                    data: vector_of(0),
+                    metadata: None,
+                })
+                .collect(),
+        )
+        .await;
+    let err = fixture
+        .server
+        .query_vectors(Request::new(pb::QueryVectorsRequest {
+            table: Some(fixture.table.clone()),
+            query_vector: vector_of(0),
+            top_k: 5,
+            page_lease_seconds: 300,
+            request_digest: "ab12".into(),
+            page_size: 2,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
