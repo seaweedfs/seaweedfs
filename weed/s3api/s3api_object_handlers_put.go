@@ -694,6 +694,8 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 		// A body that crawls below the minimum rate is cut and answered as
 		// SlowDown, so the gateway does not hold chunk buffers on it.
 		BodyDeadline: true,
+		// putToFiler hashes the body itself, before any SSE encryption.
+		SkipMd5Hash: true,
 	}
 }
 
