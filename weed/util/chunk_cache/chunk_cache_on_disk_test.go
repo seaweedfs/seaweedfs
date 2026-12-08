@@ -201,6 +201,21 @@ func TestRotationRecreatesACacheFileRemovedFromDisk(t *testing.T) {
 	}
 }
 
+func TestShutdownCacheOpensNoFileForALateChunk(t *testing.T) {
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	cache.Shutdown()
+
+	before := openFDCount()
+	if before < 0 {
+		t.Skip("cannot count open files here")
+	}
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+	if after := openFDCount(); after > before {
+		t.Fatalf("a chunk set after Shutdown opened %d files", after-before)
+	}
+}
+
 // openFDCount returns the number of open file descriptors for the current
 // process, or -1 where it cannot be determined (e.g. Windows).
 // Readdirnames is used instead of os.ReadDir because the latter stats every

@@ -142,10 +142,13 @@ func (c *OnDiskCacheLayer) readChunkAt(buffer []byte, needleId types.NeedleId, o
 
 }
 
+// shutdown closes the layer's files and drops them, so a chunk set after it
+// cannot open them again.
 func (c *OnDiskCacheLayer) shutdown() {
 
 	for _, diskCache := range c.diskCaches {
 		diskCache.Shutdown()
 	}
+	c.diskCaches = nil
 
 }
