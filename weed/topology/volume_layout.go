@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,37 @@ type volumeSizeTracking struct {
 	compactRevision uint32    // detect compaction to reset instead of decay
 	lastUpdateTime  time.Time // dedup replicas within the same heartbeat cycle
 	fullSince       time.Time // non-zero while the volume is marked full (RecordAssign or capacity heartbeat)
+	reservations    []sizeReservation
+}
+
+// sizeReservation is what a draw of several file ids handed out: its holder
+// places writes from it for up to batchReservationTTL, long after the
+// heartbeat decay would have forgotten the bytes.
+type sizeReservation struct {
+	base  uint64 // reported size at the draw
+	size  uint64
+	until time.Time
+}
+
+// batchReservationTTL covers the longest a filer hands out ids from one draw.
+const batchReservationTTL = 2 * time.Minute
+
+// reservedFloor drops the reservations that ran out and returns the size the
+// volume reaches once the live ones are written.
+func (st *volumeSizeTracking) reservedFloor(now time.Time) (floor uint64) {
+	st.reservations = slices.DeleteFunc(st.reservations, func(r sizeReservation) bool {
+		return !now.Before(r.until)
+	})
+	if len(st.reservations) == 0 {
+		return 0
+	}
+	floor = st.reservations[0].base
+	var reserved uint64
+	for _, r := range st.reservations {
+		floor = min(floor, r.base)
+		reserved += r.size
+	}
+	return floor + reserved
 }
 
 // capacityRecoveryDelay is the minimum time a volume must stay out of the
@@ -336,11 +368,13 @@ func (vl *VolumeLayout) UpdateVolumeSize(vid needle.VolumeId, reportedSize uint6
 			// Compaction happened — size drop is real, not pending. Reset.
 			st.compactRevision = compactRevision
 			st.effectiveSize = reportedSize
+			st.reservations = nil
 		} else if st.effectiveSize > reportedSize {
 			st.effectiveSize = reportedSize + (st.effectiveSize-reportedSize)/2
 		} else {
 			st.effectiveSize = reportedSize
 		}
+		st.effectiveSize = max(st.effectiveSize, st.reservedFloor(now))
 	}
 
 	crowdedThreshold := uint64(float64(vl.volumeSizeLimit) * VolumeGrowStrategy.Threshold)
@@ -554,6 +588,27 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 		vl.setVolumeCrowded(vid)
 	}
 	return false
+}
+
+// reserveAssign keeps the bytes of a draw of several file ids pending while
+// its holder may still place writes from it.
+func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) {
+	vl.accessLock.Lock()
+	defer vl.accessLock.Unlock()
+	st := vl.sizeTracking[vid]
+	if st == nil || size == 0 {
+		return
+	}
+	now := time.Now()
+	st.reservedFloor(now)
+	until := now.Add(batchReservationTTL)
+	if n := len(st.reservations); n > 0 && until.Sub(st.reservations[n-1].until) < time.Second {
+		last := &st.reservations[n-1]
+		last.size += size
+		last.until = until
+		return
+	}
+	st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, until: until})
 }
 
 // AdjustActiveVolumeCountForFull decrements the active volume count on each
