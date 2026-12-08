@@ -15,69 +15,55 @@ import (
 // order does not show.
 const statisticsCacheTTL = 5 * time.Second
 
-// statisticsCacheMaxEntries caps how many named collections are cached at
-// once, so requests for many distinct names cannot grow the cache without
-// bound. The entry of all collections is kept on top of them.
-const statisticsCacheMaxEntries = 1024
-
-// statisticsAggregate is what Statistics reads from the topology in one walk:
-// of one collection, or of all of them for the collection "". It holds no
-// pointers, so every caller gets its own copy.
+// statisticsAggregate is what Statistics reads from the topology in one walk,
+// so that the used size of a collection and the free space of the cluster in
+// one answer are from the same moment. It is shared by every caller and must
+// not be modified.
 type statisticsAggregate struct {
-	stats topology.VolumeLayoutStats
-	// totalSize is the capacity of the cluster, which only the walk of all
-	// collections works out
+	// cluster is the stats of all collections
+	cluster     topology.VolumeLayoutStats
+	collections map[string]topology.VolumeLayoutStats
+	// totalSize is the capacity of the cluster
 	totalSize uint64
 }
 
-type statisticsCacheEntry struct {
+// statisticsCache keeps the latest aggregate for a short time, and computes it
+// once for concurrent callers. The zero value is ready to use.
+type statisticsCache struct {
+	group singleflight.Group
+
+	mu        sync.Mutex
 	aggregate statisticsAggregate
 	expiresAt time.Time
 	// leaderSince is the leader change the aggregate was computed under
 	leaderSince time.Time
-}
-
-// statisticsCache keeps the aggregate of all collections, which every answer
-// needs, and that of each collection asked about for a short time, and
-// computes each once for concurrent callers. The zero value is ready to use.
-type statisticsCache struct {
-	group singleflight.Group
-
-	mu sync.Mutex
-	// entries is keyed by collection, "" being all of them
-	entries map[string]statisticsCacheEntry
 
 	// now replaces time.Now in tests
 	now func() time.Time
 	// walked, when a test sets it, is called before each walk of the topology
-	// with the collection walked
-	walked func(collection string)
+	walked func()
 }
 
-// get returns the aggregate of the collection, calling compute when no entry
-// younger than statisticsCacheTTL was computed under the same leader change.
-func (c *statisticsCache) get(collection string, leaderSince time.Time, compute func(collection string) statisticsAggregate) statisticsAggregate {
-	if aggregate, found := c.lookup(collection, leaderSince); found {
+// get returns the aggregate, calling compute when none younger than
+// statisticsCacheTTL was computed under the same leader change.
+func (c *statisticsCache) get(leaderSince time.Time, compute func() statisticsAggregate) statisticsAggregate {
+	if aggregate, found := c.lookup(leaderSince); found {
 		return aggregate
 	}
-	v, _, _ := c.group.Do(statisticsWalkKey(leaderSince, collection), func() (interface{}, error) {
+	// a walk that started under another leader change is not shared
+	key := strconv.FormatInt(leaderSince.Unix(), 10) + "." + strconv.Itoa(leaderSince.Nanosecond())
+	v, _, _ := c.group.Do(key, func() (interface{}, error) {
 		// the previous computation may have finished since the lookup above
-		if aggregate, found := c.lookup(collection, leaderSince); found {
+		if aggregate, found := c.lookup(leaderSince); found {
 			return aggregate, nil
 		}
-		// the entry ages from before the walk, not from when it finished
+		// the aggregate ages from before the walk, not from when it finished
 		expiresAt := c.clock().Add(statisticsCacheTTL)
-		aggregate := compute(collection)
-		c.store(collection, statisticsCacheEntry{aggregate: aggregate, expiresAt: expiresAt, leaderSince: leaderSince})
+		aggregate := compute()
+		c.store(aggregate, expiresAt, leaderSince)
 		return aggregate, nil
 	})
 	return v.(statisticsAggregate)
-}
-
-// statisticsWalkKey names a walk callers may share: one that started under
-// another leader change is not shared.
-func statisticsWalkKey(leaderSince time.Time, collection string) string {
-	return strconv.FormatInt(leaderSince.Unix(), 10) + "." + strconv.Itoa(leaderSince.Nanosecond()) + "/" + collection
 }
 
 func (c *statisticsCache) clock() time.Time {
@@ -87,47 +73,24 @@ func (c *statisticsCache) clock() time.Time {
 	return time.Now()
 }
 
-func (c *statisticsCache) lookup(collection string, leaderSince time.Time) (statisticsAggregate, bool) {
+func (c *statisticsCache) lookup(leaderSince time.Time) (statisticsAggregate, bool) {
 	now := c.clock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, found := c.entries[collection]
-	if !found || !now.Before(entry.expiresAt) || !entry.leaderSince.Equal(leaderSince) {
+	if !now.Before(c.expiresAt) || !c.leaderSince.Equal(leaderSince) {
 		return statisticsAggregate{}, false
 	}
-	return entry.aggregate, true
+	return c.aggregate, true
 }
 
-// store drops every entry that expired or belongs to an earlier leader change
-// before adding the new one. It adds nothing computed under an earlier leader
-// change than an entry it holds, and no named collection when the cache is
-// still full of them.
-func (c *statisticsCache) store(collection string, entry statisticsCacheEntry) {
+// store keeps the aggregate unless the one held was computed under a later
+// leader change, which a walk that outlived its leader change must not replace.
+func (c *statisticsCache) store(aggregate statisticsAggregate, expiresAt, leaderSince time.Time) {
 	now := c.clock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, existing := range c.entries {
-		switch {
-		case !now.Before(existing.expiresAt):
-			delete(c.entries, key)
-		case existing.leaderSince.After(entry.leaderSince):
-			// the walk outlived its leader change
-			return
-		case !existing.leaderSince.Equal(entry.leaderSince):
-			delete(c.entries, key)
-		}
+	if c.leaderSince.After(leaderSince) && now.Before(c.expiresAt) {
+		return
 	}
-	if collection != "" {
-		named := len(c.entries)
-		if _, found := c.entries[""]; found {
-			named--
-		}
-		if named >= statisticsCacheMaxEntries {
-			return
-		}
-	}
-	if c.entries == nil {
-		c.entries = make(map[string]statisticsCacheEntry)
-	}
-	c.entries[collection] = entry
+	c.aggregate, c.expiresAt, c.leaderSince = aggregate, expiresAt, leaderSince
 }
