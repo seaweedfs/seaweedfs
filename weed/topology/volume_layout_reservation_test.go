@@ -114,3 +114,17 @@ func TestCompactionDropsReservations(t *testing.T) {
 		t.Fatalf("effective size %d after compaction, want the reported 1500", got)
 	}
 }
+
+func TestMergedDrawsKeepTheFirstExpiry(t *testing.T) {
+	_, vl := setupPickTest(t, reservationLayout, 100000)
+	vl.reserveAssign(1, 100)
+	vl.accessLock.RLock()
+	first := vl.sizeTracking[1].reservations[0].until
+	vl.accessLock.RUnlock()
+	vl.reserveAssign(1, 100)
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	if rs := vl.sizeTracking[1].reservations; len(rs) != 1 || rs[0].size != 200 || !rs[0].until.Equal(first) {
+		t.Fatalf("reservations %+v: a draw merged into another must not push its expiry out", rs)
+	}
+}
