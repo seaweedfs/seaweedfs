@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"strings"
@@ -17,6 +18,11 @@ import (
 // delete_intent_stuck, not retryable, naming the intent, with exit 1. The
 // command does not retry it as layout_busy.
 func TestSnapshotDeleteCLIBehindAnIntentWithoutItsPageIsTypedStuck(t *testing.T) {
+	testStuckDeleteIntent(t)
+}
+
+func testStuckDeleteIntent(t *testing.T) (*memChunkStore, chunkstore.VolumeRef, *chunkstore.LayoutStore, layout.Head) {
+	t.Helper()
 	ctx := context.Background()
 	mem := newMemChunkStore()
 	useMemChunkStore(t, mem)
@@ -80,5 +86,31 @@ func TestSnapshotDeleteCLIBehindAnIntentWithoutItsPageIsTypedStuck(t *testing.T)
 	after, _, err := st.ReadHead(ctx)
 	if err != nil || after.Gen != h.Gen || after.List == nil || after.List.Ref != h.List.Ref {
 		t.Fatalf("the answer changed HEAD: before gen %d after %+v err %v", h.Gen, after, err)
+	}
+	return mem, v, st, h
+}
+
+func TestRepairDeleteIntentCLIClosure(t *testing.T) {
+	_, v, st, before := testStuckDeleteIntent(t)
+	args := volArgs("volume", v)
+	code, out, diag := runChunk(cliArgs("repair-intent", []string{"inspect"}, args)...)
+	var report struct {
+		State  string
+		Expect json.RawMessage
+	}
+	if err := json.Unmarshal([]byte(out), &report); code != 0 || err != nil || report.State != "stuck" || len(report.Expect) == 0 {
+		t.Fatalf("inspect exit=%d: %s %s (%v)", code, out, diag, err)
+	}
+	code, out, diag = runChunk(cliArgs("repair-intent", []string{"apply"}, args, []string{"--expect", string(report.Expect)})...)
+	if code != 0 || !strings.Contains(out, "cleared") || !strings.Contains(out, "stay allocated") {
+		t.Fatalf("apply exit=%d: %s %s", code, out, diag)
+	}
+	after, _, err := st.ReadHead(context.Background())
+	if err != nil || after.Gen != before.Gen+1 || after.List != nil || after.Snapshots["weekly"].Root != before.Snapshots["weekly"].Root {
+		t.Fatalf("repair changed more than the cursor: %+v %v", after, err)
+	}
+	code, out, diag = runChunk(cliArgs("snapshot-delete", args, []string{"--name", "weekly", "--request-id", "after-repair"})...)
+	if code != 0 {
+		t.Fatalf("subsequent delete exit=%d: %s %s", code, out, diag)
 	}
 }
