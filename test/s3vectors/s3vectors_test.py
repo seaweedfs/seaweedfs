@@ -871,7 +871,8 @@ def test_text_index_job(vectors, cluster):
         with urllib.request.urlopen(request, timeout=600) as response:
             return json.load(response)
 
-    call("/config", "PUT", {"admin_runtime": {"enabled": True}})
+    # Off, so the scheduler cannot take the proposal before the manual run.
+    call("/config", "PUT", {"admin_runtime": {"enabled": False}})
     # The add waits out the window in which a write that opened the table
     # before the column existed can still commit.
     run = call("/run", "POST", {"timeout_seconds": 590})
