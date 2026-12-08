@@ -548,7 +548,7 @@ def run_text_job(cluster):
         with urllib.request.urlopen(request, timeout=1800) as response:
             return json.load(response)
 
-    call("/config", "PUT", {"admin_runtime": {"enabled": True},
+    call("/config", "PUT", {"admin_runtime": {"enabled": False},
                             "worker_config_values": {"min_unindexed_rows": {"int64_value": "1"}}})
     seconds, run = timed(lambda: call("/run", "POST", {"timeout_seconds": 1790}))
     assert run["success_count"] == 2 and run["error_count"] == 0, run
