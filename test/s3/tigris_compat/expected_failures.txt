@@ -16,3 +16,7 @@ RestoreObject
 # starts with the request's bucket, as bucket/key, because AWS documents both
 # spellings. A leading slash is dropped since filer paths cannot hold it.
 RenameObject_SourceIsLiteralKey
+
+# AWS ignores an If-Modified-Since later than the current time and answers
+# 200 with the object, and so does SeaweedFS; the suite expects 304.
+GetObject_IfModifiedSince
