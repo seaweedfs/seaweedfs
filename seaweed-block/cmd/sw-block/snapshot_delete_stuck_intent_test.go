@@ -166,7 +166,19 @@ type repairFaultFiler struct {
 	headErr, pageErr error
 	pageEntry        *filerpb.Entry
 	writeErr         error
+	blobErr          error
+	blobReads        int
 	writes           int
+}
+
+func (f *repairFaultFiler) Get(ctx context.Context, fid string) ([]byte, error) {
+	if f.pageEntry != nil && len(f.pageEntry.Chunks) == 1 && fid == f.pageEntry.Chunks[0].FileId {
+		f.blobReads++
+		if f.blobErr != nil {
+			return nil, f.blobErr
+		}
+	}
+	return f.memChunkStore.Get(ctx, fid)
 }
 
 func (f *repairFaultFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
@@ -204,6 +216,12 @@ func (f *repairFaultFiler) UpdateEntry(ctx context.Context, dir string, e *filer
 	return f.memChunkStore.UpdateEntry(ctx, dir, e, expected)
 }
 
+func repairPageWithMissingNeedle(f *repairFaultFiler) {
+	f.pageEntry = &filerpb.Entry{Name: path.Base(f.page), Extended: map[string][]byte{
+		"swb.layout.kind": []byte("object"), "swb.layout.session": []byte("page"),
+	}, Attributes: &filerpb.FuseAttributes{FileSize: 1}, Chunks: []*filerpb.FileChunk{{FileId: "1,missing", Size: 1}}}
+}
+
 func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
 	for _, row := range []struct {
 		name   string
@@ -214,12 +232,11 @@ func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
 		{"lookup internal", func(f *repairFaultFiler) { f.headErr = status.Error(codes.Internal, "read failed") }, 0, "internal"},
 		{"page timeout", func(f *repairFaultFiler) { f.pageErr = context.DeadlineExceeded }, 0, "remote_unavailable"},
 		{"corrupt page", func(f *repairFaultFiler) { f.pageEntry = &filerpb.Entry{IsDirectory: true} }, 0, "internal"},
-		{"page entry with missing blob", func(f *repairFaultFiler) {
-			name := path.Base(f.page)
-			f.pageEntry = &filerpb.Entry{Name: name, Extended: map[string][]byte{
-				"swb.layout.kind": []byte("object"), "swb.layout.session": []byte("page"),
-			}, Attributes: &filerpb.FuseAttributes{FileSize: 1}, Chunks: []*filerpb.FileChunk{{FileId: "1,missing", Size: 1}}}
-		}, 0, "internal"},
+		{"page entry with missing blob", repairPageWithMissingNeedle, 1, "cleared"},
+		{"volume unavailable", func(f *repairFaultFiler) {
+			repairPageWithMissingNeedle(f)
+			f.blobErr = status.Error(codes.Unavailable, "volume server unavailable")
+		}, 0, "remote_unavailable"},
 		{"lost reply", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.Internal, "reply lost") }, 1, "outcome_unknown"},
 		{"write denied", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.PermissionDenied, "write denied") }, 1, "not_authorized"},
 	} {
@@ -243,16 +260,23 @@ func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
 			}
 			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return f, func() error { return nil }, nil }
 			code, out, diag = runChunk(append(append([]string{"repair-intent", "apply"}, args...), "--expect", string(report.Expect))...)
-			if code == 0 || f.writes != row.writes || chunkErrorOut(t, out).Code != row.code {
+			if row.code == "cleared" {
+				if code != 0 || f.writes != 1 || !strings.Contains(out, `"state":"cleared"`) {
+					t.Fatalf("missing needle was not repaired: writes=%d exit=%d %s %s", f.writes, code, out, diag)
+				}
+			} else if code == 0 || f.writes != row.writes || chunkErrorOut(t, out).Code != row.code {
 				t.Fatalf("writes=%d want=%d exit=%d code want=%s: %s %s", f.writes, row.writes, code, row.code, out, diag)
+			}
+			if f.pageEntry != nil && len(f.pageEntry.Chunks) == 1 && f.blobReads == 0 {
+				t.Fatal("fixture never tried to fetch the page needle")
 			}
 			got, found, err := st.ReadHead(context.Background())
 			if err != nil || !found {
 				t.Fatalf("read final HEAD: %v %v", found, err)
 			}
-			if row.name == "lost reply" {
+			if row.name == "lost reply" || row.code == "cleared" {
 				if got.Gen != h.Gen+1 || got.List != nil {
-					t.Fatalf("lost reply did not follow a landed clear: %+v", got)
+					t.Fatalf("repair did not land the clear: %+v", got)
 				}
 			} else if !reflect.DeepEqual(h, got) {
 				t.Fatalf("refusal changed HEAD: %+v", got)

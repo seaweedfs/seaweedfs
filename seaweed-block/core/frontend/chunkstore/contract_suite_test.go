@@ -36,6 +36,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -1367,7 +1368,7 @@ func cellSlotCapacityTwin(t *testing.T, tg contractTarget, dir string) {
 }
 
 func cellRepairDeleteIntent(t *testing.T, tg contractTarget, dir string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cat, err := NewBCatalog(tg.filer, tg.blobs, dir)
 	if err != nil {
@@ -1409,8 +1410,38 @@ func cellRepairDeleteIntent(t *testing.T, tg contractTarget, dir string) {
 		t.Fatalf("intent HEAD: %v %v", found, err)
 	}
 	dir, name := intentPage(t, st, h)
+	stale, err := tg.filer.LookupEntry(ctx, dir, name)
+	if err != nil || len(stale.GetChunks()) != 1 {
+		t.Fatalf("published page must have one needle: %v %v", stale, err)
+	}
+	oldFID := stale.GetChunks()[0].GetFileId()
+	raw, err := tg.blobs.Get(ctx, oldFID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// L2: a stale, legacy metadata writer retained the old whole entry
+	// across deletion and recreation. Its tag-only conditional update
+	// reinstalls the old FID while the free queue reclaims the old needle.
 	if err := tg.filer.DeleteEntry(ctx, dir, name, nil); err != nil {
 		t.Fatal(err)
+	}
+	freshFID, err := tg.blobs.Put(ctx, raw)
+	if err != nil || freshFID == oldFID {
+		t.Fatalf("recreate with fresh needle: %q %v", freshFID, err)
+	}
+	fresh := proto.Clone(stale).(*filerpb.Entry)
+	fresh.Chunks[0].FileId = freshFID
+	if err := tg.filer.CreateEntry(ctx, dir, fresh, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.filer.UpdateEntry(ctx, dir, stale, ctExp(layoutVolume, v.ID.String(), layoutSession, string(stale.Extended[layoutSession]))); err != nil {
+		t.Fatalf("legacy stale write: %v", err)
+	}
+	ctFreed(t, tg, oldFID)
+	gotPage, err := tg.filer.LookupEntry(ctx, dir, name)
+	if err != nil || !fidsEqual(entryFids(gotPage), []string{oldFID}) {
+		t.Fatalf("L2 must retain the entry pointing at the freed needle: %v %v", gotPage, err)
 	}
 	expect, err := layout.InspectDeleteIntent(ctx, st)
 	if err != nil || expect.Gen != h.Gen {
