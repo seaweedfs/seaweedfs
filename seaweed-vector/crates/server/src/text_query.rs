@@ -300,28 +300,8 @@ impl VectorServer {
         let (dataset, query_lease) = self
             .read_leased(table, &query.page_lease, &query.request_digest)
             .await?;
-        let fields = searchable(&dataset, &req.texts)?;
-        let allowed = filtered_rows(&dataset, &query.filter).await?;
         let hybrid = !query.query_vector.is_empty();
-        let paged =
-            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
-        let nprobes = paged_probes(&dataset, hybrid && paged).await?;
-        let limit = if hybrid { window(top_k) } else { top_k };
-        let (text, matched) =
-            text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
-
-        let mut ranked = if !hybrid {
-            text.into_iter()
-                .map(|hit| Ranked {
-                    key: hit.key,
-                    row_id: hit.row_id,
-                    fused: None,
-                    fields: hit.fields,
-                    distance: None,
-                })
-                .collect()
-        } else {
-            let window = limit;
+        let resolved = if hybrid {
             let resolved =
                 VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
             if query.query_vector.len() != resolved.dimension {
@@ -331,6 +311,21 @@ impl VectorServer {
                     resolved.dimension
                 )));
             }
+            Some(resolved)
+        } else {
+            None
+        };
+        let fields = searchable(&dataset, &req.texts)?;
+        let allowed = filtered_rows(&dataset, &query.filter).await?;
+        let paged =
+            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
+        let nprobes = paged_probes(&dataset, hybrid && paged).await?;
+        let limit = if hybrid { window(top_k) } else { top_k };
+        let (text, matched) =
+            text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
+
+        let mut ranked = if let Some(resolved) = resolved {
+            let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
                 k: if paged {
@@ -380,6 +375,16 @@ impl VectorServer {
                 }
             }
             fused
+        } else {
+            text.into_iter()
+                .map(|hit| Ranked {
+                    key: hit.key,
+                    row_id: hit.row_id,
+                    fused: None,
+                    fields: hit.fields,
+                    distance: None,
+                })
+                .collect()
         };
 
         let (total_hits, more) = page(&mut ranked, query.page_offset, query.page_size);

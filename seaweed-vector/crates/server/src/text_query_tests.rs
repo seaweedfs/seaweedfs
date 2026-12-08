@@ -675,3 +675,26 @@ async fn a_text_query_refuses_postfilter() {
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("postfilter"), "{}", err.message());
 }
+
+#[tokio::test]
+async fn a_hybrid_query_checks_its_vector_before_its_texts() {
+    let fixture = Fixture::new(&["title"]).await;
+    let err = fixture
+        .server
+        .query_text_vectors(Request::new(pb::QueryTextVectorsRequest {
+            query: Some(pb::QueryVectorsRequest {
+                table: Some(fixture.table.clone()),
+                query_vector: vec![1.0],
+                top_k: 1,
+                ..Default::default()
+            }),
+            texts: vec![pb::QueryText {
+                metadata_key: "missing".into(),
+                text: "reset".into(),
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("dimension"), "{}", err.message());
+}
