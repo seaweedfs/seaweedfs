@@ -87,6 +87,7 @@ type S3ApiServerOption struct {
 	// LancePort is advertised to the master so admin can point workers at the
 	// Lance Namespace; 0 when this gateway serves none.
 	LancePort uint32
+	LanceTLS  bool
 	// S3Endpoint is advertised to the master so mounts can read SSE-S3 objects
 	// through this gateway.
 	S3Endpoint string
@@ -285,7 +286,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		masterClient.SetOnPeerUpdateFn(filerClient.OnPeerUpdate)
 		masterClient.SetOnVolumeLocationChangeFn(filerClient.OnVolumeLocationChange)
 		masterClient.SetOnVidMapResetFn(filerClient.OnVidMapReset)
-		masterClient.SetLancePort(option.LancePort)
+		masterClient.SetLancePort(option.LancePort, option.LanceTLS)
 		masterClient.SetS3Endpoint(option.S3Endpoint)
 
 		// Start the master client connection loop - required for GetMaster() to work

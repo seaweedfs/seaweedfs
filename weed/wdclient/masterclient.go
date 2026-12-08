@@ -207,6 +207,7 @@ type MasterClient struct {
 	announceCh chan struct{}
 
 	lancePort  uint32
+	lanceTLS   bool
 	s3Endpoint string
 
 	// silentMasters holds, by http address, until when tryAllMasters leaves
@@ -328,9 +329,10 @@ func (mc *MasterClient) SetAnnounceCh(ch chan struct{}) {
 }
 
 // SetLancePort advertises the port this S3 gateway serves its Lance Namespace
-// on. Must be called before KeepConnectedToMaster starts.
-func (mc *MasterClient) SetLancePort(port uint32) {
+// on, and whether over TLS. Must be called before KeepConnectedToMaster starts.
+func (mc *MasterClient) SetLancePort(port uint32, tls bool) {
 	mc.lancePort = port
+	mc.lanceTLS = tls
 }
 
 // SetS3Endpoint advertises the URL this S3 gateway serves the S3 API on. Must
@@ -611,6 +613,7 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			Version:       version.Version(),
 			LeaveLockRing: mc.leavingLockRing,
 			LancePort:     mc.lancePort,
+			LanceTls:      mc.lanceTLS,
 			S3Endpoint:    mc.s3Endpoint,
 		})
 		if err == nil {
