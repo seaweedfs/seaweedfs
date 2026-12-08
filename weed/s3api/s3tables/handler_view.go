@@ -108,6 +108,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 	viewPath := GetTablePath(bucketName, namespaceName, viewName)
 
 	// Reject if a table or view already exists at this name.
+	var existing *filer_pb.Entry
 	var existingMetadata tableMetadataInternal
 	var conflict string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -115,6 +116,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return err
 		}
+		existing = entry
 		if isUnfinishedCreate(entry.Extended) {
 			// Another create wrote this record and may still back it out, so
 			// it is not an existing view; the claim below refuses the name.
@@ -140,6 +142,11 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 			return fmt.Errorf("view name conflict: %s", conflict)
 		}
 		viewARN := h.generateViewARN(existingMetadata.OwnerAccountID, bucketName, namespaceName+"/"+viewName)
+		// only a caller who may read the existing view gets it back
+		if !h.authorizeViewOp(r, "GetView", accountID, existingMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, policyFromEntry(existing), auth.bucketPolicy, viewARN, bucketName, namespaceName, viewName, auth.bucketTags) {
+			h.writeError(w, http.StatusConflict, ErrCodeViewAlreadyExists, fmt.Sprintf("view %s already exists", viewName))
+			return fmt.Errorf("view %s already exists", viewName)
+		}
 		h.writeJSON(w, http.StatusOK, &CreateViewResponse{
 			ViewARN:          viewARN,
 			VersionToken:     existingMetadata.VersionToken,
