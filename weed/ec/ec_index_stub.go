@@ -72,3 +72,21 @@ func excludeEcIndexStubs(topoInfo *master_pb.TopologyInfo, nodeToShardsInfo map[
 	}
 	return eligibleTargets
 }
+
+// holdsEcIndexStub reports whether node's .ecx for vid is a stub. A rebuilder
+// holding shards keeps its own .ecx and mounts the regenerated shards against
+// it. Caller holds ecNodesMu.
+func (erb *ecRebuilder) holdsEcIndexStub(node *EcNode, vid needle.VolumeId) bool {
+	if count, holds := ecIndexEntryCount(node.Info, vid); !holds || count > 0 {
+		return false
+	}
+	dataNodes := make([]*master_pb.DataNodeInfo, 0, len(erb.ecNodes))
+	for _, n := range erb.ecNodes {
+		dataNodes = append(dataNodes, n.Info)
+	}
+	peer, peerCount, stub := ecIndexStubOn(dataNodes, pb.NewServerAddressFromDataNode(node.Info), vid)
+	if stub {
+		erb.write("%s has an empty .ecx for volume %d while %s indexes %d needles; not rebuilding there\n", node.Info.Id, vid, peer, peerCount)
+	}
+	return stub
+}
