@@ -3,7 +3,9 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"math"
 	"path"
 	"runtime"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -548,6 +551,33 @@ func TestReadDeletionVectorBlobPastTheEnd(t *testing.T) {
 	cache := map[string][]byte{"data/dv.puffin": make([]byte, 8)}
 	if _, err := readDeletionVector(context.Background(), nil, "test-bucket", "ns/tbl", dfb.Build(), cache); err == nil {
 		t.Fatal("blob past the end of the Puffin file was accepted")
+	}
+}
+
+func TestReadDeletionVectorRejectsEmptyBucket(t *testing.T) {
+	var buckets bytes.Buffer
+	binary.Write(&buckets, binary.LittleEndian, uint64(2))
+	for key, bucket := range []*roaring.Bitmap{roaring.BitmapOf(0, 1, 2), roaring.New()} {
+		binary.Write(&buckets, binary.LittleEndian, uint32(key))
+		if _, err := bucket.WriteTo(&buckets); err != nil {
+			t.Fatalf("write bucket: %v", err)
+		}
+	}
+	body := binary.LittleEndian.AppendUint32(nil, dv.DVMagicNumber)
+	body = append(body, buckets.Bytes()...)
+	blob := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	blob = append(blob, body...)
+	blob = binary.BigEndian.AppendUint32(blob, crc32.ChecksumIEEE(body))
+
+	dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+		"data/dv.puffin", iceberg.PuffinFile, map[int]any{}, nil, nil, 3, int64(len(blob)))
+	if err != nil {
+		t.Fatalf("build dv file: %v", err)
+	}
+	dfb.ReferencedDataFile("data/f1.parquet").ContentOffset(0).ContentSizeInBytes(int64(len(blob)))
+	cache := map[string][]byte{"data/dv.puffin": blob}
+	if _, err := readDeletionVector(context.Background(), nil, "test-bucket", "ns/tbl", dfb.Build(), cache); err == nil {
+		t.Fatal("vector with an empty bucket was accepted")
 	}
 }
 

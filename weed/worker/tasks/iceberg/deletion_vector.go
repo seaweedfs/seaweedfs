@@ -146,6 +146,9 @@ func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerCl
 	if _, err := positions.ReadFrom(bytes.NewReader(blob[8 : len(blob)-4])); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
+	if err := positions.Validate(); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
+	}
 	return positions, nil
 }
 
