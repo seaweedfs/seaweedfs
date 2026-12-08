@@ -1233,6 +1233,7 @@ func TestPropfindContentTypeWithoutReadingFiles(t *testing.T) {
 		"/buckets/b":           dir,
 		"/buckets/b/":          dir, // the fake filer has no trailing-slash lookup
 		"/buckets/b/stored":    inline("stored", "image/png"),
+		"/buckets/b/data.txt":  inline("data.txt", "application/json"),
 		"/buckets/b/notes.txt": inline("notes.txt", ""),
 		"/buckets/b/blob":      inline("blob", ""),
 		"/buckets/b/odd":       inline("odd", "a&b</D:getcontenttype><x>"),
@@ -1266,6 +1267,7 @@ func TestPropfindContentTypeWithoutReadingFiles(t *testing.T) {
 	}
 	want := map[string]string{
 		"/buckets/b/stored":    "image/png",
+		"/buckets/b/data.txt":  "application/json", // the stored type wins over the extension
 		"/buckets/b/notes.txt": "text/plain; charset=utf-8",
 		"/buckets/b/blob":      "application/octet-stream",
 		"/buckets/b/odd":       "a&b</D:getcontenttype><x>", // escaped on the wire
