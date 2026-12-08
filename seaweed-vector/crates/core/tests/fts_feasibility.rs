@@ -269,6 +269,12 @@ fn only(hits: &Hits, keys: &[&str]) -> Hits {
         .collect()
 }
 
+fn merged(parts: &[Hits]) -> Hits {
+    let mut hits = parts.concat();
+    ranked(&mut hits);
+    hits
+}
+
 #[track_caller]
 fn assert_hits(got: &Hits, want: &Hits) {
     let close = got.len() == want.len()
@@ -350,8 +356,8 @@ async fn unindexed_rows_are_scored_with_different_statistics() {
     let all = [BASE.as_slice(), &MORE].concat();
     let indexed_only = bm25(&stats(&BASE), &titled(&BASE), QUERY);
     let global = bm25(&stats(&all), &titled(&all), QUERY);
-    assert_hits(&only(&got, &["a", "c", "f"]), &indexed_only);
-    assert_hits(&only(&got, &["g", "h"]), &only(&global, &["g", "h"]));
+    let want = merged(&[indexed_only.clone(), only(&global, &["g", "h"])]);
+    assert_hits(&got, &want);
     assert_ne!(indexed_only[0].1, global[0].1);
 }
 
@@ -408,15 +414,12 @@ async fn upserted_row_is_scored_against_statistics_holding_its_old_text() {
     let new_c = doc("c", "south", Some("reset notes"), None);
     let dataset = upsert(dataset, &[new_c]).await;
     let got = search(&dataset, "title", QUERY).await;
-    assert_hits(
-        &only(&got, &["a", "f"]),
-        &only(&bm25(&stats(&BASE), &titled(&BASE), QUERY), &["a", "f"]),
-    );
     let old_and_new = [stats(&BASE), vec![new_c.title]].concat();
-    assert_hits(
-        &only(&got, &["c"]),
-        &bm25(&old_and_new, &titled(&[new_c]), QUERY),
-    );
+    let want = merged(&[
+        only(&bm25(&stats(&BASE), &titled(&BASE), QUERY), &["a", "f"]),
+        bm25(&old_and_new, &titled(&[new_c]), QUERY),
+    ]);
+    assert_hits(&got, &want);
 }
 
 #[tokio::test]
