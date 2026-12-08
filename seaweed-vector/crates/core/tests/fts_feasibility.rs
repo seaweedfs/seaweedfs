@@ -299,7 +299,7 @@ fn assert_hits(got: &Hits, want: &Hits) {
     assert!(close, "got {got:?}\nwant {want:?}");
 }
 
-fn index_files(dataset: &Dataset) -> Vec<(String, u64)> {
+fn index_files(dir: &tempfile::TempDir) -> Vec<(String, u64)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -310,7 +310,7 @@ fn index_files(dataset: &Dataset) -> Vec<(String, u64)> {
             }
         }
     }
-    let root = std::path::Path::new(dataset.uri()).join("_indices");
+    let root = dir.path().join("_indices");
     let mut paths = Vec::new();
     walk(&root, &mut paths);
     let mut files: Vec<(String, u64)> = paths
@@ -381,10 +381,10 @@ async fn appended_segment_keeps_old_files_and_shares_statistics() {
     let mut dataset = write(&dir, &BASE).await;
     index(&mut dataset, "title").await;
     append(&mut dataset, &MORE).await;
-    let before = index_files(&dataset);
+    let before = index_files(&dir);
     assert!(!before.is_empty());
     append_segment(&mut dataset, "title").await;
-    let after = index_files(&dataset);
+    let after = index_files(&dir);
     assert!(before.iter().all(|f| after.contains(f)));
     assert_eq!(after.len(), 2 * before.len());
     assert_eq!(coverage(&dataset, "title").await, vec![vec![0], vec![1]]);
