@@ -9,11 +9,9 @@ use anyhow::Result;
 use lance::Dataset;
 use lance::dataset::refs::Ref;
 use uuid::Uuid;
+use weed_lance_worker::page_lease::{self, PREFIX as PAGE_TAG_PREFIX, unix_seconds};
 
 const QUERY_TAG_PREFIX: &str = "weed-vector-query-";
-/// `{expiry seconds}-{request digest}-{uuid}`: a paged query's version, held
-/// until its page tokens expire.
-const PAGE_TAG_PREFIX: &str = "weed-vector-page-";
 pub const MAX_PAGE_LEASE: Duration = Duration::from_secs(3600);
 /// A lease outliving this is treated as abandoned by a dead or cancelled
 /// request and reaped by the next [`pin`].
@@ -154,21 +152,6 @@ fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// The expiry and request digest a page lease's name records.
-fn page_lease_parts(tag: &str) -> Option<(u64, &str)> {
-    let mut it = tag.strip_prefix(PAGE_TAG_PREFIX)?.splitn(3, '-');
-    let expiry = it.next()?.parse().ok()?;
-    let digest = it.next()?;
-    it.next()?;
-    Some((expiry, digest))
-}
-
 /// Tag `dataset`'s version with a page lease for the request whose digest is
 /// `digest`, lasting `ttl` up to [`MAX_PAGE_LEASE`], and return the tag.
 pub async fn take_page_lease(dataset: &Dataset, ttl: Duration, digest: &str) -> Result<String> {
@@ -199,7 +182,7 @@ pub async fn check_page_lease(
     tag: &str,
     digest: &str,
 ) -> std::result::Result<(), PageLeaseError> {
-    let (expiry, recorded) = page_lease_parts(tag).ok_or(PageLeaseError::Invalid)?;
+    let (expiry, recorded) = page_lease::parts(tag).ok_or(PageLeaseError::Invalid)?;
     if recorded != digest {
         return Err(PageLeaseError::Invalid);
     }
@@ -375,7 +358,7 @@ async fn reap_expired(dataset: &Dataset, now: u128) {
             .is_some_and(|(own, stamp)| {
                 now.saturating_sub(stamp) > if own { LEASE_TTL } else { FOREIGN_TTL }.as_nanos()
             })
-            || page_lease_parts(name).is_some_and(|(expiry, _)| {
+            || page_lease::parts(name).is_some_and(|(expiry, _)| {
                 u128::from(expiry) * Duration::from_secs(1).as_nanos() < now
             });
         if expired && !held {
@@ -923,7 +906,7 @@ mod tests {
         let tag = take_page_lease(&dataset, Duration::from_secs(10 * 3600), "abc")
             .await
             .unwrap();
-        let (expiry, _) = page_lease_parts(&tag).unwrap();
+        let (expiry, _) = page_lease::parts(&tag).unwrap();
         assert!(expiry <= unix_seconds() + MAX_PAGE_LEASE.as_secs());
     }
 }
