@@ -101,6 +101,18 @@ func TestViewOperationsAnswerFromTheRecordTheyRead(t *testing.T) {
 	listViews := func(*s3tablestest.MemFiler) interface{} {
 		return &ListViewsRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}}
 	}
+	deleteView := func(fs *s3tablestest.MemFiler) interface{} {
+		return deleteViewRequest(t, "v", versionTokenOf(t, fs, "v"))
+	}
+	// setPolicy changes the policy of the record in place, leaving its
+	// metadata and version token as they are.
+	setPolicy := func(policy string) func(*s3tablestest.MemFiler, string, string) {
+		return func(fs *s3tablestest.MemFiler, dir, name string) {
+			ext := maps.Clone(fs.Get(dir, name).Extended)
+			withPolicy(ext, policy)
+			fs.Put(dir, name, ext)
+		}
+	}
 
 	for _, tc := range []struct {
 		name      string
@@ -122,20 +134,21 @@ func TestViewOperationsAnswerFromTheRecordTheyRead(t *testing.T) {
 		{"GetView, allowed by the first record, denied by the next", "GetView", getView, viewDir, "v", allowAll,
 			func(fs *s3tablestest.MemFiler, dir, name string) { recreate(fs, dir, name, "") },
 			http.StatusOK, ""},
-		{"DeleteView, view deleted", "DeleteView", func(fs *s3tablestest.MemFiler) interface{} {
-			return deleteViewRequest(t, "v", versionTokenOf(t, fs, "v"))
-		}, viewDir, "v", allowAll, remove, http.StatusNotFound, ErrCodeNoSuchView},
+		{"DeleteView, view deleted", "DeleteView", deleteView, viewDir, "v", allowAll, remove,
+			http.StatusNotFound, ErrCodeNoSuchView},
+		// The delete claims the view only while it holds the policy it was
+		// authorized under, so a policy changed or revoked since its read sends
+		// it back and the view stays.
+		{"DeleteView, policy changed", "DeleteView", deleteView, viewDir, "v", allowAll, setPolicy(allowAllAgain),
+			http.StatusConflict, ErrCodeConflict},
+		{"DeleteView, policy revoked", "DeleteView", deleteView, viewDir, "v", allowAll, setPolicy(""),
+			http.StatusConflict, ErrCodeConflict},
 		// The update writes only if the view still holds the policy it was
 		// authorized under, so a policy set since its read sends it back.
 		{"UpdateView, policy changed", "UpdateView", func(fs *s3tablestest.MemFiler) interface{} {
 			return &UpdateViewRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "v",
 				VersionToken: versionTokenOf(t, fs, "v"), MetadataLocation: "s3://" + renameTestBucket + "/ns/v/metadata/v2.metadata.json"}
-		}, viewDir, "v", allowAll,
-			func(fs *s3tablestest.MemFiler, dir, name string) {
-				ext := maps.Clone(fs.Get(dir, name).Extended)
-				withPolicy(ext, allowAllAgain)
-				fs.Put(dir, name, ext)
-			}, http.StatusConflict, ErrCodeConflict},
+		}, viewDir, "v", allowAll, setPolicy(allowAllAgain), http.StatusConflict, ErrCodeConflict},
 		{"ListViews, denied by the first namespace, allowed by the next", "ListViews", listViews, namespaceDir, "ns", "",
 			func(fs *s3tablestest.MemFiler, dir, name string) { recreate(fs, dir, name, allowAll) },
 			http.StatusForbidden, ErrCodeAccessDenied},
@@ -170,6 +183,81 @@ func TestViewOperationsAnswerFromTheRecordTheyRead(t *testing.T) {
 				var view GetViewResponse
 				require.NoError(t, json.Unmarshal(body, &view))
 				require.Equal(t, firstLocation, view.MetadataLocation, "the view returned is the record read")
+			}
+			if code == http.StatusConflict {
+				require.NotNil(t, fs.Get(tc.dir, tc.entry), "a write sent back leaves the record in place")
+			}
+		})
+	}
+}
+
+// A create that finds its table already there hands the table back only to a
+// caller the table's own policy lets read it. When the table is deleted and
+// created again between the create's read of it and that check, the check uses
+// the policy of the record read: the caller is not handed a record it may not
+// read, nor refused one it may.
+func TestCreateTableAnswersFromTheTableItRead(t *testing.T) {
+	// The bucket lets anyone create tables but not read them, so only the
+	// table's policy decides whether the existing table is handed back.
+	const createOnly = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3tables:CreateTable","Resource":"*"}]}`
+	const readOnly = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3tables:GetTable","Resource":"*"}]}`
+	tableDir := GetNamespacePath(renameTestBucket, "ns")
+	withPolicy := func(ext map[string][]byte, policy string) {
+		delete(ext, ExtendedKeyPolicy)
+		if policy != "" {
+			ext[ExtendedKeyPolicy] = []byte(policy)
+		}
+	}
+
+	for _, tc := range []struct {
+		name              string
+		firstPolicy, next string
+		wantCode          int
+		wantType          string
+	}{
+		{"denied by the first record, allowed by the next", "", readOnly, http.StatusConflict, ErrCodeTableAlreadyExists},
+		{"allowed by the first record, denied by the next", readOnly, "", http.StatusOK, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, m := startEmptyBucket(t)
+			requireOK(t, m, fs, "CreateNamespace", createNamespaceNsRequest(t))
+			requireOK(t, m, fs, "CreateTable", createTableRequest(t, "ns", "t"))
+			requireOK(t, m, fs, "PutTableBucketPolicy", &PutTableBucketPolicyRequest{TableBucketARN: mustBucketARN(t),
+				ResourcePolicy: createOnly})
+			m.SetTrusted(false)
+			m.SetDefaultAllow(false)
+			ext := fs.Get(tableDir, "t").Extended
+			withPolicy(ext, tc.firstPolicy)
+			fs.Put(tableDir, "t", ext)
+			var first tableMetadataInternal
+			require.NoError(t, json.Unmarshal(ext[ExtendedKeyMetadata], &first))
+
+			// The table is replaced by another one, with a later creation
+			// time, another version token and the next policy.
+			client := &afterLookupClient{SeaweedFilerClient: fs.Client, dir: tableDir, name: "t", then: func() {
+				next := maps.Clone(fs.Get(tableDir, "t").Extended)
+				metadata := first
+				metadata.CreatedAt = metadata.CreatedAt.Add(time.Hour)
+				metadata.VersionToken = "recreated"
+				data, err := json.Marshal(metadata)
+				require.NoError(t, err)
+				next[ExtendedKeyMetadata] = data
+				withPolicy(next, tc.next)
+				fs.Put(tableDir, "t", next)
+			}}
+
+			code, body := runViewRequestAs(t, m, client, "CreateTable", createTableRequest(t, "ns", "t"))
+			var errResp S3TablesError
+			if code != http.StatusOK {
+				require.NoError(t, json.Unmarshal(body, &errResp), "%s", body)
+			}
+			if code != tc.wantCode || errResp.Type != tc.wantType {
+				t.Fatalf("CreateTable = %d %q %q, want %d %q", code, errResp.Type, errResp.Message, tc.wantCode, tc.wantType)
+			}
+			if code == http.StatusOK {
+				var created CreateTableResponse
+				require.NoError(t, json.Unmarshal(body, &created))
+				require.Equal(t, first.VersionToken, created.VersionToken, "the table handed back is the record read")
 			}
 		})
 	}

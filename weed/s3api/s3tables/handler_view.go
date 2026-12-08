@@ -742,9 +742,11 @@ func (h *S3TablesHandler) handleDeleteView(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return err
 		}
-		claimed := snapshotExtended(entry.Extended)
+		// The claim holds only while the view is as authorization read it, so
+		// a policy changed, set or removed since then sends the delete back.
+		claimed := snapshotExtended(view.Extended)
 		claimed[ExtendedKeyDeleting] = []byte("delete")
-		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(entry.Extended), "delete"); err != nil {
+		if err := h.claimCatalogRecord(r.Context(), client, viewPath, snapshotExtended(view.Extended), "delete"); err != nil {
 			return err
 		}
 		if keepData {

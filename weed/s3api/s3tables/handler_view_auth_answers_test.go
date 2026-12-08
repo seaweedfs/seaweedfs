@@ -1,10 +1,31 @@
 package s3tables
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/stretchr/testify/require"
 )
+
+// runAdminRequest is runHandler returning the response body too.
+func runAdminRequest(t *testing.T, m *Manager, client filer_pb.SeaweedFilerClient, operation string, input interface{}) (int, S3TablesError, []byte) {
+	t.Helper()
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+	req, err := newManagerRequest(assignedCtx(), operation, body, "admin")
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	m.handler.HandleRequest(recorder, req, NewManagerClient(client))
+	var response S3TablesError
+	if recorder.Code != http.StatusOK {
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response), "%s", recorder.Body.String())
+	}
+	return recorder.Code, response, recorder.Body.Bytes()
+}
 
 // The view operations, and a create that finds its table already there, decide
 // on the metadata, policy and tags of the bucket and of the view, namespace or
@@ -98,6 +119,9 @@ func TestViewAuthAnswers(t *testing.T) {
 		"corrupt view metadata and bucket tags": internal(notObjectMsg)})
 
 	type target struct{ bucket, arn, namespace, name, token string }
+	// Where ListViews answers 200, it lists nothing in these states and the
+	// view v in every other.
+	listsNothing := map[string]bool{"no bucket": true, "no namespace": true, "no namespace metadata": true}
 	for _, tc := range []struct {
 		operation string
 		input     func(target) interface{}
@@ -108,8 +132,9 @@ func TestViewAuthAnswers(t *testing.T) {
 		}, with(bucket, map[string]answer{"no bucket": noView, "no view": noView, "no view metadata": noView,
 			"corrupt view metadata": internal("failed to get view: json: " + notObjectMsg), "view policy": ok,
 			"corrupt view metadata and bucket tags": internal("failed to get view: json: " + notObjectMsg)})},
-		// An absent bucket or namespace lists no views, and so does a namespace
-		// its create has not finished.
+		// An absent bucket or namespace lists no views, nor does a directory
+		// without namespace metadata, which is not a namespace. A namespace its
+		// create has not finished still has its views listed.
 		{"ListViews", func(r target) interface{} {
 			return &ListViewsRequest{TableBucketARN: r.arn, Namespace: []string{r.namespace}}
 		}, with(bucket, map[string]answer{"no bucket": ok, "no namespace": ok, "no namespace metadata": ok,
@@ -174,10 +199,23 @@ func TestViewAuthAnswers(t *testing.T) {
 					r.name = "absent"
 				}
 
-				code, resp := runHandler(t, m, fs.Client, tc.operation, tc.input(r))
+				code, resp, body := runAdminRequest(t, m, fs.Client, tc.operation, tc.input(r))
 				if code != want.code || resp.Type != want.errType || !strings.Contains(resp.Message, want.message) {
 					t.Errorf("%s = %d %q %q, want %d %q containing %q", tc.operation, code, resp.Type, resp.Message,
 						want.code, want.errType, want.message)
+				}
+				if tc.operation == "ListViews" && code == http.StatusOK {
+					var listed ListViewsResponse
+					require.NoError(t, json.Unmarshal(body, &listed))
+					names := []string{}
+					for _, view := range listed.Views {
+						names = append(names, view.Name)
+					}
+					wantNames := []string{"v"}
+					if listsNothing[state] {
+						wantNames = []string{}
+					}
+					require.Equal(t, wantNames, names, "views listed")
 				}
 			})
 		}
