@@ -54,3 +54,9 @@ func TestCheckWithMasterStopsAtFirstAnswer(t *testing.T) {
 	fs := newCheckWithMasterFilerServer(live, startUnresponsiveMaster(t))
 	checkWithMasterWithin(t, fs, 3*time.Second)
 }
+
+func TestCheckWithMasterMovesPastUnresponsiveMaster(t *testing.T) {
+	live := startFakeMasterServerForLeaderLookup(t, &fakeMetricsConfigServer{})
+	fs := newCheckWithMasterFilerServer(startUnresponsiveMaster(t), live)
+	checkWithMasterWithin(t, fs, 10*time.Second)
+}
