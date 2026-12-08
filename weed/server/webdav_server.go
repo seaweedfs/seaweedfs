@@ -316,6 +316,32 @@ func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	return &inner
 }
 
+// contentTypeHandler answers a GET with the Content-Type PROPFIND reports as
+// DAV:getcontenttype (RFC 4918 15.5); webdav.Handler leaves it to
+// http.ServeContent, which guesses from the extension or the first bytes.
+func (h copyMoveGuardHandler) contentTypeHandler(w http.ResponseWriter) http.Handler {
+	next, ok := h.next.(*webdav.Handler)
+	if !ok {
+		return h.next
+	}
+	inner := *next
+	inner.FileSystem = contentTypeFS{FileSystem: inner.FileSystem, header: w.Header()}
+	return &inner
+}
+
+type contentTypeFS struct {
+	webdav.FileSystem
+	header http.Header
+}
+
+func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	if wf, ok := file.(*WebDavFile); ok && wf.info != nil && !wf.info.IsDir() {
+		f.header.Set("Content-Type", wf.info.contentType())
+	}
+	return file, err
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
 	// always answers 201, so OpenFile reports a replace on the request
@@ -333,6 +359,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	next := h.next
 	if r.Method == "MOVE" {
 		next = h.moveHandler(r)
+	}
+	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "POST" {
+		next = h.contentTypeHandler(w)
 	}
 	if r.Method == "MOVE" || r.Method == "COPY" {
 		// a foreign-host Destination is another server's problem: the webdav
@@ -431,23 +460,27 @@ func (fi *FileInfo) ETag(ctx context.Context) (string, error) {
 	return `"` + fi.etag + `"`, nil
 }
 
-// ContentType picks DAV:getcontenttype the way filer GET picks Content-Type.
-// Without it, webdav reads the first 512 bytes of every listed file whose
-// extension it does not know, to sniff a type. webdav puts the value into
-// the PROPFIND XML as is, so it comes back XML-escaped.
-func (fi *FileInfo) ContentType(ctx context.Context) (string, error) {
+// contentType picks Content-Type the way filer GET does.
+func (fi *FileInfo) contentType() string {
 	if fi.mimeType != "" {
-		// the stored type is whatever header the uploader sent
-		var escaped strings.Builder
-		if err := xml.EscapeText(&escaped, []byte(fi.mimeType)); err != nil {
-			return "", err
-		}
-		return escaped.String(), nil
+		return fi.mimeType
 	}
 	if ctype := mime.TypeByExtension(path.Ext(fi.name)); ctype != "" {
-		return ctype, nil
+		return ctype
 	}
-	return "application/octet-stream", nil
+	return "application/octet-stream"
+}
+
+// ContentType is DAV:getcontenttype. Without it, webdav reads the first 512
+// bytes of every listed file whose extension it does not know, to sniff a
+// type. webdav puts the value into the PROPFIND XML as is, and the stored type
+// is whatever header the uploader sent, so it comes back XML-escaped.
+func (fi *FileInfo) ContentType(ctx context.Context) (string, error) {
+	var escaped strings.Builder
+	if err := xml.EscapeText(&escaped, []byte(fi.contentType())); err != nil {
+		return "", err
+	}
+	return escaped.String(), nil
 }
 
 type WebDavFile struct {

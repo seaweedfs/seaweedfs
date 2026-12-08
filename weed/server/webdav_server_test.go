@@ -1278,3 +1278,55 @@ func TestPropfindContentTypeWithoutReadingFiles(t *testing.T) {
 	defer rec.mu.Unlock()
 	assert.Empty(t, rec.read, "PROPFIND read file content")
 }
+
+// GET answers the Content-Type PROPFIND reports as DAV:getcontenttype
+// (RFC 4918 15.5) instead of http.ServeContent's guess from the extension
+// or the first bytes.
+func TestGetContentTypeMatchesPropfind(t *testing.T) {
+	inline := func(name, mimeType string) *filer_pb.Entry {
+		content := []byte("plain text, which sniffing would call text/plain")
+		return &filer_pb.Entry{Name: name, Content: content, Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	fs, _ := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b/stored":    inline("stored", "image/png"),
+		"/buckets/b/data.txt":  inline("data.txt", "application/json"),
+		"/buckets/b/notes.txt": inline("notes.txt", ""),
+		"/buckets/b/blob":      inline("blob", ""),
+		"/buckets/b/odd":       inline("odd", "a&b<x>"),
+	})
+	h := listedEntriesHandler{next: copyMoveGuardHandler{
+		fs:   fs,
+		next: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()},
+	}}
+
+	for name, want := range map[string]string{
+		"/buckets/b/stored":    "image/png",
+		"/buckets/b/data.txt":  "application/json",
+		"/buckets/b/notes.txt": "text/plain; charset=utf-8",
+		"/buckets/b/blob":      "application/octet-stream",
+		"/buckets/b/odd":       "a&b<x>",
+	} {
+		req := httptest.NewRequest("PROPFIND", name, nil)
+		req.Header.Set("Depth", "0")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var ms struct {
+			ContentType string `xml:"response>propstat>prop>getcontenttype"`
+		}
+		if err := xml.Unmarshal(w.Body.Bytes(), &ms); err != nil {
+			t.Fatalf("PROPFIND %s: %v: %s", name, err, w.Body)
+		}
+		assert.Equal(t, want, ms.ContentType, "PROPFIND %s", name)
+
+		for _, method := range []string{"GET", "HEAD"} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(method, name, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s %s status %d: %s", method, name, w.Code, w.Body)
+			}
+			assert.Equal(t, want, w.Header().Get("Content-Type"), "%s %s", method, name)
+		}
+	}
+}
