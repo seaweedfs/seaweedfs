@@ -1063,6 +1063,12 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		}
 	}
 	v.noWriteLock.Lock()
+	if canDelete && !persist && v.noWriteOrDelete {
+		// a transient canDelete mark (the master's quarantine) must not
+		// relax a strict freeze, such as an encode's, that it raced
+		v.noWriteLock.Unlock()
+		return nil
+	}
 	prevNoWriteOrDelete := v.noWriteOrDelete
 	prevNoWriteCanDelete := v.noWriteCanDelete
 	v.noWriteOrDelete = !canDelete
@@ -1090,7 +1096,11 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 	return nil
 }
 
-func (s *Store) MarkVolumeWritable(i needle.VolumeId) error {
+var ErrVolumeStrictReadOnly = fmt.Errorf("volume is read-only and refuses deletes")
+
+// MarkVolumeWritable lifts the read-only mark. With onlyCanDelete a mark that
+// refuses deletes too stays, and ErrVolumeStrictReadOnly reports it.
+func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error {
 	v := s.findVolume(i)
 	if v == nil {
 		return fmt.Errorf("volume %d not found", i)
@@ -1109,6 +1119,10 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId) error {
 	if v.ioUnavailable {
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d cannot be marked writable: %w", i, v.UnavailableError())
+	}
+	if onlyCanDelete && v.noWriteOrDelete {
+		v.noWriteLock.Unlock()
+		return ErrVolumeStrictReadOnly
 	}
 	prevNoWriteOrDelete := v.noWriteOrDelete
 	prevNoWriteCanDelete := v.noWriteCanDelete

@@ -529,12 +529,13 @@ func (ms *MasterServer) VolumeMarkReadonly(ctx context.Context, req *master_pb.V
 		if dn.Ip == req.Ip && dn.Port == int(req.Port) {
 			found = true
 			if req.IsReadonly {
-				vl.SetVolumeReadOnly(dn, vid)
+				// an older volume server does not say; its mark may take deletes
+				ms.Topo.SetVolumeReadOnly(vl, dn, vid, req.CanDelete == nil || req.GetCanDelete())
 				if pending := vl.GetPendingSize(vid); pending > 0 {
 					glog.V(0).Infof("volume %d marked readonly with %d pending bytes", vid, pending)
 				}
 			} else {
-				vl.SetVolumeWritable(dn, vid)
+				ms.Topo.SetVolumeWritable(vl, dn, vid)
 			}
 		}
 	}

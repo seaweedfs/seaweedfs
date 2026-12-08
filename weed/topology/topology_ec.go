@@ -137,8 +137,6 @@ func (t *Topology) RegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataN
 	t.UpAdjustMaxVolumeId(ecvi.VolumeId)
 
 	t.ecShardMapLock.Lock()
-	defer t.ecShardMapLock.Unlock()
-
 	locations, found := t.ecShardMap[ecvi.VolumeId]
 	if !found {
 		locations = NewEcShardLocations(ecvi.Collection)
@@ -147,15 +145,28 @@ func (t *Topology) RegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataN
 	for _, shardId := range ecvi.ShardsInfo.Ids() {
 		locations.AddShard(shardId, dn)
 	}
+	t.ecShardMapLock.Unlock()
+
+	// a regular copy registered before the shards must not stay writable
+	// beside them
+	t.flagRegularCopiesAsync(ecvi.VolumeId)
 }
 
+// UnRegisterEcShards drops shards dn reported deleted.
 func (t *Topology) UnRegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataNode) {
+	t.unregisterEcShards(ecvi, dn, true)
+}
+
+// unregisterEcShards drops dn's shards of ecvi from the lookup. Once a
+// volume's last shards are reported deleted its entry goes, and with it the
+// conflict that quarantines regular copies of the id. A node that only went
+// away may come back with its shards, so its last shards leave the entry.
+func (t *Topology) unregisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *DataNode, reportedDeleted bool) {
 	glog.Infof("removing ec shard info:%+v", ecvi)
 	t.ecShardMapLock.Lock()
-	defer t.ecShardMapLock.Unlock()
-
 	locations, found := t.ecShardMap[ecvi.VolumeId]
 	if !found {
+		t.ecShardMapLock.Unlock()
 		return
 	}
 	for _, shardId := range ecvi.ShardsInfo.Ids() {
@@ -164,6 +175,37 @@ func (t *Topology) UnRegisterEcShards(ecvi *erasure_coding.EcVolumeInfo, dn *Dat
 		}
 		locations.DeleteShard(shardId, dn)
 	}
+	gone := reportedDeleted && !locations.hasShards()
+	if gone {
+		delete(t.ecShardMap, ecvi.VolumeId)
+	}
+	t.ecShardMapLock.Unlock()
+
+	if gone {
+		// the regular copy a decode left behind is no longer in conflict
+		t.releaseResolvedQuarantine(ecvi.VolumeId)
+	}
+}
+
+func (loc *EcShardLocations) hasShards() bool {
+	for _, nodes := range loc.Locations {
+		if len(nodes) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ecShardsHeld reports whether vid has EC shards, as far as the master knows,
+// and under which collection: some node holds them, or their holders went
+// away without reporting them deleted.
+func (t *Topology) ecShardsHeld(vid needle.VolumeId) (collection string, held bool) {
+	t.ecShardMapLock.RLock()
+	defer t.ecShardMapLock.RUnlock()
+	if locations, found := t.ecShardMap[vid]; found {
+		return locations.Collection, true
+	}
+	return "", false
 }
 
 func (t *Topology) LookupEcShards(vid needle.VolumeId) (locations *EcShardLocations, found bool) {
@@ -269,8 +311,6 @@ func (t *Topology) ListEcServersByCollection(collection string) (dataNodes []pb.
 
 func (t *Topology) DeleteEcCollection(collection string) {
 	t.ecShardMapLock.Lock()
-	defer t.ecShardMapLock.Unlock()
-
 	var vids []needle.VolumeId
 	for vid, ecVolumeLocation := range t.ecShardMap {
 		if ecVolumeLocation.Collection == collection {
@@ -280,5 +320,10 @@ func (t *Topology) DeleteEcCollection(collection string) {
 
 	for _, vid := range vids {
 		delete(t.ecShardMap, vid)
+	}
+	t.ecShardMapLock.Unlock()
+
+	for _, vid := range vids {
+		t.releaseResolvedQuarantine(vid)
 	}
 }

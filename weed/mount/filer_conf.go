@@ -31,7 +31,11 @@ func (wfs *WFS) subscribeFilerConfEvents() (*meta_cache.MetadataFollower, error)
 		fc := filer.NewFilerConf()
 		if len(content) > 0 {
 			if err := fc.LoadFromBytes(content); err != nil {
-				return fmt.Errorf("parse %s: %v", confFullName, err)
+				// An error here ends the metadata subscription, and with it the
+				// mount, through FatalOnError. Keep the rules in hand, as the
+				// filer does, until a version that parses arrives.
+				glog.Errorf("parse %s, keeping the rules read before: %v", confFullName, err)
+				return nil
 			}
 		}
 

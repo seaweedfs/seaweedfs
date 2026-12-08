@@ -5,6 +5,7 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -99,7 +100,9 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 		// nil gRPC error, so a gRPC error is a call with no answer.
 		assign: func(t *testing.T) (error, error) {
 			t.Helper()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			// Past the filer's 30 s assign retry budget, so the filer's
+			// last refusal reaches the caller before its deadline.
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			ar, err := cl.fc.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
 				Count:            1,
@@ -111,8 +114,11 @@ func weedTopology(t *testing.T, kind topologyKind, degradedGrowth bool) contract
 			if err != nil {
 				return nil, err
 			}
-			if ar.GetError() != "" {
-				return assignErr("chunkstore: assign", errors.New(ar.GetError())), nil
+			if e := ar.GetError(); e != "" {
+				if filerAssignTimedOut(e) {
+					return nil, fmt.Errorf("chunkstore: assign: %s: %w", e, context.DeadlineExceeded)
+				}
+				return assignErr("chunkstore: assign", errors.New(e)), nil
 			}
 			if ar.GetFileId() == "" {
 				return nil, errors.New("assign answered neither a fid nor an error")

@@ -130,12 +130,13 @@ func (t *Topology) UnRegisterDataNode(dn *DataNode) {
 	// unregister ec shards when volume server disconnected. The node's own
 	// records clear first so the still-held check cannot skip the drop, and
 	// each unregister gets a copy — DeleteEcShard drains the shared
-	// ShardsInfo.
+	// ShardsInfo. The shards may come back with the node, so regular copies
+	// of their ids stay quarantined.
 	for _, s := range dn.GetEcShards() {
 		held := *s
 		held.ShardsInfo = s.ShardsInfo.Copy()
 		dn.DeleteEcShard(s)
-		t.UnRegisterEcShards(&held, dn)
+		t.unregisterEcShards(&held, dn, false)
 	}
 
 	negativeUsages := dn.GetDiskUsages().negative()
