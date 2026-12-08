@@ -3,7 +3,10 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math/bits"
 	"sort"
 	"strings"
 
@@ -142,14 +145,139 @@ func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerCl
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
 	// the same portable bitmap, between the length and magic and the CRC
-	positions := roaring64.New()
-	if _, err := positions.ReadFrom(bytes.NewReader(blob[8 : len(blob)-4])); err != nil {
+	bitmap := blob[8 : len(blob)-4]
+	if err := validatePortableBitmap(bitmap); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
-	if err := positions.Validate(); err != nil {
+	positions := roaring64.New()
+	if _, err := positions.ReadFrom(bytes.NewReader(bitmap)); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
 	return positions, nil
+}
+
+// validatePortableBitmap does the checks of roaring64's Validate in one pass
+// over the serialized bitmap; Validate compares every pair of runs in a
+// container.
+func validatePortableBitmap(data []byte) error {
+	errTruncated := errors.New("truncated bitmap")
+	take := func(n int) ([]byte, error) {
+		if n < 0 || n > len(data) {
+			return nil, errTruncated
+		}
+		b := data[:n]
+		data = data[n:]
+		return b, nil
+	}
+	head, err := take(8)
+	if err != nil {
+		return err
+	}
+	var lastBucket uint32
+	for i := uint64(0); i < binary.LittleEndian.Uint64(head); i++ {
+		keyBytes, err := take(4)
+		if err != nil {
+			return err
+		}
+		key := binary.LittleEndian.Uint32(keyBytes)
+		if i > 0 && key <= lastBucket {
+			return fmt.Errorf("bucket %d after %d", key, lastBucket)
+		}
+		lastBucket = key
+		cookieBytes, err := take(4)
+		if err != nil {
+			return err
+		}
+		var size int
+		var runFlags []byte
+		switch cookie := binary.LittleEndian.Uint32(cookieBytes); {
+		case cookie&0xFFFF == 12347:
+			size = int(cookie>>16) + 1
+			if runFlags, err = take((size + 7) / 8); err != nil {
+				return err
+			}
+		case cookie == 12346:
+			sizeBytes, err := take(4)
+			if err != nil {
+				return err
+			}
+			n := binary.LittleEndian.Uint32(sizeBytes)
+			if n > 1<<16 {
+				return fmt.Errorf("%d containers in a bucket", n)
+			}
+			size = int(n)
+		default:
+			return errors.New("unknown bitmap cookie")
+		}
+		if size == 0 {
+			return fmt.Errorf("empty bucket %d", lastBucket)
+		}
+		header, err := take(4 * size)
+		if err != nil {
+			return err
+		}
+		if runFlags == nil || size >= 4 {
+			if _, err := take(4 * size); err != nil {
+				return err
+			}
+		}
+		for c := 0; c < size; c++ {
+			if c > 0 && binary.LittleEndian.Uint16(header[4*c:]) <= binary.LittleEndian.Uint16(header[4*c-4:]) {
+				return errors.New("containers out of order")
+			}
+			card := int(binary.LittleEndian.Uint16(header[4*c+2:])) + 1
+			switch {
+			case runFlags != nil && runFlags[c/8]&(1<<(c%8)) != 0:
+				countBytes, err := take(2)
+				if err != nil {
+					return err
+				}
+				count := int(binary.LittleEndian.Uint16(countBytes))
+				if count == 0 {
+					return errors.New("empty run container")
+				}
+				runs, err := take(4 * count)
+				if err != nil {
+					return err
+				}
+				next := 0
+				for r := 0; r < len(runs); r += 4 {
+					start := int(binary.LittleEndian.Uint16(runs[r:]))
+					end := start + int(binary.LittleEndian.Uint16(runs[r+2:]))
+					if start < next || end > 0xFFFF {
+						return errors.New("runs out of order, overlapping or touching")
+					}
+					next = end + 2
+				}
+			case card > 4096:
+				words, err := take(8192)
+				if err != nil {
+					return err
+				}
+				ones := 0
+				for w := 0; w < len(words); w += 8 {
+					ones += bits.OnesCount64(binary.LittleEndian.Uint64(words[w:]))
+				}
+				if ones != card {
+					return fmt.Errorf("bitmap container holds %d values, header says %d", ones, card)
+				}
+			default:
+				values, err := take(2 * card)
+				if err != nil {
+					return err
+				}
+				for v := 2; v < len(values); v += 2 {
+					if binary.LittleEndian.Uint16(values[v:]) <= binary.LittleEndian.Uint16(values[v-2:]) {
+						return errors.New("array container out of order")
+					}
+				}
+			}
+		}
+	}
+	if len(data) != 0 {
+		return fmt.Errorf("%d bytes after the bitmap", len(data))
+	}
+	return nil
 }
 
 // deletedShare is the share (0..1) of a data file's rows its vector deletes,

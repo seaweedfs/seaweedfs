@@ -554,6 +554,24 @@ func TestReadDeletionVectorBlobPastTheEnd(t *testing.T) {
 	}
 }
 
+func readRawDeletionVector(t *testing.T, bitmap []byte, count int64) (*roaring64.Bitmap, error) {
+	t.Helper()
+	body := binary.LittleEndian.AppendUint32(nil, dv.DVMagicNumber)
+	body = append(body, bitmap...)
+	blob := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	blob = append(blob, body...)
+	blob = binary.BigEndian.AppendUint32(blob, crc32.ChecksumIEEE(body))
+
+	dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+		"data/dv.puffin", iceberg.PuffinFile, map[int]any{}, nil, nil, count, int64(len(blob)))
+	if err != nil {
+		t.Fatalf("build dv file: %v", err)
+	}
+	dfb.ReferencedDataFile("data/f1.parquet").ContentOffset(0).ContentSizeInBytes(int64(len(blob)))
+	cache := map[string][]byte{"data/dv.puffin": blob}
+	return readDeletionVector(context.Background(), nil, "test-bucket", "ns/tbl", dfb.Build(), cache)
+}
+
 func TestReadDeletionVectorRejectsEmptyBucket(t *testing.T) {
 	var buckets bytes.Buffer
 	binary.Write(&buckets, binary.LittleEndian, uint64(2))
@@ -563,21 +581,54 @@ func TestReadDeletionVectorRejectsEmptyBucket(t *testing.T) {
 			t.Fatalf("write bucket: %v", err)
 		}
 	}
-	body := binary.LittleEndian.AppendUint32(nil, dv.DVMagicNumber)
-	body = append(body, buckets.Bytes()...)
-	blob := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
-	blob = append(blob, body...)
-	blob = binary.BigEndian.AppendUint32(blob, crc32.ChecksumIEEE(body))
-
-	dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
-		"data/dv.puffin", iceberg.PuffinFile, map[int]any{}, nil, nil, 3, int64(len(blob)))
-	if err != nil {
-		t.Fatalf("build dv file: %v", err)
-	}
-	dfb.ReferencedDataFile("data/f1.parquet").ContentOffset(0).ContentSizeInBytes(int64(len(blob)))
-	cache := map[string][]byte{"data/dv.puffin": blob}
-	if _, err := readDeletionVector(context.Background(), nil, "test-bucket", "ns/tbl", dfb.Build(), cache); err == nil {
+	if _, err := readRawDeletionVector(t, buckets.Bytes(), 3); err == nil {
 		t.Fatal("vector with an empty bucket was accepted")
+	}
+}
+
+func TestReadDeletionVectorRejectsOverlappingRuns(t *testing.T) {
+	bitmap := binary.LittleEndian.AppendUint64(nil, 1)
+	bitmap = binary.LittleEndian.AppendUint32(bitmap, 0)
+	bitmap = binary.LittleEndian.AppendUint32(bitmap, 12347)
+	bitmap = append(bitmap, 1)
+	for _, v := range []uint16{0, 9, 2, 0, 4, 2, 4} {
+		bitmap = binary.LittleEndian.AppendUint16(bitmap, v)
+	}
+	if _, err := readRawDeletionVector(t, bitmap, 10); err == nil {
+		t.Fatal("vector with overlapping runs was accepted")
+	}
+}
+
+func TestReadDeletionVectorAcceptsFragmentedVector(t *testing.T) {
+	want := roaring64.New()
+	for _, bucket := range []uint64{0, 3} {
+		for container := uint64(0); container < 4; container++ {
+			base := bucket<<32 | container<<16
+			for k := uint64(0); k < 2047; k++ {
+				want.AddRange(base+4*k, base+4*k+3)
+			}
+		}
+		base := bucket<<32 | 5<<16
+		for k := uint64(0); k < 1<<16; k += 2 {
+			want.Add(base + k)
+		}
+		want.AddMany([]uint64{bucket<<32 | 7<<16 | 1, bucket<<32 | 7<<16 | 9})
+	}
+	want.AddRange(9<<32, 9<<32+100)
+	want.RunOptimize()
+	if err := want.Validate(); err != nil {
+		t.Fatalf("test vector is not valid: %v", err)
+	}
+	var bitmap bytes.Buffer
+	if _, err := want.WriteTo(&bitmap); err != nil {
+		t.Fatalf("write vector: %v", err)
+	}
+	got, err := readRawDeletionVector(t, bitmap.Bytes(), int64(want.GetCardinality()))
+	if err != nil {
+		t.Fatalf("valid fragmented vector rejected: %v", err)
+	}
+	if !got.Equals(want) {
+		t.Fatal("decoded vector differs")
 	}
 }
 
