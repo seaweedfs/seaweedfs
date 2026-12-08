@@ -2183,6 +2183,10 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if len(req.QueryTexts) > 0 {
+		writeError(w, http.StatusBadRequest, "ValidationException", "full-text search is not available yet")
+		return
+	}
 	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())

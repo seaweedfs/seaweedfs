@@ -320,6 +320,7 @@ type QueryVectorsRequest struct {
 	IndexArn         string                 `json:"indexArn"`
 	IndexName        string                 `json:"indexName"`
 	QueryVector      *QueryVector           `json:"queryVector"`
+	QueryTexts       []json.RawMessage      `json:"queryTexts"`
 	ReturnDistance   bool                   `json:"returnDistance"`
 	ReturnMetadata   bool                   `json:"returnMetadata"`
 	TopK             int32                  `json:"topK"`

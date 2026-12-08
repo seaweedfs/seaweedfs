@@ -239,3 +239,14 @@ func (a *deniedAction) EvaluateIAMPolicy(_ *http.Request, action, _ string, _ *s
 	return action != a.action, action == a.action
 }
 
+func TestQueryVectorsRejectsQueryTextsForNow(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	w := postJSON(t, s.handleQueryVectors, map[string]interface{}{
+		"vectorBucketName": "vec-bucket", "indexName": "idx", "topK": 1,
+		"queryTexts": []map[string]string{{"metadataKey": "title", "text": "reset"}},
+	})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "full-text search is not available yet") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
