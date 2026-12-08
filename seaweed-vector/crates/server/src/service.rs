@@ -38,6 +38,19 @@ fn invalid(err: impl Into<anyhow::Error>) -> Status {
     Status::invalid_argument(format!("{:#}", err.into()))
 }
 
+/// A paged request whose version cleanup removed once its page lease
+/// expired gets the expired-lease error; any other pin failure is internal.
+pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: bool) -> Status {
+    let removed = match dataset.checkout_version(dataset.version().version).await {
+        Ok(_) => false,
+        Err(err) => open_status(err.into()).code() == tonic::Code::NotFound,
+    };
+    if paged && removed {
+        return Status::failed_precondition(format!("the page lease has expired: {err:#}"));
+    }
+    internal(err)
+}
+
 fn open_status(err: anyhow::Error) -> Status {
     let missing = err.chain().any(|cause| {
         cause.downcast_ref::<lance::Error>().is_some_and(|e| {
@@ -1209,8 +1222,6 @@ impl VectorServer {
             .table
             .ok_or_else(|| Status::invalid_argument("missing table"))?;
         let dataset = self.open_to_read(&table).await?;
-        // Lease the resolved version so maintenance cannot reclaim its files
-        // while this query runs against it.
         // A live page lease keeps cleanup off its version, so check it before
         // pinning that version.
         if !req.page_lease.is_empty() {
@@ -1222,7 +1233,12 @@ impl VectorServer {
                     PageLeaseError::Unavailable(_) => Status::unavailable(err.to_string()),
                 })?;
         }
-        let _lease = self.leases.try_pin(&dataset).await.map_err(internal)?;
+        // Lease the resolved version so maintenance cannot reclaim its files
+        // while this query runs against it.
+        let _lease = match self.leases.try_pin(&dataset).await {
+            Ok(lease) => lease,
+            Err(err) => return Err(pin_status(&dataset, err, !req.page_lease.is_empty()).await),
+        };
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()

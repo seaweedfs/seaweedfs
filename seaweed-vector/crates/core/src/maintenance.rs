@@ -189,7 +189,7 @@ pub async fn check_page_lease(
     if recorded != digest {
         return Err(PageLeaseError::Invalid);
     }
-    if expiry < unix_seconds() {
+    if page_lease::expired(expiry, unix_seconds()) {
         return Err(PageLeaseError::Expired);
     }
     match dataset.tags().get_version(tag).await {
@@ -363,7 +363,7 @@ async fn reap_expired(dataset: &Dataset, now: u128) {
                 now.saturating_sub(stamp) > if own { LEASE_TTL } else { FOREIGN_TTL }.as_nanos()
             })
             || page_lease::parts(name).is_some_and(|(expiry, _)| {
-                u128::from(expiry) * Duration::from_secs(1).as_nanos() < now
+                page_lease::expired(expiry, (now / Duration::from_secs(1).as_nanos()) as u64)
             });
         if expired && !held {
             let _ = dataset.tags().delete(name).await;

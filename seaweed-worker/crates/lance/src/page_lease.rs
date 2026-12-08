@@ -17,6 +17,12 @@ pub fn parts(tag: &str) -> Option<(u64, &str)> {
     Some((expiry, digest))
 }
 
+/// Whether a lease expiring at `expiry` has expired at `now`, both in Unix
+/// seconds.
+pub fn expired(expiry: u64, now: u64) -> bool {
+    expiry <= now
+}
+
 pub fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -31,7 +37,7 @@ pub async fn reap_expired(dataset: &Dataset, now: u64) {
         return;
     };
     for name in tags.keys() {
-        if parts(name).is_some_and(|(expiry, _)| expiry < now) {
+        if parts(name).is_some_and(|(expiry, _)| expired(expiry, now)) {
             let _ = dataset.tags().delete(name).await;
         }
     }
