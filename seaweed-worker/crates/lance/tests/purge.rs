@@ -392,3 +392,42 @@ async fn purge_refuses_a_sharded_vector_index() {
     assert_eq!(dataset.version().version, version, "the table was changed");
     assert_eq!(purge::pending(dataset.config()), Some(token));
 }
+
+/// A page lease pins its version only until it expires: a purge refuses it
+/// while live and deletes it once expired, even when no query comes by.
+#[tokio::test]
+async fn purge_deletes_expired_page_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("index.lance");
+    let (schema, batch) = batch();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let pinned = dataset.version().version;
+    let now = weed_lance_worker::page_lease::unix_seconds();
+    let live = format!("weed-vector-page-{}-ab-live", now + 300);
+    let expired = format!("weed-vector-page-{}-ab-gone", now - 1);
+    for tag in [&live, &expired] {
+        dataset
+            .tags()
+            .create(tag, lance::dataset::refs::Ref::Version(None, Some(pinned)))
+            .await
+            .unwrap();
+    }
+    dataset
+        .delete(&format!("key = '{KEY_MARKER}'"))
+        .await
+        .unwrap();
+    let token = purge::request_purge(&mut dataset).await.unwrap();
+    assert!(purge::purge(&mut dataset, &token).await.is_err());
+    let tags = dataset.tags().list().await.unwrap();
+    assert!(tags.contains_key(&live) && !tags.contains_key(&expired));
+
+    dataset.tags().delete(&live).await.unwrap();
+    dataset.checkout_latest().await.unwrap();
+    assert!(purge::purge(&mut dataset, &token).await.unwrap().served);
+}
