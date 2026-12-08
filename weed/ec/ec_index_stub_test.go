@@ -50,6 +50,15 @@ func TestExcludeEcIndexStubs(t *testing.T) {
 	if got := excludeEcIndexStubs(topo, shards, needle.VolumeId(7), nil); got != nil {
 		t.Errorf("non-empty indexes are never stubs, got %v", got)
 	}
+
+	topo, shards = ecIndexTopo(5, 5)
+	topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].DiskInfos["ssd"] = &master_pb.DiskInfo{EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{
+		{Id: 7, EcIndexBits: 1 << 5, DiskId: 1},
+	}}
+	got = excludeEcIndexStubs(topo, shards, needle.VolumeId(7), nil)
+	if _, ok := got[a]; ok || len(got) != 1 {
+		t.Errorf("a good index on one disk must not hide a stub on a sibling disk, got %v", got)
+	}
 }
 
 func setEcIndexEntryCount(node *EcNode, vid uint32, count uint64) *EcNode {
