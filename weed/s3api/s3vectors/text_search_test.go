@@ -43,7 +43,24 @@ func (f *textFake) UpdateTextSearchFields(ctx context.Context, req *vector_pb.Up
 	if f.updateErr != nil {
 		return nil, f.updateErr
 	}
-	return &vector_pb.TextSearchFieldsResponse{}, nil
+	// The engine refuses a change while a field builds, and an add of a key
+	// it holds.
+	for _, field := range f.fields {
+		if field.Status != "ACTIVE" {
+			return nil, status.Error(codes.Aborted, field.Key+" is still building")
+		}
+	}
+	for _, add := range req.Add {
+		for _, field := range f.fields {
+			if field.Key == add.Key {
+				return nil, status.Error(codes.InvalidArgument, add.Key+" is already a text-search field")
+			}
+		}
+	}
+	for _, add := range req.Add {
+		f.fields = append(f.fields, &vector_pb.TextSearchField{Key: add.Key, Language: add.Language, Status: "BUILDING"})
+	}
+	return &vector_pb.TextSearchFieldsResponse{Fields: f.fields}, nil
 }
 
 func textServer(t *testing.T, engine *textFake, auth S3Authenticator) *Server {
@@ -316,9 +333,13 @@ func TestAnAddWhoseRecordCannotBeReadAgainFails(t *testing.T) {
 	if w.Code == http.StatusOK {
 		t.Fatal("an add whose record could not be read again reported success")
 	}
-	engine.updateErr = status.Error(codes.Aborted, "title is building")
-	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusConflict {
+	// The engine took the add: the retry finds it applied.
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusOK {
 		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	other := updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title", Language: "en"}}, nil)
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, other); w.Code != http.StatusConflict {
+		t.Fatalf("an add of the field in another language: %d %s", w.Code, w.Body.String())
 	}
 	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
 	if !hasTextSearch(record) {
