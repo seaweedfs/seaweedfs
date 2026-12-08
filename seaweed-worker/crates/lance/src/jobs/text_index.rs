@@ -57,11 +57,12 @@ impl Default for Thresholds {
 /// The work a table asks for of its text-search fields, with a note on each:
 /// requested and `building` fields to add, `off` ones to remove, and `ready`
 /// ones whose uncovered rows reach a [`Thresholds`] bound. `waited` reports
-/// how long a column has had uncovered rows, told whether it has any now.
+/// how long a column has had uncovered rows, told its segment count while it
+/// has any: a new segment restarts the wait.
 pub async fn pending(
     dataset: &lance::Dataset,
     thresholds: &Thresholds,
-    waited: &(dyn Fn(&str, bool) -> Duration + Sync),
+    waited: &(dyn Fn(&str, Option<usize>) -> Duration + Sync),
 ) -> Result<Vec<(String, Action, String)>> {
     let mut out: Vec<(String, Action, String)> = metadata_index::requests_in(&TEXT_FIELDS, dataset)
         .into_iter()
@@ -75,7 +76,7 @@ pub async fn pending(
                 let segments = metadata_index::segments(dataset, &key.column).await?;
                 let uncovered = metadata_index::unindexed(dataset, &segments);
                 let rows: u64 = uncovered.iter().map(|(_, rows)| rows).sum();
-                let waited = waited(&key.column, rows > 0);
+                let waited = waited(&key.column, (rows > 0).then_some(segments.len()));
                 if rows == 0 {
                     continue;
                 }
@@ -150,8 +151,9 @@ pub async fn run(
 pub struct TextIndexHandler {
     cluster: Arc<AdminCluster>,
     metrics: Option<crate::metrics::LanceMetrics>,
-    /// When each table column was first seen with uncovered rows.
-    waiting: Mutex<HashMap<String, Instant>>,
+    /// When each table column was first seen with uncovered rows, and its
+    /// segment count then.
+    waiting: Mutex<HashMap<String, (usize, Instant)>>,
 }
 
 impl TextIndexHandler {
@@ -168,16 +170,22 @@ impl TextIndexHandler {
         self
     }
 
-    fn waited(&self, table: &str, column: &str, uncovered: bool) -> Duration {
+    fn waited(&self, table: &str, column: &str, segments: Option<usize>) -> Duration {
         let Ok(mut waiting) = self.waiting.lock() else {
             return Duration::ZERO;
         };
         let key = format!("{table}/{column}");
-        if !uncovered {
+        let Some(segments) = segments else {
             waiting.remove(&key);
             return Duration::ZERO;
+        };
+        let since = waiting
+            .entry(key)
+            .or_insert_with(|| (segments, Instant::now()));
+        if since.0 != segments {
+            *since = (segments, Instant::now());
         }
-        waiting.entry(key).or_insert_with(Instant::now).elapsed()
+        since.1.elapsed()
     }
 }
 
@@ -330,7 +338,8 @@ impl JobHandler for TextIndexHandler {
             if let Some(counters) = &self.metrics {
                 counters.worker.object_seen(JOB_TYPE);
             }
-            let waited = |column: &str, uncovered: bool| self.waited(encoded, column, uncovered);
+            let waited =
+                |column: &str, segments: Option<usize>| self.waited(encoded, column, segments);
             let work = match pending(&table.dataset, &thresholds, &waited).await {
                 Ok(work) => work,
                 Err(err) => {
@@ -443,7 +452,7 @@ mod tests {
     use lance::dataset::optimize::{CompactionOptions, compact_files};
     use lance_index::scalar::FullTextSearchQuery;
 
-    fn none_waited(_: &str, _: bool) -> Duration {
+    fn none_waited(_: &str, _: Option<usize>) -> Duration {
         Duration::ZERO
     }
 
@@ -550,8 +559,8 @@ mod tests {
                 ..NEVER
             },
         ] {
-            let waited = |_: &str, uncovered: bool| {
-                assert!(uncovered);
+            let waited = |_: &str, segments: Option<usize>| {
+                assert_eq!(segments, Some(1));
                 Duration::from_secs(5)
             };
             let work = pending(&dataset, &due, &waited).await.unwrap();
@@ -574,8 +583,8 @@ mod tests {
         assert_eq!(after[0].uuid, before[0].uuid);
         assert_eq!(index_files(&dir, before[0].uuid), files);
         assert_eq!(search(&dataset, &column, "rare").await, rare(0..1020));
-        let waited = |_: &str, uncovered: bool| {
-            assert!(!uncovered);
+        let waited = |_: &str, segments: Option<usize>| {
+            assert_eq!(segments, None);
             Duration::ZERO
         };
         assert!(
@@ -602,6 +611,23 @@ mod tests {
         files.sort();
         assert!(!files.is_empty());
         files
+    }
+
+    #[test]
+    fn a_new_segment_restarts_the_wait() {
+        let handler = TextIndexHandler::new(Arc::new(AdminCluster::default()));
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(700))
+            .unwrap();
+        handler
+            .waiting
+            .lock()
+            .unwrap()
+            .insert("t/c".to_string(), (1, long_ago));
+        assert!(handler.waited("t", "c", Some(1)) >= Duration::from_secs(700));
+        assert!(handler.waited("t", "c", Some(2)) < Duration::from_secs(700));
+        assert_eq!(handler.waited("t", "c", None), Duration::ZERO);
+        assert!(handler.waiting.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
