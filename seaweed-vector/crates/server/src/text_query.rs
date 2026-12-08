@@ -354,14 +354,9 @@ impl VectorServer {
             let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
-                // A paged query fetches past the window, so a tie running
-                // across its cut is cut by key; an unpaged one fetches the
-                // window, as the vector query does.
-                k: if paged {
-                    window.saturating_add(window.min(TIE_MARGIN))
-                } else {
-                    window
-                },
+                // Candidates past the window, so a tie running across its cut is cut
+                // by key; only a fetch short of the window falls back to exact scoring.
+                k: window.saturating_add(window.min(TIE_MARGIN)),
                 filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                 postfilter: false,
                 distance: index::distance_metric(&dataset, VECTOR_COLUMN),
@@ -373,7 +368,7 @@ impl VectorServer {
             // The vector fetch widens until the ties at the window's cut end,
             // so the cut falls by key, paged or not.
             let mut hits = loop {
-                let mut hits = query::ann(&dataset, &resolved, &ann)
+                let mut hits = query::ann_needing(&dataset, &resolved, &ann, None, window)
                     .await
                     .map_err(internal)?;
                 hits.sort_by(|a, b| {
