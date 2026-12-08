@@ -342,6 +342,15 @@ func (s *LayoutStore) ReadListPage(ctx context.Context, ref layout.ListRef) ([]b
 	}
 	raw, err := s.b.Get(ctx, e.Chunks[0].FileId)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		// A stale metadata write can retain an entry whose sole needle
+		// the filer has already queued for deletion. Blobs.Get reports
+		// ErrBlobNotFound only on a definitive needle-level answer.
+		if errors.Is(err, ErrBlobNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if uint64(len(raw)) != e.Chunks[0].Size {

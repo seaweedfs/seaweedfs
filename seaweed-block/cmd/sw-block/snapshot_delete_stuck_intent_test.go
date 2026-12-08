@@ -237,6 +237,14 @@ func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
 			repairPageWithMissingNeedle(f)
 			f.blobErr = status.Error(codes.Unavailable, "volume server unavailable")
 		}, 0, "remote_unavailable"},
+		{"volume lookup not found", func(f *repairFaultFiler) {
+			repairPageWithMissingNeedle(f)
+			f.blobErr = status.Error(codes.NotFound, "volume lookup has no locations")
+		}, 0, "not_found"},
+		{"needle read canceled", func(f *repairFaultFiler) {
+			repairPageWithMissingNeedle(f)
+			f.blobErr = context.Canceled
+		}, 0, "canceled"},
 		{"lost reply", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.Internal, "reply lost") }, 1, "outcome_unknown"},
 		{"write denied", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.PermissionDenied, "write denied") }, 1, "not_authorized"},
 	} {
