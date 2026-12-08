@@ -105,8 +105,6 @@ type PutVectorBucketDefaultIndexModeRequest struct {
 	VectorBucketArn  string `json:"vectorBucketArn"`
 }
 
-type PutVectorBucketDefaultIndexModeResponse struct{}
-
 type ListVectorBucketsRequest struct {
 	MaxResults *int   `json:"maxResults"`
 	NextToken  string `json:"nextToken"`
@@ -199,8 +197,6 @@ type UpdateIndexModeRequest struct {
 	VectorBucketName string `json:"vectorBucketName"`
 	VectorBucketArn  string `json:"vectorBucketArn"`
 }
-
-type UpdateIndexModeResponse struct{}
 
 type ListIndexesRequest struct {
 	MaxResults       *int   `json:"maxResults"`

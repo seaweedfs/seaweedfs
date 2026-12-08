@@ -40,7 +40,7 @@ func (s *Server) handleUpdateIndexMode(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, &UpdateIndexModeResponse{})
+	writeJSON(w, http.StatusOK, nil)
 }
 
 func (s *Server) handlePutVectorBucketDefaultIndexMode(w http.ResponseWriter, r *http.Request) {
@@ -62,5 +62,5 @@ func (s *Server) handlePutVectorBucketDefaultIndexMode(w http.ResponseWriter, r 
 		catalogErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, &PutVectorBucketDefaultIndexModeResponse{})
+	writeJSON(w, http.StatusOK, nil)
 }

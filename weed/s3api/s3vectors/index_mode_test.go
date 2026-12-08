@@ -44,11 +44,10 @@ func TestUpdateIndexModeAcceptsOnlyEnhanced(t *testing.T) {
 
 	code, body := c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{VectorBucketName: "vec-bucket", IndexName: "idx", IndexMode: "ENHANCED"})
 	mustStatus(t, "ENHANCED by name", code, body, http.StatusOK)
-	if body != "{}" && body != "{}\n" {
-		t.Fatalf("UpdateIndexMode body = %q, want {}", body)
-	}
+	mustEmpty(t, "UpdateIndexMode", body)
 	code, body = c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{IndexArn: s.indexArn("vec-bucket", "idx"), IndexMode: "ENHANCED"})
 	mustStatus(t, "ENHANCED by ARN", code, body, http.StatusOK)
+	mustEmpty(t, "UpdateIndexMode", body)
 
 	for _, mode := range []string{"CLASSIC", "", "enhanced"} {
 		code, body = c.op("", "UpdateIndexMode", &UpdateIndexModeRequest{VectorBucketName: "vec-bucket", IndexName: "idx", IndexMode: mode})
@@ -66,8 +65,10 @@ func TestPutVectorBucketDefaultIndexModeAcceptsOnlyEnhanced(t *testing.T) {
 
 	code, body := c.op("", "PutVectorBucketDefaultIndexMode", &PutVectorBucketDefaultIndexModeRequest{VectorBucketName: "vec-bucket", DefaultIndexMode: "ENHANCED"})
 	mustStatus(t, "ENHANCED by name", code, body, http.StatusOK)
+	mustEmpty(t, "PutVectorBucketDefaultIndexMode", body)
 	code, body = c.op("", "PutVectorBucketDefaultIndexMode", &PutVectorBucketDefaultIndexModeRequest{VectorBucketArn: s.vectorBucketArn("vec-bucket"), DefaultIndexMode: "ENHANCED"})
 	mustStatus(t, "ENHANCED by ARN", code, body, http.StatusOK)
+	mustEmpty(t, "PutVectorBucketDefaultIndexMode", body)
 
 	for _, mode := range []string{"CLASSIC", ""} {
 		code, body = c.op("", "PutVectorBucketDefaultIndexMode", &PutVectorBucketDefaultIndexModeRequest{VectorBucketName: "vec-bucket", DefaultIndexMode: mode})
@@ -77,4 +78,12 @@ func TestPutVectorBucketDefaultIndexModeAcceptsOnlyEnhanced(t *testing.T) {
 	mustStatus(t, "missing bucket", code, body, http.StatusNotFound)
 	code, body = c.op("stranger", "PutVectorBucketDefaultIndexMode", &PutVectorBucketDefaultIndexModeRequest{VectorBucketName: "vec-bucket", DefaultIndexMode: "ENHANCED"})
 	mustStatus(t, "stranger", code, body, http.StatusForbidden)
+}
+
+// mustEmpty checks a success response AWS specifies with no body.
+func mustEmpty(t *testing.T, what, body string) {
+	t.Helper()
+	if body != "" {
+		t.Fatalf("%s body = %q, want none", what, body)
+	}
 }
