@@ -625,7 +625,7 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		if resized {
 			// as truncate(2) and the mount's setattr do, so caches keyed on the
 			// mtime drop the old content; times the client sends win
-			entry.Attributes.Md5 = nil
+			entry.ClearContentDigest()
 			now := time.Now()
 			entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
 			if !flags.Acmodtime {
@@ -708,7 +708,7 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 		if size := uint64(attrs.Size); size != entry.Attributes.FileSize {
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
-			entry.Attributes.Md5 = nil
+			entry.ClearContentDigest()
 			if size == 0 {
 				entry.MarkRemoteCut()
 			}

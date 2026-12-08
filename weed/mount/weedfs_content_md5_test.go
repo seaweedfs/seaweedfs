@@ -12,38 +12,73 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 var storedContentMd5 = []byte("0123456789abcdef")
 
+// stampContentDigests gives the entry the digests an S3 PUT leaves: the
+// whole-content MD5, the S3 ETag (which S3 reports ahead of the MD5) and a
+// checksum.
+func stampContentDigests(entry *filer_pb.Entry) {
+	entry.Attributes.Md5 = storedContentMd5
+	if entry.Extended == nil {
+		entry.Extended = map[string][]byte{}
+	}
+	entry.Extended[s3_constants.ExtETagKey] = []byte("30313233343536373839616263646566")
+	entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte("CRC32")
+	entry.Extended[s3_constants.ExtChecksumValue] = []byte("AAAAAA==")
+	entry.Extended[s3_constants.ExtChecksumType] = []byte("FULL_OBJECT")
+	entry.Extended["Seaweed-X-Amz-Owner"] = []byte("admin")
+}
+
+func requireContentDigestsCleared(t *testing.T, entry *filer_pb.Entry) {
+	t.Helper()
+	require.Nil(t, entry.Attributes.Md5)
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		require.NotContains(t, entry.Extended, key)
+	}
+	// metadata that does not describe the bytes stays
+	require.Equal(t, []byte("admin"), entry.Extended["Seaweed-X-Amz-Owner"])
+}
+
+func requireContentDigestsKept(t *testing.T, entry *filer_pb.Entry) {
+	t.Helper()
+	require.Equal(t, storedContentMd5, entry.Attributes.Md5)
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		require.Contains(t, entry.Extended, key)
+	}
+}
+
 func openHandleWithMd5(t *testing.T, fileSize uint64) (*WFS, *FileHandle) {
 	t.Helper()
 	wfs, fh := newOpenFileHandle(t, fileSize)
 	t.Cleanup(fh.dirtyPages.Destroy)
-	fh.GetEntry().GetEntry().Attributes.Md5 = storedContentMd5
+	stampContentDigests(fh.GetEntry().GetEntry())
 	return wfs, fh
 }
 
 // The filer reports Attributes.Md5 as the content's MD5 (S3 and WebDAV
-// ETags, oc:checksums): a change of the bytes through the mount drops it.
+// ETags, oc:checksums) and S3 reports its stored ETag ahead of it: a change of
+// the bytes through the mount drops both, and the stored S3 checksum.
 func TestContentChangeClearsMd5(t *testing.T) {
 	t.Run("write", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
 		in := &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 2, Size: 3}
 		_, status := wfs.Write(nil, in, []byte("abc"))
 		require.Equal(t, fuse.OK, status)
-		require.Nil(t, fh.GetEntry().GetEntry().Attributes.Md5)
+		requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
 	})
 	t.Run("fallocate past the end", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
 		require.Equal(t, fuse.OK, wfs.Fallocate(nil, &fuse.FallocateIn{Fh: uint64(fh.fh), Offset: 4096, Length: 4096}))
-		require.Nil(t, fh.GetEntry().GetEntry().Attributes.Md5)
+		requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
 	})
 	t.Run("fallocate inside the file", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
 		require.Equal(t, fuse.OK, wfs.Fallocate(nil, &fuse.FallocateIn{Fh: uint64(fh.fh), Offset: 0, Length: 1}))
-		require.Equal(t, storedContentMd5, fh.GetEntry().GetEntry().Attributes.Md5)
+		requireContentDigestsKept(t, fh.GetEntry().GetEntry())
 	})
 	t.Run("copy_file_range into the file", func(t *testing.T) {
 		wfs, dst := openHandleWithMd5(t, 10)
@@ -57,7 +92,7 @@ func TestContentChangeClearsMd5(t *testing.T) {
 			FhIn: uint64(src.fh), FhOut: uint64(dst.fh), OffIn: 1, OffOut: 0, Len: 4,
 		})
 		require.Equal(t, fuse.OK, status)
-		require.Nil(t, dst.GetEntry().GetEntry().Attributes.Md5)
+		requireContentDigestsCleared(t, dst.GetEntry().GetEntry())
 	})
 }
 
@@ -76,7 +111,7 @@ func TestTruncateClearsMd5(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
 			current := attributeAppendEntry(3)
-			current.Attributes.Md5 = storedContentMd5
+			stampContentDigests(current)
 			fake := &attributeCASFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
 			startFakeFiler(t, wfs, fake)
 			path := util.FullPath("/dir/file")
@@ -103,9 +138,9 @@ func TestTruncateClearsMd5(t *testing.T) {
 			defer fake.mu.Unlock()
 			require.Equal(t, tc.size, fake.entry.Attributes.FileSize)
 			if tc.keepMd5 {
-				require.Equal(t, storedContentMd5, fake.entry.Attributes.Md5)
+				requireContentDigestsKept(t, fake.entry)
 			} else {
-				require.Nil(t, fake.entry.Attributes.Md5)
+				requireContentDigestsCleared(t, fake.entry)
 			}
 		})
 	}

@@ -1397,7 +1397,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
 	if len(req.Chunks) > 0 {
-		entry.Md5 = nil
+		entry.ClearContentDigest()
 	}
 	so, err := fs.applyStorageDefaultsToEntry(ctx, entry)
 	if err != nil {

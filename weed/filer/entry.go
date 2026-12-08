@@ -53,6 +53,16 @@ type Entry struct {
 	CommitTsNs int64
 }
 
+// ClearContentDigest drops the stored digests of the entry's content (the
+// whole-content MD5 and the S3 ETag and checksum); see the filer_pb.Entry
+// method of the same name.
+func (entry *Entry) ClearContentDigest() {
+	entry.Md5 = nil
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		delete(entry.Extended, key)
+	}
+}
+
 func (entry *Entry) Size() uint64 {
 	return maxUint64(maxUint64(TotalSize(entry.GetChunks()), entry.FileSize), uint64(len(entry.Content)))
 }
