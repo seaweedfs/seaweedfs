@@ -328,10 +328,12 @@ impl VectorServer {
             let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
+                // One candidate past the window shows whether a tie runs
+                // through its cut.
                 k: if paged {
                     window.saturating_add(window.min(TIE_MARGIN))
                 } else {
-                    window
+                    window.saturating_add(1)
                 },
                 filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                 postfilter: false,
@@ -341,8 +343,8 @@ impl VectorServer {
                 fragments: None,
                 exact_match_limit: self.exact_match_limit,
             };
-            // A paged hybrid query widens the vector fetch until the ties at
-            // the window's cut end, so the cut falls by key.
+            // The vector fetch widens until the ties at the window's cut end,
+            // so the cut falls by key, paged or not.
             let mut hits = loop {
                 let mut hits = query::ann(&dataset, &resolved, &ann)
                     .await
@@ -352,7 +354,7 @@ impl VectorServer {
                         .total_cmp(&b.distance)
                         .then_with(|| a.key.cmp(&b.key))
                 });
-                if !paged || !ties_past_fetch(&hits, window, ann.k) || ann.k >= MAX_TIE_FETCH {
+                if !ties_past_fetch(&hits, window, ann.k) || ann.k >= MAX_TIE_FETCH {
                     break hits;
                 }
                 ann.k = ann.k.saturating_mul(2).min(MAX_TIE_FETCH);

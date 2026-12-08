@@ -698,3 +698,34 @@ async fn a_hybrid_query_checks_its_vector_before_its_texts() {
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("dimension"), "{}", err.message());
 }
+
+#[tokio::test]
+async fn the_vector_cut_of_a_hybrid_query_goes_by_key_paged_or_not() {
+    let fixture = Fixture::new(&["title"]).await;
+    let rows: Vec<(String, [f32; 2], serde_json::Value)> = (0..101)
+        .rev()
+        .map(|i| {
+            (
+                format!("k{i:03}"),
+                [1.0, 0.0],
+                serde_json::json!({"title": "battery care"}),
+            )
+        })
+        .collect();
+    let rows: Vec<(&str, [f32; 2], serde_json::Value)> = rows
+        .iter()
+        .map(|(k, v, m)| (k.as_str(), *v, m.clone()))
+        .collect();
+    fixture.put(&rows).await;
+    let first = |r: pb::QueryTextVectorsResponse| r.vectors[0].key.clone();
+    let unpaged = fixture
+        .query(&[("title", "zebra")], Some([1.0, 0.0]), 1, "")
+        .await
+        .unwrap();
+    let paged = fixture
+        .query_page(&[("title", "zebra")], Some([1.0, 0.0]), 1, "", 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(first(unpaged), "k000");
+    assert_eq!(first(paged), "k000");
+}
