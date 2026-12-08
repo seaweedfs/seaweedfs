@@ -199,6 +199,16 @@ impl TextIndexHandler {
         }
         since.1.elapsed()
     }
+
+    /// Forgets the waits of columns a full pass did not see, keeping those
+    /// of the tables in `unread` (each `table/`), which it could not read.
+    fn forget_unseen(&self, seen: &std::collections::HashSet<String>, unread: &[String]) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.retain(|key, _| {
+                seen.contains(key) || unread.iter().any(|table| key.starts_with(table))
+            });
+        }
+    }
 }
 
 fn settings(values: &HashMap<String, ConfigValue>) -> (u64, Thresholds) {
@@ -333,6 +343,7 @@ impl JobHandler for TextIndexHandler {
         let mut proposals = Vec::new();
         let mut has_more = false;
         let seen = Mutex::new(std::collections::HashSet::new());
+        let mut unread = Vec::new();
         'tables: for encoded in &client.list_all_tables().await? {
             let id = parse_id(encoded);
             if !is_vector_table(&id) {
@@ -345,6 +356,7 @@ impl JobHandler for TextIndexHandler {
                         counters.worker.object_skipped(JOB_TYPE, "open");
                     }
                     warn!("skipping {encoded}: {err:#}");
+                    unread.push(format!("{encoded}/"));
                     continue;
                 }
             };
@@ -361,6 +373,7 @@ impl JobHandler for TextIndexHandler {
                 Ok(work) => work,
                 Err(err) => {
                     warn!("skipping {encoded}: reading its text-search fields failed: {err:#}");
+                    unread.push(format!("{encoded}/"));
                     continue;
                 }
             };
@@ -374,8 +387,8 @@ impl JobHandler for TextIndexHandler {
         }
         // A pass that saw every table forgets the columns it did not see:
         // tables and fields removed since.
-        if !has_more && let (Ok(seen), Ok(mut waiting)) = (seen.lock(), self.waiting.lock()) {
-            waiting.retain(|key, _| seen.contains(key));
+        if !has_more && let Ok(seen) = seen.lock() {
+            self.forget_unseen(&seen, &unread);
         }
         let total = proposals.len() as i32;
         sender.send_proposals(DetectionProposals {
@@ -748,6 +761,23 @@ mod tests {
         assert!(handler.waited("t", "c", Some(2)) < Duration::from_secs(700));
         assert_eq!(handler.waited("t", "c", None), Duration::ZERO);
         assert!(handler.waiting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_table_keeps_its_waits() {
+        let handler = TextIndexHandler::new(Arc::new(AdminCluster::default()));
+        for key in ["t/a#1", "t/b#2", "u/c#3", "v/d#4"] {
+            handler
+                .waiting
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), (1, Instant::now()));
+        }
+        let seen = ["t/a#1".to_string()].into_iter().collect();
+        handler.forget_unseen(&seen, &["u/".to_string()]);
+        let mut kept: Vec<String> = handler.waiting.lock().unwrap().keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["t/a#1", "u/c#3"]);
     }
 
     #[tokio::test]
