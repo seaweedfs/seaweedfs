@@ -302,7 +302,7 @@ func TestAnAddLandingOnARecreatedIndexMarksIt(t *testing.T) {
 
 // When the record cannot be read after the engine took the add, the request
 // fails rather than reporting success on an index that may be unmarked, and a
-// retry marks it.
+// retry marks it even though the engine refuses the field it already holds.
 func TestAnAddWhoseRecordCannotBeReadAgainFails(t *testing.T) {
 	engine := &textFake{fakeVectors: newFakeVectors(0)}
 	s := textServer(t, engine, allowAllAuth{})
@@ -328,7 +328,8 @@ func TestAnAddWhoseRecordCannotBeReadAgainFails(t *testing.T) {
 	if w.Code == http.StatusOK {
 		t.Fatal("an add whose record could not be read again reported success")
 	}
-	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusOK {
+	engine.updateErr = status.Error(codes.Aborted, "title is building")
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusConflict {
 		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
 	}
 	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
