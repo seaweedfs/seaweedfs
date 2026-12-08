@@ -120,7 +120,7 @@ pub async fn recover_text_fields(dataset: &mut lance::Dataset) -> Result<bool> {
         }
     }
     dataset
-        .delete_config_keys(&[TEXT_FIELDS_CHECKED_KEY])
+        .update_config([(TEXT_FIELDS_CHECKED_KEY, None)])
         .await?;
     Ok(true)
 }
