@@ -75,6 +75,18 @@ os.execvp(sys.argv[3], sys.argv[3:])
                     self.assertNotIn("azure.archive.ubuntu.com", installs[0]["sources"])
                     self.assertIn(protocol + "://archive.ubuntu.com", installs[0]["sources"])
 
+    def test_runner_mirror_list_is_replaced(self):
+        result, calls = self.run_helper({"sources.list.d/ubuntu.sources":
+                                        "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\n"
+                                        "Suites: noble noble-updates noble-backports noble-security\nComponents: main\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updates = [call for call in calls if call["action"] == "update"]
+        self.assertEqual(len(updates), 2)
+        self.assertIn("URIs: http://azure.archive.ubuntu.com/ubuntu\n", updates[0]["sources"])
+        installs = [call for call in calls if call["action"] == "install"]
+        self.assertEqual(len(installs), 1)
+        self.assertIn("URIs: http://archive.ubuntu.com/ubuntu\n", installs[0]["sources"])
+
     def test_install_failure_also_tries_the_next_mirror(self):
         result, calls = self.run_helper({"sources.list.d/ubuntu.sources":
                                         "Types: deb\nURIs: http://security.ubuntu.com/ubuntu\nSuites: noble-security\nComponents: main\n"},

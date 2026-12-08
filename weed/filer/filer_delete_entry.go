@@ -397,6 +397,11 @@ func (f *Filer) listBuckets(ctx context.Context) (buckets []string, err error) {
 
 func (f *Filer) DoDeleteCollection(ctx context.Context, collectionName string) (err error) {
 
+	if f.assignPool != nil {
+		// uploads into the collection go to the master until its delete
+		// returned
+		defer f.assignPool.deletingCollection(collectionName)()
+	}
 	return f.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		_, err := client.CollectionDelete(ctx, &master_pb.CollectionDeleteRequest{
 			Name: collectionName,

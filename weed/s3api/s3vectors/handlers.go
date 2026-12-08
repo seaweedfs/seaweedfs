@@ -27,25 +27,27 @@ import (
 )
 
 var handlers = map[string]func(*Server, http.ResponseWriter, *http.Request){
-	"CreateVectorBucket":       (*Server).handleCreateVectorBucket,
-	"GetVectorBucket":          (*Server).handleGetVectorBucket,
-	"ListVectorBuckets":        (*Server).handleListVectorBuckets,
-	"DeleteVectorBucket":       (*Server).handleDeleteVectorBucket,
-	"PutVectorBucketPolicy":    (*Server).handlePutVectorBucketPolicy,
-	"GetVectorBucketPolicy":    (*Server).handleGetVectorBucketPolicy,
-	"DeleteVectorBucketPolicy": (*Server).handleDeleteVectorBucketPolicy,
-	"CreateIndex":              (*Server).handleCreateIndex,
-	"GetIndex":                 (*Server).handleGetIndex,
-	"ListIndexes":              (*Server).handleListIndexes,
-	"DeleteIndex":              (*Server).handleDeleteIndex,
-	"PutVectors":               (*Server).handlePutVectors,
-	"GetVectors":               (*Server).handleGetVectors,
-	"ListVectors":              (*Server).handleListVectors,
-	"DeleteVectors":            (*Server).handleDeleteVectors,
-	"QueryVectors":             (*Server).handleQueryVectors,
-	"TagResource":              (*Server).handleTagResource,
-	"UntagResource":            (*Server).handleUntagResource,
-	"ListTagsForResource":      (*Server).handleListTagsForResource,
+	"CreateVectorBucket":              (*Server).handleCreateVectorBucket,
+	"GetVectorBucket":                 (*Server).handleGetVectorBucket,
+	"ListVectorBuckets":               (*Server).handleListVectorBuckets,
+	"DeleteVectorBucket":              (*Server).handleDeleteVectorBucket,
+	"PutVectorBucketPolicy":           (*Server).handlePutVectorBucketPolicy,
+	"GetVectorBucketPolicy":           (*Server).handleGetVectorBucketPolicy,
+	"DeleteVectorBucketPolicy":        (*Server).handleDeleteVectorBucketPolicy,
+	"PutVectorBucketDefaultIndexMode": (*Server).handlePutVectorBucketDefaultIndexMode,
+	"CreateIndex":                     (*Server).handleCreateIndex,
+	"GetIndex":                        (*Server).handleGetIndex,
+	"ListIndexes":                     (*Server).handleListIndexes,
+	"DeleteIndex":                     (*Server).handleDeleteIndex,
+	"UpdateIndexMode":                 (*Server).handleUpdateIndexMode,
+	"PutVectors":                      (*Server).handlePutVectors,
+	"GetVectors":                      (*Server).handleGetVectors,
+	"ListVectors":                     (*Server).handleListVectors,
+	"DeleteVectors":                   (*Server).handleDeleteVectors,
+	"QueryVectors":                    (*Server).handleQueryVectors,
+	"TagResource":                     (*Server).handleTagResource,
+	"UntagResource":                   (*Server).handleUntagResource,
+	"ListTagsForResource":             (*Server).handleListTagsForResource,
 }
 
 // lance table ids put indexes under a "vector" namespace inside their bucket.
@@ -344,6 +346,7 @@ func (s *Server) handleGetVectorBucket(w http.ResponseWriter, r *http.Request) {
 		VectorBucketArn:  s.vectorBucketArn(arns.bucket),
 		VectorBucketName: arns.bucket,
 		CreationTime:     record.CreatedAt,
+		DefaultIndexMode: indexModeEnhanced,
 	}
 	if cfg, ok := record.EncryptionConfiguration["sseAlgorithm"]; ok {
 		bucket.EncryptionConfiguration = map[string]interface{}{"sseType": cfg}
@@ -1317,6 +1320,7 @@ func indexFromRecord(s *Server, bucket, name string, m map[string]interface{}) *
 		IndexName:        name,
 		VectorBucketName: bucket,
 		DataType:         "float32",
+		IndexMode:        indexModeEnhanced,
 	}
 	if created, ok := m["createdAt"].(string); ok {
 		idx.CreationTime, _ = time.Parse(time.RFC3339, created)

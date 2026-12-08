@@ -379,3 +379,38 @@ func TestFailedGrowListsNoCollection(t *testing.T) {
 		t.Errorf("a grow that created nothing left collections %v listed", got)
 	}
 }
+
+// A fence stops counting once its delete ends, however it ends, so broadcasts
+// go back to skipping the look for fenced collections.
+func TestFencesStopCountingWhenTheirDeleteEnds(t *testing.T) {
+	topo, _ := newGrowthFenceTopology()
+
+	_, finish, _ := topo.FenceGrowth("bucket")
+	if n := topo.fences.Load(); n != 1 {
+		t.Fatalf("%d fences counted during a delete, want 1", n)
+	}
+	finish(false)
+	if n := topo.fences.Load(); n != 0 {
+		t.Fatalf("%d fences counted after a failed delete, want 0", n)
+	}
+
+	_, finishFirst, _ := topo.FenceGrowth("bucket")
+	second := make(chan bool, 1)
+	go func() {
+		_, _, found := topo.FenceGrowth("bucket")
+		second <- found
+	}()
+	waitForLockWaiter(t, "(*Topology).FenceGrowth")
+	finishFirst(true)
+	select {
+	case found := <-second:
+		if found {
+			t.Fatal("test setup: the second delete found the deleted collection")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second delete did not return")
+	}
+	if n := topo.fences.Load(); n != 0 {
+		t.Fatalf("%d fences counted after both deletes ended, want 0", n)
+	}
+}

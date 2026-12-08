@@ -106,3 +106,99 @@ func TestMasterAnswerAgainstSetAsideLocations(t *testing.T) {
 		})
 	}
 }
+
+// flagMaster answers volume 5 at a:8080 with the flags it read when asked.
+// The stream reports a:8080 again with the other flags while the answer is on
+// its way, as a collection delete's fence and its lifting do.
+type flagMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	mc       *MasterClient
+	readOnly bool
+}
+
+func (s *flagMaster) LookupVolume(ctx context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	pushFlags(s.mc, !s.readOnly)
+	resp := &master_pb.LookupVolumeResponse{}
+	for _, vid := range req.VolumeOrFileIds {
+		resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
+			VolumeOrFileId: vid,
+			Locations:      []*master_pb.Location{{Url: "a:8080", PublicUrl: "a:8080", ReadOnly: s.readOnly, ReadOnlyCanDelete: s.readOnly}},
+		})
+	}
+	return resp, nil
+}
+
+func pushFlags(mc *MasterClient, readOnly bool) {
+	location := &master_pb.VolumeLocation{Url: "a:8080", PublicUrl: "a:8080", NewVids: []uint32{5}}
+	if readOnly {
+		location.ReadOnlyVids = []uint32{5}
+		location.ReadOnlyCanDeleteVids = []uint32{5}
+	}
+	mc.updateVidMap(&master_pb.KeepConnectedResponse{VolumeLocation: location})
+}
+
+func requireFlags(t *testing.T, locations []Location, found bool, readOnly bool) {
+	t.Helper()
+	if !found || len(locations) != 1 {
+		t.Fatalf("volume 5: got %+v, want a:8080", locations)
+	}
+	if locations[0].ReadOnly != readOnly || locations[0].ReadOnlyCanDelete != readOnly {
+		t.Fatalf("volume 5: got %+v, want read-only %v", locations[0], readOnly)
+	}
+}
+
+// An answer read before the stream reported a location with other flags must
+// not put the old flags back: a fence pushed while a lookup is on its way
+// stays, and so does its lifting.
+func TestOlderAnswerKeepsFlagsPushedSince(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		answerReadOnly bool
+	}{
+		{"fence pushed during the lookup", false},
+		{"fence lifted during the lookup", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := NewMasterClient(
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				"", "test", "", "", "",
+				pb.ServerDiscovery{},
+			)
+			mc.setCurrentMaster(startFakeMasterServer(t, &flagMaster{mc: mc, readOnly: tc.answerReadOnly}))
+			mc.grpcTimeout = 5 * time.Second
+			pushFlags(mc, tc.answerReadOnly)
+			mc.InvalidateCache("5,0102")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := mc.LookupVolumeIdsWithFallback(ctx, []string{"5"}); err != nil {
+				t.Fatalf("lookup: %v", err)
+			}
+
+			locations, found := mc.GetLocations(5)
+			requireFlags(t, locations, found, !tc.answerReadOnly)
+		})
+	}
+}
+
+// A flag change counts as learned when it lands, also for a location the
+// entry already held when the lookup was asked. The answer still adds the
+// replica the entry lacks.
+func TestOlderAnswerKeepsFlagChangedSince(t *testing.T) {
+	vm := newVidMap("", DefaultVidMapCacheSize)
+	vm.addLocation(5, Location{Url: "a:8080"})
+	asked := vm.learnedSoFar()
+	vm.addLocation(5, Location{Url: "a:8080", ReadOnly: true, ReadOnlyCanDelete: true})
+
+	vm.addAnswer(5, []Location{{Url: "a:8080"}, {Url: "b:8080"}}, asked)
+
+	locations, found := vm.GetLocations(5)
+	if !found || len(locations) != 2 {
+		t.Fatalf("volume 5: got %+v, want a:8080 and b:8080", locations)
+	}
+	for _, loc := range locations {
+		if want := loc.Url == "a:8080"; loc.ReadOnly != want || loc.ReadOnlyCanDelete != want {
+			t.Errorf("volume 5: got %+v, want read-only %v", loc, want)
+		}
+	}
+}
