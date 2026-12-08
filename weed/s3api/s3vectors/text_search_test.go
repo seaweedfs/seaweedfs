@@ -156,16 +156,31 @@ func TestCreateIndexTextSearchReplayAndValidation(t *testing.T) {
 }
 
 func TestCreateIndexWithTextFieldsNeedsAnUpdatedEngine(t *testing.T) {
-	engine := &textFake{fakeVectors: newFakeVectors(0), fieldsErr: status.Error(codes.Unimplemented, "unknown method")}
-	s := textServer(t, engine, allowAllAuth{})
-	if w := postJSON(t, s.handleCreateIndex, textIndex(TextSearchConfiguration{MetadataKey: "title"})); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("create: %d %s", w.Code, w.Body.String())
-	}
-	if _, err := s.indexRecord(context.Background(), "vec-bucket", "idx"); catalogErrCode(err) != s3tables.ErrCodeNoSuchTable {
-		t.Fatalf("the refused create left an index: %v", err)
-	}
-	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
-		t.Fatalf("create without text fields: %d %s", w.Code, w.Body.String())
+	for name, tc := range map[string]struct {
+		probe error
+		code  int
+	}{
+		"older engine":   {status.Error(codes.Unimplemented, "unknown method"), http.StatusServiceUnavailable},
+		"engine down":    {status.Error(codes.Unavailable, "connection refused"), http.StatusServiceUnavailable},
+		"probe timeout":  {status.Error(codes.DeadlineExceeded, "deadline"), http.StatusServiceUnavailable},
+		"capable engine": {status.Error(codes.InvalidArgument, "the table names no location"), http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine := &textFake{fakeVectors: newFakeVectors(0), fieldsErr: tc.probe}
+			s := textServer(t, engine, allowAllAuth{})
+			if w := postJSON(t, s.handleCreateIndex, textIndex(TextSearchConfiguration{MetadataKey: "title"})); w.Code != tc.code {
+				t.Fatalf("create: %d %s", w.Code, w.Body.String())
+			}
+			if tc.code == http.StatusOK {
+				return
+			}
+			if _, err := s.indexRecord(context.Background(), "vec-bucket", "idx"); catalogErrCode(err) != s3tables.ErrCodeNoSuchTable {
+				t.Fatalf("the refused create left an index: %v", err)
+			}
+			if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+				t.Fatalf("create without text fields: %d %s", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 
