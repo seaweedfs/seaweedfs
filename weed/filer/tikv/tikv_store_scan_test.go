@@ -553,10 +553,12 @@ func TestSmallLimitListingReadsPastExpiredEntries(t *testing.T) {
 	store, _ := newScanCountingStore(t, "")
 	ctx := context.Background()
 	old := time.Now().Add(-2 * time.Hour)
-	for _, name := range []string{"a0", "a1", "a2", "a3", "a4"} {
-		expired := &filer.Entry{FullPath: util.FullPath("/d/" + name), Attr: filer.Attr{Crtime: old, Mtime: old, Mode: 0644, TtlSec: 3600}}
-		if err := store.InsertEntry(ctx, expired); err != nil {
-			t.Fatalf("insert %s: %v", name, err)
+	insertExpired := func() {
+		for _, name := range []string{"a0", "a1", "a2", "a3", "a4"} {
+			expired := &filer.Entry{FullPath: util.FullPath("/d/" + name), Attr: filer.Attr{Crtime: old, Mtime: old, Mode: 0644, TtlSec: 3600}}
+			if err := store.InsertEntry(ctx, expired); err != nil {
+				t.Fatalf("insert %s: %v", name, err)
+			}
 		}
 	}
 	insertFiles(t, store, "/d/b", "/d/c")
@@ -565,6 +567,7 @@ func TestSmallLimitListingReadsPastExpiredEntries(t *testing.T) {
 		start   string
 		include bool
 	}{{"", false}, {"a1", false}, {"a1", true}} {
+		insertExpired()
 		names, last := listNames(t, store, ctx, "/d", c.start, c.include, 1, "")
 		if !reflect.DeepEqual(names, []string{"b"}) || last != "b" {
 			t.Errorf("from %q (included %v) limit 1 lists %v, last %q, want [b]", c.start, c.include, names, last)
