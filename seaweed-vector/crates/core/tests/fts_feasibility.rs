@@ -276,13 +276,23 @@ fn merged(parts: &[Hits]) -> Hits {
     hits
 }
 
+/// Same keys with scores within tolerance, ranked in the same order except
+/// among scores that tie within tolerance, whose order is arbitrary.
 #[track_caller]
 fn assert_hits(got: &Hits, want: &Hits) {
+    let near = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+    let wanted: HashMap<&str, f32> = want.iter().map(|(k, s)| (k.as_str(), *s)).collect();
+    let scores: Option<Vec<f32>> = got
+        .iter()
+        .map(|(k, s)| wanted.get(k.as_str()).filter(|w| near(*s, **w)).copied())
+        .collect();
     let close = got.len() == want.len()
-        && got
-            .iter()
-            .zip(want)
-            .all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() <= 1e-5 * w.1.abs().max(1.0));
+        && scores.is_some_and(|scores| {
+            scores
+                .iter()
+                .enumerate()
+                .all(|(i, a)| scores[i + 1..].iter().all(|b| *a >= *b || near(*a, *b)))
+        });
     assert!(close, "got {got:?}\nwant {want:?}");
 }
 
