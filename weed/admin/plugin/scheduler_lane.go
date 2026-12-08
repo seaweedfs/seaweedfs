@@ -105,6 +105,7 @@ var jobTypeLaneMap = map[string]SchedulerLane{
 	"lance_vector_index":     LaneLance,
 	"lance_metadata_index":   LaneLance,
 	"lance_text_index":       LaneLance,
+	"lance_sort":             LaneLance,
 }
 
 // JobTypeLane returns the scheduler lane for the given job type.
