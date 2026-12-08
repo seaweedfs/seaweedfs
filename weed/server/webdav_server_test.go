@@ -1350,6 +1350,43 @@ func TestPutReplaceRefusedAtClose(t *testing.T) {
 	}
 }
 
+// A lock taken while Close uploads a manifest still refuses the commit, and
+// the manifest goes with the chunk the open flushed
+func TestCloseRefusesALockTakenDuringTheManifestUpload(t *testing.T) {
+	stub := newUploadFiler(t)
+	existing := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+	for i := 1; i <= filer.SmallChunkManifestBatch; i++ {
+		existing.Chunks = append(existing.Chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%x", i), Offset: int64(i), Size: 1})
+	}
+	existing.Attributes.FileSize = uint64(len(existing.Chunks) + 1)
+	stub.existing = map[string]*filer_pb.Entry{"/f.txt": existing}
+	uploads := 0
+	volumeHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		if uploads++; uploads == 2 { // the manifest, after the flushed chunk
+			existing.Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+		}
+		fmt.Fprintf(w, `{"size":%d}`, n)
+	}))
+	t.Cleanup(volumeHTTP.Close)
+	stub.volume = strings.TrimPrefix(volumeHTTP.URL, "http://")
+	volume := startDeleteRecordingVolume(t, stub)
+	fs := newTestDavFS(t, stub)
+	fs.option.MaxMB = 1
+
+	f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	assert.Error(t, f.Close())
+	assert.Equal(t, 2, uploads)
+	assert.Nil(t, stub.updated, "Close stored the file under a legal hold")
+	assert.ElementsMatch(t, []string{uploadFid, uploadFid}, volume.fileIds())
+}
+
 // deleteRecordingVolume is a volume server's gRPC side that records the
 // chunks deleted from it
 type deleteRecordingVolume struct {

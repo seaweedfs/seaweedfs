@@ -965,23 +965,33 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		}
 		f.bufWriter.CloseFunc = func() error {
 
+			var manifests []*filer_pb.FileChunk
+			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, size)
+				if err == nil {
+					manifests = append(manifests, chunk)
+				}
+				return chunk, err
+			}
+			// no chunk deleter here: a failed fold reports the blobs it saved
+			manifestedChunks, manifestErr := filer.MaybeManifestize(saveManifest, nil, f.entry.GetChunks())
+			if manifestErr != nil {
+				// not good, but should be ok
+				glog.V(0).Infof("file %s close MaybeManifestize: %v", f.name, manifestErr)
+			} else {
+				f.entry.Chunks = manifestedChunks
+			}
+
+			// checked after the manifest uploads, so a lock taken during
+			// them still refuses the commit
 			err := f.fs.checkWritable(ctx, f.name)
 			if err == nil && f.replacing {
 				// the create below would bring back a folder deleted meanwhile
 				err = f.fs.checkParentDir(ctx, dir)
 			}
 			if err != nil {
-				f.fs.deleteChunks(f.saved)
+				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
-			}
-
-			// no chunk deleter here: a failed fold reports the blobs it saved
-			manifestedChunks, manifestErr := filer.MaybeManifestize(f.saveDataAsChunk, nil, f.entry.GetChunks())
-			if manifestErr != nil {
-				// not good, but should be ok
-				glog.V(0).Infof("file %s close MaybeManifestize: %v", f.name, manifestErr)
-			} else {
-				f.entry.Chunks = manifestedChunks
 			}
 
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
