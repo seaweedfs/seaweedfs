@@ -1,7 +1,7 @@
 //! How Lance 10 full-text search behaves where hybrid search depends on it.
 //! Each test pins one behavior, so a Lance upgrade that changes it fails here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
@@ -233,7 +233,7 @@ fn bm25(stats: &[Option<&str>], scored: &[(&str, &str)], query: &str) -> Hits {
     let corpus: Vec<Vec<String>> = stats.iter().flatten().map(|t| tokens(t)).collect();
     let n = corpus.len() as f32;
     let avgdl = corpus.iter().map(Vec::len).sum::<usize>() as f32 / n;
-    let terms: HashSet<String> = tokens(query).into_iter().collect();
+    let terms = tokens(query);
     let mut hits = Hits::new();
     for (key, text) in scored {
         let doc = tokens(text);
@@ -358,6 +358,17 @@ async fn indexed_scores_are_lucene_bm25_without_null_documents() {
         QUERY,
     );
     assert_ne!(got[0].1, with_null[0].1);
+}
+
+#[tokio::test]
+async fn a_repeated_query_term_counts_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dataset = write(&dir, &BASE).await;
+    index(&mut dataset, "title").await;
+    let once = search(&dataset, "title", "reset").await;
+    let twice = search(&dataset, "title", "reset reset").await;
+    assert_hits(&twice, &bm25(&stats(&BASE), &titled(&BASE), "reset reset"));
+    assert!((twice[0].1 - 2.0 * once[0].1).abs() < 1e-4);
 }
 
 #[tokio::test]
