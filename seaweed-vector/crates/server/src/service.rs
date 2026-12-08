@@ -1453,15 +1453,19 @@ impl VectorServer {
             if !paged || !ties_past_fetch(&hits, cut, query.k) {
                 break (hits, excluded);
             }
-            // Lance kept an arbitrary part of the tie, so no page order would
-            // hold.
-            if query.k >= self.max_tie_fetch {
+            // The last widening fetches a row past the cap: a tie still
+            // running past it is wider than the cap, and Lance kept an
+            // arbitrary part of it, so no page order would hold.
+            if query.k > self.max_tie_fetch {
                 return Err(Status::invalid_argument(format!(
                     "more than {} vectors tie at the page cut; query with a smaller topK",
                     self.max_tie_fetch
                 )));
             }
-            query.k = query.k.saturating_mul(2).min(self.max_tie_fetch);
+            query.k = query
+                .k
+                .saturating_mul(2)
+                .min(self.max_tie_fetch.saturating_add(1));
         };
         hits.truncate(cut);
         let total_hits = hits.len();
