@@ -331,24 +331,12 @@ func (ms *MasterServer) Statistics(ctx context.Context, req *master_pb.Statistic
 		return nil, raft.NotLeaderError
 	}
 
-	// an empty collection means all collections, and a named collection covers
-	// all its layouts and EC volumes
-	stats := ms.Topo.CollectionVolumeStats(req.Collection)
-	totalSize := uint64(ms.Topo.GetDiskUsages().GetMaxVolumeCount() * int64(ms.option.VolumeSizeLimitMB) * 1024 * 1024)
-	// capacity is cluster-wide, so what is left over is what every collection
-	// has not taken, not just the one asked about
-	clusterUsedSize := stats.UsedSize
-	if req.Collection != "" {
-		clusterUsedSize = ms.Topo.CollectionVolumeStats("").UsedSize
-	}
-	// volume slots are provisioning, not capacity: a cluster configured with
-	// more of them than its disks hold would report space it can never take.
-	// What the disks still have free, on top of what the cluster already wrote,
-	// is the real ceiling.
-	if freeBytes, reported := ms.Topo.FreeBytes(); reported {
-		totalSize = min(totalSize, clusterUsedSize+freeBytes)
-	}
-	// and the free space holds that many copies fewer of whatever the caller writes
+	ttl := time.Duration(ms.option.StatisticsCacheSeconds) * time.Second
+	aggregate := ms.statisticsCache.get(req.Collection, ttl, ms.Topo.GetLastLeaderChangeTime(), func() statisticsAggregate {
+		return ms.collectStatistics(req.Collection)
+	})
+	stats, totalSize, clusterUsedSize := aggregate.stats, aggregate.totalSize, aggregate.clusterUsedSize
+	// the free space holds that many copies fewer of whatever the caller writes
 	var freeSize uint64
 	if totalSize > clusterUsedSize {
 		freeSize = (totalSize - clusterUsedSize) / uint64(ms.replicaCopyCount(req.Replication))
@@ -362,6 +350,29 @@ func (ms *MasterServer) Statistics(ctx context.Context, req *master_pb.Statistic
 	}
 
 	return resp, nil
+}
+
+// collectStatistics walks the topology for what Statistics answers about one
+// collection, apart from the replication of the request.
+func (ms *MasterServer) collectStatistics(collection string) statisticsAggregate {
+	// an empty collection means all collections, and a named collection covers
+	// all its layouts and EC volumes
+	stats := ms.Topo.CollectionVolumeStats(collection)
+	totalSize := uint64(ms.Topo.GetDiskUsages().GetMaxVolumeCount() * int64(ms.option.VolumeSizeLimitMB) * 1024 * 1024)
+	// capacity is cluster-wide, so what is left over is what every collection
+	// has not taken, not just the one asked about
+	clusterUsedSize := stats.UsedSize
+	if collection != "" {
+		clusterUsedSize = ms.Topo.CollectionVolumeStats("").UsedSize
+	}
+	// volume slots are provisioning, not capacity: a cluster configured with
+	// more of them than its disks hold would report space it can never take.
+	// What the disks still have free, on top of what the cluster already wrote,
+	// is the real ceiling.
+	if freeBytes, reported := ms.Topo.FreeBytes(); reported {
+		totalSize = min(totalSize, clusterUsedSize+freeBytes)
+	}
+	return statisticsAggregate{stats: *stats, clusterUsedSize: clusterUsedSize, totalSize: totalSize}
 }
 
 // replicaCopyCount returns how many copies the given replication makes, falling
