@@ -26,6 +26,11 @@ service VectorService {
   // Ask for a metadata key to be indexed, or no longer: the table records
   // the request and the maintenance worker carries it out.
   rpc UpdateMetadataKey(UpdateMetadataKeyRequest) returns (MetadataKeysResponse);
+  // The index's text-search fields and their status.
+  rpc TextSearchFields(TextSearchFieldsRequest) returns (TextSearchFieldsResponse);
+  // Add or delete text-search fields as one checked change: an added field
+  // builds in the maintenance worker, a deleted one stops serving at once.
+  rpc UpdateTextSearchFields(UpdateTextSearchFieldsRequest) returns (TextSearchFieldsResponse);
 }
 
 enum DistanceMetric {
@@ -56,6 +61,8 @@ message CreateIndexRequest {
   uint32 dimension = 2;
   DistanceMetric distance_metric = 3;
   repeated string non_filterable_metadata_keys = 4;
+  // Created ACTIVE: the new table has no rows to index.
+  repeated TextSearchField text_search_fields = 5;
 }
 
 message CreateIndexResponse {
@@ -203,4 +210,28 @@ message UpdateMetadataKeyRequest {
   Table table = 1;
   string key = 2;
   bool remove = 3;
+}
+
+// A metadata key searched as text. status is ACTIVE or BUILDING in
+// responses and ignored in requests.
+message TextSearchField {
+  string key = 1;
+  // An analyzer language code; empty is the standard analyzer.
+  string language = 2;
+  string status = 3;
+}
+
+message TextSearchFieldsRequest {
+  Table table = 1;
+}
+
+message TextSearchFieldsResponse {
+  repeated TextSearchField fields = 1;
+  uint64 version = 2;
+}
+
+message UpdateTextSearchFieldsRequest {
+  Table table = 1;
+  repeated TextSearchField add = 2;
+  repeated string delete = 3;
 }

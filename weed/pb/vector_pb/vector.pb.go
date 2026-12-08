@@ -155,8 +155,10 @@ type CreateIndexRequest struct {
 	Dimension                 uint32                 `protobuf:"varint,2,opt,name=dimension,proto3" json:"dimension,omitempty"`
 	DistanceMetric            DistanceMetric         `protobuf:"varint,3,opt,name=distance_metric,json=distanceMetric,proto3,enum=vector_pb.DistanceMetric" json:"distance_metric,omitempty"`
 	NonFilterableMetadataKeys []string               `protobuf:"bytes,4,rep,name=non_filterable_metadata_keys,json=nonFilterableMetadataKeys,proto3" json:"non_filterable_metadata_keys,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// Created ACTIVE: the new table has no rows to index.
+	TextSearchFields []*TextSearchField `protobuf:"bytes,5,rep,name=text_search_fields,json=textSearchFields,proto3" json:"text_search_fields,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateIndexRequest) Reset() {
@@ -213,6 +215,13 @@ func (x *CreateIndexRequest) GetDistanceMetric() DistanceMetric {
 func (x *CreateIndexRequest) GetNonFilterableMetadataKeys() []string {
 	if x != nil {
 		return x.NonFilterableMetadataKeys
+	}
+	return nil
+}
+
+func (x *CreateIndexRequest) GetTextSearchFields() []*TextSearchField {
+	if x != nil {
+		return x.TextSearchFields
 	}
 	return nil
 }
@@ -1539,6 +1548,225 @@ func (x *UpdateMetadataKeyRequest) GetRemove() bool {
 	return false
 }
 
+// A metadata key searched as text. status is ACTIVE or BUILDING in
+// responses and ignored in requests.
+type TextSearchField struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Key   string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	// An analyzer language code; empty is the standard analyzer.
+	Language      string `protobuf:"bytes,2,opt,name=language,proto3" json:"language,omitempty"`
+	Status        string `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TextSearchField) Reset() {
+	*x = TextSearchField{}
+	mi := &file_vector_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TextSearchField) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TextSearchField) ProtoMessage() {}
+
+func (x *TextSearchField) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TextSearchField.ProtoReflect.Descriptor instead.
+func (*TextSearchField) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *TextSearchField) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *TextSearchField) GetLanguage() string {
+	if x != nil {
+		return x.Language
+	}
+	return ""
+}
+
+func (x *TextSearchField) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+type TextSearchFieldsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Table         *Table                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TextSearchFieldsRequest) Reset() {
+	*x = TextSearchFieldsRequest{}
+	mi := &file_vector_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TextSearchFieldsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TextSearchFieldsRequest) ProtoMessage() {}
+
+func (x *TextSearchFieldsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TextSearchFieldsRequest.ProtoReflect.Descriptor instead.
+func (*TextSearchFieldsRequest) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *TextSearchFieldsRequest) GetTable() *Table {
+	if x != nil {
+		return x.Table
+	}
+	return nil
+}
+
+type TextSearchFieldsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Fields        []*TextSearchField     `protobuf:"bytes,1,rep,name=fields,proto3" json:"fields,omitempty"`
+	Version       uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TextSearchFieldsResponse) Reset() {
+	*x = TextSearchFieldsResponse{}
+	mi := &file_vector_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TextSearchFieldsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TextSearchFieldsResponse) ProtoMessage() {}
+
+func (x *TextSearchFieldsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TextSearchFieldsResponse.ProtoReflect.Descriptor instead.
+func (*TextSearchFieldsResponse) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *TextSearchFieldsResponse) GetFields() []*TextSearchField {
+	if x != nil {
+		return x.Fields
+	}
+	return nil
+}
+
+func (x *TextSearchFieldsResponse) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+type UpdateTextSearchFieldsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Table         *Table                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
+	Add           []*TextSearchField     `protobuf:"bytes,2,rep,name=add,proto3" json:"add,omitempty"`
+	Delete        []string               `protobuf:"bytes,3,rep,name=delete,proto3" json:"delete,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateTextSearchFieldsRequest) Reset() {
+	*x = UpdateTextSearchFieldsRequest{}
+	mi := &file_vector_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateTextSearchFieldsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateTextSearchFieldsRequest) ProtoMessage() {}
+
+func (x *UpdateTextSearchFieldsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateTextSearchFieldsRequest.ProtoReflect.Descriptor instead.
+func (*UpdateTextSearchFieldsRequest) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *UpdateTextSearchFieldsRequest) GetTable() *Table {
+	if x != nil {
+		return x.Table
+	}
+	return nil
+}
+
+func (x *UpdateTextSearchFieldsRequest) GetAdd() []*TextSearchField {
+	if x != nil {
+		return x.Add
+	}
+	return nil
+}
+
+func (x *UpdateTextSearchFieldsRequest) GetDelete() []string {
+	if x != nil {
+		return x.Delete
+	}
+	return nil
+}
+
 var File_vector_proto protoreflect.FileDescriptor
 
 const file_vector_proto_rawDesc = "" +
@@ -1548,12 +1776,13 @@ const file_vector_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x03(\tR\x02id\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x04R\aversion\x12\x1a\n" +
 	"\blocation\x18\x03 \x01(\tR\blocation\x12\x15\n" +
-	"\x06sse_s3\x18\x05 \x01(\bR\x05sseS3J\x04\b\x04\x10\x05R\x0fstorage_options\"\xdf\x01\n" +
+	"\x06sse_s3\x18\x05 \x01(\bR\x05sseS3J\x04\b\x04\x10\x05R\x0fstorage_options\"\xa9\x02\n" +
 	"\x12CreateIndexRequest\x12&\n" +
 	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\x12\x1c\n" +
 	"\tdimension\x18\x02 \x01(\rR\tdimension\x12B\n" +
 	"\x0fdistance_metric\x18\x03 \x01(\x0e2\x19.vector_pb.DistanceMetricR\x0edistanceMetric\x12?\n" +
-	"\x1cnon_filterable_metadata_keys\x18\x04 \x03(\tR\x19nonFilterableMetadataKeys\"/\n" +
+	"\x1cnon_filterable_metadata_keys\x18\x04 \x03(\tR\x19nonFilterableMetadataKeys\x12H\n" +
+	"\x12text_search_fields\x18\x05 \x03(\v2\x1a.vector_pb.TextSearchFieldR\x10textSearchFields\"/\n" +
 	"\x13CreateIndexResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\":\n" +
 	"\x10DropIndexRequest\x12&\n" +
@@ -1648,13 +1877,26 @@ const file_vector_proto_rawDesc = "" +
 	"\x18UpdateMetadataKeyRequest\x12&\n" +
 	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x16\n" +
-	"\x06remove\x18\x03 \x01(\bR\x06remove*V\n" +
+	"\x06remove\x18\x03 \x01(\bR\x06remove\"W\n" +
+	"\x0fTextSearchField\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x1a\n" +
+	"\blanguage\x18\x02 \x01(\tR\blanguage\x12\x16\n" +
+	"\x06status\x18\x03 \x01(\tR\x06status\"A\n" +
+	"\x17TextSearchFieldsRequest\x12&\n" +
+	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\"h\n" +
+	"\x18TextSearchFieldsResponse\x122\n" +
+	"\x06fields\x18\x01 \x03(\v2\x1a.vector_pb.TextSearchFieldR\x06fields\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x04R\aversion\"\x8d\x01\n" +
+	"\x1dUpdateTextSearchFieldsRequest\x12&\n" +
+	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\x12,\n" +
+	"\x03add\x18\x02 \x03(\v2\x1a.vector_pb.TextSearchFieldR\x03add\x12\x16\n" +
+	"\x06delete\x18\x03 \x03(\tR\x06delete*V\n" +
 	"\x0eDistanceMetric\x12\x1f\n" +
 	"\x1bDISTANCE_METRIC_UNSPECIFIED\x10\x00\x12\x06\n" +
 	"\x02L2\x10\x01\x12\n" +
 	"\n" +
 	"\x06COSINE\x10\x02\x12\x0f\n" +
-	"\vDOT_PRODUCT\x10\x032\x80\a\n" +
+	"\vDOT_PRODUCT\x10\x032\xc6\b\n" +
 	"\rVectorService\x12L\n" +
 	"\vCreateIndex\x12\x1d.vector_pb.CreateIndexRequest\x1a\x1e.vector_pb.CreateIndexResponse\x12F\n" +
 	"\tDropIndex\x12\x1b.vector_pb.DropIndexRequest\x1a\x1c.vector_pb.DropIndexResponse\x12I\n" +
@@ -1668,7 +1910,9 @@ const file_vector_proto_rawDesc = "" +
 	"\x13QueryIndexedVectors\x12\x1e.vector_pb.QueryVectorsRequest\x1a\x1f.vector_pb.QueryVectorsResponse\x12L\n" +
 	"\vFilterStats\x12\x1d.vector_pb.FilterStatsRequest\x1a\x1e.vector_pb.FilterStatsResponse\x12O\n" +
 	"\fMetadataKeys\x12\x1e.vector_pb.MetadataKeysRequest\x1a\x1f.vector_pb.MetadataKeysResponse\x12Y\n" +
-	"\x11UpdateMetadataKey\x12#.vector_pb.UpdateMetadataKeyRequest\x1a\x1f.vector_pb.MetadataKeysResponseB2Z0github.com/seaweedfs/seaweedfs/weed/pb/vector_pbb\x06proto3"
+	"\x11UpdateMetadataKey\x12#.vector_pb.UpdateMetadataKeyRequest\x1a\x1f.vector_pb.MetadataKeysResponse\x12[\n" +
+	"\x10TextSearchFields\x12\".vector_pb.TextSearchFieldsRequest\x1a#.vector_pb.TextSearchFieldsResponse\x12g\n" +
+	"\x16UpdateTextSearchFields\x12(.vector_pb.UpdateTextSearchFieldsRequest\x1a#.vector_pb.TextSearchFieldsResponseB2Z0github.com/seaweedfs/seaweedfs/weed/pb/vector_pbb\x06proto3"
 
 var (
 	file_vector_proto_rawDescOnce sync.Once
@@ -1683,82 +1927,95 @@ func file_vector_proto_rawDescGZIP() []byte {
 }
 
 var file_vector_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_vector_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_vector_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_vector_proto_goTypes = []any{
-	(DistanceMetric)(0),              // 0: vector_pb.DistanceMetric
-	(*Table)(nil),                    // 1: vector_pb.Table
-	(*CreateIndexRequest)(nil),       // 2: vector_pb.CreateIndexRequest
-	(*CreateIndexResponse)(nil),      // 3: vector_pb.CreateIndexResponse
-	(*DropIndexRequest)(nil),         // 4: vector_pb.DropIndexRequest
-	(*DropIndexResponse)(nil),        // 5: vector_pb.DropIndexResponse
-	(*Vector)(nil),                   // 6: vector_pb.Vector
-	(*PutVectorsRequest)(nil),        // 7: vector_pb.PutVectorsRequest
-	(*PutVectorsResponse)(nil),       // 8: vector_pb.PutVectorsResponse
-	(*GetVectorsRequest)(nil),        // 9: vector_pb.GetVectorsRequest
-	(*GetVectorsResponse)(nil),       // 10: vector_pb.GetVectorsResponse
-	(*DeleteVectorsRequest)(nil),     // 11: vector_pb.DeleteVectorsRequest
-	(*DeleteVectorsResponse)(nil),    // 12: vector_pb.DeleteVectorsResponse
-	(*ListVectorsRequest)(nil),       // 13: vector_pb.ListVectorsRequest
-	(*ListVectorsResponse)(nil),      // 14: vector_pb.ListVectorsResponse
-	(*QueryVectorsRequest)(nil),      // 15: vector_pb.QueryVectorsRequest
-	(*QueryResult)(nil),              // 16: vector_pb.QueryResult
-	(*QueryVectorsResponse)(nil),     // 17: vector_pb.QueryVectorsResponse
-	(*FilterStatsRequest)(nil),       // 18: vector_pb.FilterStatsRequest
-	(*FilterKeyStats)(nil),           // 19: vector_pb.FilterKeyStats
-	(*FilterStatsResponse)(nil),      // 20: vector_pb.FilterStatsResponse
-	(*MetadataKeysRequest)(nil),      // 21: vector_pb.MetadataKeysRequest
-	(*MetadataKey)(nil),              // 22: vector_pb.MetadataKey
-	(*MetadataKeysResponse)(nil),     // 23: vector_pb.MetadataKeysResponse
-	(*UpdateMetadataKeyRequest)(nil), // 24: vector_pb.UpdateMetadataKeyRequest
-	(*structpb.Struct)(nil),          // 25: google.protobuf.Struct
+	(DistanceMetric)(0),                   // 0: vector_pb.DistanceMetric
+	(*Table)(nil),                         // 1: vector_pb.Table
+	(*CreateIndexRequest)(nil),            // 2: vector_pb.CreateIndexRequest
+	(*CreateIndexResponse)(nil),           // 3: vector_pb.CreateIndexResponse
+	(*DropIndexRequest)(nil),              // 4: vector_pb.DropIndexRequest
+	(*DropIndexResponse)(nil),             // 5: vector_pb.DropIndexResponse
+	(*Vector)(nil),                        // 6: vector_pb.Vector
+	(*PutVectorsRequest)(nil),             // 7: vector_pb.PutVectorsRequest
+	(*PutVectorsResponse)(nil),            // 8: vector_pb.PutVectorsResponse
+	(*GetVectorsRequest)(nil),             // 9: vector_pb.GetVectorsRequest
+	(*GetVectorsResponse)(nil),            // 10: vector_pb.GetVectorsResponse
+	(*DeleteVectorsRequest)(nil),          // 11: vector_pb.DeleteVectorsRequest
+	(*DeleteVectorsResponse)(nil),         // 12: vector_pb.DeleteVectorsResponse
+	(*ListVectorsRequest)(nil),            // 13: vector_pb.ListVectorsRequest
+	(*ListVectorsResponse)(nil),           // 14: vector_pb.ListVectorsResponse
+	(*QueryVectorsRequest)(nil),           // 15: vector_pb.QueryVectorsRequest
+	(*QueryResult)(nil),                   // 16: vector_pb.QueryResult
+	(*QueryVectorsResponse)(nil),          // 17: vector_pb.QueryVectorsResponse
+	(*FilterStatsRequest)(nil),            // 18: vector_pb.FilterStatsRequest
+	(*FilterKeyStats)(nil),                // 19: vector_pb.FilterKeyStats
+	(*FilterStatsResponse)(nil),           // 20: vector_pb.FilterStatsResponse
+	(*MetadataKeysRequest)(nil),           // 21: vector_pb.MetadataKeysRequest
+	(*MetadataKey)(nil),                   // 22: vector_pb.MetadataKey
+	(*MetadataKeysResponse)(nil),          // 23: vector_pb.MetadataKeysResponse
+	(*UpdateMetadataKeyRequest)(nil),      // 24: vector_pb.UpdateMetadataKeyRequest
+	(*TextSearchField)(nil),               // 25: vector_pb.TextSearchField
+	(*TextSearchFieldsRequest)(nil),       // 26: vector_pb.TextSearchFieldsRequest
+	(*TextSearchFieldsResponse)(nil),      // 27: vector_pb.TextSearchFieldsResponse
+	(*UpdateTextSearchFieldsRequest)(nil), // 28: vector_pb.UpdateTextSearchFieldsRequest
+	(*structpb.Struct)(nil),               // 29: google.protobuf.Struct
 }
 var file_vector_proto_depIdxs = []int32{
 	1,  // 0: vector_pb.CreateIndexRequest.table:type_name -> vector_pb.Table
 	0,  // 1: vector_pb.CreateIndexRequest.distance_metric:type_name -> vector_pb.DistanceMetric
-	1,  // 2: vector_pb.DropIndexRequest.table:type_name -> vector_pb.Table
-	25, // 3: vector_pb.Vector.metadata:type_name -> google.protobuf.Struct
-	1,  // 4: vector_pb.PutVectorsRequest.table:type_name -> vector_pb.Table
-	6,  // 5: vector_pb.PutVectorsRequest.vectors:type_name -> vector_pb.Vector
-	1,  // 6: vector_pb.GetVectorsRequest.table:type_name -> vector_pb.Table
-	6,  // 7: vector_pb.GetVectorsResponse.vectors:type_name -> vector_pb.Vector
-	1,  // 8: vector_pb.DeleteVectorsRequest.table:type_name -> vector_pb.Table
-	1,  // 9: vector_pb.ListVectorsRequest.table:type_name -> vector_pb.Table
-	6,  // 10: vector_pb.ListVectorsResponse.vectors:type_name -> vector_pb.Vector
-	1,  // 11: vector_pb.QueryVectorsRequest.table:type_name -> vector_pb.Table
-	25, // 12: vector_pb.QueryResult.metadata:type_name -> google.protobuf.Struct
-	16, // 13: vector_pb.QueryVectorsResponse.vectors:type_name -> vector_pb.QueryResult
-	1,  // 14: vector_pb.FilterStatsRequest.table:type_name -> vector_pb.Table
-	19, // 15: vector_pb.FilterStatsResponse.keys:type_name -> vector_pb.FilterKeyStats
-	1,  // 16: vector_pb.MetadataKeysRequest.table:type_name -> vector_pb.Table
-	22, // 17: vector_pb.MetadataKeysResponse.keys:type_name -> vector_pb.MetadataKey
-	1,  // 18: vector_pb.UpdateMetadataKeyRequest.table:type_name -> vector_pb.Table
-	2,  // 19: vector_pb.VectorService.CreateIndex:input_type -> vector_pb.CreateIndexRequest
-	4,  // 20: vector_pb.VectorService.DropIndex:input_type -> vector_pb.DropIndexRequest
-	7,  // 21: vector_pb.VectorService.PutVectors:input_type -> vector_pb.PutVectorsRequest
-	9,  // 22: vector_pb.VectorService.GetVectors:input_type -> vector_pb.GetVectorsRequest
-	11, // 23: vector_pb.VectorService.DeleteVectors:input_type -> vector_pb.DeleteVectorsRequest
-	13, // 24: vector_pb.VectorService.ListVectors:input_type -> vector_pb.ListVectorsRequest
-	15, // 25: vector_pb.VectorService.QueryVectors:input_type -> vector_pb.QueryVectorsRequest
-	15, // 26: vector_pb.VectorService.QueryIndexedVectors:input_type -> vector_pb.QueryVectorsRequest
-	18, // 27: vector_pb.VectorService.FilterStats:input_type -> vector_pb.FilterStatsRequest
-	21, // 28: vector_pb.VectorService.MetadataKeys:input_type -> vector_pb.MetadataKeysRequest
-	24, // 29: vector_pb.VectorService.UpdateMetadataKey:input_type -> vector_pb.UpdateMetadataKeyRequest
-	3,  // 30: vector_pb.VectorService.CreateIndex:output_type -> vector_pb.CreateIndexResponse
-	5,  // 31: vector_pb.VectorService.DropIndex:output_type -> vector_pb.DropIndexResponse
-	8,  // 32: vector_pb.VectorService.PutVectors:output_type -> vector_pb.PutVectorsResponse
-	10, // 33: vector_pb.VectorService.GetVectors:output_type -> vector_pb.GetVectorsResponse
-	12, // 34: vector_pb.VectorService.DeleteVectors:output_type -> vector_pb.DeleteVectorsResponse
-	14, // 35: vector_pb.VectorService.ListVectors:output_type -> vector_pb.ListVectorsResponse
-	17, // 36: vector_pb.VectorService.QueryVectors:output_type -> vector_pb.QueryVectorsResponse
-	17, // 37: vector_pb.VectorService.QueryIndexedVectors:output_type -> vector_pb.QueryVectorsResponse
-	20, // 38: vector_pb.VectorService.FilterStats:output_type -> vector_pb.FilterStatsResponse
-	23, // 39: vector_pb.VectorService.MetadataKeys:output_type -> vector_pb.MetadataKeysResponse
-	23, // 40: vector_pb.VectorService.UpdateMetadataKey:output_type -> vector_pb.MetadataKeysResponse
-	30, // [30:41] is the sub-list for method output_type
-	19, // [19:30] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	25, // 2: vector_pb.CreateIndexRequest.text_search_fields:type_name -> vector_pb.TextSearchField
+	1,  // 3: vector_pb.DropIndexRequest.table:type_name -> vector_pb.Table
+	29, // 4: vector_pb.Vector.metadata:type_name -> google.protobuf.Struct
+	1,  // 5: vector_pb.PutVectorsRequest.table:type_name -> vector_pb.Table
+	6,  // 6: vector_pb.PutVectorsRequest.vectors:type_name -> vector_pb.Vector
+	1,  // 7: vector_pb.GetVectorsRequest.table:type_name -> vector_pb.Table
+	6,  // 8: vector_pb.GetVectorsResponse.vectors:type_name -> vector_pb.Vector
+	1,  // 9: vector_pb.DeleteVectorsRequest.table:type_name -> vector_pb.Table
+	1,  // 10: vector_pb.ListVectorsRequest.table:type_name -> vector_pb.Table
+	6,  // 11: vector_pb.ListVectorsResponse.vectors:type_name -> vector_pb.Vector
+	1,  // 12: vector_pb.QueryVectorsRequest.table:type_name -> vector_pb.Table
+	29, // 13: vector_pb.QueryResult.metadata:type_name -> google.protobuf.Struct
+	16, // 14: vector_pb.QueryVectorsResponse.vectors:type_name -> vector_pb.QueryResult
+	1,  // 15: vector_pb.FilterStatsRequest.table:type_name -> vector_pb.Table
+	19, // 16: vector_pb.FilterStatsResponse.keys:type_name -> vector_pb.FilterKeyStats
+	1,  // 17: vector_pb.MetadataKeysRequest.table:type_name -> vector_pb.Table
+	22, // 18: vector_pb.MetadataKeysResponse.keys:type_name -> vector_pb.MetadataKey
+	1,  // 19: vector_pb.UpdateMetadataKeyRequest.table:type_name -> vector_pb.Table
+	1,  // 20: vector_pb.TextSearchFieldsRequest.table:type_name -> vector_pb.Table
+	25, // 21: vector_pb.TextSearchFieldsResponse.fields:type_name -> vector_pb.TextSearchField
+	1,  // 22: vector_pb.UpdateTextSearchFieldsRequest.table:type_name -> vector_pb.Table
+	25, // 23: vector_pb.UpdateTextSearchFieldsRequest.add:type_name -> vector_pb.TextSearchField
+	2,  // 24: vector_pb.VectorService.CreateIndex:input_type -> vector_pb.CreateIndexRequest
+	4,  // 25: vector_pb.VectorService.DropIndex:input_type -> vector_pb.DropIndexRequest
+	7,  // 26: vector_pb.VectorService.PutVectors:input_type -> vector_pb.PutVectorsRequest
+	9,  // 27: vector_pb.VectorService.GetVectors:input_type -> vector_pb.GetVectorsRequest
+	11, // 28: vector_pb.VectorService.DeleteVectors:input_type -> vector_pb.DeleteVectorsRequest
+	13, // 29: vector_pb.VectorService.ListVectors:input_type -> vector_pb.ListVectorsRequest
+	15, // 30: vector_pb.VectorService.QueryVectors:input_type -> vector_pb.QueryVectorsRequest
+	15, // 31: vector_pb.VectorService.QueryIndexedVectors:input_type -> vector_pb.QueryVectorsRequest
+	18, // 32: vector_pb.VectorService.FilterStats:input_type -> vector_pb.FilterStatsRequest
+	21, // 33: vector_pb.VectorService.MetadataKeys:input_type -> vector_pb.MetadataKeysRequest
+	24, // 34: vector_pb.VectorService.UpdateMetadataKey:input_type -> vector_pb.UpdateMetadataKeyRequest
+	26, // 35: vector_pb.VectorService.TextSearchFields:input_type -> vector_pb.TextSearchFieldsRequest
+	28, // 36: vector_pb.VectorService.UpdateTextSearchFields:input_type -> vector_pb.UpdateTextSearchFieldsRequest
+	3,  // 37: vector_pb.VectorService.CreateIndex:output_type -> vector_pb.CreateIndexResponse
+	5,  // 38: vector_pb.VectorService.DropIndex:output_type -> vector_pb.DropIndexResponse
+	8,  // 39: vector_pb.VectorService.PutVectors:output_type -> vector_pb.PutVectorsResponse
+	10, // 40: vector_pb.VectorService.GetVectors:output_type -> vector_pb.GetVectorsResponse
+	12, // 41: vector_pb.VectorService.DeleteVectors:output_type -> vector_pb.DeleteVectorsResponse
+	14, // 42: vector_pb.VectorService.ListVectors:output_type -> vector_pb.ListVectorsResponse
+	17, // 43: vector_pb.VectorService.QueryVectors:output_type -> vector_pb.QueryVectorsResponse
+	17, // 44: vector_pb.VectorService.QueryIndexedVectors:output_type -> vector_pb.QueryVectorsResponse
+	20, // 45: vector_pb.VectorService.FilterStats:output_type -> vector_pb.FilterStatsResponse
+	23, // 46: vector_pb.VectorService.MetadataKeys:output_type -> vector_pb.MetadataKeysResponse
+	23, // 47: vector_pb.VectorService.UpdateMetadataKey:output_type -> vector_pb.MetadataKeysResponse
+	27, // 48: vector_pb.VectorService.TextSearchFields:output_type -> vector_pb.TextSearchFieldsResponse
+	27, // 49: vector_pb.VectorService.UpdateTextSearchFields:output_type -> vector_pb.TextSearchFieldsResponse
+	37, // [37:50] is the sub-list for method output_type
+	24, // [24:37] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_vector_proto_init() }
@@ -1772,7 +2029,7 @@ func file_vector_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vector_proto_rawDesc), len(file_vector_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   24,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
