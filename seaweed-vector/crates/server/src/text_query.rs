@@ -18,8 +18,8 @@ use weed_vector_core::text_search;
 
 use crate::pb::vector as pb;
 use crate::service::{
-    KEY_COLUMN, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page,
-    paged_probes, take_page_lease, within_deadline,
+    KEY_COLUMN, MAX_TIE_FETCH, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid,
+    page, paged_probes, take_page_lease, ties_past_fetch, within_deadline,
 };
 
 const RRF_K: f64 = 60.0;
@@ -326,32 +326,37 @@ impl VectorServer {
                     resolved.dimension
                 )));
             }
-            let mut hits = query::ann(
-                &dataset,
-                &resolved,
-                &Query {
-                    vector: query.query_vector.clone(),
-                    k: if paged {
-                        window.saturating_add(window.min(TIE_MARGIN))
-                    } else {
-                        window
-                    },
-                    filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
-                    postfilter: false,
-                    distance: index::distance_metric(&dataset, VECTOR_COLUMN),
-                    nprobes,
-                    index_segments: None,
-                    fragments: None,
-                    exact_match_limit: self.exact_match_limit,
+            let mut ann = Query {
+                vector: query.query_vector.clone(),
+                k: if paged {
+                    window.saturating_add(window.min(TIE_MARGIN))
+                } else {
+                    window
                 },
-            )
-            .await
-            .map_err(internal)?;
-            hits.sort_by(|a, b| {
-                a.distance
-                    .total_cmp(&b.distance)
-                    .then_with(|| a.key.cmp(&b.key))
-            });
+                filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
+                postfilter: false,
+                distance: index::distance_metric(&dataset, VECTOR_COLUMN),
+                nprobes,
+                index_segments: None,
+                fragments: None,
+                exact_match_limit: self.exact_match_limit,
+            };
+            // A paged hybrid query widens the vector fetch until the ties at
+            // the window's cut end, so the cut falls by key.
+            let mut hits = loop {
+                let mut hits = query::ann(&dataset, &resolved, &ann)
+                    .await
+                    .map_err(internal)?;
+                hits.sort_by(|a, b| {
+                    a.distance
+                        .total_cmp(&b.distance)
+                        .then_with(|| a.key.cmp(&b.key))
+                });
+                if !paged || !ties_past_fetch(&hits, window, ann.k) || ann.k >= MAX_TIE_FETCH {
+                    break hits;
+                }
+                ann.k = ann.k.saturating_mul(2).min(MAX_TIE_FETCH);
+            };
             hits.truncate(window);
             let vector: Vec<VectorHit> = hits
                 .into_iter()
