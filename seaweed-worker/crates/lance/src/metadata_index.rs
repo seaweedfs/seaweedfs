@@ -971,12 +971,22 @@ pub(crate) async fn build_segments(
             .create_index_builder(&[column], index_type, params)
             .name(name.clone())
             .replace(true)
-            .fragments(chunk)
+            .fragments(chunk.clone())
             .execute_uncommitted()
             .await?;
         // An inverted index built over some fragments leaves a shard that
-        // becomes the segment's files once merged.
-        if index_type == IndexType::Inverted {
+        // becomes the segment's files once merged. Fragments with no tokens
+        // leave none: an empty segment covers them instead.
+        if index_type == IndexType::Inverted && segment.files.as_ref().is_some_and(Vec::is_empty) {
+            segment = dataset
+                .create_index_builder(&[column], index_type, params)
+                .name(name.clone())
+                .replace(true)
+                .train(false)
+                .execute_uncommitted()
+                .await?;
+            segment.fragment_bitmap = Some(chunk.into_iter().collect());
+        } else if index_type == IndexType::Inverted {
             dataset
                 .merge_index_metadata(
                     &segment.uuid,

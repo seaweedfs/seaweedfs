@@ -773,6 +773,30 @@ mod tests {
         assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
     }
 
+    #[tokio::test]
+    async fn rows_without_the_field_are_covered_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        dataset = upsert(dataset, 1002..1003).await;
+        run(
+            &mut dataset,
+            "author",
+            Action::Maintain,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        assert!(metadata_index::unindexed(&dataset, &segments).is_empty());
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1000));
+        compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1000));
+    }
+
     /// The files of index segment `uuid`, with their sizes.
     fn index_files(dir: &tempfile::TempDir, uuid: uuid::Uuid) -> Vec<(String, u64)> {
         let mut files: Vec<(String, u64)> =
