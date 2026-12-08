@@ -848,7 +848,7 @@ fn generic(err: anyhow::Error) -> Error {
     }
 }
 
-/// Lance commits with a conditional put and never copies or renames.
+/// Lance commits with a conditional put and never renames.
 fn not_implemented(operation: &str) -> Error {
     Error::NotImplemented {
         operation: operation.to_string(),
@@ -1239,8 +1239,22 @@ impl ObjectStore for DirectStore {
         Ok(result)
     }
 
-    async fn copy_opts(&self, _from: &Path, _to: &Path, _options: CopyOptions) -> Result<()> {
-        Err(not_implemented("copy"))
+    /// A read and a write through this store, so the copy is encrypted as
+    /// any other write is. Merging an inverted index's shards copies its
+    /// partition files.
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        let bytes = self
+            .get_opts(from, GetOptions::default())
+            .await?
+            .bytes()
+            .await?;
+        let mode = match options.mode {
+            object_store::CopyMode::Overwrite => PutMode::Overwrite,
+            object_store::CopyMode::Create => PutMode::Create,
+        };
+        self.put_opts(to, PutPayload::from(bytes), PutOptions::from(mode))
+            .await
+            .map(|_| ())
     }
 
     async fn rename_opts(&self, _from: &Path, _to: &Path, _options: RenameOptions) -> Result<()> {
@@ -2678,6 +2692,33 @@ mod tests {
             .unwrap();
         let got = store.get(&path).await.unwrap().bytes().await.unwrap();
         assert_eq!(got, Bytes::from_static(b"again"));
+    }
+
+    #[tokio::test]
+    async fn copies_read_and_write_through_the_store() {
+        let fake = Arc::new(Fake::default());
+        let store = writing_store(fake.clone(), no_keys(), 4096, false, false);
+        let from = Path::from("vector/idx/_indices/u/part_0_tokens.lance");
+        let to = Path::from("vector/idx/_indices/u/tokens.lance");
+        let body = Bytes::from(vec![7u8; 10_000]);
+        store.put(&from, body.clone().into()).await.unwrap();
+        store.copy(&from, &to).await.unwrap();
+        assert_eq!(store.get(&to).await.unwrap().bytes().await.unwrap(), body);
+        assert_eq!(
+            entry_of(&fake, "vector/idx/_indices/u/tokens.lance")
+                .chunks
+                .len(),
+            3
+        );
+        let exists = store.copy_if_not_exists(&from, &to).await.unwrap_err();
+        assert!(matches!(exists, Error::AlreadyExists { .. }), "{exists}");
+        assert!(matches!(
+            store
+                .copy(&Path::from("vector/idx/missing"), &to)
+                .await
+                .unwrap_err(),
+            Error::NotFound { .. }
+        ));
     }
 
     /// A store writing through `fake` into a cluster whose digest is `digest`,
