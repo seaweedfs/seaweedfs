@@ -202,11 +202,11 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// CopyObject copies the whole object: S3 refuses a range rather than
 	// ignore it. A part of an object is copied with UploadPartCopy.
-	if r.Header.Get("Range") != "" {
+	if strings.Join(r.Header.Values("Range"), "") != "" {
 		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "RANGE is not supported in Copy!")
 		return
 	}
-	if r.Header.Get("x-amz-copy-source-range") != "" {
+	if strings.Join(r.Header.Values("x-amz-copy-source-range"), "") != "" {
 		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Illegal copy header")
 		return
 	}

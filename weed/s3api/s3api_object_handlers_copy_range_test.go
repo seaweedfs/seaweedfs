@@ -19,10 +19,13 @@ func TestCopyObjectRefusesARange(t *testing.T) {
 	const bucket = "copy-range"
 	for _, tt := range []struct {
 		name, header, wantMessage string
+		values                    []string
 	}{
 		{name: "no range"},
 		{name: "Range", header: "Range", wantMessage: "RANGE is not supported in Copy!"},
 		{name: "x-amz-copy-source-range", header: "x-amz-copy-source-range", wantMessage: "Illegal copy header"},
+		{name: "Range after an empty one", header: "Range", wantMessage: "RANGE is not supported in Copy!", values: []string{"", "bytes=0-1"}},
+		{name: "x-amz-copy-source-range after an empty one", header: "x-amz-copy-source-range", wantMessage: "Illegal copy header", values: []string{"", "bytes=0-1"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}
@@ -36,7 +39,9 @@ func TestCopyObjectRefusesARange(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "/"+bucket+"/dest", nil)
 			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": "dest"})
 			req.Header.Set("X-Amz-Copy-Source", "/"+bucket+"/source")
-			if tt.header != "" {
+			if tt.values != nil {
+				req.Header[http.CanonicalHeaderKey(tt.header)] = tt.values
+			} else if tt.header != "" {
 				req.Header.Set(tt.header, "bytes=0-1")
 			}
 			rr := httptest.NewRecorder()
