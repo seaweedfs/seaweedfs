@@ -122,7 +122,7 @@ func (v *ChunkCacheVolume) isOpen() bool {
 func (v *ChunkCacheVolume) doReset() error {
 	v.Shutdown()
 	fn := v.fileName + ".dat"
-	if err := os.Truncate(fn, 0); err != nil {
+	if err := os.Truncate(fn, 0); err != nil && !os.IsNotExist(err) {
 		// Its chunks would stay on the disk with no map to find them.
 		return fmt.Errorf("truncate %s: %w", fn, err)
 	}

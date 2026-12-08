@@ -180,6 +180,27 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 	}
 }
 
+// A cache file removed from the disk under the cache, as by a cleaner of the
+// temp directory, holds no chunks: rotating it in creates it anew.
+func TestRotationRecreatesACacheFileRemovedFromDisk(t *testing.T) {
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	defer cache.Shutdown()
+
+	layer := cache.diskCaches[1]
+	lastFile := layer.diskCaches[len(layer.diskCaches)-1]
+	lastFile.Shutdown() // Windows removes no open file
+	if err := os.Remove(lastFile.fileName + ".dat"); err != nil {
+		t.Fatal(err)
+	}
+
+	next := fillFiles(t, cache, 1, 1)
+	fid, data := testChunk(next)
+	cache.SetChunk(fid, data)
+	if !cachedChunk(cache, fid, data) {
+		t.Fatalf("chunk not cached in the file rotated in after it was removed from disk")
+	}
+}
+
 // openFDCount returns the number of open file descriptors for the current
 // process, or -1 where it cannot be determined (e.g. Windows).
 // Readdirnames is used instead of os.ReadDir because the latter stats every
