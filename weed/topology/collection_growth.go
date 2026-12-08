@@ -3,6 +3,9 @@ package topology
 import (
 	"sync"
 	"sync/atomic"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 // growthFence keeps volume growth and assigns out of a collection being
@@ -71,6 +74,41 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 
 func (c *Collection) isDeleting() bool {
 	return c.growth.deleting.Load() > 0
+}
+
+// MarkFencedVolumesReadOnly lists, in each location, the volumes it announces
+// that belong to a collection a delete fenced as read-only. No assign places a
+// write in them while the delete runs, and a client must not go on writing
+// there with file ids it was handed before the fence, as the filer's assign
+// pool would.
+func (t *Topology) MarkFencedVolumesReadOnly(locations ...*master_pb.VolumeLocation) {
+	var fenced []*Collection
+	for _, item := range t.collectionMap.Items() {
+		if c := item.(*Collection); c.isDeleting() {
+			fenced = append(fenced, c)
+		}
+	}
+	if len(fenced) == 0 {
+		return
+	}
+	for _, location := range locations {
+		readOnly := make(map[uint32]bool, len(location.ReadOnlyVids))
+		for _, vid := range location.ReadOnlyVids {
+			readOnly[vid] = true
+		}
+		for _, vid := range location.NewVids {
+			if readOnly[vid] {
+				continue
+			}
+			for _, c := range fenced {
+				if c.Lookup(needle.VolumeId(vid)) != nil {
+					location.ReadOnlyVids = append(location.ReadOnlyVids, vid)
+					readOnly[vid] = true
+					break
+				}
+			}
+		}
+	}
 }
 
 func (c *Collection) unlockForGrowth() {
