@@ -731,6 +731,11 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 		if err != nil {
 			return nil, err
 		}
+		if w := fs.openUpload(absPath); w != nil && !entry.IsDirectory {
+			if err := w.stat(entry); err != nil {
+				return nil, err
+			}
+		}
 		fi := &EnhancedFileInfo{FileInfo: FileInfoFromEntry(entry), uid: entry.Attributes.Uid, gid: entry.Attributes.Gid}
 		return listerat([]os.FileInfo{fi}), nil
 	}
