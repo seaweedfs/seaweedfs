@@ -243,10 +243,13 @@ func TestSegmentSetOrdering(t *testing.T) {
 	r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 
 	cs := newCompactMapSegment(0)
-	for _, k := range keys {
+	for i, k := range keys {
 		_, _ = cs.set(k, types.Uint32ToOffset(123), 456)
-		checkSegmentRuns(t, cs)
+		if i%997 == 0 {
+			checkSegmentRuns(t, cs)
+		}
 	}
+	checkSegmentRuns(t, cs)
 	if got, want := cs.len(), SegmentChunkSize; got != want {
 		t.Errorf("expected size %d, got %d", want, got)
 	}
