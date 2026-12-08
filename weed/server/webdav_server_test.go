@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
@@ -1313,22 +1314,40 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 	}
 }
 
-// a folder deleted while a replacing PUT's body arrives is not brought back
-// by the create at Close
-func TestPutReplaceRechecksParent(t *testing.T) {
-	filer := newUploadFiler(t)
-	filer.dirs["/d"] = true
-	filer.files = map[string]bool{"/d/f.txt": true}
-	filer.existing = map[string]*filer_pb.Entry{"/d/f.txt": {
-		Name:       "f.txt",
-		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
-	}}
-	body := &cutBody{data: "new-file", err: io.EOF, atEnd: func() { delete(filer.dirs, "/d") }}
-	rec := httptest.NewRecorder()
-	davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, httptest.NewRequest("PUT", "/d/f.txt", body))
+// a replacing PUT that Close refuses to store stores nothing and deletes the
+// chunks it saved; a folder deleted while the body arrived is not brought
+// back by the create at Close
+func TestPutReplaceRefusedAtClose(t *testing.T) {
+	big := strings.Repeat("x", 1<<20+10) // crosses a buffer flush
+	for _, tc := range []struct {
+		name   string
+		change func(*uploadFiler)
+	}{
+		{name: "folder deleted", change: func(f *uploadFiler) { delete(f.dirs, "/d") }},
+		{name: "file locked", change: func(f *uploadFiler) {
+			f.existing["/d/f.txt"].Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := newUploadFiler(t)
+			filer.dirs["/d"] = true
+			filer.files = map[string]bool{"/d/f.txt": true}
+			filer.existing = map[string]*filer_pb.Entry{"/d/f.txt": {
+				Name:       "f.txt",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+			}}
+			volume := startDeleteRecordingVolume(t, filer)
+			fs := newTestDavFS(t, filer)
+			fs.option.MaxMB = 1
+			body := &cutBody{data: big, err: io.EOF, atEnd: func() { tc.change(filer) }}
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/d/f.txt", body))
 
-	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
-	assert.Nil(t, filer.req, "the create at Close brought the folder back")
+			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+			assert.Nil(t, filer.req, "the create at Close stored the file")
+			assert.ElementsMatch(t, []string{uploadFid, uploadFid}, volume.fileIds())
+		})
+	}
 }
 
 // deleteRecordingVolume is a volume server's gRPC side that records the

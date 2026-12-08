@@ -965,6 +965,16 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		}
 		f.bufWriter.CloseFunc = func() error {
 
+			err := f.fs.checkWritable(ctx, f.name)
+			if err == nil && f.replacing {
+				// the create below would bring back a folder deleted meanwhile
+				err = f.fs.checkParentDir(ctx, dir)
+			}
+			if err != nil {
+				f.fs.deleteChunks(f.saved)
+				return err
+			}
+
 			// no chunk deleter here: a failed fold reports the blobs it saved
 			manifestedChunks, manifestErr := filer.MaybeManifestize(f.saveDataAsChunk, nil, f.entry.GetChunks())
 			if manifestErr != nil {
@@ -974,15 +984,6 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.entry.Chunks = manifestedChunks
 			}
 
-			if err := f.fs.checkWritable(ctx, f.name); err != nil {
-				return err
-			}
-			// the create below would bring back a folder deleted meanwhile
-			if f.replacing {
-				if err := f.fs.checkParentDir(ctx, dir); err != nil {
-					return err
-				}
-			}
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 				f.entry.Attributes.Mtime = putMtime(f.requestContext())
 				f.entry.Attributes.Md5 = f.contentMd5()
