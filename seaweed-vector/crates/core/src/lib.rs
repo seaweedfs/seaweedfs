@@ -13,6 +13,7 @@ pub mod maintenance;
 pub mod query;
 pub mod segments;
 pub mod table;
+pub mod text_search;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
