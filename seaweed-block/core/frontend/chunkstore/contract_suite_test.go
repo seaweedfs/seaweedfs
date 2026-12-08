@@ -296,6 +296,56 @@ func TestE9DeadlinesAreNeverAPass(t *testing.T) {
 	}
 }
 
+// E9's run of refusals on scripted filer answers (r: the master's refusal,
+// f: the filer's own timeout, d: the caller's deadline; the tail repeats
+// once the script ends): a filer timeout keeps the run, a caller's deadline
+// breaks it, and three no-answers in a row end the cell UNKNOWN.
+func TestE9RefusalRunAcrossFilerTimeouts(t *testing.T) {
+	answers := map[byte]func() (error, error){
+		'r': func() (error, error) {
+			return filerAssignAnswer("assign volume: No writable volumes: Only has too few racks for the replica placement")
+		},
+		'f': func() (error, error) {
+			return filerAssignAnswer("assign volume: rpc error: code = DeadlineExceeded desc = context deadline exceeded")
+		},
+		'd': func() (error, error) { return nil, context.DeadlineExceeded },
+	}
+	for _, c := range []struct {
+		name, script string
+		tail         byte
+		pass         bool
+	}{
+		{"refusals around filer timeouts", "rfrfr", 'd', true},
+		{"three filer timeouts", "rrfff", 'r', false},
+		{"a caller deadline breaks the run", "rrdrr", 'd', false},
+	} {
+		skipped := false
+		ok := t.Run(c.name, func(t *testing.T) {
+			defer func() { skipped = t.Skipped() }()
+			tg := memContractTargetWith(t, false, "")
+			tg.name = "mem-scripted"
+			open := tg.topology
+			tg.topology = func(t *testing.T, kind topologyKind) contractTopology {
+				tp := open(t, kind)
+				calls := 0
+				tp.assign = func(*testing.T) (error, error) {
+					a := c.tail
+					if calls < len(c.script) {
+						a = c.script[calls]
+					}
+					calls++
+					return answers[a]()
+				}
+				return tp
+			}
+			cellRackLossAssign(t, tg, "/contract/"+tg.name+"/E9_RackLossAssign")
+		})
+		if ok && skipped == c.pass {
+			t.Errorf("%s (%s then %c): E9 ended skipped=%v, want PASS=%v", c.name, c.script, c.tail, skipped, c.pass)
+		}
+	}
+}
+
 // needMode fails a fake that lacks a mode and skips a real target.
 func needMode(t *testing.T, tg contractTarget, mode string) {
 	t.Helper()
