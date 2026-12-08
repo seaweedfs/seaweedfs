@@ -897,14 +897,6 @@ async fn do_heartbeat(
                                 return ended;
                             }
                         }
-                        let metrics_changed = apply_metrics_push_settings(
-                            state,
-                            &hb_resp.metrics_address,
-                            hb_resp.metrics_interval_seconds,
-                        );
-                        if metrics_changed {
-                            state.metrics_notify.notify_waiters();
-                        }
                     }
                     Some(Answer::Closed) | None => return Ok(None),
                     Some(Answer::Failed(e)) => return Err(Box::new(e)),
@@ -3021,6 +3013,53 @@ mod tests {
             "redial after losing a registered stream took {:?}",
             elapsed
         );
+    }
+
+    // The master sends the push gateway settings only with its configuration,
+    // so a heartbeat answer, whose metrics fields are never set, must leave
+    // them alone. Mirrors Go, which reads them only in checkWithMaster.
+    #[tokio::test]
+    async fn test_heartbeat_answer_keeps_metrics_push_settings() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let master = format!("127.0.0.1:{}.{}", port, port);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(DroppingLeader)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut config = test_config();
+        config.master_addresses = vec![master.clone()];
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        assert!(apply_metrics_push_settings(&state, "pushgateway:9091", 15));
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+
+        heartbeat_once(
+            &config,
+            &state,
+            &master,
+            Duration::from_secs(3),
+            &mut shutdown_rx,
+            &mut None,
+            &mut 0,
+            &mut SilentMasterSkip::new(SILENT_MASTER_SKIP),
+        )
+        .await;
+
+        assert_eq!(
+            state
+                .store
+                .read()
+                .unwrap()
+                .volume_size_limit
+                .load(Ordering::Relaxed),
+            1 << 30,
+            "the heartbeat answer was not handled"
+        );
+        let runtime = state.metrics_runtime.read().unwrap();
+        assert_eq!(runtime.push_gateway.address, "pushgateway:9091");
+        assert_eq!(runtime.push_gateway.interval_seconds, 15);
     }
 
     /// How a master looks to the heartbeat stream: `Pulses` answers the first
