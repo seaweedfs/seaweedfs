@@ -1359,11 +1359,11 @@ func (t *Topology) flagDuplicateVolumeId(v storage.VolumeInfo, dn *DataNode) {
 	}
 	quarantine := func(n *DataNode, vl *VolumeLayout) {
 		q := quarantinedVolume{n.Id(), v.Id}
+		t.quarantineLock.Lock()
 		reported := false
 		if vi, err := n.GetVolumesById(v.Id); err == nil {
 			reported = vi.ReadOnly
 		}
-		t.quarantineLock.Lock()
 		_, loaded := t.quarantinedVolumeIds.LoadOrStore(q, quarantinedVolumeState{reported: reported})
 		if vl != nil {
 			vl.SetVolumeQuarantined(n, v.Id)
