@@ -32,6 +32,7 @@ const (
 	VectorService_UpdateMetadataKey_FullMethodName      = "/vector_pb.VectorService/UpdateMetadataKey"
 	VectorService_TextSearchFields_FullMethodName       = "/vector_pb.VectorService/TextSearchFields"
 	VectorService_UpdateTextSearchFields_FullMethodName = "/vector_pb.VectorService/UpdateTextSearchFields"
+	VectorService_QueryTextVectors_FullMethodName       = "/vector_pb.VectorService/QueryTextVectors"
 )
 
 // VectorServiceClient is the client API for VectorService service.
@@ -63,6 +64,9 @@ type VectorServiceClient interface {
 	// Add or delete text-search fields as one checked change: an added field
 	// builds in the maintenance worker, a deleted one stops serving at once.
 	UpdateTextSearchFields(ctx context.Context, in *UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (*TextSearchFieldsResponse, error)
+	// A query with text-search terms, alone or with a vector; an engine
+	// without full-text search answers Unimplemented.
+	QueryTextVectors(ctx context.Context, in *QueryTextVectorsRequest, opts ...grpc.CallOption) (*QueryTextVectorsResponse, error)
 }
 
 type vectorServiceClient struct {
@@ -203,6 +207,16 @@ func (c *vectorServiceClient) UpdateTextSearchFields(ctx context.Context, in *Up
 	return out, nil
 }
 
+func (c *vectorServiceClient) QueryTextVectors(ctx context.Context, in *QueryTextVectorsRequest, opts ...grpc.CallOption) (*QueryTextVectorsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(QueryTextVectorsResponse)
+	err := c.cc.Invoke(ctx, VectorService_QueryTextVectors_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VectorServiceServer is the server API for VectorService service.
 // All implementations must embed UnimplementedVectorServiceServer
 // for forward compatibility.
@@ -232,6 +246,9 @@ type VectorServiceServer interface {
 	// Add or delete text-search fields as one checked change: an added field
 	// builds in the maintenance worker, a deleted one stops serving at once.
 	UpdateTextSearchFields(context.Context, *UpdateTextSearchFieldsRequest) (*TextSearchFieldsResponse, error)
+	// A query with text-search terms, alone or with a vector; an engine
+	// without full-text search answers Unimplemented.
+	QueryTextVectors(context.Context, *QueryTextVectorsRequest) (*QueryTextVectorsResponse, error)
 	mustEmbedUnimplementedVectorServiceServer()
 }
 
@@ -280,6 +297,9 @@ func (UnimplementedVectorServiceServer) TextSearchFields(context.Context, *TextS
 }
 func (UnimplementedVectorServiceServer) UpdateTextSearchFields(context.Context, *UpdateTextSearchFieldsRequest) (*TextSearchFieldsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateTextSearchFields not implemented")
+}
+func (UnimplementedVectorServiceServer) QueryTextVectors(context.Context, *QueryTextVectorsRequest) (*QueryTextVectorsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method QueryTextVectors not implemented")
 }
 func (UnimplementedVectorServiceServer) mustEmbedUnimplementedVectorServiceServer() {}
 func (UnimplementedVectorServiceServer) testEmbeddedByValue()                       {}
@@ -536,6 +556,24 @@ func _VectorService_UpdateTextSearchFields_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VectorService_QueryTextVectors_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryTextVectorsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VectorServiceServer).QueryTextVectors(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VectorService_QueryTextVectors_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VectorServiceServer).QueryTextVectors(ctx, req.(*QueryTextVectorsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VectorService_ServiceDesc is the grpc.ServiceDesc for VectorService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -594,6 +632,10 @@ var VectorService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UpdateTextSearchFields",
 			Handler:    _VectorService_UpdateTextSearchFields_Handler,
+		},
+		{
+			MethodName: "QueryTextVectors",
+			Handler:    _VectorService_QueryTextVectors_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

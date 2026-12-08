@@ -1840,6 +1840,318 @@ func (x *UpdateTextSearchFieldsRequest) GetDelete() []string {
 	return nil
 }
 
+type QueryText struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MetadataKey   string                 `protobuf:"bytes,1,opt,name=metadata_key,json=metadataKey,proto3" json:"metadata_key,omitempty"`
+	Text          string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryText) Reset() {
+	*x = QueryText{}
+	mi := &file_vector_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryText) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryText) ProtoMessage() {}
+
+func (x *QueryText) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryText.ProtoReflect.Descriptor instead.
+func (*QueryText) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *QueryText) GetMetadataKey() string {
+	if x != nil {
+		return x.MetadataKey
+	}
+	return ""
+}
+
+func (x *QueryText) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+type QueryTextVectorsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The vector (possibly empty), filter, top_k, return flags and paging.
+	Query         *QueryVectorsRequest `protobuf:"bytes,1,opt,name=query,proto3" json:"query,omitempty"`
+	Texts         []*QueryText         `protobuf:"bytes,2,rep,name=texts,proto3" json:"texts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryTextVectorsRequest) Reset() {
+	*x = QueryTextVectorsRequest{}
+	mi := &file_vector_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryTextVectorsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryTextVectorsRequest) ProtoMessage() {}
+
+func (x *QueryTextVectorsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryTextVectorsRequest.ProtoReflect.Descriptor instead.
+func (*QueryTextVectorsRequest) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *QueryTextVectorsRequest) GetQuery() *QueryVectorsRequest {
+	if x != nil {
+		return x.Query
+	}
+	return nil
+}
+
+func (x *QueryTextVectorsRequest) GetTexts() []*QueryText {
+	if x != nil {
+		return x.Texts
+	}
+	return nil
+}
+
+type Bm25Score struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MetadataKey   string                 `protobuf:"bytes,1,opt,name=metadata_key,json=metadataKey,proto3" json:"metadata_key,omitempty"`
+	Score         float32                `protobuf:"fixed32,2,opt,name=score,proto3" json:"score,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Bm25Score) Reset() {
+	*x = Bm25Score{}
+	mi := &file_vector_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Bm25Score) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Bm25Score) ProtoMessage() {}
+
+func (x *Bm25Score) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Bm25Score.ProtoReflect.Descriptor instead.
+func (*Bm25Score) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *Bm25Score) GetMetadataKey() string {
+	if x != nil {
+		return x.MetadataKey
+	}
+	return ""
+}
+
+func (x *Bm25Score) GetScore() float32 {
+	if x != nil {
+		return x.Score
+	}
+	return 0
+}
+
+type TextQueryResult struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Key      string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Metadata *structpb.Struct       `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Data     []float32              `protobuf:"fixed32,3,rep,packed,name=data,proto3" json:"data,omitempty"`
+	// The RRF score of a hybrid query.
+	Fused *float32 `protobuf:"fixed32,4,opt,name=fused,proto3,oneof" json:"fused,omitempty"`
+	// The fields the hit matched, in request order.
+	Bm25Scores []*Bm25Score `protobuf:"bytes,5,rep,name=bm25_scores,json=bm25Scores,proto3" json:"bm25_scores,omitempty"`
+	// Lance's distance, set when the hit is in the vector ranking.
+	VectorDistance *float32 `protobuf:"fixed32,6,opt,name=vector_distance,json=vectorDistance,proto3,oneof" json:"vector_distance,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TextQueryResult) Reset() {
+	*x = TextQueryResult{}
+	mi := &file_vector_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TextQueryResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TextQueryResult) ProtoMessage() {}
+
+func (x *TextQueryResult) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TextQueryResult.ProtoReflect.Descriptor instead.
+func (*TextQueryResult) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *TextQueryResult) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *TextQueryResult) GetMetadata() *structpb.Struct {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *TextQueryResult) GetData() []float32 {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *TextQueryResult) GetFused() float32 {
+	if x != nil && x.Fused != nil {
+		return *x.Fused
+	}
+	return 0
+}
+
+func (x *TextQueryResult) GetBm25Scores() []*Bm25Score {
+	if x != nil {
+		return x.Bm25Scores
+	}
+	return nil
+}
+
+func (x *TextQueryResult) GetVectorDistance() float32 {
+	if x != nil && x.VectorDistance != nil {
+		return *x.VectorDistance
+	}
+	return 0
+}
+
+type QueryTextVectorsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Vectors       []*TextQueryResult     `protobuf:"bytes,1,rep,name=vectors,proto3" json:"vectors,omitempty"`
+	Version       uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	PageLease     string                 `protobuf:"bytes,3,opt,name=page_lease,json=pageLease,proto3" json:"page_lease,omitempty"`
+	TotalHits     uint32                 `protobuf:"varint,4,opt,name=total_hits,json=totalHits,proto3" json:"total_hits,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryTextVectorsResponse) Reset() {
+	*x = QueryTextVectorsResponse{}
+	mi := &file_vector_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryTextVectorsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryTextVectorsResponse) ProtoMessage() {}
+
+func (x *QueryTextVectorsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_vector_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryTextVectorsResponse.ProtoReflect.Descriptor instead.
+func (*QueryTextVectorsResponse) Descriptor() ([]byte, []int) {
+	return file_vector_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *QueryTextVectorsResponse) GetVectors() []*TextQueryResult {
+	if x != nil {
+		return x.Vectors
+	}
+	return nil
+}
+
+func (x *QueryTextVectorsResponse) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *QueryTextVectorsResponse) GetPageLease() string {
+	if x != nil {
+		return x.PageLease
+	}
+	return ""
+}
+
+func (x *QueryTextVectorsResponse) GetTotalHits() uint32 {
+	if x != nil {
+		return x.TotalHits
+	}
+	return 0
+}
+
 var File_vector_proto protoreflect.FileDescriptor
 
 const file_vector_proto_rawDesc = "" +
@@ -1976,13 +2288,39 @@ const file_vector_proto_rawDesc = "" +
 	"\x1dUpdateTextSearchFieldsRequest\x12&\n" +
 	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\x12,\n" +
 	"\x03add\x18\x02 \x03(\v2\x1a.vector_pb.TextSearchFieldR\x03add\x12\x16\n" +
-	"\x06delete\x18\x03 \x03(\tR\x06delete*V\n" +
+	"\x06delete\x18\x03 \x03(\tR\x06delete\"B\n" +
+	"\tQueryText\x12!\n" +
+	"\fmetadata_key\x18\x01 \x01(\tR\vmetadataKey\x12\x12\n" +
+	"\x04text\x18\x02 \x01(\tR\x04text\"{\n" +
+	"\x17QueryTextVectorsRequest\x124\n" +
+	"\x05query\x18\x01 \x01(\v2\x1e.vector_pb.QueryVectorsRequestR\x05query\x12*\n" +
+	"\x05texts\x18\x02 \x03(\v2\x14.vector_pb.QueryTextR\x05texts\"D\n" +
+	"\tBm25Score\x12!\n" +
+	"\fmetadata_key\x18\x01 \x01(\tR\vmetadataKey\x12\x14\n" +
+	"\x05score\x18\x02 \x01(\x02R\x05score\"\x8a\x02\n" +
+	"\x0fTextQueryResult\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x123\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x17.google.protobuf.StructR\bmetadata\x12\x12\n" +
+	"\x04data\x18\x03 \x03(\x02R\x04data\x12\x19\n" +
+	"\x05fused\x18\x04 \x01(\x02H\x00R\x05fused\x88\x01\x01\x125\n" +
+	"\vbm25_scores\x18\x05 \x03(\v2\x14.vector_pb.Bm25ScoreR\n" +
+	"bm25Scores\x12,\n" +
+	"\x0fvector_distance\x18\x06 \x01(\x02H\x01R\x0evectorDistance\x88\x01\x01B\b\n" +
+	"\x06_fusedB\x12\n" +
+	"\x10_vector_distance\"\xa8\x01\n" +
+	"\x18QueryTextVectorsResponse\x124\n" +
+	"\avectors\x18\x01 \x03(\v2\x1a.vector_pb.TextQueryResultR\avectors\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x04R\aversion\x12\x1d\n" +
+	"\n" +
+	"page_lease\x18\x03 \x01(\tR\tpageLease\x12\x1d\n" +
+	"\n" +
+	"total_hits\x18\x04 \x01(\rR\ttotalHits*V\n" +
 	"\x0eDistanceMetric\x12\x1f\n" +
 	"\x1bDISTANCE_METRIC_UNSPECIFIED\x10\x00\x12\x06\n" +
 	"\x02L2\x10\x01\x12\n" +
 	"\n" +
 	"\x06COSINE\x10\x02\x12\x0f\n" +
-	"\vDOT_PRODUCT\x10\x032\xc6\b\n" +
+	"\vDOT_PRODUCT\x10\x032\xa3\t\n" +
 	"\rVectorService\x12L\n" +
 	"\vCreateIndex\x12\x1d.vector_pb.CreateIndexRequest\x1a\x1e.vector_pb.CreateIndexResponse\x12F\n" +
 	"\tDropIndex\x12\x1b.vector_pb.DropIndexRequest\x1a\x1c.vector_pb.DropIndexResponse\x12I\n" +
@@ -1998,7 +2336,8 @@ const file_vector_proto_rawDesc = "" +
 	"\fMetadataKeys\x12\x1e.vector_pb.MetadataKeysRequest\x1a\x1f.vector_pb.MetadataKeysResponse\x12Y\n" +
 	"\x11UpdateMetadataKey\x12#.vector_pb.UpdateMetadataKeyRequest\x1a\x1f.vector_pb.MetadataKeysResponse\x12[\n" +
 	"\x10TextSearchFields\x12\".vector_pb.TextSearchFieldsRequest\x1a#.vector_pb.TextSearchFieldsResponse\x12g\n" +
-	"\x16UpdateTextSearchFields\x12(.vector_pb.UpdateTextSearchFieldsRequest\x1a#.vector_pb.TextSearchFieldsResponseB2Z0github.com/seaweedfs/seaweedfs/weed/pb/vector_pbb\x06proto3"
+	"\x16UpdateTextSearchFields\x12(.vector_pb.UpdateTextSearchFieldsRequest\x1a#.vector_pb.TextSearchFieldsResponse\x12[\n" +
+	"\x10QueryTextVectors\x12\".vector_pb.QueryTextVectorsRequest\x1a#.vector_pb.QueryTextVectorsResponseB2Z0github.com/seaweedfs/seaweedfs/weed/pb/vector_pbb\x06proto3"
 
 var (
 	file_vector_proto_rawDescOnce sync.Once
@@ -2013,7 +2352,7 @@ func file_vector_proto_rawDescGZIP() []byte {
 }
 
 var file_vector_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_vector_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_vector_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_vector_proto_goTypes = []any{
 	(DistanceMetric)(0),                   // 0: vector_pb.DistanceMetric
 	(*Table)(nil),                         // 1: vector_pb.Table
@@ -2044,14 +2383,19 @@ var file_vector_proto_goTypes = []any{
 	(*TextSearchFieldsRequest)(nil),       // 26: vector_pb.TextSearchFieldsRequest
 	(*TextSearchFieldsResponse)(nil),      // 27: vector_pb.TextSearchFieldsResponse
 	(*UpdateTextSearchFieldsRequest)(nil), // 28: vector_pb.UpdateTextSearchFieldsRequest
-	(*structpb.Struct)(nil),               // 29: google.protobuf.Struct
+	(*QueryText)(nil),                     // 29: vector_pb.QueryText
+	(*QueryTextVectorsRequest)(nil),       // 30: vector_pb.QueryTextVectorsRequest
+	(*Bm25Score)(nil),                     // 31: vector_pb.Bm25Score
+	(*TextQueryResult)(nil),               // 32: vector_pb.TextQueryResult
+	(*QueryTextVectorsResponse)(nil),      // 33: vector_pb.QueryTextVectorsResponse
+	(*structpb.Struct)(nil),               // 34: google.protobuf.Struct
 }
 var file_vector_proto_depIdxs = []int32{
 	1,  // 0: vector_pb.CreateIndexRequest.table:type_name -> vector_pb.Table
 	0,  // 1: vector_pb.CreateIndexRequest.distance_metric:type_name -> vector_pb.DistanceMetric
 	25, // 2: vector_pb.CreateIndexRequest.text_search_fields:type_name -> vector_pb.TextSearchField
 	1,  // 3: vector_pb.DropIndexRequest.table:type_name -> vector_pb.Table
-	29, // 4: vector_pb.Vector.metadata:type_name -> google.protobuf.Struct
+	34, // 4: vector_pb.Vector.metadata:type_name -> google.protobuf.Struct
 	1,  // 5: vector_pb.PutVectorsRequest.table:type_name -> vector_pb.Table
 	6,  // 6: vector_pb.PutVectorsRequest.vectors:type_name -> vector_pb.Vector
 	1,  // 7: vector_pb.GetVectorsRequest.table:type_name -> vector_pb.Table
@@ -2060,7 +2404,7 @@ var file_vector_proto_depIdxs = []int32{
 	1,  // 10: vector_pb.ListVectorsRequest.table:type_name -> vector_pb.Table
 	6,  // 11: vector_pb.ListVectorsResponse.vectors:type_name -> vector_pb.Vector
 	1,  // 12: vector_pb.QueryVectorsRequest.table:type_name -> vector_pb.Table
-	29, // 13: vector_pb.QueryResult.metadata:type_name -> google.protobuf.Struct
+	34, // 13: vector_pb.QueryResult.metadata:type_name -> google.protobuf.Struct
 	16, // 14: vector_pb.QueryVectorsResponse.vectors:type_name -> vector_pb.QueryResult
 	1,  // 15: vector_pb.FilterStatsRequest.table:type_name -> vector_pb.Table
 	19, // 16: vector_pb.FilterStatsResponse.keys:type_name -> vector_pb.FilterKeyStats
@@ -2071,37 +2415,44 @@ var file_vector_proto_depIdxs = []int32{
 	25, // 21: vector_pb.TextSearchFieldsResponse.fields:type_name -> vector_pb.TextSearchField
 	1,  // 22: vector_pb.UpdateTextSearchFieldsRequest.table:type_name -> vector_pb.Table
 	25, // 23: vector_pb.UpdateTextSearchFieldsRequest.add:type_name -> vector_pb.TextSearchField
-	2,  // 24: vector_pb.VectorService.CreateIndex:input_type -> vector_pb.CreateIndexRequest
-	4,  // 25: vector_pb.VectorService.DropIndex:input_type -> vector_pb.DropIndexRequest
-	7,  // 26: vector_pb.VectorService.PutVectors:input_type -> vector_pb.PutVectorsRequest
-	9,  // 27: vector_pb.VectorService.GetVectors:input_type -> vector_pb.GetVectorsRequest
-	11, // 28: vector_pb.VectorService.DeleteVectors:input_type -> vector_pb.DeleteVectorsRequest
-	13, // 29: vector_pb.VectorService.ListVectors:input_type -> vector_pb.ListVectorsRequest
-	15, // 30: vector_pb.VectorService.QueryVectors:input_type -> vector_pb.QueryVectorsRequest
-	15, // 31: vector_pb.VectorService.QueryIndexedVectors:input_type -> vector_pb.QueryVectorsRequest
-	18, // 32: vector_pb.VectorService.FilterStats:input_type -> vector_pb.FilterStatsRequest
-	21, // 33: vector_pb.VectorService.MetadataKeys:input_type -> vector_pb.MetadataKeysRequest
-	24, // 34: vector_pb.VectorService.UpdateMetadataKey:input_type -> vector_pb.UpdateMetadataKeyRequest
-	26, // 35: vector_pb.VectorService.TextSearchFields:input_type -> vector_pb.TextSearchFieldsRequest
-	28, // 36: vector_pb.VectorService.UpdateTextSearchFields:input_type -> vector_pb.UpdateTextSearchFieldsRequest
-	3,  // 37: vector_pb.VectorService.CreateIndex:output_type -> vector_pb.CreateIndexResponse
-	5,  // 38: vector_pb.VectorService.DropIndex:output_type -> vector_pb.DropIndexResponse
-	8,  // 39: vector_pb.VectorService.PutVectors:output_type -> vector_pb.PutVectorsResponse
-	10, // 40: vector_pb.VectorService.GetVectors:output_type -> vector_pb.GetVectorsResponse
-	12, // 41: vector_pb.VectorService.DeleteVectors:output_type -> vector_pb.DeleteVectorsResponse
-	14, // 42: vector_pb.VectorService.ListVectors:output_type -> vector_pb.ListVectorsResponse
-	17, // 43: vector_pb.VectorService.QueryVectors:output_type -> vector_pb.QueryVectorsResponse
-	17, // 44: vector_pb.VectorService.QueryIndexedVectors:output_type -> vector_pb.QueryVectorsResponse
-	20, // 45: vector_pb.VectorService.FilterStats:output_type -> vector_pb.FilterStatsResponse
-	23, // 46: vector_pb.VectorService.MetadataKeys:output_type -> vector_pb.MetadataKeysResponse
-	23, // 47: vector_pb.VectorService.UpdateMetadataKey:output_type -> vector_pb.MetadataKeysResponse
-	27, // 48: vector_pb.VectorService.TextSearchFields:output_type -> vector_pb.TextSearchFieldsResponse
-	27, // 49: vector_pb.VectorService.UpdateTextSearchFields:output_type -> vector_pb.TextSearchFieldsResponse
-	37, // [37:50] is the sub-list for method output_type
-	24, // [24:37] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	15, // 24: vector_pb.QueryTextVectorsRequest.query:type_name -> vector_pb.QueryVectorsRequest
+	29, // 25: vector_pb.QueryTextVectorsRequest.texts:type_name -> vector_pb.QueryText
+	34, // 26: vector_pb.TextQueryResult.metadata:type_name -> google.protobuf.Struct
+	31, // 27: vector_pb.TextQueryResult.bm25_scores:type_name -> vector_pb.Bm25Score
+	32, // 28: vector_pb.QueryTextVectorsResponse.vectors:type_name -> vector_pb.TextQueryResult
+	2,  // 29: vector_pb.VectorService.CreateIndex:input_type -> vector_pb.CreateIndexRequest
+	4,  // 30: vector_pb.VectorService.DropIndex:input_type -> vector_pb.DropIndexRequest
+	7,  // 31: vector_pb.VectorService.PutVectors:input_type -> vector_pb.PutVectorsRequest
+	9,  // 32: vector_pb.VectorService.GetVectors:input_type -> vector_pb.GetVectorsRequest
+	11, // 33: vector_pb.VectorService.DeleteVectors:input_type -> vector_pb.DeleteVectorsRequest
+	13, // 34: vector_pb.VectorService.ListVectors:input_type -> vector_pb.ListVectorsRequest
+	15, // 35: vector_pb.VectorService.QueryVectors:input_type -> vector_pb.QueryVectorsRequest
+	15, // 36: vector_pb.VectorService.QueryIndexedVectors:input_type -> vector_pb.QueryVectorsRequest
+	18, // 37: vector_pb.VectorService.FilterStats:input_type -> vector_pb.FilterStatsRequest
+	21, // 38: vector_pb.VectorService.MetadataKeys:input_type -> vector_pb.MetadataKeysRequest
+	24, // 39: vector_pb.VectorService.UpdateMetadataKey:input_type -> vector_pb.UpdateMetadataKeyRequest
+	26, // 40: vector_pb.VectorService.TextSearchFields:input_type -> vector_pb.TextSearchFieldsRequest
+	28, // 41: vector_pb.VectorService.UpdateTextSearchFields:input_type -> vector_pb.UpdateTextSearchFieldsRequest
+	30, // 42: vector_pb.VectorService.QueryTextVectors:input_type -> vector_pb.QueryTextVectorsRequest
+	3,  // 43: vector_pb.VectorService.CreateIndex:output_type -> vector_pb.CreateIndexResponse
+	5,  // 44: vector_pb.VectorService.DropIndex:output_type -> vector_pb.DropIndexResponse
+	8,  // 45: vector_pb.VectorService.PutVectors:output_type -> vector_pb.PutVectorsResponse
+	10, // 46: vector_pb.VectorService.GetVectors:output_type -> vector_pb.GetVectorsResponse
+	12, // 47: vector_pb.VectorService.DeleteVectors:output_type -> vector_pb.DeleteVectorsResponse
+	14, // 48: vector_pb.VectorService.ListVectors:output_type -> vector_pb.ListVectorsResponse
+	17, // 49: vector_pb.VectorService.QueryVectors:output_type -> vector_pb.QueryVectorsResponse
+	17, // 50: vector_pb.VectorService.QueryIndexedVectors:output_type -> vector_pb.QueryVectorsResponse
+	20, // 51: vector_pb.VectorService.FilterStats:output_type -> vector_pb.FilterStatsResponse
+	23, // 52: vector_pb.VectorService.MetadataKeys:output_type -> vector_pb.MetadataKeysResponse
+	23, // 53: vector_pb.VectorService.UpdateMetadataKey:output_type -> vector_pb.MetadataKeysResponse
+	27, // 54: vector_pb.VectorService.TextSearchFields:output_type -> vector_pb.TextSearchFieldsResponse
+	27, // 55: vector_pb.VectorService.UpdateTextSearchFields:output_type -> vector_pb.TextSearchFieldsResponse
+	33, // 56: vector_pb.VectorService.QueryTextVectors:output_type -> vector_pb.QueryTextVectorsResponse
+	43, // [43:57] is the sub-list for method output_type
+	29, // [29:43] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_vector_proto_init() }
@@ -2109,13 +2460,14 @@ func file_vector_proto_init() {
 	if File_vector_proto != nil {
 		return
 	}
+	file_vector_proto_msgTypes[31].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vector_proto_rawDesc), len(file_vector_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   28,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
