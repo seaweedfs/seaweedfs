@@ -57,6 +57,30 @@ Authorize `s3vectors:QueryVectors` on the resolved index. Also require `s3vector
 
 ## Storage, writes and recovery
 
+### Filer layout
+
+Each S3 vector index occupies one Lance dataset under `/buckets/<bucket>/vector/<index>/` in the default filer namespace. The tree shows a dataset after its vector index has been built. The last two entries illustrate successive batches published by the proposed BM25 worker. [Filer layout integration test](https://github.com/seaweedfs/seaweedfs/blob/20854b3a6/test/s3vectors/s3vectors_test.py#L157) · [Lance table format](https://lance.org/format/table/)
+
+```text
+/buckets/manuals/vector/repair-guides/      # catalog record in directory attributes
+├── data/
+│   └── <file-id>.lance                    # columnar data for many passages
+├── _versions/
+│   └── <version>.manifest                 # schema, live fragments and index coverage
+├── _transactions/                         # Lance commit records
+├── _deletions/                            # row deletion masks, when present
+└── _indices/
+    ├── <vector-segment-uuid>/             # vector index files
+    ├── <text-segment-uuid-1>/             # proposed BM25 postings for the body field
+    └── <text-segment-uuid-2>/             # further postings for the same field
+```
+
+The catalog record holds index settings such as dimension and distance metric. Each passage is a row with a key, embedding and user metadata. Its original text lives in the metadata column. The worker indexes a derived text column and publishes segment coverage in a new manifest. A key lookup or search result can then retrieve the passage from its row. [Catalog creation](https://github.com/seaweedfs/seaweedfs/blob/20854b3a6/weed/s3api/s3vectors/handlers.go) · [Row schema](https://github.com/seaweedfs/seaweedfs/blob/20854b3a6/seaweed-vector/crates/server/src/service.rs)
+
+For chunk-backed files, the filer entry records the chunk references and volume servers store those chunks as needles. Many passages share a Lance file, which can span multiple needles. [SeaweedFS blob architecture](https://github.com/seaweedfs/seaweedfs/wiki/Blob-Store-Architecture)
+
+### Field configuration and write visibility
+
 Keep the public JSON metadata as the source for reads, filters and rebuilding. For each searchable key, allocate an internal field ID and a nullable UTF-8 column with a generated name. Persist its key, analyzer version, build generation and state in Lance schema metadata. Use the dataset manifest as the authority for field status. The gateway catalog continues to own index identity and creation recovery. Include the initial configurations in the existing create-nonce/retry check. For subsequent `GetIndex` calls, read the current configurations from the engine. A missing engine response must never look like a successful empty configuration.
 
 Project a string directly. Tokenize a list of strings as one document for that field, delimiting elements so adjacent words cannot join. A missing field, empty list or value of another supported metadata type contributes no terms. Replacing a string with a number removes its old match while retaining the number for `GetVectors`. Use the same tokenizer for builds, fresh rows and queries. The standard analyzer lowercases Unicode words, and tokens longer than 255 bytes are skipped. Test the 255/256-byte boundary and the ten documented languages, especially CJK segmentation, before advertising analyzer parity. Use an explicit tokenizer mapping because Lance defaults can differ. [Ingest semantics](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-ingesting-full-text-data.html) · [Language codes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_S3VectorBuckets_TextSearchConfiguration.html)
