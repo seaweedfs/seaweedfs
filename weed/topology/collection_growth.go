@@ -110,6 +110,7 @@ func (t *Topology) MarkFencedVolumesReadOnly(locations ...*master_pb.VolumeLocat
 			}
 			if inCollections(fenced, needle.VolumeId(vid)) {
 				location.ReadOnlyVids = append(location.ReadOnlyVids, vid)
+				location.ReadOnlyCanDeleteVids = append(location.ReadOnlyCanDeleteVids, vid)
 				readOnly[vid] = true
 			}
 		}

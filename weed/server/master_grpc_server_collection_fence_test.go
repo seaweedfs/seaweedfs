@@ -345,6 +345,11 @@ func TestLookupListsAFencedCollectionReadOnly(t *testing.T) {
 	require.True(t, during["1"].ReadOnly && during["1"].ReadOnlyCanDelete, "volume 1 during the delete: %v", during["1"])
 	require.True(t, during["2"].ReadOnly && !during["2"].ReadOnlyCanDelete, "volume 2 during the delete: %v", during["2"])
 	require.False(t, during["3"].ReadOnly, "volume 3 of another collection: %v", during["3"])
+	announced := ms.Topo.ToVolumeLocations()
+	ms.Topo.MarkFencedVolumesReadOnly(announced...)
+	require.Len(t, announced, 1)
+	require.ElementsMatch(t, []uint32{1, 2}, announced[0].ReadOnlyVids, "announced as the lookup answers")
+	require.ElementsMatch(t, []uint32{1}, announced[0].ReadOnlyCanDeleteVids, "announced as the lookup answers")
 
 	finish(false)
 	after := lookup()
