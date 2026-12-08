@@ -869,9 +869,10 @@ func TestCreateInTransactionKeepsTheChunksAnotherHardLinkReads(t *testing.T) {
 // too.
 func TestRefusedCreateRunsAgainAndAnnouncesWhatCommitted(t *testing.T) {
 	a, b, store, queue := twoFilersOnOneStore(t)
-	// the second lookup of x is the one CreateEntry makes right before it
-	// stores x as the new entry's parent
-	meanwhile(store, "/ckpt/run/x", 2, func() {
+	// the third lookup of x is the one CreateEntry makes right before it
+	// stores x as the new entry's parent, after the lookup that finds no x
+	// and the read that finds no expired one
+	meanwhile(store, "/ckpt/run/x", 3, func() {
 		resp, err := b.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
 			Directory: "/ckpt/run",
 			Entry: &filer_pb.Entry{
