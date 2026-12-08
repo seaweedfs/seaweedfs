@@ -512,7 +512,7 @@ func (fs *FilerServer) checkWithMaster() {
 			readErr := operation.WithMasterServerClient(ctx, false, master, fs.masterGrpcDialOption(), func(masterClient master_pb.SeaweedClient) error {
 				resp, err := masterClient.GetMasterConfiguration(ctx, &master_pb.GetMasterConfigurationRequest{})
 				if err != nil {
-					return fmt.Errorf("get master %s configuration: %v", master, err)
+					return fmt.Errorf("get master %s configuration: %w", master, err)
 				}
 				fs.metricsAddress, fs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
 				fs.filer.SetVolumeSizeLimit(uint64(resp.VolumeSizeLimitMB) << 20)
