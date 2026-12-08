@@ -71,6 +71,12 @@ func (s *Server) hasEngine() bool {
 	return backend != nil
 }
 
+// CatalogIndex is the index as its catalog record describes it, without the
+// text-search fields only the engine knows. The caller is trusted.
+func (s *Server) CatalogIndex(ctx context.Context, bucket, index string) (*Index, error) {
+	return s.trustedIndex(ctx, bucket, index)
+}
+
 func (s *Server) trustedIndex(ctx context.Context, bucket, index string) (*Index, error) {
 	var record map[string]interface{}
 	if err := s.internalCatalog(ctx, "GetTable", &s3tables.GetTableRequest{

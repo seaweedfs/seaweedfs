@@ -283,7 +283,8 @@ func TestS3VectorsBucketPageListsATextIndexWhileTheEngineIsDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data.Indexes) != 1 || data.Indexes[0].IndexName != "movies" || data.Indexes[0].IndexArn == "" {
-		t.Fatalf("indexes %+v", data.Indexes)
+	if len(data.Indexes) != 1 || data.Indexes[0].IndexName != "movies" || data.Indexes[0].Dimension != 3 ||
+		data.Indexes[0].DistanceMetric != "cosine" || !data.TextSearchUnknown["movies"] {
+		t.Fatalf("indexes %+v unknown %v", data.Indexes, data.TextSearchUnknown)
 	}
 }
