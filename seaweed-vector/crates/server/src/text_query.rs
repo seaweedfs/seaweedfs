@@ -279,7 +279,7 @@ impl VectorServer {
             let allowed = filtered_rows(&dataset, &query.filter).await?;
             let hybrid = !query.query_vector.is_empty();
             let limit = if hybrid { window(top_k) } else { top_k };
-            let (text, _matched) =
+            let (text, matched) =
                 text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
 
             let mut ranked = if !hybrid {
@@ -334,7 +334,15 @@ impl VectorServer {
                         distance: h.distance,
                     })
                     .collect();
-                fuse(&text, &vector, top_k)
+                let mut fused = fuse(&text, &vector, top_k);
+                // A vector hit whose text match ranked past the window still
+                // matched; report its field scores.
+                for hit in fused.iter_mut().filter(|hit| hit.fields.is_empty()) {
+                    if let Some(fields) = matched.get(&hit.row_id) {
+                        hit.fields = fields.clone();
+                    }
+                }
+                fused
             };
 
             let (total_hits, more) = page(&mut ranked, query.page_offset, query.page_size);

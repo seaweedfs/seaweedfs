@@ -524,6 +524,65 @@ async fn pages_slice_one_ranking() {
 }
 
 #[tokio::test]
+async fn ties_at_the_cutoff_go_by_key() {
+    let fixture = Fixture::new(&["title"]).await;
+    let keys = ["e", "c", "a", "d", "b"];
+    fixture
+        .put(
+            &keys
+                .iter()
+                .map(|k| (*k, [1.0, 0.0], serde_json::json!({"title": "alpha"})))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+    let got = fixture
+        .query(&[("title", "alpha")], None, 2, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        hits(&got).iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+}
+
+#[tokio::test]
+async fn a_vector_hit_keeps_field_scores_past_the_text_window() {
+    let fixture = Fixture::new(&["title"]).await;
+    let mut rows = vec![(
+        "target".to_string(),
+        [1.0, 0.0],
+        serde_json::json!({"title": "alpha one two three four five six seven eight nine"}),
+    )];
+    for i in 0..99 {
+        rows.push((
+            format!("noise{i:03}"),
+            [0.99, 0.001 * i as f32],
+            serde_json::json!({"title": "beta"}),
+        ));
+    }
+    for i in 0..150 {
+        rows.push((
+            format!("text{i:03}"),
+            [-1.0, 0.001 * i as f32],
+            serde_json::json!({"title": "alpha"}),
+        ));
+    }
+    let borrowed: Vec<(&str, [f32; 2], serde_json::Value)> = rows
+        .iter()
+        .map(|(k, v, m)| (k.as_str(), *v, m.clone()))
+        .collect();
+    fixture.put(&borrowed).await;
+    let got = fixture
+        .query(&[("title", "alpha")], Some([1.0, 0.0]), 25, "")
+        .await
+        .unwrap();
+    let target = got.vectors.iter().find(|v| v.key == "target").unwrap();
+    assert!(target.vector_distance.is_some());
+    assert_eq!(target.bm25_scores.len(), 1);
+    assert!(target.bm25_scores[0].score > 0.0);
+}
+
+#[tokio::test]
 async fn a_later_page_gets_its_lease_time_left() {
     use std::time::{Duration, Instant};
     let now = weed_lance_worker::page_lease::unix_seconds();
@@ -547,26 +606,4 @@ async fn a_later_page_gets_its_lease_time_left() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
-}
-
-#[tokio::test]
-async fn ties_at_the_cutoff_go_by_key() {
-    let fixture = Fixture::new(&["title"]).await;
-    let keys = ["e", "c", "a", "d", "b"];
-    fixture
-        .put(
-            &keys
-                .iter()
-                .map(|k| (*k, [1.0, 0.0], serde_json::json!({"title": "alpha"})))
-                .collect::<Vec<_>>(),
-        )
-        .await;
-    let got = fixture
-        .query(&[("title", "alpha")], None, 2, "")
-        .await
-        .unwrap();
-    assert_eq!(
-        hits(&got).iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
-        ["a", "b"]
-    );
 }
