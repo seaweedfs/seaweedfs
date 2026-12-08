@@ -606,7 +606,7 @@ func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) (reached
 	}
 	now := time.Now()
 	until := now.Add(batchReservationTTL)
-	if n := len(st.reservations); n > 0 && until.Sub(st.reservations[n-1].until) < time.Second {
+	if n := len(st.reservations); n > 0 && st.reservations[n-1].base == st.reportedSize && until.Sub(st.reservations[n-1].until) < time.Second {
 		st.reservations[n-1].size += size
 	} else {
 		st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, until: until})

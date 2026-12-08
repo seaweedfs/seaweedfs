@@ -148,6 +148,23 @@ func TestLaterDrawKeepsItsOwnBase(t *testing.T) {
 	}
 }
 
+func TestDrawAfterAHeartbeatIsNotMergedIntoAnEarlierBase(t *testing.T) {
+	_, vl := setupPickTest(t, reservationLayout, 100000)
+	vl.RecordAssign(1, 100)
+	vl.reserveAssign(1, 100)
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 3000, 0, true)
+
+	// within a second of the first draw, so its expiry would merge
+	vl.RecordAssign(1, 100)
+	vl.reserveAssign(1, 100)
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 3000, 0, true)
+	if got := effectiveSizeOf(vl); got < 3100 {
+		t.Fatalf("effective size %d decayed a live batch drawn at 3000, want at least 3100", got)
+	}
+}
+
 func TestHeartbeatBetweenChargeAndReservationCountsTheDrawOnce(t *testing.T) {
 	_, vl := setupPickTest(t, reservationLayout, 100000)
 	vl.RecordAssign(1, 10000)
