@@ -356,8 +356,13 @@ def test_text_search_configuration(vectors, vector_clients):
                      delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
         vectors.put_vectors(**index, vectors=[dict(row, key="b")])
     finally:
-        vectors.delete_index(**index)
-        vectors.delete_vector_bucket(vectorBucketName=bucket)
+        try:
+            vectors.delete_index(**index)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NotFoundException":
+                raise
+        finally:
+            vectors.delete_vector_bucket(vectorBucketName=bucket)
 
 
 def test_euclidean_distance(vectors, index):
