@@ -149,7 +149,13 @@ func (s *AdminServer) GetS3VectorsBucketData(ctx context.Context, bucket string)
 			if isS3VectorsNotFound(err) {
 				continue
 			}
-			if err != nil {
+			// An index whose text-search fields the engine cannot report
+			// is listed from its catalog summary, so the page still shows
+			// the engines.
+			if isS3VectorsUnavailable(err) {
+				index.Index = &s3vectors.Index{IndexName: summary.IndexName, IndexArn: summary.IndexArn,
+					VectorBucketName: summary.VectorBucketName, CreationTime: summary.CreationTime}
+			} else if err != nil {
 				return S3VectorsBucketData{}, err
 			}
 			data.Indexes = append(data.Indexes, index.Index)
@@ -257,6 +263,11 @@ func (s *AdminServer) DeleteS3VectorsIndex(w http.ResponseWriter, r *http.Reques
 func isS3VectorsNotFound(err error) bool {
 	var e *s3vectors.Error
 	return errors.As(err, &e) && e.Code == "NotFoundException"
+}
+
+func isS3VectorsUnavailable(err error) bool {
+	var e *s3vectors.Error
+	return errors.As(err, &e) && e.Code == "ServiceUnavailableException"
 }
 
 func writeS3VectorsError(w http.ResponseWriter, err error) {
