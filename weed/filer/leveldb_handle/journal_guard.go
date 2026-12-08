@@ -6,14 +6,9 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/storage"
 )
 
-// journalGuard is the storage the handle opens each database on. Once a
-// journal sync fails on storage, it fails every later journal write of the
-// database with that error, and the creation of a new journal, which goleveldb
-// switches to when the memtable is full. goleveldb writes the journal under its
-// write lock, so this also stops the writes that were waiting for the lock when
-// the sync failed. The failed write's record stays the last one in the journal
-// until the handle reopens the database: the replay applies it, as a restart
-// would, and the writes after the reopen take numbers past it.
+// journalGuard fails every journal write and the creation of a new journal
+// once a journal sync has failed on storage, so the failed write's record
+// stays the last one in the journal until the handle reopens the database.
 type journalGuard struct {
 	storage.Storage
 	failed atomic.Pointer[error]
