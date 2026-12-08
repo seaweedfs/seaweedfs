@@ -1247,3 +1247,40 @@ async fn an_unpaged_query_cuts_a_short_tie_by_key() {
     let keys: Vec<String> = hits.vectors.iter().map(|v| v.key.clone()).collect();
     assert_eq!(keys, ["t000", "t001", "t002"]);
 }
+
+#[tokio::test]
+async fn a_tie_exactly_as_wide_as_the_fetch_cap_still_pages() {
+    let mut fixture = Fixture::new().await;
+    fixture.server = VectorServer::new()
+        .with_schemes(&["shared-memory"])
+        .with_max_tie_fetch(8);
+    fixture
+        .put(
+            (0..8)
+                .rev()
+                .map(|i| pb::Vector {
+                    key: format!("t{i:03}"),
+                    data: vector_of(0),
+                    metadata: None,
+                })
+                .collect(),
+        )
+        .await;
+    let page = fixture
+        .server
+        .query_vectors(Request::new(pb::QueryVectorsRequest {
+            table: Some(fixture.table.clone()),
+            query_vector: vector_of(0),
+            top_k: 5,
+            page_lease_seconds: 300,
+            request_digest: "ab12".into(),
+            page_size: 2,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let keys: Vec<String> = page.vectors.iter().map(|v| v.key.clone()).collect();
+    assert_eq!(keys, ["t000", "t001"]);
+    assert_eq!(page.total_hits, 5);
+}
