@@ -149,7 +149,7 @@ impl std::fmt::Display for PageLeaseError {
 
 impl std::error::Error for PageLeaseError {}
 
-fn valid_digest(digest: &str) -> bool {
+pub fn valid_digest(digest: &str) -> bool {
     (1..=64).contains(&digest.len())
         && digest
             .bytes()

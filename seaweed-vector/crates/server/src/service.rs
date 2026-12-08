@@ -1276,6 +1276,11 @@ impl VectorServer {
                 "a page request names a page lease or asks for one, not both",
             ));
         }
+        if req.page_lease_seconds > 0 && !maintenance::valid_digest(&req.request_digest) {
+            return Err(Status::invalid_argument(
+                PageLeaseError::Invalid.to_string(),
+            ));
+        }
         // A paged request, setup included, ends at its token's expiry, well
         // before another engine may reap the query lease holding its version.
         let Some((budget, expired)) = read_deadline(
