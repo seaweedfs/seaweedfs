@@ -342,19 +342,24 @@ func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 // contentTypeHandler answers a GET with the Content-Type PROPFIND reports as
 // DAV:getcontenttype (RFC 4918 15.5); webdav.Handler leaves it to
 // http.ServeContent, which guesses from the extension or the first bytes.
-func (h copyMoveGuardHandler) contentTypeHandler(w http.ResponseWriter) http.Handler {
+func (h copyMoveGuardHandler) contentTypeHandler(w http.ResponseWriter, r *http.Request) http.Handler {
 	next, ok := h.next.(*webdav.Handler)
 	if !ok {
 		return h.next
 	}
 	inner := *next
-	inner.FileSystem = contentTypeFS{FileSystem: inner.FileSystem, header: w.Header()}
-	return &inner
+	failed := new(error)
+	inner.FileSystem = contentTypeFS{FileSystem: inner.FileSystem, header: w.Header(), read: r.Method != http.MethodHead, failed: failed}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(&remoteFailureWriter{ResponseWriter: w, r: r, failed: failed}, r)
+	})
 }
 
 type contentTypeFS struct {
 	webdav.FileSystem
 	header http.Header
+	read   bool   // the request reads the content, which may download it first
+	failed *error // why that download failed
 }
 
 func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
@@ -373,6 +378,16 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 		return nil, err
 	}
 	wf.entry = entry
+	// a file only its remote store holds is served as the entry the filer
+	// cached; HEAD answers from the remote object without downloading it
+	if f.read {
+		if err := wf.loadEntry(); err != nil {
+			wf.Close()
+			*f.failed = err
+			return nil, err
+		}
+		entry = wf.entry
+	}
 	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
 	if !served.fi.IsDir() {
 		f.header.Set("Content-Type", served.fi.contentType())
@@ -451,7 +466,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		next = h.moveHandler(r)
 	}
 	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "POST" {
-		next = h.contentTypeHandler(w)
+		next = h.contentTypeHandler(w, r)
 	}
 	if r.Method == "MOVE" || r.Method == "COPY" {
 		// a foreign-host Destination is another server's problem: the webdav
@@ -513,6 +528,11 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		}
+		// a COPY that will not overwrite an existing destination answers 412
+		// without reading the source
+		if r.Method == "COPY" && !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
+			return
+		}
 	}
 	next.ServeHTTP(w, r)
 }
@@ -537,6 +557,7 @@ type FileInfo struct {
 	mimeType     string // Content-Type stored by S3 or filer uploads
 	isDirectory  bool
 	encrypted    bool // an S3 server-side encrypted file: the stored bytes are ciphertext
+	remoteOnly   bool // only a remote store holds the content; a read downloads it
 }
 
 func (fi *FileInfo) Name() string       { return fi.name }
@@ -990,6 +1011,9 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 // the size as well, which changes what is read; an MD5 stored with it may be
 // of the content alone.
 func contentETag(entry *filer_pb.Entry) string {
+	if isDroppedLocalCopy(entry) {
+		return remoteObjectETag(entry.RemoteEntry)
+	}
 	if inlineContentResized(entry) {
 		h := util.NewMd5()
 		fmt.Fprintf(h, "%d;", filer.FileSize(entry))
@@ -1039,6 +1063,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		mimeType:     entry.Attributes.Mime,
 		isDirectory:  entry.IsDirectory,
 		encrypted:    !entry.IsDirectory && entry.SSEType() != filer_pb.SSEType_NONE,
+		remoteOnly:   !entry.IsDirectory && isDroppedLocalCopy(entry),
 	}
 
 	if fp == "/" {
@@ -1347,17 +1372,8 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 
 	glog.V(2).Infof("WebDavFileSystem.Read %v", f.name)
 
-	if f.entry == nil {
-		f.entry, _, _, err = filer_pb.GetEntry(context.Background(), f.fs, util.FullPath(f.name))
-	}
-	if f.entry == nil {
+	if err = f.loadEntry(); err != nil {
 		return 0, err
-	}
-	if err != nil {
-		return 0, err
-	}
-	if f.entry.SSEType() != filer_pb.SSEType_NONE {
-		return 0, errEncryptedContent
 	}
 	fileSize := int64(filer.FileSize(f.entry))
 	if f.off >= fileSize {
@@ -1400,6 +1416,31 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 
 	return
 
+}
+
+// loadEntry looks up the entry a read serves, refusing an encrypted one, and
+// has the filer cache content only a remote store holds.
+func (f *WebDavFile) loadEntry() (err error) {
+	if f.entry == nil {
+		f.entry, _, _, err = filer_pb.GetEntry(context.Background(), f.fs, util.FullPath(f.name))
+	}
+	if f.entry == nil {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if f.entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
+	if isDroppedLocalCopy(f.entry) {
+		cached, err := f.fs.cacheRemoteContent(f.requestContext(), f.name, f.entry)
+		if err != nil {
+			return err
+		}
+		f.entry = cached
+	}
+	return nil
 }
 
 func (f *WebDavFile) Readdir(count int) (ret []os.FileInfo, err error) {
