@@ -68,7 +68,7 @@ pub const METADATA_KEYS: Kind = Kind {
     noun: "indexed metadata keys",
 };
 
-const KINDS: [&Kind; 1] = [&METADATA_KEYS];
+const KINDS: [&Kind; 2] = [&METADATA_KEYS, &crate::text_index::TEXT_FIELDS];
 
 /// The kind of the derived column `column`.
 pub fn kind_of(column: &str) -> Option<&'static Kind> {

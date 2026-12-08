@@ -1,0 +1,359 @@
+//! Metadata keys an S3 Vectors index searches as text.
+//!
+//! Each searchable key is a hidden `_ts_<n>` column of `List<Utf8>`, derived
+//! from the `metadata` JSON like an indexed metadata key's column, with an
+//! inverted index named [`index_name`]. The field metadata names the key, its
+//! language and its state; requests to add a key live in the schema metadata
+//! until the worker adds its column. A `ready` key is ACTIVE; a requested or
+//! `building` one is BUILDING; an `off` one is being removed.
+
+use std::collections::HashSet;
+
+use anyhow::Result;
+use arrow_schema::{Field, Schema};
+use lance::Dataset;
+
+use crate::metadata_index::{self, Kind, State};
+
+pub const COLUMN_PREFIX: &str = "_ts_";
+pub const KEY_FIELD_META: &str = "weed:text_field";
+pub const STATE_FIELD_META: &str = "weed:text_field_state";
+pub const LANGUAGE_FIELD_META: &str = "weed:text_field_language";
+pub const REQUEST_SCHEMA_META_PREFIX: &str = "weed:text_field_request:";
+pub const MAX_FIELDS: usize = 10;
+/// The analyzer languages accepted; "" is the standard analyzer.
+pub const LANGUAGES: [&str; 7] = ["en", "fr", "es", "pt", "it", "de", "nl"];
+
+pub const TEXT_FIELDS: Kind = Kind {
+    prefix: COLUMN_PREFIX,
+    key_meta: KEY_FIELD_META,
+    state_meta: STATE_FIELD_META,
+    request_prefix: REQUEST_SCHEMA_META_PREFIX,
+    max: MAX_FIELDS,
+    noun: "text-search fields",
+};
+
+/// The request value for the standard analyzer, which has no language.
+const STANDARD: &str = "standard";
+
+pub const ACTIVE: &str = "ACTIVE";
+pub const BUILDING: &str = "BUILDING";
+
+/// One searchable key: requested (no column yet) or with its column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextField {
+    pub key: String,
+    pub language: String,
+    /// None while only requested.
+    pub column: Option<String>,
+    pub state: Option<State>,
+}
+
+impl TextField {
+    /// The AWS status, or None for a key being removed.
+    pub fn status(&self) -> Option<&'static str> {
+        match (&self.column, self.state) {
+            (None, _) | (Some(_), Some(State::Building)) => Some(BUILDING),
+            (Some(_), Some(State::Ready)) => Some(ACTIVE),
+            _ => None,
+        }
+    }
+}
+
+/// The name of the inverted index on `column`.
+pub fn index_name(column: &str) -> String {
+    metadata_index::index_name(column)
+}
+
+/// The field of the column holding `key`, analyzed in `language`.
+pub fn field(column: &str, key: &str, language: &str, state: State) -> Field {
+    let mut field = metadata_index::field_in(&TEXT_FIELDS, column, key, state);
+    field
+        .metadata_mut()
+        .insert(LANGUAGE_FIELD_META.to_string(), language.to_string());
+    field
+}
+
+/// The text fields of `schema` with columns, in schema order.
+pub fn columns(schema: &Schema) -> Vec<TextField> {
+    metadata_index::columns_in(&TEXT_FIELDS, schema)
+        .into_iter()
+        .map(|k| TextField {
+            language: schema
+                .field_with_name(&k.column)
+                .ok()
+                .and_then(|f| f.metadata().get(LANGUAGE_FIELD_META).cloned())
+                .unwrap_or_default(),
+            key: k.key,
+            column: Some(k.column),
+            state: k.state,
+        })
+        .collect()
+}
+
+/// Every text field of `dataset`: requested ones first, then those with
+/// columns, including ones being removed.
+pub fn fields_of(dataset: &Dataset) -> Vec<TextField> {
+    let mut fields: Vec<TextField> = metadata_index::requests_in(&TEXT_FIELDS, dataset)
+        .into_iter()
+        .map(|(key, language)| TextField {
+            key,
+            language: if language == STANDARD {
+                String::new()
+            } else {
+                language
+            },
+            column: None,
+            state: None,
+        })
+        .collect();
+    fields.extend(columns(&Schema::from(dataset.schema())));
+    fields
+}
+
+/// Checks a language code.
+pub fn check_language(language: &str) -> Result<(), UpdateError> {
+    if language.is_empty() || LANGUAGES.contains(&language) {
+        return Ok(());
+    }
+    Err(UpdateError::Invalid(match language {
+        "zh" | "ja" | "ko" => format!("language {language} is not supported yet"),
+        _ => format!("unknown language {language}"),
+    }))
+}
+
+/// Why [`update`] refused a change.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    Invalid(String),
+    /// A field is still building or being removed.
+    Busy(String),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::Busy(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+/// Checks `add` (key, language) and `delete` against `current` as one
+/// change.
+pub fn check_update(
+    current: &[TextField],
+    add: &[(String, String)],
+    delete: &[String],
+) -> Result<(), UpdateError> {
+    let invalid = |m: String| Err(UpdateError::Invalid(m));
+    if add.is_empty() == delete.is_empty() {
+        return invalid("give either fields to add or fields to delete".into());
+    }
+    if let Some(busy) = current.iter().find(|f| f.status() != Some(ACTIVE)) {
+        return Err(UpdateError::Busy(match busy.status() {
+            Some(_) => format!("text-search field {} is still building", busy.key),
+            None => format!("text-search field {} is still being removed", busy.key),
+        }));
+    }
+    let mut seen = HashSet::new();
+    for key in add.iter().map(|(k, _)| k).chain(delete) {
+        if key.is_empty() || key.chars().count() > 63 {
+            return invalid(format!("metadata key {key:?} must be 1 to 63 characters"));
+        }
+        if !seen.insert(key) {
+            return invalid(format!("metadata key {key} is given more than once"));
+        }
+    }
+    for (key, language) in add {
+        if current.iter().any(|f| &f.key == key) {
+            return invalid(format!("{key} is already a text-search field"));
+        }
+        check_language(language)?;
+    }
+    if let Some(key) = delete
+        .iter()
+        .find(|k| !current.iter().any(|f| &f.key == *k))
+    {
+        return invalid(format!("{key} is not a text-search field"));
+    }
+    if current.len() + add.len() > MAX_FIELDS {
+        return invalid(format!(
+            "an index has at most {MAX_FIELDS} text-search fields"
+        ));
+    }
+    Ok(())
+}
+
+/// Adds or deletes text fields as one checked change: an added key is
+/// requested for the worker to build, a deleted one goes off at once.
+pub async fn update(
+    dataset: &mut Dataset,
+    add: &[(String, String)],
+    delete: &[String],
+) -> Result<()> {
+    check_update(&fields_of(dataset), add, delete)?;
+    for key in delete {
+        metadata_index::request_removal_in(&TEXT_FIELDS, dataset, key).await?;
+    }
+    for (key, language) in add {
+        let value = if language.is_empty() {
+            STANDARD
+        } else {
+            language
+        };
+        metadata_index::request_in(&TEXT_FIELDS, dataset, key, value).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_index::tests::lifecycle::table;
+
+    fn pair(key: &str, language: &str) -> (String, String) {
+        (key.to_string(), language.to_string())
+    }
+
+    fn active(key: &str) -> TextField {
+        TextField {
+            key: key.into(),
+            language: String::new(),
+            column: Some(format!("{COLUMN_PREFIX}{key}")),
+            state: Some(State::Ready),
+        }
+    }
+
+    #[test]
+    fn an_update_is_checked_as_one_change() {
+        let current = vec![active("title")];
+        let invalid = |r: Result<(), UpdateError>| matches!(r, Err(UpdateError::Invalid(_)));
+        assert!(check_update(&current, &[pair("body", "en")], &[]).is_ok());
+        assert!(check_update(&current, &[], &["title".into()]).is_ok());
+        assert!(invalid(check_update(&current, &[], &[])));
+        assert!(invalid(check_update(
+            &current,
+            &[pair("a", "")],
+            &["title".into()]
+        )));
+        assert!(invalid(check_update(&current, &[pair("title", "")], &[])));
+        assert!(invalid(check_update(&current, &[], &["body".into()])));
+        assert!(invalid(check_update(
+            &current,
+            &[pair("a", ""), pair("a", "en")],
+            &[]
+        )));
+        assert!(invalid(check_update(&current, &[pair("", "")], &[])));
+        assert!(invalid(check_update(
+            &current,
+            &[pair(&"k".repeat(64), "")],
+            &[]
+        )));
+        assert!(check_update(&current, &[pair(&"é".repeat(63), "")], &[]).is_ok());
+        assert!(invalid(check_update(&current, &[pair("a", "xx")], &[])));
+        assert_eq!(
+            check_update(&current, &[pair("a", "ja")], &[]),
+            Err(UpdateError::Invalid(
+                "language ja is not supported yet".into()
+            ))
+        );
+        let ten: Vec<_> = (0..10).map(|i| pair(&format!("k{i}"), "")).collect();
+        assert!(invalid(check_update(&current, &ten, &[])));
+        assert!(check_update(&[], &ten, &[]).is_ok());
+
+        let mut building = active("title");
+        building.state = Some(State::Building);
+        assert!(matches!(
+            check_update(&[building], &[pair("a", "")], &[]),
+            Err(UpdateError::Busy(_))
+        ));
+        let requested = TextField {
+            column: None,
+            state: None,
+            ..active("title")
+        };
+        assert!(matches!(
+            check_update(&[requested], &[], &["title".into()]),
+            Err(UpdateError::Busy(_))
+        ));
+        let mut off = active("title");
+        off.state = Some(State::Off);
+        assert!(matches!(
+            check_update(&[off], &[pair("title", "")], &[]),
+            Err(UpdateError::Busy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn requests_live_beside_metadata_keys_and_survive_their_adds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 2).await;
+        update(&mut dataset, &[pair("title", "en"), pair("body", "")], &[])
+            .await
+            .unwrap();
+        let fields = fields_of(&dataset);
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| (f.key.as_str(), f.language.as_str(), f.status()))
+                .collect::<Vec<_>>(),
+            [
+                ("body", "", Some(BUILDING)),
+                ("title", "en", Some(BUILDING))
+            ]
+        );
+        assert!(metadata_index::requests(&dataset).is_empty());
+        assert!(matches!(
+            update(&mut dataset, &[pair("x", "")], &[])
+                .await
+                .unwrap_err()
+                .downcast_ref::<UpdateError>(),
+            Some(UpdateError::Busy(_))
+        ));
+
+        // A metadata key's column add commits the schema it read, then sets
+        // the text requests it overwrote again.
+        metadata_index::add_column(&mut dataset, "author")
+            .await
+            .unwrap();
+        assert_eq!(fields_of(&dataset).len(), 2);
+
+        let title = metadata_index::add_column_in(
+            &TEXT_FIELDS,
+            &mut dataset,
+            "title",
+            &[(LANGUAGE_FIELD_META, "en")],
+        )
+        .await
+        .unwrap();
+        assert!(title.column.starts_with(COLUMN_PREFIX));
+        assert_eq!(metadata_index::keys_of(&dataset).len(), 1);
+        let fields = fields_of(&dataset);
+        assert_eq!(fields.len(), 2);
+        let built = fields.iter().find(|f| f.key == "title").unwrap();
+        assert_eq!(
+            (built.language.as_str(), built.status()),
+            ("en", Some(BUILDING))
+        );
+
+        metadata_index::set_state(&mut dataset, &title.column, State::Ready)
+            .await
+            .unwrap();
+        metadata_index::request_removal_in(&TEXT_FIELDS, &mut dataset, "body")
+            .await
+            .unwrap();
+        let fields = fields_of(&dataset);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].status(), Some(ACTIVE));
+
+        update(&mut dataset, &[], &["title".into()]).await.unwrap();
+        assert_eq!(fields_of(&dataset)[0].status(), None);
+        metadata_index::remove_column(&mut dataset, &title.column)
+            .await
+            .unwrap();
+        assert!(fields_of(&dataset).is_empty());
+        assert_eq!(metadata_index::keys_of(&dataset).len(), 1);
+    }
+}
