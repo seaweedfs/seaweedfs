@@ -133,7 +133,9 @@ func TestFailedCollectionDeleteAnnouncesItsVolumesAsTheyAre(t *testing.T) {
 
 // A change still on its way out that read no fence holds the delete's
 // announcement back until it is sent: arriving after the announcement, it
-// would list a volume of the collection as writable again.
+// would list a volume of the collection as writable again. The change is
+// stood in for by the shared hold broadcastVolumeLocation takes;
+// TestBroadcastOnItsWayOutHoldsTheAnnouncementBack runs the real one.
 func TestDeleteCollectionAnnouncesAfterAChangeOnItsWayOut(t *testing.T) {
 	const collection = "bucket-c"
 	stub := newRecordingVolumeServer()
@@ -164,6 +166,51 @@ func TestDeleteCollectionAnnouncesAfterAChangeOnItsWayOut(t *testing.T) {
 	if locations := drainLocations(client); len(locations) != 1 || !sameVids(locations[0].ReadOnlyVids, 1) {
 		t.Errorf("announced %v, want volume 1 read-only", locations)
 	}
+}
+
+// broadcastVolumeLocation holds the delete's announcement back from reading
+// the fences until it has sent the change, so the client is told the volume
+// is read-only last, also when the delete fenced the collection in between.
+func TestBroadcastOnItsWayOutHoldsTheAnnouncementBack(t *testing.T) {
+	const collection = "bucket-c"
+	stub := newRecordingVolumeServer()
+	ms, nodes, client := newFenceTestMaster(t, stub)
+	ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{
+		{Id: 1, Collection: collection, Version: 3},
+	}, nodes[0])
+
+	// the change waits to send behind the client lock
+	ms.clientChansLock.Lock()
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		ms.broadcastVolumeLocation(&master_pb.VolumeLocation{
+			Url: nodes[0].Url(), PublicUrl: nodes[0].PublicUrl, NewVids: []uint32{1},
+		})
+	}()
+	require.Eventually(t, func() bool {
+		if ms.fenceAnnouncementLock.TryLock() {
+			ms.fenceAnnouncementLock.Unlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "a change waiting to be sent does not hold the announcement back")
+
+	done := make(chan error, 1)
+	go func() { done <- ms.deleteCollection(context.Background(), collection) }()
+	require.Eventually(t, func() bool {
+		probe := &master_pb.VolumeLocation{NewVids: []uint32{1}}
+		ms.Topo.MarkFencedVolumesReadOnly(probe)
+		return len(probe.ReadOnlyVids) == 1
+	}, 5*time.Second, time.Millisecond, "test setup: the delete did not fence the collection")
+	ms.clientChansLock.Unlock()
+
+	<-sent
+	awaitCall(t, stub, "the delete")
+	require.NoError(t, <-done)
+	locations := drainLocations(client)
+	require.Len(t, locations, 2, "the change and the announcement")
+	require.True(t, sameVids(locations[1].ReadOnlyVids, 1), "the client was told %v last, want volume 1 read-only", locations[1])
 }
 
 // While a delete fences a collection, a volume server's report of a volume of
