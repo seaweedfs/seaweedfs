@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare an s3-api-compat-tests JSON report with expected_failures.txt.
 
-Fails on any test that did not pass and is not listed with the status it
-ended with, and on any listed test that now passes or did not run, so the list
-only ever shrinks.
+Fails on any test that did not pass and is not listed with the status (and,
+when the entry gives one, the error) it ended with, and on any listed test that
+now passes or did not run, so the list only ever shrinks.
 """
 import json
 import sys
@@ -13,9 +13,10 @@ def load_expected(path):
     expected = {}
     with open(path) as f:
         for line in f:
-            fields = line.split("#", 1)[0].split()
+            fields = line.split("#", 1)[0].strip().split(None, 2)
             if fields:
-                expected[fields[0]] = fields[1] if len(fields) > 1 else "fail"
+                status = fields[1] if len(fields) > 1 else "fail"
+                expected[fields[0]] = (status, fields[2] if len(fields) > 2 else "")
     return expected
 
 
@@ -42,8 +43,9 @@ def main():
                 fixed.append(name)
         elif name not in expected:
             regressions.append(f"{name} [{status}]: {detail}")
-        elif status != expected[name]:
-            regressions.append(f"{name} [{status}, listed as {expected[name]}]: {detail}")
+        elif status != expected[name][0] or expected[name][1] not in ("", detail):
+            want = " ".join(filter(None, expected[name]))
+            regressions.append(f"{name} [{status}, listed as {want}]: {detail}")
         else:
             print(f"expected failure: {name} [{status}]")
 
