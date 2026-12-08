@@ -140,7 +140,7 @@ func checkQueryMode(mode string) error {
 	case "CLASSIC":
 		return errors.New("queryMode CLASSIC is not supported for an ENHANCED index")
 	}
-	return fmt.Errorf("queryMode must be CLASSIC or ENHANCED, not %q", mode)
+	return fmt.Errorf("queryMode must be ENHANCED, not %q", mode)
 }
 
 // pageLeaseRefused tells the engine's refusals of a later page's lease or
