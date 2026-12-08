@@ -100,12 +100,7 @@ func (t *Topology) ToVolumeLocations() (volumeLocations []*master_pb.VolumeLocat
 			rack := r.(*Rack)
 			for _, d := range rack.Children() {
 				dn := d.(*DataNode)
-				volumeLocation := &master_pb.VolumeLocation{
-					Url:        dn.Url(),
-					PublicUrl:  dn.PublicUrl,
-					DataCenter: dn.GetDataCenterId(),
-					GrpcPort:   uint32(dn.GrpcPort),
-				}
+				volumeLocation := dn.ToVolumeLocation()
 
 				volumeLocation.NewVids, volumeLocation.RemoteVids, volumeLocation.ReadOnlyVids, volumeLocation.ReadOnlyCanDeleteVids = dn.AppendVolumeIds(nil, nil, nil, nil)
 

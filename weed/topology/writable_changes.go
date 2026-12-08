@@ -82,12 +82,7 @@ func (t *Topology) TakeWritableChanges() []*master_pb.VolumeLocation {
 	locationOf := func(dn *DataNode) *master_pb.VolumeLocation {
 		location := byNode[dn]
 		if location == nil {
-			location = &master_pb.VolumeLocation{
-				Url:        dn.Url(),
-				PublicUrl:  dn.PublicUrl,
-				DataCenter: dn.GetDataCenterId(),
-				GrpcPort:   uint32(dn.GrpcPort),
-			}
+			location = dn.ToVolumeLocation()
 			byNode[dn] = location
 			locations = append(locations, location)
 		}

@@ -99,3 +99,25 @@ func TestWritableChangesKeepLeaveBeforeRejoin(t *testing.T) {
 		t.Fatalf("unwritable %v writable %v, want volume 1 unwritable only", unwritable, writable)
 	}
 }
+
+// A server re-registering under the same id changes its address while the
+// changes and the client snapshot read it.
+func TestWritableChangesReadAddressUnderRackLock(t *testing.T) {
+	topo, dn, _ := registerWritableChangeVolume(t)
+	rack := dn.GetRack()
+	ip, port, grpcPort := dn.Ip, dn.Port, dn.GrpcPort
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			rack.GetOrCreateDataNode(ip, port, grpcPort+i%2, "public"+string(rune('a'+i%2)), "", map[string]uint32{"": 100})
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		topo.SetDataNodeMaintenanceMode(dn, i%2 == 0)
+		topo.TakeWritableChanges()
+		topo.ToVolumeLocations()
+	}
+	<-done
+}
