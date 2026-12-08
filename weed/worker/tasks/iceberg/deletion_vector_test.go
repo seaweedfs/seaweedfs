@@ -397,13 +397,18 @@ func TestDetectSchedulesDeletionVector(t *testing.T) {
 		name      string
 		threshold int64
 		want      int
-	}{{"ratio on", 30, 1}, {"ratio off", 0, 0}} {
+		positions []uint64
+	}{
+		{"ratio on", 30, 1, []uint64{0, 1, 2}},
+		{"ratio off", 0, 0, []uint64{0, 1, 2}},
+		{"vector names more rows than the file has", 30, 0, []uint64{0, 1, 2, 3}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, client := startFakeFiler(t)
 			setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
 			writeV3Table(t, fs, setup,
 				[]iceberg.ManifestEntry{dvDataEntry(t, "old.parquet", 3), dvDataEntry(t, "new.parquet", 3)},
-				[]iceberg.ManifestEntry{putDeletionVector(t, fs, setup, "dv.puffin", "data/old.parquet", 0, 1, 2)},
+				[]iceberg.ManifestEntry{putDeletionVector(t, fs, setup, "dv.puffin", "data/old.parquet", tc.positions...)},
 				0, 6)
 			cfg := config
 			cfg.DeleteRatioThresholdPercent = tc.threshold

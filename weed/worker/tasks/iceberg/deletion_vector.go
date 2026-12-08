@@ -178,7 +178,8 @@ func (s *deletionVectorSet) coversWholeFile(key string, records int64) bool {
 }
 
 // splitDeleteHeavy separates the files compaction rewrites because of their
-// deletes from the rest, and drops the files whose vector cannot be used.
+// deletes from the rest, and drops the files whose vector cannot be used or
+// names more rows than the file has.
 // thresholdPercent 0 turns the delete-driven selection off; covered files then
 // only merge in ordinary bins, with their deletes applied.
 func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, thresholdPercent, targetSize int64,
@@ -188,10 +189,10 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 		if err != nil {
 			return nil, nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
 		}
-		if dvs != nil && dvs.unusable[key] {
+		df := entry.DataFile()
+		if dvs != nil && (dvs.unusable[key] || dvs.cardinality[key] > df.Count()) {
 			continue
 		}
-		df := entry.DataFile()
 		share := dvs.deletedShare(key, df.Count())
 		if thresholdPercent > 0 && share > 0 && min(dvs.cardinality[key], df.Count())*100 >= thresholdPercent*df.Count() &&
 			// only Parquet merges; a file past the target size is read whole into memory by the merge, so it is
