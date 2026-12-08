@@ -54,6 +54,9 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const FILE_MODE: u32 = 0o660;
 /// Chunk size when the filer names none.
 const DEFAULT_CHUNK_SIZE: usize = 4 << 20;
+
+/// Chunks a copy reads and writes at a time.
+const COPY_PART_CHUNKS: usize = 4;
 /// The S3 Tables record of a table bucket, on the bucket's entry.
 const TABLE_BUCKET_METADATA: &str = "s3tables.metadata";
 
@@ -1239,22 +1242,30 @@ impl ObjectStore for DirectStore {
         Ok(result)
     }
 
-    /// A read and a write through this store, so the copy is encrypted as
-    /// any other write is. Merging an inverted index's shards copies its
-    /// partition files.
+    /// Reads and writes through this store a part at a time, so the copy
+    /// is encrypted as any other write is and holds one part in memory.
+    /// Merging an inverted index's shards copies its partition files.
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        let bytes = self
-            .get_opts(from, GetOptions::default())
-            .await?
-            .bytes()
-            .await?;
-        let mode = match options.mode {
-            object_store::CopyMode::Overwrite => PutMode::Overwrite,
-            object_store::CopyMode::Create => PutMode::Create,
-        };
-        self.put_opts(to, PutPayload::from(bytes), PutOptions::from(mode))
-            .await
-            .map(|_| ())
+        let object = self.open(from).await?;
+        let upload = Upload::start(self.clone(), to.clone(), &Attributes::new())?;
+        let part = (self.reads.chunk_size.max(1) * COPY_PART_CHUNKS) as u64;
+        let mut offset = 0;
+        while offset < object.size {
+            let end = object.size.min(offset + part);
+            let copied = match self.read(from, &object, offset..end).await {
+                Ok(bytes) => upload.put(bytes).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = copied {
+                if let Err(discard) = upload.discard_all().await {
+                    tracing::warn!("{to}: discarding after a failed copy: {discard:#}");
+                }
+                return Err(err);
+            }
+            offset = end;
+        }
+        let exclusive = matches!(options.mode, object_store::CopyMode::Create);
+        upload.finish(exclusive, None).await.map(|_| ())
     }
 
     async fn rename_opts(&self, _from: &Path, _to: &Path, _options: RenameOptions) -> Result<()> {
@@ -2712,6 +2723,16 @@ mod tests {
         );
         let exists = store.copy_if_not_exists(&from, &to).await.unwrap_err();
         assert!(matches!(exists, Error::AlreadyExists { .. }), "{exists}");
+        let large = Bytes::from((0..40_000u32).map(|i| i as u8).collect::<Vec<u8>>());
+        store.put(&from, large.clone().into()).await.unwrap();
+        store.copy(&from, &to).await.unwrap();
+        assert_eq!(store.get(&to).await.unwrap().bytes().await.unwrap(), large);
+        assert_eq!(
+            entry_of(&fake, "vector/idx/_indices/u/tokens.lance")
+                .chunks
+                .len(),
+            10
+        );
         assert!(matches!(
             store
                 .copy(&Path::from("vector/idx/missing"), &to)
