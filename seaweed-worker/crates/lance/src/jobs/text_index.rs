@@ -166,6 +166,9 @@ pub struct TextIndexHandler {
     /// When each table column was first seen with uncovered rows, and its
     /// segment count then.
     waiting: Mutex<HashMap<String, (usize, Instant)>>,
+    /// The table a capped detection pass stopped at, where the next starts,
+    /// so a table that proposes on every pass cannot keep the others out.
+    resume: Mutex<Option<String>>,
 }
 
 impl TextIndexHandler {
@@ -174,6 +177,7 @@ impl TextIndexHandler {
             cluster,
             metrics: None,
             waiting: Mutex::default(),
+            resume: Mutex::default(),
         }
     }
 
@@ -344,7 +348,10 @@ impl JobHandler for TextIndexHandler {
         let mut has_more = false;
         let seen = Mutex::new(std::collections::HashSet::new());
         let mut unread = Vec::new();
-        'tables: for encoded in &client.list_all_tables().await? {
+        let tables = client.list_all_tables().await?;
+        let resume = self.resume.lock().ok().and_then(|r| r.clone());
+        let mut stopped = None;
+        'tables: for encoded in scan_order(&tables, resume.as_deref()) {
             let id = parse_id(encoded);
             if !is_vector_table(&id) {
                 continue;
@@ -380,10 +387,14 @@ impl JobHandler for TextIndexHandler {
             for (key, action, note) in work {
                 if max_results > 0 && proposals.len() >= max_results {
                     has_more = true;
+                    stopped = Some(encoded.clone());
                     break 'tables;
                 }
                 proposals.push(proposal(&id, encoded, &key, action, &note));
             }
+        }
+        if let Ok(mut resume) = self.resume.lock() {
+            *resume = stopped;
         }
         // A pass that saw every table forgets the columns it did not see:
         // tables and fields removed since.
@@ -457,6 +468,20 @@ impl JobHandler for TextIndexHandler {
     }
 }
 
+/// `tables` from `resume`, or from the first table after it, round to the
+/// one before.
+fn scan_order<'a>(tables: &'a [String], resume: Option<&str>) -> Vec<&'a String> {
+    let start = resume
+        .and_then(|r| {
+            tables
+                .iter()
+                .position(|t| t == r)
+                .or_else(|| tables.iter().position(|t| t.as_str() > r))
+        })
+        .unwrap_or(0);
+    tables[start..].iter().chain(&tables[..start]).collect()
+}
+
 fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str) -> JobProposal {
     let mut parameters: HashMap<String, ConfigValue> = HashMap::new();
     parameters.insert("table_id".to_string(), string_list(id));
@@ -480,6 +505,21 @@ fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_capped_pass_resumes_at_the_table_it_stopped_at() {
+        let tables: Vec<String> = ["a", "b", "c", "d"].iter().map(|t| t.to_string()).collect();
+        let order = |resume| {
+            super::scan_order(&tables, resume)
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(None), ["a", "b", "c", "d"]);
+        assert_eq!(order(Some("c")), ["c", "d", "a", "b"]);
+        assert_eq!(order(Some("bb")), ["c", "d", "a", "b"]);
+        assert_eq!(order(Some("z")), ["a", "b", "c", "d"]);
+    }
+
     use super::*;
     use crate::metadata_index::tests::lifecycle::{table, upsert};
     use crate::text_index;
