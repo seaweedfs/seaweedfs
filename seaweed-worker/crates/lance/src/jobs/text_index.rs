@@ -642,6 +642,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn small_segments_are_built_again_once_there_are_too_many() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let mut end = 1000;
+        for _ in 0..text_index::MAX_SMALL_SEGMENTS + 3 {
+            dataset = upsert(dataset, end..end + 10).await;
+            end += 10;
+            run(
+                &mut dataset,
+                "author",
+                Action::Maintain,
+                1_000_000,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+            let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+            assert!(
+                segments.len() <= text_index::MAX_SMALL_SEGMENTS,
+                "{}",
+                segments.len()
+            );
+            assert!(metadata_index::unindexed(&dataset, &segments).is_empty());
+        }
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
+    }
+
     /// The files of index segment `uuid`, with their sizes.
     fn index_files(dir: &tempfile::TempDir, uuid: uuid::Uuid) -> Vec<(String, u64)> {
         let mut files: Vec<(String, u64)> =

@@ -905,6 +905,7 @@ pub async fn index_fragments(
             IndexType::LabelList,
             &params,
             chunks(pending, segment_rows),
+            &[],
         )
         .await?;
         return Ok(Folded::Built(count));
@@ -943,16 +944,24 @@ pub(crate) fn chunks(mut fragments: Vec<(u32, u64)>, segment_rows: u64) -> Vec<V
 }
 
 /// Builds one segment of `column`'s index over each of `chunks` and commits
-/// them together, leaving the segments already there as they are. Returns
-/// how many it built.
+/// them together in place of the segments `replacing` names, leaving the
+/// others as they are. Returns how many it built.
 pub(crate) async fn build_segments(
     dataset: &mut Dataset,
     column: &str,
     index_type: IndexType,
     params: &dyn lance_index::IndexParams,
     chunks: Vec<Vec<u32>>,
+    replacing: &[uuid::Uuid],
 ) -> Result<usize> {
     let name = index_name(column);
+    let removed_indices: Vec<_> = dataset
+        .load_indices()
+        .await?
+        .iter()
+        .filter(|i| i.name == name && replacing.contains(&i.uuid))
+        .cloned()
+        .collect();
     let read_version = dataset.version().version;
     let mut built = Vec::with_capacity(chunks.len());
     for chunk in chunks {
@@ -985,7 +994,7 @@ pub(crate) async fn build_segments(
         read_version,
         Operation::CreateIndex {
             new_indices: built,
-            removed_indices: Vec::new(),
+            removed_indices,
         },
     )
     .build();

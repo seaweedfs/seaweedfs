@@ -116,10 +116,15 @@ pub fn language_of(dataset: &Dataset, column: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Segments under `segment_rows` a field may hold before the next pass
+/// builds them again as fewer, larger ones.
+pub const MAX_SMALL_SEGMENTS: usize = 8;
+
 /// Indexes the fragments of `column` no segment covers, once they hold at
 /// least `min_unindexed_rows` (any number on the first build): each run of
-/// up to `segment_rows` rows becomes a new segment. Segments already built
-/// are never rewritten.
+/// up to `segment_rows` rows becomes a new segment, leaving the segments
+/// already built as they are, until [`MAX_SMALL_SEGMENTS`] are under
+/// `segment_rows`; then they are built again with the new fragments.
 pub async fn index_fragments(
     dataset: &mut Dataset,
     column: &str,
@@ -127,11 +132,25 @@ pub async fn index_fragments(
     min_unindexed_rows: u64,
 ) -> Result<Folded> {
     let existing = metadata_index::segments(dataset, column).await?;
-    let pending = metadata_index::unindexed(dataset, &existing);
+    let mut pending = metadata_index::unindexed(dataset, &existing);
     let rows: u64 = pending.iter().map(|(_, r)| r).sum();
     if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
         return Ok(Folded::Deferred);
     }
+    let small: Vec<_> = existing.iter().filter(|s| s.rows < segment_rows).collect();
+    let replacing: Vec<uuid::Uuid> = if small.len() >= MAX_SMALL_SEGMENTS {
+        let live: HashMap<u32, u64> = dataset
+            .fragments()
+            .iter()
+            .map(|f| (f.id as u32, f.num_rows().unwrap_or(0) as u64))
+            .collect();
+        for segment in &small {
+            pending.extend(segment.fragments.iter().map(|f| (f, live[&f])));
+        }
+        small.iter().map(|s| s.uuid).collect()
+    } else {
+        Vec::new()
+    };
     let params = index_params(&language_of(dataset, column))?;
     let count = metadata_index::build_segments(
         dataset,
@@ -139,10 +158,13 @@ pub async fn index_fragments(
         IndexType::Inverted,
         &params,
         metadata_index::chunks(pending, segment_rows),
+        &replacing,
     )
     .await?;
     Ok(if existing.is_empty() {
         Folded::Built(count)
+    } else if !replacing.is_empty() {
+        Folded::Head
     } else {
         Folded::NewSegment
     })
