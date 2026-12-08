@@ -84,8 +84,15 @@ func (ms *MasterServer) findVolumeLocation(collection, vid string) operation.Loo
 			err = fmt.Errorf("unknown volume id %s", vid)
 		} else {
 			machines := ms.Topo.Lookup(collection, volumeId)
+			// a write placed in a collection being deleted is lost, while
+			// deleting a needle there costs nothing
+			fenced := len(machines) > 0 && ms.Topo.IsVolumeFenced(volumeId)
 			for _, loc := range machines {
-				locations = append(locations, topologyLocation(loc, volumeId))
+				location := topologyLocation(loc, volumeId)
+				if fenced && !location.ReadOnly {
+					location.ReadOnly, location.ReadOnlyCanDelete = true, true
+				}
+				locations = append(locations, location)
 			}
 		}
 	} else {

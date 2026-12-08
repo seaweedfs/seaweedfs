@@ -101,6 +101,11 @@ type MasterServer struct {
 	// clientOverflows holds a *clientOverflow for each client's message
 	// channel registered by addClient.
 	clientOverflows sync.Map
+	// fenceAnnouncementLock orders a collection delete's announcement of its
+	// volumes as read-only after the volume changes broadcast before it: a
+	// change reads the fences and goes out in one shared hold, the
+	// announcement in one exclusive hold.
+	fenceAnnouncementLock sync.RWMutex
 
 	grpcDialOption grpc.DialOption
 

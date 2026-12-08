@@ -319,7 +319,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			ms.UnRegisterUuids(dn.Ip, dn.Port)
 
 			if ms.Topo.IsLeader() && (len(message.DeletedVids) > 0 || len(message.DeletedEcVids) > 0) {
-				ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: message})
+				ms.broadcastVolumeLocation(message)
 			}
 		}
 	}()
@@ -579,7 +579,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
 		}
 		if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
-			ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: message})
+			ms.broadcastVolumeLocation(message)
 		}
 
 		// Checked after everything the heartbeat carried has been applied, so a
@@ -716,8 +716,10 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		ms.deleteClient(clientName, messageChan)
 	}()
 
-	// Send volume locations to the client
+	// Send volume locations to the client. A delete that fences a collection
+	// after this read announces it to the channel registered above.
 	volumeLocations := ms.Topo.ToVolumeLocations()
+	ms.Topo.MarkFencedVolumesReadOnly(volumeLocations...)
 	if len(volumeLocations) == 0 {
 		// Always send at least one message with leader info so the client can unblock
 		leader, _ := ms.Topo.Leader()
@@ -933,8 +935,19 @@ func (ms *MasterServer) clientDropped(messageChan chan *master_pb.KeepConnectedR
 // broadcastVolumeLocationsToClients notifies connected clients about newly created volume locations.
 func (ms *MasterServer) broadcastVolumeLocationsToClients(locations []*master_pb.VolumeLocation) {
 	for _, location := range locations {
-		ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: location})
+		ms.broadcastVolumeLocation(location)
 	}
+}
+
+// broadcastVolumeLocation sends volume changes to the clients, listing the
+// volumes of a collection being deleted as read-only. It reads the fences and
+// sends in one shared hold of fenceAnnouncementLock, so a change that read no
+// fence reaches the clients before the delete's announcement, not after it.
+func (ms *MasterServer) broadcastVolumeLocation(location *master_pb.VolumeLocation) {
+	ms.fenceAnnouncementLock.RLock()
+	defer ms.fenceAnnouncementLock.RUnlock()
+	ms.Topo.MarkFencedVolumesReadOnly(location)
+	ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: location})
 }
 
 func (ms *MasterServer) informNewLeader(stream master_pb.Seaweed_KeepConnectedServer) error {
