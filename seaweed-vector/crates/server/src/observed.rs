@@ -110,6 +110,24 @@ impl VectorService for ObservedService {
         in_flight.complete(result.as_ref().err().map(|e| e.code()));
         result
     }
+    async fn text_search_fields(
+        &self,
+        request: Request<pb::TextSearchFieldsRequest>,
+    ) -> Result<Response<pb::TextSearchFieldsResponse>, Status> {
+        let mut in_flight = self.metrics.start("TextSearchFields");
+        let result = self.inner.text_search_fields(request).await;
+        in_flight.complete(result.as_ref().err().map(|e| e.code()));
+        result
+    }
+    async fn update_text_search_fields(
+        &self,
+        request: Request<pb::UpdateTextSearchFieldsRequest>,
+    ) -> Result<Response<pb::TextSearchFieldsResponse>, Status> {
+        let mut in_flight = self.metrics.start("UpdateTextSearchFields");
+        let result = self.inner.update_text_search_fields(request).await;
+        in_flight.complete(result.as_ref().err().map(|e| e.code()));
+        result
+    }
     async fn filter_stats(
         &self,
         request: Request<pb::FilterStatsRequest>,

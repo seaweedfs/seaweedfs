@@ -939,6 +939,21 @@ func (ms *MasterServer) broadcastVolumeLocationsToClients(locations []*master_pb
 	}
 }
 
+// broadcastWritableChanges tells the clients the volumes that left or rejoined
+// a writable list, which heartbeats do not carry when the master decided it:
+// maintenance mode, a vacuum drain, an assignment that filled the volume.
+func (ms *MasterServer) broadcastWritableChanges(ctx context.Context) {
+	changed := ms.Topo.WritableChanged()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			ms.broadcastVolumeLocationsToClients(ms.Topo.TakeWritableChanges())
+		}
+	}
+}
+
 // broadcastVolumeLocation sends volume changes to the clients, listing the
 // volumes of a collection being deleted as read-only. It reads the fences and
 // sends in one shared hold of fenceAnnouncementLock, so a change that read no

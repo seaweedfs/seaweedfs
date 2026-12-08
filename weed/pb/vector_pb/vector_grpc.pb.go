@@ -19,17 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	VectorService_CreateIndex_FullMethodName         = "/vector_pb.VectorService/CreateIndex"
-	VectorService_DropIndex_FullMethodName           = "/vector_pb.VectorService/DropIndex"
-	VectorService_PutVectors_FullMethodName          = "/vector_pb.VectorService/PutVectors"
-	VectorService_GetVectors_FullMethodName          = "/vector_pb.VectorService/GetVectors"
-	VectorService_DeleteVectors_FullMethodName       = "/vector_pb.VectorService/DeleteVectors"
-	VectorService_ListVectors_FullMethodName         = "/vector_pb.VectorService/ListVectors"
-	VectorService_QueryVectors_FullMethodName        = "/vector_pb.VectorService/QueryVectors"
-	VectorService_QueryIndexedVectors_FullMethodName = "/vector_pb.VectorService/QueryIndexedVectors"
-	VectorService_FilterStats_FullMethodName         = "/vector_pb.VectorService/FilterStats"
-	VectorService_MetadataKeys_FullMethodName        = "/vector_pb.VectorService/MetadataKeys"
-	VectorService_UpdateMetadataKey_FullMethodName   = "/vector_pb.VectorService/UpdateMetadataKey"
+	VectorService_CreateIndex_FullMethodName            = "/vector_pb.VectorService/CreateIndex"
+	VectorService_DropIndex_FullMethodName              = "/vector_pb.VectorService/DropIndex"
+	VectorService_PutVectors_FullMethodName             = "/vector_pb.VectorService/PutVectors"
+	VectorService_GetVectors_FullMethodName             = "/vector_pb.VectorService/GetVectors"
+	VectorService_DeleteVectors_FullMethodName          = "/vector_pb.VectorService/DeleteVectors"
+	VectorService_ListVectors_FullMethodName            = "/vector_pb.VectorService/ListVectors"
+	VectorService_QueryVectors_FullMethodName           = "/vector_pb.VectorService/QueryVectors"
+	VectorService_QueryIndexedVectors_FullMethodName    = "/vector_pb.VectorService/QueryIndexedVectors"
+	VectorService_FilterStats_FullMethodName            = "/vector_pb.VectorService/FilterStats"
+	VectorService_MetadataKeys_FullMethodName           = "/vector_pb.VectorService/MetadataKeys"
+	VectorService_UpdateMetadataKey_FullMethodName      = "/vector_pb.VectorService/UpdateMetadataKey"
+	VectorService_TextSearchFields_FullMethodName       = "/vector_pb.VectorService/TextSearchFields"
+	VectorService_UpdateTextSearchFields_FullMethodName = "/vector_pb.VectorService/UpdateTextSearchFields"
 )
 
 // VectorServiceClient is the client API for VectorService service.
@@ -56,6 +58,11 @@ type VectorServiceClient interface {
 	// Ask for a metadata key to be indexed, or no longer: the table records
 	// the request and the maintenance worker carries it out.
 	UpdateMetadataKey(ctx context.Context, in *UpdateMetadataKeyRequest, opts ...grpc.CallOption) (*MetadataKeysResponse, error)
+	// The index's text-search fields and their status.
+	TextSearchFields(ctx context.Context, in *TextSearchFieldsRequest, opts ...grpc.CallOption) (*TextSearchFieldsResponse, error)
+	// Add or delete text-search fields as one checked change: an added field
+	// builds in the maintenance worker, a deleted one stops serving at once.
+	UpdateTextSearchFields(ctx context.Context, in *UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (*TextSearchFieldsResponse, error)
 }
 
 type vectorServiceClient struct {
@@ -176,6 +183,26 @@ func (c *vectorServiceClient) UpdateMetadataKey(ctx context.Context, in *UpdateM
 	return out, nil
 }
 
+func (c *vectorServiceClient) TextSearchFields(ctx context.Context, in *TextSearchFieldsRequest, opts ...grpc.CallOption) (*TextSearchFieldsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TextSearchFieldsResponse)
+	err := c.cc.Invoke(ctx, VectorService_TextSearchFields_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *vectorServiceClient) UpdateTextSearchFields(ctx context.Context, in *UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (*TextSearchFieldsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TextSearchFieldsResponse)
+	err := c.cc.Invoke(ctx, VectorService_UpdateTextSearchFields_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VectorServiceServer is the server API for VectorService service.
 // All implementations must embed UnimplementedVectorServiceServer
 // for forward compatibility.
@@ -200,6 +227,11 @@ type VectorServiceServer interface {
 	// Ask for a metadata key to be indexed, or no longer: the table records
 	// the request and the maintenance worker carries it out.
 	UpdateMetadataKey(context.Context, *UpdateMetadataKeyRequest) (*MetadataKeysResponse, error)
+	// The index's text-search fields and their status.
+	TextSearchFields(context.Context, *TextSearchFieldsRequest) (*TextSearchFieldsResponse, error)
+	// Add or delete text-search fields as one checked change: an added field
+	// builds in the maintenance worker, a deleted one stops serving at once.
+	UpdateTextSearchFields(context.Context, *UpdateTextSearchFieldsRequest) (*TextSearchFieldsResponse, error)
 	mustEmbedUnimplementedVectorServiceServer()
 }
 
@@ -242,6 +274,12 @@ func (UnimplementedVectorServiceServer) MetadataKeys(context.Context, *MetadataK
 }
 func (UnimplementedVectorServiceServer) UpdateMetadataKey(context.Context, *UpdateMetadataKeyRequest) (*MetadataKeysResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateMetadataKey not implemented")
+}
+func (UnimplementedVectorServiceServer) TextSearchFields(context.Context, *TextSearchFieldsRequest) (*TextSearchFieldsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TextSearchFields not implemented")
+}
+func (UnimplementedVectorServiceServer) UpdateTextSearchFields(context.Context, *UpdateTextSearchFieldsRequest) (*TextSearchFieldsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateTextSearchFields not implemented")
 }
 func (UnimplementedVectorServiceServer) mustEmbedUnimplementedVectorServiceServer() {}
 func (UnimplementedVectorServiceServer) testEmbeddedByValue()                       {}
@@ -462,6 +500,42 @@ func _VectorService_UpdateMetadataKey_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VectorService_TextSearchFields_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TextSearchFieldsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VectorServiceServer).TextSearchFields(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VectorService_TextSearchFields_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VectorServiceServer).TextSearchFields(ctx, req.(*TextSearchFieldsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _VectorService_UpdateTextSearchFields_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateTextSearchFieldsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VectorServiceServer).UpdateTextSearchFields(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VectorService_UpdateTextSearchFields_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VectorServiceServer).UpdateTextSearchFields(ctx, req.(*UpdateTextSearchFieldsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VectorService_ServiceDesc is the grpc.ServiceDesc for VectorService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -512,6 +586,14 @@ var VectorService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UpdateMetadataKey",
 			Handler:    _VectorService_UpdateMetadataKey_Handler,
+		},
+		{
+			MethodName: "TextSearchFields",
+			Handler:    _VectorService_TextSearchFields_Handler,
+		},
+		{
+			MethodName: "UpdateTextSearchFields",
+			Handler:    _VectorService_UpdateTextSearchFields_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

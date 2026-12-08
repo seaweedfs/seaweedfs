@@ -260,6 +260,9 @@ message VolumeLocation {
   repeated uint32 remote_vids = 10;
   repeated uint32 read_only_vids = 11;
   repeated uint32 read_only_can_delete_vids = 12;
+  // volumes the master stopped or resumed assigning writes to
+  repeated uint32 unwritable_vids = 13;
+  repeated uint32 writable_vids = 14;
 }
 
 message ClusterNodeUpdate {

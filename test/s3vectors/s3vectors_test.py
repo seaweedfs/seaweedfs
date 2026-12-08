@@ -237,6 +237,31 @@ def test_metadata_and_arn(vectors, index):
     assert vectors.list_vectors(**arn)["vectors"] == []
 
 
+def test_index_modes(vectors, index):
+    assert vectors.get_index(**index)["index"]["indexMode"] == "ENHANCED"
+    bucket = {"vectorBucketName": index["vectorBucketName"]}
+    assert vectors.get_vector_bucket(**bucket)["vectorBucket"]["defaultIndexMode"] == "ENHANCED"
+    vectors.update_index_mode(**index, indexMode="ENHANCED")
+    vectors.put_vector_bucket_default_index_mode(**bucket, defaultIndexMode="ENHANCED")
+    expect_error("ValidationException", vectors.update_index_mode, **index, indexMode="CLASSIC")
+    expect_error("ValidationException", vectors.put_vector_bucket_default_index_mode, **bucket, defaultIndexMode="CLASSIC")
+    expect_error("NotFoundException", vectors.update_index_mode, vectorBucketName=index["vectorBucketName"],
+                 indexName="missing", indexMode="ENHANCED")
+
+
+def test_enhanced_metadata_limits(vectors, index):
+    def put(metadata):
+        vectors.put_vectors(**index, vectors=[{"key": "k", "data": {"float32": [1, 0, 0, 0]}, "metadata": metadata}])
+
+    put({f"k{i:02d}": "x" * 2000 for i in range(20)})
+    put({"tags": ["x" * 2048, "y" * 2048]})
+    put({"private": "x" * 90 * 1024})
+    expect_error("ValidationException", put, metadata={"genre": "x" * 2049})
+    expect_error("ValidationException", put, metadata={"tags": ["a", "x" * 2049]})
+    expect_error("ValidationException", put, metadata={f"k{i:02d}": "x" * 2000 for i in range(21)})
+    expect_error("ValidationException", put, metadata={"private": "x" * 101 * 1024})
+
+
 def test_list_pagination_and_segments(vectors, index):
     rows = [{"key": f"key-{i:02}", "data": {"float32": [i, 1, 0, 0]}, "metadata": {"row": i}} for i in range(17)]
     vectors.put_vectors(**index, vectors=rows)
@@ -311,6 +336,75 @@ def test_filter_control_characters(vectors, index):
         assert matches({"$in": [value, "other"]}) == [key], repr(value)
         assert matches({"$ne": value}) == others, repr(value)
         assert matches({"$nin": [value, "other"]}) == others, repr(value)
+
+
+def text_search_fields(vectors, index):
+    config = vectors.get_index(**index)["index"].get("metadataConfiguration", {})
+    return sorted((c["metadataKey"], c.get("language", ""), c["status"])
+                  for c in config.get("textSearchConfigurations", []))
+
+
+def test_text_search_configuration(vectors, vector_clients):
+    bucket = "text-" + uuid.uuid4().hex[:16]
+    vectors.create_vector_bucket(vectorBucketName=bucket)
+    index = {"vectorBucketName": bucket, "indexName": "passages"}
+    create = dict(index, dataType="float32", dimension=2, distanceMetric="cosine")
+    try:
+        for bad in ([{"metadataKey": "title", "language": "zh"}],
+                    [{"metadataKey": "title"}, {"metadataKey": "title", "language": "en"}]):
+            expect_error("ValidationException", vectors.create_index, **create,
+                         metadataConfiguration={"textSearchConfigurations": bad})
+        vectors.create_index(**create, metadataConfiguration={
+            "nonFilterableMetadataKeys": ["body"],
+            "textSearchConfigurations": [{"metadataKey": "title", "language": "en"}, {"metadataKey": "body"}]})
+        assert text_search_fields(vectors, index) == [("body", "", "ACTIVE"), ("title", "en", "ACTIVE")]
+        row = {"key": "a", "data": {"float32": [1, 0]}, "metadata": {"title": "Controller reset", "body": ["x", "y"]}}
+        vectors.put_vectors(**index, vectors=[row])
+        assert vectors.get_vectors(**index, keys=["a"], returnData=True, returnMetadata=True)["vectors"] == [row]
+        expect_error("ValidationException", vectors.query_vectors, **index, topK=1,
+                     queryTexts=[{"metadataKey": "title", "text": "reset"}])
+
+        expect_error("AccessDeniedException", vector_clients["reader"].update_metadata_configuration, **index,
+                     add={"textSearchConfigurations": [{"metadataKey": "code"}]})
+        for bad in ({"add": {"textSearchConfigurations": [{"metadataKey": "title"}]}},
+                    {"delete": {"textSearchConfigurations": [{"metadataKey": "missing"}]}},
+                    {"add": {"textSearchConfigurations": [{"metadataKey": "code", "language": "ko"}]}},
+                    {"add": {"textSearchConfigurations": [{"metadataKey": "code"}]},
+                     "delete": {"textSearchConfigurations": [{"metadataKey": "title"}]}}):
+            expect_error("ValidationException", vectors.update_metadata_configuration, **index, **bad)
+        arn = vectors.get_index(**index)["index"]["indexArn"]
+        assert vectors.update_metadata_configuration(
+            **index, add={"textSearchConfigurations": [{"metadataKey": "code", "language": "de"}]})["indexArn"] == arn
+        assert text_search_fields(vectors, index) == [
+            ("body", "", "ACTIVE"), ("code", "de", "BUILDING"), ("title", "en", "ACTIVE")]
+        expect_error("ConflictException", vectors.update_metadata_configuration, **index,
+                     delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
+        vectors.put_vectors(**index, vectors=[dict(row, key="b")])
+    finally:
+        try:
+            vectors.delete_index(**index)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NotFoundException":
+                raise
+        finally:
+            vectors.delete_vector_bucket(vectorBucketName=bucket)
+
+
+def test_query_pages(vectors, index):
+    vectors.put_vectors(**index, vectors=[{"key": f"p{i:03d}", "data": {"float32": [1, i / 200, 0, 0]}}
+                                         for i in range(150)])
+    args = dict(index, queryVector={"float32": [1, 0, 0, 0]}, topK=150)
+    first = vectors.query_vectors(**args)
+    assert len(first["vectors"]) == 100 and first["nextToken"]
+    vectors.put_vectors(**index, vectors=[{"key": "late", "data": {"float32": [1, 0, 0, 0]}}])
+    second = vectors.query_vectors(**args, nextToken=first["nextToken"])
+    assert "nextToken" not in second
+    assert [v["key"] for v in first["vectors"] + second["vectors"]] == [f"p{i:03d}" for i in range(150)]
+    expect_error("ValidationException", vectors.query_vectors, **dict(args, topK=149), nextToken=first["nextToken"])
+    expect_error("ValidationException", vectors.query_vectors, **args, nextToken="invalid")
+    assert [v["key"] for v in vectors.query_vectors(**dict(args, topK=2), queryMode="ENHANCED")["vectors"]] == \
+        ["late", "p000"]
+    expect_error("ValidationException", vectors.query_vectors, **args, queryMode="CLASSIC")
 
 
 def test_euclidean_distance(vectors, index):
@@ -623,6 +717,9 @@ def test_tag_conditions(vectors, vector_clients, index):
         assert reader.get_index(**index)["index"]["indexArn"] == index_arn
         expect_error("AccessDeniedException", reader.get_index, **other)
         assert reader.query_vectors(**other, queryVector={"float32": [1, 0, 0, 0]}, topK=1)["vectors"] == []
+        for needs_get_vectors in ({"filter": {"color": "red"}}, {"returnMetadata": True}):
+            expect_error("AccessDeniedException", reader.query_vectors, **other,
+                         queryVector={"float32": [1, 0, 0, 0]}, topK=1, **needs_get_vectors)
         writer.tag_resource(resourceArn=index_arn, tags={"team": "search"})
         expect_error("AccessDeniedException", writer.tag_resource, resourceArn=index_arn, tags={"team": "other"})
         expect_error("AccessDeniedException", writer.tag_resource, resourceArn=index_arn,
