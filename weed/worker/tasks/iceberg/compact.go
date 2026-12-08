@@ -213,7 +213,7 @@ func (h *Handler) compactDataFiles(
 				covered[key] = df.Count()
 			}
 		}
-		dvs.read(ctx, filerClient, bucketName, dataPath, covered, targetSize)
+		dvs.read(ctx, filerClient, bucketName, dataPath, covered)
 		if positionDeletes == nil {
 			positionDeletes = map[string][]int64{}
 		}
