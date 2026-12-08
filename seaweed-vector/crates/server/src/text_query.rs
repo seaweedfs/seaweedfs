@@ -147,7 +147,7 @@ async fn filtered_rows(dataset: &Dataset, filter: &str) -> Result<Option<HashSet
         return Ok(None);
     }
     let mut scan = dataset.scan();
-    scan.filter(filter).map_err(invalid)?;
+    weed_vector_core::query::apply_filter(dataset, &mut scan, filter).map_err(invalid)?;
     scan.project(&[KEY_COLUMN]).map_err(internal)?;
     scan.with_row_id();
     let mut stream = scan.try_into_stream().await.map_err(internal)?;

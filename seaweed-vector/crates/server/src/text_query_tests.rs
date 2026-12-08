@@ -609,3 +609,45 @@ async fn a_vector_hit_keeps_field_scores_past_the_text_window() {
     assert_eq!(target.bm25_scores.len(), 1);
     assert!(target.bm25_scores[0].score > 0.0);
 }
+
+#[tokio::test]
+async fn text_and_vector_rankings_filter_typed_values_alike() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture
+        .put(&[
+            (
+                "num",
+                [1.0, 0.0],
+                serde_json::json!({"title": "controller reset", "tags": [1]}),
+            ),
+            (
+                "str",
+                [1.0, 0.1],
+                serde_json::json!({"title": "controller reset", "tags": ["1"]}),
+            ),
+        ])
+        .await;
+    let one = "(COALESCE(TRY_CAST(json_extract(`metadata`, '$[\"tags\"]') AS DOUBLE) = 1, false) OR COALESCE(json_array_contains(`metadata`, '$[\"tags\"]', '1'), false))";
+    let vector = fixture
+        .server
+        .query_vectors(Request::new(pb::QueryVectorsRequest {
+            table: Some(fixture.table.clone()),
+            query_vector: vec![1.0, 0.0],
+            top_k: 10,
+            filter: one.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let vector: Vec<String> = vector.vectors.into_iter().map(|v| v.key).collect();
+    assert_eq!(vector, ["num"]);
+    for query_vector in [None, Some([1.0, 0.0])] {
+        let got = fixture
+            .query(&[("title", "controller")], query_vector, 10, one)
+            .await
+            .unwrap();
+        let text: Vec<String> = got.vectors.into_iter().map(|v| v.key).collect();
+        assert_eq!(text, vector, "{query_vector:?}");
+    }
+}

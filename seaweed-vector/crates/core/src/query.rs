@@ -62,6 +62,18 @@ pub struct Hit {
 }
 
 /// Exact top-K over every fragment, ignoring any index.
+/// Sets `filter` on `scanner` as a vector search does: JSONPath functions
+/// swapped and conjuncts on ready indexed keys answered by their columns.
+pub fn apply_filter(
+    dataset: &Dataset,
+    scanner: &mut lance::dataset::scanner::Scanner,
+    filter: &str,
+) -> Result<()> {
+    let ready = crate::indexed_filter::ready_columns(dataset);
+    crate::filter::apply(scanner, filter, &ready)?;
+    Ok(())
+}
+
 pub async fn flat(dataset: &Dataset, table: &VectorTable, query: &Query) -> Result<Vec<Hit>> {
     run(scanner(dataset, table, query, false, None).await?.0, table).await
 }
@@ -350,8 +362,7 @@ async fn scanner(
         .use_index(use_index)
         .with_row_id();
     if let Some(filter) = &query.filter {
-        let ready = crate::indexed_filter::ready_columns(dataset);
-        crate::filter::apply(&mut scanner, filter, &ready)?;
+        apply_filter(dataset, &mut scanner, filter)?;
         scanner.prefilter(!query.postfilter);
     }
     // An explicitly empty segment list searches no index, so there is
