@@ -578,9 +578,11 @@ func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		exclusive bool
+		directory string
 	}{
-		{"conditional", false},
-		{"exclusive", true},
+		{"conditional", false, "/buckets/b/dst"},
+		{"exclusive", true, "/buckets/b/dst"},
+		{"under a directory the create makes", false, "/data/m/newdir"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &statCountingRemoteClient{renameRemoteClient: &renameRemoteClient{}}
@@ -588,7 +590,7 @@ func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
 			server.filer.Store = filer.NewFilerStoreWrapper(conflictRefusingStore{&txnRenameStore{renameTestStore: base}})
 			swapNotificationQueue(t, &captureQueue{})
 			req := &filer_pb.CreateEntryRequest{
-				Directory: "/buckets/b/dst",
+				Directory: tc.directory,
 				Entry:     &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}},
 				Condition: ifNotExists(),
 			}
@@ -604,7 +606,7 @@ func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
 			if stats := client.stats.Load(); stats != 1 {
 				t.Fatalf("%d remote stats, want the one of the lookup before the transaction", stats)
 			}
-			if _, err := base.FindEntry(context.Background(), "/buckets/b/dst/new"); err != nil {
+			if _, err := base.FindEntry(context.Background(), util.FullPath(tc.directory).Child("new")); err != nil {
 				t.Fatalf("the created entry: %v", err)
 			}
 		})

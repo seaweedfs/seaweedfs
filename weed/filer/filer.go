@@ -854,7 +854,15 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// check the store directly
 	glog.V(4).InfofCtx(ctx, "find uncached directory: %s", dirPath)
-	dirEntry, findErr := f.FindEntry(ctx, util.FullPath(dirPath))
+	findCtx := ctx
+	if ctx.Value(storeTransactionKey{}) != nil {
+		// Inside a store transaction the lookup reads the store only, as a
+		// non-exclusive create's own does: a remote stat would hold the
+		// transaction open on the remote, and a missing parent is made here
+		// either way.
+		findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
+	}
+	dirEntry, findErr := f.FindEntry(findCtx, util.FullPath(dirPath))
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
 	}
