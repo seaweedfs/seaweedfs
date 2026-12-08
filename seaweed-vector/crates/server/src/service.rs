@@ -1246,10 +1246,17 @@ impl VectorServer {
         }
         // Lease the resolved version so maintenance cannot reclaim its files
         // while this query runs against it.
-        let _lease = match self.leases.try_pin(&dataset).await {
+        let query_lease = match self.leases.try_pin(&dataset).await {
             Ok(lease) => lease,
             Err(err) => return Err(pin_status(&dataset, err, !req.page_lease.is_empty()).await),
         };
+        // A query that issues a token reads its version under a query lease,
+        // which outlives the token by far.
+        if req.page_lease_seconds > 0 && query_lease.is_none() {
+            return Err(Status::unavailable(
+                "a paged query needs a version lease this storage identity cannot write",
+            ));
+        }
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()
