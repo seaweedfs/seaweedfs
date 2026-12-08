@@ -198,10 +198,11 @@ func TestWriteRecordsContentMd5(t *testing.T) {
 // volume server, and the last UpdateEntry is kept
 type uploadFiler struct {
 	createRecordingFiler
-	volume   string // host:port of the stand-in volume server
-	existing map[string]*filer_pb.Entry
-	mu       sync.Mutex
-	updated  *filer_pb.Entry
+	volume         string // host:port of the stand-in volume server
+	volumeGrpcPort uint32
+	existing       map[string]*filer_pb.Entry
+	mu             sync.Mutex
+	updated        *filer_pb.Entry
 }
 
 func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -211,8 +212,19 @@ func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 	return f.createRecordingFiler.LookupDirectoryEntry(ctx, req)
 }
 
+// uploadFid is the file id every chunk an uploadFiler assigns gets
+const uploadFid = "1,0000000100001234"
+
 func (f *uploadFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
-	return &filer_pb.AssignVolumeResponse{FileId: "1,0000000100001234", Location: &filer_pb.Location{Url: f.volume}}, nil
+	return &filer_pb.AssignVolumeResponse{FileId: uploadFid, Location: &filer_pb.Location{Url: f.volume}}, nil
+}
+
+func (f *uploadFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volume, GrpcPort: f.volumeGrpcPort}}}
+	}
+	return resp, nil
 }
 
 func (f *uploadFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {

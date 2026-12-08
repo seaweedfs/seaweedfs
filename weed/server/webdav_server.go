@@ -30,6 +30,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
@@ -467,7 +468,8 @@ type WebDavFile struct {
 	hasher     hash.Hash
 	hashed     int64
 	hashBroken bool
-	writeErr   error // a write failed, so the upload is incomplete
+	writeErr   error                 // a write failed, so the upload is incomplete
+	saved      []*filer_pb.FileChunk // chunks this open uploaded
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -957,6 +959,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 			f.entry.Content = nil
 			f.entry.Chunks = append(f.entry.GetChunks(), chunk)
+			f.saved = append(f.saved, chunk)
 
 			return flushErr
 		}
@@ -1073,10 +1076,12 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	}
 	if f.replacing {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping the old file", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
 		return cause
 	}
 	if stored, err := f.fs.getEntry(context.Background(), f.name); err != nil || stored.CommitTsNs != f.createdTsNs {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): the path changed meanwhile, keeping it as it is", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
 		return cause
 	}
 	outcome.mtime = 0
@@ -1090,6 +1095,45 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping them", f.name, f.off, cause)
 	}
 	return cause
+}
+
+// deleteChunks removes chunks an upload saved that no entry refers to
+func (fs *WebDavFileSystem) deleteChunks(chunks []*filer_pb.FileChunk) {
+	var fileIds []string
+	for _, chunk := range chunks {
+		fileIds = append(fileIds, chunk.GetFileIdString())
+	}
+	if len(fileIds) == 0 {
+		return
+	}
+	lookup := func(vids []string) (map[string]*operation.LookupResult, error) {
+		results := make(map[string]*operation.LookupResult)
+		err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.LookupVolume(context.Background(), &filer_pb.LookupVolumeRequest{VolumeIds: vids})
+			if err != nil {
+				return err
+			}
+			for vid, locs := range resp.LocationsMap {
+				result := &operation.LookupResult{VolumeOrFileId: vid}
+				for _, loc := range locs.Locations {
+					result.Locations = append(result.Locations, operation.Location{
+						Url:        loc.Url,
+						PublicUrl:  loc.PublicUrl,
+						DataCenter: loc.DataCenter,
+						GrpcPort:   int(loc.GrpcPort),
+					})
+				}
+				results[vid] = result
+			}
+			return nil
+		})
+		return results, err
+	}
+	for _, result := range operation.DeleteFileIdsWithLookupVolumeId(context.Background(), fs.option.GrpcDialOption, fileIds, false, lookup) {
+		if result.Error != "" {
+			glog.Warningf("webdav: delete unstored chunk %s: %s", result.FileId, result.Error)
+		}
+	}
 }
 
 func (f *WebDavFile) Read(p []byte) (readSize int, err error) {

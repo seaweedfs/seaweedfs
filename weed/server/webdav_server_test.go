@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
@@ -1238,14 +1240,17 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 		storeAt  func(*cutBody) *func() // another writer stores the path at that moment
 		wantCode int
 		wantSize int64 // size of the entry committed; -1 for none
+		// chunks the PUT saved but did not store, which it deletes
+		wantDeleted []string
 	}{
 		{name: "replace cut short", existing: true, body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
-		{name: "replace cut short after a flush", existing: true, body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+		{name: "replace cut short after a flush", existing: true, body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid}},
 		{name: "replace completes", existing: true, body: "new-file", err: io.EOF, wantCode: http.StatusNoContent, wantSize: 8},
 		{name: "new file cut short", body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 8},
+		{name: "new file cut short after a flush", body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: int64(len(big))},
 		{name: "new file cut before any byte", body: "", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 0},
-		{name: "new file stored over meanwhile", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atEnd }, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
-		{name: "new file stored over before its first byte", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atStart }, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+		{name: "new file stored over meanwhile", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atEnd }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid}},
+		{name: "new file stored over before its first byte", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atStart }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			filer := newUploadFiler(t)
@@ -1265,9 +1270,15 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 			}}
 			if tc.storeAt != nil {
 				*tc.storeAt(body) = func() {
-					filer.existing["/f.txt"] = &filer_pb.Entry{Name: "f.txt", CommitTsNs: 7, Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+					filer.existing["/f.txt"] = &filer_pb.Entry{
+						Name:       "f.txt",
+						CommitTsNs: 7,
+						Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+						Chunks:     []*filer_pb.FileChunk{{FileId: "9,09", Size: 3}},
+					}
 				}
 			}
+			volume := startDeleteRecordingVolume(t, filer)
 			fs := newTestDavFS(t, filer)
 			fs.option.MaxMB = 1
 			start := time.Now().Unix()
@@ -1277,6 +1288,7 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 			davHandler(fs).ServeHTTP(rec, req)
 
 			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds())
 			committed := filer.updated
 			if tc.existing && filer.req != nil {
 				committed = filer.req.Entry
@@ -1299,6 +1311,48 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deleteRecordingVolume is a volume server's gRPC side that records the
+// chunks deleted from it
+type deleteRecordingVolume struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	mu      sync.Mutex
+	deleted []string
+}
+
+func (v *deleteRecordingVolume) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.deleted = append(v.deleted, req.FileIds...)
+	resp := &volume_server_pb.BatchDeleteResponse{}
+	for _, id := range req.FileIds {
+		resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{FileId: id, Status: http.StatusAccepted})
+	}
+	return resp, nil
+}
+
+func (v *deleteRecordingVolume) fileIds() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.deleted...)
+}
+
+// startDeleteRecordingVolume serves the gRPC side of filer's stand-in volume
+// server, which its volume lookups then report
+func startDeleteRecordingVolume(t *testing.T, filer *uploadFiler) *deleteRecordingVolume {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := &deleteRecordingVolume{}
+	srv := grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(srv, volume)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	filer.volumeGrpcPort = uint32(lis.Addr().(*net.TCPAddr).Port)
+	return volume
 }
 
 // x/net closes the file after a failed write too; what the buffer still
