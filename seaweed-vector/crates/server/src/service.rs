@@ -1434,7 +1434,7 @@ impl VectorServer {
             hits.drain(..start);
             end < total_hits
         } else {
-            true
+            false
         };
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.

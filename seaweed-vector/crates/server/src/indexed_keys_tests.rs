@@ -920,6 +920,7 @@ async fn a_paged_query_reads_its_leased_version() {
         return_distance: true,
         page_lease_seconds: 300,
         request_digest: "ab12".into(),
+        page_size: 2,
         ..Default::default()
     };
     let issued = fixture
@@ -1045,6 +1046,7 @@ async fn a_page_returns_its_slice_and_leases_only_when_hits_remain() {
     let whole = run(query(0, 10)).await;
     assert_eq!(keys(&whole), keys(&all));
     assert!(whole.page_lease.is_empty());
+    assert!(all.page_lease.is_empty());
 }
 
 #[test]
