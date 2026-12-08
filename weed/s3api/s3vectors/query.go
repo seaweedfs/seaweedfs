@@ -108,7 +108,11 @@ func parseQueryPage(token string) (*queryPage, error) {
 func queryDigest(identity, index string, created time.Time, req *QueryVectorsRequest, indexedOnly bool) string {
 	h := sha256.New()
 	filter, _ := json.Marshal(req.Filter)
-	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), req.QueryMode,
+	mode := req.QueryMode
+	if mode == "" {
+		mode = "ENHANCED"
+	}
+	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), mode,
 		strconv.Itoa(int(req.TopK)), strconv.FormatBool(indexedOnly), string(filter)} {
 		fmt.Fprintf(h, "%d:%s", len(part), part)
 	}

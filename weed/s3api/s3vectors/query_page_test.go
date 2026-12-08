@@ -151,6 +151,9 @@ func TestQueryDigestCoversThePagedRequest(t *testing.T) {
 	if got := queryDigest("alice", "b/i", created, base(), false); got != want {
 		t.Fatalf("digest not stable: %q vs %q", got, want)
 	}
+	if queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.QueryMode = "ENHANCED"; return r }(), false) != want {
+		t.Fatal("an absent queryMode and ENHANCED must share a digest")
+	}
 	unchanged := base()
 	unchanged.ReturnMetadata, unchanged.NextToken = true, "t"
 	if queryDigest("alice", "b/i", created, unchanged, false) != want {
@@ -164,7 +167,6 @@ func TestQueryDigestCoversThePagedRequest(t *testing.T) {
 		"topK":     queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.TopK = 251; return r }(), false),
 		"vector":   queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.QueryVector.Float32[1] = 1; return r }(), false),
 		"filter":   queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.Filter = nil; return r }(), false),
-		"query":    queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.QueryMode = "ENHANCED"; return r }(), false),
 	} {
 		if digest == want {
 			t.Errorf("%s does not change the digest", name)
