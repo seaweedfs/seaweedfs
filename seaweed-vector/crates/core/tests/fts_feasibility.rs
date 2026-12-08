@@ -159,8 +159,11 @@ async fn index_with(dataset: &mut Dataset, column: &str, params: &InvertedIndexP
         .unwrap();
 }
 
+/// The index's max_token_length: exclusive, so 255-byte tokens are kept.
+const MAX_TOKEN_LENGTH: usize = 256;
+
 async fn index(dataset: &mut Dataset, column: &str) {
-    index_with(dataset, column, &params(256)).await;
+    index_with(dataset, column, &params(MAX_TOKEN_LENGTH)).await;
 }
 
 async fn append_segment(dataset: &mut Dataset, column: &str) {
@@ -219,7 +222,7 @@ fn ranked(hits: &mut Hits) {
 
 fn tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty() && t.len() <= 255)
+        .filter(|t| !t.is_empty() && t.len() < MAX_TOKEN_LENGTH)
         .map(str::to_lowercase)
         .collect()
 }
