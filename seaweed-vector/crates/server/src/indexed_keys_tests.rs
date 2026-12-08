@@ -908,3 +908,72 @@ async fn indexed_queries_acknowledge_coverage_and_skip_recent_writes() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
+
+#[tokio::test]
+async fn a_paged_query_reads_its_leased_version() {
+    let fixture = Fixture::new().await;
+    fixture.put((0..4).map(|i| row(i, None)).collect()).await;
+    let first = pb::QueryVectorsRequest {
+        table: Some(fixture.table.clone()),
+        query_vector: vector_of(0),
+        top_k: 10,
+        return_distance: true,
+        page_lease_seconds: 300,
+        request_digest: "ab12".into(),
+        ..Default::default()
+    };
+    let issued = fixture
+        .server
+        .query_vectors(Request::new(first.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(issued.version > 0);
+    assert!(issued.page_lease.starts_with("weed-vector-page-"));
+    fixture.put(vec![row(0, None), row(9, None)]).await;
+
+    let mut table = fixture.table.clone();
+    table.version = issued.version;
+    let page = pb::QueryVectorsRequest {
+        table: Some(table),
+        page_lease: issued.page_lease.clone(),
+        page_lease_seconds: 0,
+        ..first
+    };
+    let served = fixture
+        .server
+        .query_vectors(Request::new(page.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    let keys =
+        |r: &pb::QueryVectorsResponse| r.vectors.iter().map(|v| v.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&served), keys(&issued));
+    assert_eq!(served.version, issued.version);
+    assert!(served.page_lease.is_empty());
+
+    let other = pb::QueryVectorsRequest {
+        request_digest: "ab13".into(),
+        ..page.clone()
+    };
+    let err = fixture
+        .server
+        .query_vectors(Request::new(other))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    fixture
+        .dataset(0)
+        .await
+        .tags()
+        .delete(&issued.page_lease)
+        .await
+        .unwrap();
+    let err = fixture
+        .server
+        .query_vectors(Request::new(page))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+}

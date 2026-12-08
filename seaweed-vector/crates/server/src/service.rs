@@ -14,6 +14,7 @@ use lance::table::format::Fragment;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tonic::{Request, Response, Status};
 use weed_lance_worker::catalog::TableDescription;
 use weed_lance_worker::dataset;
@@ -22,7 +23,7 @@ use weed_lance_worker::jobs::vector_index::is_vector_table;
 use weed_lance_worker::metadata_index;
 use weed_vector_core::index;
 use weed_vector_core::indexed_filter;
-use weed_vector_core::maintenance::SharedLeases;
+use weed_vector_core::maintenance::{self, PageLeaseError, SharedLeases};
 use weed_vector_core::query::{self, Query};
 use weed_vector_core::table::VectorTable;
 
@@ -1211,6 +1212,14 @@ impl VectorServer {
         // Lease the resolved version so maintenance cannot reclaim its files
         // while this query runs against it.
         let _lease = self.leases.try_pin(&dataset).await.map_err(internal)?;
+        if !req.page_lease.is_empty() {
+            maintenance::check_page_lease(&dataset, &req.page_lease, &req.request_digest)
+                .await
+                .map_err(|err| match err {
+                    PageLeaseError::Invalid => Status::invalid_argument(err.to_string()),
+                    PageLeaseError::Expired => Status::failed_precondition(err.to_string()),
+                })?;
+        }
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()
@@ -1335,7 +1344,28 @@ impl VectorServer {
         let index = table.id.join("/");
         self.filter_stats
             .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
-        let mut response = Response::new(pb::QueryVectorsResponse { vectors });
+        let page_lease = if req.page_lease_seconds > 0 {
+            maintenance::take_page_lease(
+                &dataset,
+                Duration::from_secs(req.page_lease_seconds.into()),
+                &req.request_digest,
+            )
+            .await
+            .map_err(|err| {
+                if err.is::<PageLeaseError>() {
+                    invalid(err)
+                } else {
+                    internal(err)
+                }
+            })?
+        } else {
+            String::new()
+        };
+        let mut response = Response::new(pb::QueryVectorsResponse {
+            vectors,
+            version: dataset.version().version,
+            page_lease,
+        });
         if indexed_only {
             response.metadata_mut().insert(
                 "x-seaweedfs-vector-search-mode",
