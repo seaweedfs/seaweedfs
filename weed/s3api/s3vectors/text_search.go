@@ -3,9 +3,12 @@ package s3vectors
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -80,4 +83,115 @@ func (s *Server) checkTextSearchEngines(ctx context.Context, arns vectorBucketAR
 		return status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
 	}
 	return nil
+}
+
+// markTextSearch records on the index that it has text-search fields.
+func (s *Server) markTextSearch(ctx context.Context, arns vectorBucketARNs, record map[string]interface{}) error {
+	for attempt := 0; ; attempt++ {
+		if hasTextSearch(record) {
+			return nil
+		}
+		meta, _ := record["metadata"].(map[string]interface{})
+		full, _ := meta["fullMetadata"].(map[string]interface{})
+		updated := map[string]interface{}{"textSearch": "true"}
+		for k, v := range full {
+			if k != "textSearch" {
+				updated[k] = v
+			}
+		}
+		metadataJSON, _ := json.Marshal(updated)
+		err := s.internalCatalog(ctx, "UpdateTable", &s3tables.UpdateTableRequest{
+			TableBucketARN: s.s3tablesArn(arns.bucket),
+			Namespace:      []string{indexNamespace},
+			Name:           arns.index,
+			VersionToken:   recordVersionToken(record),
+			Metadata:       &s3tables.TableMetadata{FullMetadata: metadataJSON},
+		}, nil)
+		if err == nil || attempt == 2 || catalogErrCode(err) != s3tables.ErrCodeConflict {
+			return err
+		}
+		if record, err = s.indexRecord(ctx, arns.bucket, arns.index); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *http.Request) {
+	var req UpdateMetadataConfigurationRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, "", req.IndexName, req.IndexArn)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	update, err := textSearchUpdate(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	update.Table = tableID(arns.bucket, arns.index)
+	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:UpdateMetadataConfiguration", arns.bucket, arns.index); err != nil {
+		catalogErr(w, err)
+		return
+	}
+	record, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
+	if err != nil {
+		catalogErr(w, err)
+		return
+	}
+	if len(update.Add) > 0 {
+		if err := s.checkTextSearchEngines(r.Context(), arns); err != nil {
+			vectorErr(w, r, arns, err)
+			return
+		}
+	}
+	// Marked before the engine records the change, so GetIndex never hides
+	// a field the engine holds.
+	if err := s.markTextSearch(r.Context(), arns, record); err != nil {
+		catalogErr(w, err)
+		return
+	}
+	if _, err := s.vectors.UpdateTextSearchFields(r.Context(), update); err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			err = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
+		}
+		vectorErr(w, r, arns, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, &UpdateMetadataConfigurationResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
+}
+
+// textSearchUpdate checks an UpdateMetadataConfiguration request: exactly one
+// of add or delete, each with valid, distinct keys.
+func textSearchUpdate(req *UpdateMetadataConfigurationRequest) (*vector_pb.UpdateTextSearchFieldsRequest, error) {
+	if (req.Add == nil) == (req.Delete == nil) {
+		return nil, fmt.Errorf("specify either add or delete")
+	}
+	update := &vector_pb.UpdateTextSearchFieldsRequest{}
+	if req.Add != nil {
+		add := req.Add.TextSearchConfigurations
+		if len(add) == 0 {
+			return nil, fmt.Errorf("add needs at least one textSearchConfigurations entry")
+		}
+		if err := validateTextSearchConfigurations(add); err != nil {
+			return nil, err
+		}
+		update.Add = textSearchFields(&MetadataConfiguration{TextSearchConfigurations: add})
+		return update, nil
+	}
+	keys := req.Delete.TextSearchConfigurations
+	if len(keys) < 1 || len(keys) > textSearchMaxFields {
+		return nil, fmt.Errorf("delete needs 1 to %d textSearchConfigurations entries", textSearchMaxFields)
+	}
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if err := validateTextSearchKey(k.MetadataKey, seen); err != nil {
+			return nil, err
+		}
+		update.Delete = append(update.Delete, k.MetadataKey)
+	}
+	return update, nil
 }

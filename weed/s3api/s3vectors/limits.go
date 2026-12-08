@@ -51,7 +51,7 @@ func (s *Server) limitRequest(handler http.HandlerFunc, w http.ResponseWriter, r
 		req := &GetVectorBucketRequest{}
 		target = req
 		resolve = func() (vectorBucketARNs, error) { return s.bucketARNs(req.VectorBucketName, req.VectorBucketArn) }
-	case "CreateIndex", "GetIndex", "DeleteIndex", "PutVectors", "GetVectors", "DeleteVectors", "ListVectors", "QueryVectors":
+	case "CreateIndex", "GetIndex", "DeleteIndex", "PutVectors", "GetVectors", "DeleteVectors", "ListVectors", "QueryVectors", "UpdateMetadataConfiguration":
 		req := &GetIndexRequest{}
 		target = req
 		resolve = func() (vectorBucketARNs, error) {

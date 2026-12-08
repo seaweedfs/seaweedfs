@@ -145,3 +145,97 @@ func TestCreateIndexWithTextFieldsNeedsAnUpdatedEngine(t *testing.T) {
 		t.Fatalf("create without text fields: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func updateMetadataConfiguration(add []TextSearchConfiguration, del []string) *UpdateMetadataConfigurationRequest {
+	req := &UpdateMetadataConfigurationRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}
+	if add != nil {
+		req.Add = &struct {
+			TextSearchConfigurations []TextSearchConfiguration `json:"textSearchConfigurations"`
+		}{add}
+	}
+	if del != nil {
+		req.Delete = &struct {
+			TextSearchConfigurations []TextSearchConfigurationKey `json:"textSearchConfigurations"`
+		}{}
+		for _, k := range del {
+			req.Delete.TextSearchConfigurations = append(req.Delete.TextSearchConfigurations, TextSearchConfigurationKey{MetadataKey: k})
+		}
+	}
+	return req
+}
+
+func TestUpdateMetadataConfiguration(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)); w.Code != http.StatusNotFound {
+		t.Fatalf("missing index: %d %s", w.Code, w.Body.String())
+	}
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	for name, req := range map[string]*UpdateMetadataConfigurationRequest{
+		"neither":      updateMetadataConfiguration(nil, nil),
+		"both":         updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "a"}}, []string{"b"}),
+		"empty add":    updateMetadataConfiguration([]TextSearchConfiguration{}, nil),
+		"empty delete": updateMetadataConfiguration(nil, []string{}),
+		"cjk":          updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "a", Language: "ko"}}, nil),
+		"duplicate":    updateMetadataConfiguration(nil, []string{"a", "a"}),
+	} {
+		if w := postJSON(t, s.handleUpdateMetadataConfiguration, req); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	if len(engine.updates) != 0 {
+		t.Fatalf("an invalid update reached the engine: %v", engine.updates)
+	}
+
+	w := postJSON(t, s.handleUpdateMetadataConfiguration, updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title", Language: "de"}}, nil))
+	var out UpdateMetadataConfigurationResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK || out.IndexArn != s.indexArn("vec-bucket", "idx") {
+		t.Fatalf("add: %d %s", w.Code, w.Body.String())
+	}
+	if u := engine.updates[0]; len(u.Add) != 1 || u.Add[0].Key != "title" || u.Add[0].Language != "de" || len(u.Delete) != 0 {
+		t.Fatalf("engine update %v", u)
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) {
+		t.Fatal("the index is not marked as having text-search fields")
+	}
+
+	for code, want := range map[codes.Code]int{
+		codes.Aborted:         http.StatusConflict,
+		codes.InvalidArgument: http.StatusBadRequest,
+		codes.Unimplemented:   http.StatusServiceUnavailable,
+	} {
+		engine.updateErr = status.Error(code, "refused")
+		if w := postJSON(t, s.handleUpdateMetadataConfiguration, updateMetadataConfiguration(nil, []string{"title"})); w.Code != want {
+			t.Errorf("engine %v: %d %s, want %d", code, w.Code, w.Body.String(), want)
+		}
+	}
+	engine.updateErr = nil
+	if u := engine.updates[len(engine.updates)-1]; len(u.Delete) != 1 || u.Delete[0] != "title" {
+		t.Fatalf("engine delete %v", u)
+	}
+}
+
+func TestUpdateMetadataConfigurationIsAuthorized(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, &deniedAction{action: "s3vectors:UpdateMetadataConfiguration"})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)); w.Code != http.StatusForbidden || len(engine.updates) != 0 {
+		t.Fatalf("%d %s, %d engine updates", w.Code, w.Body.String(), len(engine.updates))
+	}
+}
+
+// deniedAction denies one IAM action and allows the rest.
+type deniedAction struct {
+	allowAllAuth
+	action string
+}
+
+func (a *deniedAction) EvaluateIAMPolicy(_ *http.Request, action, _ string, _ *s3tables.PolicyContext) (bool, bool) {
+	return action != a.action, action == a.action
+}
+

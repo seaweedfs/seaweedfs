@@ -165,6 +165,26 @@ type TextSearchConfiguration struct {
 	Status      string `json:"status,omitempty"`
 }
 
+type TextSearchConfigurationKey struct {
+	MetadataKey string `json:"metadataKey"`
+}
+
+type UpdateMetadataConfigurationRequest struct {
+	IndexArn         string `json:"indexArn"`
+	IndexName        string `json:"indexName"`
+	VectorBucketName string `json:"vectorBucketName"`
+	Add              *struct {
+		TextSearchConfigurations []TextSearchConfiguration `json:"textSearchConfigurations"`
+	} `json:"add"`
+	Delete *struct {
+		TextSearchConfigurations []TextSearchConfigurationKey `json:"textSearchConfigurations"`
+	} `json:"delete"`
+}
+
+type UpdateMetadataConfigurationResponse struct {
+	IndexArn string `json:"indexArn"`
+}
+
 type CreateIndexResponse struct {
 	IndexArn string `json:"indexArn"`
 }
