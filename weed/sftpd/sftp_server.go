@@ -3,6 +3,7 @@ package sftpd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -91,12 +92,38 @@ func (fs *SftpServer) Filewrite(req *sftp.Request) (io.WriterAt, error) {
 // OpenFile is invoked for opens that ask to read and write. Without it
 // pkg/sftp gives such an open a write-only handle and serves each read on it
 // as a write of the empty read buffer, which overwrites the file with zeros.
+// An open that only reads and creates also lands here; on an existing file it
+// is a read, as open(2) makes it, and needs no write permission.
 func (fs *SftpServer) OpenFile(req *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	if flags := req.Pflags(); !flags.Write && !flags.Append && !flags.Trunc && !flags.Excl {
+		absPath, err := fs.toAbsolutePath(req.Filepath)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := fs.getEntry(absPath); !errors.Is(err, os.ErrNotExist) {
+			r, err := fs.readFile(req)
+			if err != nil {
+				return nil, err
+			}
+			return readOnlyFile{r}, nil
+		}
+	}
 	w, err := fs.newFileWriter(req)
 	if err != nil {
 		return nil, err
 	}
 	return w.(*SeaweedSftpFileWriter), nil
+}
+
+type readOnlyFile struct{ io.ReaderAt }
+
+func (readOnlyFile) WriteAt([]byte, int64) (int, error) { return 0, errPermissionDenied }
+
+func (f readOnlyFile) Close() error {
+	if c, ok := f.ReaderAt.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 // Filecmd handles Remove, Rename, Mkdir, Rmdir, etc.

@@ -155,3 +155,51 @@ func TestRefusedAppendLeavesFileAlone(t *testing.T) {
 		t.Errorf("uploaded %q after the only write was refused, want nothing", got)
 	}
 }
+
+func TestReadCreateOpenOfExistingFileIsARead(t *testing.T) {
+	for _, perm := range []string{PermRead, PermAll} {
+		rw := newRWTest(t, perm)
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_RDONLY|os.O_CREATE)
+		if err != nil {
+			t.Fatalf("%s: open existing file read-only with create: %v", perm, err)
+		}
+		got := make([]byte, 6)
+		if n, err := f.ReadAt(got, 0); err != nil || string(got[:n]) != "abcdef" {
+			t.Errorf("%s: read = %q, %v, want %q", perm, got[:n], err, "abcdef")
+		}
+		if _, err := f.WriteAt([]byte("XY"), 0); err == nil {
+			t.Errorf("%s: write on a read-only handle succeeded", perm)
+		}
+		if err := f.Close(); err != nil {
+			t.Errorf("%s: close: %v", perm, err)
+		}
+		if got := rw.uploads(); len(got) != 0 {
+			t.Errorf("%s: read-only open uploaded %q, want nothing", perm, got)
+		}
+		if c := string(rw.entry("/buckets/b/rw.txt").GetContent()); c != "abcdef" {
+			t.Errorf("%s: content after read-only open = %q, want %q", perm, c, "abcdef")
+		}
+	}
+}
+
+func TestReadCreateOpenOfMissingFileCreates(t *testing.T) {
+	rw := newRWTest(t, PermRead)
+	if f, err := rw.client.OpenFile("/b/new.txt", os.O_RDONLY|os.O_CREATE); err == nil {
+		_ = f.Close()
+		t.Errorf("read-only user created a file")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Errorf("read-only user create: err = %v, want permission denied", err)
+	}
+
+	rw = newRWTest(t, PermAll)
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_RDONLY|os.O_CREATE)
+	if err != nil {
+		t.Fatalf("open missing file read-only with create: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if rw.entry("/buckets/b/new.txt") == nil {
+		t.Errorf("read-only open with create did not create the file")
+	}
+}
