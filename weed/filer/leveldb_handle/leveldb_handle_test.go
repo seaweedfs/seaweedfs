@@ -254,6 +254,43 @@ func TestFailingSyncsLoseNoAcknowledgedWrite(t *testing.T) {
 	}
 }
 
+// A write that fills the memtable after a failed sync must not move goleveldb
+// to a new journal: the failed write's record stays in the journal that the
+// reopen replays.
+func TestNoNewJournalAfterAFailedSync(t *testing.T) {
+	db, st := openFailing(t)
+	if err := db.Put([]byte("a"), []byte("1"), nil); err != nil {
+		t.Fatal(err)
+	}
+	journals, err := st.List(storage.TypeJournal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := make([]byte, 64*1024)
+	large := new(leveldb.Batch)
+	for i := 0; i*len(value) <= 2*opt.DefaultWriteBuffer; i++ {
+		large.Put([]byte(fmt.Sprintf("large%03d", i)), value)
+	}
+
+	st.failSync.Store(true)
+	if err := db.Put([]byte("a"), []byte("2"), &opt.WriteOptions{Sync: true}); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("put while syncs fail: %v", err)
+	}
+	if err := db.Write(large, nil); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("batch that fills the memtable after the failed sync: %v", err)
+	}
+	if after, err := st.List(storage.TypeJournal); err != nil || len(after) != len(journals) {
+		t.Fatalf("journals %v after the failed sync, %v before: %v", after, journals, err)
+	}
+
+	st.failSync.Store(false)
+	if err := db.Write(large, nil); err != nil {
+		t.Fatalf("batch after syncs recovered: %v", err)
+	}
+	expectValue(t, db, "a", "2")
+	expectValue(t, db, "large000", string(value))
+}
+
 // waitUntil reports whether done turned true within 10s.
 func waitUntil(done func() bool) bool {
 	for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(time.Millisecond) {
