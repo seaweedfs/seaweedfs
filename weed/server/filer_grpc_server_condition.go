@@ -175,7 +175,8 @@ func storedEntryETag(entry *filer.Entry) string {
 	}
 	if remote := entry.Remote; remote != nil && remote.RemoteETag != "" &&
 		entry.FileSize == uint64(remote.RemoteSize) &&
-		(remote.LastLocalSyncTsNs > 0 || (len(entry.GetChunks()) == 0 && len(entry.Content) == 0)) {
+		(remote.LastLocalSyncTsNs > 0 || (len(entry.GetChunks()) == 0 && len(entry.Content) == 0)) &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote) {
 		return normalizeETag(remote.RemoteETag)
 	}
 	if len(entry.Md5) > 0 {
