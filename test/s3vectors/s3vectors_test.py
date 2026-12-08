@@ -325,6 +325,9 @@ def test_query_pages(vectors, index):
     assert [v["key"] for v in first["vectors"] + second["vectors"]] == [f"p{i:03d}" for i in range(150)]
     expect_error("ValidationException", vectors.query_vectors, **dict(args, topK=149), nextToken=first["nextToken"])
     expect_error("ValidationException", vectors.query_vectors, **args, nextToken="invalid")
+    assert [v["key"] for v in vectors.query_vectors(**dict(args, topK=2), queryMode="ENHANCED")["vectors"]] == \
+        ["late", "p000"]
+    expect_error("ValidationException", vectors.query_vectors, **args, queryMode="CLASSIC")
 
 
 def test_euclidean_distance(vectors, index):

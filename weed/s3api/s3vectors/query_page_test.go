@@ -186,6 +186,17 @@ func TestQueryVectorsFitsOnePageWithoutToken(t *testing.T) {
 	}
 }
 
+func TestQueryVectorsQueryMode(t *testing.T) {
+	for mode, code := range map[string]int{"": http.StatusOK, "ENHANCED": http.StatusOK, "CLASSIC": http.StatusBadRequest, "classic": http.StatusBadRequest} {
+		s := pagedServer(t, &pagedFake{fakeVectors: newFakeVectors(0), hits: 1, version: 7})
+		q := pagedQuery("")
+		q.QueryMode = mode
+		if w := postJSON(t, s.handleQueryVectors, q); w.Code != code {
+			t.Errorf("queryMode %q: %d %s, want %d", mode, w.Code, w.Body.String(), code)
+		}
+	}
+}
+
 // denyAction denies one IAM action and allows the rest.
 type denyAction struct {
 	allowAllAuth

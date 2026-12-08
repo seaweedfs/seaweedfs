@@ -130,3 +130,15 @@ func pageOf(hits []*vector_pb.QueryResult, p *queryPage) ([]*vector_pb.QueryResu
 	}
 	return hits[start:end], next
 }
+
+// checkQueryMode accepts the ENHANCED mode every index runs in; AWS refuses
+// CLASSIC for an ENHANCED index.
+func checkQueryMode(mode string) error {
+	switch mode {
+	case "", "ENHANCED":
+		return nil
+	case "CLASSIC":
+		return errors.New("queryMode CLASSIC is not supported for an ENHANCED index")
+	}
+	return fmt.Errorf("queryMode must be CLASSIC or ENHANCED, not %q", mode)
+}
