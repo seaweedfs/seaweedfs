@@ -258,6 +258,8 @@ func TestRecursiveListingStaysInTheBucket(t *testing.T) {
 		{"", "../other/dir"},
 		{"", "/../other/dir"},
 		{"", "a/../../other/dir"},
+		{"../other/dir/", ""},
+		{"./../other/dir/", ""},
 	} {
 		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, marker: tc.marker, requestMarker: tc.marker, maxKeys: 1000})
 		require.NoError(t, err)

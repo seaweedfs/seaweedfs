@@ -423,8 +423,9 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		readVersionFiles:      req.userMetadata != nil,
 	}
 
-	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false
-	if maxKeys == 0 {
+	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false.
+	// No key has a "." or ".." directory, and the filer would resolve one out of the bucket.
+	if maxKeys == 0 || !s3_constants.IsValidObjectKey(originalPrefix[:strings.LastIndex(originalPrefix, "/")+1]) {
 		response = ListBucketResult{
 			Name:           bucket,
 			Prefix:         originalPrefix,
