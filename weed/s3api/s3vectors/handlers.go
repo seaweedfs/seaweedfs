@@ -2222,6 +2222,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		query.Table.Version = page.Version
 		query.PageLease = page.Lease
 		query.RequestDigest = queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
+		query.PageOffset = uint32(page.Offset)
+		query.PageSize = queryPageSize
 	}
 	resp, err := s.queryVectors(w, r, query, indexedOnly)
 	if page != nil {
@@ -2239,9 +2241,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		vectorErr(w, r, arns, err)
 		return
 	}
-	hits, next := pageOf(resp.Vectors, page)
-	out := &QueryVectorsResponse{DistanceMetric: metric, NextToken: next, Vectors: []*QueryOutputVector{}}
-	for _, v := range hits {
+	out := &QueryVectorsResponse{DistanceMetric: metric, NextToken: page.next(len(resp.Vectors), resp.TotalHits), Vectors: []*QueryOutputVector{}}
+	for _, v := range resp.Vectors {
 		o := &QueryOutputVector{Key: v.Key}
 		if req.ReturnDistance {
 			d := v.Distance

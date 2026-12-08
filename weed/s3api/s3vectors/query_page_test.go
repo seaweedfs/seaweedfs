@@ -30,8 +30,13 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 	if f.err != nil {
 		return nil, f.err
 	}
-	resp := &vector_pb.QueryVectorsResponse{Version: f.version}
-	for i := 0; i < f.hits; i++ {
+	resp := &vector_pb.QueryVectorsResponse{Version: f.version, TotalHits: uint32(f.hits)}
+	start, end := 0, f.hits
+	if req.PageSize > 0 {
+		start = min(int(req.PageOffset), f.hits)
+		end = min(start+int(req.PageSize), f.hits)
+	}
+	for i := start; i < end; i++ {
 		resp.Vectors = append(resp.Vectors, &vector_pb.QueryResult{Key: fmt.Sprintf("k%03d", i), Distance: float32(i)})
 	}
 	return resp, nil
@@ -89,6 +94,9 @@ func TestQueryVectorsServesPageTokens(t *testing.T) {
 		t.Fatalf("second page: %d %v nextToken %q", w.Code, keys, next)
 	}
 	sent := engine.seen[len(engine.seen)-1]
+	if sent.PageOffset != 100 || sent.PageSize != queryPageSize {
+		t.Fatalf("engine page: offset %d size %d", sent.PageOffset, sent.PageSize)
+	}
 	if sent.Table.Version != 7 || sent.PageLease != "weed-vector-page-1-ab-c" || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(sent.RequestDigest) {
 		t.Fatalf("engine request: version %d lease %q digest %q", sent.Table.Version, sent.PageLease, sent.RequestDigest)
 	}
