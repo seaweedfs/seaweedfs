@@ -491,6 +491,7 @@ func (s3opt *S3Options) startS3Server() bool {
 		AllowUntrustedRemoteEndpoints: *s3opt.allowUntrustedRemoteEndpoints,
 		AllowBackslashInKey:           *s3opt.allowBackslashInKey,
 		LancePort:                     s3opt.lancePort(),
+		LanceTLS:                      s3opt.catalogTLS(),
 		S3Endpoint:                    s3opt.s3Endpoint(),
 		MqBroker:                      s3opt.mqBroker.boundAddress(),
 		IamSelfServiceRequiresGrant:   *s3opt.iamSelfServiceRequiresGrant,
