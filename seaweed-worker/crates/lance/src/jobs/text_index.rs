@@ -760,6 +760,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(&dir, 1).await;
         assert_eq!(crate::jobs::sort::refuses(&dataset), None);
+        crate::text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        assert!(crate::jobs::sort::refuses(&dataset).is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
         add_author(&mut dataset, "").await;
         assert!(crate::jobs::sort::refuses(&dataset).is_some());
     }

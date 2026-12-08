@@ -50,7 +50,7 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 /// every index, and a text-search field's index would be rebuilt from
 /// scratch while its queries scan every row.
 pub fn refuses(dataset: &lance::Dataset) -> Option<&'static str> {
-    (!crate::text_index::columns(&arrow_schema::Schema::from(dataset.schema())).is_empty())
+    (!crate::text_index::fields_of(dataset).is_empty())
         .then_some("the table has text-search fields")
 }
 
@@ -439,6 +439,13 @@ impl JobHandler for SortHandler {
             }
         }
 
+        // A text-search field may have been added while the scan ran, and the
+        // overwrite would drop it.
+        let mut latest = (*destination).clone();
+        latest.checkout_latest().await?;
+        if let Some(reason) = refuses(&latest) {
+            bail!("{} not sorted: {reason}", id.join("/"));
+        }
         let sorted = CommitBuilder::new(WriteDestination::Dataset(destination))
             .execute(transaction)
             .await
