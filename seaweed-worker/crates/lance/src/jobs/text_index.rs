@@ -166,9 +166,9 @@ pub struct TextIndexHandler {
     /// When each table column was first seen with uncovered rows, and its
     /// segment count then.
     waiting: Mutex<HashMap<String, (usize, Instant)>>,
-    /// The table a capped detection pass stopped at, where the next starts,
-    /// so a table that proposes on every pass cannot keep the others out.
-    resume: Mutex<Option<String>>,
+    /// The table and field a capped detection pass stopped at, where the
+    /// next starts, so work proposed on every pass cannot keep the rest out.
+    resume: Mutex<Option<(String, String)>>,
 }
 
 impl TextIndexHandler {
@@ -351,7 +351,8 @@ impl JobHandler for TextIndexHandler {
         let tables = client.list_all_tables().await?;
         let resume = self.resume.lock().ok().and_then(|r| r.clone());
         let mut stopped = None;
-        'tables: for encoded in scan_order(&tables, resume.as_deref()) {
+        let resume_table = resume.as_ref().map(|(table, _)| table.as_str());
+        'tables: for encoded in scan_order(&tables, resume_table) {
             let id = parse_id(encoded);
             if !is_vector_table(&id) {
                 continue;
@@ -389,10 +390,14 @@ impl JobHandler for TextIndexHandler {
                     continue;
                 }
             };
-            for (key, action, note) in work {
+            let from = resume
+                .as_ref()
+                .filter(|(table, _)| table == encoded)
+                .map(|(_, key)| key.as_str());
+            for (key, action, note) in resume_work(work, from) {
                 if max_results > 0 && proposals.len() >= max_results {
                     has_more = true;
-                    stopped = Some(encoded.clone());
+                    stopped = Some((encoded.clone(), key));
                     break 'tables;
                 }
                 proposals.push(proposal(&id, encoded, &key, action, &note));
@@ -473,6 +478,17 @@ impl JobHandler for TextIndexHandler {
     }
 }
 
+/// A table's `work` from the field `key` names, round to the one before it.
+fn resume_work(
+    mut work: Vec<(String, Action, String)>,
+    key: Option<&str>,
+) -> Vec<(String, Action, String)> {
+    if let Some(start) = key.and_then(|key| work.iter().position(|(k, _, _)| k == key)) {
+        work.rotate_left(start);
+    }
+    work
+}
+
 /// `tables` from `resume`, or from the first table after it, round to the
 /// one before.
 fn scan_order<'a>(tables: &'a [String], resume: Option<&str>) -> Vec<&'a String> {
@@ -510,6 +526,24 @@ fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capped_passes_take_turns_among_a_tables_fields() {
+        let work = || {
+            ["a", "b", "c"]
+                .iter()
+                .map(|k| (k.to_string(), super::Action::Add, String::new()))
+                .collect::<Vec<_>>()
+        };
+        let mut from: Option<String> = None;
+        let mut proposed = Vec::new();
+        for _ in 0..4 {
+            let mut order = super::resume_work(work(), from.as_deref()).into_iter();
+            proposed.push(order.next().unwrap().0);
+            from = order.next().map(|(key, _, _)| key);
+        }
+        assert_eq!(proposed, ["a", "b", "c", "a"]);
+    }
+
     #[test]
     fn a_capped_pass_resumes_at_the_table_it_stopped_at() {
         let tables: Vec<String> = ["a", "b", "c", "d"].iter().map(|t| t.to_string()).collect();
