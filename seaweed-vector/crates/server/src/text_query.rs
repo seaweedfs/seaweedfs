@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::ProjectionRequest;
 use tonic::Status;
-use weed_lance_worker::text_index;
+use weed_lance_worker::{page_lease, text_index};
 use weed_vector_core::index;
 use weed_vector_core::query::{self, Query};
 use weed_vector_core::table::VectorTable;
@@ -18,8 +18,8 @@ use weed_vector_core::text_search;
 
 use crate::pb::vector as pb;
 use crate::service::{
-    KEY_COLUMN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page, take_page_lease,
-    within_deadline,
+    KEY_COLUMN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page, read_deadline,
+    take_page_lease,
 };
 
 const RRF_K: f64 = 60.0;
@@ -273,7 +273,12 @@ impl VectorServer {
                 query.page_lease_seconds,
             )
             .await?;
-        let (lease_seconds, named) = (query.page_lease_seconds, query.page_lease.clone());
+        let deadline = read_deadline(
+            query.page_lease_seconds,
+            &query.page_lease,
+            page_lease::unix_seconds(),
+            started.elapsed(),
+        );
         let read = async move {
             let fields = searchable(&dataset, &req.texts)?;
             let allowed = filtered_rows(&dataset, &query.filter).await?;
@@ -380,6 +385,11 @@ impl VectorServer {
                 total_hits: total_hits as u32,
             })
         };
-        within_deadline(started, lease_seconds, &named, read).await
+        match deadline {
+            Some((after, expired)) => tokio::time::timeout(after, read)
+                .await
+                .unwrap_or(Err(expired)),
+            None => read.await,
+        }
     }
 }
