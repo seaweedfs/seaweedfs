@@ -39,15 +39,25 @@ fn invalid(err: impl Into<anyhow::Error>) -> Status {
     Status::invalid_argument(format!("{:#}", err.into()))
 }
 
-/// Whether a query that would take a page lease of `lease_seconds` ran at
-/// least that long, past the expiry of the token it would issue.
-pub(crate) fn outran(elapsed: Duration, lease_seconds: u32) -> bool {
-    lease_seconds > 0 && elapsed >= Duration::from_secs(lease_seconds.into())
-}
-
-/// Whether `lease`, a page lease or none, expired by `now`.
-pub(crate) fn outlived(lease: &str, now: u64) -> bool {
-    page_lease::parts(lease).is_some_and(|(expiry, _)| page_lease::expired(expiry, now))
+/// How long a paged read may run and how it fails past that: a first page
+/// until the token it issues expires, retryable; a later page until its
+/// lease expires, as an expired token.
+pub(crate) fn read_deadline(
+    lease_seconds: u32,
+    page_lease: &str,
+    now: u64,
+) -> Option<(Duration, Status)> {
+    if lease_seconds > 0 {
+        return Some((
+            Duration::from_secs(lease_seconds.into()),
+            Status::unavailable("the query outran the token it would issue; retry it"),
+        ));
+    }
+    let (expiry, _) = page_lease::parts(page_lease)?;
+    Some((
+        Duration::from_secs(expiry.saturating_sub(now)),
+        Status::failed_precondition(PageLeaseError::Expired.to_string()),
+    ))
 }
 
 /// A paged request whose version cleanup removed once its page lease
@@ -1263,193 +1273,199 @@ impl VectorServer {
                 "a paged query needs a version lease this storage identity cannot write",
             ));
         }
-        let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
-        let filter_keys = if req.filter.is_empty() {
-            Default::default()
-        } else {
-            indexed_filter::filter_keys(&dataset, &req.filter).unwrap_or_default()
-        };
-        if req.query_vector.len() != resolved.dimension {
-            return Err(Status::invalid_argument(format!(
-                "query vector carries {} floats, the index dimension is {}",
-                req.query_vector.len(),
-                resolved.dimension
-            )));
-        }
-        if req.top_k == 0 {
-            return Err(Status::invalid_argument("top_k must be positive"));
-        }
-        let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
-        let query = Query {
-            vector: req.query_vector,
-            k: req.top_k as usize,
-            filter: if req.filter.is_empty() {
-                None
+        let deadline = read_deadline(
+            req.page_lease_seconds,
+            &req.page_lease,
+            page_lease::unix_seconds(),
+        );
+        let read = async move {
+            let resolved =
+                VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
+            let filter_keys = if req.filter.is_empty() {
+                Default::default()
             } else {
-                Some(req.filter)
-            },
-            postfilter: req.postfilter,
-            distance,
-            nprobes: None,
-            index_segments: None,
-            fragments: None,
-            exact_match_limit: self.exact_match_limit,
-        };
-        let (mut hits, excluded) = if indexed_only {
-            query::indexed_only(&dataset, &resolved, &query)
+                indexed_filter::filter_keys(&dataset, &req.filter).unwrap_or_default()
+            };
+            if req.query_vector.len() != resolved.dimension {
+                return Err(Status::invalid_argument(format!(
+                    "query vector carries {} floats, the index dimension is {}",
+                    req.query_vector.len(),
+                    resolved.dimension
+                )));
+            }
+            if req.top_k == 0 {
+                return Err(Status::invalid_argument("top_k must be positive"));
+            }
+            let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
+            let query = Query {
+                vector: req.query_vector,
+                k: req.top_k as usize,
+                filter: if req.filter.is_empty() {
+                    None
+                } else {
+                    Some(req.filter)
+                },
+                postfilter: req.postfilter,
+                distance,
+                nprobes: None,
+                index_segments: None,
+                fragments: None,
+                exact_match_limit: self.exact_match_limit,
+            };
+            let (mut hits, excluded) = if indexed_only {
+                query::indexed_only(&dataset, &resolved, &query)
+                    .await
+                    .map_err(|err| {
+                        if err.is::<query::IndexedOnlyError>() {
+                            invalid(err)
+                        } else {
+                            internal(err)
+                        }
+                    })?
+            } else {
+                (
+                    query::ann(&dataset, &resolved, &query)
+                        .await
+                        .map_err(internal)?,
+                    0,
+                )
+            };
+            // Ties go by key, so every page of a query re-run at one version sees
+            // one order.
+            hits.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            let total_hits = hits.len();
+            let more = if req.page_size > 0 {
+                let start = (req.page_offset as usize).min(total_hits);
+                let end = start.saturating_add(req.page_size as usize).min(total_hits);
+                hits.truncate(end);
+                hits.drain(..start);
+                end < total_hits
+            } else {
+                true
+            };
+            // One batched read for every hit's columns; keyed by the hit key so
+            // row order does not matter.
+            let mut metas: std::collections::HashMap<String, Option<Struct>> =
+                std::collections::HashMap::new();
+            let mut data_map: std::collections::HashMap<String, Vec<f32>> =
+                std::collections::HashMap::new();
+            if (req.return_metadata || req.return_data) && !hits.is_empty() {
+                let row_ids: Vec<u64> = hits.iter().map(|h| h.row_id).collect();
+                let mut columns = vec![KEY_COLUMN];
+                if req.return_metadata {
+                    columns.push(METADATA_COLUMN);
+                }
+                if req.return_data {
+                    columns.push(VECTOR_COLUMN);
+                }
+                let batch = dataset
+                    .take_rows(
+                        &row_ids,
+                        ProjectionRequest::from_columns(columns, dataset.schema()),
+                    )
+                    .await
+                    .map_err(internal)?;
+                let keys = batch
+                    .column_by_name(KEY_COLUMN)
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let meta_col = batch
+                    .column_by_name(METADATA_COLUMN)
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let data_col = batch
+                    .column_by_name(VECTOR_COLUMN)
+                    .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>());
+                if let Some(keys) = keys {
+                    for i in 0..batch.num_rows() {
+                        let key = keys.value(i).to_string();
+                        if let Some(meta_col) = meta_col {
+                            metas.insert(
+                                key.clone(),
+                                if meta_col.is_null(i) {
+                                    None
+                                } else {
+                                    parse_struct(meta_col.value(i)).ok()
+                                },
+                            );
+                        }
+                        if let Some(data_col) = data_col {
+                            data_map.insert(
+                                key,
+                                data_col
+                                    .value(i)
+                                    .as_any()
+                                    .downcast_ref::<Float32Array>()
+                                    .map(|a| a.values().to_vec())
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut vectors = Vec::with_capacity(hits.len());
+            for hit in &hits {
+                vectors.push(pb::QueryResult {
+                    key: hit.key.clone(),
+                    distance: if req.return_distance {
+                        hit.distance
+                    } else {
+                        0.0
+                    },
+                    metadata: metas.remove(&hit.key).flatten(),
+                    data: data_map.remove(&hit.key).unwrap_or_default(),
+                });
+            }
+            let page_lease = if req.page_lease_seconds > 0 && more {
+                maintenance::take_page_lease(
+                    &dataset,
+                    Duration::from_secs(req.page_lease_seconds.into()),
+                    &req.request_digest,
+                )
                 .await
                 .map_err(|err| {
-                    if err.is::<query::IndexedOnlyError>() {
+                    if err.is::<PageLeaseError>() {
                         invalid(err)
                     } else {
                         internal(err)
                     }
                 })?
-        } else {
-            (
-                query::ann(&dataset, &resolved, &query)
-                    .await
-                    .map_err(internal)?,
-                0,
-            )
-        };
-        // Ties go by key, so every page of a query re-run at one version sees
-        // one order.
-        hits.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        let total_hits = hits.len();
-        let more = if req.page_size > 0 {
-            let start = (req.page_offset as usize).min(total_hits);
-            let end = start.saturating_add(req.page_size as usize).min(total_hits);
-            hits.truncate(end);
-            hits.drain(..start);
-            end < total_hits
-        } else {
-            true
-        };
-        // One batched read for every hit's columns; keyed by the hit key so
-        // row order does not matter.
-        let mut metas: std::collections::HashMap<String, Option<Struct>> =
-            std::collections::HashMap::new();
-        let mut data_map: std::collections::HashMap<String, Vec<f32>> =
-            std::collections::HashMap::new();
-        if (req.return_metadata || req.return_data) && !hits.is_empty() {
-            let row_ids: Vec<u64> = hits.iter().map(|h| h.row_id).collect();
-            let mut columns = vec![KEY_COLUMN];
-            if req.return_metadata {
-                columns.push(METADATA_COLUMN);
-            }
-            if req.return_data {
-                columns.push(VECTOR_COLUMN);
-            }
-            let batch = dataset
-                .take_rows(
-                    &row_ids,
-                    ProjectionRequest::from_columns(columns, dataset.schema()),
-                )
-                .await
-                .map_err(internal)?;
-            let keys = batch
-                .column_by_name(KEY_COLUMN)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let meta_col = batch
-                .column_by_name(METADATA_COLUMN)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let data_col = batch
-                .column_by_name(VECTOR_COLUMN)
-                .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>());
-            if let Some(keys) = keys {
-                for i in 0..batch.num_rows() {
-                    let key = keys.value(i).to_string();
-                    if let Some(meta_col) = meta_col {
-                        metas.insert(
-                            key.clone(),
-                            if meta_col.is_null(i) {
-                                None
-                            } else {
-                                parse_struct(meta_col.value(i)).ok()
-                            },
-                        );
-                    }
-                    if let Some(data_col) = data_col {
-                        data_map.insert(
-                            key,
-                            data_col
-                                .value(i)
-                                .as_any()
-                                .downcast_ref::<Float32Array>()
-                                .map(|a| a.values().to_vec())
-                                .unwrap_or_default(),
-                        );
-                    }
-                }
-            }
-        }
-        let mut vectors = Vec::with_capacity(hits.len());
-        for hit in &hits {
-            vectors.push(pb::QueryResult {
-                key: hit.key.clone(),
-                distance: if req.return_distance {
-                    hit.distance
-                } else {
-                    0.0
-                },
-                metadata: metas.remove(&hit.key).flatten(),
-                data: data_map.remove(&hit.key).unwrap_or_default(),
+            } else {
+                String::new()
+            };
+            let index = table.id.join("/");
+            self.filter_stats
+                .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
+            let mut response = Response::new(pb::QueryVectorsResponse {
+                vectors,
+                version: dataset.version().version,
+                page_lease,
+                total_hits: total_hits as u32,
             });
-        }
-        // The next token names this lease, so a page read that outlived it
-        // fails like an expired token.
-        if outlived(&req.page_lease, page_lease::unix_seconds()) {
-            return Err(Status::failed_precondition(
-                PageLeaseError::Expired.to_string(),
-            ));
-        }
-        if outran(started.elapsed(), req.page_lease_seconds) {
-            return Err(Status::unavailable(
-                "the query outran the token it would issue; retry it",
-            ));
-        }
-        let page_lease = if req.page_lease_seconds > 0 && more {
-            maintenance::take_page_lease(
-                &dataset,
-                Duration::from_secs(req.page_lease_seconds.into()),
-                &req.request_digest,
-            )
-            .await
-            .map_err(|err| {
-                if err.is::<PageLeaseError>() {
-                    invalid(err)
-                } else {
-                    internal(err)
-                }
-            })?
-        } else {
-            String::new()
+            if indexed_only {
+                response.metadata_mut().insert(
+                    "x-seaweedfs-vector-search-mode",
+                    "indexed-only".parse().unwrap(),
+                );
+                response.metadata_mut().insert(
+                    "x-seaweedfs-vector-excluded-fragments",
+                    excluded.to_string().parse().unwrap(),
+                );
+            }
+            Ok(response)
         };
-        let index = table.id.join("/");
-        self.filter_stats
-            .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
-        let mut response = Response::new(pb::QueryVectorsResponse {
-            vectors,
-            version: dataset.version().version,
-            page_lease,
-            total_hits: total_hits as u32,
-        });
-        if indexed_only {
-            response.metadata_mut().insert(
-                "x-seaweedfs-vector-search-mode",
-                "indexed-only".parse().unwrap(),
-            );
-            response.metadata_mut().insert(
-                "x-seaweedfs-vector-excluded-fragments",
-                excluded.to_string().parse().unwrap(),
-            );
+        // The read stops at the token's expiry, well before another engine
+        // may reap the query lease that holds its version.
+        match deadline {
+            Some((after, expired)) => {
+                tokio::time::timeout(after.saturating_sub(started.elapsed()), read)
+                    .await
+                    .unwrap_or(Err(expired))
+            }
+            None => read.await,
         }
-        Ok(response)
     }
 }
 
