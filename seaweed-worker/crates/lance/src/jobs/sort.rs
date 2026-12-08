@@ -54,6 +54,29 @@ pub fn refuses(dataset: &lance::Dataset) -> Option<&'static str> {
         .then_some("the table has text-search fields")
 }
 
+/// Lance lets an overwrite commit over a concurrent schema-only change, so a
+/// text-search field requested between the check at `checked` and the
+/// sort's commit is gone from `sorted`: request again every field the
+/// version before the sort's commit held, for the text-index job to build.
+pub async fn restore_text_fields(sorted: &lance::Dataset, checked: u64) -> Result<()> {
+    let ours = sorted.version().version;
+    if ours <= checked + 1 {
+        return Ok(());
+    }
+    let prior = sorted.checkout_version(ours - 1).await?;
+    let lost: Vec<(String, String)> = crate::text_index::fields_of(&prior)
+        .into_iter()
+        .filter(|f| f.status().is_some())
+        .map(|f| (f.key, f.language))
+        .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let mut dataset = sorted.clone();
+    dataset.checkout_latest().await?;
+    crate::text_index::update(&mut dataset, &lost, &[]).await
+}
+
 /// Rewrites a table so its rows are stored in the order its fields declare,
 /// which is what lets a range scan read a few files instead of all of them.
 ///
@@ -450,6 +473,9 @@ impl JobHandler for SortHandler {
             .execute(transaction)
             .await
             .context("commit the sorted rewrite")?;
+        restore_text_fields(&sorted, latest.version().version)
+            .await
+            .context("request again the text-search fields the sort overwrote")?;
 
         if let Some(counters) = &self.metrics {
             counters.rows_sorted.inc_by(before.rows as u64);
@@ -502,5 +528,67 @@ impl JobHandler for SortHandler {
             ..Default::default()
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::metadata_index::tests::lifecycle::table;
+    use crate::text_index;
+    use arrow_array::RecordBatchIterator;
+    use lance::Dataset;
+    use lance::dataset::{WriteMode, WriteParams};
+
+    #[tokio::test]
+    async fn a_field_requested_during_a_sort_is_requested_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        let schema = std::sync::Arc::new(arrow_schema::Schema::from(
+            dataset.checkout_version(checked).await.unwrap().schema(),
+        ));
+        let rows = dataset
+            .checkout_version(checked)
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let sorted = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(rows)], schema),
+            dir.path().to_str().unwrap(),
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(text_index::fields_of(&sorted).is_empty());
+
+        super::restore_text_fields(&sorted, checked).await.unwrap();
+        let mut latest = sorted.clone();
+        latest.checkout_latest().await.unwrap();
+        let fields = text_index::fields_of(&latest);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].key, "author");
+        assert_eq!(fields[0].status(), Some(text_index::BUILDING));
+    }
+
+    #[tokio::test]
+    async fn a_sort_with_nothing_between_requests_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dataset = table(&dir, 1).await;
+        let version = dataset.version().version;
+        super::restore_text_fields(&dataset, version - 1)
+            .await
+            .unwrap();
+        let mut latest = dataset.clone();
+        latest.checkout_latest().await.unwrap();
+        assert_eq!(latest.version().version, version);
     }
 }
