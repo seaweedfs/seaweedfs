@@ -478,6 +478,7 @@ func BenchmarkStatistics(b *testing.B) {
 				n := i % len(requests)
 				if bench.uncached {
 					uncachedStatistics(ms, requests[n].Collection, requests[n].Replication)
+					clusterWalks++
 					continue
 				}
 				resp, err := ms.Statistics(context.Background(), requests[n])
