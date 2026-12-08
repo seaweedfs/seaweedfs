@@ -503,13 +503,18 @@ func (s3opt *S3Options) startS3Server() bool {
 	}
 
 	var httpServers []*http.Server
+	tlsConfig := s3opt.serverTLSConfig()
+	catalogTLSConfig := tlsConfig
+	if !s3opt.catalogTLS() {
+		catalogTLSConfig = nil
+	}
 
 	// Once, before either catalog serves a request that reads it.
 	s3opt.setCredentialRole(s3ApiServer)
 
 	// Start Iceberg REST Catalog server if enabled
 	if *s3opt.portIceberg > 0 {
-		if httpS := s3opt.startIcebergServer(s3ApiServer, listenOnLocalhost); httpS != nil {
+		if httpS := s3opt.startIcebergServer(s3ApiServer, listenOnLocalhost, catalogTLSConfig); httpS != nil {
 			httpServers = append(httpServers, httpS)
 		}
 	}
@@ -518,7 +523,7 @@ func (s3opt *S3Options) startS3Server() bool {
 	// whether or not the catalog's own port is served.
 	s3opt.lanceServer = s3opt.newLanceServer(s3ApiServer)
 	if lanceListener != nil {
-		httpServers = append(httpServers, s3opt.startLanceServer(lanceListener, lanceLocalListener))
+		httpServers = append(httpServers, s3opt.startLanceServer(lanceListener, lanceLocalListener, catalogTLSConfig))
 	}
 
 	// The Vectors API rides the main -port listener whenever a weed-vector
@@ -581,31 +586,6 @@ func (s3opt *S3Options) startS3Server() bool {
 			glog.Fatalf("S3 API Server error: -s3.port.https (%d) cannot be the same as -s3.port (%d)", *s3opt.portHttps, *s3opt.port)
 		}
 
-		getCert, certProvider, err := security.NewReloadingServerCertificate(*s3opt.tlsCertificate, *s3opt.tlsPrivateKey)
-		if err != nil {
-			glog.Fatalf("S3 API Server failed to load HTTPS certificate: %v", err)
-		}
-		grace.OnInterrupt(certProvider.Close)
-
-		caCertPool, err := loadClientCAPool(*s3opt.tlsCACertificate)
-		if err != nil {
-			glog.Fatalf("%v", err)
-		}
-
-		clientAuth := tls.NoClientCert
-		if *s3opt.tlsVerifyClientCert {
-			clientAuth = tls.RequireAndVerifyClientCert
-		}
-
-		tlsConfig := &tls.Config{
-			GetCertificate: getCert,
-			ClientAuth:     clientAuth,
-			ClientCAs:      caCertPool,
-		}
-		err = security.FixTlsConfig(util.GetViper(), tlsConfig)
-		if err != nil {
-			glog.Fatalf("error with tls config: %v", err)
-		}
 		if *s3opt.portHttps == 0 {
 			glog.V(0).Infof("Start Seaweed S3 API Server %s at https port %d", version.Version(), *s3opt.port)
 			if s3ApiLocalListener != nil {
@@ -843,8 +823,63 @@ func (s3opt *S3Options) setCredentialRole(s3ApiServer *s3api.S3ApiServer) {
 	}
 }
 
+// serverTLSConfig is the HTTPS configuration of the S3 port, which the catalog
+// ports share, or nil when -s3.key.file is not set.
+func (s3opt *S3Options) serverTLSConfig() *tls.Config {
+	if *s3opt.tlsPrivateKey == "" {
+		return nil
+	}
+	getCert, certProvider, err := security.NewReloadingServerCertificate(*s3opt.tlsCertificate, *s3opt.tlsPrivateKey)
+	if err != nil {
+		glog.Fatalf("S3 API Server failed to load HTTPS certificate: %v", err)
+	}
+	grace.OnInterrupt(certProvider.Close)
+
+	caCertPool, err := loadClientCAPool(*s3opt.tlsCACertificate)
+	if err != nil {
+		glog.Fatalf("%v", err)
+	}
+
+	clientAuth := tls.NoClientCert
+	if *s3opt.tlsVerifyClientCert {
+		clientAuth = tls.RequireAndVerifyClientCert
+	}
+
+	tlsConfig := &tls.Config{
+		GetCertificate: getCert,
+		ClientAuth:     clientAuth,
+		ClientCAs:      caCertPool,
+	}
+	err = security.FixTlsConfig(util.GetViper(), tlsConfig)
+	if err != nil {
+		glog.Fatalf("error with tls config: %v", err)
+	}
+	return tlsConfig
+}
+
+// catalogTLS reports whether the catalog ports speak TLS. They follow -s3.port,
+// which stays plain HTTP when -s3.port.https serves TLS beside it.
+func (s3opt *S3Options) catalogTLS() bool {
+	return *s3opt.tlsPrivateKey != "" && *s3opt.portHttps == 0
+}
+
+func schemeOf(tlsConfig *tls.Config) string {
+	if tlsConfig != nil {
+		return "https"
+	}
+	return "http"
+}
+
+// serveHttp serves l over TLS when httpS has a TLS configuration.
+func serveHttp(httpS *http.Server, l net.Listener) error {
+	if httpS.TLSConfig != nil {
+		return httpS.ServeTLS(l, "", "")
+	}
+	return httpS.Serve(l)
+}
+
 // startIcebergServer starts the Iceberg REST Catalog server on a separate port.
-func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, listenOnLocalhost bool) *http.Server {
+func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, listenOnLocalhost bool, tlsConfig *tls.Config) *http.Server {
 	icebergRouter := mux.NewRouter().SkipClean(true)
 	// warehouse/parent query values may legally contain ';', which Go's
 	// url.ParseQuery would otherwise drop
@@ -870,19 +905,19 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 	}
 	s3opt.icebergBound.Store(true)
 
-	glog.V(0).Infof("Start Iceberg REST Catalog Server at http://%s", listenAddress)
+	glog.V(0).Infof("Start Iceberg REST Catalog Server at %s://%s", schemeOf(tlsConfig), listenAddress)
 
-	httpS := newHttpServer(icebergRouter, nil)
+	httpS := newHttpServer(icebergRouter, tlsConfig)
 	// Serve on localhost as well if we're bound to a different interface
 	if icebergLocalListener != nil {
 		go func() {
-			if err := httpS.Serve(icebergLocalListener); err != nil && err != http.ErrServerClosed {
+			if err := serveHttp(httpS, icebergLocalListener); err != nil && err != http.ErrServerClosed {
 				glog.V(0).Infof("Iceberg localhost listener error: %v", err)
 			}
 		}()
 	}
 	go func() {
-		if err := httpS.Serve(icebergListener); err != nil && err != http.ErrServerClosed {
+		if err := serveHttp(httpS, icebergListener); err != nil && err != http.ErrServerClosed {
 			glog.Errorf("Iceberg REST Catalog Server Fail to serve: %v", err)
 		}
 	}()
@@ -939,24 +974,24 @@ func (s3opt *S3Options) listenLance(listenOnLocalhost bool) (lanceListener, lanc
 }
 
 // startLanceServer serves the Lance Namespace catalog on its own port.
-func (s3opt *S3Options) startLanceServer(lanceListener, lanceLocalListener net.Listener) *http.Server {
+func (s3opt *S3Options) startLanceServer(lanceListener, lanceLocalListener net.Listener, tlsConfig *tls.Config) *http.Server {
 	lanceRouter := mux.NewRouter().SkipClean(true)
 	lanceRouter.Use(util_http.EscapeSemicolonsInQuery)
 	s3opt.lanceServer.RegisterRoutes(lanceRouter)
 
 	listenAddress := fmt.Sprintf("%s:%d", *s3opt.bindIp, *s3opt.portLance)
-	glog.V(0).Infof("Start Lance Namespace Server at http://%s", listenAddress)
+	glog.V(0).Infof("Start Lance Namespace Server at %s://%s", schemeOf(tlsConfig), listenAddress)
 
-	httpS := newHttpServer(lanceRouter, nil)
+	httpS := newHttpServer(lanceRouter, tlsConfig)
 	if lanceLocalListener != nil {
 		go func() {
-			if err := httpS.Serve(lanceLocalListener); err != nil && err != http.ErrServerClosed {
+			if err := serveHttp(httpS, lanceLocalListener); err != nil && err != http.ErrServerClosed {
 				glog.V(0).Infof("Lance localhost listener error: %v", err)
 			}
 		}()
 	}
 	go func() {
-		if err := httpS.Serve(lanceListener); err != nil && err != http.ErrServerClosed {
+		if err := serveHttp(httpS, lanceListener); err != nil && err != http.ErrServerClosed {
 			glog.Errorf("Lance Namespace Server Fail to serve: %v", err)
 		}
 	}()
