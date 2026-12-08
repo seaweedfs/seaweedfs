@@ -22,7 +22,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -494,32 +493,16 @@ func openLifecycleStores(dir string) (*LifecycleStores, error) {
 	if dir == "" {
 		return nil, nil
 	}
-	volumes, err := lifecycle.OpenFileStore(filepath.Join(dir, "volumes"))
-	if err != nil {
-		return nil, err
-	}
-	nodes, err := lifecycle.OpenNodeInventoryStore(filepath.Join(dir, "nodes"))
-	if err != nil {
-		return nil, err
-	}
-	placements, err := lifecycle.OpenPlacementIntentStore(filepath.Join(dir, "placements"))
-	if err != nil {
-		return nil, err
-	}
-	bindings, err := lifecycle.OpenWorkspaceBindingStore(filepath.Join(dir, "workspace-bindings"))
-	if err != nil {
-		return nil, err
-	}
-	deletions, err := lifecycle.OpenDeletionReservationStore(filepath.Join(dir, "deletion-reservations"))
+	stores, err := lifecycle.OpenMasterStores(dir)
 	if err != nil {
 		return nil, err
 	}
 	return &LifecycleStores{
-		Volumes:           volumes,
-		Nodes:             nodes,
-		Placements:        placements,
-		WorkspaceBindings: bindings,
-		Deletions:         deletions,
+		Volumes:           stores.Volumes,
+		Nodes:             stores.Nodes,
+		Placements:        stores.Placements,
+		WorkspaceBindings: stores.WorkspaceBindings,
+		Deletions:         stores.Deletions,
 	}, nil
 }
 
