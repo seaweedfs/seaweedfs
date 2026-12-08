@@ -2988,10 +2988,8 @@ func parseConditionalHeaders(r *http.Request) (conditionalHeaders, s3err.ErrorCo
 }
 
 // parseConditionalHeadersForReads extracts the conditional headers of a GET or
-// HEAD. A read ignores a date it cannot use rather than refusing the request,
-// as S3 does and as RFC 7232 sections 3.3 and 3.4 ask: an If-Modified-Since or
-// If-Unmodified-Since that is not an HTTP-date, and an If-Modified-Since later
-// than the server's current time.
+// HEAD. Like S3, a read ignores an If-Modified-Since or If-Unmodified-Since that
+// is not an HTTP-date, and an If-Modified-Since later than now.
 func parseConditionalHeadersForReads(r *http.Request) conditionalHeaders {
 	headers := conditionalHeaders{
 		ifMatch:     r.Header.Get(s3_constants.IfMatch),
