@@ -116,12 +116,6 @@ func (s *Server) checkEngines(ctx context.Context, capability string) error {
 	return nil
 }
 
-// CheckMetadataColumns returns an error unless engines are registered and
-// each reports MetadataColumnsCapability.
-func (d *vectorDiscovery) CheckMetadataColumns(ctx context.Context) error {
-	return checkMetadataColumns(ctx, d.discover(d.masters(), d.grpcDialOption), d.grpcDialOption)
-}
-
 func checkMetadataColumns(ctx context.Context, engines []string, dialOption grpc.DialOption) error {
 	return checkCapability(ctx, engines, dialOption, MetadataColumnsCapability)
 }

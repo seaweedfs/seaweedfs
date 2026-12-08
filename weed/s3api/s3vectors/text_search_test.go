@@ -1,9 +1,11 @@
 package s3vectors
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -295,5 +297,74 @@ func TestAnAddLandingOnARecreatedIndexMarksIt(t *testing.T) {
 	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
 	if !hasTextSearch(record) {
 		t.Fatal("the index that took the field is not marked")
+	}
+}
+
+// When the record cannot be read after the engine took the add, the request
+// fails rather than reporting success on an index that may be unmarked, and a
+// retry marks it even though the engine refuses the field it already holds.
+func TestAnAddWhoseRecordCannotBeReadAgainFails(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.onUpdate = func() {
+		engine.onUpdate = nil
+		if w := postJSON(t, s.handleDeleteIndex, &DeleteIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK {
+			t.Fatalf("delete index: %d %s", w.Code, w.Body.String())
+		}
+		if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+			t.Fatalf("create index again: %d %s", w.Code, w.Body.String())
+		}
+		cancel()
+	}
+	add := updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)
+	body, _ := json.Marshal(add)
+	w := httptest.NewRecorder()
+	s.handleUpdateMetadataConfiguration(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(ctx))
+	if w.Code == http.StatusOK {
+		t.Fatal("an add whose record could not be read again reported success")
+	}
+	engine.updateErr = status.Error(codes.Aborted, "title is building")
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusConflict {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) {
+		t.Fatal("the retry left the index unmarked")
+	}
+}
+
+func TestGetIndexOfATextSearchIndexBeingCreated(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex(TextSearchConfiguration{MetadataKey: "title"})); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	record, err := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := record["metadata"].(map[string]interface{})["fullMetadata"].(map[string]interface{})
+	full["initializing"] = "true"
+	metadataJSON, _ := json.Marshal(full)
+	if err := s.internalCatalog(context.Background(), "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: s.s3tablesArn("vec-bucket"), Namespace: []string{indexNamespace}, Name: "idx",
+		VersionToken: recordVersionToken(record), Metadata: &s3tables.TableMetadata{FullMetadata: metadataJSON},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	get := &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}
+
+	engine.fieldsErr = status.Error(codes.NotFound, "no table yet")
+	if w := postJSON(t, s.handleGetIndex, get); w.Code != http.StatusOK {
+		t.Fatalf("GetIndex while the engine makes the table: %d %s", w.Code, w.Body.String())
+	}
+	engine.fieldsErr = status.Error(codes.Unimplemented, "unknown method")
+	if w := postJSON(t, s.handleGetIndex, get); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GetIndex from an older engine: %d %s", w.Code, w.Body.String())
 	}
 }

@@ -9,10 +9,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3vectors"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func newS3VectorsTestServer(t *testing.T) (*AdminServer, *s3tables.ManagerClient) {
@@ -248,5 +252,38 @@ func TestS3VectorsReadOnlyOperations(t *testing.T) {
 				t.Fatalf("%s: %d %s", operation, w.Code, w.Body)
 			}
 		}
+	}
+}
+
+// downEngine answers every call it is asked as an unreachable engine would.
+type downEngine struct{ vector_pb.VectorServiceClient }
+
+func (downEngine) TextSearchFields(context.Context, *vector_pb.TextSearchFieldsRequest, ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
+	return nil, status.Error(codes.Unavailable, "engine down")
+}
+
+func (downEngine) MetadataKeys(context.Context, *vector_pb.MetadataKeysRequest, ...grpc.CallOption) (*vector_pb.MetadataKeysResponse, error) {
+	return nil, status.Error(codes.Unavailable, "engine down")
+}
+
+// A text-search index whose fields the engine cannot report still lists on
+// the bucket page, from its catalog summary.
+func TestS3VectorsBucketPageListsATextIndexWhileTheEngineIsDown(t *testing.T) {
+	s, client := newS3VectorsTestServer(t)
+	server := s3vectors.NewServer(client, nil, downEngine{})
+	server.SetRegion(s3tables.DefaultRegion)
+	server.SetAccountID(s3tables.DefaultAccountID)
+	s.s3VectorsServer = server
+	ctx := context.Background()
+	if err := s.executeS3VectorsOperation(ctx, "CreateVectorBucket", &s3vectors.CreateVectorBucketRequest{VectorBucketName: "media"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	createS3VectorsIndexRecord(t, client, "media", "movies", map[string]string{"dimension": "3", "distanceMetric": "cosine", "textSearch": "true"})
+	data, err := s.GetS3VectorsBucketData(ctx, "media")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Indexes) != 1 || data.Indexes[0].IndexName != "movies" || data.Indexes[0].IndexArn == "" {
+		t.Fatalf("indexes %+v", data.Indexes)
 	}
 }
