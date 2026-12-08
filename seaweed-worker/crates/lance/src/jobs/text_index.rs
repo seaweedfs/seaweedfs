@@ -728,6 +728,51 @@ mod tests {
         assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
     }
 
+    #[tokio::test]
+    async fn segments_over_half_full_are_never_built_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let mut end = 1000;
+        // Rows `i % 10 == 2` lack the field: skip them.
+        let mut pass = |dataset: Dataset, rows: usize| {
+            if rows == 1 && end % 10 == 2 {
+                end += 1;
+            }
+            let range = end..end + rows;
+            end += rows;
+            async move {
+                let mut dataset = upsert(dataset, range).await;
+                run(&mut dataset, "author", Action::Maintain, 15, Duration::ZERO)
+                    .await
+                    .unwrap();
+                dataset
+            }
+        };
+        for _ in 0..text_index::MAX_SMALL_SEGMENTS {
+            dataset = pass(dataset, 10).await;
+        }
+        let kept: Vec<_> = metadata_index::segments(&dataset, &column)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uuid)
+            .collect();
+        for _ in 0..3 * text_index::MAX_SMALL_SEGMENTS {
+            dataset = pass(dataset, 1).await;
+            let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+            assert_eq!(
+                segments[..kept.len()]
+                    .iter()
+                    .map(|s| s.uuid)
+                    .collect::<Vec<_>>(),
+                kept
+            );
+            assert!(segments.len() <= kept.len() + 2 * text_index::MAX_SMALL_SEGMENTS);
+        }
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
+    }
+
     /// The files of index segment `uuid`, with their sizes.
     fn index_files(dir: &tempfile::TempDir, uuid: uuid::Uuid) -> Vec<(String, u64)> {
         let mut files: Vec<(String, u64)> =

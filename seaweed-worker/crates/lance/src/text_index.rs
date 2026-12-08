@@ -116,14 +116,14 @@ pub fn language_of(dataset: &Dataset, column: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Segments under `segment_rows` a field may hold before the next pass
-/// builds them again as fewer, larger ones.
+/// Segments under half of `segment_rows` a field may hold before the next
+/// pass builds them again as fewer, larger ones.
 pub const MAX_SMALL_SEGMENTS: usize = 8;
 
 /// Indexes the fragments of `column` no segment covers, once they hold at
 /// least `min_unindexed_rows` (any number on the first build): each run of
 /// up to `segment_rows` rows becomes a new segment, leaving the segments
-/// already built as they are, until [`MAX_SMALL_SEGMENTS`] are under
+/// already built as they are, until [`MAX_SMALL_SEGMENTS`] are under half of
 /// `segment_rows`; then they are built again with the new fragments, when
 /// that at least halves them.
 pub async fn index_fragments(
@@ -139,7 +139,12 @@ pub async fn index_fragments(
         return Ok(Folded::Deferred);
     }
     let mut chunks = metadata_index::chunks(pending.clone(), segment_rows);
-    let small: Vec<_> = existing.iter().filter(|s| s.rows < segment_rows).collect();
+    // Rebuilt together, segments under half full come out over half full
+    // but the last, so a row is rebuilt a bounded number of times.
+    let small: Vec<_> = existing
+        .iter()
+        .filter(|s| s.rows * 2 < segment_rows)
+        .collect();
     let mut replacing: Vec<uuid::Uuid> = Vec::new();
     if small.len() >= MAX_SMALL_SEGMENTS {
         let live: HashMap<u32, u64> = dataset
@@ -150,9 +155,7 @@ pub async fn index_fragments(
         for segment in &small {
             pending.extend(segment.fragments.iter().map(|f| (f, live[&f])));
         }
-        // Rebuild the small segments only when that at least halves them,
-        // so a row is rebuilt a bounded number of times; segments that cannot
-        // be combined are each over half full.
+        // Rebuild the small segments only when that at least halves them.
         let merged = metadata_index::chunks(pending, segment_rows);
         if merged.len() * 2 <= small.len() {
             chunks = merged;
