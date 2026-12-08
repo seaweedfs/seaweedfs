@@ -3,6 +3,8 @@ package chunk_cache
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -121,6 +123,34 @@ func (g *diskSpaceGuard) take(n int64) bool {
 		}
 	}
 	return ok
+}
+
+// removeFilesFrom removes the files of a layer numbered first and up that an
+// earlier cache left in the directory, such as a larger one before a cache
+// cut to fit above the floor after an unclean exit: the layer opens none of
+// them, so it would neither read them nor give their disk space back.
+func (g *diskSpaceGuard) removeFilesFrom(namePrefix string, first int) {
+	if g == nil {
+		return
+	}
+	entries, err := os.ReadDir(g.dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		ext := filepath.Ext(name)
+		number, ok := strings.CutPrefix(strings.TrimSuffix(name, ext), namePrefix+"_")
+		if !ok || (ext != ".dat" && ext != ".idx" && ext != ".ldb") {
+			continue
+		}
+		if i, err := strconv.Atoi(number); err != nil || i < first {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(g.dir, name)); err != nil {
+			glog.Warningf("chunk cache %s: remove unused %s: %v", g.dir, name, err)
+		}
+	}
 }
 
 // cacheFilesSize adds up the disk the files of the disk layers already in dir

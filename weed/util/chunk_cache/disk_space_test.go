@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,6 +148,89 @@ func TestDiskCacheWithNoRoomKeepsNothingOnDisk(t *testing.T) {
 	cache.SetChunk("1,1aabbccdd", chunk)
 	if cache.IsInCache("1,1aabbccdd", true) {
 		t.Errorf("a chunk too big for memory was cached with no disk room")
+	}
+}
+
+// writeFiles creates files of size bytes in dir, and the directories of the
+// names ending in .ldb.
+func writeFiles(t *testing.T, dir string, size int64, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		p := filepath.Join(dir, name)
+		if strings.HasSuffix(name, ".ldb") {
+			if err := os.MkdirAll(p, 0755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.WriteFile(p, make([]byte, size), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func remainingFiles(t *testing.T, dir string, names ...string) (left []string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			left = append(left, name)
+		}
+	}
+	return left
+}
+
+func TestDiskCacheReopenedWithNoRoomRemovesTheFilesLeftBehind(t *testing.T) {
+	dir := t.TempDir()
+	// An unclean exit left files holding less than one unit.
+	left := []string{"c0_2_0.dat", "c0_2_0.idx", "c0_2_0.ldb", "c2_2_1.dat", "c2_2_1.idx", "c2_2_1.ldb"}
+	writeFiles(t, dir, 4096, left...)
+	writeFiles(t, dir, 4096, "unrelated.dat")
+
+	// Under the floor, those files are all the room the cache has.
+	useFakeDisk(t, 100<<20, 5<<20)
+	cache := NewTieredChunkCache(2, dir, 64, 1<<20, minFreeSpace(t, "10"))
+	defer cache.Shutdown()
+	if got := remainingFiles(t, dir, left...); len(got) != 0 {
+		t.Errorf("files no layer opens left behind: %v", got)
+	}
+	if got := remainingFiles(t, dir, "unrelated.dat"); len(got) != 1 {
+		t.Errorf("a file that is not the cache's was removed")
+	}
+}
+
+func TestDiskCacheRemovesTheFilesNumberedPastItsLayers(t *testing.T) {
+	useFakeDisk(t, 100<<20, 50<<20)
+	past := []string{"c2_2_2.dat", "c2_2_2.idx", "c2_2_2.ldb"}
+	kept := []string{"c2_2_x.dat", "c2_2_0.tmp", "unrelated.dat"}
+	for _, floor := range []*util.MinFreeSpace{nil, minFreeSpace(t, "10")} {
+		dir := t.TempDir()
+		before := NewTieredChunkCache(2, dir, 64, 1024, floor)
+		// The second chunk: the first, at offset 0, can drop out of the map
+		// rebuilt from the .idx on reopening.
+		before.SetChunk(testChunk(1))
+		fid, data := testChunk(2)
+		before.SetChunk(fid, data)
+		before.Shutdown()
+		// A larger cache, before one cut to fit above the floor, had a
+		// third file in the layer that now keeps two.
+		writeFiles(t, dir, 4096, past...)
+		writeFiles(t, dir, 4096, kept...)
+
+		cache := NewTieredChunkCache(2, dir, 64, 1024, floor)
+		got := remainingFiles(t, dir, past...)
+		if floor == nil && len(got) != len(past) {
+			t.Errorf("without a floor, files no layer opens were removed: %v left", got)
+		}
+		if floor != nil && len(got) != 0 {
+			t.Errorf("files numbered past the layer's left behind: %v", got)
+		}
+		if got := remainingFiles(t, dir, kept...); len(got) != len(kept) {
+			t.Errorf("files not numbered like the layer's were removed: %v left", got)
+		}
+		if !cachedChunk(cache, fid, data) {
+			t.Errorf("the chunk in a file the layer opens is gone")
+		}
+		cache.Shutdown()
 	}
 }
 
