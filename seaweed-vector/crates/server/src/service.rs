@@ -1324,6 +1324,7 @@ impl VectorServer {
             sampled
         };
         let deadline = from + budget;
+        let incoming = req.page_lease.clone();
         match tokio::time::timeout_at(
             deadline,
             self.query_within(req, indexed_only, started, Some(deadline)),
@@ -1333,6 +1334,11 @@ impl VectorServer {
             Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
             // The lease the response hands out must still be live as it is
             // accepted.
+            // A later page's own lease, read on the wall clock, must also have
+            // held through the read.
+            Ok(Ok(_)) if !incoming.is_empty() && !live(&incoming, std::time::SystemTime::now()) => {
+                Err(expired)
+            }
             Ok(Ok(response))
                 if !response.get_ref().page_lease.is_empty()
                     && !live(&response.get_ref().page_lease, std::time::SystemTime::now()) =>
