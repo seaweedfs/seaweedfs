@@ -106,7 +106,8 @@ func TestIsInRemoteOnly(t *testing.T) {
 }
 
 // TestGetObjectServesSparseEntryAsZeros pins that a chunkless entry with a
-// size, truncated up or cut to zero and grown back, reads as zeros.
+// size, truncated up or cut to zero and grown back, reads as zeros, and so
+// does its copy into an encrypted destination.
 func TestGetObjectServesSparseEntryAsZeros(t *testing.T) {
 	cut := &filer_pb.Entry{
 		Name:        "cut",
@@ -114,16 +115,34 @@ func TestGetObjectServesSparseEntryAsZeros(t *testing.T) {
 	}
 	cut.MarkRemoteCut()
 	cut.Attributes = &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1700000001}
-	f := &anonymousReadFiler{entries: map[string]*filer_pb.Entry{
+	entries := map[string]*filer_pb.Entry{
 		"/buckets/b/sparse": {Name: "sparse", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1700000000}},
 		"/buckets/b/cut":    cut,
-	}}
-	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, &anonymousReadFiler{entries: entries}))
 	s3a.readerCache = filer.NewReaderCache(8, (*chunk_cache.TieredChunkCache)(nil), s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
 
-	for _, object := range []string{"sparse", "cut"} {
+	km := GetSSES3KeyManager()
+	oldSuperKey := km.superKey
+	km.superKey = make([]byte, 32)
+	t.Cleanup(func() { km.superKey = oldSuperKey })
+	ssecKey := GenerateTestSSECKey(1)
+	withSSEC := map[string]bool{"sparse": false, "cut": false, "sse-s3": false, "sse-c": true}
+	for _, object := range []string{"sse-s3", "sse-c"} {
+		copyReq := httptest.NewRequest(http.MethodPut, "/b/"+object, nil)
+		if withSSEC[object] {
+			SetupTestSSECHeaders(copyReq, ssecKey)
+		}
+		content, meta, err := s3a.processInlineContentForCopy(entries["/buckets/b/sparse"], copyReq, "b", object,
+			false, false, false, withSSEC[object], false, !withSSEC[object])
+		require.NoError(t, err)
+		entries["/buckets/b/"+object] = &filer_pb.Entry{Name: object, Content: content, Extended: meta,
+			Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1700000000}}
+	}
+
+	for _, object := range []string{"sparse", "cut", "sse-s3", "sse-c"} {
 		for _, tc := range []struct {
 			rangeHeader string
 			wantStatus  int
@@ -135,6 +154,9 @@ func TestGetObjectServesSparseEntryAsZeros(t *testing.T) {
 			r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/b/"+object, nil), map[string]string{"bucket": "b", "object": object})
 			if tc.rangeHeader != "" {
 				r.Header.Set("Range", tc.rangeHeader)
+			}
+			if withSSEC[object] {
+				SetupTestSSECHeaders(r, ssecKey)
 			}
 			w := httptest.NewRecorder()
 			s3a.GetObjectHandler(w, r)
