@@ -1247,7 +1247,17 @@ impl ObjectStore for DirectStore {
     /// Merging an inverted index's shards copies its partition files.
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         let object = self.open(from).await?;
-        let upload = Upload::start(self.clone(), to.clone(), &Attributes::new())?;
+        let mut attributes = Attributes::new();
+        let (mime, md5) = object
+            .entry
+            .attributes
+            .as_ref()
+            .map(|a| (a.mime.clone(), a.md5.clone()))
+            .unwrap_or_default();
+        if !mime.is_empty() {
+            attributes.insert(Attribute::ContentType, mime.into());
+        }
+        let upload = Upload::start(self.clone(), to.clone(), &attributes)?;
         let part = (self.reads.chunk_size.max(1) * COPY_PART_CHUNKS) as u64;
         let mut offset = 0;
         while offset < object.size {
@@ -1265,7 +1275,10 @@ impl ObjectStore for DirectStore {
             offset = end;
         }
         let exclusive = matches!(options.mode, object_store::CopyMode::Create);
-        upload.finish(exclusive, None).await.map(|_| ())
+        upload
+            .finish(exclusive, (!md5.is_empty()).then_some(md5))
+            .await
+            .map(|_| ())
     }
 
     async fn rename_opts(&self, _from: &Path, _to: &Path, _options: RenameOptions) -> Result<()> {
