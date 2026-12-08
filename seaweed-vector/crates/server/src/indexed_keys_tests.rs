@@ -977,3 +977,29 @@ async fn a_paged_query_reads_its_leased_version() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 }
+
+#[tokio::test]
+async fn a_paged_pin_of_a_removed_version_is_an_expired_lease() {
+    let fixture = Fixture::new().await;
+    fixture.put(vec![row(0, None)]).await;
+    let old = fixture.dataset(0).await;
+    fixture.put(vec![row(1, None)]).await;
+    let latest = fixture.dataset(0).await;
+    lance::dataset::cleanup::cleanup_old_versions(
+        &latest,
+        lance::dataset::cleanup::CleanupPolicy {
+            before_version: Some(latest.version().version),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let err = || anyhow::anyhow!("version removed");
+    let status = crate::service::pin_status(&old, err(), true).await;
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    let status = crate::service::pin_status(&old, err(), false).await;
+    assert_eq!(status.code(), tonic::Code::Internal);
+    let status = crate::service::pin_status(&latest, err(), true).await;
+    assert_eq!(status.code(), tonic::Code::Internal);
+}
