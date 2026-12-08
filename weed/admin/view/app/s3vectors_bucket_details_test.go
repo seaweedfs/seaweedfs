@@ -66,3 +66,32 @@ func TestMetadataKeyRemovalAsksInAModal(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexTableShowsTextSearchFields(t *testing.T) {
+	data := dash.S3VectorsBucketData{
+		Bucket: dash.S3VectorsBucketSummary{Name: "b"},
+		Indexes: []*s3vectors.Index{{IndexName: "i", MetadataConfiguration: &s3vectors.MetadataConfiguration{
+			TextSearchConfigurations: []s3vectors.TextSearchConfiguration{
+				{MetadataKey: "title", Language: "en", Status: "ACTIVE"},
+				{MetadataKey: "body", Status: "BUILDING"},
+			},
+		}}},
+	}
+	var page strings.Builder
+	if err := S3VectorsBucketDetails(data).Render(context.Background(), &page); err != nil {
+		t.Fatal(err)
+	}
+	html := page.String()
+	for _, want := range []string{
+		`<th>Text-search Fields</th>`,
+		`<code>title</code>`,
+		`<span class="text-muted small">en</span>`,
+		`<span class="badge bg-success">ACTIVE</span>`,
+		`<code>body</code>`,
+		`<span class="badge bg-warning text-dark">BUILDING</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}
