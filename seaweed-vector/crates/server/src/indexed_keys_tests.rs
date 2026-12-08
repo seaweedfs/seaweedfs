@@ -1049,16 +1049,38 @@ async fn a_page_returns_its_slice_and_leases_only_when_hits_remain() {
 
 #[test]
 fn a_paged_read_stops_at_its_token_expiry() {
-    use crate::service::read_deadline;
-    use std::time::Duration;
-    let setup = Duration::from_secs(4);
-    let (after, status) = read_deadline(300, "", 1000, setup).unwrap();
-    assert_eq!(after, Duration::from_secs(296));
+    use crate::service::{live, read_deadline};
+    use std::time::{Duration, UNIX_EPOCH};
+    let now = UNIX_EPOCH + Duration::from_millis(1_009_900);
+    let (after, status) = read_deadline(300, "", now).unwrap();
+    assert_eq!(after, Duration::from_secs(300));
     assert_eq!(status.code(), tonic::Code::Unavailable);
-    let (after, status) = read_deadline(0, "weed-vector-page-1010-ab12-x", 1000, setup).unwrap();
-    assert_eq!(after, Duration::from_secs(10));
+    let lease = "weed-vector-page-1010-ab12-x";
+    let (after, status) = read_deadline(0, lease, now).unwrap();
+    assert_eq!(after, Duration::from_millis(100));
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-    assert!(read_deadline(0, "", 1000, setup).is_none());
-    let (after, _) = read_deadline(u32::MAX, "", 1000, Duration::ZERO).unwrap();
+    assert!(read_deadline(0, "", now).is_none());
+    let (after, _) = read_deadline(u32::MAX, "", now).unwrap();
     assert_eq!(after, weed_vector_core::maintenance::MAX_PAGE_LEASE);
+    assert!(live(lease, now));
+    assert!(!live(lease, UNIX_EPOCH + Duration::from_secs(1010)));
+}
+
+#[tokio::test]
+async fn a_page_request_names_a_lease_or_asks_for_one() {
+    let fixture = Fixture::new().await;
+    let err = fixture
+        .server
+        .query_vectors(Request::new(pb::QueryVectorsRequest {
+            table: Some(fixture.table.clone()),
+            query_vector: vector_of(0),
+            top_k: 10,
+            page_lease: "weed-vector-page-9999999999-ab12-x".into(),
+            page_lease_seconds: 300,
+            request_digest: "ab12".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }

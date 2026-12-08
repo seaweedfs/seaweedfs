@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::ProjectionRequest;
 use tonic::Status;
-use weed_lance_worker::{page_lease, text_index};
+use weed_lance_worker::text_index;
 use weed_vector_core::index;
 use weed_vector_core::query::{self, Query};
 use weed_vector_core::table::VectorTable;
@@ -18,8 +18,8 @@ use weed_vector_core::text_search;
 
 use crate::pb::vector as pb;
 use crate::service::{
-    KEY_COLUMN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page, read_deadline,
-    take_page_lease,
+    KEY_COLUMN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page, paged_probes,
+    take_page_lease, within_deadline,
 };
 
 const RRF_K: f64 = 60.0;
@@ -250,6 +250,25 @@ impl VectorServer {
         &self,
         req: pb::QueryTextVectorsRequest,
     ) -> Result<pb::QueryTextVectorsResponse, Status> {
+        let started = std::time::Instant::now();
+        let (lease_seconds, page_lease) = req
+            .query
+            .as_ref()
+            .map(|q| (q.page_lease_seconds, q.page_lease.clone()))
+            .unwrap_or_default();
+        within_deadline(
+            lease_seconds,
+            &page_lease,
+            started,
+            self.query_text_within(req),
+        )
+        .await
+    }
+
+    async fn query_text_within(
+        &self,
+        req: pb::QueryTextVectorsRequest,
+    ) -> Result<pb::QueryTextVectorsResponse, Status> {
         let query = req
             .query
             .ok_or_else(|| Status::invalid_argument("missing query"))?;
@@ -264,7 +283,6 @@ impl VectorServer {
             return Err(Status::invalid_argument("top_k must be positive"));
         }
         let top_k = query.top_k as usize;
-        let started = std::time::Instant::now();
         let (dataset, _lease) = self
             .read_leased(
                 table,
@@ -273,123 +291,112 @@ impl VectorServer {
                 query.page_lease_seconds,
             )
             .await?;
-        let deadline = read_deadline(
-            query.page_lease_seconds,
-            &query.page_lease,
-            page_lease::unix_seconds(),
-            started.elapsed(),
-        );
-        let read = async move {
-            let fields = searchable(&dataset, &req.texts)?;
-            let allowed = filtered_rows(&dataset, &query.filter).await?;
-            let hybrid = !query.query_vector.is_empty();
-            let limit = if hybrid { window(top_k) } else { top_k };
-            let (text, matched) =
-                text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
+        let paged =
+            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
+        let nprobes = paged_probes(&dataset, paged).await?;
+        let fields = searchable(&dataset, &req.texts)?;
+        let allowed = filtered_rows(&dataset, &query.filter).await?;
+        let hybrid = !query.query_vector.is_empty();
+        let limit = if hybrid { window(top_k) } else { top_k };
+        let (text, matched) =
+            text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
 
-            let mut ranked = if !hybrid {
-                text.into_iter()
-                    .map(|hit| Ranked {
-                        key: hit.key,
-                        row_id: hit.row_id,
-                        fused: None,
-                        fields: hit.fields,
-                        distance: None,
-                    })
-                    .collect()
-            } else {
-                let window = limit;
-                let resolved =
-                    VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
-                if query.query_vector.len() != resolved.dimension {
-                    return Err(Status::invalid_argument(format!(
-                        "query vector carries {} floats, the index dimension is {}",
-                        query.query_vector.len(),
-                        resolved.dimension
-                    )));
-                }
-                let mut hits = query::ann(
-                    &dataset,
-                    &resolved,
-                    &Query {
-                        vector: query.query_vector.clone(),
-                        k: window,
-                        filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
-                        postfilter: false,
-                        distance: index::distance_metric(&dataset, VECTOR_COLUMN),
-                        nprobes: None,
-                        index_segments: None,
-                        fragments: None,
-                        exact_match_limit: self.exact_match_limit,
-                    },
-                )
-                .await
-                .map_err(internal)?;
-                hits.sort_by(|a, b| {
-                    a.distance
-                        .total_cmp(&b.distance)
-                        .then_with(|| a.key.cmp(&b.key))
-                });
-                hits.truncate(window);
-                let vector: Vec<VectorHit> = hits
-                    .into_iter()
-                    .map(|h| VectorHit {
-                        key: h.key,
-                        row_id: h.row_id,
-                        distance: h.distance,
-                    })
-                    .collect();
-                let mut fused = fuse(&text, &vector, top_k);
-                // A vector hit whose text match ranked past the window still
-                // matched; report its field scores.
-                for hit in fused.iter_mut().filter(|hit| hit.fields.is_empty()) {
-                    if let Some(fields) = matched.get(&hit.row_id) {
-                        hit.fields = fields.clone();
-                    }
-                }
-                fused
-            };
-
-            let (total_hits, more) = page(&mut ranked, query.page_offset, query.page_size);
-            let row_ids: Vec<u64> = ranked.iter().map(|r| r.row_id).collect();
-            let (mut metas, mut data) =
-                hydrate(&dataset, &row_ids, query.return_metadata, query.return_data).await?;
-            let page_lease = take_page_lease(
+        let mut ranked = if !hybrid {
+            text.into_iter()
+                .map(|hit| Ranked {
+                    key: hit.key,
+                    row_id: hit.row_id,
+                    fused: None,
+                    fields: hit.fields,
+                    distance: None,
+                })
+                .collect()
+        } else {
+            let window = limit;
+            let resolved =
+                VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
+            if query.query_vector.len() != resolved.dimension {
+                return Err(Status::invalid_argument(format!(
+                    "query vector carries {} floats, the index dimension is {}",
+                    query.query_vector.len(),
+                    resolved.dimension
+                )));
+            }
+            let mut hits = query::ann(
                 &dataset,
-                query.page_lease_seconds,
-                &query.request_digest,
-                more,
+                &resolved,
+                &Query {
+                    vector: query.query_vector.clone(),
+                    k: window,
+                    filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
+                    postfilter: false,
+                    distance: index::distance_metric(&dataset, VECTOR_COLUMN),
+                    nprobes,
+                    index_segments: None,
+                    fragments: None,
+                    exact_match_limit: self.exact_match_limit,
+                },
             )
-            .await?;
-            Ok(pb::QueryTextVectorsResponse {
-                vectors: ranked
-                    .into_iter()
-                    .map(|r| pb::TextQueryResult {
-                        metadata: metas.remove(&r.key).flatten(),
-                        data: data.remove(&r.key).unwrap_or_default(),
-                        fused: r.fused.map(|f| f as f32),
-                        bm25_scores: r
-                            .fields
-                            .into_iter()
-                            .map(|(metadata_key, score)| pb::Bm25Score {
-                                metadata_key,
-                                score,
-                            })
-                            .collect(),
-                        vector_distance: r.distance,
-                        key: r.key,
-                    })
-                    .collect(),
-                version: dataset.version().version,
-                page_lease,
-                total_hits: total_hits as u32,
-            })
+            .await
+            .map_err(internal)?;
+            hits.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            hits.truncate(window);
+            let vector: Vec<VectorHit> = hits
+                .into_iter()
+                .map(|h| VectorHit {
+                    key: h.key,
+                    row_id: h.row_id,
+                    distance: h.distance,
+                })
+                .collect();
+            let mut fused = fuse(&text, &vector, top_k);
+            // A vector hit whose text match ranked past the window still
+            // matched; report its field scores.
+            for hit in fused.iter_mut().filter(|hit| hit.fields.is_empty()) {
+                if let Some(fields) = matched.get(&hit.row_id) {
+                    hit.fields = fields.clone();
+                }
+            }
+            fused
         };
-        match deadline {
-            Some((after, expired)) => tokio::time::timeout(after, read)
-                .await
-                .unwrap_or(Err(expired)),
-            None => read.await,
-        }
+
+        let (total_hits, more) = page(&mut ranked, query.page_offset, query.page_size);
+        let row_ids: Vec<u64> = ranked.iter().map(|r| r.row_id).collect();
+        let (mut metas, mut data) =
+            hydrate(&dataset, &row_ids, query.return_metadata, query.return_data).await?;
+        let page_lease = take_page_lease(
+            &dataset,
+            query.page_lease_seconds,
+            &query.request_digest,
+            more,
+        )
+        .await?;
+        Ok(pb::QueryTextVectorsResponse {
+            vectors: ranked
+                .into_iter()
+                .map(|r| pb::TextQueryResult {
+                    metadata: metas.remove(&r.key).flatten(),
+                    data: data.remove(&r.key).unwrap_or_default(),
+                    fused: r.fused.map(|f| f as f32),
+                    bm25_scores: r
+                        .fields
+                        .into_iter()
+                        .map(|(metadata_key, score)| pb::Bm25Score {
+                            metadata_key,
+                            score,
+                        })
+                        .collect(),
+                    vector_distance: r.distance,
+                    key: r.key,
+                })
+                .collect(),
+            version: dataset.version().version,
+            page_lease,
+            total_hits: total_hits as u32,
+        })
     }
 }
