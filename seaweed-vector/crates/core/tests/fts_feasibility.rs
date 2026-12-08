@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{Array, Float32Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use lance::Dataset;
@@ -469,6 +470,79 @@ async fn columns_keep_their_own_statistics() {
         &search(&dataset, "title", QUERY).await,
         &bm25(&stats(&BASE), &titled(&BASE), QUERY),
     );
+}
+
+fn list_batch(rows: &[(&str, Option<&[&str]>)]) -> RecordBatch {
+    let mut texts = ListBuilder::new(StringBuilder::new());
+    for (_, list) in rows {
+        for s in list.unwrap_or_default() {
+            texts.values().append_value(s);
+        }
+        texts.append(list.is_some());
+    }
+    let keys = StringArray::from_iter_values(rows.iter().map(|r| r.0));
+    RecordBatch::try_from_iter([
+        ("key", Arc::new(keys) as Arc<dyn Array>),
+        ("text", Arc::new(texts.finish())),
+    ])
+    .unwrap()
+}
+
+/// A list as the oracle sees it: elements joined, or `None` when it has no
+/// tokens.
+fn joined(list: Option<&[&str]>) -> Option<String> {
+    list.map(|l| l.join(" ")).filter(|t| !tokens(t).is_empty())
+}
+
+#[tokio::test]
+async fn a_string_list_is_one_document_and_an_empty_one_does_not_count() {
+    const ROWS: [(&str, Option<&[&str]>); 6] = [
+        ("a", Some(&["controller reset", "guide"])),
+        ("b", Some(&["fan", "noise"])),
+        ("c", Some(&["controller", "controller firmware"])),
+        ("d", Some(&[])),
+        ("e", Some(&["--"])),
+        ("f", None),
+    ];
+    const MORE_ROWS: [(&str, Option<&[&str]>); 2] =
+        [("g", Some(&["reset", "again"])), ("h", Some(&[]))];
+    let dir = tempfile::tempdir().unwrap();
+    let batch = list_batch(&ROWS);
+    let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(reader, dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    index(&mut dataset, "text").await;
+    let batch = list_batch(&MORE_ROWS);
+    let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+    dataset.append(reader, None).await.unwrap();
+
+    let texts: Vec<(&str, Option<String>)> = ROWS
+        .iter()
+        .chain(&MORE_ROWS)
+        .map(|(key, list)| (*key, joined(*list)))
+        .collect();
+    let stats =
+        |n: usize| -> Vec<Option<&str>> { texts[..n].iter().map(|t| t.1.as_deref()).collect() };
+    let scored = |keys: &[&str]| -> Vec<(&str, &str)> {
+        texts
+            .iter()
+            .filter(|t| keys.contains(&t.0))
+            .filter_map(|t| t.1.as_deref().map(|text| (t.0, text)))
+            .collect()
+    };
+    let indexed = bm25(&stats(ROWS.len()), &scored(&["a", "b", "c"]), QUERY);
+    let flat = bm25(&stats(texts.len()), &scored(&["g"]), QUERY);
+    assert_hits(
+        &search(&dataset, "text", QUERY).await,
+        &merged(&[indexed.clone(), flat]),
+    );
+    let empty_counted = bm25(
+        &[stats(ROWS.len()), vec![Some(""), Some("")]].concat(),
+        &scored(&["a", "b", "c"]),
+        QUERY,
+    );
+    assert_ne!(indexed[0].1, empty_counted[0].1);
 }
 
 #[tokio::test]
