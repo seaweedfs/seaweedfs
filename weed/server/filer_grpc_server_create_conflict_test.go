@@ -700,6 +700,32 @@ func TestCreateInTransactionPromotesARemoteObjectAtItsParentsKey(t *testing.T) {
 	}
 }
 
+// A create that skips its parents fetches none either: it makes no parent,
+// and a scoped caller's grant is not checked on them.
+func TestCreateInTransactionThatSkipsParentsFetchesNone(t *testing.T) {
+	server, base, client := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
+		"/m/reports": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"reports"`},
+	})
+	req := &filer_pb.CreateEntryRequest{
+		Directory:                "/data/m/reports",
+		Entry:                    &filer_pb.Entry{Name: "2026.csv", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}},
+		OExcl:                    true,
+		SkipCheckParentDirectory: true,
+	}
+
+	resp, err := server.CreateEntry(context.Background(), req)
+
+	if err != nil || resp.Error != "" {
+		t.Fatalf("CreateEntry: %v %v", err, resp)
+	}
+	if _, err := base.FindEntry(context.Background(), "/data/m/reports"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the parent after the create: %v, want it left unfetched", err)
+	}
+	if stats := client.stats.Load(); stats != 1 {
+		t.Fatalf("%d remote stats, want the target's only", stats)
+	}
+}
+
 // remoteObjectClient answers every stat with an object.
 type remoteObjectClient struct {
 	*renameRemoteClient

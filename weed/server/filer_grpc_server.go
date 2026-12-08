@@ -341,8 +341,9 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	// fetched before the transaction, whose lookups read the store only:
 	// creating the entry then promotes it to a prefix object instead of hiding
 	// it behind a plain directory. The lookup above fetches parents only for a
-	// target the remote holds.
-	if transactional && fs.filer.RemoteStorage != nil {
+	// target the remote holds. A create that skips its parents makes none, and
+	// fetches none: a scoped caller's grant is not checked on them then.
+	if transactional && !req.SkipCheckParentDirectory && fs.filer.RemoteStorage != nil {
 		if mountDir, remoteLoc := fs.filer.RemoteStorage.FindMountDirectory(fullpath); remoteLoc != nil {
 			fs.filer.FetchMissingRemoteParents(ctx, mountDir, fullpath)
 		}
