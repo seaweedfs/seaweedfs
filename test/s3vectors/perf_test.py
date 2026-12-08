@@ -504,6 +504,11 @@ def query_pages(s3v, args, **request):
             return time.perf_counter() - start, hits
 
 
+def query_latencies(s3v, args, queries, mode, k):
+    """One latency per complete query, every page of it included."""
+    return [query_pages(s3v, args, **hybrid_request(q, mode, k, None))[0] for q in queries]
+
+
 def hybrid_request(query, mode, k, tenant):
     request = {"topK": k, "returnDistance": True}
     if mode != "text":
@@ -597,20 +602,14 @@ def test_hybrid_workload(perf):
             state = "unindexed"
         scenarios(state, ("vector", "text", "hybrid"), TEXT_TOPK, tenant_names)
         throughput = {}
-        hybrid = {"topK": TEXT_TOPK[0], "queryVector": {"float32": queries[0]["vector"]},
-                  "queryTexts": [{"metadataKey": "body", "text": queries[0]["code"]}]}
         for threads in CONCURRENCY:
             clients = [client(perf["endpoint"]) for _ in range(threads)]
             for c in clients:
-                c.query_vectors(**args, **hybrid)
+                query_latencies(c, args, queries[:1], "hybrid", TEXT_TOPK[0])
 
             def run(worker):
-                c = clients[worker]
-                return [timed(lambda: c.query_vectors(
-                    **args, topK=TEXT_TOPK[0], queryVector={"float32": q["vector"]},
-                    queryTexts=[{"metadataKey": "title", "text": q["title"]},
-                                {"metadataKey": "body", "text": q["code"]}]))[0]
-                        for q in (queries * threads)[worker::threads]]
+                return query_latencies(clients[worker], args, (queries * threads)[worker::threads], "hybrid",
+                                       TEXT_TOPK[0])
 
             begin = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(threads) as pool:
@@ -620,6 +619,23 @@ def test_hybrid_workload(perf):
         report["hybrid_throughput"] = throughput
     finally:
         s3v.delete_index(**args)
+
+
+def test_query_latencies_count_every_page_once():
+    class TwoPages:
+        def __init__(self):
+            self.tokens = []
+
+        def query_vectors(self, **request):
+            self.tokens.append(request.get("nextToken"))
+            if "nextToken" in request:
+                return {"vectors": [{"key": "h1"}]}
+            return {"vectors": [{"key": "h0"}], "nextToken": "t"}
+
+    pages = TwoPages()
+    query = {"vector": [1.0], "title": "t", "code": "c"}
+    assert len(query_latencies(pages, {}, [query], "hybrid", 150)) == 1
+    assert pages.tokens == [None, "t"]
 
 
 def test_query_throughput(perf):
