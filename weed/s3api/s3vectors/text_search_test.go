@@ -22,6 +22,7 @@ type textFake struct {
 	updateErr error
 	lookups   int
 	updates   []*vector_pb.UpdateTextSearchFieldsRequest
+	onUpdate  func()
 }
 
 func (f *textFake) TextSearchFields(ctx context.Context, req *vector_pb.TextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
@@ -34,6 +35,9 @@ func (f *textFake) TextSearchFields(ctx context.Context, req *vector_pb.TextSear
 
 func (f *textFake) UpdateTextSearchFields(ctx context.Context, req *vector_pb.UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
 	f.updates = append(f.updates, req)
+	if f.onUpdate != nil {
+		f.onUpdate()
+	}
 	if f.updateErr != nil {
 		return nil, f.updateErr
 	}
@@ -248,5 +252,48 @@ func TestQueryVectorsRejectsQueryTextsForNow(t *testing.T) {
 	})
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "full-text search is not available yet") {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestDeletingFromAPlainIndexLeavesItPlain(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0), updateErr: status.Error(codes.Unimplemented, "unknown method")}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	w := postJSON(t, s.handleUpdateMetadataConfiguration, updateMetadataConfiguration(nil, []string{"title"}))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "title is not a text-search field") {
+		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if hasTextSearch(record) || len(engine.updates) != 0 {
+		t.Fatalf("a refused delete marked the index or reached the engine: %v", engine.updates)
+	}
+	if w := postJSON(t, s.handleGetIndex, &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK || engine.lookups != 0 {
+		t.Fatalf("GetIndex: %d %s after %d engine lookups", w.Code, w.Body.String(), engine.lookups)
+	}
+}
+
+func TestAnAddLandingOnARecreatedIndexMarksIt(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	engine.onUpdate = func() {
+		engine.onUpdate = nil
+		if w := postJSON(t, s.handleDeleteIndex, &DeleteIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK {
+			t.Fatalf("delete index: %d %s", w.Code, w.Body.String())
+		}
+		if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+			t.Fatalf("create index again: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)); w.Code != http.StatusOK {
+		t.Fatalf("add: %d %s", w.Code, w.Body.String())
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) {
+		t.Fatal("the index that took the field is not marked")
 	}
 }

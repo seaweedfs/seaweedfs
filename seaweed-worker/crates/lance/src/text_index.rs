@@ -7,11 +7,13 @@
 //! until the worker adds its column. A `ready` key is ACTIVE; a requested or
 //! `building` one is BUILDING; an `off` one is being removed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use arrow_schema::{Field, Schema};
 use lance::Dataset;
+use lance::dataset::transaction::UpdateMapEntry;
+use lance_index::scalar::InvertedIndexParams;
 
 use crate::metadata_index::{self, Kind, State};
 
@@ -63,6 +65,49 @@ impl TextField {
 /// The name of the inverted index on `column`.
 pub fn index_name(column: &str) -> String {
     metadata_index::index_name(column)
+}
+
+/// The analyzer language Lance names a language code by.
+fn lance_language(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "en" => "English",
+        "fr" => "French",
+        "es" => "Spanish",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "de" => "German",
+        "nl" => "Dutch",
+        _ => return None,
+    })
+}
+
+/// The inverted index parameters of a field analyzed in `language`: Lance's
+/// simple tokenizer, lowercased, keeping tokens of up to 255 bytes (Lance's
+/// limit is exclusive), with the language's stemming and stop words, or
+/// neither for the standard analyzer. Queries tokenize with the same.
+pub fn index_params(language: &str) -> Result<InvertedIndexParams> {
+    let params = InvertedIndexParams::default()
+        .base_tokenizer("simple".to_string())
+        .lower_case(true)
+        .ascii_folding(false)
+        .with_position(false)
+        .max_token_length(Some(256));
+    if language.is_empty() {
+        return Ok(params.stem(false).remove_stop_words(false));
+    }
+    let Some(name) = lance_language(language) else {
+        bail!("unknown language {language}");
+    };
+    Ok(params.language(name)?.stem(true).remove_stop_words(true))
+}
+
+/// The language `column`'s field records.
+pub fn language_of(dataset: &Dataset, column: &str) -> String {
+    dataset
+        .schema()
+        .field(column)
+        .and_then(|f| f.metadata.get(LANGUAGE_FIELD_META).cloned())
+        .unwrap_or_default()
 }
 
 /// The field of the column holding `key`, analyzed in `language`.
@@ -186,26 +231,54 @@ pub fn check_update(
     Ok(())
 }
 
-/// Adds or deletes text fields as one checked change: an added key is
-/// requested for the worker to build, a deleted one goes off at once.
+/// Adds or deletes text fields as one checked change, in one commit: an
+/// added key is requested for the worker to build, a deleted one goes off at
+/// once.
 pub async fn update(
     dataset: &mut Dataset,
     add: &[(String, String)],
     delete: &[String],
 ) -> Result<()> {
-    check_update(&fields_of(dataset), add, delete)?;
-    for key in delete {
-        metadata_index::request_removal_in(&TEXT_FIELDS, dataset, key).await?;
+    // An add that stopped before setting again what it overwrote may hide a
+    // request or state this change has to see.
+    for added in metadata_index::derived_keys(&Schema::from(dataset.schema())) {
+        metadata_index::recover_add(dataset, &added).await?;
     }
+    let current = fields_of(dataset);
+    check_update(&current, add, delete)?;
+    let mut schema_updates = Vec::new();
     for (key, language) in add {
         let value = if language.is_empty() {
             STANDARD
         } else {
             language
         };
-        metadata_index::request_in(&TEXT_FIELDS, dataset, key, value).await?;
+        schema_updates.push(metadata_index::map_entry(
+            &format!("{REQUEST_SCHEMA_META_PREFIX}{key}"),
+            Some(value),
+        ));
     }
-    Ok(())
+    let mut field_updates: HashMap<i32, Vec<UpdateMapEntry>> = HashMap::new();
+    for key in delete {
+        let request = format!("{REQUEST_SCHEMA_META_PREFIX}{key}");
+        if dataset.schema().metadata.contains_key(&request) {
+            schema_updates.push(metadata_index::map_entry(&request, None));
+        }
+        let column = current
+            .iter()
+            .find(|f| &f.key == key)
+            .and_then(|f| f.column.as_deref())
+            .and_then(|c| dataset.schema().field(c))
+            .ok_or_else(|| anyhow::anyhow!("{key} has no column"))?;
+        field_updates
+            .entry(column.id)
+            .or_default()
+            .push(metadata_index::map_entry(
+                STATE_FIELD_META,
+                Some(State::Off.as_str()),
+            ));
+    }
+    metadata_index::commit_metadata(dataset, schema_updates, field_updates).await
 }
 
 #[cfg(test)]
@@ -224,6 +297,15 @@ mod tests {
             column: Some(format!("{COLUMN_PREFIX}{key}")),
             state: Some(State::Ready),
         }
+    }
+
+    #[test]
+    fn index_params_follow_the_language() {
+        assert!(index_params("").is_ok());
+        for language in LANGUAGES {
+            assert!(index_params(language).is_ok(), "{language}");
+        }
+        assert!(index_params("zh").is_err());
     }
 
     #[test]
@@ -290,9 +372,11 @@ mod tests {
     async fn requests_live_beside_metadata_keys_and_survive_their_adds() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(&dir, 2).await;
+        let before = dataset.version().version;
         update(&mut dataset, &[pair("title", "en"), pair("body", "")], &[])
             .await
             .unwrap();
+        assert_eq!(dataset.version().version, before + 1);
         let fields = fields_of(&dataset);
         assert_eq!(
             fields
@@ -348,7 +432,9 @@ mod tests {
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].status(), Some(ACTIVE));
 
+        let before = dataset.version().version;
         update(&mut dataset, &[], &["title".into()]).await.unwrap();
+        assert_eq!(dataset.version().version, before + 1);
         assert_eq!(fields_of(&dataset)[0].status(), None);
         metadata_index::remove_column(&mut dataset, &title.column)
             .await
