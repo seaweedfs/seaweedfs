@@ -1054,3 +1054,11 @@ fn a_page_read_past_its_lease_expiry_is_outlived() {
     assert!(crate::service::outlived(lease, 100));
     assert!(!crate::service::outlived("", 100));
 }
+
+#[test]
+fn a_first_page_read_past_its_token_lifetime_outran_it() {
+    use std::time::Duration;
+    assert!(!crate::service::outran(Duration::from_secs(299), 300));
+    assert!(crate::service::outran(Duration::from_secs(300), 300));
+    assert!(!crate::service::outran(Duration::from_secs(3600), 0));
+}
