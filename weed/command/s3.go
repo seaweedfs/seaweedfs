@@ -505,10 +505,7 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	var httpServers []*http.Server
 	tlsConfig := s3opt.serverTLSConfig()
-	catalogTLSConfig := tlsConfig
-	if !s3opt.catalogTLS() {
-		catalogTLSConfig = nil
-	}
+	catalogTLSConfig := s3opt.catalogTLSConfig(tlsConfig)
 
 	// Once, before either catalog serves a request that reads it.
 	s3opt.setCredentialRole(s3ApiServer)
@@ -862,6 +859,13 @@ func (s3opt *S3Options) serverTLSConfig() *tls.Config {
 // which stays plain HTTP when -s3.port.https serves TLS beside it.
 func (s3opt *S3Options) catalogTLS() bool {
 	return *s3opt.tlsPrivateKey != "" && *s3opt.portHttps == 0
+}
+
+func (s3opt *S3Options) catalogTLSConfig(tlsConfig *tls.Config) *tls.Config {
+	if !s3opt.catalogTLS() {
+		return nil
+	}
+	return tlsConfig
 }
 
 func schemeOf(tlsConfig *tls.Config) string {
