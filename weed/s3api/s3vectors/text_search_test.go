@@ -368,19 +368,7 @@ func TestGetIndexOfATextSearchIndexBeingCreated(t *testing.T) {
 	if w := postJSON(t, s.handleCreateIndex, textIndex(TextSearchConfiguration{MetadataKey: "title"})); w.Code != http.StatusOK {
 		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
 	}
-	record, err := s.indexRecord(context.Background(), "vec-bucket", "idx")
-	if err != nil {
-		t.Fatal(err)
-	}
-	full := record["metadata"].(map[string]interface{})["fullMetadata"].(map[string]interface{})
-	full["initializing"] = "true"
-	metadataJSON, _ := json.Marshal(full)
-	if err := s.internalCatalog(context.Background(), "UpdateTable", &s3tables.UpdateTableRequest{
-		TableBucketARN: s.s3tablesArn("vec-bucket"), Namespace: []string{indexNamespace}, Name: "idx",
-		VersionToken: recordVersionToken(record), Metadata: &s3tables.TableMetadata{FullMetadata: metadataJSON},
-	}, nil); err != nil {
-		t.Fatal(err)
-	}
+	editIndexRecord(t, s, func(full map[string]interface{}) { full["initializing"] = "true" })
 	get := &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}
 
 	engine.fieldsErr = status.Error(codes.NotFound, "no table yet")
@@ -390,5 +378,83 @@ func TestGetIndexOfATextSearchIndexBeingCreated(t *testing.T) {
 	engine.fieldsErr = status.Error(codes.Unimplemented, "unknown method")
 	if w := postJSON(t, s.handleGetIndex, get); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GetIndex from an older engine: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// editIndexRecord rewrites the catalog record of vec-bucket/idx.
+func editIndexRecord(t *testing.T, s *Server, edit func(full map[string]interface{})) {
+	t.Helper()
+	record, err := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := record["metadata"].(map[string]interface{})["fullMetadata"].(map[string]interface{})
+	edit(full)
+	metadataJSON, _ := json.Marshal(full)
+	if err := s.internalCatalog(context.Background(), "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: s.s3tablesArn("vec-bucket"), Namespace: []string{indexNamespace}, Name: "idx",
+		VersionToken: recordVersionToken(record), Metadata: &s3tables.TableMetadata{FullMetadata: metadataJSON},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateMetadataConfigurationWaitsForCreateIndex(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	add := updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)
+
+	editIndexRecord(t, s, func(full map[string]interface{}) { full["initializing"] = "true" })
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusConflict {
+		t.Fatalf("update while the index is created: %d %s", w.Code, w.Body.String())
+	}
+	if len(engine.updates) != 0 {
+		t.Fatal("the engine changed fields of an index being created")
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if hasTextSearch(record) {
+		t.Fatal("an index being created was marked")
+	}
+
+	// The index is dropped and created again while the update reaches the
+	// engine: the catalog read after it finds the new record unfinished.
+	editIndexRecord(t, s, func(full map[string]interface{}) { delete(full, "initializing") })
+	engine.onUpdate = func() {
+		editIndexRecord(t, s, func(full map[string]interface{}) {
+			delete(full, "textSearch")
+			full["initializing"] = "true"
+		})
+	}
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusConflict {
+		t.Fatalf("update racing a create: %d %s", w.Code, w.Body.String())
+	}
+	record, _ = s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if hasTextSearch(record) {
+		t.Fatal("the recreated index being created was marked")
+	}
+}
+
+func TestAnAddWhoseReplyIsLostStillMarksTheIndex(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	// The index is dropped and created again while the add reaches the
+	// engine, which commits it and loses the reply.
+	engine.onUpdate = func() {
+		editIndexRecord(t, s, func(full map[string]interface{}) { delete(full, "textSearch") })
+		engine.updateErr = status.Error(codes.Unavailable, "reply lost")
+	}
+	add := updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("add with a lost reply: %d %s", w.Code, w.Body.String())
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) {
+		t.Fatal("the index the add may have reached is not marked")
 	}
 }
