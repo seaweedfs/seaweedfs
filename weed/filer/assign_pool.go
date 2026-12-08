@@ -210,11 +210,17 @@ func (sp *assignShapePool) batchSize(batchBytes uint64) (size, batches uint64) {
 // batches as it has volumes, which settles at about 1.6 batches per writable
 // volume.
 func (sp *assignShapePool) fanOut(limit uint64) uint64 {
-	var seen [assignPoolMaxVolumes]needle.VolumeId
+	if limit > assignPoolMaxVolumes {
+		limit = assignPoolMaxVolumes
+	}
+	if limit <= assignPoolVolumes {
+		return assignPoolVolumes
+	}
+	var seen [assignPoolMaxVolumes / 2]needle.VolumeId
 	volumes := seen[:0]
 	for _, b := range sp.batches {
-		if len(volumes) == len(seen) {
-			break
+		if 2*uint64(len(volumes)) >= limit {
+			return limit
 		}
 		if !slices.Contains(volumes, b.first.VolumeId) {
 			volumes = append(volumes, b.first.VolumeId)
@@ -223,9 +229,6 @@ func (sp *assignShapePool) fanOut(limit uint64) uint64 {
 	n := 2 * uint64(len(volumes))
 	if n > limit {
 		n = limit
-	}
-	if n > assignPoolMaxVolumes {
-		n = assignPoolMaxVolumes
 	}
 	if n < assignPoolVolumes {
 		n = assignPoolVolumes
