@@ -164,6 +164,16 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		vectorErr(w, r, arns, err)
 		return
 	}
+	// An index deleted and created again under the name meanwhile took the
+	// added field unmarked.
+	if len(update.Add) > 0 {
+		if current, err := s.indexRecord(r.Context(), arns.bucket, arns.index); err == nil && !hasTextSearch(current) {
+			if err := s.markTextSearch(r.Context(), arns, current); err != nil {
+				catalogErr(w, err)
+				return
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, &UpdateMetadataConfigurationResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
 
