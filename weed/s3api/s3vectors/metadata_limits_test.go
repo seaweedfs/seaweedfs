@@ -248,3 +248,24 @@ func TestCheckVectorMetadataAcceptsExactLimits(t *testing.T) {
 		t.Fatalf("metadata of exactly %d bytes: %v", vectorMetadataMaxBytes, err)
 	}
 }
+
+func TestMetadataSizeCountsHTMLCharactersOnce(t *testing.T) {
+	filterable := map[string]interface{}{}
+	for i := 0; i < 20; i++ {
+		filterable[fmt.Sprintf("k%02d", i)] = strings.Repeat("<", 2000)
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(filterable)
+	sent := b.Len() - 1
+	if sent > vectorFilterableMetadataMaxBytes {
+		t.Fatalf("test metadata is %d bytes as sent, over the %d limit", sent, vectorFilterableMetadataMaxBytes)
+	}
+	if escaped, _ := json.Marshal(filterable); len(escaped) <= vectorFilterableMetadataMaxBytes {
+		t.Fatalf("escaped metadata is %d bytes, which no longer shows the difference", len(escaped))
+	}
+	if err := checkVectorMetadata("a", filterable, nil); err != nil {
+		t.Fatalf("%d bytes of filterable metadata as sent: %v", sent, err)
+	}
+}

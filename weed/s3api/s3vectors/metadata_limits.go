@@ -1,6 +1,7 @@
 package s3vectors
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -132,15 +133,27 @@ func checkVectorMetadata(key string, metadata map[string]interface{}, cfg *Metad
 
 // metadataEntrySize is the encoded size of one `"key":value,` member.
 func metadataEntrySize(k string, v interface{}) (int, error) {
-	encodedKey, err := json.Marshal(k)
+	keySize, err := jsonSize(k)
 	if err != nil {
 		return 0, err
 	}
-	encodedValue, err := json.Marshal(v)
+	valueSize, err := jsonSize(v)
 	if err != nil {
 		return 0, err
 	}
-	return len(encodedKey) + 1 + len(encodedValue) + 1, nil
+	return keySize + 1 + valueSize + 1, nil
+}
+
+// jsonSize is the length of v encoded as a client sends it, without Go's
+// HTML escaping of '<', '>' and '&'.
+func jsonSize(v interface{}) (int, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return 0, err
+	}
+	return b.Len() - 1, nil
 }
 
 // oversizedString reports the byte length of the first string in a value, at
