@@ -340,12 +340,36 @@ func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm
 	if !ok || wf.info == nil || wf.info.IsDir() {
 		return file, err
 	}
-	// the entry Read serves, so the type belongs to the bytes sent
-	if entry, _, _, lookupErr := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name)); lookupErr == nil && entry != nil {
-		wf.entry = entry
-		f.header.Set("Content-Type", (&FileInfo{name: entry.Name, mimeType: entry.GetAttributes().GetMime()}).contentType())
+	// the entry Read serves, so the type, size and ETag belong to the bytes sent
+	entry, _, _, lookupErr := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name))
+	if lookupErr != nil || entry == nil {
+		return file, err
 	}
-	return file, err
+	wf.entry = entry
+	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
+	if !served.fi.IsDir() {
+		f.header.Set("Content-Type", served.fi.contentType())
+	}
+	return served, nil
+}
+
+// servedFile answers Stat and Seek from the entry Read serves; WebDavFile
+// looks the path up again for each.
+type servedFile struct {
+	*WebDavFile
+	fi *FileInfo
+}
+
+func (f servedFile) Stat() (os.FileInfo, error) {
+	return f.fi, nil
+}
+
+func (f servedFile) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekEnd {
+		f.off = f.fi.Size() + offset
+		return f.off, nil
+	}
+	return f.WebDavFile.Seek(offset, whence)
 }
 
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

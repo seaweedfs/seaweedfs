@@ -1363,3 +1363,39 @@ func TestGetContentTypeFromServedEntry(t *testing.T) {
 	assert.Equal(t, "<p>new</p>", w.Body.String())
 	assert.Equal(t, "text/html", w.Header().Get("Content-Type"))
 }
+
+// A GET's size, ETag and type come from the entry whose bytes it sends, even
+// when the file is replaced after it was opened.
+func TestGetServesOneVersion(t *testing.T) {
+	entry := func(content, mimeType string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "blob", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	const old = `{"old":1}`
+	fs, fake := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/buckets/b/blob": entry(old, "application/json")})
+	header := http.Header{}
+	f, err := contentTypeFS{FileSystem: fs, header: header}.OpenFile(context.Background(), "/buckets/b/blob", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fake.mu.Lock()
+	fake.entries["/buckets/b/blob"] = entry("<p>a longer replacement</p>", "text/html")
+	fake.mu.Unlock()
+
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag, _ := fi.(webdav.ETager).ETag(context.Background())
+	size, _ := f.Seek(0, io.SeekEnd)
+	f.Seek(0, io.SeekStart)
+	body, _ := io.ReadAll(f)
+
+	assert.Equal(t, "application/json", header.Get("Content-Type"))
+	assert.Equal(t, int64(len(old)), fi.Size())
+	assert.Equal(t, int64(len(old)), size)
+	assert.Equal(t, `"`+util.Md5String([]byte(old))+`"`, etag)
+	assert.Equal(t, old, string(body))
+}
