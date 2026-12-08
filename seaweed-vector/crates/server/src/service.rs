@@ -1411,8 +1411,14 @@ impl VectorServer {
         let cut = req.top_k as usize;
         let mut query = Query {
             vector: req.query_vector,
-            // Rows past the cut, so a tie running across it is cut by key.
-            k: cut.saturating_add(cut.min(TIE_MARGIN)),
+            // A paged query fetches rows past the cut, so a tie running
+            // across it is cut by key; an unpaged one fetches exactly top_k,
+            // so a short fetch still means ANN could not fill it.
+            k: if paged {
+                cut.saturating_add(cut.min(TIE_MARGIN))
+            } else {
+                cut
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
