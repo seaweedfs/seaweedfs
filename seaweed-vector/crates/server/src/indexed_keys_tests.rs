@@ -1049,7 +1049,7 @@ async fn a_page_returns_its_slice_and_leases_only_when_hits_remain() {
 
 #[test]
 fn a_paged_read_stops_at_its_token_expiry() {
-    use crate::service::read_deadline;
+    use crate::service::{live, read_deadline};
     use std::time::{Duration, UNIX_EPOCH};
     let now = UNIX_EPOCH + Duration::from_millis(1_009_900);
     let (after, status) = read_deadline(300, "", now).unwrap();
@@ -1062,6 +1062,8 @@ fn a_paged_read_stops_at_its_token_expiry() {
     assert!(read_deadline(0, "", now).is_none());
     let (after, _) = read_deadline(u32::MAX, "", now).unwrap();
     assert_eq!(after, weed_vector_core::maintenance::MAX_PAGE_LEASE);
+    assert!(live(lease, now));
+    assert!(!live(lease, UNIX_EPOCH + Duration::from_secs(1010)));
 }
 
 #[tokio::test]

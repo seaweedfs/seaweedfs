@@ -64,6 +64,11 @@ fn expires_at(expiry: u64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + Duration::from_secs(expiry)
 }
 
+/// Whether the page lease `tag` is still live at `now`.
+pub(crate) fn live(tag: &str, now: std::time::SystemTime) -> bool {
+    page_lease::parts(tag).is_some_and(|(expiry, _)| expires_at(expiry) > now)
+}
+
 /// A paged request whose version cleanup removed once its page lease
 /// expired gets the expired-lease error; any other pin failure is internal.
 pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: bool) -> Status {
@@ -1467,6 +1472,15 @@ impl VectorServer {
                     invalid(err)
                 } else {
                     internal(err)
+                }
+            })
+            .and_then(|lease| {
+                if live(&lease, std::time::SystemTime::now()) {
+                    Ok(lease)
+                } else {
+                    Err(Status::unavailable(
+                        "the page lease expired as it was taken; retry",
+                    ))
                 }
             })?
         } else {
