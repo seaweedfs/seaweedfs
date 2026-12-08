@@ -49,6 +49,13 @@ func hasTextSearch(record map[string]interface{}) bool {
 	return full["textSearch"] == "true"
 }
 
+// indexInitializing reports whether CreateIndex has not finished the index.
+func indexInitializing(record map[string]interface{}) bool {
+	meta, _ := record["metadata"].(map[string]interface{})
+	full, _ := meta["fullMetadata"].(map[string]interface{})
+	return full["initializing"] == "true"
+}
+
 func addTextSearchConfigurations(idx *Index, fields []*vector_pb.TextSearchField) {
 	if len(fields) == 0 {
 		return
