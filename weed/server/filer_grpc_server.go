@@ -465,7 +465,9 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			// transaction found, expired since, or one another filer stored after
 			// it. An expired entry stays stored inside a transaction, and the
 			// write would go over it unseen: only a lookup outside one removes it.
-			if _, err := fs.filer.FindEntryForOverwrite(ctx, newEntry.FullPath); err == nil {
+			// The store's own read tells whether a row is there; a lookup could
+			// ask a remote mount, holding the transaction open on the remote.
+			if _, err := fs.filer.Store.FindEntry(ctx, newEntry.FullPath); err == nil {
 				return errExpiredSinceLookup
 			} else if !errors.Is(err, filer_pb.ErrNotFound) {
 				return fmt.Errorf("find entry %s: %w", newEntry.FullPath, err)
@@ -473,7 +475,13 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		replaced = current
 		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(ctx), &parents)
-		if err := fs.filer.CreateEntry(writeCtx, newEntry, current, req.OExcl, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, maxFilenameLength); err != nil {
+		// An exclusive create that found the path empty, the store's row
+		// included, needs no exclusive lookup from CreateEntry: the commit
+		// refuses it once another writer fills the path, and the lookup before
+		// the transaction asked the remote mount already. Its own would ask
+		// again, inside the transaction.
+		exclusive := req.OExcl && current != nil
+		if err := fs.filer.CreateEntry(writeCtx, newEntry, current, exclusive, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, maxFilenameLength); err != nil {
 			return err
 		}
 		stamp = newEntry.CommitTsNs

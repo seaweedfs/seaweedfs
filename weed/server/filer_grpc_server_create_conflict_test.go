@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -553,6 +554,59 @@ func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 			}
 			checkDeletions(t, a.filer)
 			checkNoStampInFlight(t, a)
+		})
+	}
+}
+
+// statCountingRemoteClient counts the remote stats a create makes; the remote
+// holds nothing.
+type statCountingRemoteClient struct {
+	*renameRemoteClient
+	stats atomic.Int32
+}
+
+func (c *statCountingRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.stats.Add(1)
+	return c.renameRemoteClient.StatFile(loc)
+}
+
+// A create under a remote mount asks the remote about its path once, in the
+// lookup before the transaction. Inside the transaction it reads only the
+// store: a remote stat there would hold the transaction open on the remote,
+// past the five seconds FoundationDB gives one.
+func TestCreateInTransactionUnderARemoteMountStatsTheRemoteOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exclusive bool
+	}{
+		{"conditional", false},
+		{"exclusive", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &statCountingRemoteClient{renameRemoteClient: &renameRemoteClient{}}
+			server, base := newRenameRemoteTestServer(t, client)
+			server.filer.Store = filer.NewFilerStoreWrapper(conflictRefusingStore{&txnRenameStore{renameTestStore: base}})
+			swapNotificationQueue(t, &captureQueue{})
+			req := &filer_pb.CreateEntryRequest{
+				Directory: "/buckets/b/dst",
+				Entry:     &filer_pb.Entry{Name: "new", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}},
+				Condition: ifNotExists(),
+			}
+			if tc.exclusive {
+				req.Condition, req.OExcl = nil, true
+			}
+
+			resp, err := server.CreateEntry(context.Background(), req)
+
+			if err != nil || resp.Error != "" {
+				t.Fatalf("CreateEntry: %v %v", err, resp)
+			}
+			if stats := client.stats.Load(); stats != 1 {
+				t.Fatalf("%d remote stats, want the one of the lookup before the transaction", stats)
+			}
+			if _, err := base.FindEntry(context.Background(), "/buckets/b/dst/new"); err != nil {
+				t.Fatalf("the created entry: %v", err)
+			}
 		})
 	}
 }
