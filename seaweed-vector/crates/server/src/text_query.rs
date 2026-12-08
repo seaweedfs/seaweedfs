@@ -66,7 +66,9 @@ pub(crate) fn rank_text(hits: &mut [TextHit]) {
 /// 1 / (60 + rank), ranks from 1; ties go by key.
 pub(crate) fn fuse(text: &[TextHit], vector: &[VectorHit], top_k: usize) -> Vec<Ranked> {
     let mut fused: HashMap<&str, Ranked> = HashMap::new();
+    let mut ranks: HashMap<&str, Vec<u64>> = HashMap::new();
     for (rank, hit) in text.iter().enumerate() {
+        ranks.entry(&hit.key).or_default().push(rank as u64 + 1);
         let entry = fused.entry(&hit.key).or_insert_with(|| Ranked {
             key: hit.key.clone(),
             row_id: hit.row_id,
@@ -78,6 +80,7 @@ pub(crate) fn fuse(text: &[TextHit], vector: &[VectorHit], top_k: usize) -> Vec<
         entry.fields = hit.fields.clone();
     }
     for (rank, hit) in vector.iter().enumerate() {
+        ranks.entry(&hit.key).or_default().push(rank as u64 + 1);
         let entry = fused.entry(&hit.key).or_insert_with(|| Ranked {
             key: hit.key.clone(),
             row_id: hit.row_id,
@@ -88,15 +91,27 @@ pub(crate) fn fuse(text: &[TextHit], vector: &[VectorHit], top_k: usize) -> Vec<
         *entry.fused.as_mut().unwrap() += 1.0 / (RRF_K + rank as f64 + 1.0);
         entry.distance = Some(hit.distance);
     }
-    let mut ranked: Vec<Ranked> = fused.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.fused
-            .unwrap_or_default()
-            .total_cmp(&a.fused.unwrap_or_default())
-            .then_with(|| a.key.cmp(&b.key))
+    // Sums equal in exact arithmetic can differ by a float step, so order
+    // by the exact fraction and leave the float for the response.
+    let mut ranked: Vec<((u128, u128), Ranked)> = fused
+        .into_values()
+        .map(|r| (rrf_fraction(&ranks[r.key.as_str()]), r))
+        .collect();
+    ranked.sort_by(|(a, ra), (b, rb)| {
+        (b.0 * a.1)
+            .cmp(&(a.0 * b.1))
+            .then_with(|| ra.key.cmp(&rb.key))
     });
     ranked.truncate(top_k);
-    ranked
+    ranked.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The sum of 1 / (60 + rank) over `ranks` as numerator and denominator.
+pub(crate) fn rrf_fraction(ranks: &[u64]) -> (u128, u128) {
+    ranks.iter().fold((0, 1), |(num, den), rank| {
+        let d = u128::from(RRF_K as u64 + rank);
+        (num * d + den, den * d)
+    })
 }
 
 /// A text-search field a query may search: its column and language.
