@@ -266,6 +266,34 @@ async fn indexed_and_uncovered_rows_share_one_ranking() {
 }
 
 #[tokio::test]
+async fn rows_without_tokens_are_not_counted() {
+    let docs: Vec<(&str, &str)> = FIRST
+        .iter()
+        .chain(&[("x", ""), ("y", "--")])
+        .copied()
+        .collect();
+    let counted: Vec<Vec<String>> = docs
+        .iter()
+        .map(|(_, t)| tokens(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let want = ranked(&oracle(&counted, &docs, "controller reset"));
+
+    let indexed = Fixture::new(&["title"]).await;
+    indexed.put(&titled(&docs, "north")).await;
+    indexed.index("title").await;
+    let unindexed = Fixture::new(&["title"]).await;
+    unindexed.put(&titled(&docs, "north")).await;
+    for fixture in [&indexed, &unindexed] {
+        let got = fixture
+            .query(&[("title", "controller reset")], None, 10, "")
+            .await
+            .unwrap();
+        assert_close(&hits(&got), &want);
+    }
+}
+
+#[tokio::test]
 async fn fields_sum_per_row_and_keep_their_own_scores() {
     let fixture = Fixture::new(&["title", "body"]).await;
     let rows = [

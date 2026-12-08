@@ -182,6 +182,9 @@ async fn count_uncovered(
                     }
                 }
             }
+            if doc_tokens == 0 {
+                continue;
+            }
             scorer.total_tokens += u64::from(doc_tokens);
             scorer.num_docs += 1;
             for (at, count) in counts.iter().enumerate() {
