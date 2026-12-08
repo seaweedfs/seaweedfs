@@ -170,3 +170,26 @@ func TestEncryptedObjectsRefused(t *testing.T) {
 		t.Errorf("MOVE and DELETE reached the filer as %d deletes, %d renames", deletes, renames)
 	}
 }
+
+// a failed lookup may hide an encrypted file, so the read is not attempted;
+// a missing file is left to the handler's 404
+func TestEncryptedReadGuardLookupFailure(t *testing.T) {
+	called := false
+	h := copyMoveGuardHandler{
+		fs:   &stubDavFs{errPaths: map[string]bool{"/broken": true}},
+		next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }),
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+		called = false
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, "http://x/broken", nil))
+		if w.Code != http.StatusInternalServerError || called {
+			t.Errorf("%s /broken: status %d, handler called %v", method, w.Code, called)
+		}
+		called = false
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, "http://x/missing", nil))
+		if !called {
+			t.Errorf("%s /missing did not reach the handler", method)
+		}
+	}
+}

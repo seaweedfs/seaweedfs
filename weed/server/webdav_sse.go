@@ -27,9 +27,19 @@ func isEncrypted(fi os.FileInfo) bool {
 
 // refuseEncryptedRead answers 403 to a GET, HEAD or POST of an encrypted
 // file. webdav.Handler only reads once http.ServeContent has sent 200, so a
-// read error there would cut the body instead of failing the request.
+// read error there would cut the body instead of failing the request. A
+// failed lookup is a 500: the file may be encrypted.
 func (h copyMoveGuardHandler) refuseEncryptedRead(w http.ResponseWriter, r *http.Request) bool {
-	if fi, err := h.fs.Stat(r.Context(), r.URL.Path); err != nil || !isEncrypted(fi) {
+	fi, err := h.fs.Stat(r.Context(), r.URL.Path)
+	if os.IsNotExist(err) {
+		return false
+	}
+	if err != nil {
+		glog.WarningfCtx(r.Context(), "%s %s: look for encryption: %v", r.Method, r.URL.Path, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	}
+	if !isEncrypted(fi) {
 		return false
 	}
 	http.Error(w, errEncryptedContent.Error(), http.StatusForbidden)
