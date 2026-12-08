@@ -72,9 +72,14 @@ func (s *Server) hasEngine() bool {
 }
 
 // CatalogIndex is the index as its catalog record describes it, without the
-// text-search fields only the engine knows. The caller is trusted.
+// text-search fields only the engine knows. A missing index is a
+// NotFoundException. The caller is trusted.
 func (s *Server) CatalogIndex(ctx context.Context, bucket, index string) (*Index, error) {
-	return s.trustedIndex(ctx, bucket, index)
+	idx, err := s.trustedIndex(ctx, bucket, index)
+	if strings.HasPrefix(catalogErrCode(err), "NoSuch") {
+		return nil, &Error{Code: "NotFoundException", Message: err.Error()}
+	}
+	return idx, err
 }
 
 func (s *Server) trustedIndex(ctx context.Context, bucket, index string) (*Index, error) {

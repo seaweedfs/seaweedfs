@@ -288,3 +288,14 @@ func TestS3VectorsBucketPageListsATextIndexWhileTheEngineIsDown(t *testing.T) {
 		t.Fatalf("indexes %+v unknown %v", data.Indexes, data.TextSearchUnknown)
 	}
 }
+
+func TestS3VectorsCatalogIndexOfAMissingIndexIsNotFound(t *testing.T) {
+	s, _ := newS3VectorsTestServer(t)
+	ctx := context.Background()
+	if err := s.executeS3VectorsOperation(ctx, "CreateVectorBucket", &s3vectors.CreateVectorBucketRequest{VectorBucketName: "media"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.s3VectorsServer.CatalogIndex(ctx, "media", "gone"); !isS3VectorsNotFound(err) {
+		t.Fatalf("CatalogIndex of a missing index: %v", err)
+	}
+}
