@@ -34,6 +34,7 @@ var headReaders = map[string]string{
 	"core/frontend/chunkstore/layout/delete_intent.go adoptDeleteIntentPage -> ReadHead":          "absence refuses adoption (probe TestDeleteIntentAdoptionCannotRestoreStaleTags)",
 	"core/frontend/chunkstore/layout/delete_intent.go StageSnapshotDeletePage -> ReadHead":        "refuses ErrHeadAbsent before staging (probe TestLayoutDeleteIntentAbsentHEAD)",
 	"core/frontend/chunkstore/layout/delete_intent.go RunDeleteSnapshotWithIntent -> ReadHead":    "absence cannot settle unknown unlink (probe TestLayoutDeleteIntentAbsentHEAD and TestRunDeleteSnapshotWithIntent_InterruptAtEveryStep)",
+	"core/frontend/chunkstore/layout/delete_intent_repair.go InspectDeleteIntent -> ReadHead":     "missing HEAD refuses repair; disappearance after page proof refuses CAS (probe RepairIntent)",
 	"core/frontend/chunkstore/layout/delete_intent.go RunConsumeSnapshotDeleteIntent -> ReadHead": "absence never confirms a cursor update (probe TestLayoutDeleteIntentAbsentHEAD and TestRunConsumeSnapshotDeleteIntent_InterruptAtEveryStep)",
 
 	"core/frontend/chunkstore/layout/list_chain.go StageListPage -> ReadHead":                     "refuses ErrHeadAbsent before any object write (probe TestLayoutListAbsentHEAD)",
@@ -220,6 +221,19 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		}
 		if _, err := c.DeleteVolume(ctx, v, okDeleteAuthority{}); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
 			t.Fatalf("delete of an absent HEAD: %v (%d writes); want ErrHeadAbsent and none", err, len(f.written))
+		}
+	})
+	t.Run("RepairIntent", func(t *testing.T) {
+		c, err := NewBCatalog(newFakeFiler(), newFakeBlobs(), "/blocks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := c.Store(VolumeRef{Name: "v", ID: layout.VolumeID{1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := layout.InspectDeleteIntent(ctx, st, func(error) bool { return false }); !errors.Is(err, layout.ErrHeadAbsent) {
+			t.Fatalf("inspect absent HEAD: %v", err)
 		}
 	})
 	t.Run("LayoutRemote", func(t *testing.T) {

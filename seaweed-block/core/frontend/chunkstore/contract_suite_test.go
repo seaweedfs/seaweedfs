@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -135,6 +136,7 @@ var contractCells = []contractCell{
 	{"C_DeleteMissing", cellDeleteMissing},
 	{"CAS_ExpectedExtended", cellExpectedExtended},
 	{"E8_IfChunksEqual", cellIfChunksEqual},
+	{"CAS_RepairDeleteIntent", cellRepairDeleteIntent},
 	{"E1_LateFreeAfterDelete", cellLateFreeAfterDelete},
 	{"E1_LateFreeAfterDroppingUpdate", cellLateFreeAfterDroppingUpdate},
 	{"E5_CapacityRefusal", cellCapacityRefusal},
@@ -234,8 +236,8 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool, assignMode string)
 				y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
 			}
 			tp := contractTopology{
-				blobs:          y.(interface{ Blobs() Blobs }).Blobs(),
-				copyRacks:      func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
+				blobs:     y.(interface{ Blobs() Blobs }).Blobs(),
+				copyRacks: func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
 				stopRackC: func(*testing.T) {
 					mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth)
 					if assignMode == memAssignHangsAfterStop {
@@ -1362,4 +1364,93 @@ func cellSlotCapacityTwin(t *testing.T, tg contractTarget, dir string) {
 			others = append(others, err.Error())
 		}
 	}
+}
+
+func cellRepairDeleteIntent(t *testing.T, tg contractTarget, dir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cat, err := NewBCatalog(tg.filer, tg.blobs, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.ProbeChunkGuard(ctx)
+	if cat.MetadataGuard() != MetadataGuardChunks {
+		t.Fatal("repair needs an enforced chunk condition")
+	}
+	v := newRef(t, "repair")
+	if _, err := cat.CreateVolume(ctx, v, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	commitSnapshot(t, cat, v, make([]byte, 4096), "daily")
+	st, err := cat.Store(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, found, err := st.ReadHead(ctx)
+	if err != nil || !found {
+		t.Fatalf("snapshot HEAD: %v %v", found, err)
+	}
+	stamped, _, err := h.StampSnapshotGenerations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateHead(ctx, h.Gen, stamped, layout.CauseSnapshotUnchanged); err != nil {
+		t.Fatal(err)
+	}
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, "repair-contract", "daily", SnapshotDeleteTarget(st, "daily", stamped.Snapshots["daily"].Gen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, err := cat.RunSnapshotDeleteOperation(ctx, v, op, nil); err != nil || done.State != "succeeded" {
+		t.Fatalf("publish intent: %+v %v", done, err)
+	}
+	h, found, err = st.ReadHead(ctx)
+	if err != nil || !found || h.List == nil {
+		t.Fatalf("intent HEAD: %v %v", found, err)
+	}
+	dir, name := intentPage(t, st, h)
+	if err := tg.filer.DeleteEntry(ctx, dir, name, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing := func(err error) bool { return errors.Is(err, ErrBlobNotFound) }
+	expect, err := layout.InspectDeleteIntent(ctx, st, missing)
+	if err != nil || expect.Gen != h.Gen {
+		t.Fatalf("inspect: %+v %v", expect, err)
+	}
+	// A separate writer publishes after the final read but before the repair
+	// CAS reaches the filer. The actual filer must reject that stale CAS.
+	raced := &repairContractRace{Filer: st.f, beforeCAS: func() error {
+		return st.UpdateHead(ctx, h.Gen, h, layout.CauseSnapshotUnchanged)
+	}}
+	raceStore := *st
+	raceStore.f = raced
+	if _, err := layout.RunRepairDeleteIntent(ctx, &raceStore, expect, missing); !errors.Is(err, layout.ErrPrecondition) {
+		t.Fatalf("stale CAS: %v", err)
+	}
+	expect, err = layout.InspectDeleteIntent(ctx, st, missing)
+	if err != nil || expect.Gen != h.Gen+1 {
+		t.Fatalf("inspect after race: %+v %v", expect, err)
+	}
+	after, err := layout.RunRepairDeleteIntent(ctx, st, expect, missing)
+	if err != nil || after.Gen != expect.Gen+1 || after.List != nil {
+		t.Fatalf("repair: %+v %v", after, err)
+	}
+	if _, err = layout.RunRepairDeleteIntent(ctx, st, expect, missing); !errors.Is(err, layout.ErrPrecondition) {
+		t.Fatalf("stale replay: %v", err)
+	}
+	if got, err := st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); err != nil || got.State != "succeeded" {
+		t.Fatalf("delete receipt was changed: %+v %v", got, err)
+	}
+}
+
+type repairContractRace struct {
+	Filer
+	beforeCAS func() error
+}
+
+func (f *repairContractRace) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if err := f.beforeCAS(); err != nil {
+		return fmt.Errorf("competing HEAD publication: %w", err)
+	}
+	return f.Filer.UpdateEntry(ctx, dir, e, expected)
 }

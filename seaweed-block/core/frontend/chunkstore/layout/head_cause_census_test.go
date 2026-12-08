@@ -195,7 +195,8 @@ func causeRebound(body *ast.BlockStmt) string {
 var causeByName = map[string]HeadWriteCause{
 	"CauseSnapshotDeleteIntent": CauseSnapshotDeleteIntent,
 	"CauseListPublish":          CauseListPublish, "CauseListAdvance": CauseListAdvance,
-	"CauseCreate": CauseCreate, "CauseClaim": CauseClaim, "CauseStartRollbackSnap": CauseStartRollbackSnap,
+	"CauseRepairDeleteIntent": CauseRepairDeleteIntent,
+	"CauseCreate":             CauseCreate, "CauseClaim": CauseClaim, "CauseStartRollbackSnap": CauseStartRollbackSnap,
 	"CauseStartRollbackClean": CauseStartRollbackClean, "CauseSessionBegin": CauseSessionBegin,
 	"CauseSessionRollback": CauseSessionRollback, "CauseCommit": CauseCommit,
 	"CauseSnapshotUnchanged": CauseSnapshotUnchanged, "CauseStopAbort": CauseStopAbort,

@@ -792,6 +792,9 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	// This metadata is never used to authorize or persist a transition.
 	ctx = context.WithValue(ctx, headWriteObservationKey{}, headWriteObservation{h.Gen, h.Activity.Session})
 	if err := st.UpdateHead(ctx, h.Gen, next, cause); err != nil {
+		if cause == CauseRepairDeleteIntent {
+			return Head{}, repairDeleteIntentWriteError(err)
+		}
 		return Head{}, err
 	}
 	next.Gen = h.Gen + 1

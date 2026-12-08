@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
@@ -93,7 +95,7 @@ func testStuckDeleteIntent(t *testing.T) (*memChunkStore, chunkstore.VolumeRef, 
 func TestRepairDeleteIntentCLIClosure(t *testing.T) {
 	_, v, st, before := testStuckDeleteIntent(t)
 	args := volArgs("volume", v)
-	code, out, diag := runChunk(cliArgs("repair-intent", []string{"inspect"}, args)...)
+	code, out, diag := runChunk(append([]string{"repair-intent", "inspect"}, cliArgs("", args)[1:]...)...)
 	var report struct {
 		State  string
 		Expect json.RawMessage
@@ -101,7 +103,7 @@ func TestRepairDeleteIntentCLIClosure(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &report); code != 0 || err != nil || report.State != "stuck" || len(report.Expect) == 0 {
 		t.Fatalf("inspect exit=%d: %s %s (%v)", code, out, diag, err)
 	}
-	code, out, diag = runChunk(cliArgs("repair-intent", []string{"apply"}, args, []string{"--expect", string(report.Expect)})...)
+	code, out, diag = runChunk(append([]string{"repair-intent", "apply"}, cliArgs("", args, []string{"--expect", string(report.Expect)})[1:]...)...)
 	if code != 0 || !strings.Contains(out, "cleared") || !strings.Contains(out, "stay allocated") {
 		t.Fatalf("apply exit=%d: %s %s", code, out, diag)
 	}
@@ -112,5 +114,45 @@ func TestRepairDeleteIntentCLIClosure(t *testing.T) {
 	code, out, diag = runChunk(cliArgs("snapshot-delete", args, []string{"--name", "weekly", "--request-id", "after-repair"})...)
 	if code != 0 {
 		t.Fatalf("subsequent delete exit=%d: %s %s", code, out, diag)
+	}
+}
+
+type repairProbeFiler struct {
+	*memChunkStore
+	timeout bool
+}
+
+func (f repairProbeFiler) UpdateEntryIfChunks(ctx context.Context, dir string, e *filerpb.Entry, expect map[string][]byte, _ []string) error {
+	if f.timeout {
+		return context.DeadlineExceeded
+	}
+	return f.UpdateEntry(ctx, dir, e, expect)
+}
+
+func TestRepairDeleteIntentCLIRequiresGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+	}{{"ignores condition", false}, {"timeout", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem, v, st, before := testStuckDeleteIntent(t)
+			args := cliArgs("", volArgs("volume", v))[1:]
+			code, out, diag := runChunk(append([]string{"repair-intent", "inspect"}, args...)...)
+			var report struct{ Expect json.RawMessage }
+			if err := json.Unmarshal([]byte(out), &report); code != 0 || err != nil || len(report.Expect) == 0 {
+				t.Fatalf("inspect exit=%d: %s %s %v", code, out, diag, err)
+			}
+			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+				return repairProbeFiler{mem, tc.timeout}, func() error { return nil }, nil
+			}
+			code, out, diag = runChunk(append(append([]string{"repair-intent", "apply"}, args...), "--expect", string(report.Expect))...)
+			if code != 1 || !strings.Contains(out, "filer_chunk_condition") || chunkErrorOut(t, out).Code != "not_admitted" {
+				t.Fatalf("apply exit=%d: %s %s", code, out, diag)
+			}
+			got, found, err := st.ReadHead(context.Background())
+			if err != nil || !found || !reflect.DeepEqual(before, got) {
+				t.Fatalf("probe failure changed volume HEAD: %+v %v", got, err)
+			}
+		})
 	}
 }
