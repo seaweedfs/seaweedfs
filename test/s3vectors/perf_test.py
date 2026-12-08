@@ -104,6 +104,10 @@ def summarize(seconds):
             "p95_ms": pct(0.95), "p99_ms": pct(0.99), "max_ms": ms[-1]}
 
 
+def around(rng, centre):
+    return [round(c + NOISE * rng.gauss(0, 1), 5) for c in centre]
+
+
 def timed(call):
     start = time.perf_counter()
     result = call()
@@ -163,8 +167,7 @@ def perf(cluster):
     def vector():
         if not centres:
             return [round(rng.gauss(0, 1), 5) for _ in range(DIM)]
-        centre = rng.choice(centres)
-        return [round(c + NOISE * rng.gauss(0, 1), 5) for c in centre]
+        return around(rng, rng.choice(centres))
 
     data = []
     for _ in range(VECTORS):
@@ -275,22 +278,22 @@ def test_query_filtered(perf):
     run_queries(perf, "query_filtered_10pct", filter={"category": {"$eq": "c3"}})
 
 
-def plant_authors(locality):
+def plant_authors(locality, rows=VECTORS, specs=FILTER_AUTHORS):
     """Each row's author: the planted authors take their share of the rows,
     at random positions or as consecutive keys, and every other row one of
     u0..u999."""
     rng = random.Random(FILTER_SEED)
-    authors = [f"u{rng.randrange(1000)}" for _ in range(VECTORS)]
-    order = list(range(VECTORS))
+    authors = [f"u{rng.randrange(1000)}" for _ in range(rows)]
+    order = list(range(rows))
     if locality == "scattered":
         rng.shuffle(order)
     else:
         assert locality == "clustered", locality
     planted, cut = {}, 0
-    for spec in FILTER_AUTHORS.split(","):
+    for spec in specs.split(","):
         name, size = spec.split("=")
-        count = int(size[1:]) if size.startswith("#") else max(1, round(VECTORS * float(size)))
-        assert not name.startswith("u") and cut + count <= VECTORS, spec
+        count = int(size[1:]) if size.startswith("#") else max(1, round(rows * float(size)))
+        assert not name.startswith("u") and cut + count <= rows, spec
         for i in order[cut:cut + count]:
             authors[i] = name
         planted[name] = count
@@ -415,6 +418,7 @@ def test_query_filter_workload(perf):
         for args in indexes.values():
             s3v.delete_index(**args)
     assert not empty, f"responses without a vectors field: {empty}"
+
 
 
 def test_query_throughput(perf):
