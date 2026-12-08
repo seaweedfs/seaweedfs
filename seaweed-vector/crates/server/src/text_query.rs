@@ -287,12 +287,12 @@ impl VectorServer {
         let (dataset, query_lease) = self
             .read_leased(table, &query.page_lease, &query.request_digest)
             .await?;
-        let paged =
-            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
-        let nprobes = paged_probes(&dataset, paged).await?;
         let fields = searchable(&dataset, &req.texts)?;
         let allowed = filtered_rows(&dataset, &query.filter).await?;
         let hybrid = !query.query_vector.is_empty();
+        let paged =
+            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
+        let nprobes = paged_probes(&dataset, hybrid && paged).await?;
         let limit = if hybrid { window(top_k) } else { top_k };
         let (text, matched) =
             text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
