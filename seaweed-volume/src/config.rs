@@ -748,8 +748,8 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
     scale_decimal(&num, multiplier).ok_or_else(|| format!("too large: {}", s))
 }
 
-/// Go's `util.scaleDecimal`: the digits-and-dot decimal `num` times `m`,
-/// rounded down, or `None` when the product does not fit in a `u64`.
+/// The digits-and-dot decimal `num` times `m`, rounded down, or `None` when
+/// the product does not fit in a `u64`.
 fn scale_decimal(num: &str, m: u64) -> Option<u64> {
     let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
     let whole: u64 = if whole.is_empty() {
