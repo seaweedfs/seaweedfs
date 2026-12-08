@@ -347,6 +347,27 @@ func (d *vectorDiscovery) QueryIndexedVectors(ctx context.Context, in *vector_pb
 	return nil, err
 }
 
+func (d *vectorDiscovery) QueryTextVectors(ctx context.Context, in *vector_pb.QueryTextVectorsRequest, opts ...grpc.CallOption) (resp *vector_pb.QueryTextVectorsResponse, err error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		var c vector_pb.VectorServiceClient
+		if c, err = d.cli(ctx); err != nil {
+			return nil, err
+		}
+		resp, err = c.QueryTextVectors(ctx, in, opts...)
+		if isTransportError(err) {
+			d.reset(c)
+		}
+		d.release(c)
+		if err == nil {
+			return resp, nil
+		}
+		if !isTransportError(err) {
+			return nil, err
+		}
+	}
+	return nil, err
+}
+
 func (d *vectorDiscovery) FilterStats(ctx context.Context, in *vector_pb.FilterStatsRequest, opts ...grpc.CallOption) (resp *vector_pb.FilterStatsResponse, err error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		var c vector_pb.VectorServiceClient
