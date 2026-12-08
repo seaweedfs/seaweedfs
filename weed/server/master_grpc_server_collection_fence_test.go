@@ -314,3 +314,40 @@ func TestKeepConnectedListsAFencedCollectionReadOnly(t *testing.T) {
 		t.Fatal("KeepConnected did not end with its stream")
 	}
 }
+
+// While a delete fences a collection, a lookup answers its volumes read-only,
+// so a client looking one up again does not cache it writable over the
+// announcement. Deletes still go through, and a volume read-only before keeps
+// its flags.
+func TestLookupListsAFencedCollectionReadOnly(t *testing.T) {
+	ms := newLeaderMaster()
+	dn := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("10.0.0.1", 8080, 18080, "", "vs1", map[string]uint32{"": 10})
+	ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{
+		{Id: 1, Collection: "bucket-c", Version: 3},
+		{Id: 2, Collection: "bucket-c", Version: 3, ReadOnly: true},
+		{Id: 3, Collection: "other", Version: 3},
+	}, dn)
+	lookup := func() map[string]*master_pb.Location {
+		resp, err := ms.LookupVolume(context.Background(), &master_pb.LookupVolumeRequest{VolumeOrFileIds: []string{"1", "2", "3"}})
+		require.NoError(t, err)
+		found := make(map[string]*master_pb.Location)
+		for _, vidLoc := range resp.VolumeIdLocations {
+			require.Len(t, vidLoc.Locations, 1, "volume %s", vidLoc.VolumeOrFileId)
+			found[vidLoc.VolumeOrFileId] = vidLoc.Locations[0]
+		}
+		return found
+	}
+
+	_, finish, fenced := ms.Topo.FenceGrowth("bucket-c")
+	require.True(t, fenced, "test setup: the collection was not fenced")
+	during := lookup()
+	require.True(t, during["1"].ReadOnly && during["1"].ReadOnlyCanDelete, "volume 1 during the delete: %v", during["1"])
+	require.True(t, during["2"].ReadOnly && !during["2"].ReadOnlyCanDelete, "volume 2 during the delete: %v", during["2"])
+	require.False(t, during["3"].ReadOnly, "volume 3 of another collection: %v", during["3"])
+
+	finish(false)
+	after := lookup()
+	require.False(t, after["1"].ReadOnly || after["1"].ReadOnlyCanDelete, "volume 1 after the failed delete: %v", after["1"])
+	require.True(t, after["2"].ReadOnly, "volume 2 after the failed delete: %v", after["2"])
+}

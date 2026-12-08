@@ -95,15 +95,7 @@ func (c *Collection) isDeleting() bool {
 // there with file ids it was handed before the fence, as the filer's assign
 // pool would.
 func (t *Topology) MarkFencedVolumesReadOnly(locations ...*master_pb.VolumeLocation) {
-	if t.fences.Load() == 0 {
-		return
-	}
-	var fenced []*Collection
-	for _, item := range t.collectionMap.Items() {
-		if c := item.(*Collection); c.isDeleting() {
-			fenced = append(fenced, c)
-		}
-	}
+	fenced := t.fencedCollections()
 	if len(fenced) == 0 {
 		return
 	}
@@ -116,15 +108,38 @@ func (t *Topology) MarkFencedVolumesReadOnly(locations ...*master_pb.VolumeLocat
 			if readOnly[vid] {
 				continue
 			}
-			for _, c := range fenced {
-				if c.Lookup(needle.VolumeId(vid)) != nil {
-					location.ReadOnlyVids = append(location.ReadOnlyVids, vid)
-					readOnly[vid] = true
-					break
-				}
+			if inCollections(fenced, needle.VolumeId(vid)) {
+				location.ReadOnlyVids = append(location.ReadOnlyVids, vid)
+				readOnly[vid] = true
 			}
 		}
 	}
+}
+
+// IsVolumeFenced tells whether vid belongs to a collection a delete fenced.
+func (t *Topology) IsVolumeFenced(vid needle.VolumeId) bool {
+	return inCollections(t.fencedCollections(), vid)
+}
+
+func (t *Topology) fencedCollections() (fenced []*Collection) {
+	if t.fences.Load() == 0 {
+		return nil
+	}
+	for _, item := range t.collectionMap.Items() {
+		if c := item.(*Collection); c.isDeleting() {
+			fenced = append(fenced, c)
+		}
+	}
+	return fenced
+}
+
+func inCollections(collections []*Collection, vid needle.VolumeId) bool {
+	for _, c := range collections {
+		if c.Lookup(vid) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Collection) unlockForGrowth() {
