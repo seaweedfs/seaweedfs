@@ -684,3 +684,22 @@ func TestSaveFilerConfConditionally_RejectsCreateWhenCreatedConcurrently(t *test
 	assert.Error(t, err, "expected a concurrent create to fail the conditional write")
 	assert.Contains(t, readFilerConfText(client), "/buckets/b/", "the concurrent writer's content must survive")
 }
+
+// filer.conf written through a mount, WebDAV or SFTP is held in chunks; the
+// conditional save must drop them with the content it writes, or the filer's
+// HTTP GET and SFTP keep serving the old rules the filer no longer enforces.
+func TestSaveFilerConfConditionally_DropsChunks(t *testing.T) {
+	client := newFakeFilerConfClient()
+	putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Collection: "a", Ttl: "7d"})
+	key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+	client.entries[key].Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}}
+	client.entries[key].Attributes.FileSize = 2 << 20
+
+	snap, err := readFilerConfSnapshot(context.Background(), client)
+	require.NoError(t, err)
+	require.NoError(t, saveFilerConfConditionally(context.Background(), client, snap))
+
+	stored := client.entries[key]
+	assert.Empty(t, stored.GetChunks())
+	assert.Equal(t, uint64(len(stored.Content)), FileSize(stored))
+}

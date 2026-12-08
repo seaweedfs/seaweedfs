@@ -485,10 +485,7 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 		}}
 	}
 
-	entry.Content = content
-	entry.Attributes.Mtime = time.Now().Unix()
-	entry.Attributes.FileSize = uint64(len(content))
-	entry.Attributes.Md5 = contentMd5
+	setInlineContent(entry, content, contentMd5)
 	err := filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
 		Directory: DirectoryEtcSeaweedFS,
 		Entry:     entry,
