@@ -133,7 +133,7 @@ pub async fn index_fragments(
     min_unindexed_rows: u64,
 ) -> Result<Folded> {
     let existing = metadata_index::segments(dataset, column).await?;
-    let mut pending = metadata_index::unindexed(dataset, &existing);
+    let pending = metadata_index::unindexed(dataset, &existing);
     let rows: u64 = pending.iter().map(|(_, r)| r).sum();
     if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
         return Ok(Folded::Deferred);
