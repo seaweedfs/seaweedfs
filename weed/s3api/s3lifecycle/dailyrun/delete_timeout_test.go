@@ -77,7 +77,7 @@ func TestDispatch_SlowAttemptWithinTimeoutSucceeds(t *testing.T) {
 	c := &stallingClient{answerAfter: map[int]time.Duration{1: 30 * time.Millisecond}}
 	out, err := dispatchWithRetry(context.Background(), c, nil, sampleMatch(), time.Second)
 	require.NoError(t, err)
-	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out)
+	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out.GetOutcome())
 	assert.Equal(t, 1, c.calls())
 }
 
@@ -85,7 +85,7 @@ func TestDispatch_RetryAfterTimeoutResendsSameRequest(t *testing.T) {
 	c := &stallingClient{answerAfter: map[int]time.Duration{2: 0}}
 	out, err := dispatchWithRetry(context.Background(), c, nil, versionedMatch(), 20*time.Millisecond)
 	require.NoError(t, err)
-	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out)
+	assert.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, out.GetOutcome())
 	require.Len(t, c.requests, 2)
 	assert.True(t, proto.Equal(c.requests[0], c.requests[1]), "a retry after a lost reply must keep the version and identity witness")
 	assert.Equal(t, "v_1", c.requests[1].VersionId)
