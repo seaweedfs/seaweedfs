@@ -65,17 +65,67 @@ func TestMasterStoresShareAncestorSync(t *testing.T) {
 }
 
 func TestMasterStoresRetryFailedSharedParentBarrier(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "lifecycle")
-	previousSync := syncBindingParent
-	t.Cleanup(func() { syncBindingParent = previousSync })
-	fault := errors.New("lifecycle parent sync blocked")
-	syncBindingParent = func(path string) error {
-		if path == dir {
-			return fault
-		}
-		return nil
+	for _, tc := range []struct {
+		name           string
+		failedAttempts int
+		wantAttempts   int
+	}{
+		{name: "transient", failedAttempts: 1, wantAttempts: 2},
+		{name: "persistent", failedAttempts: 4, wantAttempts: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "lifecycle")
+			previousSync := syncBindingParent
+			t.Cleanup(func() { syncBindingParent = previousSync })
+			fault := errors.New("lifecycle parent sync blocked")
+			attempts := 0
+			syncBindingParent = func(path string) error {
+				if path != dir {
+					return nil
+				}
+				attempts++
+				if attempts <= tc.failedAttempts {
+					return fault
+				}
+				return nil
+			}
+			stores, err := OpenMasterStores(dir)
+			if tc.name == "transient" {
+				if err != nil || stores == nil {
+					t.Fatalf("OpenMasterStores after transient failure: stores=%v, err=%v", stores, err)
+				}
+			} else if !errors.Is(err, fault) || stores != nil {
+				t.Fatalf("OpenMasterStores after persistent failure: stores=%v, err=%v", stores, err)
+			}
+			if attempts != tc.wantAttempts {
+				t.Errorf("shared parent sync count = %d, want %d", attempts, tc.wantAttempts)
+			}
+		})
 	}
-	if _, err := OpenMasterStores(dir); !errors.Is(err, fault) {
-		t.Fatalf("OpenMasterStores error = %v, want %v", err, fault)
+}
+
+func TestMasterStoresRefuseFailedRecoveryBarrier(t *testing.T) {
+	for _, name := range []string{"volumes", "nodes", "placements"} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "lifecycle")
+			recordDir := filepath.Join(dir, name)
+			previousSync := syncBindingParent
+			t.Cleanup(func() { syncBindingParent = previousSync })
+			fault := errors.New("record directory sync blocked")
+			syncBindingParent = func(path string) error {
+				if path == recordDir {
+					return fault
+				}
+				return nil
+			}
+			stores, err := OpenMasterStores(dir)
+			var failure *RecordPersistenceError
+			if stores != nil || !errors.Is(err, fault) || !errors.As(err, &failure) {
+				t.Fatalf("OpenMasterStores: stores=%v, err=%v, want a recovery persistence error", stores, err)
+			}
+			if failure.Store != recordDir || failure.Record != "<recovery>" {
+				t.Fatalf("persistence failure = %v, want recovery failure for %q", failure, recordDir)
+			}
+		})
 	}
 }
