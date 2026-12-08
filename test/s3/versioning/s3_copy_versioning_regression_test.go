@@ -43,7 +43,10 @@ func vacuumVolumes(t *testing.T) {
 	t.Helper()
 	require.NotEmpty(t, defaultConfig.MasterEndpoint, "vacuum needs a master endpoint; set MASTER_ENDPOINT")
 	endpoint := strings.TrimRight(defaultConfig.MasterEndpoint, "/") + "/vol/vacuum?garbageThreshold=0.001"
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	// Before compacting a volume the master waits up to 30 seconds for the
+	// bytes it assigned to land, and a filer holding a batch of file ids on it
+	// keeps that wait at its bound.
+	httpClient := &http.Client{Timeout: 2 * time.Minute}
 	// The master runs one vacuum at a time and answers 409 to a request it
 	// dropped because its automatic vacuum was running. Ask until ours runs.
 	deadline := time.Now().Add(time.Minute)
