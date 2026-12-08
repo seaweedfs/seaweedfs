@@ -338,6 +338,58 @@ def test_filter_control_characters(vectors, index):
         assert matches({"$nin": [value, "other"]}) == others, repr(value)
 
 
+def text_search_fields(vectors, index):
+    config = vectors.get_index(**index)["index"].get("metadataConfiguration", {})
+    return sorted((c["metadataKey"], c.get("language", ""), c["status"])
+                  for c in config.get("textSearchConfigurations", []))
+
+
+def test_text_search_configuration(vectors, vector_clients):
+    bucket = "text-" + uuid.uuid4().hex[:16]
+    vectors.create_vector_bucket(vectorBucketName=bucket)
+    index = {"vectorBucketName": bucket, "indexName": "passages"}
+    create = dict(index, dataType="float32", dimension=2, distanceMetric="cosine")
+    try:
+        for bad in ([{"metadataKey": "title", "language": "zh"}],
+                    [{"metadataKey": "title"}, {"metadataKey": "title", "language": "en"}]):
+            expect_error("ValidationException", vectors.create_index, **create,
+                         metadataConfiguration={"textSearchConfigurations": bad})
+        vectors.create_index(**create, metadataConfiguration={
+            "nonFilterableMetadataKeys": ["body"],
+            "textSearchConfigurations": [{"metadataKey": "title", "language": "en"}, {"metadataKey": "body"}]})
+        assert text_search_fields(vectors, index) == [("body", "", "ACTIVE"), ("title", "en", "ACTIVE")]
+        row = {"key": "a", "data": {"float32": [1, 0]}, "metadata": {"title": "Controller reset", "body": ["x", "y"]}}
+        vectors.put_vectors(**index, vectors=[row])
+        assert vectors.get_vectors(**index, keys=["a"], returnData=True, returnMetadata=True)["vectors"] == [row]
+        expect_error("ValidationException", vectors.query_vectors, **index, topK=1,
+                     queryTexts=[{"metadataKey": "title", "text": "reset"}])
+
+        expect_error("AccessDeniedException", vector_clients["reader"].update_metadata_configuration, **index,
+                     add={"textSearchConfigurations": [{"metadataKey": "code"}]})
+        for bad in ({"add": {"textSearchConfigurations": [{"metadataKey": "title"}]}},
+                    {"delete": {"textSearchConfigurations": [{"metadataKey": "missing"}]}},
+                    {"add": {"textSearchConfigurations": [{"metadataKey": "code", "language": "ko"}]}},
+                    {"add": {"textSearchConfigurations": [{"metadataKey": "code"}]},
+                     "delete": {"textSearchConfigurations": [{"metadataKey": "title"}]}}):
+            expect_error("ValidationException", vectors.update_metadata_configuration, **index, **bad)
+        arn = vectors.get_index(**index)["index"]["indexArn"]
+        assert vectors.update_metadata_configuration(
+            **index, add={"textSearchConfigurations": [{"metadataKey": "code", "language": "de"}]})["indexArn"] == arn
+        assert text_search_fields(vectors, index) == [
+            ("body", "", "ACTIVE"), ("code", "de", "BUILDING"), ("title", "en", "ACTIVE")]
+        expect_error("ConflictException", vectors.update_metadata_configuration, **index,
+                     delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
+        vectors.put_vectors(**index, vectors=[dict(row, key="b")])
+    finally:
+        try:
+            vectors.delete_index(**index)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NotFoundException":
+                raise
+        finally:
+            vectors.delete_vector_bucket(vectorBucketName=bucket)
+
+
 def test_query_pages(vectors, index):
     vectors.put_vectors(**index, vectors=[{"key": f"p{i:03d}", "data": {"float32": [1, i / 200, 0, 0]}}
                                          for i in range(150)])

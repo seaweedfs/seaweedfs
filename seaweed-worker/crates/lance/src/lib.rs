@@ -24,6 +24,7 @@ pub mod page_lease;
 pub mod preview;
 pub mod security;
 pub mod sse;
+pub mod text_index;
 pub mod tls;
 pub mod vector_index;
 

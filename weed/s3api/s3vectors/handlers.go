@@ -36,6 +36,7 @@ var handlers = map[string]func(*Server, http.ResponseWriter, *http.Request){
 	"DeleteVectorBucketPolicy":        (*Server).handleDeleteVectorBucketPolicy,
 	"PutVectorBucketDefaultIndexMode": (*Server).handlePutVectorBucketDefaultIndexMode,
 	"CreateIndex":                     (*Server).handleCreateIndex,
+	"UpdateMetadataConfiguration":     (*Server).handleUpdateMetadataConfiguration,
 	"GetIndex":                        (*Server).handleGetIndex,
 	"ListIndexes":                     (*Server).handleListIndexes,
 	"DeleteIndex":                     (*Server).handleDeleteIndex,
@@ -223,6 +224,8 @@ func vectorErr(w http.ResponseWriter, r *http.Request, arns vectorBucketARNs, er
 		writeError(w, http.StatusNotFound, "NotFoundException", msg)
 	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange:
 		writeError(w, http.StatusBadRequest, "ValidationException", msg)
+	case codes.Aborted:
+		writeError(w, http.StatusConflict, "ConflictException", msg)
 	case codes.PermissionDenied, codes.Unauthenticated:
 		writeError(w, http.StatusForbidden, "AccessDeniedException", "access denied")
 	case codes.Unavailable:
@@ -1130,6 +1133,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	textFields := textSearchFields(req.MetadataConfiguration)
 	if err := s3tables.ValidateTagsWithLimit(req.Tags, maxResourceTags); err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1144,6 +1148,12 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	if len(req.Tags) > 0 {
 		if _, err := s.authorizeVectorTags(r.Context(), r, "s3vectors:TagResource", arns.bucket, arns.index, setTags(req.Tags)); err != nil {
 			catalogErr(w, err)
+			return
+		}
+	}
+	if len(textFields) > 0 {
+		if err := s.checkTextSearchEngines(r.Context(), arns); err != nil {
+			vectorErr(w, r, arns, err)
 			return
 		}
 	}
@@ -1166,6 +1176,10 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		keys, _ := json.Marshal(nonFilterable)
 		metadata["nonFilterableMetadataKeys"] = string(keys)
 	}
+	if len(textFields) > 0 {
+		metadata["textSearch"] = "true"
+		metadata["textSearchConfigurations"] = textSearchRecord(textFields)
+	}
 	var existing map[string]interface{}
 	getErr := s.internalCatalog(r.Context(), "GetTable", &s3tables.GetTableRequest{
 		TableBucketARN: s.s3tablesArn(arns.bucket),
@@ -1186,9 +1200,11 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		slices.Sort(nonFilterable)
 		meta, _ := existing["metadata"].(map[string]interface{})
 		full, _ := meta["fullMetadata"].(map[string]interface{})
+		storedText, _ := full["textSearchConfigurations"].(string)
 		if full["initializing"] != "true" || index.Dimension != req.Dimension ||
 			storedMetric != metric ||
-			!slices.Equal(storedKeys, nonFilterable) {
+			!slices.Equal(storedKeys, nonFilterable) ||
+			storedText != textSearchRecord(textFields) {
 			writeError(w, http.StatusConflict, "ConflictException", fmt.Sprintf("index %s already exists", arns.index))
 			return
 		}
@@ -1245,6 +1261,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		Dimension:                 uint32(req.Dimension),
 		DistanceMetric:            metric,
 		NonFilterableMetadataKeys: nonFilterable,
+		TextSearchFields:          textFields,
 	})
 	if err != nil {
 		if !created {
@@ -1294,6 +1311,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	}, nil); err != nil {
 		catalogErr(w, err)
 		return
+	}
+	if len(textFields) == 0 {
+		s.markRacedTextSearch(r.Context(), arns)
 	}
 	writeJSON(w, http.StatusOK, &CreateIndexResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
@@ -1377,7 +1397,23 @@ func (s *Server) handleGetIndex(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, &GetIndexResponse{Index: indexFromRecord(s, arns.bucket, arns.index, resp)})
+	idx := indexFromRecord(s, arns.bucket, arns.index, resp)
+	if hasTextSearch(resp) {
+		fields, err := s.vectors.TextSearchFields(r.Context(), &vector_pb.TextSearchFieldsRequest{Table: tableID(arns.bucket, arns.index)})
+		switch {
+		case err == nil:
+			addTextSearchConfigurations(idx, fields.Fields)
+		case status.Code(err) == codes.NotFound && indexInitializing(resp):
+			// CreateIndex is still making the table; it has no fields yet.
+		default:
+			if status.Code(err) == codes.Unimplemented {
+				err = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
+			}
+			vectorErr(w, r, arns, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, &GetIndexResponse{Index: idx})
 }
 
 func (s *Server) handleListIndexes(w http.ResponseWriter, r *http.Request) {
@@ -2159,6 +2195,10 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 	var req QueryVectorsRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if len(req.QueryTexts) > 0 {
+		writeError(w, http.StatusBadRequest, "ValidationException", "full-text search is not available yet")
 		return
 	}
 	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)

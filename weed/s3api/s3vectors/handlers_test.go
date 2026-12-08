@@ -91,6 +91,10 @@ func (f *fakeVectors) CreateIndex(ctx context.Context, req *vector_pb.CreateInde
 	return &vector_pb.CreateIndexResponse{}, nil
 }
 
+func (f *fakeVectors) TextSearchFields(ctx context.Context, req *vector_pb.TextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
+	return &vector_pb.TextSearchFieldsResponse{}, nil
+}
+
 func (f *fakeVectors) GetVectors(ctx context.Context, req *vector_pb.GetVectorsRequest, opts ...grpc.CallOption) (*vector_pb.GetVectorsResponse, error) {
 	f.gets = append(f.gets, req)
 	return &vector_pb.GetVectorsResponse{}, nil
