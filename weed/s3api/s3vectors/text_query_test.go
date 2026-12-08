@@ -177,6 +177,9 @@ func TestQueryTextsScoreShapes(t *testing.T) {
 		`{"key":"lexical","scores":{"bm25Scores":[{"metadataKey":"title","score":2}],"fused":0.016}}`,
 		`{"key":"semantic","distance":0,"scores":{"fused":0.0161,"vectorDistance":0}}`,
 	}
+	if len(out.Vectors) != len(want) {
+		t.Fatalf("%d hits, want %d: %s", len(out.Vectors), len(want), w.Body.String())
+	}
 	for i, v := range out.Vectors {
 		var gotV, wantV interface{}
 		got, _ := json.Marshal(v)
