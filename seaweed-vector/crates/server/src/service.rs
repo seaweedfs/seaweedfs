@@ -21,6 +21,7 @@ use weed_lance_worker::dataset;
 use weed_lance_worker::direct_read::{DirectReads, Wrappers};
 use weed_lance_worker::jobs::vector_index::is_vector_table;
 use weed_lance_worker::metadata_index;
+use weed_lance_worker::page_lease;
 use weed_lance_worker::text_index::{self, UpdateError};
 use weed_vector_core::index;
 use weed_vector_core::indexed_filter;
@@ -37,6 +38,17 @@ fn internal(err: impl Into<anyhow::Error>) -> Status {
 
 fn invalid(err: impl Into<anyhow::Error>) -> Status {
     Status::invalid_argument(format!("{:#}", err.into()))
+}
+
+/// Whether a query that would take a page lease of `lease_seconds` ran at
+/// least that long, past the expiry of the token it would issue.
+pub(crate) fn outran(elapsed: Duration, lease_seconds: u32) -> bool {
+    lease_seconds > 0 && elapsed >= Duration::from_secs(lease_seconds.into())
+}
+
+/// Whether `lease`, a page lease or none, expired by `now`.
+pub(crate) fn outlived(lease: &str, now: u64) -> bool {
+    page_lease::parts(lease).is_some_and(|(expiry, _)| page_lease::expired(expiry, now))
 }
 
 /// A paged request whose version cleanup removed once its page lease
@@ -1342,10 +1354,17 @@ impl VectorServer {
         }
         // Lease the resolved version so maintenance cannot reclaim its files
         // while this query runs against it.
-        let _lease = match self.leases.try_pin(&dataset).await {
+        let query_lease = match self.leases.try_pin(&dataset).await {
             Ok(lease) => lease,
             Err(err) => return Err(pin_status(&dataset, err, !req.page_lease.is_empty()).await),
         };
+        // A query that issues a token reads its version under a query lease,
+        // which outlives the token by far.
+        if req.page_lease_seconds > 0 && query_lease.is_none() {
+            return Err(Status::unavailable(
+                "a paged query needs a version lease this storage identity cannot write",
+            ));
+        }
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()
@@ -1483,6 +1502,18 @@ impl VectorServer {
                 metadata: metas.remove(&hit.key).flatten(),
                 data: data_map.remove(&hit.key).unwrap_or_default(),
             });
+        }
+        // The next token names this lease, so a page read that outlived it
+        // fails like an expired token.
+        if outlived(&req.page_lease, page_lease::unix_seconds()) {
+            return Err(Status::failed_precondition(
+                PageLeaseError::Expired.to_string(),
+            ));
+        }
+        if outran(started.elapsed(), req.page_lease_seconds) {
+            return Err(Status::unavailable(
+                "the query outran the token it would issue; retry it",
+            ));
         }
         let page_lease = if req.page_lease_seconds > 0 && more {
             maintenance::take_page_lease(
