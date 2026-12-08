@@ -184,14 +184,20 @@ async fn keys_of(dataset: &Dataset, row_ids: &[u64]) -> Result<Vec<String>, Stat
     Ok((0..keys.len()).map(|i| keys.value(i).to_string()).collect())
 }
 
-/// Every row matching the query texts, with summed and per-field scores,
-/// ranked; rows the filter drops are gone before any ranking.
+/// Each matching row's per-field scores, in request order.
+type Matched = HashMap<u64, Vec<(String, f32)>>;
+
+/// The `limit` best rows matching the query texts, ranked by summed score
+/// and then key, and every matching row's per-field scores. Rows the filter
+/// drops are gone before any ranking, and keys are read only for rows that
+/// can rank within `limit`, ties at its edge included.
 async fn text_hits(
     dataset: &Dataset,
     fields: &[Searchable],
     texts: &[pb::QueryText],
     allowed: Option<&HashSet<u64>>,
-) -> Result<Vec<TextHit>, Status> {
+    limit: usize,
+) -> Result<(Vec<TextHit>, Matched), Status> {
     let mut per_field = Vec::with_capacity(fields.len());
     for (field, text) in fields.iter().zip(texts) {
         let mut matches = text_search::bm25(dataset, &field.column, &field.language, &text.text)
@@ -202,32 +208,41 @@ async fn text_hits(
         }
         per_field.push(matches);
     }
-    let rows = text_search::sum_fields(&per_field);
-    let row_ids: Vec<u64> = rows.keys().copied().collect();
+    let matched: Matched = text_search::sum_fields(&per_field)
+        .into_iter()
+        .map(|(row_id, scores)| {
+            let fields = fields
+                .iter()
+                .zip(scores)
+                .filter_map(|(field, score)| score.map(|s| (field.key.clone(), s)))
+                .collect();
+            (row_id, fields)
+        })
+        .collect();
+    let mut scored: Vec<(u64, f64)> = matched
+        .iter()
+        .map(|(row_id, fields)| (*row_id, fields.iter().map(|(_, s)| f64::from(*s)).sum()))
+        .collect();
+    if limit > 0 && scored.len() > limit {
+        scored.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1));
+        let cutoff = scored[limit - 1].1;
+        scored.retain(|(_, score)| *score >= cutoff);
+    }
+    let row_ids: Vec<u64> = scored.iter().map(|(row_id, _)| *row_id).collect();
     let keys = keys_of(dataset, &row_ids).await?;
-    let mut hits: Vec<TextHit> = row_ids
+    let mut hits: Vec<TextHit> = scored
         .into_iter()
         .zip(keys)
-        .map(|(row_id, key)| {
-            let scores = &rows[&row_id];
-            let mut score = 0f64;
-            let mut matched = Vec::new();
-            for (field, s) in fields.iter().zip(scores) {
-                if let Some(s) = s {
-                    score += f64::from(*s);
-                    matched.push((field.key.clone(), *s));
-                }
-            }
-            TextHit {
-                key,
-                row_id,
-                score,
-                fields: matched,
-            }
+        .map(|((row_id, score), key)| TextHit {
+            key,
+            row_id,
+            score,
+            fields: matched[&row_id].clone(),
         })
         .collect();
     rank_text(&mut hits);
-    Ok(hits)
+    hits.truncate(limit);
+    Ok((hits, matched))
 }
 
 impl VectorServer {
@@ -262,10 +277,12 @@ impl VectorServer {
         let read = async move {
             let fields = searchable(&dataset, &req.texts)?;
             let allowed = filtered_rows(&dataset, &query.filter).await?;
-            let mut text = text_hits(&dataset, &fields, &req.texts, allowed.as_ref()).await?;
+            let hybrid = !query.query_vector.is_empty();
+            let limit = if hybrid { window(top_k) } else { top_k };
+            let (text, _matched) =
+                text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
 
-            let mut ranked = if query.query_vector.is_empty() {
-                text.truncate(top_k);
+            let mut ranked = if !hybrid {
                 text.into_iter()
                     .map(|hit| Ranked {
                         key: hit.key,
@@ -276,8 +293,7 @@ impl VectorServer {
                     })
                     .collect()
             } else {
-                let window = window(top_k);
-                text.truncate(window);
+                let window = limit;
                 let resolved =
                     VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
                 if query.query_vector.len() != resolved.dimension {

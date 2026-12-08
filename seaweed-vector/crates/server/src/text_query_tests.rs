@@ -548,3 +548,25 @@ async fn a_later_page_gets_its_lease_time_left() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
 }
+
+#[tokio::test]
+async fn ties_at_the_cutoff_go_by_key() {
+    let fixture = Fixture::new(&["title"]).await;
+    let keys = ["e", "c", "a", "d", "b"];
+    fixture
+        .put(
+            &keys
+                .iter()
+                .map(|k| (*k, [1.0, 0.0], serde_json::json!({"title": "alpha"})))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+    let got = fixture
+        .query(&[("title", "alpha")], None, 2, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        hits(&got).iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+}
