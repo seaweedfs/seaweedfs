@@ -428,6 +428,15 @@ func filerAssignTimedOut(msg string) bool {
 	return strings.Contains(msg, "DeadlineExceeded") || strings.Contains(msg, context.DeadlineExceeded.Error())
 }
 
+// filerAssignAnswer reads the error a filer answered an assign with: its
+// own timeout is no answer, anything else is the master's refusal.
+func filerAssignAnswer(e string) (refused, err error) {
+	if filerAssignTimedOut(e) {
+		return nil, fmt.Errorf("chunkstore: assign: %s: %w: %w", e, errFilerAssignTimedOut, context.DeadlineExceeded)
+	}
+	return assignErr("chunkstore: assign", errors.New(e)), nil
+}
+
 func TestE9FilerTimeoutAnswerIsNoRefusal(t *testing.T) {
 	for msg, want := range map[string]bool{
 		"assign volume: rpc error: code = DeadlineExceeded desc = context deadline exceeded":                              true,
