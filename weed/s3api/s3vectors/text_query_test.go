@@ -177,6 +177,9 @@ func TestQueryTextsScoreShapes(t *testing.T) {
 		`{"key":"lexical","scores":{"bm25Scores":[{"metadataKey":"title","score":2}],"fused":0.016}}`,
 		`{"key":"semantic","distance":0,"scores":{"fused":0.0161,"vectorDistance":0}}`,
 	}
+	if len(out.Vectors) != len(want) {
+		t.Fatalf("%d hits, want %d: %s", len(out.Vectors), len(want), w.Body.String())
+	}
 	for i, v := range out.Vectors {
 		var gotV, wantV interface{}
 		got, _ := json.Marshal(v)
@@ -243,16 +246,29 @@ func TestQueryDigestCoversQueryTextsOnly(t *testing.T) {
 	}
 }
 
+// spelledVector is the query vector whose little-endian bytes are s.
+func spelledVector(s string) *QueryVector {
+	vector := make([]float32, len(s)/4)
+	for i := range vector {
+		vector[i] = math.Float32frombits(binary.LittleEndian.Uint32([]byte(s[4*i:])))
+	}
+	return &QueryVector{Float32: vector}
+}
+
 func TestQueryDigestTellsTextOnlyFromHybrid(t *testing.T) {
 	created := time.Unix(1, 0)
-	spelled := []byte("text2:ab2:xy")
-	vector := make([]float32, 3)
-	for i := range vector {
-		vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(spelled[4*i:]))
-	}
-	hybrid := &QueryVectorsRequest{QueryVector: &QueryVector{Float32: vector}, QueryTexts: []QueryText{{"title", "reset"}}, TopK: 3}
+	hybrid := &QueryVectorsRequest{QueryVector: spelledVector("text2:ab2:xy"), QueryTexts: []QueryText{{"title", "reset"}}, TopK: 3}
 	textOnly := &QueryVectorsRequest{QueryTexts: []QueryText{{"ab", "xy"}, {"title", "reset"}}, TopK: 3}
 	if queryDigest("alice", "b/i", created, hybrid, false) == queryDigest("alice", "b/i", created, textOnly, false) {
 		t.Fatal("a hybrid query whose vector spells a text entry shares the text-only digest")
+	}
+}
+
+func TestQueryDigestTellsTextOnlyFromVectorOnly(t *testing.T) {
+	created := time.Unix(1, 0)
+	vectorOnly := &QueryVectorsRequest{QueryVector: spelledVector("texts0:text2:ab3:xyz"), TopK: 3}
+	textOnly := &QueryVectorsRequest{QueryTexts: []QueryText{{"ab", "xyz"}}, TopK: 3}
+	if queryDigest("alice", "b/i", created, vectorOnly, false) == queryDigest("alice", "b/i", created, textOnly, false) {
+		t.Fatal("a vector-only query whose vector spells a text query shares its digest")
 	}
 }

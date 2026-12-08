@@ -155,7 +155,11 @@ func (s *AdminServer) GetS3VectorsBucketData(ctx context.Context, bucket string)
 			// is listed from its catalog record, its fields marked unknown,
 			// so the page still shows the engines.
 			if isS3VectorsUnavailable(err) {
-				if index.Index, err = s.s3VectorsServer.CatalogIndex(ctx, bucket, summary.IndexName); err != nil {
+				index.Index, err = s.s3VectorsServer.CatalogIndex(ctx, bucket, summary.IndexName)
+				if isS3VectorsNotFound(err) {
+					continue
+				}
+				if err != nil {
 					return S3VectorsBucketData{}, err
 				}
 				if data.TextSearchUnknown == nil {

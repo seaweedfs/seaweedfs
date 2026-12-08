@@ -61,7 +61,6 @@ pub struct Hit {
     pub row_id: u64,
 }
 
-/// Exact top-K over every fragment, ignoring any index.
 /// Sets `filter` on `scanner` as a vector search does: JSONPath functions
 /// swapped and conjuncts on ready indexed keys answered by their columns.
 pub fn apply_filter(
@@ -74,6 +73,7 @@ pub fn apply_filter(
     Ok(())
 }
 
+/// Exact top-K over every fragment, ignoring any index.
 pub async fn flat(dataset: &Dataset, table: &VectorTable, query: &Query) -> Result<Vec<Hit>> {
     run(scanner(dataset, table, query, false, None).await?.0, table).await
 }

@@ -651,3 +651,81 @@ async fn text_and_vector_rankings_filter_typed_values_alike() {
         assert_eq!(text, vector, "{query_vector:?}");
     }
 }
+
+#[tokio::test]
+async fn a_text_query_refuses_postfilter() {
+    let fixture = Fixture::new(&["title"]).await;
+    let err = fixture
+        .server
+        .query_text_vectors(Request::new(pb::QueryTextVectorsRequest {
+            query: Some(pb::QueryVectorsRequest {
+                table: Some(fixture.table.clone()),
+                query_vector: vec![1.0, 0.0],
+                top_k: 1,
+                postfilter: true,
+                ..Default::default()
+            }),
+            texts: vec![pb::QueryText {
+                metadata_key: "title".into(),
+                text: "reset".into(),
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("postfilter"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn a_hybrid_query_checks_its_vector_before_its_texts() {
+    let fixture = Fixture::new(&["title"]).await;
+    let err = fixture
+        .server
+        .query_text_vectors(Request::new(pb::QueryTextVectorsRequest {
+            query: Some(pb::QueryVectorsRequest {
+                table: Some(fixture.table.clone()),
+                query_vector: vec![1.0],
+                top_k: 1,
+                ..Default::default()
+            }),
+            texts: vec![pb::QueryText {
+                metadata_key: "missing".into(),
+                text: "reset".into(),
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("dimension"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn the_vector_cut_of_a_hybrid_query_goes_by_key_paged_or_not() {
+    let fixture = Fixture::new(&["title"]).await;
+    let rows: Vec<(String, [f32; 2], serde_json::Value)> = (0..101)
+        .rev()
+        .map(|i| {
+            (
+                format!("k{i:03}"),
+                [1.0, 0.0],
+                serde_json::json!({"title": "battery care"}),
+            )
+        })
+        .collect();
+    let rows: Vec<(&str, [f32; 2], serde_json::Value)> = rows
+        .iter()
+        .map(|(k, v, m)| (k.as_str(), *v, m.clone()))
+        .collect();
+    fixture.put(&rows).await;
+    let first = |r: pb::QueryTextVectorsResponse| r.vectors[0].key.clone();
+    let unpaged = fixture
+        .query(&[("title", "zebra")], Some([1.0, 0.0]), 1, "")
+        .await
+        .unwrap();
+    let paged = fixture
+        .query_page(&[("title", "zebra")], Some([1.0, 0.0]), 1, "", 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(first(unpaged), "k000");
+    assert_eq!(first(paged), "k000");
+}

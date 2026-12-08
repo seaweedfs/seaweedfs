@@ -107,6 +107,9 @@ where
             PageLeaseError::Invalid.to_string(),
         ));
     }
+    // The monotonic clock is read first, so converting a lease's time left
+    // onto it cannot extend the deadline.
+    let sampled = tokio::time::Instant::now();
     let Some((budget, expired)) =
         read_deadline(lease_seconds, page_lease, std::time::SystemTime::now())
     else {
@@ -120,7 +123,7 @@ where
     let from = if lease_seconds > 0 {
         tokio::time::Instant::from_std(started)
     } else {
-        tokio::time::Instant::now()
+        sampled
     };
     let deadline = from + budget;
     match tokio::time::timeout_at(deadline, request(Some(deadline))).await {
@@ -917,6 +920,7 @@ pub struct VectorServer {
     lance_cache_bytes: (usize, usize),
     leases: SharedLeases,
     pub(crate) exact_match_limit: Option<usize>,
+    pub(crate) max_tie_fetch: usize,
     filter_stats: crate::filter_stats::FilterStats,
     /// URI schemes a table's location may have.
     schemes: &'static [&'static str],
@@ -941,6 +945,7 @@ impl VectorServer {
             handles: moka::sync::Cache::new(MAX_HANDLES),
             leases: SharedLeases::default(),
             exact_match_limit: None,
+            max_tie_fetch: MAX_TIE_FETCH,
             filter_stats: Default::default(),
             schemes: &["s3"],
         }
@@ -958,6 +963,12 @@ impl VectorServer {
     #[cfg(test)]
     pub(crate) fn with_exact_match_limit(mut self, limit: Option<usize>) -> Self {
         self.exact_match_limit = limit;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_tie_fetch(mut self, rows: usize) -> Self {
+        self.max_tie_fetch = rows;
         self
     }
 
@@ -1662,10 +1673,11 @@ impl VectorServer {
         let cut = req.top_k as usize;
         let mut query = Query {
             vector: req.query_vector,
+            // One row past the cut shows whether a tie runs across it.
             k: if paged {
-                (req.top_k as usize).saturating_add((req.top_k as usize).min(TIE_MARGIN))
+                cut.saturating_add(cut.min(TIE_MARGIN))
             } else {
-                req.top_k as usize
+                cut.saturating_add(1)
             },
             filter: if req.filter.is_empty() {
                 None
@@ -1705,13 +1717,24 @@ impl VectorServer {
                     .total_cmp(&b.distance)
                     .then_with(|| a.key.cmp(&b.key))
             });
-            // A paged query widens its fetch until the run of equal distances
-            // at the cut ends inside it, so the cut falls by key alike on
-            // every page.
-            if !paged || !ties_past_fetch(&hits, cut, query.k) || query.k >= MAX_TIE_FETCH {
+            // A query widens its fetch until the run of equal distances at
+            // the cut ends inside it, so the cut falls by key, alike on every
+            // page and with or without paging.
+            if !ties_past_fetch(&hits, cut, query.k) {
                 break (hits, excluded);
             }
-            query.k = query.k.saturating_mul(2).min(MAX_TIE_FETCH);
+            if query.k >= self.max_tie_fetch && !paged {
+                break (hits, excluded);
+            }
+            // Lance kept an arbitrary part of the tie, so no page order would
+            // hold.
+            if query.k >= self.max_tie_fetch {
+                return Err(Status::invalid_argument(format!(
+                    "more than {} vectors tie at the page cut; query with a smaller topK",
+                    self.max_tie_fetch
+                )));
+            }
+            query.k = query.k.saturating_mul(2).min(self.max_tie_fetch);
         };
         hits.truncate(cut);
         let (total_hits, more) = page(&mut hits, req.page_offset, req.page_size);

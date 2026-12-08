@@ -18,8 +18,8 @@ use weed_vector_core::text_search;
 
 use crate::pb::vector as pb;
 use crate::service::{
-    KEY_COLUMN, MAX_TIE_FETCH, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid,
-    page, paged_probes, take_page_lease, ties_past_fetch, within_deadline,
+    KEY_COLUMN, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page,
+    paged_probes, take_page_lease, ties_past_fetch, within_deadline,
 };
 
 const RRF_K: f64 = 60.0;
@@ -291,32 +291,17 @@ impl VectorServer {
         if query.top_k == 0 {
             return Err(Status::invalid_argument("top_k must be positive"));
         }
+        if query.postfilter {
+            return Err(Status::invalid_argument(
+                "a text or hybrid query filters before ranking; postfilter is not supported",
+            ));
+        }
         let top_k = query.top_k as usize;
         let (dataset, query_lease) = self
             .read_leased(table, &query.page_lease, &query.request_digest)
             .await?;
-        let fields = searchable(&dataset, &req.texts)?;
-        let allowed = filtered_rows(&dataset, &query.filter).await?;
         let hybrid = !query.query_vector.is_empty();
-        let paged =
-            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
-        let nprobes = paged_probes(&dataset, hybrid && paged).await?;
-        let limit = if hybrid { window(top_k) } else { top_k };
-        let (text, matched) =
-            text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
-
-        let mut ranked = if !hybrid {
-            text.into_iter()
-                .map(|hit| Ranked {
-                    key: hit.key,
-                    row_id: hit.row_id,
-                    fused: None,
-                    fields: hit.fields,
-                    distance: None,
-                })
-                .collect()
-        } else {
-            let window = limit;
+        let resolved = if hybrid {
             let resolved =
                 VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
             if query.query_vector.len() != resolved.dimension {
@@ -326,12 +311,29 @@ impl VectorServer {
                     resolved.dimension
                 )));
             }
+            Some(resolved)
+        } else {
+            None
+        };
+        let fields = searchable(&dataset, &req.texts)?;
+        let allowed = filtered_rows(&dataset, &query.filter).await?;
+        let paged =
+            query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
+        let nprobes = paged_probes(&dataset, hybrid && paged).await?;
+        let limit = if hybrid { window(top_k) } else { top_k };
+        let (text, matched) =
+            text_hits(&dataset, &fields, &req.texts, allowed.as_ref(), limit).await?;
+
+        let mut ranked = if let Some(resolved) = resolved {
+            let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
+                // One candidate past the window shows whether a tie runs
+                // through its cut.
                 k: if paged {
                     window.saturating_add(window.min(TIE_MARGIN))
                 } else {
-                    window
+                    window.saturating_add(1)
                 },
                 filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                 postfilter: false,
@@ -341,8 +343,8 @@ impl VectorServer {
                 fragments: None,
                 exact_match_limit: self.exact_match_limit,
             };
-            // A paged hybrid query widens the vector fetch until the ties at
-            // the window's cut end, so the cut falls by key.
+            // The vector fetch widens until the ties at the window's cut end,
+            // so the cut falls by key, paged or not.
             let mut hits = loop {
                 let mut hits = query::ann(&dataset, &resolved, &ann)
                     .await
@@ -352,10 +354,21 @@ impl VectorServer {
                         .total_cmp(&b.distance)
                         .then_with(|| a.key.cmp(&b.key))
                 });
-                if !paged || !ties_past_fetch(&hits, window, ann.k) || ann.k >= MAX_TIE_FETCH {
+                if !ties_past_fetch(&hits, window, ann.k) {
                     break hits;
                 }
-                ann.k = ann.k.saturating_mul(2).min(MAX_TIE_FETCH);
+                if ann.k >= self.max_tie_fetch {
+                    // Lance kept an arbitrary part of the tie, so no page
+                    // order would hold.
+                    if paged {
+                        return Err(Status::invalid_argument(format!(
+                            "more than {} vectors tie at the page cut; query with a smaller topK",
+                            self.max_tie_fetch
+                        )));
+                    }
+                    break hits;
+                }
+                ann.k = ann.k.saturating_mul(2).min(self.max_tie_fetch);
             };
             hits.truncate(window);
             let vector: Vec<VectorHit> = hits
@@ -375,6 +388,16 @@ impl VectorServer {
                 }
             }
             fused
+        } else {
+            text.into_iter()
+                .map(|hit| Ranked {
+                    key: hit.key,
+                    row_id: hit.row_id,
+                    fused: None,
+                    fields: hit.fields,
+                    distance: None,
+                })
+                .collect()
         };
 
         let (total_hits, more) = page(&mut ranked, query.page_offset, query.page_size);
