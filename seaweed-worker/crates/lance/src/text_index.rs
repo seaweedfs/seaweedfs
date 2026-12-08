@@ -9,10 +9,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use arrow_schema::{Field, Schema};
 use lance::Dataset;
 use lance::dataset::transaction::UpdateMapEntry;
+use lance_index::scalar::InvertedIndexParams;
 
 use crate::metadata_index::{self, Kind, State};
 
@@ -64,6 +65,49 @@ impl TextField {
 /// The name of the inverted index on `column`.
 pub fn index_name(column: &str) -> String {
     metadata_index::index_name(column)
+}
+
+/// The analyzer language Lance names a language code by.
+fn lance_language(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "en" => "English",
+        "fr" => "French",
+        "es" => "Spanish",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "de" => "German",
+        "nl" => "Dutch",
+        _ => return None,
+    })
+}
+
+/// The inverted index parameters of a field analyzed in `language`: Lance's
+/// simple tokenizer, lowercased, keeping tokens of up to 255 bytes (Lance's
+/// limit is exclusive), with the language's stemming and stop words, or
+/// neither for the standard analyzer. Queries tokenize with the same.
+pub fn index_params(language: &str) -> Result<InvertedIndexParams> {
+    let params = InvertedIndexParams::default()
+        .base_tokenizer("simple".to_string())
+        .lower_case(true)
+        .ascii_folding(false)
+        .with_position(false)
+        .max_token_length(Some(256));
+    if language.is_empty() {
+        return Ok(params.stem(false).remove_stop_words(false));
+    }
+    let Some(name) = lance_language(language) else {
+        bail!("unknown language {language}");
+    };
+    Ok(params.language(name)?.stem(true).remove_stop_words(true))
+}
+
+/// The language `column`'s field records.
+pub fn language_of(dataset: &Dataset, column: &str) -> String {
+    dataset
+        .schema()
+        .field(column)
+        .and_then(|f| f.metadata.get(LANGUAGE_FIELD_META).cloned())
+        .unwrap_or_default()
 }
 
 /// The field of the column holding `key`, analyzed in `language`.
@@ -253,6 +297,15 @@ mod tests {
             column: Some(format!("{COLUMN_PREFIX}{key}")),
             state: Some(State::Ready),
         }
+    }
+
+    #[test]
+    fn index_params_follow_the_language() {
+        assert!(index_params("").is_ok());
+        for language in LANGUAGES {
+            assert!(index_params(language).is_ok(), "{language}");
+        }
+        assert!(index_params("zh").is_err());
     }
 
     #[test]
