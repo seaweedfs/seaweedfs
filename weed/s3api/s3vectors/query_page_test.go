@@ -124,6 +124,7 @@ func TestQueryVectorsRejectsUnservablePageTokens(t *testing.T) {
 		{"no lease", queryPage{Version: 7, Offset: 100}.token(), &pagedFake{version: 7}, http.StatusBadRequest, "ValidationException"},
 		{"expired", token, &pagedFake{err: status.Error(codes.FailedPrecondition, "the page lease has expired")}, http.StatusBadRequest, "ValidationException"},
 		{"other request", token, &pagedFake{err: status.Error(codes.InvalidArgument, "the page lease does not match this request")}, http.StatusBadRequest, "ValidationException"},
+		{"other engine error", token, &pagedFake{err: status.Error(codes.InvalidArgument, "index coverage is unknown for vector")}, http.StatusBadRequest, "coverage is unknown"},
 		{"version gone", token, &pagedFake{err: status.Error(codes.NotFound, "version not found")}, http.StatusBadRequest, "ValidationException"},
 		{"older engine", token, &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
 	} {

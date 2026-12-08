@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
@@ -124,4 +125,17 @@ func (p *queryPage) next(n int, total uint32) string {
 		return ""
 	}
 	return queryPage{Lease: p.Lease, Version: p.Version, Offset: p.Offset + n}.token()
+}
+
+// pageLeaseRefused tells the engine's refusals of a later page's lease or
+// version from its other errors: an expired lease or a removed version, or a
+// lease that does not match the request.
+func pageLeaseRefused(err error) bool {
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.NotFound:
+		return true
+	case codes.InvalidArgument:
+		return strings.Contains(status.Convert(err).Message(), "page lease")
+	}
+	return false
 }
