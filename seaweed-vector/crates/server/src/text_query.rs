@@ -200,7 +200,16 @@ async fn keys_of(dataset: &Dataset, row_ids: &[u64]) -> Result<Vec<String>, Stat
 }
 
 /// Each matching row's per-field scores, in request order.
-type Matched = HashMap<u64, Vec<(String, f32)>>;
+type Matched = HashMap<u64, Vec<Option<f32>>>;
+
+/// A row's per-field scores under their metadata keys.
+fn named(fields: &[Searchable], scores: &[Option<f32>]) -> Vec<(String, f32)> {
+    fields
+        .iter()
+        .zip(scores)
+        .filter_map(|(field, score)| score.map(|s| (field.key.clone(), s)))
+        .collect()
+}
 
 /// The `limit` best rows matching the query texts, ranked by summed score
 /// and then key, and every matching row's per-field scores. Rows the filter
@@ -223,17 +232,7 @@ async fn text_hits(
         }
         per_field.push(matches);
     }
-    let matched: Matched = text_search::sum_fields(&per_field)
-        .into_iter()
-        .map(|(row_id, scores)| {
-            let fields = fields
-                .iter()
-                .zip(scores)
-                .filter_map(|(field, score)| score.map(|s| (field.key.clone(), s)))
-                .collect();
-            (row_id, fields)
-        })
-        .collect();
+    let matched: Matched = text_search::sum_fields(&per_field);
     let mut scored: Vec<(u64, f64)> = matched
         .iter()
         .map(|(row_id, fields)| (*row_id, fields.iter().map(|(_, s)| f64::from(*s)).sum()))
@@ -252,7 +251,7 @@ async fn text_hits(
             key,
             row_id,
             score,
-            fields: matched[&row_id].clone(),
+            fields: named(fields, &matched[&row_id]),
         })
         .collect();
     rank_text(&mut hits);
@@ -400,8 +399,8 @@ impl VectorServer {
             // A vector hit whose text match ranked past the window still
             // matched; report its field scores.
             for hit in fused.iter_mut().filter(|hit| hit.fields.is_empty()) {
-                if let Some(fields) = matched.get(&hit.row_id) {
-                    hit.fields = fields.clone();
+                if let Some(scores) = matched.get(&hit.row_id) {
+                    hit.fields = named(&fields, scores);
                 }
             }
             fused
