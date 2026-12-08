@@ -424,3 +424,108 @@ func TestTruncatedRemoteFileTakesWrites(t *testing.T) {
 		}
 	}
 }
+
+// A stat of a file with an upload buffering on it, by handle or by path,
+// reports what the handle holds, not the stored entry.
+func TestStatReportsBufferingUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	check := func(step string, size int64, mode os.FileMode) {
+		t.Helper()
+		byHandle, err := f.Stat()
+		if err != nil {
+			t.Fatalf("%s: fstat: %v", step, err)
+		}
+		byPath, err := rw.client.Stat("/b/rw.txt")
+		if err != nil {
+			t.Fatalf("%s: stat: %v", step, err)
+		}
+		for _, fi := range []os.FileInfo{byHandle, byPath} {
+			if fi.Size() != size || fi.Mode().Perm() != mode {
+				t.Fatalf("%s: size %d mode %v, want %d %v", step, fi.Size(), fi.Mode().Perm(), size, mode)
+			}
+		}
+	}
+	check("open", 6, 0o644)
+	if _, err := f.WriteAt([]byte("XYZ"), 8); err != nil {
+		t.Fatalf("write past the end: %v", err)
+	}
+	check("write past the end", 11, 0o644)
+	if err := f.Truncate(4); err != nil {
+		t.Fatalf("ftruncate: %v", err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		t.Fatalf("fchmod: %v", err)
+	}
+	check("ftruncate and fchmod", 4, 0o600)
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 1 || got[0] != "abcd" {
+		t.Fatalf("uploaded on close = %q, want one upload of %q", got, "abcd")
+	}
+}
+
+// A handle that changed nothing is not uploaded on close, so it must not hide
+// what another handle stored on the path meanwhile.
+func TestStatIgnoresUnchangedUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	idle, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open idle handle: %v", err)
+	}
+	other, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open writing handle: %v", err)
+	}
+	if _, err := other.WriteAt([]byte("ghijk"), 6); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatalf("close writing handle: %v", err)
+	}
+	for _, stat := range []func() (os.FileInfo, error){idle.Stat, func() (os.FileInfo, error) { return rw.client.Stat("/b/rw.txt") }} {
+		fi, err := stat()
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if fi.Size() != 11 {
+			t.Fatalf("size %d, want the stored 11", fi.Size())
+		}
+	}
+	if err := idle.Close(); err != nil {
+		t.Fatalf("close idle handle: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 1 || got[0] != "abcdefghijk" {
+		t.Fatalf("uploaded = %q, want one upload of %q", got, "abcdefghijk")
+	}
+}
+
+// An entry stored without a mode is uploaded with the default one, so a stat
+// of its buffering upload reports that.
+func TestStatReportsUploadDefaultMode(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/empty.txt"].Attributes.FileMode = 0
+	rw.fake.mu.Unlock()
+	f, err := rw.client.OpenFile("/b/empty.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := f.Write([]byte("hi")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("fstat: %v", err)
+	}
+	if fi.Size() != 2 || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("size %d mode %v, want 2 %v", fi.Size(), fi.Mode().Perm(), os.FileMode(0o644))
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}

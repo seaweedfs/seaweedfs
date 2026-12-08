@@ -166,6 +166,29 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 	return true, nil
 }
 
+// stat applies the buffering upload to entry: the size written so far and
+// the attributes set on the handle, as Close would store them. An upload
+// Close would skip leaves entry as stored.
+func (w *SeaweedSftpFileWriter) stat(entry *filer_pb.Entry) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.skipUploadIfUnchanged && !w.changed {
+		return nil
+	}
+	info, err := w.tmpFile.Stat()
+	if err != nil {
+		return err
+	}
+	if mode := os.FileMode(entry.Attributes.FileMode); mode.Perm() == 0 {
+		entry.Attributes.FileMode = uint32(mode | w.permissions)
+	}
+	for _, st := range w.setStats {
+		applyFileStat(entry, st.flags, st.attrs)
+	}
+	entry.Attributes.FileSize = uint64(info.Size())
+	return nil
+}
+
 func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
