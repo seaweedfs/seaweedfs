@@ -977,11 +977,11 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 		}
 	}
 	pendingBytes := min(uint64(count)*sizePerFile, uint64(math.MaxInt64))
-	if count > 1 {
-		volumeLayout.reserveAssign(vid, pendingBytes)
-	}
 	if volumeLayout.RecordAssign(vid, int64(pendingBytes)) {
 		volumeLayout.AdjustActiveVolumeCountForFull(vid)
+	}
+	if count > 1 {
+		volumeLayout.reserveAssign(vid, pendingBytes)
 	}
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
 	return fileId, count, volumeLocationList, shouldGrow, nil

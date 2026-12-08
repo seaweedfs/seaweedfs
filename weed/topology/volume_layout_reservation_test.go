@@ -147,3 +147,14 @@ func TestLaterDrawKeepsItsOwnBase(t *testing.T) {
 		t.Fatalf("effective size %d decayed a live batch drawn at 3000, want at least 3100", got)
 	}
 }
+
+func TestHeartbeatBetweenChargeAndReservationCountsTheDrawOnce(t *testing.T) {
+	_, vl := setupPickTest(t, reservationLayout, 100000)
+	vl.RecordAssign(1, 10000)
+	advanceSizeTrackingClock(vl, 1, 3*time.Second)
+	vl.UpdateVolumeSize(1, 2000, 0, true)
+	vl.reserveAssign(1, 10000)
+	if got := effectiveSizeOf(vl); got != 12000 {
+		t.Fatalf("effective size %d, want the draw counted once on top of 2000", got)
+	}
+}

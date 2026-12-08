@@ -587,8 +587,10 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 	return false
 }
 
-// reserveAssign keeps the bytes of a draw of several file ids pending while
-// its holder may still place writes from it.
+// reserveAssign keeps the bytes of a draw of several file ids, already charged
+// by RecordAssign, pending while its holder may still place writes from it.
+// Raising the estimate to the floor rather than adding to it keeps a heartbeat
+// landing in between from counting the draw twice.
 func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) {
 	vl.accessLock.Lock()
 	defer vl.accessLock.Unlock()
@@ -597,13 +599,13 @@ func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) {
 		return
 	}
 	now := time.Now()
-	st.reservedFloor(now)
 	until := now.Add(batchReservationTTL)
 	if n := len(st.reservations); n > 0 && until.Sub(st.reservations[n-1].until) < time.Second {
 		st.reservations[n-1].size += size
-		return
+	} else {
+		st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, until: until})
 	}
-	st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, until: until})
+	st.effectiveSize = max(st.effectiveSize, st.reservedFloor(now))
 }
 
 // AdjustActiveVolumeCountForFull decrements the active volume count on each
