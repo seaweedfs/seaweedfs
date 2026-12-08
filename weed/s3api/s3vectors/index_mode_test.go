@@ -3,6 +3,7 @@ package s3vectors
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,12 @@ func TestIndexAndBucketReportEnhancedMode(t *testing.T) {
 	}
 	if bucket.VectorBucket.DefaultIndexMode != "ENHANCED" {
 		t.Fatalf("defaultIndexMode = %q, want ENHANCED", bucket.VectorBucket.DefaultIndexMode)
+	}
+
+	code, body = c.op("", "ListVectorBuckets", &ListVectorBucketsRequest{})
+	mustStatus(t, "list buckets", code, body, http.StatusOK)
+	if strings.Contains(body, "defaultIndexMode") {
+		t.Fatalf("ListVectorBuckets summaries carry defaultIndexMode, which AWS's do not: %s", body)
 	}
 }
 
