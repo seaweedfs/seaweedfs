@@ -44,12 +44,18 @@ type lockTestFiler struct {
 	// beforeUpdate runs under mu as an update arrives, before its
 	// condition is checked: another client's write landing in between.
 	beforeUpdate func()
+	// afterLookup runs under mu once a lookup of key has been answered.
+	afterLookup func(key string)
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.entries[req.Directory+"/"+req.Name]; ok {
+	key := req.Directory + "/" + req.Name
+	if f.afterLookup != nil {
+		defer f.afterLookup(key)
+	}
+	if entry, ok := f.entries[key]; ok {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return nil, status.Error(codes.NotFound, "no entry is found")
