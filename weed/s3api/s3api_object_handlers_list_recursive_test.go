@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -30,14 +31,11 @@ func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, strea
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
 
-// LookupDirectoryEntry answers an empty name with the directory itself, as
-// the filer does.
+// LookupDirectoryEntry resolves the joined path, as the filer does: an empty
+// name is the directory itself, and "." and ".." segments are cleaned.
 func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if req.Name == "" {
-		dir, name := toDirAndName(req.Directory)
-		req = &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name}
-	}
-	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, req)
+	dir, name := toDirAndName(string(util.JoinPath(req.Directory, req.Name)))
+	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 }
 
 func (f *recursiveFakeFiler) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRequest, stream filer_pb.SeaweedFiler_ListEntriesRecursiveServer) error {
@@ -239,4 +237,32 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		require.Equal(t, want, got)
 		require.Greater(t, filer.directoryCalls.Load(), dirCalls, "the walk listed the page")
 	})
+}
+
+func TestRecursiveListingStaysInTheBucket(t *testing.T) {
+	tree := recursiveListingTree()
+	for dir, entries := range filerTreeOf("/buckets/other", nil, []string{"dir"}) {
+		tree[dir] = entries
+	}
+	for _, e := range tree["/buckets/other"] {
+		e.Attributes.Mime = s3_constants.FolderMimeType
+		e.Content = []byte("body")
+	}
+	filer := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+
+	for _, tc := range []struct{ prefix, marker string }{
+		{"", "../other/dir"},
+		{"", "/../other/dir"},
+		{"", "a/../../other/dir"},
+	} {
+		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, marker: tc.marker, requestMarker: tc.marker, maxKeys: 1000})
+		require.NoError(t, err)
+		for _, c := range response.Contents {
+			require.NotContains(t, c.Key, "other", "prefix %q marker %q", tc.prefix, tc.marker)
+		}
+	}
 }

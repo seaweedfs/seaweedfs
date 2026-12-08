@@ -38,7 +38,9 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	}
 	prefix := strings.TrimLeft(req.prefix, "/")
 	marker := strings.TrimLeft(req.marker, "/")
-	if strings.Contains(prefix, "//") || req.requestMarker != req.marker {
+	// the lookups below join prefix and marker into filer paths
+	if strings.Contains(prefix, "//") || req.requestMarker != req.marker ||
+		!s3_constants.IsValidObjectKey(prefix) || !s3_constants.IsValidObjectKey(marker) {
 		return response, false, nil
 	}
 	if markerSortsBeforePrefix(prefix, marker) {
