@@ -735,6 +735,48 @@ func TestAssignPoolFollowsASigningKeyReload(t *testing.T) {
 	}
 }
 
+// A reload that removes the signing key while an id is handed out, after the
+// pool compared the batch's key with the filer's, leaves the id a token the
+// volume servers still take: it is signed with the key just compared.
+func TestAssignPoolSignsWithTheCheckedKeyWhenAReloadOverlaps(t *testing.T) {
+	p := newTestAssignPool(1)
+	key := security.SigningKey("volume-key")
+	p.master.signingKey = key
+	guard := security.NewGuard(nil, string(key), 10, "", 0, "", "")
+	p.setGuard(guard)
+	p.mustAssign(t)
+
+	// usableLocked compares the keys before it asks where the volume is: the
+	// reload runs there, on a goroutine of its own as a SIGHUP reload does, and
+	// is over before the id is handed out
+	reloaded := false
+	locations := p.locations
+	p.locations = func(vid uint32) ([]wdclient.Location, bool) {
+		if !reloaded {
+			reloaded = true
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				guard.UpdateSigningKeys("", 10, "", 0, "", "")
+			}()
+			<-done
+		}
+		return locations(vid)
+	}
+	calls := p.master.callCount()
+	result := p.mustAssign(t)
+	if !reloaded || p.master.callCount() != calls {
+		t.Fatalf("%s did not come from the batch while the reload ran", result.Fid)
+	}
+	token, err := security.DecodeJwt(key, result.Auth, &security.SeaweedFileIdClaims{})
+	if err != nil {
+		t.Fatalf("%s: token %q: %v", result.Fid, result.Auth, err)
+	}
+	if claims := token.Claims.(*security.SeaweedFileIdClaims); claims.Fid != result.Fid {
+		t.Fatalf("%s carries a token for %s", result.Fid, claims.Fid)
+	}
+}
+
 // A volume the master lists only on another server moved, even when its
 // removal from the old one was missed while the master link was down.
 func TestAssignPoolForgetsAVolumeListedElsewhere(t *testing.T) {
