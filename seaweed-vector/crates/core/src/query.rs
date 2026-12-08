@@ -186,6 +186,19 @@ pub async fn ann_with_scope(
     query: &Query,
     restriction: Option<&[u64]>,
 ) -> Result<Vec<Hit>> {
+    ann_needing(dataset, table, query, restriction, query.k).await
+}
+
+/// [`ann_with_scope`] that fetches `query.k` rows but counts the result short,
+/// and falls back to exact scoring, only below `needed`: a caller fetching past
+/// its cut to see a tie there does not pay an exact scan for the extra rows.
+pub async fn ann_needing(
+    dataset: &Dataset,
+    table: &VectorTable,
+    query: &Query,
+    restriction: Option<&[u64]>,
+    needed: usize,
+) -> Result<Vec<Hit>> {
     if few_indexed_matches(dataset, table, query, restriction).await? {
         return exact_in_scope(dataset, table, query, restriction).await;
     }
@@ -193,7 +206,7 @@ pub async fn ann_with_scope(
     let hits = run(scanner, table).await?;
     let short_prefilter = (query.filter.is_some() || restriction.is_some())
         && !query.postfilter
-        && hits.len() < query.k;
+        && hits.len() < needed;
     if indexed && (short_prefilter || hits.iter().any(|h| !h.distance.is_finite())) {
         return exact_in_scope(dataset, table, query, restriction).await;
     }
