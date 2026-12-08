@@ -338,6 +338,23 @@ def test_filter_control_characters(vectors, index):
         assert matches({"$nin": [value, "other"]}) == others, repr(value)
 
 
+def test_query_pages(vectors, index):
+    vectors.put_vectors(**index, vectors=[{"key": f"p{i:03d}", "data": {"float32": [1, i / 200, 0, 0]}}
+                                         for i in range(150)])
+    args = dict(index, queryVector={"float32": [1, 0, 0, 0]}, topK=150)
+    first = vectors.query_vectors(**args)
+    assert len(first["vectors"]) == 100 and first["nextToken"]
+    vectors.put_vectors(**index, vectors=[{"key": "late", "data": {"float32": [1, 0, 0, 0]}}])
+    second = vectors.query_vectors(**args, nextToken=first["nextToken"])
+    assert "nextToken" not in second
+    assert [v["key"] for v in first["vectors"] + second["vectors"]] == [f"p{i:03d}" for i in range(150)]
+    expect_error("ValidationException", vectors.query_vectors, **dict(args, topK=149), nextToken=first["nextToken"])
+    expect_error("ValidationException", vectors.query_vectors, **args, nextToken="invalid")
+    assert [v["key"] for v in vectors.query_vectors(**dict(args, topK=2), queryMode="ENHANCED")["vectors"]] == \
+        ["late", "p000"]
+    expect_error("ValidationException", vectors.query_vectors, **args, queryMode="CLASSIC")
+
+
 def test_euclidean_distance(vectors, index):
     vectors.put_vectors(**index, vectors=[{"key": "p", "data": {"float32": [3, 4, 0, 0]}}])
     result = vectors.query_vectors(**index, queryVector={"float32": [0, 0, 0, 0]}, topK=1, returnDistance=True)
@@ -648,6 +665,9 @@ def test_tag_conditions(vectors, vector_clients, index):
         assert reader.get_index(**index)["index"]["indexArn"] == index_arn
         expect_error("AccessDeniedException", reader.get_index, **other)
         assert reader.query_vectors(**other, queryVector={"float32": [1, 0, 0, 0]}, topK=1)["vectors"] == []
+        for needs_get_vectors in ({"filter": {"color": "red"}}, {"returnMetadata": True}):
+            expect_error("AccessDeniedException", reader.query_vectors, **other,
+                         queryVector={"float32": [1, 0, 0, 0]}, topK=1, **needs_get_vectors)
         writer.tag_resource(resourceArn=index_arn, tags={"team": "search"})
         expect_error("AccessDeniedException", writer.tag_resource, resourceArn=index_arn, tags={"team": "other"})
         expect_error("AccessDeniedException", writer.tag_resource, resourceArn=index_arn,

@@ -2188,13 +2188,15 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if err := checkQueryMode(req.QueryMode); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
 	}
-	// A later page is checked the way a phase 3 gateway checks every page,
-	// so a permission revoked between pages holds on gateways of both.
-	if page != nil && (len(req.Filter) > 0 || req.ReturnMetadata) {
+	if len(req.Filter) > 0 || req.ReturnMetadata {
 		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
 			catalogErr(w, err)
 			return
@@ -2230,11 +2232,16 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		ReturnMetadata: req.ReturnMetadata,
 		ReturnDistance: req.ReturnDistance,
 	}
+	digest := queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
 	if page != nil {
 		query.Table.Version = page.Version
 		query.PageLease = page.Lease
-		query.RequestDigest = queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
+		query.RequestDigest = digest
 		query.PageOffset = uint32(page.Offset)
+		query.PageSize = queryPageSize
+	} else if req.TopK > queryPageSize {
+		query.PageLeaseSeconds = uint32(queryPageLease / time.Second)
+		query.RequestDigest = digest
 		query.PageSize = queryPageSize
 	}
 	resp, err := s.queryVectors(w, r, query, indexedOnly)
@@ -2248,6 +2255,13 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}
 		}
+	} else if err == nil && query.PageLeaseSeconds > 0 && resp.Version > 0 {
+		// An engine older than paging reports no version and answers in
+		// full; its hits go out as they are, without a token.
+		if resp.PageLease == "" && len(resp.Vectors) < int(resp.TotalHits) {
+			err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
+		}
+		page = &queryPage{Lease: resp.PageLease, Version: resp.Version}
 	}
 	if err != nil {
 		vectorErr(w, r, arns, err)

@@ -32,9 +32,12 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 	}
 	resp := &vector_pb.QueryVectorsResponse{Version: f.version, TotalHits: uint32(f.hits)}
 	start, end := 0, f.hits
-	if req.PageSize > 0 {
+	if req.PageSize > 0 && f.version > 0 {
 		start = min(int(req.PageOffset), f.hits)
 		end = min(start+int(req.PageSize), f.hits)
+	}
+	if req.PageLeaseSeconds > 0 && f.version > 0 && end < f.hits {
+		resp.PageLease = "weed-vector-page-9-" + req.RequestDigest + "-x"
 	}
 	for i := start; i < end; i++ {
 		resp.Vectors = append(resp.Vectors, &vector_pb.QueryResult{Key: fmt.Sprintf("k%03d", i), Distance: float32(i)})
@@ -43,9 +46,13 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 }
 
 func pagedServer(t *testing.T, engine *pagedFake) *Server {
+	return pagedServerWith(t, engine, allowAllAuth{})
+}
+
+func pagedServerWith(t *testing.T, engine *pagedFake, auth S3Authenticator) *Server {
 	t.Helper()
 	fs := s3tablestest.Start(t)
-	s := NewServer(s3tables.NewManagerClient(fs.Client), allowAllAuth{}, engine)
+	s := NewServer(s3tables.NewManagerClient(fs.Client), auth, engine)
 	if w := postJSON(t, s.handleCreateVectorBucket, &CreateVectorBucketRequest{VectorBucketName: "vec-bucket"}); w.Code != http.StatusOK {
 		t.Fatalf("create bucket: %d %s", w.Code, w.Body.String())
 	}
@@ -83,12 +90,15 @@ func TestQueryVectorsServesPageTokens(t *testing.T) {
 
 	w := postJSON(t, s.handleQueryVectors, pagedQuery(""))
 	keys, next := queryPageKeys(t, w.Body)
-	if w.Code != http.StatusOK || len(keys) != 250 || next != "" {
-		t.Fatalf("first query: %d, %d hits, nextToken %q", w.Code, len(keys), next)
+	if w.Code != http.StatusOK || len(keys) != 100 || keys[0] != "k000" || next == "" {
+		t.Fatalf("first page: %d %v nextToken %q", w.Code, keys, next)
+	}
+	first := engine.seen[0]
+	if first.PageLeaseSeconds != uint32(queryPageLease/time.Second) || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(first.RequestDigest) {
+		t.Fatalf("first page engine request: lease seconds %d digest %q", first.PageLeaseSeconds, first.RequestDigest)
 	}
 
-	token := queryPage{Lease: "weed-vector-page-1-ab-c", Version: 7, Offset: 100}.token()
-	w = postJSON(t, s.handleQueryVectors, pagedQuery(token))
+	w = postJSON(t, s.handleQueryVectors, pagedQuery(next))
 	keys, next = queryPageKeys(t, w.Body)
 	if w.Code != http.StatusOK || len(keys) != 100 || keys[0] != "k100" || keys[99] != "k199" || next == "" {
 		t.Fatalf("second page: %d %v nextToken %q", w.Code, keys, next)
@@ -97,7 +107,7 @@ func TestQueryVectorsServesPageTokens(t *testing.T) {
 	if sent.PageOffset != 100 || sent.PageSize != queryPageSize {
 		t.Fatalf("engine page: offset %d size %d", sent.PageOffset, sent.PageSize)
 	}
-	if sent.Table.Version != 7 || sent.PageLease != "weed-vector-page-1-ab-c" || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(sent.RequestDigest) {
+	if sent.Table.Version != 7 || sent.PageLease != "weed-vector-page-9-"+first.RequestDigest+"-x" || sent.RequestDigest != first.RequestDigest || sent.PageLeaseSeconds != 0 {
 		t.Fatalf("engine request: version %d lease %q digest %q", sent.Table.Version, sent.PageLease, sent.RequestDigest)
 	}
 
@@ -174,6 +184,39 @@ func TestQueryDigestCoversThePagedRequest(t *testing.T) {
 	}
 }
 
+func TestQueryVectorsFitsOnePageWithoutToken(t *testing.T) {
+	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 100, version: 7}
+	s := pagedServer(t, engine)
+	q := pagedQuery("")
+	q.TopK = 100
+	w := postJSON(t, s.handleQueryVectors, q)
+	keys, next := queryPageKeys(t, w.Body)
+	if w.Code != http.StatusOK || len(keys) != 100 || next != "" || engine.seen[0].PageLeaseSeconds != 0 {
+		t.Fatalf("%d, %d hits, nextToken %q, lease seconds %d", w.Code, len(keys), next, engine.seen[0].PageLeaseSeconds)
+	}
+}
+
+func TestQueryVectorsFewHitsNeedNoToken(t *testing.T) {
+	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 60, version: 7}
+	s := pagedServer(t, engine)
+	w := postJSON(t, s.handleQueryVectors, pagedQuery(""))
+	keys, next := queryPageKeys(t, w.Body)
+	if w.Code != http.StatusOK || len(keys) != 60 || next != "" {
+		t.Fatalf("%d, %d hits, nextToken %q", w.Code, len(keys), next)
+	}
+}
+
+func TestQueryVectorsQueryMode(t *testing.T) {
+	for mode, code := range map[string]int{"": http.StatusOK, "ENHANCED": http.StatusOK, "CLASSIC": http.StatusBadRequest, "classic": http.StatusBadRequest} {
+		s := pagedServer(t, &pagedFake{fakeVectors: newFakeVectors(0), hits: 1, version: 7})
+		q := pagedQuery("")
+		q.QueryMode = mode
+		if w := postJSON(t, s.handleQueryVectors, q); w.Code != code {
+			t.Errorf("queryMode %q: %d %s, want %d", mode, w.Code, w.Body.String(), code)
+		}
+	}
+}
+
 // denyAction denies one IAM action and allows the rest.
 type denyAction struct {
 	allowAllAuth
@@ -182,6 +225,26 @@ type denyAction struct {
 
 func (a denyAction) EvaluateIAMPolicy(r *http.Request, action, resource string, _ *s3tables.PolicyContext) (bool, bool) {
 	return action != a.action, action == a.action
+}
+
+func TestQueryVectorsNeedsGetVectorsToFilterOrReadMetadata(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*QueryVectorsRequest)
+		code int
+	}{
+		"keys and distances": {func(*QueryVectorsRequest) {}, http.StatusOK},
+		"filter":             {func(q *QueryVectorsRequest) { q.Filter = map[string]interface{}{"a": "x"} }, http.StatusForbidden},
+		"metadata":           {func(q *QueryVectorsRequest) { q.ReturnMetadata = true }, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := pagedServerWith(t, &pagedFake{fakeVectors: newFakeVectors(0), hits: 1, version: 7}, denyAction{action: "s3vectors:GetVectors"})
+			q := pagedQuery("")
+			tc.edit(q)
+			if w := postJSON(t, s.handleQueryVectors, q); w.Code != tc.code {
+				t.Fatalf("%d %s, want %d", w.Code, w.Body.String(), tc.code)
+			}
+		})
+	}
 }
 
 func TestQueryVectorsLaterPageNeedsGetVectorsToFilterOrReadMetadata(t *testing.T) {
@@ -213,5 +276,15 @@ func TestQueryVectorsLaterPageNeedsGetVectorsToFilterOrReadMetadata(t *testing.T
 				t.Fatalf("%d %s, %d engine calls; want %d, %d calls", w.Code, w.Body.String(), len(engine.seen), tc.code, tc.calls)
 			}
 		})
+	}
+}
+
+func TestQueryVectorsOlderEngineAnswersInFull(t *testing.T) {
+	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 250}
+	s := pagedServer(t, engine)
+	w := postJSON(t, s.handleQueryVectors, pagedQuery(""))
+	keys, next := queryPageKeys(t, w.Body)
+	if w.Code != http.StatusOK || len(keys) != 250 || next != "" {
+		t.Fatalf("%d, %d hits, nextToken %q", w.Code, len(keys), next)
 	}
 }
