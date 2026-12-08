@@ -1330,3 +1330,36 @@ func TestGetContentTypeMatchesPropfind(t *testing.T) {
 		}
 	}
 }
+
+type afterOpenFS struct {
+	webdav.FileSystem
+	afterOpen func()
+}
+
+func (f afterOpenFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	f.afterOpen()
+	return file, err
+}
+
+// A file replaced after OpenFile looked it up is served with the type of the
+// bytes GET sends, not the one OpenFile saw.
+func TestGetContentTypeFromServedEntry(t *testing.T) {
+	entry := func(content, mimeType string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "blob", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	fs, fake := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/buckets/b/blob": entry(`{"old":1}`, "application/json")})
+	replacing := afterOpenFS{FileSystem: fs, afterOpen: func() {
+		fake.mu.Lock()
+		fake.entries["/buckets/b/blob"] = entry("<p>new</p>", "text/html")
+		fake.mu.Unlock()
+	}}
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: replacing, LockSystem: webdav.NewMemLS()}}
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/buckets/b/blob", nil))
+	assert.Equal(t, "<p>new</p>", w.Body.String())
+	assert.Equal(t, "text/html", w.Header().Get("Content-Type"))
+}

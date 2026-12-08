@@ -336,8 +336,14 @@ type contentTypeFS struct {
 
 func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
-	if wf, ok := file.(*WebDavFile); ok && wf.info != nil && !wf.info.IsDir() {
-		f.header.Set("Content-Type", wf.info.contentType())
+	wf, ok := file.(*WebDavFile)
+	if !ok || wf.info == nil || wf.info.IsDir() {
+		return file, err
+	}
+	// the entry Read serves, so the type belongs to the bytes sent
+	if entry, _, _, lookupErr := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name)); lookupErr == nil && entry != nil {
+		wf.entry = entry
+		f.header.Set("Content-Type", (&FileInfo{name: entry.Name, mimeType: entry.GetAttributes().GetMime()}).contentType())
 	}
 	return file, err
 }
