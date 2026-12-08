@@ -872,8 +872,13 @@ impl VectorServer {
             version => dataset.checkout_version(version).await,
         };
         moved.map(Some).map_err(|err| {
-            self.handles.invalidate(&key);
-            open_status(err.into())
+            let status = open_status(err.into());
+            // A version gone from the table, such as an expired page token's,
+            // leaves the handle good for every other read.
+            if table.version == 0 || status.code() != tonic::Code::NotFound {
+                self.handles.invalidate(&key);
+            }
+            status
         })
     }
 
@@ -1296,6 +1301,16 @@ impl VectorServer {
                 .total_cmp(&b.distance)
                 .then_with(|| a.key.cmp(&b.key))
         });
+        let total_hits = hits.len();
+        let more = if req.page_size > 0 {
+            let start = (req.page_offset as usize).min(total_hits);
+            let end = start.saturating_add(req.page_size as usize).min(total_hits);
+            hits.truncate(end);
+            hits.drain(..start);
+            end < total_hits
+        } else {
+            true
+        };
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.
         let mut metas: std::collections::HashMap<String, Option<Struct>> =
@@ -1367,7 +1382,7 @@ impl VectorServer {
                 data: data_map.remove(&hit.key).unwrap_or_default(),
             });
         }
-        let page_lease = if req.page_lease_seconds > 0 {
+        let page_lease = if req.page_lease_seconds > 0 && more {
             maintenance::take_page_lease(
                 &dataset,
                 Duration::from_secs(req.page_lease_seconds.into()),
@@ -1391,6 +1406,7 @@ impl VectorServer {
             vectors,
             version: dataset.version().version,
             page_lease,
+            total_hits: total_hits as u32,
         });
         if indexed_only {
             response.metadata_mut().insert(

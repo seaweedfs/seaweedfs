@@ -117,18 +117,13 @@ func queryDigest(identity, index string, created time.Time, req *QueryVectorsReq
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-// pageOf returns the hits page p asks for and the token of the page after it.
-func pageOf(hits []*vector_pb.QueryResult, p *queryPage) ([]*vector_pb.QueryResult, string) {
-	if p == nil {
-		return hits, ""
+// next is the token of the page after page p, which returned n of the
+// query's total hits; empty when none remain.
+func (p *queryPage) next(n int, total uint32) string {
+	if p == nil || p.Offset+n >= int(total) {
+		return ""
 	}
-	start := min(p.Offset, len(hits))
-	end := min(start+queryPageSize, len(hits))
-	next := ""
-	if end < len(hits) {
-		next = queryPage{Lease: p.Lease, Version: p.Version, Offset: end}.token()
-	}
-	return hits[start:end], next
+	return queryPage{Lease: p.Lease, Version: p.Version, Offset: p.Offset + n}.token()
 }
 
 // checkQueryMode accepts the ENHANCED mode every index runs in; AWS refuses

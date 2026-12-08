@@ -2233,9 +2233,12 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		query.Table.Version = page.Version
 		query.PageLease = page.Lease
 		query.RequestDigest = digest
+		query.PageOffset = uint32(page.Offset)
+		query.PageSize = queryPageSize
 	} else if req.TopK > queryPageSize {
 		query.PageLeaseSeconds = uint32(queryPageLease / time.Second)
 		query.RequestDigest = digest
+		query.PageSize = queryPageSize
 	}
 	resp, err := s.queryVectors(w, r, query, indexedOnly)
 	if page != nil {
@@ -2249,7 +2252,7 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if err == nil && query.PageLeaseSeconds > 0 {
-		if resp.PageLease == "" || resp.Version == 0 {
+		if resp.Version == 0 || (resp.PageLease == "" && len(resp.Vectors) < int(resp.TotalHits)) {
 			err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 		}
 		page = &queryPage{Lease: resp.PageLease, Version: resp.Version}
@@ -2258,9 +2261,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		vectorErr(w, r, arns, err)
 		return
 	}
-	hits, next := pageOf(resp.Vectors, page)
-	out := &QueryVectorsResponse{DistanceMetric: metric, NextToken: next, Vectors: []*QueryOutputVector{}}
-	for _, v := range hits {
+	out := &QueryVectorsResponse{DistanceMetric: metric, NextToken: page.next(len(resp.Vectors), resp.TotalHits), Vectors: []*QueryOutputVector{}}
+	for _, v := range resp.Vectors {
 		o := &QueryOutputVector{Key: v.Key}
 		if req.ReturnDistance {
 			d := v.Distance

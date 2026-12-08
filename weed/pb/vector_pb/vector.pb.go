@@ -882,6 +882,10 @@ type QueryVectorsRequest struct {
 	PageLeaseSeconds uint32 `protobuf:"varint,10,opt,name=page_lease_seconds,json=pageLeaseSeconds,proto3" json:"page_lease_seconds,omitempty"`
 	// Lowercase hex digest of the paged request, recorded in its page lease.
 	RequestDigest string `protobuf:"bytes,11,opt,name=request_digest,json=requestDigest,proto3" json:"request_digest,omitempty"`
+	// With a nonzero page_size, return only the ranked hits from page_offset,
+	// and take a page lease only when hits remain after them.
+	PageOffset    uint32 `protobuf:"varint,12,opt,name=page_offset,json=pageOffset,proto3" json:"page_offset,omitempty"`
+	PageSize      uint32 `protobuf:"varint,13,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -993,6 +997,20 @@ func (x *QueryVectorsRequest) GetRequestDigest() string {
 	return ""
 }
 
+func (x *QueryVectorsRequest) GetPageOffset() uint32 {
+	if x != nil {
+		return x.PageOffset
+	}
+	return 0
+}
+
+func (x *QueryVectorsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
 type QueryResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
@@ -1067,7 +1085,9 @@ type QueryVectorsResponse struct {
 	// The dataset version the query read.
 	Version uint64 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
 	// The page lease taken for page_lease_seconds.
-	PageLease     string `protobuf:"bytes,3,opt,name=page_lease,json=pageLease,proto3" json:"page_lease,omitempty"`
+	PageLease string `protobuf:"bytes,3,opt,name=page_lease,json=pageLease,proto3" json:"page_lease,omitempty"`
+	// How many hits the query ranked, before page_offset and page_size.
+	TotalHits     uint32 `protobuf:"varint,4,opt,name=total_hits,json=totalHits,proto3" json:"total_hits,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1121,6 +1141,13 @@ func (x *QueryVectorsResponse) GetPageLease() string {
 		return x.PageLease
 	}
 	return ""
+}
+
+func (x *QueryVectorsResponse) GetTotalHits() uint32 {
+	if x != nil {
+		return x.TotalHits
+	}
+	return 0
 }
 
 type FilterStatsRequest struct {
@@ -1642,7 +1669,7 @@ const file_vector_proto_rawDesc = "" +
 	"\avectors\x18\x01 \x03(\v2\x11.vector_pb.VectorR\avectors\x12\x1d\n" +
 	"\n" +
 	"next_token\x18\x02 \x01(\tR\tnextToken\x12\x1c\n" +
-	"\tsegmented\x18\x03 \x01(\bR\tsegmented\"\x94\x03\n" +
+	"\tsegmented\x18\x03 \x01(\bR\tsegmented\"\xd2\x03\n" +
 	"\x13QueryVectorsRequest\x12&\n" +
 	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\x12!\n" +
 	"\fquery_vector\x18\x02 \x03(\x02R\vqueryVector\x12\x13\n" +
@@ -1659,17 +1686,22 @@ const file_vector_proto_rawDesc = "" +
 	"page_lease\x18\t \x01(\tR\tpageLease\x12,\n" +
 	"\x12page_lease_seconds\x18\n" +
 	" \x01(\rR\x10pageLeaseSeconds\x12%\n" +
-	"\x0erequest_digest\x18\v \x01(\tR\rrequestDigest\"\x84\x01\n" +
+	"\x0erequest_digest\x18\v \x01(\tR\rrequestDigest\x12\x1f\n" +
+	"\vpage_offset\x18\f \x01(\rR\n" +
+	"pageOffset\x12\x1b\n" +
+	"\tpage_size\x18\r \x01(\rR\bpageSize\"\x84\x01\n" +
 	"\vQueryResult\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x1a\n" +
 	"\bdistance\x18\x02 \x01(\x02R\bdistance\x123\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x17.google.protobuf.StructR\bmetadata\x12\x12\n" +
-	"\x04data\x18\x04 \x03(\x02R\x04data\"\x81\x01\n" +
+	"\x04data\x18\x04 \x03(\x02R\x04data\"\xa0\x01\n" +
 	"\x14QueryVectorsResponse\x120\n" +
 	"\avectors\x18\x01 \x03(\v2\x16.vector_pb.QueryResultR\avectors\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x04R\aversion\x12\x1d\n" +
 	"\n" +
-	"page_lease\x18\x03 \x01(\tR\tpageLease\"<\n" +
+	"page_lease\x18\x03 \x01(\tR\tpageLease\x12\x1d\n" +
+	"\n" +
+	"total_hits\x18\x04 \x01(\rR\ttotalHits\"<\n" +
 	"\x12FilterStatsRequest\x12&\n" +
 	"\x05table\x18\x01 \x01(\v2\x10.vector_pb.TableR\x05table\"\xc7\x01\n" +
 	"\x0eFilterKeyStats\x12\x10\n" +

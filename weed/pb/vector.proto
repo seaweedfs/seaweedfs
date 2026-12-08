@@ -143,6 +143,10 @@ message QueryVectorsRequest {
   uint32 page_lease_seconds = 10;
   // Lowercase hex digest of the paged request, recorded in its page lease.
   string request_digest = 11;
+  // With a nonzero page_size, return only the ranked hits from page_offset,
+  // and take a page lease only when hits remain after them.
+  uint32 page_offset = 12;
+  uint32 page_size = 13;
 }
 
 message QueryResult {
@@ -158,6 +162,8 @@ message QueryVectorsResponse {
   uint64 version = 2;
   // The page lease taken for page_lease_seconds.
   string page_lease = 3;
+  // How many hits the query ranked, before page_offset and page_size.
+  uint32 total_hits = 4;
 }
 
 message FilterStatsRequest {

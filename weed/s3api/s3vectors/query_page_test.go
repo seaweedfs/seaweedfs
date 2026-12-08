@@ -30,11 +30,16 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 	if f.err != nil {
 		return nil, f.err
 	}
-	resp := &vector_pb.QueryVectorsResponse{Version: f.version}
-	if req.PageLeaseSeconds > 0 && f.version > 0 {
+	resp := &vector_pb.QueryVectorsResponse{Version: f.version, TotalHits: uint32(f.hits)}
+	start, end := 0, f.hits
+	if req.PageSize > 0 {
+		start = min(int(req.PageOffset), f.hits)
+		end = min(start+int(req.PageSize), f.hits)
+	}
+	if req.PageLeaseSeconds > 0 && f.version > 0 && end < f.hits {
 		resp.PageLease = "weed-vector-page-9-" + req.RequestDigest + "-x"
 	}
-	for i := 0; i < f.hits; i++ {
+	for i := start; i < end; i++ {
 		resp.Vectors = append(resp.Vectors, &vector_pb.QueryResult{Key: fmt.Sprintf("k%03d", i), Distance: float32(i)})
 	}
 	return resp, nil
@@ -99,6 +104,9 @@ func TestQueryVectorsServesPageTokens(t *testing.T) {
 		t.Fatalf("second page: %d %v nextToken %q", w.Code, keys, next)
 	}
 	sent := engine.seen[len(engine.seen)-1]
+	if sent.PageOffset != 100 || sent.PageSize != queryPageSize {
+		t.Fatalf("engine page: offset %d size %d", sent.PageOffset, sent.PageSize)
+	}
 	if sent.Table.Version != 7 || sent.PageLease != "weed-vector-page-9-"+first.RequestDigest+"-x" || sent.RequestDigest != first.RequestDigest || sent.PageLeaseSeconds != 0 {
 		t.Fatalf("engine request: version %d lease %q digest %q", sent.Table.Version, sent.PageLease, sent.RequestDigest)
 	}
@@ -183,6 +191,16 @@ func TestQueryVectorsFitsOnePageWithoutToken(t *testing.T) {
 	keys, next := queryPageKeys(t, w.Body)
 	if w.Code != http.StatusOK || len(keys) != 100 || next != "" || engine.seen[0].PageLeaseSeconds != 0 {
 		t.Fatalf("%d, %d hits, nextToken %q, lease seconds %d", w.Code, len(keys), next, engine.seen[0].PageLeaseSeconds)
+	}
+}
+
+func TestQueryVectorsFewHitsNeedNoToken(t *testing.T) {
+	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 60, version: 7}
+	s := pagedServer(t, engine)
+	w := postJSON(t, s.handleQueryVectors, pagedQuery(""))
+	keys, next := queryPageKeys(t, w.Body)
+	if w.Code != http.StatusOK || len(keys) != 60 || next != "" {
+		t.Fatalf("%d, %d hits, nextToken %q", w.Code, len(keys), next)
 	}
 }
 
