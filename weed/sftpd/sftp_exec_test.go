@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -203,15 +204,27 @@ func TestFileHashTakesTurnsPerUser(t *testing.T) {
 		hugeDone <- err
 	}()
 
-	waited := false
-	for i := 0; i < 100 && !waited; i++ {
-		short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		_, err := fs.fileHash(short, "md5", "/home/small.bin")
-		cancel()
-		waited = errors.Is(err, context.DeadlineExceeded)
+	held := func() bool {
+		v, ok := fs.downloads.hashing.Load("alice")
+		if !ok {
+			return false
+		}
+		turn := v.(*semaphore.Weighted)
+		if turn.TryAcquire(1) {
+			turn.Release(1)
+			return false
+		}
+		return true
 	}
-	if !waited {
-		t.Fatal("a second hash by the same user did not wait for the first")
+	for deadline := time.Now().Add(10 * time.Second); !held(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the hash of the grown file never took the user's turn")
+		}
+	}
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := fs.fileHash(short, "md5", "/home/small.bin"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a second hash by the same user: err = %v, want it to wait until its deadline", err)
 	}
 
 	bob := &SftpServer{
