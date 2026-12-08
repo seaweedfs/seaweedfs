@@ -10,7 +10,14 @@ on:
       - 'install.sh'
       - 'test/installer/**'
   push:
+    branches: [master]
     tags: ['*']
+    paths:
+      - 'seaweed-vector/**'
+      - 'seaweed-worker/**'
+      - 'seaweed-common/**'
+      - 'weed/pb/**'
+      - '.github/workflows/rust-vector-platforms.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,7 +42,7 @@ jobs:
             suffix: windows_amd64
             protoc: win32
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -48,6 +55,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Fingerprint toolchain
+        id: toolchain
+        run: echo "rustc=$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -59,8 +69,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             seaweed-vector/target
-          key: vector-${{ matrix.suffix }}-${{ hashFiles('seaweed-vector/Cargo.lock') }}
-          restore-keys: vector-${{ matrix.suffix }}-
+          key: vector-${{ matrix.suffix }}-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('seaweed-vector/Cargo.lock') }}
+          restore-keys: vector-${{ matrix.suffix }}-rustc-${{ steps.toolchain.outputs.rustc }}-
       - name: Fetch dependencies
         run: cargo fetch --locked --manifest-path seaweed-vector/Cargo.toml
       - name: Select vendored protoc
@@ -97,7 +107,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             seaweed-vector/target
-          key: vector-${{ matrix.suffix }}-${{ hashFiles('seaweed-vector/Cargo.lock') }}
+          key: vector-${{ matrix.suffix }}-rustc-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('seaweed-vector/Cargo.lock') }}
       - name: Package engine
         env:
           ASSET_SUFFIX: ${{ matrix.suffix }}

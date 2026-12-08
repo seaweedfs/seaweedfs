@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc/codes"
@@ -134,6 +135,23 @@ func (s *Server) markTextSearch(ctx context.Context, arns vectorBucketARNs, reco
 		if record, err = s.indexRecord(ctx, arns.bucket, arns.index); err != nil {
 			return err
 		}
+	}
+}
+
+// markRacedTextSearch marks a just-finished index whose engine table holds
+// text-search fields: an add that reached the table while CreateIndex ran
+// found the record initializing and could not mark it.
+func (s *Server) markRacedTextSearch(ctx context.Context, arns vectorBucketARNs) {
+	fields, err := s.vectors.TextSearchFields(ctx, &vector_pb.TextSearchFieldsRequest{Table: tableID(arns.bucket, arns.index)})
+	if err != nil || len(fields.Fields) == 0 {
+		return
+	}
+	record, err := s.indexRecord(ctx, arns.bucket, arns.index)
+	if err == nil {
+		err = s.markTextSearch(ctx, arns, record)
+	}
+	if err != nil {
+		glog.Warningf("S3 Vectors: mark text-search fields of %s/%s: %v", arns.bucket, arns.index, err)
 	}
 }
 

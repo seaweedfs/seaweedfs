@@ -335,6 +335,8 @@ type QueryVectorsRequest struct {
 	Filter           map[string]interface{} `json:"filter"`
 	IndexArn         string                 `json:"indexArn"`
 	IndexName        string                 `json:"indexName"`
+	NextToken        string                 `json:"nextToken"`
+	QueryMode        string                 `json:"queryMode"`
 	QueryVector      *QueryVector           `json:"queryVector"`
 	QueryTexts       []json.RawMessage      `json:"queryTexts"`
 	ReturnDistance   bool                   `json:"returnDistance"`
@@ -353,6 +355,7 @@ type QueryOutputVector struct {
 
 type QueryVectorsResponse struct {
 	DistanceMetric string               `json:"distanceMetric"`
+	NextToken      string               `json:"nextToken,omitempty"`
 	Vectors        []*QueryOutputVector `json:"vectors"`
 }
 

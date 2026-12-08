@@ -184,6 +184,7 @@ func (t *Topology) getOrCreateCollection(collectionName string) *Collection {
 	return t.collectionMap.Get(collectionName, func() interface{} {
 		c := NewCollection(collectionName, t.volumeSizeLimit, t.replicationAsMin)
 		c.maxWritableVolumes = t.maxWritableVolumes
+		c.writableChanges = t.writableChanges
 		return c
 	}).(*Collection)
 }
