@@ -24,16 +24,20 @@ type ChunkCacheVolume struct {
 	fileName    string
 	smallBuffer []byte
 	sizeLimit   int64
+	// lastModTime is when the file last took a chunk, or was created.
 	lastModTime time.Time
 	fileSize    int64
 	// reserved is how far into the .dat file the disk already holds blocks
-	// for it, preallocated or written; a write past it takes new disk space.
+	// for it, written or preallocated by an earlier version; a write past it
+	// takes new disk space.
 	reserved int64
 }
 
 // LoadOrCreateChunkCacheVolume opens the cache file fileName, which takes up
-// to sizeLimit bytes of chunks. Creating it reserves preallocate bytes of disk.
-func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit, preallocate int64) (*ChunkCacheVolume, error) {
+// to sizeLimit bytes of chunks. A new file reserves no disk space: it takes
+// what it writes, so the space a cache is allowed but does not use stays
+// free for everything else on the disk.
+func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit int64) (*ChunkCacheVolume, error) {
 
 	v := &ChunkCacheVolume{
 		smallBuffer: make([]byte, types.NeedlePaddingSize),
@@ -70,7 +74,7 @@ func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit, preallocate int64)
 		v.lastModTime = modTime
 		v.fileSize = fileSize
 	} else {
-		if v.DataBackend, err = backend.CreateVolumeFile(v.fileName+".dat", preallocate, 0); err != nil {
+		if v.DataBackend, err = backend.CreateVolumeFile(v.fileName+".dat", 0, 0); err != nil {
 			return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
 		}
 		v.lastModTime = time.Now()
@@ -109,15 +113,24 @@ func (v *ChunkCacheVolume) Shutdown() {
 	}
 }
 
-func (v *ChunkCacheVolume) doReset() {
+// isOpen reports whether the file can be read and written. A Reset that
+// failed leaves it closed.
+func (v *ChunkCacheVolume) isOpen() bool {
+	return v.nm != nil && v.DataBackend != nil
+}
+
+func (v *ChunkCacheVolume) doReset() error {
 	v.Shutdown()
 	fn := v.fileName + ".dat"
-	err := os.Truncate(fn, 0)
-	if err != nil {
-		glog.Errorf("ChunkCacheVolume.doReset: truncate %q failed: %s", fn, err)
+	if err := os.Truncate(fn, 0); err != nil {
+		// Its chunks would stay on the disk with no map to find them.
+		return fmt.Errorf("truncate %s: %w", fn, err)
 	}
+	// From here on the file holds no chunks and no disk space, even if it
+	// cannot be opened again.
+	v.fileSize, v.reserved = 0, 0
 	fn = v.fileName + ".idx"
-	err = os.Truncate(fn, 0)
+	err := os.Truncate(fn, 0)
 	if err != nil {
 		glog.Errorf("ChunkCacheVolume.doReset: truncate %q failed: %s", fn, err)
 	}
@@ -128,13 +141,17 @@ func (v *ChunkCacheVolume) doReset() {
 	} else {
 		glog.V(4).Infof("cache removed %s", fn)
 	}
+	return nil
 }
 
+// Reset drops the file's chunks and gives its disk space back. It closes v
+// first; on an error v stays closed (see isOpen), and a later Reset of it
+// may succeed.
 func (v *ChunkCacheVolume) Reset() (*ChunkCacheVolume, error) {
-	v.doReset()
-	// A reset reuses the truncated file and reserves nothing, so a rotation
-	// never preallocates past the disk's minimum free space.
-	return LoadOrCreateChunkCacheVolume(v.fileName, v.sizeLimit, 0)
+	if err := v.doReset(); err != nil {
+		return nil, err
+	}
+	return LoadOrCreateChunkCacheVolume(v.fileName, v.sizeLimit)
 }
 
 // minFadviseSize is the minimum read size (in bytes) before we call fadvise
@@ -166,6 +183,9 @@ func (v *ChunkCacheVolume) dropReadCache(offset int64, length int64) {
 
 func (v *ChunkCacheVolume) GetNeedle(key types.NeedleId) ([]byte, error) {
 
+	if !v.isOpen() {
+		return nil, storage.ErrorNotFound
+	}
 	nv, ok := v.nm.Get(key)
 	if !ok {
 		return nil, storage.ErrorNotFound
@@ -188,6 +208,9 @@ func (v *ChunkCacheVolume) GetNeedle(key types.NeedleId) ([]byte, error) {
 }
 
 func (v *ChunkCacheVolume) readNeedleSliceAt(data []byte, key types.NeedleId, offset uint64) (n int, err error) {
+	if !v.isOpen() {
+		return 0, storage.ErrorNotFound
+	}
 	nv, ok := v.nm.Get(key)
 	if !ok {
 		return 0, storage.ErrorNotFound
@@ -239,6 +262,7 @@ func (v *ChunkCacheVolume) WriteNeedle(key types.NeedleId, data []byte) error {
 	}
 
 	v.reserved = max(v.reserved, v.fileSize)
+	v.lastModTime = time.Now()
 
 	if err := v.nm.Put(key, types.ToOffset(offset), types.Size(len(data))); err != nil {
 		return err

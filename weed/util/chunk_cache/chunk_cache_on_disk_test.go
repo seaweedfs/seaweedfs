@@ -152,7 +152,7 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 
 	before := openFDCount()
 
-	_, err := LoadOrCreateChunkCacheVolume(fileName, 1024, 1024)
+	_, err := LoadOrCreateChunkCacheVolume(fileName, 1024)
 	if err == nil {
 		t.Fatal("expected error")
 	}

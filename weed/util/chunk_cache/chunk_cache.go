@@ -3,7 +3,9 @@ package chunk_cache
 import (
 	"encoding/binary"
 	"errors"
+	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -41,6 +43,11 @@ type TieredChunkCache struct {
 	// diskSpace keeps the disk layers above the disk's minimum free space;
 	// nil when there is none to keep.
 	diskSpace *diskSpaceGuard
+	// Closing stopGivingBack ends the loop that gives disk space back, which
+	// closes givingBackDone as it returns. Both are nil when no loop runs.
+	stopGivingBack chan struct{}
+	givingBackDone chan struct{}
+	stopOnce       sync.Once
 }
 
 var _ ChunkCache = &TieredChunkCache{}
@@ -48,11 +55,16 @@ var _ ChunkCache = &TieredChunkCache{}
 // diskLayerNames prefix the files of the three disk layers, smallest chunks first.
 var diskLayerNames = [3]string{"c0_2", "c1_3", "c2_2"}
 
+// giveBackInterval is how often a cache with a minimum free space looks
+// whether the disk holding it went under it. A test may shorten it.
+var giveBackInterval = 5 * time.Second
+
 // NewTieredChunkCache keeps chunks in memory and in up to
 // diskSizeInUnit*unitSize bytes of files in dir. A non-nil minFreeSpace also
 // keeps that much of the disk holding dir free: the disk cache shrinks to fit
-// above it, possibly to nothing, and takes new disk space only while the
-// space above it covers the write.
+// above it, possibly to nothing, takes new disk space only while the space
+// above it covers the write, and gives back its oldest chunks while the disk
+// is under it.
 func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
 
 	c := &TieredChunkCache{
@@ -69,7 +81,113 @@ func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, uni
 	c.diskCaches[2] = NewOnDiskCacheLayer(dir, diskLayerNames[2], diskSizeInUnit*unitSize/2, 2, c.diskSpace)
 	c.maxFilePartSizeInCache = uint64(unitSize*diskSizeInUnit) / 4
 
+	if c.diskSpace != nil && c.holdsDiskFiles() {
+		c.stopGivingBack = make(chan struct{})
+		c.givingBackDone = make(chan struct{})
+		go c.giveBackSpaceEvery(giveBackInterval)
+	}
+
 	return c
+}
+
+func (c *TieredChunkCache) holdsDiskFiles() bool {
+	for _, layer := range c.diskCaches {
+		if len(layer.diskCaches) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *TieredChunkCache) giveBackSpaceEvery(interval time.Duration) {
+	defer close(c.givingBackDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopGivingBack:
+			return
+		case <-ticker.C:
+			c.giveBackSpace()
+		}
+	}
+}
+
+// giveBackSpace empties the disk files holding the oldest chunks while the
+// disk is under its floor: something else on the disk needs the space, and
+// the cache gives way. It empties a whole file at a time, up to 30000 MiB
+// whatever the shortfall, and looks at the disk again after each, so it
+// stops once the disk is back at its floor. It also stops once it has given
+// back the shortfall it first found, even if the disk does not show it yet,
+// so caches sharing a disk give back about what is missing, not each the
+// whole of it.
+func (c *TieredChunkCache) giveBackSpace() {
+	missing, err := c.diskSpace.shortfall()
+	if err != nil || missing == 0 {
+		return
+	}
+	short := missing
+	for given := uint64(0); short > 0 && given < missing; {
+		select {
+		case <-c.stopGivingBack:
+			return
+		default:
+		}
+		freed, ok := c.emptyOldestFile(short)
+		if !ok {
+			return
+		}
+		given += freed
+		if short, err = c.diskSpace.shortfall(); err != nil {
+			return
+		}
+	}
+}
+
+// emptyOldestFile empties the disk file holding the oldest chunks and reports
+// how much disk space that gave back, or false when no file holds any. The
+// cache's lock is held for that one file, so readers wait one file at a time.
+// A file that fails to reset stays in its place, closed. It gave its space
+// back if its data was truncated before the failure, and nothing if the
+// truncation itself failed: then it still holds the space, and is tried again
+// once its layer's retry is due.
+func (c *TieredChunkCache) emptyOldestFile(short uint64) (given uint64, ok bool) {
+	c.Lock()
+	defer c.Unlock()
+	layer, i := c.oldestHeldFile()
+	if layer == nil {
+		return 0, false
+	}
+	v := layer.diskCaches[i]
+	name, held := filepath.Base(v.fileName), uint64(v.reserved)
+	if !layer.reset(i) {
+		// doReset zeroed v.reserved if it truncated the data before failing
+		return held - uint64(v.reserved), true
+	}
+	glog.Warningf("chunk cache %s: emptied %s, giving back %s, as the disk is %s under the %s kept free",
+		c.diskSpace.dir, name, util.BytesToHumanReadable(held), util.BytesToHumanReadable(short), c.diskSpace.minFreeSpace.String())
+	return held, true
+}
+
+// oldestHeldFile finds, among the disk files that hold disk space, the one
+// whose newest chunk is the oldest. Its chunks are all older than those of
+// any other file. A file a failed reset left closed while it still holds
+// space counts only once its layer's retry is due, so a failure is not
+// retried at once.
+func (c *TieredChunkCache) oldestHeldFile() (layer *OnDiskCacheLayer, index int) {
+	now := time.Now()
+	for _, l := range c.diskCaches {
+		retryDue := !now.Before(l.resetRetryAt)
+		for i, v := range l.diskCaches {
+			if v.reserved <= 0 || (!v.isOpen() && !retryDue) {
+				continue
+			}
+			if layer == nil || v.lastModTime.Before(layer.diskCaches[index].lastModTime) {
+				layer, index = l, i
+			}
+		}
+	}
+	return layer, index
 }
 
 func (c *TieredChunkCache) GetMaxFilePartSizeInCache() (answer uint64) {
@@ -104,6 +222,9 @@ func (c *TieredChunkCache) IsInCache(fileId string, lockNeeded bool) (answer boo
 	// Check disk cache with volume ID and cookie validation
 	for i, diskCacheLayer := range c.diskCaches {
 		for k, v := range diskCacheLayer.diskCaches {
+			if !v.isOpen() {
+				continue
+			}
 			if nv, ok := v.nm.Get(fid.Key); ok {
 				// Read cache header to check volume ID and cookie
 				headerBytes := make([]byte, cacheHeaderSize)
@@ -227,6 +348,10 @@ func (c *TieredChunkCache) doSetChunk(fileId string, data []byte) {
 func (c *TieredChunkCache) Shutdown() {
 	if c == nil {
 		return
+	}
+	if c.stopGivingBack != nil {
+		c.stopOnce.Do(func() { close(c.stopGivingBack) })
+		<-c.givingBackDone
 	}
 	c.Lock()
 	defer c.Unlock()
