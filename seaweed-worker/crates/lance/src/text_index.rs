@@ -124,7 +124,8 @@ pub const MAX_SMALL_SEGMENTS: usize = 8;
 /// least `min_unindexed_rows` (any number on the first build): each run of
 /// up to `segment_rows` rows becomes a new segment, leaving the segments
 /// already built as they are, until [`MAX_SMALL_SEGMENTS`] are under
-/// `segment_rows`; then they are built again with the new fragments.
+/// `segment_rows`; then they are built again with the new fragments, when
+/// that at least halves them.
 pub async fn index_fragments(
     dataset: &mut Dataset,
     column: &str,
@@ -137,8 +138,10 @@ pub async fn index_fragments(
     if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
         return Ok(Folded::Deferred);
     }
+    let mut chunks = metadata_index::chunks(pending.clone(), segment_rows);
     let small: Vec<_> = existing.iter().filter(|s| s.rows < segment_rows).collect();
-    let replacing: Vec<uuid::Uuid> = if small.len() >= MAX_SMALL_SEGMENTS {
+    let mut replacing: Vec<uuid::Uuid> = Vec::new();
+    if small.len() >= MAX_SMALL_SEGMENTS {
         let live: HashMap<u32, u64> = dataset
             .fragments()
             .iter()
@@ -147,17 +150,22 @@ pub async fn index_fragments(
         for segment in &small {
             pending.extend(segment.fragments.iter().map(|f| (f, live[&f])));
         }
-        small.iter().map(|s| s.uuid).collect()
-    } else {
-        Vec::new()
-    };
+        // Rebuild the small segments only when that at least halves them,
+        // so a row is rebuilt a bounded number of times; segments that cannot
+        // be combined are each over half full.
+        let merged = metadata_index::chunks(pending, segment_rows);
+        if merged.len() * 2 <= small.len() {
+            chunks = merged;
+            replacing = small.iter().map(|s| s.uuid).collect();
+        }
+    }
     let params = index_params(&language_of(dataset, column))?;
     let count = metadata_index::build_segments(
         dataset,
         column,
         IndexType::Inverted,
         &params,
-        metadata_index::chunks(pending, segment_rows),
+        chunks,
         &replacing,
     )
     .await?;

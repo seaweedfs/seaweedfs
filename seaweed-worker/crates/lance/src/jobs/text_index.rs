@@ -693,6 +693,28 @@ mod tests {
         assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
     }
 
+    #[tokio::test]
+    async fn small_segments_that_cannot_be_combined_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let mut end = 1000;
+        let mut built = Vec::new();
+        for _ in 0..text_index::MAX_SMALL_SEGMENTS + 2 {
+            dataset = upsert(dataset, end..end + 10).await;
+            end += 10;
+            run(&mut dataset, "author", Action::Maintain, 15, Duration::ZERO)
+                .await
+                .unwrap();
+            let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+            let uuids: Vec<_> = segments.iter().map(|s| s.uuid).collect();
+            assert_eq!(uuids[..built.len()], built[..]);
+            built = uuids;
+        }
+        assert_eq!(built.len(), text_index::MAX_SMALL_SEGMENTS + 3);
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
+    }
+
     /// The files of index segment `uuid`, with their sizes.
     fn index_files(dir: &tempfile::TempDir, uuid: uuid::Uuid) -> Vec<(String, u64)> {
         let mut files: Vec<(String, u64)> =
