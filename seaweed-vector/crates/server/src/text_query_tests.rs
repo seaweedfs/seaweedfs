@@ -1,0 +1,524 @@
+//! Full-text and hybrid queries through QueryTextVectors, scored against a
+//! Lucene BM25 oracle over the rows the index and the scan both count.
+
+use std::collections::{HashMap, HashSet};
+
+use lance::Dataset;
+use lance::index::DatasetIndexExt;
+use lance_index::IndexType;
+use tonic::{Code, Request};
+use weed_lance_worker::text_index;
+
+use crate::pb::vector::{self as pb, vector_service_server::VectorService};
+use crate::service::{VectorServer, json_to_struct};
+use crate::text_query::{TextHit, VectorHit, fuse};
+
+const K1: f32 = 1.2;
+const B: f32 = 0.75;
+const NORTH: &str = "COALESCE(json_extract(`metadata`, '$[\"tenant\"]') = '\"north\"', false)";
+
+struct Fixture {
+    server: VectorServer,
+    table: pb::Table,
+}
+
+impl Fixture {
+    async fn new(keys: &[&str]) -> Self {
+        let bucket = format!(
+            "tq-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let fixture = Self {
+            server: VectorServer::new().with_schemes(&["shared-memory"]),
+            table: pb::Table {
+                id: vec![bucket.clone(), "vector".into(), "x".into()],
+                location: format!("shared-memory://{bucket}/vector/x"),
+                ..Default::default()
+            },
+        };
+        fixture
+            .server
+            .create_index(Request::new(pb::CreateIndexRequest {
+                table: Some(fixture.table.clone()),
+                dimension: 2,
+                distance_metric: pb::DistanceMetric::L2 as i32,
+                text_search_fields: keys
+                    .iter()
+                    .map(|k| pb::TextSearchField {
+                        key: k.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        fixture
+    }
+
+    async fn put(&self, rows: &[(&str, [f32; 2], serde_json::Value)]) {
+        self.server
+            .put_vectors(Request::new(pb::PutVectorsRequest {
+                table: Some(self.table.clone()),
+                vectors: rows
+                    .iter()
+                    .map(|(key, data, meta)| pb::Vector {
+                        key: key.to_string(),
+                        data: data.to_vec(),
+                        metadata: meta.as_object().cloned().map(json_to_struct),
+                    })
+                    .collect(),
+            }))
+            .await
+            .unwrap();
+    }
+
+    async fn dataset(&self) -> Dataset {
+        Dataset::open(&self.table.location).await.unwrap()
+    }
+
+    /// Builds the inverted index of `key`'s column over the rows written so
+    /// far, as the worker publishes a segment.
+    async fn index(&self, key: &str) {
+        let mut dataset = self.dataset().await;
+        let field = text_index::columns(&arrow_schema::Schema::from(dataset.schema()))
+            .into_iter()
+            .find(|f| f.key == key)
+            .unwrap();
+        let column = field.column.unwrap();
+        dataset
+            .create_index(
+                &[column.as_str()],
+                IndexType::Inverted,
+                Some(text_index::index_name(&column)),
+                &text_index::index_params(&field.language).unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn query(
+        &self,
+        texts: &[(&str, &str)],
+        vector: Option<[f32; 2]>,
+        top_k: u32,
+        filter: &str,
+    ) -> Result<pb::QueryTextVectorsResponse, tonic::Status> {
+        self.query_page(texts, vector, top_k, filter, 0, 0).await
+    }
+
+    async fn query_page(
+        &self,
+        texts: &[(&str, &str)],
+        vector: Option<[f32; 2]>,
+        top_k: u32,
+        filter: &str,
+        offset: u32,
+        size: u32,
+    ) -> Result<pb::QueryTextVectorsResponse, tonic::Status> {
+        self.server
+            .query_text_vectors(Request::new(pb::QueryTextVectorsRequest {
+                query: Some(pb::QueryVectorsRequest {
+                    table: Some(self.table.clone()),
+                    query_vector: vector.map(|v| v.to_vec()).unwrap_or_default(),
+                    top_k,
+                    filter: filter.to_string(),
+                    page_offset: offset,
+                    page_size: size,
+                    ..Default::default()
+                }),
+                texts: texts
+                    .iter()
+                    .map(|(key, text)| pb::QueryText {
+                        metadata_key: key.to_string(),
+                        text: text.to_string(),
+                    })
+                    .collect(),
+            }))
+            .await
+            .map(|r| r.into_inner())
+    }
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Lucene BM25 of each `scored` document against the corpus `counted`,
+/// keyed by document key.
+fn oracle(counted: &[Vec<String>], scored: &[(&str, &str)], query: &str) -> HashMap<String, f32> {
+    let n = counted.len() as f32;
+    let avgdl = counted.iter().map(Vec::len).sum::<usize>() as f32 / n;
+    let terms: HashSet<String> = tokens(query).into_iter().collect();
+    let mut scores = HashMap::new();
+    for (key, text) in scored {
+        let doc = tokens(text);
+        let mut score = 0f32;
+        for term in &terms {
+            let freq = doc.iter().filter(|t| *t == term).count() as f32;
+            if freq == 0.0 {
+                continue;
+            }
+            let df = counted.iter().filter(|d| d.contains(term)).count() as f32;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            let norm = K1 * (1.0 - B + B * doc.len() as f32 / avgdl);
+            score += idf * (K1 + 1.0) * freq / (freq + norm);
+        }
+        if score > 0.0 {
+            scores.insert(key.to_string(), score);
+        }
+    }
+    scores
+}
+
+fn hits(response: &pb::QueryTextVectorsResponse) -> Vec<(String, f32)> {
+    response
+        .vectors
+        .iter()
+        .map(|v| (v.key.clone(), v.bm25_scores.iter().map(|s| s.score).sum()))
+        .collect()
+}
+
+fn ranked(scores: &HashMap<String, f32>) -> Vec<(String, f32)> {
+    let mut ranked: Vec<(String, f32)> = scores.iter().map(|(k, s)| (k.clone(), *s)).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+}
+
+fn assert_close(got: &[(String, f32)], want: &[(String, f32)]) {
+    assert_eq!(
+        got.iter().map(|g| &g.0).collect::<Vec<_>>(),
+        want.iter().map(|w| &w.0).collect::<Vec<_>>(),
+        "got {got:?}, want {want:?}"
+    );
+    for (g, w) in got.iter().zip(want) {
+        assert!(
+            (g.1 - w.1).abs() < 1e-4,
+            "{}: got {}, want {}",
+            g.0,
+            g.1,
+            w.1
+        );
+    }
+}
+
+const FIRST: [(&str, &str); 5] = [
+    ("a", "controller reset guide"),
+    ("b", "fan noise"),
+    ("c", "controller controller firmware"),
+    ("d", "battery care"),
+    ("e", "reset codes and controller faults"),
+];
+const LATER: [(&str, &str); 3] = [
+    ("f", "controller reset again"),
+    ("g", "battery reset"),
+    ("h", "unrelated words here"),
+];
+
+fn titled(docs: &[(&str, &str)], tenant: &str) -> Vec<(&'static str, [f32; 2], serde_json::Value)> {
+    docs.iter()
+        .map(|(key, title)| {
+            (
+                &*Box::leak(key.to_string().into_boxed_str()),
+                [1.0, 0.0],
+                serde_json::json!({"title": title, "tenant": tenant}),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn indexed_and_uncovered_rows_share_one_ranking() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    fixture.index("title").await;
+    fixture.put(&titled(&LATER, "north")).await;
+    let all: Vec<(&str, &str)> = FIRST.iter().chain(&LATER).copied().collect();
+    let counted: Vec<Vec<String>> = all.iter().map(|(_, t)| tokens(t)).collect();
+    let want = ranked(&oracle(&counted, &all, "controller reset"));
+
+    let got = fixture
+        .query(&[("title", "controller reset")], None, 10, "")
+        .await
+        .unwrap();
+    assert_close(&hits(&got), &want);
+    assert!(
+        got.vectors
+            .iter()
+            .all(|v| v.fused.is_none() && v.vector_distance.is_none())
+    );
+
+    let unindexed = Fixture::new(&["title"]).await;
+    unindexed.put(&titled(&FIRST, "north")).await;
+    unindexed.put(&titled(&LATER, "north")).await;
+    let got = unindexed
+        .query(&[("title", "controller reset")], None, 10, "")
+        .await
+        .unwrap();
+    assert_close(&hits(&got), &want);
+}
+
+#[tokio::test]
+async fn fields_sum_per_row_and_keep_their_own_scores() {
+    let fixture = Fixture::new(&["title", "body"]).await;
+    let rows = [
+        ("a", "reset reset reset", "nothing here"),
+        ("b", "reset now", "error E1234 found"),
+        ("c", "battery", "E1234 E1234 E1234"),
+        ("d", "unrelated", "unrelated"),
+    ];
+    fixture
+        .put(
+            &rows
+                .iter()
+                .map(|(key, title, body)| {
+                    (
+                        *key,
+                        [1.0, 0.0],
+                        serde_json::json!({"title": title, "body": body}),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await;
+    fixture.index("title").await;
+    let titles: Vec<(&str, &str)> = rows.iter().map(|r| (r.0, r.1)).collect();
+    let bodies: Vec<(&str, &str)> = rows.iter().map(|r| (r.0, r.2)).collect();
+    let title = oracle(
+        &titles.iter().map(|t| tokens(t.1)).collect::<Vec<_>>(),
+        &titles,
+        "reset",
+    );
+    let body = oracle(
+        &bodies.iter().map(|t| tokens(t.1)).collect::<Vec<_>>(),
+        &bodies,
+        "E1234",
+    );
+
+    let got = fixture
+        .query(&[("title", "reset"), ("body", "E1234")], None, 10, "")
+        .await
+        .unwrap();
+    let mut want: HashMap<String, f32> = HashMap::new();
+    for (key, s) in title.iter().chain(&body) {
+        *want.entry(key.clone()).or_default() += s;
+    }
+    assert_close(&hits(&got), &ranked(&want));
+    let b = got.vectors.iter().find(|v| v.key == "b").unwrap();
+    assert_eq!(
+        b.bm25_scores
+            .iter()
+            .map(|s| s.metadata_key.as_str())
+            .collect::<Vec<_>>(),
+        ["title", "body"]
+    );
+    let a = got.vectors.iter().find(|v| v.key == "a").unwrap();
+    assert_eq!(a.bm25_scores.len(), 1);
+    assert!((a.bm25_scores[0].score - title["a"]).abs() < 1e-4);
+}
+
+#[test]
+fn rrf_fuses_ranks_and_breaks_ties_by_key() {
+    let text = |key: &str, row_id| TextHit {
+        key: key.into(),
+        row_id,
+        score: 1.0,
+        fields: Vec::new(),
+    };
+    let vector = |key: &str, row_id| VectorHit {
+        key: key.into(),
+        row_id,
+        distance: 0.0,
+    };
+    let fused = fuse(
+        &[text("A", 1), text("B", 2)],
+        &[vector("B", 2), vector("C", 3)],
+        2,
+    );
+    assert_eq!(
+        fused.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+        ["B", "A"]
+    );
+    assert!((fused[0].fused.unwrap() - (1.0 / 62.0 + 1.0 / 61.0)).abs() < 1e-12);
+    assert!((fused[1].fused.unwrap() - 1.0 / 61.0).abs() < 1e-12);
+    assert_eq!(fused[0].distance, Some(0.0));
+    assert_eq!(fused[1].distance, None);
+
+    let tied = fuse(&[text("Y", 1)], &[vector("X", 2)], 2);
+    assert_eq!(
+        tied.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+        ["X", "Y"]
+    );
+}
+
+#[tokio::test]
+async fn a_filter_drops_rows_but_not_their_statistics() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    fixture.put(&titled(&LATER, "south")).await;
+    fixture.index("title").await;
+    let all: Vec<(&str, &str)> = FIRST.iter().chain(&LATER).copied().collect();
+    let counted: Vec<Vec<String>> = all.iter().map(|(_, t)| tokens(t)).collect();
+    let mut want = oracle(&counted, &all, "controller reset");
+    want.retain(|key, _| FIRST.iter().any(|(k, _)| k == key));
+
+    let got = fixture
+        .query(&[("title", "controller reset")], None, 10, NORTH)
+        .await
+        .unwrap();
+    assert_close(&hits(&got), &ranked(&want));
+}
+
+#[tokio::test]
+async fn deleted_and_replaced_rows_are_never_hits() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    fixture.index("title").await;
+    fixture
+        .server
+        .delete_vectors(Request::new(pb::DeleteVectorsRequest {
+            table: Some(fixture.table.clone()),
+            keys: vec!["a".into()],
+        }))
+        .await
+        .unwrap();
+    fixture
+        .put(&[(
+            "c",
+            [1.0, 0.0],
+            serde_json::json!({"title": "battery only"}),
+        )])
+        .await;
+    let got = fixture
+        .query(&[("title", "controller")], None, 10, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        hits(&got).iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+        ["e"]
+    );
+    let got = fixture
+        .query(&[("title", "battery")], None, 10, "")
+        .await
+        .unwrap();
+    let keys: HashSet<String> = hits(&got).into_iter().map(|h| h.0).collect();
+    assert_eq!(keys, HashSet::from(["c".to_string(), "d".to_string()]));
+}
+
+#[tokio::test]
+async fn only_active_fields_can_be_searched() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    let err = fixture
+        .query(&[("body", "reset")], None, 10, "")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    fixture
+        .server
+        .update_text_search_fields(Request::new(pb::UpdateTextSearchFieldsRequest {
+            table: Some(fixture.table.clone()),
+            add: vec![pb::TextSearchField {
+                key: "body".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let err = fixture
+        .query(&[("body", "reset")], None, 10, "")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let err = fixture
+        .query(&[("title", "reset"), ("title", "guide")], None, 10, "")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn hybrid_fuses_text_and_vector_rankings() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture
+        .put(&[
+            (
+                "near",
+                [1.0, 0.0],
+                serde_json::json!({"title": "battery care"}),
+            ),
+            (
+                "both",
+                [0.9, 0.1],
+                serde_json::json!({"title": "controller reset"}),
+            ),
+            (
+                "far",
+                [-1.0, 0.0],
+                serde_json::json!({"title": "controller reset guide"}),
+            ),
+        ])
+        .await;
+    let got = fixture
+        .query(&[("title", "controller reset")], Some([1.0, 0.0]), 3, "")
+        .await
+        .unwrap();
+    let by_key: HashMap<&str, &pb::TextQueryResult> =
+        got.vectors.iter().map(|v| (v.key.as_str(), v)).collect();
+    assert_eq!(got.vectors[0].key, "both");
+    assert!(got.vectors.iter().all(|v| v.fused.is_some()));
+    assert!(by_key["near"].bm25_scores.is_empty());
+    assert!(by_key["near"].vector_distance.is_some());
+    assert!(by_key["both"].vector_distance.is_some() && !by_key["both"].bm25_scores.is_empty());
+
+    let nothing = fixture
+        .query(&[("title", "zebra")], Some([1.0, 0.0]), 2, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        nothing
+            .vectors
+            .iter()
+            .map(|v| v.key.as_str())
+            .collect::<Vec<_>>(),
+        ["near", "both"]
+    );
+    let text_only = fixture
+        .query(&[("title", "zebra")], None, 2, "")
+        .await
+        .unwrap();
+    assert!(text_only.vectors.is_empty());
+}
+
+#[tokio::test]
+async fn pages_slice_one_ranking() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    fixture.put(&titled(&LATER, "north")).await;
+    let all = fixture
+        .query(&[("title", "controller reset")], None, 10, "")
+        .await
+        .unwrap();
+    assert_eq!(all.total_hits as usize, all.vectors.len());
+    let first = fixture
+        .query_page(&[("title", "controller reset")], None, 10, "", 0, 2)
+        .await
+        .unwrap();
+    let rest = fixture
+        .query_page(&[("title", "controller reset")], None, 10, "", 2, 10)
+        .await
+        .unwrap();
+    assert_eq!(first.total_hits, all.total_hits);
+    let keys = |r: &pb::QueryTextVectorsResponse| {
+        r.vectors.iter().map(|v| v.key.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!([keys(&first), keys(&rest)].concat(), keys(&all));
+}

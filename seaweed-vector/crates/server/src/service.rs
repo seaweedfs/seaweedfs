@@ -1248,6 +1248,15 @@ impl VectorService for VectorServer {
         self.query(request, true).await
     }
 
+    async fn query_text_vectors(
+        &self,
+        request: Request<pb::QueryTextVectorsRequest>,
+    ) -> Result<Response<pb::QueryTextVectorsResponse>, Status> {
+        self.query_text(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
     async fn metadata_keys(
         &self,
         request: Request<pb::MetadataKeysRequest>,
