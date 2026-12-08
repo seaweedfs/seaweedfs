@@ -138,13 +138,14 @@ pub async fn index_fragments(
     if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
         return Ok(Folded::Deferred);
     }
-    let mut chunks = metadata_index::chunks(pending.clone(), segment_rows);
+    let backlog = metadata_index::chunks(pending, segment_rows);
     // Rebuilt together, segments under half full come out over half full
     // but the last, so a row is rebuilt a bounded number of times.
     let small: Vec<_> = existing
         .iter()
         .filter(|s| s.rows * 2 < segment_rows)
         .collect();
+    let mut rebuilt = Vec::new();
     let mut replacing: Vec<uuid::Uuid> = Vec::new();
     if small.len() >= MAX_SMALL_SEGMENTS {
         let live: HashMap<u32, u64> = dataset
@@ -152,26 +153,32 @@ pub async fn index_fragments(
             .iter()
             .map(|f| (f.id as u32, f.num_rows().unwrap_or(0) as u64))
             .collect();
-        for segment in &small {
-            pending.extend(segment.fragments.iter().map(|f| (f, live[&f])));
-        }
+        let own: Vec<(u32, u64)> = small
+            .iter()
+            .flat_map(|segment| segment.fragments.iter().map(|f| (f, live[&f])))
+            .collect();
         // Rebuild the small segments only when that at least halves them.
-        let merged = metadata_index::chunks(pending, segment_rows);
+        let merged = metadata_index::chunks(own, segment_rows);
         if merged.len() * 2 <= small.len() {
-            chunks = merged;
+            rebuilt = merged;
             replacing = small.iter().map(|s| s.uuid).collect();
         }
     }
     let params = index_params(&language_of(dataset, column))?;
-    let count = metadata_index::build_segments(
-        dataset,
-        column,
-        IndexType::Inverted,
-        &params,
-        chunks,
-        &replacing,
-    )
-    .await?;
+    let mut count =
+        metadata_index::build_segments(dataset, column, IndexType::Inverted, &params, backlog, &[])
+            .await?;
+    if !replacing.is_empty() {
+        count += metadata_index::build_segments(
+            dataset,
+            column,
+            IndexType::Inverted,
+            &params,
+            rebuilt,
+            &replacing,
+        )
+        .await?;
+    }
     Ok(if existing.is_empty() {
         Folded::Built(count)
     } else if !replacing.is_empty() {

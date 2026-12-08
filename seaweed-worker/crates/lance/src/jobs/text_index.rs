@@ -747,6 +747,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_build_stopped_partway_keeps_the_segments_it_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        dataset = upsert(dataset, 1000..1010).await;
+        dataset = upsert(dataset, 1010..1020).await;
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        let pending: Vec<u32> = metadata_index::unindexed(&dataset, &segments)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(pending.len(), 2);
+        let params = text_index::index_params("").unwrap();
+        let stopped = metadata_index::build_segments(
+            &mut dataset,
+            &column,
+            lance_index::IndexType::Inverted,
+            &params,
+            vec![vec![pending[0]], vec![u32::MAX]],
+            &[],
+        )
+        .await;
+        assert!(stopped.is_err());
+        dataset.checkout_latest().await.unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        let left: Vec<u32> = metadata_index::unindexed(&dataset, &segments)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(left, [pending[1]]);
+        run(
+            &mut dataset,
+            "author",
+            Action::Maintain,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        assert!(metadata_index::unindexed(&dataset, &segments).is_empty());
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1020));
+    }
+
+    #[tokio::test]
     async fn small_segments_that_cannot_be_combined_are_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(&dir, 1).await;

@@ -23,6 +23,7 @@ use lance::dataset::{
 };
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
+use lance_table::format::IndexMetadata;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use roaring::RoaringBitmap;
@@ -974,48 +975,45 @@ pub(crate) async fn build_segments(
         .filter(|i| i.name == name && replacing.contains(&i.uuid))
         .cloned()
         .collect();
-    let read_version = dataset.version().version;
-    let mut built = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        // Replace only lifts the name check: the commit below removes just
-        // the segments `replacing` names.
-        let mut segment = dataset
-            .create_index_builder(&[column], index_type, params)
-            .name(name.clone())
-            .replace(true)
-            .fragments(chunk.clone())
-            .execute_uncommitted()
-            .await?;
-        // An inverted index built over some fragments leaves a shard that
-        // becomes the segment's files once merged. Fragments with no tokens
-        // leave none: an empty segment covers them instead.
-        if index_type == IndexType::Inverted && segment.files.as_ref().is_some_and(Vec::is_empty) {
-            segment = dataset
-                .create_index_builder(&[column], index_type, params)
-                .name(name.clone())
-                .replace(true)
-                .train(false)
-                .execute_uncommitted()
-                .await?;
-            segment.fragment_bitmap = Some(chunk.into_iter().collect());
-        } else if index_type == IndexType::Inverted {
-            dataset
-                .merge_index_metadata(
-                    &segment.uuid,
-                    index_type,
-                    None,
-                    Arc::new(lance::index::NoopIndexBuildProgress),
-                )
-                .await?;
-            segment.files = Some(merged_files(dataset, &segment.uuid).await?);
+    let count = chunks.len();
+    // New segments over uncovered fragments commit one at a time, so a job
+    // stopped partway keeps what it built. Replacing segments commit
+    // together with the removal of the ones they replace.
+    if replacing.is_empty() {
+        for chunk in chunks {
+            let segment = build_segment(dataset, column, index_type, params, &name, chunk).await?;
+            commit_segments(dataset, vec![segment], Vec::new()).await?;
         }
-        built.push(segment);
+        return Ok(count);
     }
-    let count = built.len();
+    let read_version = dataset.version().version;
+    let mut built = Vec::with_capacity(count);
+    for chunk in chunks {
+        built.push(build_segment(dataset, column, index_type, params, &name, chunk).await?);
+    }
+    commit_segments_at(dataset, read_version, built, removed_indices).await?;
+    Ok(count)
+}
+
+async fn commit_segments(
+    dataset: &mut Dataset,
+    new_indices: Vec<IndexMetadata>,
+    removed_indices: Vec<IndexMetadata>,
+) -> Result<()> {
+    let read_version = dataset.version().version;
+    commit_segments_at(dataset, read_version, new_indices, removed_indices).await
+}
+
+async fn commit_segments_at(
+    dataset: &mut Dataset,
+    read_version: u64,
+    new_indices: Vec<IndexMetadata>,
+    removed_indices: Vec<IndexMetadata>,
+) -> Result<()> {
     let transaction = TransactionBuilder::new(
         read_version,
         Operation::CreateIndex {
-            new_indices: built,
+            new_indices,
             removed_indices,
         },
     )
@@ -1023,7 +1021,53 @@ pub(crate) async fn build_segments(
     *dataset = CommitBuilder::new(WriteDestination::Dataset(Arc::new(dataset.clone())))
         .execute(transaction)
         .await?;
-    Ok(count)
+    Ok(())
+}
+
+/// Builds, without committing, one segment of `column`'s index over the
+/// fragments of `chunk`.
+async fn build_segment(
+    dataset: &mut Dataset,
+    column: &str,
+    index_type: IndexType,
+    params: &dyn lance_index::IndexParams,
+    name: &str,
+    chunk: Vec<u32>,
+) -> Result<IndexMetadata> {
+    let name = name.to_string();
+    // Replace only lifts the name check: a commit removes just the
+    // segments a rebuild replaces.
+    let mut segment = dataset
+        .create_index_builder(&[column], index_type, params)
+        .name(name.clone())
+        .replace(true)
+        .fragments(chunk.clone())
+        .execute_uncommitted()
+        .await?;
+    // An inverted index built over some fragments leaves a shard that
+    // becomes the segment's files once merged. Fragments with no tokens
+    // leave none: an empty segment covers them instead.
+    if index_type == IndexType::Inverted && segment.files.as_ref().is_some_and(Vec::is_empty) {
+        segment = dataset
+            .create_index_builder(&[column], index_type, params)
+            .name(name.clone())
+            .replace(true)
+            .train(false)
+            .execute_uncommitted()
+            .await?;
+        segment.fragment_bitmap = Some(chunk.into_iter().collect());
+    } else if index_type == IndexType::Inverted {
+        dataset
+            .merge_index_metadata(
+                &segment.uuid,
+                index_type,
+                None,
+                Arc::new(lance::index::NoopIndexBuildProgress),
+            )
+            .await?;
+        segment.files = Some(merged_files(dataset, &segment.uuid).await?);
+    }
+    Ok(segment)
 }
 
 /// The files a merged inverted index segment is left with, after deleting
