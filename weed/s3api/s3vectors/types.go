@@ -153,7 +153,16 @@ type CreateIndexRequest struct {
 }
 
 type MetadataConfiguration struct {
-	NonFilterableMetadataKeys []string `json:"nonFilterableMetadataKeys"`
+	NonFilterableMetadataKeys []string                  `json:"nonFilterableMetadataKeys"`
+	TextSearchConfigurations  []TextSearchConfiguration `json:"textSearchConfigurations,omitempty"`
+}
+
+// TextSearchConfiguration is a metadata key searched as text; Status is
+// output only.
+type TextSearchConfiguration struct {
+	MetadataKey string `json:"metadataKey"`
+	Language    string `json:"language,omitempty"`
+	Status      string `json:"status,omitempty"`
 }
 
 type CreateIndexResponse struct {

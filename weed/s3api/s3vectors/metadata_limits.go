@@ -81,6 +81,44 @@ func validateMetadataConfiguration(cfg *MetadataConfiguration) error {
 			return fmt.Errorf("nonFilterableMetadataKeys entries must be 1 to %d characters", nonFilterableKeyMaxLength)
 		}
 	}
+	return validateTextSearchConfigurations(cfg.TextSearchConfigurations)
+}
+
+// textSearchMaxFields bounds an index's text-search fields; the languages are
+// the analyzers the engine builds, with zh, ja and ko waiting on a
+// segmenting tokenizer.
+const textSearchMaxFields = 10
+
+var textSearchLanguages = []string{"en", "fr", "es", "pt", "it", "de", "nl"}
+
+func validateTextSearchConfigurations(fields []TextSearchConfiguration) error {
+	if len(fields) > textSearchMaxFields {
+		return fmt.Errorf("textSearchConfigurations has %d entries, the maximum is %d", len(fields), textSearchMaxFields)
+	}
+	seen := map[string]bool{}
+	for _, f := range fields {
+		if err := validateTextSearchKey(f.MetadataKey, seen); err != nil {
+			return err
+		}
+		switch {
+		case f.Language == "" || slices.Contains(textSearchLanguages, f.Language):
+		case f.Language == "zh" || f.Language == "ja" || f.Language == "ko":
+			return fmt.Errorf("language %s is not supported yet", f.Language)
+		default:
+			return fmt.Errorf("unknown language %q", f.Language)
+		}
+	}
+	return nil
+}
+
+func validateTextSearchKey(key string, seen map[string]bool) error {
+	if n := utf8.RuneCountInString(key); n < 1 || n > nonFilterableKeyMaxLength {
+		return fmt.Errorf("text-search metadataKey must be 1 to %d characters", nonFilterableKeyMaxLength)
+	}
+	if seen[key] {
+		return fmt.Errorf("metadata key %s is given more than once", key)
+	}
+	seen[key] = true
 	return nil
 }
 
