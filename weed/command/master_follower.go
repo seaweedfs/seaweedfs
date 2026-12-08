@@ -45,7 +45,6 @@ func init() {
 	mf.disableHttp = aws.Bool(false)
 	mf.metricsAddress = aws.String("")
 	mf.metricsIntervalSec = aws.Int(0)
-	mf.statisticsCacheSeconds = aws.Int(0)
 	mf.raftResumeState = aws.Bool(false)
 	mf.maxParallelVacuumPerServer = aws.Int(1)
 	mf.vacuumIntervalSeconds = aws.Int(840)

@@ -63,7 +63,6 @@ type MasterOptions struct {
 	maxParallelVacuumPerServer    *int
 	vacuumIntervalSeconds         *int
 	vacuumDeleteEmptyAfterSeconds *int
-	statisticsCacheSeconds        *int
 	// pulseSeconds       *int
 	defaultReplication *string
 	garbageThreshold   *float64
@@ -121,7 +120,6 @@ func init() {
 	m.disableHttp = cmdMaster.Flag.Bool("disableHttp", false, "disable http requests, only gRPC operations are allowed.")
 	m.metricsAddress = cmdMaster.Flag.String("metrics.address", "", "Prometheus gateway address <host>:<port>")
 	m.metricsIntervalSec = cmdMaster.Flag.Int("metrics.intervalSeconds", 15, "Prometheus push interval in seconds")
-	m.statisticsCacheSeconds = cmdMaster.Flag.Int("statisticsCacheSeconds", 5, "seconds the leader reuses the collection and cluster sizes it answers statistics requests with; 0 computes them on every request")
 	m.metricsHttpPort = cmdMaster.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	m.metricsHttpIp = cmdMaster.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	m.raftResumeState = cmdMaster.Flag.Bool("resumeState", true, "resume previous state on start master server")
@@ -602,7 +600,6 @@ func (m *MasterOptions) toMasterOption(whiteList []string) *weed_server.MasterOp
 		DisableHttp:               *m.disableHttp,
 		MetricsAddress:            *m.metricsAddress,
 		MetricsIntervalSec:        *m.metricsIntervalSec,
-		StatisticsCacheSeconds:    *m.statisticsCacheSeconds,
 		TelemetryUrl:              *m.telemetryUrl,
 		TelemetryEnabled:          *m.telemetryEnabled,
 		SingleMaster:              isSingleMasterMode(*m.peers),

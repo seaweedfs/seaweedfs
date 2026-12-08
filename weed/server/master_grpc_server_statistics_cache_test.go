@@ -15,13 +15,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
-// newCachedStatisticsMaster is newStatisticsMaster with a 5 second statistics
-// cache on a clock the returned function moves forward.
+// newCachedStatisticsMaster is newStatisticsMaster with its statistics cache
+// on a clock the returned function moves forward.
 func newCachedStatisticsMaster(t *testing.T) (ms *MasterServer, advance func(time.Duration)) {
 	t.Helper()
 
 	ms = newStatisticsMaster(t)
-	ms.option.StatisticsCacheSeconds = 5
 	now := time.Unix(1700000000, 0)
 	ms.statisticsCache.now = func() time.Time { return now }
 	return ms, func(d time.Duration) { now = now.Add(d) }
@@ -51,47 +50,207 @@ func mustStatistics(t *testing.T, ms *MasterServer, collection, replication stri
 	return resp
 }
 
-func cachedStatisticsEntries(ms *MasterServer) int {
-	ms.statisticsCache.mu.Lock()
-	defer ms.statisticsCache.mu.Unlock()
-	return len(ms.statisticsCache.entries)
+// uncachedStatistics answers from the topology as it is now the way Statistics
+// did before the cache: with walks of its own, for this request alone. It
+// neither reads nor fills the cache.
+func uncachedStatistics(ms *MasterServer, collection, replication string) *master_pb.StatisticsResponse {
+	stats := ms.Topo.CollectionVolumeStats(collection)
+	totalSize := uint64(ms.Topo.GetDiskUsages().GetMaxVolumeCount() * int64(ms.option.VolumeSizeLimitMB) * 1024 * 1024)
+	clusterUsedSize := stats.UsedSize
+	if collection != "" {
+		clusterUsedSize = ms.Topo.CollectionVolumeStats("").UsedSize
+	}
+	if freeBytes, reported := ms.Topo.FreeBytes(); reported {
+		totalSize = min(totalSize, clusterUsedSize+freeBytes)
+	}
+	var freeSize uint64
+	if totalSize > clusterUsedSize {
+		freeSize = (totalSize - clusterUsedSize) / uint64(ms.replicaCopyCount(replication))
+	}
+	return &master_pb.StatisticsResponse{
+		TotalSize:        totalSize,
+		UsedSize:         stats.UsedSize,
+		FileCount:        stats.FileCount,
+		LogicalTotalSize: stats.LogicalUsedSize + freeSize,
+		LogicalUsedSize:  stats.LogicalUsedSize,
+	}
 }
 
-// A change to the topology is not walked for until the entry is 5 seconds
-// old, and is from then on.
+// statisticsWalks counts the walks of the topology Statistics does, by the
+// collection walked: "" is the walk of the whole cluster.
+type statisticsWalks struct {
+	mu           sync.Mutex
+	byCollection map[string]int
+}
+
+func countStatisticsWalks(ms *MasterServer) *statisticsWalks {
+	w := &statisticsWalks{byCollection: map[string]int{}}
+	ms.statisticsCache.walked = func(collection string) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.byCollection[collection]++
+	}
+	return w
+}
+
+func (w *statisticsWalks) of(collection string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.byCollection[collection]
+}
+
+func (w *statisticsWalks) total() (total int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, count := range w.byCollection {
+		total += count
+	}
+	return total
+}
+
+// cachedStatisticsEntries returns how many named collections are cached, and
+// whether the aggregate of all collections is.
+func cachedStatisticsEntries(ms *MasterServer) (collections int, cluster bool) {
+	ms.statisticsCache.mu.Lock()
+	defer ms.statisticsCache.mu.Unlock()
+	collections = len(ms.statisticsCache.entries)
+	if _, cluster = ms.statisticsCache.entries[""]; cluster {
+		collections--
+	}
+	return collections, cluster
+}
+
+// A change to the topology is not walked for until the entries are
+// statisticsCacheTTL old, and is from then on.
 func TestStatisticsCacheReusesAggregateUntilExpiry(t *testing.T) {
 	ms, advance := newCachedStatisticsMaster(t)
+	collections := []string{"", "c1", "c2"}
+	statistics := func() (answers []*master_pb.StatisticsResponse) {
+		t.Helper()
+		for _, collection := range collections {
+			answers = append(answers, mustStatistics(t, ms, collection, "001"))
+		}
+		return answers
+	}
 
-	first := mustStatistics(t, ms, "", "")
-	if want := uint64(2*1000 + 14*100 + 5000); first.UsedSize != want {
-		t.Fatalf("used size: got %d, want %d", first.UsedSize, want)
+	first := statistics()
+	if want := uint64(2*1000 + 14*100 + 5000); first[0].UsedSize != want {
+		t.Fatalf("used size: got %d, want %d", first[0].UsedSize, want)
 	}
 
 	reportC2VolumeSize(ms, 9000)
-	advance(5*time.Second - time.Nanosecond)
-	if got := mustStatistics(t, ms, "", ""); !proto.Equal(got, first) {
-		t.Errorf("within the cache time: got %v, want the first answer %v", got, first)
+	advance(statisticsCacheTTL - time.Nanosecond)
+	for i, got := range statistics() {
+		if !proto.Equal(got, first[i]) {
+			t.Errorf("collection %q within the cache time: got %v, want the first answer %v", collections[i], got, first[i])
+		}
 	}
 
 	advance(time.Nanosecond)
-	recomputed := mustStatistics(t, ms, "", "")
-	if want := first.UsedSize + 4000; recomputed.UsedSize != want {
-		t.Errorf("used size after the cache time: got %d, want %d", recomputed.UsedSize, want)
+	recomputed := statistics()
+	for i, got := range recomputed {
+		if want := uncachedStatistics(ms, collections[i], "001"); !proto.Equal(got, want) {
+			t.Errorf("collection %q after the cache time: got %v, want %v", collections[i], got, want)
+		}
+		// the change reaches all three: the used size of c2 and of all
+		// collections, the space left to c1
+		if proto.Equal(got, first[i]) {
+			t.Errorf("collection %q after the cache time: still the first answer %v", collections[i], got)
+		}
 	}
 
-	// the recomputed entry is cached in turn
+	// the recomputed entries are cached in turn
 	reportC2VolumeSize(ms, 5000)
-	if got := mustStatistics(t, ms, "", ""); !proto.Equal(got, recomputed) {
-		t.Errorf("after the recomputation: got %v, want %v", got, recomputed)
+	for i, got := range statistics() {
+		if !proto.Equal(got, recomputed[i]) {
+			t.Errorf("collection %q after the recomputation: got %v, want %v", collections[i], got, recomputed[i])
+		}
+	}
+}
+
+// Requests for many collections share one walk of the cluster, and each walks
+// only its own collection besides.
+func TestStatisticsCacheSharesClusterWalkAcrossCollections(t *testing.T) {
+	const collections = 50
+
+	ms := newManyCollectionsStatisticsMaster(4, 400, collections)
+	// little room left on the disks, so the capacity is what they can still
+	// take on top of what the cluster wrote
+	reportDiskBytes(ms, 4, 8<<30, 1<<20)
+	wantTotalSize := uncachedStatistics(ms, "", "").UsedSize + 4*(1<<20)
+	now := time.Unix(1700000000, 0)
+	ms.statisticsCache.now = func() time.Time { return now }
+	walks := countStatisticsWalks(ms)
+
+	names := []string{"missing"}
+	for i := 0; i < collections; i++ {
+		names = append(names, fmt.Sprintf("c%d", i))
+	}
+	usedSizes := map[uint64]bool{}
+	for round := 0; round < 2; round++ {
+		for _, name := range names {
+			got, want := mustStatistics(t, ms, name, "001"), uncachedStatistics(ms, name, "001")
+			if !proto.Equal(got, want) {
+				t.Errorf("round %d collection %q: got %v, want %v", round, name, got, want)
+			}
+			if want.TotalSize != wantTotalSize {
+				t.Fatalf("collection %q: total size %d, want what the disks can still take %d", name, want.TotalSize, wantTotalSize)
+			}
+			usedSizes[want.UsedSize] = true
+		}
+	}
+	if len(usedSizes) != len(names) {
+		t.Fatalf("distinct used sizes: got %d, want one for each of the %d collections", len(usedSizes), len(names))
+	}
+
+	if got := walks.of(""); got != 1 {
+		t.Errorf("walks of the cluster for %d collections: got %d, want 1", len(names), got)
+	}
+	for _, name := range names {
+		if got := walks.of(name); got != 1 {
+			t.Errorf("walks of collection %q: got %d, want 1", name, got)
+		}
+	}
+	if got, want := walks.total(), 1+len(names); got != want {
+		t.Errorf("walks: got %d, want %d", got, want)
+	}
+}
+
+// The walk of the cluster is the walk of the collection "": a request for it
+// walks once.
+func TestStatisticsCacheWalksOnceForAllCollections(t *testing.T) {
+	ms, advance := newCachedStatisticsMaster(t)
+	walks := countStatisticsWalks(ms)
+
+	if got, want := mustStatistics(t, ms, "", "001"), uncachedStatistics(ms, "", "001"); !proto.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := walks.of(""); got != 1 || walks.total() != 1 {
+		t.Errorf("walks for all collections: got %d of the cluster and %d in all, want 1 and 1", got, walks.total())
+	}
+
+	// a named collection adds its own walk, on top of the cluster's unless
+	// that is cached
+	for _, wantWalks := range []int{1, 2} {
+		if got, want := mustStatistics(t, ms, "c1", "001"), uncachedStatistics(ms, "c1", "001"); !proto.Equal(got, want) {
+			t.Errorf("collection c1: got %v, want %v", got, want)
+		}
+		if cluster, c1 := walks.of(""), walks.of("c1"); cluster != wantWalks || c1 != wantWalks {
+			t.Errorf("walks after collection c1: got %d of the cluster and %d of c1, want %d of each", cluster, c1, wantWalks)
+		}
+		advance(statisticsCacheTTL)
 	}
 }
 
 func TestStatisticsCacheComputesOnceForConcurrentMisses(t *testing.T) {
 	var cache statisticsCache
+	// nothing expires, however long the callers take
+	cache.now = func() time.Time { return time.Time{} }
 	var computations atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
-	want := statisticsAggregate{totalSize: 42, clusterUsedSize: 7}
-	compute := func() statisticsAggregate {
+	want := statisticsAggregate{totalSize: 42}
+	want.stats.UsedSize = 7
+	compute := func(string) statisticsAggregate {
 		if computations.Add(1) == 1 {
 			close(entered)
 		}
@@ -106,7 +265,7 @@ func TestStatisticsCacheComputesOnceForConcurrentMisses(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = cache.get("c1", time.Minute, time.Time{}, compute)
+			results[i] = cache.get("c1", time.Time{}, compute)
 		}()
 	}
 	<-entered
@@ -125,15 +284,16 @@ func TestStatisticsCacheComputesOnceForConcurrentMisses(t *testing.T) {
 	}
 }
 
-// Concurrent Statistics calls on an empty cache all get the uncached answer.
+// Concurrent Statistics calls on an empty cache all get the uncached answer,
+// from one walk of the cluster and one of each collection.
 func TestStatisticsCacheConcurrentCalls(t *testing.T) {
-	ms := newStatisticsMaster(t)
+	ms, _ := newCachedStatisticsMaster(t)
+	walks := countStatisticsWalks(ms)
 	want := map[string]*master_pb.StatisticsResponse{}
 	collections := []string{"", "c1", "c2"}
 	for _, collection := range collections {
-		want[collection] = mustStatistics(t, ms, collection, "001")
+		want[collection] = uncachedStatistics(ms, collection, "001")
 	}
-	ms.option.StatisticsCacheSeconds = 5
 
 	var wg sync.WaitGroup
 	for i := 0; i < 48; i++ {
@@ -155,20 +315,84 @@ func TestStatisticsCacheConcurrentCalls(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+
+	for _, collection := range collections {
+		if got := walks.of(collection); got != 1 {
+			t.Errorf("walks of collection %q: got %d, want 1", collection, got)
+		}
+	}
 }
 
-// Every collection has its own entry, and one entry answers every replication
-// with what an uncached call returns for it.
+// A caller that arrives after a leader change does not wait for, or get the
+// result of, a walk that started before it.
+func TestStatisticsCacheDoesNotShareWalkAcrossLeaderChange(t *testing.T) {
+	ms, _ := newCachedStatisticsMaster(t)
+	walks := countStatisticsWalks(ms)
+	count := ms.statisticsCache.walked
+	// the first walk, of the cluster, stays in flight until released
+	entered, release := make(chan struct{}), make(chan struct{})
+	var walking atomic.Bool
+	ms.statisticsCache.walked = func(collection string) {
+		count(collection)
+		if walking.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	statistics := func() <-chan *master_pb.StatisticsResponse {
+		done := make(chan *master_pb.StatisticsResponse, 1)
+		go func() {
+			resp, err := ms.Statistics(context.Background(), &master_pb.StatisticsRequest{Collection: "c2"})
+			if err != nil {
+				t.Errorf("Statistics: %v", err)
+			}
+			done <- resp
+		}()
+		return done
+	}
+
+	before := statistics()
+	<-entered
+
+	reportC2VolumeSize(ms, 9000)
+	ms.Topo.SetLastLeaderChangeTime(time.Now())
+	want := uncachedStatistics(ms, "c2", "")
+	select {
+	case got := <-statistics():
+		if !proto.Equal(got, want) {
+			t.Errorf("after the leader change: got %v, want %v", got, want)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the caller after the leader change waited for the walk in flight since before it")
+	}
+	if cluster, c2 := walks.of(""), walks.of("c2"); cluster != 2 || c2 != 1 {
+		t.Errorf("walks with the first still in flight: got %d of the cluster and %d of c2, want 2 and 1", cluster, c2)
+	}
+
+	close(release)
+	<-before
+	// what the walks from before the leader change end with replaces nothing
+	// that was cached after it
+	if got := mustStatistics(t, ms, "c2", ""); !proto.Equal(got, want) {
+		t.Errorf("after the walk in flight ended: got %v, want %v", got, want)
+	}
+	if cluster, c2 := walks.of(""), walks.of("c2"); cluster != 2 || c2 != 2 {
+		t.Errorf("walks in the end: got %d of the cluster and %d of c2, want 2 and 2", cluster, c2)
+	}
+}
+
+// Every collection has its own entry, and its entry and the cluster's answer
+// every replication with what an uncached call returns for it.
 func TestStatisticsCachePerCollectionAndReplication(t *testing.T) {
 	ms, _ := newCachedStatisticsMaster(t)
 	collections := []string{"", "c1", "c2", "missing"}
 	replications := []string{"", "001", "002", "not-a-replication"}
 
-	ms.option.StatisticsCacheSeconds = 0
 	want := map[[2]string]*master_pb.StatisticsResponse{}
 	for _, collection := range collections {
 		for _, replication := range replications {
-			want[[2]string{collection, replication}] = mustStatistics(t, ms, collection, replication)
+			want[[2]string{collection, replication}] = uncachedStatistics(ms, collection, replication)
 		}
 	}
 	if a, b := want[[2]string{"c1", ""}], want[[2]string{"c1", "002"}]; a.LogicalTotalSize <= b.LogicalTotalSize {
@@ -178,12 +402,12 @@ func TestStatisticsCachePerCollectionAndReplication(t *testing.T) {
 		t.Fatalf("used size of c1 and c2: both %d", a.UsedSize)
 	}
 
-	ms.option.StatisticsCacheSeconds = 5
+	walks := countStatisticsWalks(ms)
 	for _, collection := range collections {
 		mustStatistics(t, ms, collection, "")
 	}
-	if got := cachedStatisticsEntries(ms); got != len(collections) {
-		t.Fatalf("cached entries: got %d, want %d", got, len(collections))
+	if got, cluster := cachedStatisticsEntries(ms); got != len(collections)-1 || !cluster {
+		t.Fatalf("cached entries: got %d collections and cluster %v, want %d and true", got, cluster, len(collections)-1)
 	}
 	// the answers below come from the entries above
 	reportC2VolumeSize(ms, 9000)
@@ -195,23 +419,8 @@ func TestStatisticsCachePerCollectionAndReplication(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestStatisticsCacheDisabled(t *testing.T) {
-	for _, seconds := range []int{0, -1} {
-		t.Run(fmt.Sprintf("%d seconds", seconds), func(t *testing.T) {
-			ms := newStatisticsMaster(t)
-			ms.option.StatisticsCacheSeconds = seconds
-
-			first := mustStatistics(t, ms, "c2", "")
-			reportC2VolumeSize(ms, 9000)
-			if got, want := mustStatistics(t, ms, "c2", "").UsedSize, first.UsedSize+4000; got != want {
-				t.Errorf("used size right after the change: got %d, want %d", got, want)
-			}
-			if got := cachedStatisticsEntries(ms); got != 0 {
-				t.Errorf("cached entries: got %d, want 0", got)
-			}
-		})
+	if got := walks.total(); got != len(collections) {
+		t.Errorf("walks: got %d, want %d", got, len(collections))
 	}
 }
 
@@ -221,35 +430,50 @@ func TestStatisticsCacheDropsExpiredEntries(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		mustStatistics(t, ms, fmt.Sprintf("missing-%d", i), "")
 	}
-	if got := cachedStatisticsEntries(ms); got != 100 {
-		t.Fatalf("cached entries: got %d, want 100", got)
+	if got, cluster := cachedStatisticsEntries(ms); got != 100 || !cluster {
+		t.Fatalf("cached entries: got %d collections and cluster %v, want 100 and true", got, cluster)
 	}
 
-	advance(5 * time.Second)
+	advance(statisticsCacheTTL)
 	mustStatistics(t, ms, "c1", "")
-	if got := cachedStatisticsEntries(ms); got != 1 {
-		t.Errorf("cached entries once the others expired: got %d, want 1", got)
+	if got, cluster := cachedStatisticsEntries(ms); got != 1 || !cluster {
+		t.Errorf("cached entries once the others expired: got %d collections and cluster %v, want 1 and true", got, cluster)
+	}
+
+	// a request for all collections sweeps as well
+	advance(statisticsCacheTTL)
+	mustStatistics(t, ms, "", "")
+	if got, cluster := cachedStatisticsEntries(ms); got != 0 || !cluster {
+		t.Errorf("cached entries once all expired: got %d collections and cluster %v, want 0 and true", got, cluster)
 	}
 }
 
 func TestStatisticsCacheIsCapped(t *testing.T) {
 	ms, advance := newCachedStatisticsMaster(t)
+	walks := countStatisticsWalks(ms)
 
 	for i := 0; i < statisticsCacheMaxEntries+50; i++ {
 		mustStatistics(t, ms, fmt.Sprintf("missing-%d", i), "")
 	}
-	if got := cachedStatisticsEntries(ms); got != statisticsCacheMaxEntries {
-		t.Errorf("cached entries: got %d, want %d", got, statisticsCacheMaxEntries)
+	if got, cluster := cachedStatisticsEntries(ms); got != statisticsCacheMaxEntries || !cluster {
+		t.Errorf("cached entries: got %d collections and cluster %v, want %d and true", got, cluster, statisticsCacheMaxEntries)
 	}
 
-	// a collection that found the cache full is still answered, and is cached
-	// once there is room
-	first := mustStatistics(t, ms, "c2", "")
+	// a collection that found the cache full is still answered, from a walk
+	// of its own each time and the cached one of the cluster
+	if got, want := mustStatistics(t, ms, "c2", ""), uncachedStatistics(ms, "c2", ""); !proto.Equal(got, want) {
+		t.Errorf("with a full cache: got %v, want %v", got, want)
+	}
 	reportC2VolumeSize(ms, 9000)
-	if got, want := mustStatistics(t, ms, "c2", "").UsedSize, first.UsedSize+4000; got != want {
+	if got, want := mustStatistics(t, ms, "c2", "").UsedSize, uint64(9000); got != want {
 		t.Errorf("used size with a full cache: got %d, want %d", got, want)
 	}
-	advance(5 * time.Second)
+	if cluster, c2 := walks.of(""), walks.of("c2"); cluster != 1 || c2 != 2 {
+		t.Errorf("walks with a full cache: got %d of the cluster and %d of c2, want 1 and 2", cluster, c2)
+	}
+
+	// and is cached once there is room
+	advance(statisticsCacheTTL)
 	cached := mustStatistics(t, ms, "c2", "")
 	reportC2VolumeSize(ms, 5000)
 	if got := mustStatistics(t, ms, "c2", ""); !proto.Equal(got, cached) {
@@ -259,7 +483,9 @@ func TestStatisticsCacheIsCapped(t *testing.T) {
 
 func TestStatisticsCacheNotLeader(t *testing.T) {
 	ms, _ := newCachedStatisticsMaster(t)
-	first := mustStatistics(t, ms, "c2", "")
+	for _, collection := range []string{"", "c2"} {
+		mustStatistics(t, ms, collection, "")
+	}
 
 	ms.Topo.RaftServer = followerRaftServer{}
 	resp, err := ms.Statistics(context.Background(), &master_pb.StatisticsRequest{Collection: "c2"})
@@ -267,23 +493,25 @@ func TestStatisticsCacheNotLeader(t *testing.T) {
 		t.Fatalf("Statistics on a follower: got %v, %v, want %v", resp, err, raft.NotLeaderError)
 	}
 
-	// what was cached before the leader change is not served after it
+	// what was cached before the leader change is not served after it, of the
+	// collection or of the cluster
 	reportC2VolumeSize(ms, 9000)
 	ms.Topo.SetLastLeaderChangeTime(time.Now())
 	ms.Topo.RaftServer = leaderRaftServer{}
-	if got, want := mustStatistics(t, ms, "c2", "").UsedSize, first.UsedSize+4000; got != want {
-		t.Errorf("used size after regaining leadership: got %d, want %d", got, want)
+	for _, collection := range []string{"c2", "", "c1"} {
+		if got, want := mustStatistics(t, ms, collection, ""), uncachedStatistics(ms, collection, ""); !proto.Equal(got, want) {
+			t.Errorf("collection %q after regaining leadership: got %v, want %v", collection, got, want)
+		}
 	}
-	if got := cachedStatisticsEntries(ms); got != 1 {
-		t.Errorf("cached entries: got %d, want 1", got)
+	if got, cluster := cachedStatisticsEntries(ms); got != 2 || !cluster {
+		t.Errorf("cached entries: got %d collections and cluster %v, want 2 and true", got, cluster)
 	}
 }
 
-// newBenchmarkStatisticsMaster returns a leader master over 20 nodes holding
-// 20000 volumes of 10 collections, each volume on two nodes.
-func newBenchmarkStatisticsMaster() *MasterServer {
-	const nodes, volumes, collections = 20, 20000, 10
-
+// newManyCollectionsStatisticsMaster returns a leader master over nodes
+// holding volumes spread evenly over collections c0, c1 and so on, each volume
+// on two nodes.
+func newManyCollectionsStatisticsMaster(nodes, volumes, collections int) *MasterServer {
 	ms := newLeaderMaster()
 	ms.option.VolumeSizeLimitMB = 1024
 	rack := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1")
@@ -302,37 +530,83 @@ func newBenchmarkStatisticsMaster() *MasterServer {
 	}
 	for node, nodeVolumes := range perNode {
 		host := fmt.Sprintf("127.0.0.%d", node+1)
-		dn := rack.GetOrCreateDataNode(host, 34534, 0, host, "", map[string]uint32{"": 2 * volumes})
+		dn := rack.GetOrCreateDataNode(host, 34534, 0, host, "", map[string]uint32{"": uint32(2 * volumes)})
 		dn.LastSeen = time.Now().Unix() - 61
 		ms.Topo.SyncDataNodeRegistration(nodeVolumes, dn)
 	}
 	return ms
 }
 
+// BenchmarkStatistics runs over 20 nodes holding 20000 volumes. The requests
+// are for one collection of 10, or for each of 100 collections in turn. The
+// uncached cases do the walks every call did before the cache. In the last
+// case the clock moves on so that every collection is asked about once per
+// cache time, and every request finds its collection's entry expired.
 func BenchmarkStatistics(b *testing.B) {
-	ms := newBenchmarkStatisticsMaster()
-	req := &master_pb.StatisticsRequest{Collection: "c1", Replication: "001"}
-	uncached, err := ms.Statistics(context.Background(), req)
-	if err != nil {
-		b.Fatalf("Statistics: %v", err)
-	}
-	if uncached.FileCount == 0 {
-		b.Fatalf("the collection holds no files: %v", uncached)
-	}
+	const nodes, volumes = 20, 20000
 
-	for _, seconds := range []int{0, 5} {
-		b.Run(fmt.Sprintf("cacheSeconds=%d", seconds), func(b *testing.B) {
-			ms.option.StatisticsCacheSeconds = seconds
+	for _, bench := range []struct {
+		name             string
+		collections      int
+		rotate           bool
+		uncached         bool
+		oncePerCacheTime bool
+	}{
+		{name: "oneCollection/uncached", collections: 10, uncached: true},
+		{name: "oneCollection/cached", collections: 10},
+		{name: "rotating100Collections/uncached", collections: 100, rotate: true, uncached: true},
+		{name: "rotating100Collections/cached", collections: 100, rotate: true},
+		{name: "rotating100Collections/cached/eachOncePerCacheTime", collections: 100, rotate: true, oncePerCacheTime: true},
+	} {
+		ms := newManyCollectionsStatisticsMaster(nodes, volumes, bench.collections)
+		requests := []*master_pb.StatisticsRequest{{Collection: "c1", Replication: "001"}}
+		if bench.rotate {
+			requests = requests[:0]
+			for i := 0; i < bench.collections; i++ {
+				requests = append(requests, &master_pb.StatisticsRequest{Collection: fmt.Sprintf("c%d", i), Replication: "001"})
+			}
+		}
+		uncached := make([]*master_pb.StatisticsResponse, len(requests))
+		for i, req := range requests {
+			uncached[i] = uncachedStatistics(ms, req.Collection, req.Replication)
+			if uncached[i].FileCount == 0 {
+				b.Fatalf("collection %q holds no files: %v", req.Collection, uncached[i])
+			}
+		}
+		now := time.Now()
+		if bench.oncePerCacheTime {
+			ms.statisticsCache.now = func() time.Time { return now }
+		}
+		var clusterWalks int
+		ms.statisticsCache.walked = func(collection string) {
+			if collection == "" {
+				clusterWalks++
+			}
+		}
+
+		b.Run(bench.name, func(b *testing.B) {
+			clusterWalks = 0
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				resp, err := ms.Statistics(context.Background(), req)
+				n := i % len(requests)
+				if bench.uncached {
+					cluster := ms.collectStatistics("")
+					stats := ms.collectStatistics(requests[n].Collection).stats
+					if stats.UsedSize != uncached[n].UsedSize || cluster.totalSize != uncached[n].TotalSize {
+						b.Fatalf("got %+v of %+v, want %v", stats, cluster, uncached[n])
+					}
+					continue
+				}
+				resp, err := ms.Statistics(context.Background(), requests[n])
 				if err != nil {
 					b.Fatalf("Statistics: %v", err)
 				}
-				if resp.UsedSize != uncached.UsedSize || resp.LogicalTotalSize != uncached.LogicalTotalSize {
-					b.Fatalf("got %v, want %v", resp, uncached)
+				if resp.UsedSize != uncached[n].UsedSize || resp.LogicalTotalSize != uncached[n].LogicalTotalSize {
+					b.Fatalf("got %v, want %v", resp, uncached[n])
 				}
+				now = now.Add(statisticsCacheTTL / time.Duration(len(requests)))
 			}
+			b.ReportMetric(float64(clusterWalks)/float64(b.N), "clusterwalks/op")
 		})
 	}
 }

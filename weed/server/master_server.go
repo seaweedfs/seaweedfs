@@ -82,9 +82,6 @@ type MasterOption struct {
 	// server of a single-master weed server or weed mini). Other reporters
 	// are still admitted.
 	ExpectedReporterAddr string
-	// StatisticsCacheSeconds is how long the leader reuses the aggregates
-	// behind a Statistics answer; 0 computes them on every call.
-	StatisticsCacheSeconds int
 }
 
 type MasterServer struct {
