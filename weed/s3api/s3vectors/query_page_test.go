@@ -31,6 +31,9 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 		return nil, f.err
 	}
 	resp := &vector_pb.QueryVectorsResponse{Version: f.version}
+	if req.PageLeaseSeconds > 0 && f.version > 0 {
+		resp.PageLease = "weed-vector-page-9-" + req.RequestDigest + "-x"
+	}
 	for i := 0; i < f.hits; i++ {
 		resp.Vectors = append(resp.Vectors, &vector_pb.QueryResult{Key: fmt.Sprintf("k%03d", i), Distance: float32(i)})
 	}
@@ -38,9 +41,13 @@ func (f *pagedFake) QueryVectors(ctx context.Context, req *vector_pb.QueryVector
 }
 
 func pagedServer(t *testing.T, engine *pagedFake) *Server {
+	return pagedServerWith(t, engine, allowAllAuth{})
+}
+
+func pagedServerWith(t *testing.T, engine *pagedFake, auth S3Authenticator) *Server {
 	t.Helper()
 	fs := s3tablestest.Start(t)
-	s := NewServer(s3tables.NewManagerClient(fs.Client), allowAllAuth{}, engine)
+	s := NewServer(s3tables.NewManagerClient(fs.Client), auth, engine)
 	if w := postJSON(t, s.handleCreateVectorBucket, &CreateVectorBucketRequest{VectorBucketName: "vec-bucket"}); w.Code != http.StatusOK {
 		t.Fatalf("create bucket: %d %s", w.Code, w.Body.String())
 	}
@@ -78,18 +85,21 @@ func TestQueryVectorsServesPageTokens(t *testing.T) {
 
 	w := postJSON(t, s.handleQueryVectors, pagedQuery(""))
 	keys, next := queryPageKeys(t, w.Body)
-	if w.Code != http.StatusOK || len(keys) != 250 || next != "" {
-		t.Fatalf("first query: %d, %d hits, nextToken %q", w.Code, len(keys), next)
+	if w.Code != http.StatusOK || len(keys) != 100 || keys[0] != "k000" || next == "" {
+		t.Fatalf("first page: %d %v nextToken %q", w.Code, keys, next)
+	}
+	first := engine.seen[0]
+	if first.PageLeaseSeconds != uint32(queryPageLease/time.Second) || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(first.RequestDigest) {
+		t.Fatalf("first page engine request: lease seconds %d digest %q", first.PageLeaseSeconds, first.RequestDigest)
 	}
 
-	token := queryPage{Lease: "weed-vector-page-1-ab-c", Version: 7, Offset: 100}.token()
-	w = postJSON(t, s.handleQueryVectors, pagedQuery(token))
+	w = postJSON(t, s.handleQueryVectors, pagedQuery(next))
 	keys, next = queryPageKeys(t, w.Body)
 	if w.Code != http.StatusOK || len(keys) != 100 || keys[0] != "k100" || keys[99] != "k199" || next == "" {
 		t.Fatalf("second page: %d %v nextToken %q", w.Code, keys, next)
 	}
 	sent := engine.seen[len(engine.seen)-1]
-	if sent.Table.Version != 7 || sent.PageLease != "weed-vector-page-1-ab-c" || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(sent.RequestDigest) {
+	if sent.Table.Version != 7 || sent.PageLease != "weed-vector-page-9-"+first.RequestDigest+"-x" || sent.RequestDigest != first.RequestDigest || sent.PageLeaseSeconds != 0 {
 		t.Fatalf("engine request: version %d lease %q digest %q", sent.Table.Version, sent.PageLease, sent.RequestDigest)
 	}
 
@@ -118,6 +128,7 @@ func TestQueryVectorsRejectsUnservablePageTokens(t *testing.T) {
 		{"other request", token, &pagedFake{err: status.Error(codes.InvalidArgument, "the page lease does not match this request")}, http.StatusBadRequest, "ValidationException"},
 		{"version gone", token, &pagedFake{err: status.Error(codes.NotFound, "version not found")}, http.StatusBadRequest, "ValidationException"},
 		{"older engine", token, &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
+		{"older engine first page", "", &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.engine.fakeVectors = newFakeVectors(0)
@@ -160,5 +171,17 @@ func TestQueryDigestCoversThePagedRequest(t *testing.T) {
 		if digest == want {
 			t.Errorf("%s does not change the digest", name)
 		}
+	}
+}
+
+func TestQueryVectorsFitsOnePageWithoutToken(t *testing.T) {
+	engine := &pagedFake{fakeVectors: newFakeVectors(0), hits: 100, version: 7}
+	s := pagedServer(t, engine)
+	q := pagedQuery("")
+	q.TopK = 100
+	w := postJSON(t, s.handleQueryVectors, q)
+	keys, next := queryPageKeys(t, w.Body)
+	if w.Code != http.StatusOK || len(keys) != 100 || next != "" || engine.seen[0].PageLeaseSeconds != 0 {
+		t.Fatalf("%d, %d hits, nextToken %q, lease seconds %d", w.Code, len(keys), next, engine.seen[0].PageLeaseSeconds)
 	}
 }

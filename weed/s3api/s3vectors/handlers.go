@@ -2218,10 +2218,14 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		ReturnMetadata: req.ReturnMetadata,
 		ReturnDistance: req.ReturnDistance,
 	}
+	digest := queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
 	if page != nil {
 		query.Table.Version = page.Version
 		query.PageLease = page.Lease
-		query.RequestDigest = queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
+		query.RequestDigest = digest
+	} else if req.TopK > queryPageSize {
+		query.PageLeaseSeconds = uint32(queryPageLease / time.Second)
+		query.RequestDigest = digest
 	}
 	resp, err := s.queryVectors(w, r, query, indexedOnly)
 	if page != nil {
@@ -2234,6 +2238,11 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}
 		}
+	} else if err == nil && query.PageLeaseSeconds > 0 {
+		if resp.PageLease == "" || resp.Version == 0 {
+			err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
+		}
+		page = &queryPage{Lease: resp.PageLease, Version: resp.Version}
 	}
 	if err != nil {
 		vectorErr(w, r, arns, err)
