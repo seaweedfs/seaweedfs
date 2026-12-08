@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -167,7 +168,12 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 	// An index deleted and created again under the name meanwhile took the
 	// added field unmarked.
 	if len(update.Add) > 0 {
-		if current, err := s.indexRecord(r.Context(), arns.bucket, arns.index); err == nil && !hasTextSearch(current) {
+		current, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
+		if err != nil && !strings.HasPrefix(catalogErrCode(err), "NoSuch") {
+			catalogErr(w, err)
+			return
+		}
+		if err == nil && !hasTextSearch(current) {
 			if err := s.markTextSearch(r.Context(), arns, current); err != nil {
 				catalogErr(w, err)
 				return

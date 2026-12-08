@@ -1,9 +1,11 @@
 package s3vectors
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -295,5 +297,42 @@ func TestAnAddLandingOnARecreatedIndexMarksIt(t *testing.T) {
 	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
 	if !hasTextSearch(record) {
 		t.Fatal("the index that took the field is not marked")
+	}
+}
+
+// When the record cannot be read after the engine took the add, the request
+// fails rather than reporting success on an index that may be unmarked, and a
+// retry marks it.
+func TestAnAddWhoseRecordCannotBeReadAgainFails(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine.onUpdate = func() {
+		engine.onUpdate = nil
+		if w := postJSON(t, s.handleDeleteIndex, &DeleteIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK {
+			t.Fatalf("delete index: %d %s", w.Code, w.Body.String())
+		}
+		if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+			t.Fatalf("create index again: %d %s", w.Code, w.Body.String())
+		}
+		cancel()
+	}
+	add := updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)
+	body, _ := json.Marshal(add)
+	w := httptest.NewRecorder()
+	s.handleUpdateMetadataConfiguration(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(ctx))
+	if w.Code == http.StatusOK {
+		t.Fatal("an add whose record could not be read again reported success")
+	}
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusOK {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) {
+		t.Fatal("the retry left the index unmarked")
 	}
 }
