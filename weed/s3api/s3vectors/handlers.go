@@ -1312,6 +1312,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
+	if len(textFields) == 0 {
+		s.markRacedTextSearch(r.Context(), arns)
+	}
 	writeJSON(w, http.StatusOK, &CreateIndexResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
 

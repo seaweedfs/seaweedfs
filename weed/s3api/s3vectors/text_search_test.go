@@ -119,8 +119,9 @@ func TestGetIndexWithoutTextSearchSkipsTheEngine(t *testing.T) {
 	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
 		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
 	}
-	if w := postJSON(t, s.handleGetIndex, &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK || engine.lookups != 0 {
-		t.Fatalf("GetIndex: %d %s after %d engine lookups", w.Code, w.Body.String(), engine.lookups)
+	lookups := engine.lookups
+	if w := postJSON(t, s.handleGetIndex, &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK || engine.lookups != lookups {
+		t.Fatalf("GetIndex: %d %s after %d engine lookups", w.Code, w.Body.String(), engine.lookups-lookups)
 	}
 }
 
@@ -303,8 +304,9 @@ func TestDeletingFromAPlainIndexLeavesItPlain(t *testing.T) {
 	if hasTextSearch(record) || len(engine.updates) != 0 {
 		t.Fatalf("a refused delete marked the index or reached the engine: %v", engine.updates)
 	}
-	if w := postJSON(t, s.handleGetIndex, &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK || engine.lookups != 0 {
-		t.Fatalf("GetIndex: %d %s after %d engine lookups", w.Code, w.Body.String(), engine.lookups)
+	lookups := engine.lookups
+	if w := postJSON(t, s.handleGetIndex, &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: "idx"}); w.Code != http.StatusOK || engine.lookups != lookups {
+		t.Fatalf("GetIndex: %d %s after %d engine lookups", w.Code, w.Body.String(), engine.lookups-lookups)
 	}
 }
 
@@ -446,6 +448,16 @@ func TestUpdateMetadataConfigurationWaitsForCreateIndex(t *testing.T) {
 	record, _ = s.indexRecord(context.Background(), "vec-bucket", "idx")
 	if hasTextSearch(record) {
 		t.Fatal("the recreated index being created was marked")
+	}
+
+	// The create finishes after the add's 409 and marks the field the add
+	// left in its engine table.
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create finishing after the add: %d %s", w.Code, w.Body.String())
+	}
+	record, _ = s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) || indexInitializing(record) {
+		t.Fatalf("the finished index hides the added field: %v", record["metadata"])
 	}
 }
 
