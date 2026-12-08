@@ -312,7 +312,10 @@ func TestGivingBackPastAFileThatFailsToReset(t *testing.T) {
 	layer, i := cache.oldestHeldFile()
 	oldest := layer.diskCaches[i]
 	// A directory in the place of its index: the reset truncates the data,
-	// then cannot open the file again.
+	// then cannot open the file again. The file is closed first, so its
+	// index can be replaced on Windows too; giving back takes a closed file
+	// that holds disk space once its layer's retry is due, as it is here.
+	oldest.Shutdown()
 	if err := os.Remove(oldest.fileName + ".idx"); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +355,9 @@ func TestGivingBackRetriesAFileItCouldNotTruncate(t *testing.T) {
 	layer, i := cache.oldestHeldFile()
 	oldest := layer.diskCaches[i]
 	// A directory in the place of its data file: truncating it fails, so the
-	// file still holds its disk space.
+	// file still holds its disk space. The file is closed first, so its data
+	// file can be replaced on Windows too.
+	oldest.Shutdown()
 	dat := oldest.fileName + ".dat"
 	if err := os.Remove(dat); err != nil {
 		t.Fatal(err)
