@@ -115,17 +115,41 @@ func TestCompactionDropsReservations(t *testing.T) {
 	}
 }
 
-func TestMergedDrawsKeepTheFirstExpiry(t *testing.T) {
+func backdateReservation(vl *VolumeLayout, by time.Duration) (until time.Time) {
+	vl.accessLock.Lock()
+	defer vl.accessLock.Unlock()
+	r := &vl.sizeTracking[1].reservations[0]
+	r.since, r.until = r.since.Add(-by), r.until.Add(-by)
+	return r.until
+}
+
+func TestMergedDrawHoldsItsBytesUntilItsOwnExpiry(t *testing.T) {
 	_, vl := setupPickTest(t, reservationLayout, 100000)
 	vl.reserveAssign(1, 100)
-	vl.accessLock.RLock()
-	first := vl.sizeTracking[1].reservations[0].until
-	vl.accessLock.RUnlock()
+	firstUntil := backdateReservation(vl, 500*time.Millisecond)
 	vl.reserveAssign(1, 100)
+
+	vl.accessLock.Lock()
+	defer vl.accessLock.Unlock()
+	st := vl.sizeTracking[1]
+	if len(st.reservations) != 1 || st.reservations[0].size != 200 {
+		t.Fatalf("reservations %+v: want the two draws merged", st.reservations)
+	}
+	if floor := st.reservedFloor(firstUntil.Add(250 * time.Millisecond)); floor != 2200 {
+		t.Fatalf("floor %d between the two draws' expiries, want 2200", floor)
+	}
+}
+
+func TestDrawsASecondApartAreNotMerged(t *testing.T) {
+	_, vl := setupPickTest(t, reservationLayout, 100000)
+	vl.reserveAssign(1, 100)
+	backdateReservation(vl, 1500*time.Millisecond)
+	vl.reserveAssign(1, 100)
+
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
-	if rs := vl.sizeTracking[1].reservations; len(rs) != 1 || rs[0].size != 200 || !rs[0].until.Equal(first) {
-		t.Fatalf("reservations %+v: a draw merged into another must not push its expiry out", rs)
+	if rs := vl.sizeTracking[1].reservations; len(rs) != 2 {
+		t.Fatalf("reservations %+v: a draw a second after a reservation began must not extend it", rs)
 	}
 }
 
@@ -136,9 +160,7 @@ func TestLaterDrawKeepsItsOwnBase(t *testing.T) {
 	advanceSizeTrackingClock(vl, 1, 3*time.Second)
 	vl.UpdateVolumeSize(1, 3000, 0, true)
 
-	vl.accessLock.Lock()
-	vl.sizeTracking[1].reservations[0].until = time.Now().Add(batchReservationTTL - 2*time.Second)
-	vl.accessLock.Unlock()
+	backdateReservation(vl, 2*time.Second)
 	vl.reserveAssign(1, 100)
 	vl.RecordAssign(1, 100)
 	advanceSizeTrackingClock(vl, 1, 3*time.Second)

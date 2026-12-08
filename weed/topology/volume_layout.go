@@ -52,7 +52,8 @@ type volumeSizeTracking struct {
 type sizeReservation struct {
 	base  uint64 // reported size at the draw
 	size  uint64
-	until time.Time
+	since time.Time // first draw merged into it
+	until time.Time // last merged draw's expiry
 }
 
 // batchReservationTTL covers the longest a filer hands out ids from one draw.
@@ -606,10 +607,11 @@ func (vl *VolumeLayout) reserveAssign(vid needle.VolumeId, size uint64) (reached
 	}
 	now := time.Now()
 	until := now.Add(batchReservationTTL)
-	if n := len(st.reservations); n > 0 && st.reservations[n-1].base == st.reportedSize && until.Sub(st.reservations[n-1].until) < time.Second {
+	if n := len(st.reservations); n > 0 && st.reservations[n-1].base == st.reportedSize && now.Sub(st.reservations[n-1].since) < time.Second {
 		st.reservations[n-1].size += size
+		st.reservations[n-1].until = until
 	} else {
-		st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, until: until})
+		st.reservations = append(st.reservations, sizeReservation{base: st.reportedSize, size: size, since: now, until: until})
 	}
 	st.effectiveSize = max(st.effectiveSize, st.reservedFloor(now))
 	return vl.checkAssignedCapacity(vid, st)
