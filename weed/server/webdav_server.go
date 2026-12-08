@@ -328,6 +328,12 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	if r.Method == "MOVE" && len(r.Header.Values("Overwrite")) == 0 {
 		r.Header.Set("Overwrite", "T")
 	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost:
+		if h.refuseEncryptedRead(w, r) {
+			return
+		}
+	}
 	next := h.next
 	if r.Method == "MOVE" {
 		next = h.moveHandler(r)
@@ -358,6 +364,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			} else {
 				w.WriteHeader(http.StatusInternalServerError)
 			}
+			return
+		}
+		if r.Method == "COPY" && h.refuseEncryptedCopy(w, r, fi) {
 			return
 		}
 		// a file copied onto a collection URL ("dir/") is created without the
@@ -411,6 +420,7 @@ type FileInfo struct {
 	etag         string
 	md5          []byte // content MD5 when the filer has it
 	isDirectory  bool
+	encrypted    bool // an S3 server-side encrypted file: the stored bytes are ciphertext
 }
 
 func (fi *FileInfo) Name() string       { return fi.name }
@@ -839,6 +849,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		etag:         contentETag(entry),
 		md5:          contentMd5(entry),
 		isDirectory:  entry.IsDirectory,
+		encrypted:    !entry.IsDirectory && entry.SSEType() != filer_pb.SSEType_NONE,
 	}
 
 	if fp == "/" {
@@ -1003,6 +1014,9 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 	}
 	if err != nil {
 		return 0, err
+	}
+	if f.entry.SSEType() != filer_pb.SSEType_NONE {
+		return 0, errEncryptedContent
 	}
 	fileSize := int64(filer.FileSize(f.entry))
 	if fileSize == 0 {
