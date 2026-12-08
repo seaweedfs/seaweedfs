@@ -147,11 +147,14 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 			vectorErr(w, r, arns, err)
 			return
 		}
-	}
-	// Marked before the engine records the change, so GetIndex never hides
-	// a field the engine holds.
-	if err := s.markTextSearch(r.Context(), arns, record); err != nil {
-		catalogErr(w, err)
+		// Marked before the engine records the change, so GetIndex never
+		// hides a field the engine holds.
+		if err := s.markTextSearch(r.Context(), arns, record); err != nil {
+			catalogErr(w, err)
+			return
+		}
+	} else if !hasTextSearch(record) {
+		writeError(w, http.StatusBadRequest, "ValidationException", update.Delete[0]+" is not a text-search field")
 		return
 	}
 	if _, err := s.vectors.UpdateTextSearchFields(r.Context(), update); err != nil {
