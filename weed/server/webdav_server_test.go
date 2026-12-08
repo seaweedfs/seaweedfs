@@ -247,8 +247,11 @@ func startFakeWebDavFiler(t *testing.T, impl filer_pb.SeaweedFilerServer) pb.Ser
 	filer_pb.RegisterSeaweedFilerServer(srv, impl)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
-	port := lis.Addr().(*net.TCPAddr).Port
-	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", port))
+	address := pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port))
+	// The gRPC connection cache is process-wide: a failed channel another test
+	// left for this port would fail the first RPC with a stale "connection refused".
+	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+	return address
 }
 
 // WebDavFile.Read must fail when chunk manifest resolution fails, instead of streaming zeros.

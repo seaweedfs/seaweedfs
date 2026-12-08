@@ -77,6 +77,9 @@ func filerPortsBesideS3() []int {
 	return ports
 }
 
+// assignBatchUsage documents -assignBatch, shared by weed filer, server and mini.
+const assignBatchUsage = "hand out upload file ids from batches drawn from the master, so uploads continue through a master leader change; false asks the master for every upload"
+
 // allowUntrustedRemoteEndpointsUsage documents the flag shared by the filer and
 // S3 gateway, whose remote-mount read paths dial the mounted endpoint directly.
 const allowUntrustedRemoteEndpointsUsage = "if true, a read of a remote-only entry accepts arbitrary remote S3 endpoints including loopback / link-local hosts. Default rejects internal / metadata endpoints."
@@ -154,6 +157,7 @@ type FilerOptions struct {
 
 	allowUntrustedRemoteEndpoints *bool
 	remoteCacheEvictThreshold     *float64
+	assignBatch                   *bool
 	// shutdownCtx, when non-nil, tells startFiler to gracefully shut down its
 	// HTTP/gRPC servers once the ctx is cancelled. Used by integration tests
 	// and by weed mini; nil for standalone weed filer.
@@ -212,6 +216,7 @@ func init() {
 	f.allowUntrustedRemoteEndpoints = cmdFiler.Flag.Bool("allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	f.remoteCacheEvictThreshold = cmdFiler.Flag.Float64("remoteCacheEvictThreshold", 0.9, "evict remote-cached objects (oldest first) when any volume disk exceeds this usage fraction; 0 disables")
 	f.digest = cmdFiler.Flag.String("digest", "", filerDigestUsage)
+	f.assignBatch = cmdFiler.Flag.Bool("assignBatch", true, assignBatchUsage)
 
 	// start s3 on filer
 	filerStartS3 = cmdFiler.Flag.Bool("s3", false, "whether to start S3 gateway")
@@ -532,6 +537,7 @@ func (fo *FilerOptions) startFiler() {
 
 		AllowUntrustedRemoteEndpoints: *fo.allowUntrustedRemoteEndpoints,
 		RemoteCacheEvictThreshold:     *fo.remoteCacheEvictThreshold,
+		AssignBatch:                   *fo.assignBatch,
 	})
 	if nfs_err != nil {
 		glog.Fatalf("Filer startup error: %v", nfs_err)

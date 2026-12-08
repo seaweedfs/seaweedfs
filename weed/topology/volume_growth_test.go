@@ -545,3 +545,23 @@ func TestPickNodesByWeightPrefersDistinctHosts(t *testing.T) {
 		}
 	}
 }
+
+// The pool of a filer derives ids from the first one up to the count the
+// master returns, which only the memory sequencer reserves.
+func TestSnowflakeAssignsOneFileIdAtATime(t *testing.T) {
+	topo := setup(topologyLayout4)
+	seq, err := sequence.NewSnowflakeSequencer("127.0.0.1:9333", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo.Sequence = seq
+	rp, _ := super_block.NewReplicaPlacementFromString("001")
+	vl := topo.GetVolumeLayout("test", rp, needle.EMPTY_TTL, types.HardDriveType)
+	_, count, _, _, err := topo.PickForWrite(5, &VolumeGrowOption{Collection: "test", ReplicaPlacement: rp}, vl, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("snowflake assignment returned count %d, want 1", count)
+	}
+}

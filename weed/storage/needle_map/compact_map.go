@@ -2,9 +2,10 @@ package needle_map
 
 /* CompactMap is an in-memory map of needle indices, optimized for memory usage.
  *
- * It's implemented as a map of sorted indices segments, which are in turn accessed through binary
- * search. This guarantees a best-case scenario (ordered inserts/updates) of O(1) and a worst case
- * scenario of O(log n) runtime, with memory usage unaffected by insert ordering.
+ * It's implemented as a map of index segments, which are in turn accessed through binary search.
+ * Each segment holds two sorted runs in one slice: in-order inserts append to the main run, other
+ * inserts go to a tail of at most segmentTailSize entries that is merged into the main run when
+ * full. Memory usage is unaffected by insert ordering.
  *
  * Note that even at O(log n), the clock time for both reads and writes is very low, so CompactMap
  * will seldom bottleneck index operations.
@@ -23,6 +24,7 @@ import (
 const (
 	MaxCompactKey    = math.MaxUint16
 	SegmentChunkSize = 50000 // should be <= MaxCompactKey
+	segmentTailSize  = 256
 )
 
 type CompactKey uint16
@@ -34,11 +36,14 @@ type CompactNeedleValue struct {
 }
 
 type Chunk uint64
+
+// CompactMapSegment keeps list[:sorted] and list[sorted:] each sorted by key.
 type CompactMapSegment struct {
 	list     []CompactNeedleValue
 	chunk    Chunk
 	firstKey CompactKey
 	lastKey  CompactKey
+	sorted   uint16
 }
 
 type CompactMap struct {
@@ -90,6 +95,13 @@ func (cs *CompactMapSegment) compactKey(key types.NeedleId) CompactKey {
 	return CompactKey(key - (types.NeedleId(SegmentChunkSize) * types.NeedleId(cs.chunk)))
 }
 
+func searchKeys(list []CompactNeedleValue, ck CompactKey) (int, bool) {
+	i := sort.Search(len(list), func(i int) bool {
+		return list[i].key >= ck
+	})
+	return i, i < len(list) && list[i].key == ck
+}
+
 // bsearchKey returns the CompactNeedleValue index for a given ID key.
 // If the key is not found, it returns the index where it should be inserted instead.
 func (cs *CompactMapSegment) bsearchKey(key types.NeedleId) (int, bool) {
@@ -98,20 +110,16 @@ func (cs *CompactMapSegment) bsearchKey(key types.NeedleId) (int, bool) {
 	switch {
 	case len(cs.list) == 0:
 		return 0, false
-	case ck == cs.firstKey:
-		return 0, true
-	case ck <= cs.firstKey:
-		return 0, false
-	case ck == cs.lastKey:
-		return len(cs.list) - 1, true
 	case ck > cs.lastKey:
 		return len(cs.list), false
+	case ck < cs.firstKey:
+		return int(cs.sorted), false
 	}
-
-	i := sort.Search(len(cs.list), func(i int) bool {
-		return cs.list[i].key >= ck
-	})
-	return i, cs.list[i].key == ck
+	if i, found := searchKeys(cs.list[:cs.sorted], ck); found {
+		return i, true
+	}
+	j, found := searchKeys(cs.list[cs.sorted:], ck)
+	return int(cs.sorted) + j, found
 }
 
 // set inserts/updates a CompactNeedleValue.
@@ -133,6 +141,7 @@ func (cs *CompactMapSegment) set(key types.NeedleId, offset types.Offset, size t
 	}
 
 	// insert
+	extendsRun := int(cs.sorted) == len(cs.list) && (len(cs.list) == 0 || cs.compactKey(key) > cs.lastKey)
 	if len(cs.list) >= SegmentChunkSize {
 		panic(fmt.Sprintf("attempted to write more than %d entries on CompactMapSegment %p!!!", SegmentChunkSize, cs))
 	}
@@ -153,14 +162,39 @@ func (cs *CompactMapSegment) set(key types.NeedleId, offset types.Offset, size t
 		offset: OffsetToCompact(offset),
 		size:   size,
 	}
+	if extendsRun {
+		cs.sorted++
+	}
 	if ck < cs.firstKey {
 		cs.firstKey = ck
 	}
 	if ck > cs.lastKey {
 		cs.lastKey = ck
 	}
+	if len(cs.list)-int(cs.sorted) >= segmentTailSize {
+		cs.mergeTail()
+	}
 
 	return
+}
+
+// mergeTail merges the sorted tail list[sorted:] into the sorted run
+// list[:sorted], moving only the entries above the tail's smallest key.
+func (cs *CompactMapSegment) mergeTail() {
+	var buf [segmentTailSize]CompactNeedleValue
+	tail := buf[:copy(buf[:], cs.list[cs.sorted:])]
+	end := len(cs.list)
+	head := int(cs.sorted)
+	for j := len(tail) - 1; j >= 0; j-- {
+		p, _ := searchKeys(cs.list[:head], tail[j].key)
+		n := head - p
+		copy(cs.list[end-n:end], cs.list[p:head])
+		end -= n
+		head = p
+		end--
+		cs.list[end] = tail[j]
+	}
+	cs.sorted = uint16(len(cs.list))
 }
 
 // get seeks a map entry by key. Returns an entry pointer, with a boolean specifying if the entry was found.
@@ -198,11 +232,17 @@ func (cs *CompactMapSegment) remove(key types.NeedleId) bool {
 	}
 	copy(cs.list[i:], cs.list[i+1:])
 	cs.list = cs.list[:len(cs.list)-1]
+	if i < int(cs.sorted) {
+		cs.sorted--
+	}
 	if len(cs.list) == 0 {
 		cs.firstKey, cs.lastKey = MaxCompactKey, 0
-	} else {
-		cs.firstKey = cs.list[0].key
-		cs.lastKey = cs.list[len(cs.list)-1].key
+		return true
+	}
+	cs.firstKey, cs.lastKey = cs.list[0].key, cs.list[len(cs.list)-1].key
+	if head := int(cs.sorted); head > 0 && head < len(cs.list) {
+		cs.firstKey = min(cs.firstKey, cs.list[head].key)
+		cs.lastKey = max(cs.lastKey, cs.list[head-1].key)
 	}
 	return true
 }
@@ -317,9 +357,15 @@ func (cm *CompactMap) AscendingVisit(visit func(NeedleValue) error) error {
 
 	for _, c := range chunks {
 		cs := cm.segments[c]
-		for _, cnv := range cs.list {
-			nv := cnv.NeedleValue(cs.chunk)
-			if err := visit(nv); err != nil {
+		head, tail := cs.list[:cs.sorted], cs.list[cs.sorted:]
+		for len(head) > 0 || len(tail) > 0 {
+			var cnv CompactNeedleValue
+			if len(tail) == 0 || (len(head) > 0 && head[0].key < tail[0].key) {
+				cnv, head = head[0], head[1:]
+			} else {
+				cnv, tail = tail[0], tail[1:]
+			}
+			if err := visit(cnv.NeedleValue(cs.chunk)); err != nil {
 				return err
 			}
 		}
