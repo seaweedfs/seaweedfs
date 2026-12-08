@@ -1,11 +1,13 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sort"
 	"strings"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/dv"
@@ -32,7 +34,7 @@ import (
 type deletionVectorSet struct {
 	// each vector's positions, kept as the bitmap it was decoded into; filled
 	// only when read
-	positions map[string]*dv.RoaringPositionBitmap
+	positions map[string]*roaring64.Bitmap
 	// the vector entries, for the commit that removes a consumed vector
 	entries map[string]iceberg.ManifestEntry
 	// deleted-row count from the manifest (a DV's record_count is its
@@ -47,7 +49,7 @@ type deletionVectorSet struct {
 // and is kept out of compaction rather than merged with either.
 func indexDeletionVectors(deleteEntries []iceberg.ManifestEntry, bucketName, dataPath string) (*deletionVectorSet, error) {
 	set := &deletionVectorSet{
-		positions:   map[string]*dv.RoaringPositionBitmap{},
+		positions:   map[string]*roaring64.Bitmap{},
 		entries:     map[string]iceberg.ManifestEntry{},
 		cardinality: map[string]int64{},
 		unusable:    map[string]bool{},
@@ -121,7 +123,7 @@ func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.Seawe
 }
 
 func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string, df iceberg.DataFile, cache map[string][]byte) (*dv.RoaringPositionBitmap, error) {
+	bucketName, dataPath string, df iceberg.DataFile, cache map[string][]byte) (*roaring64.Bitmap, error) {
 	data, ok := cache[df.FilePath()]
 	if !ok {
 		var err error
@@ -135,11 +137,16 @@ func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerCl
 	if offset < 0 || size <= 0 || offset > int64(len(data)) || size > int64(len(data))-offset {
 		return nil, fmt.Errorf("blob [%d, +%d) outside %s (%d bytes)", offset, size, df.FilePath(), len(data))
 	}
-	bitmap, err := dv.DeserializeDV(data[offset:offset+size], df.Count())
-	if err != nil {
+	blob := data[offset : offset+size]
+	if _, err := dv.DeserializeDV(blob, df.Count()); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
-	return bitmap, nil
+	// the same portable bitmap, between the length and magic and the CRC
+	positions := roaring64.New()
+	if _, err := positions.ReadFrom(bytes.NewReader(blob[8 : len(blob)-4])); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
+	}
+	return positions, nil
 }
 
 // deletedShare is the share (0..1) of a data file's rows its vector deletes,
@@ -169,15 +176,7 @@ func (s *deletionVectorSet) coversWholeFile(key string, records int64) bool {
 	if !decoded {
 		return true
 	}
-	if records <= 0 || positions.Cardinality() != records {
-		return false
-	}
-	for pos := range positions.Positions() {
-		if pos >= uint64(records) {
-			return false
-		}
-	}
-	return true
+	return records > 0 && positions.GetCardinality() == uint64(records) && positions.Maximum() == uint64(records-1)
 }
 
 // splitDeleteHeavy separates the files compaction rewrites because of their

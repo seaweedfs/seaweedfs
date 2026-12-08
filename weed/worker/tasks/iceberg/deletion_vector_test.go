@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/dv"
@@ -792,7 +793,7 @@ func TestCompactSkipsVectorOfFileAtTargetSize(t *testing.T) {
 // A file whose count says every row is deleted but whose positions do not is
 // rewritten, and packs by its whole size rather than by zero live bytes.
 func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
-	dvs := &deletionVectorSet{cardinality: map[string]int64{}, positions: map[string]*dv.RoaringPositionBitmap{}}
+	dvs := &deletionVectorSet{cardinality: map[string]int64{}, positions: map[string]*roaring64.Bitmap{}}
 	var entries []iceberg.ManifestEntry
 	for _, name := range []string{"a.parquet", "b.parquet"} {
 		dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "data/"+name,
@@ -807,8 +808,8 @@ func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
 			t.Fatal(err)
 		}
 		dvs.cardinality[key] = 4
-		dvs.positions[key] = dv.NewRoaringPositionBitmap()
-		dvs.positions[key].SetRange(4, 8)
+		dvs.positions[key] = roaring64.New()
+		dvs.positions[key].AddRange(4, 8)
 	}
 	bins, err := buildDeleteHeavyBins(entries, dvs, 100, 0, nil, nil, "test-bucket", "ns/tbl")
 	if err != nil {
@@ -816,5 +817,23 @@ func TestDeleteHeavyBinsCountWholeFileWhenPositionsDisagree(t *testing.T) {
 	}
 	if len(bins) != 2 || bins[0].DropOnly || bins[1].DropOnly {
 		t.Fatalf("bins = %+v, want two rewrite bins of one file each", bins)
+	}
+}
+
+// coversWholeFile checks a vector's bounds without visiting its positions.
+func TestCoversWholeFileChecksBounds(t *testing.T) {
+	dvs := &deletionVectorSet{positions: map[string]*roaring64.Bitmap{}}
+	dvs.positions["whole"] = roaring64.New()
+	dvs.positions["whole"].AddRange(0, 1<<34)
+	dvs.positions["shifted"] = roaring64.New()
+	dvs.positions["shifted"].AddRange(1, 1<<34+1)
+	if !dvs.coversWholeFile("whole", 1<<34) {
+		t.Error("a vector of every position does not cover its file")
+	}
+	if dvs.coversWholeFile("shifted", 1<<34) {
+		t.Error("a vector past the file's last row covers it")
+	}
+	if dvs.coversWholeFile("whole", 1<<34+1) {
+		t.Error("a vector missing the last row covers the file")
 	}
 }

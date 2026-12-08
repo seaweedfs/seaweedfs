@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
-	"github.com/apache/iceberg-go/table/dv"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -1560,7 +1560,7 @@ func visitFilteredParquetRows(
 	}
 	posDeletes := positionDeletes[normalizedSource]
 	posDeleteIdx := 0
-	var vector *dv.RoaringPositionBitmap
+	var vector *roaring64.Bitmap
 	if dvs != nil {
 		vector = dvs.positions[normalizedSource]
 	}
