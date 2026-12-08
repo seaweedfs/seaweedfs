@@ -243,6 +243,10 @@ type assignPool struct {
 	// seen, so a batch drawn before one is not pooled after it: its volume may
 	// be the one gone.
 	invalidations uint64
+	// deleting counts the deletes this filer runs on each collection. Their
+	// uploads go to the master meanwhile, which refuses them once it fenced
+	// the collection, instead of to a batch drawn before the fence.
+	deleting map[string]int
 }
 
 func newAssignPool(assign func(ctx context.Context, grpcDialOption grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error), locations func(vid uint32) ([]wdclient.Location, bool)) *assignPool {
@@ -252,6 +256,7 @@ func newAssignPool(assign func(ctx context.Context, grpcDialOption grpc.DialOpti
 		now:        time.Now,
 		background: func(f func()) { go f() },
 		shapes:     make(map[assignShape]*assignShapePool),
+		deleting:   make(map[string]int),
 	}
 }
 
@@ -309,6 +314,11 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	now := p.now()
 
 	p.mu.Lock()
+	if p.deleting[shape.collection] > 0 {
+		// left to the master's fence while the delete runs
+		p.mu.Unlock()
+		return p.assign(ctx, grpcDialOption, primary, alternative)
+	}
 	sp := p.shapeLocked(shape, now)
 	sp.count(now)
 	if size > sp.uploadSize {
@@ -525,15 +535,28 @@ func (p *assignPool) refill(shape assignShape, sp *assignShapePool, grpcDialOpti
 	}
 }
 
-// dropCollection forgets the batches of a collection about to be deleted:
-// an upload into its volumes would be lost with them.
-func (p *assignPool) dropCollection(collection string) {
+// deletingCollection forgets the batches of a collection this filer is about
+// to delete, as an upload into its volumes would be lost with them, and keeps
+// its uploads off batches until done is called once the master's delete
+// returned. They go to the master meanwhile, which refuses them once it fenced
+// the collection, where a batch drawn before the fence would go on placing
+// them. A batch whose draw is in flight is not pooled either, since the drop
+// counts as an invalidation.
+func (p *assignPool) deletingCollection(collection string) (done func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.deleting[collection]++
 	p.invalidations++
 	for shape := range p.shapes {
 		if shape.collection == collection {
 			delete(p.shapes, shape)
+		}
+	}
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.deleting[collection]--; p.deleting[collection] == 0 {
+			delete(p.deleting, collection)
 		}
 	}
 }

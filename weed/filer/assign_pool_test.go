@@ -246,8 +246,8 @@ func TestAssignPoolForgetsADeletedCollection(t *testing.T) {
 		t.Fatal("no refill started")
 	}
 
-	p.dropCollection("c")
-	p.runRefills() // drawn before the collection was dropped
+	p.deletingCollection("c")() // a delete that is over
+	p.runRefills()              // drawn before the collection was dropped
 	calls := p.master.callCount()
 	p.mustAssign(t)
 	if p.master.callCount() == calls {
@@ -259,7 +259,7 @@ func TestAssignPoolDoesNotPoolABatchDrawnAcrossADelete(t *testing.T) {
 	p := newTestAssignPool(1)
 	shape := shapeOf(uploadRequest())
 	p.master.onAssign = func() {
-		p.dropCollection("c")
+		p.deletingCollection("c")()
 		// another upload of the collection comes in before the batch is back
 		p.mu.Lock()
 		p.shapeLocked(shape, p.clock)
@@ -269,6 +269,45 @@ func TestAssignPoolDoesNotPoolABatchDrawnAcrossADelete(t *testing.T) {
 	p.mustAssign(t)
 	if sp := p.shapes[shape]; sp == nil || len(sp.batches) != 0 {
 		t.Fatal("a batch drawn before its collection was dropped was pooled after the drop")
+	}
+}
+
+// While this filer deletes a collection, its uploads reach the master, which
+// refuses them once it fenced the collection, rather than a batch drawn before
+// the fence: an upload placed on a volume the delete removes is lost.
+func TestAssignPoolLeavesACollectionBeingDeletedToTheMaster(t *testing.T) {
+	p := newTestAssignPool(1)
+	done := p.deletingCollection("c")
+	again := p.deletingCollection("c") // another delete of it, overlapping
+
+	// before the master fenced the collection
+	calls := p.master.callCount()
+	p.mustAssign(t)
+	if got := p.master.call(calls); got.Count > 1 {
+		t.Fatalf("drew a batch of %d ids of a collection being deleted", got.Count)
+	}
+	// once it did
+	p.master.mu.Lock()
+	p.master.err = errors.New(`collection "c" is being deleted`)
+	p.master.mu.Unlock()
+	if result, err := p.Assign(context.Background(), nil, uploadRequest(), nil); err == nil {
+		t.Fatalf("%s was handed out while the master refused the collection", result.Fid)
+	}
+	p.master.mu.Lock()
+	p.master.err = nil
+	p.master.mu.Unlock()
+
+	done()
+	calls = p.master.callCount()
+	p.mustAssign(t)
+	if got := p.master.call(calls); got.Count > 1 {
+		t.Fatalf("drew a batch of %d ids while another delete of the collection runs", got.Count)
+	}
+	again()
+	calls = p.master.callCount()
+	p.mustAssign(t)
+	if got := p.master.call(calls); got.Count <= 1 {
+		t.Fatalf("after the deletes, the pool asked the master for %d id at a time", got.Count)
 	}
 }
 
