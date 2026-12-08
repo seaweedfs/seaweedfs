@@ -1678,14 +1678,9 @@ impl VectorServer {
         let cut = req.top_k as usize;
         let mut query = Query {
             vector: req.query_vector,
-            // A paged query fetches rows past the cut, so a tie running
-            // across it is cut by key; an unpaged one fetches exactly top_k,
-            // so a short fetch still means ANN could not fill it.
-            k: if paged {
-                cut.saturating_add(cut.min(TIE_MARGIN))
-            } else {
-                cut
-            },
+            // Rows past the cut, so a tie running across it is cut by key;
+            // only a fetch short of the cut itself falls back to exact scoring.
+            k: cut.saturating_add(cut.min(TIE_MARGIN)),
             filter: if req.filter.is_empty() {
                 None
             } else {
@@ -1700,18 +1695,25 @@ impl VectorServer {
         };
         let (mut hits, excluded) = loop {
             let (mut hits, excluded) = if indexed_only {
-                query::indexed_only(&dataset, &resolved, &query)
-                    .await
-                    .map_err(|err| {
-                        if err.is::<query::IndexedOnlyError>() {
-                            invalid(err)
-                        } else {
-                            internal(err)
-                        }
-                    })?
+                query::indexed_only(
+                    &dataset,
+                    &resolved,
+                    &Query {
+                        k: if paged { query.k } else { cut },
+                        ..query.clone()
+                    },
+                )
+                .await
+                .map_err(|err| {
+                    if err.is::<query::IndexedOnlyError>() {
+                        invalid(err)
+                    } else {
+                        internal(err)
+                    }
+                })?
             } else {
                 (
-                    query::ann(&dataset, &resolved, &query)
+                    query::ann_needing(&dataset, &resolved, &query, None, cut)
                         .await
                         .map_err(internal)?,
                     0,
