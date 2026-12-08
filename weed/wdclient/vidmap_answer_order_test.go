@@ -180,3 +180,25 @@ func TestOlderAnswerKeepsFlagsPushedSince(t *testing.T) {
 		})
 	}
 }
+
+// A flag change counts as learned when it lands, also for a location the
+// entry already held when the lookup was asked. The answer still adds the
+// replica the entry lacks.
+func TestOlderAnswerKeepsFlagChangedSince(t *testing.T) {
+	vm := newVidMap("", DefaultVidMapCacheSize)
+	vm.addLocation(5, Location{Url: "a:8080"})
+	asked := vm.learnedSoFar()
+	vm.addLocation(5, Location{Url: "a:8080", ReadOnly: true, ReadOnlyCanDelete: true})
+
+	vm.addAnswer(5, []Location{{Url: "a:8080"}, {Url: "b:8080"}}, asked)
+
+	locations, found := vm.GetLocations(5)
+	if !found || len(locations) != 2 {
+		t.Fatalf("volume 5: got %+v, want a:8080 and b:8080", locations)
+	}
+	for _, loc := range locations {
+		if want := loc.Url == "a:8080"; loc.ReadOnly != want || loc.ReadOnlyCanDelete != want {
+			t.Errorf("volume 5: got %+v, want read-only %v", loc, want)
+		}
+	}
+}

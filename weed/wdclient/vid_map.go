@@ -350,13 +350,12 @@ func (vc *vidMap) addEcLocation(vid uint32, location Location) {
 // the same way: the volume is being learned again, and what a failed read set
 // aside is older. Callers must hold the write lock.
 //
-// If the URL is already present and the remote/local classification matches,
-// the entry is left untouched (same replica, same view). When the
-// classification flips -- e.g. a volume tiered to remote storage, or a
-// remote-backed replica restored locally -- the entry is rebuilt so
-// subsequent lookups pick up the new DataInRemote. The server reference key
-// only depends on the URL/grpc port, so it stays stable across the flip and
-// the refcount does not need to move.
+// If the URL is already present with the same flags, the entry is left
+// untouched (same replica, same view). When a flag flips -- e.g. a volume
+// tiered to remote storage, or one turned read-only -- the entry is rebuilt
+// and counts as learned now. The server reference key only depends on the
+// URL/grpc port, so it stays stable across the flip and the refcount does not
+// need to move.
 func (vc *vidMap) addLocationToMap(vid2Locations map[uint32]*locationsEntry, vid uint32, location Location) {
 	entry, found := vid2Locations[vid]
 	if !found || entry.state != entryLearned || entry.generation != vc.generation {
@@ -378,13 +377,11 @@ func (vc *vidMap) addLocationToMap(vid2Locations map[uint32]*locationsEntry, vid
 			if loc.DataInRemote == location.DataInRemote && loc.ReadOnly == location.ReadOnly && loc.ReadOnlyCanDelete == location.ReadOnlyCanDelete {
 				return
 			}
-			// A reader holds the slice GetLocations handed it after the lock
-			// was dropped, so the replacement is copied rather than written
-			// into the array underneath it.
 			updated := make([]Location, len(entry.locations))
 			copy(updated, entry.locations)
 			updated[i] = location
-			entry.locations = updated
+			vc.learned++
+			vid2Locations[vid] = &locationsEntry{locations: updated, generation: entry.generation, learnedAt: vc.learned}
 			return
 		}
 	}
