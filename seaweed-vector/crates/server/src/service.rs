@@ -49,7 +49,7 @@ pub(crate) fn read_deadline(
 ) -> Option<(Duration, Status)> {
     if lease_seconds > 0 {
         return Some((
-            Duration::from_secs(lease_seconds.into()),
+            Duration::from_secs(lease_seconds.into()).min(maintenance::MAX_PAGE_LEASE),
             Status::unavailable("the query outran the token it would issue; retry it"),
         ));
     }
