@@ -1364,8 +1364,8 @@ func TestGetContentTypeFromServedEntry(t *testing.T) {
 	assert.Equal(t, "text/html", w.Header().Get("Content-Type"))
 }
 
-// A GET's size, ETag and type come from the entry whose bytes it sends, even
-// when the file is replaced after it was opened.
+// A GET takes its size, ETag and type from the entry whose bytes it sends,
+// even when the file is replaced after it was opened.
 func TestGetServesOneVersion(t *testing.T) {
 	entry := func(content, mimeType string) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: "blob", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{
