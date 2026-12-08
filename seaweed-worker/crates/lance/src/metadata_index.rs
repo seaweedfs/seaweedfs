@@ -1016,7 +1016,7 @@ async fn merged_files(
     let staged = files.len();
     files.retain(|file| !file.path.starts_with("staging/"));
     if files.len() < staged {
-        store.remove_dir_all(dir.child("staging")).await?;
+        store.remove_dir_all(dir.join("staging")).await?;
     }
     Ok(files)
 }
