@@ -450,6 +450,7 @@ mod tests {
     use crate::text_index;
     use lance::Dataset;
     use lance::dataset::optimize::{CompactionOptions, compact_files};
+    use lance::index::DatasetIndexExt;
     use lance_index::scalar::FullTextSearchQuery;
 
     fn none_waited(_: &str, _: Option<usize>) -> Duration {
@@ -593,6 +594,52 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The files under `dir`, by path relative to it.
+    fn files_under(dir: &std::path::Path) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            if e.file_type().unwrap().is_dir() {
+                out.extend(
+                    files_under(&e.path())
+                        .into_iter()
+                        .map(|(p, n)| (format!("{name}/{p}"), n)),
+                );
+            } else {
+                out.push((name, e.metadata().unwrap().len()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_segment_commits_the_files_its_merge_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let name = text_index::index_name(&column);
+        for index in dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| i.name == name)
+        {
+            let segment_dir = dir.path().join("_indices").join(index.uuid.to_string());
+            let mut committed: Vec<(String, u64)> = index
+                .files
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|f| (f.path.clone(), f.size_bytes))
+                .collect();
+            committed.sort();
+            assert_eq!(committed, files_under(&segment_dir));
+        }
     }
 
     /// The files of index segment `uuid`, with their sizes.

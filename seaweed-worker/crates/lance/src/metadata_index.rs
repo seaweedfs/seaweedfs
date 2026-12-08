@@ -958,7 +958,7 @@ pub(crate) async fn build_segments(
     for chunk in chunks {
         // Replace only lifts the name check: the commit below removes no
         // segment.
-        let segment = dataset
+        let mut segment = dataset
             .create_index_builder(&[column], index_type, params)
             .name(name.clone())
             .replace(true)
@@ -976,6 +976,7 @@ pub(crate) async fn build_segments(
                     Arc::new(lance::index::NoopIndexBuildProgress),
                 )
                 .await?;
+            segment.files = Some(merged_files(dataset, &segment.uuid).await?);
         }
         built.push(segment);
     }
@@ -992,6 +993,23 @@ pub(crate) async fn build_segments(
         .execute(transaction)
         .await?;
     Ok(count)
+}
+
+/// The files a merged inverted index segment is left with, after deleting
+/// the staging shards the merge read.
+async fn merged_files(
+    dataset: &Dataset,
+    uuid: &uuid::Uuid,
+) -> Result<Vec<lance_table::format::IndexFile>> {
+    let dir = dataset.indices_dir().join(uuid.to_string());
+    let store = dataset.object_store(None).await?;
+    let mut files = lance_table::format::list_index_files_with_sizes(&store, &dir).await?;
+    let staged = files.len();
+    files.retain(|file| !file.path.starts_with("staging/"));
+    if files.len() < staged {
+        store.remove_dir_all(dir.child("staging")).await?;
+    }
+    Ok(files)
 }
 
 /// Completes adding `key`: derives its column again where a write that
