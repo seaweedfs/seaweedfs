@@ -81,6 +81,9 @@ pub(crate) fn live(tag: &str, now: std::time::SystemTime) -> bool {
         .is_some_and(|at| at > now)
 }
 
+/// Candidates a paged query fetches past top_k, at most top_k more.
+const TIE_MARGIN: usize = 100;
+
 /// A paged request whose version cleanup removed once its page lease
 /// expired gets the expired-lease error; any other pin failure is internal.
 pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: bool) -> Status {
@@ -88,10 +91,12 @@ pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: boo
         Ok(_) => false,
         Err(err) => open_status(err.into()).code() == tonic::Code::NotFound,
     };
-    if paged && removed {
-        return Status::failed_precondition(format!("the page lease has expired: {err:#}"));
+    match (removed, paged) {
+        (true, true) => Status::failed_precondition(format!("the page lease has expired: {err:#}")),
+        // Cleanup removed the latest version between its open and its pin.
+        (true, false) => Status::unavailable(format!("the version was replaced; retry: {err:#}")),
+        _ => internal(err),
     }
-    internal(err)
 }
 
 fn open_status(err: anyhow::Error) -> Status {
@@ -1271,6 +1276,11 @@ impl VectorServer {
                 "a page request names a page lease or asks for one, not both",
             ));
         }
+        if req.page_lease_seconds > 0 && !maintenance::valid_digest(&req.request_digest) {
+            return Err(Status::invalid_argument(
+                PageLeaseError::Invalid.to_string(),
+            ));
+        }
         // A paged request, setup included, ends at its token's expiry, well
         // before another engine may reap the query lease holding its version.
         let Some((budget, expired)) = read_deadline(
@@ -1278,13 +1288,17 @@ impl VectorServer {
             &req.page_lease,
             std::time::SystemTime::now(),
         ) else {
-            return self.query_within(req, indexed_only, started).await;
+            return self.query_within(req, indexed_only, started, None).await;
         };
         if budget.is_zero() {
             return Err(expired);
         }
         let deadline = tokio::time::Instant::from_std(started) + budget;
-        match tokio::time::timeout_at(deadline, self.query_within(req, indexed_only, started)).await
+        match tokio::time::timeout_at(
+            deadline,
+            self.query_within(req, indexed_only, started, Some(deadline)),
+        )
+        .await
         {
             Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
             // The lease the response hands out must still be live as it is
@@ -1307,6 +1321,7 @@ impl VectorServer {
         req: pb::QueryVectorsRequest,
         indexed_only: bool,
         started: std::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Response<pb::QueryVectorsResponse>, Status> {
         let table = req
             .table
@@ -1359,7 +1374,11 @@ impl VectorServer {
         let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
         let query = Query {
             vector: req.query_vector,
-            k: req.top_k as usize,
+            k: if paged {
+                (req.top_k as usize).saturating_add((req.top_k as usize).min(TIE_MARGIN))
+            } else {
+                req.top_k as usize
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
@@ -1397,6 +1416,9 @@ impl VectorServer {
                 .total_cmp(&b.distance)
                 .then_with(|| a.key.cmp(&b.key))
         });
+        // A paged query fetched past top_k, so the cut through a run of
+        // equal distances falls by key on every page alike.
+        hits.truncate(req.top_k as usize);
         let total_hits = hits.len();
         let more = if req.page_size > 0 {
             let start = (req.page_offset as usize).min(total_hits);
@@ -1486,7 +1508,7 @@ impl VectorServer {
                     "a paged query needs a version lease this storage identity cannot write",
                 ));
             }
-            maintenance::take_page_lease(
+            let lease = maintenance::take_page_lease(
                 &dataset,
                 Duration::from_secs(req.page_lease_seconds.into()),
                 &req.request_digest,
@@ -1498,16 +1520,16 @@ impl VectorServer {
                 } else {
                     internal(err)
                 }
-            })
-            .and_then(|lease| {
-                if live(&lease, std::time::SystemTime::now()) {
-                    Ok(lease)
-                } else {
-                    Err(Status::unavailable(
-                        "the page lease expired as it was taken; retry",
-                    ))
-                }
-            })?
+            })?;
+            let late = deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+            if late || !live(&lease, std::time::SystemTime::now()) {
+                // A response refused now never hands its lease out.
+                let _ = dataset.tags().delete(&lease).await;
+                return Err(Status::unavailable(
+                    "the page lease expired as it was taken; retry",
+                ));
+            }
+            lease
         } else {
             String::new()
         };

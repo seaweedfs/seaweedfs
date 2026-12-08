@@ -134,6 +134,7 @@ func TestQueryVectorsRejectsUnservablePageTokens(t *testing.T) {
 		{"no lease", queryPage{Version: 7, Offset: 100}.token(), &pagedFake{version: 7}, http.StatusBadRequest, "ValidationException"},
 		{"expired", token, &pagedFake{err: status.Error(codes.FailedPrecondition, "the page lease has expired")}, http.StatusBadRequest, "ValidationException"},
 		{"other request", token, &pagedFake{err: status.Error(codes.InvalidArgument, "the page lease does not match this request")}, http.StatusBadRequest, "ValidationException"},
+		{"other engine error", token, &pagedFake{err: status.Error(codes.InvalidArgument, "index coverage is unknown for vector")}, http.StatusBadRequest, "coverage is unknown"},
 		{"version gone", token, &pagedFake{err: status.Error(codes.NotFound, "version not found")}, http.StatusBadRequest, "ValidationException"},
 		{"older engine", token, &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
 		{"older engine first page", "", &pagedFake{hits: 250}, http.StatusServiceUnavailable, "ServiceUnavailableException"},
@@ -161,6 +162,9 @@ func TestQueryDigestCoversThePagedRequest(t *testing.T) {
 	if got := queryDigest("alice", "b/i", created, base(), false); got != want {
 		t.Fatalf("digest not stable: %q vs %q", got, want)
 	}
+	if queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.QueryMode = "ENHANCED"; return r }(), false) != want {
+		t.Fatal("an absent queryMode and ENHANCED must share a digest")
+	}
 	unchanged := base()
 	unchanged.ReturnMetadata, unchanged.NextToken = true, "t"
 	if queryDigest("alice", "b/i", created, unchanged, false) != want {
@@ -174,7 +178,6 @@ func TestQueryDigestCoversThePagedRequest(t *testing.T) {
 		"topK":     queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.TopK = 251; return r }(), false),
 		"vector":   queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.QueryVector.Float32[1] = 1; return r }(), false),
 		"filter":   queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.Filter = nil; return r }(), false),
-		"query":    queryDigest("alice", "b/i", created, func() *QueryVectorsRequest { r := base(); r.QueryMode = "ENHANCED"; return r }(), false),
 	} {
 		if digest == want {
 			t.Errorf("%s does not change the digest", name)
