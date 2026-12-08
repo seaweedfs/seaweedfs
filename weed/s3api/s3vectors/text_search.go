@@ -165,7 +165,7 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "ValidationException", update.Delete[0]+" is not a text-search field")
 		return
 	}
-	if _, err := s.vectors.UpdateTextSearchFields(r.Context(), update); err != nil {
+	if _, err := s.vectors.UpdateTextSearchFields(r.Context(), update); err != nil && !s.addApplied(r.Context(), update, err) {
 		if status.Code(err) == codes.Unimplemented {
 			err = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
 		}
@@ -188,6 +188,29 @@ func (s *Server) handleUpdateMetadataConfiguration(w http.ResponseWriter, r *htt
 		}
 	}
 	writeJSON(w, http.StatusOK, &UpdateMetadataConfigurationResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
+}
+
+// addApplied reports whether an add the engine refused had already been
+// applied: a retry of an add the engine took, whose reply was lost, finds
+// every field it names there with the language it asks for.
+func (s *Server) addApplied(ctx context.Context, update *vector_pb.UpdateTextSearchFieldsRequest, err error) bool {
+	if len(update.Add) == 0 || (status.Code(err) != codes.Aborted && status.Code(err) != codes.InvalidArgument) {
+		return false
+	}
+	current, lookupErr := s.vectors.TextSearchFields(ctx, &vector_pb.TextSearchFieldsRequest{Table: update.Table})
+	if lookupErr != nil {
+		return false
+	}
+	have := map[string]string{}
+	for _, f := range current.Fields {
+		have[f.Key] = f.Language
+	}
+	for _, f := range update.Add {
+		if language, ok := have[f.Key]; !ok || language != f.Language {
+			return false
+		}
+	}
+	return true
 }
 
 // textSearchUpdate checks an UpdateMetadataConfiguration request: exactly one
