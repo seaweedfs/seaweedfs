@@ -1165,6 +1165,20 @@ func (t *Topology) DecayQuietVolumeSizes() {
 // empty.
 func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutStats {
 	ret := &VolumeLayoutStats{}
+	for _, stats := range t.volumeStatsByCollection(collectionName) {
+		ret.Add(stats)
+	}
+	return ret
+}
+
+// VolumeStatsByCollection is CollectionVolumeStats of every collection, from
+// one walk of the topology.
+func (t *Topology) VolumeStatsByCollection() map[string]VolumeLayoutStats {
+	return t.volumeStatsByCollection("")
+}
+
+func (t *Topology) volumeStatsByCollection(collectionName string) map[string]VolumeLayoutStats {
+	ret := make(map[string]VolumeLayoutStats)
 	var collections []*Collection
 	if collectionName == "" {
 		for _, c := range t.collectionMap.Items() {
@@ -1174,21 +1188,19 @@ func (t *Topology) CollectionVolumeStats(collectionName string) *VolumeLayoutSta
 		collections = append(collections, c)
 	}
 	for _, c := range collections {
+		stats := ret[c.Name]
 		for _, vl := range c.GetAllVolumeLayouts() {
-			stats := vl.Stats()
-			ret.TotalSize += stats.TotalSize
-			ret.UsedSize += stats.UsedSize
-			ret.LogicalUsedSize += stats.LogicalUsedSize
-			ret.FileCount += stats.FileCount
+			stats.Add(*vl.Stats())
 		}
+		ret[c.Name] = stats
 	}
 	// EC volumes live outside collectionMap, so a collection whose volumes are
 	// all encoded has no layout left to report them
-	ecStats := t.CollectionEcVolumeStats(collectionName)
-	ret.TotalSize += ecStats.TotalSize
-	ret.UsedSize += ecStats.UsedSize
-	ret.LogicalUsedSize += ecStats.LogicalUsedSize
-	ret.FileCount += ecStats.FileCount
+	for name, ecStats := range t.ecVolumeStatsByCollection(collectionName) {
+		stats := ret[name]
+		stats.Add(ecStats)
+		ret[name] = stats
+	}
 	return ret
 }
 

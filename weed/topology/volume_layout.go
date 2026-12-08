@@ -105,6 +105,13 @@ type VolumeLayoutStats struct {
 	FileCount       uint64
 }
 
+func (s *VolumeLayoutStats) Add(other VolumeLayoutStats) {
+	s.TotalSize += other.TotalSize
+	s.UsedSize += other.UsedSize
+	s.LogicalUsedSize += other.LogicalUsedSize
+	s.FileCount += other.FileCount
+}
+
 func NewVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType, volumeSizeLimit uint64, replicationAsMin bool) *VolumeLayout {
 	return &VolumeLayout{
 		rp:               rp,
