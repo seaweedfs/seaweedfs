@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -79,11 +78,7 @@ func startSTSKeyTestFiler(t *testing.T, f *stsKeyTestFiler) string {
 	filer_pb.RegisterSeaweedFilerServer(server, f)
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
-	host, port, err := net.SplitHostPort(lis.Addr().String())
-	require.NoError(t, err)
-	grpcPort, err := strconv.Atoi(port)
-	require.NoError(t, err)
-	return string(pb.NewServerAddress(host, 1, grpcPort))
+	return string(fakeFilerAddress(lis))
 }
 
 func TestLoadOrCreateSTSSigningKey(t *testing.T) {
