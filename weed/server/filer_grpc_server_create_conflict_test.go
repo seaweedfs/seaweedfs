@@ -500,6 +500,57 @@ func TestExclusiveCreateTakesThePlaceOfAnExpiredEntry(t *testing.T) {
 	checkNoStampInFlight(t, a)
 }
 
+// An entry that expires between the lookup before the transaction and the
+// read inside it is still stored there, where the read reports it absent.
+// The create gives way: a lookup outside the transaction removes the expired
+// entry, telling subscribers, and the create runs again over an empty path. As
+// for any expired S3 entry, its chunks are left to their TTL.
+func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exclusive bool
+	}{
+		{"conditional", false},
+		{"exclusive", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, store, queue := twoFilersOnOneStore(t)
+			live := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+			live.Mtime = time.Now()
+			live.TtlSec = 3600
+			live.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+			store.entries["/ckpt/run/f"] = live
+			meanwhile(store, "/ckpt/run/f", 1, func() {
+				expired := live.ShallowClone()
+				expired.Mtime = time.Unix(1700000000, 0)
+				if err := store.InsertEntry(context.Background(), expired); err != nil {
+					t.Errorf("expire f: %v", err)
+				}
+			})
+			req := flushOfF(t, live, updatedChunk)
+			req.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "hold", ExtValue: "on",
+			}}}
+			if tc.exclusive {
+				req.Condition, req.OExcl = nil, true
+			}
+
+			resp, err := a.CreateEntry(context.Background(), req)
+
+			if err != nil || resp.Error != "" {
+				t.Fatalf("CreateEntry: %v %v", err, resp)
+			}
+			checkChunk(t, store.txnRenameStore, "/ckpt/run/f", updatedChunk)
+			events := queue.snapshot()
+			if len(events) != 2 || events[0].notification.GetNewEntry() != nil || events[1].notification.GetOldEntry() != nil {
+				t.Fatalf("metadata events %+v, want the expired entry's delete, then the create", events)
+			}
+			checkDeletions(t, a.filer)
+			checkNoStampInFlight(t, a)
+		})
+	}
+}
+
 // A create that fails for certain deletes the manifests its preparation wrote,
 // which nothing will read; it keeps the request's own chunks and those of the
 // entry it was to replace. One whose commit may have landed keeps them all.

@@ -438,7 +438,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		stamp, parents = 0, nil
 	}
-	uncertain, err := fs.runEntryTransaction(ctx, newEntry.FullPath, func(ctx context.Context) error {
+	attempt := func(ctx context.Context) error {
 		release()
 		*newEntry = requested
 		newEntry.Extended = maps.Clone(requested.Extended)
@@ -457,6 +457,16 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 				return fmt.Errorf("%s: %w", newEntry.FullPath, filer_pb.ErrPreconditionFailed)
 			}
 		}
+		if current == nil && existing != nil {
+			// The entry found before the transaction may have expired since. An
+			// expired entry stays stored inside a transaction, and the write
+			// would go over it unseen: only a lookup outside one removes it.
+			if _, err := fs.filer.FindEntryForOverwrite(ctx, newEntry.FullPath); err == nil {
+				return errExpiredSinceLookup
+			} else if !errors.Is(err, filer_pb.ErrNotFound) {
+				return fmt.Errorf("find entry %s: %w", newEntry.FullPath, err)
+			}
+		}
 		replaced = current
 		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(ctx), &parents)
 		if err := fs.filer.CreateEntry(writeCtx, newEntry, current, req.OExcl, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, maxFilenameLength); err != nil {
@@ -464,7 +474,17 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		stamp = newEntry.CommitTsNs
 		return nil
-	})
+	}
+	uncertain, err := fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
+	for expiries := 1; errors.Is(err, errExpiredSinceLookup) && expiries < entryUpdateAttempts; expiries++ {
+		// removes the expired entry, telling subscribers, before the create
+		// runs again over an empty path
+		if _, findErr := fs.filer.FindEntry(ctx, newEntry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+			err = fmt.Errorf("find entry %s: %w", newEntry.FullPath, findErr)
+			break
+		}
+		uncertain, err = fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
+	}
 	if err != nil {
 		release()
 		// A commit with unknown outcome may already reference these manifests.
@@ -489,6 +509,10 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
 	return nil
 }
+
+// errExpiredSinceLookup refuses a transactional create's attempt that would
+// write over an entry that expired after the create's lookup.
+var errExpiredSinceLookup = errors.New("entry expired since its lookup")
 
 // filerErrorCode maps a filer error to its proto code so a client can match it
 // with errors.Is against the sentinels instead of parsing the message.
