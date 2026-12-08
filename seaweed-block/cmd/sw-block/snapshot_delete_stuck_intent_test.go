@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"path"
 	"reflect"
 	"strings"
@@ -118,7 +120,7 @@ func TestRepairDeleteIntentCLIClosure(t *testing.T) {
 }
 
 type repairProbeFiler struct {
-	*memChunkStore
+	*repairFaultFiler
 	timeout bool
 }
 
@@ -142,16 +144,94 @@ func TestRepairDeleteIntentCLIRequiresGuard(t *testing.T) {
 			if err := json.Unmarshal([]byte(out), &report); code != 0 || err != nil || len(report.Expect) == 0 {
 				t.Fatalf("inspect exit=%d: %s %s %v", code, out, diag, err)
 			}
+			tracked := &repairFaultFiler{memChunkStore: mem, target: path.Join(defaultChunkPathCLI, v.Dir())}
 			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
-				return repairProbeFiler{mem, tc.timeout}, func() error { return nil }, nil
+				return repairProbeFiler{tracked, tc.timeout}, func() error { return nil }, nil
 			}
 			code, out, diag = runChunk(append(append([]string{"repair-intent", "apply"}, args...), "--expect", string(report.Expect))...)
 			if code != 1 || !strings.Contains(out, "filer_chunk_condition") || chunkErrorOut(t, out).Code != "not_admitted" {
 				t.Fatalf("apply exit=%d: %s %s", code, out, diag)
 			}
 			got, found, err := st.ReadHead(context.Background())
-			if err != nil || !found || !reflect.DeepEqual(before, got) {
+			if err != nil || !found || !reflect.DeepEqual(before, got) || tracked.writes != 0 {
 				t.Fatalf("probe failure changed volume HEAD: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+type repairFaultFiler struct {
+	*memChunkStore
+	target, page     string
+	headErr, pageErr error
+	pageEntry        *filerpb.Entry
+	writeErr         error
+	writes           int
+}
+
+func (f *repairFaultFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	switch {
+	case dir == f.target && name == layout.HeadName && f.headErr != nil:
+		return nil, f.headErr
+	case path.Join(dir, name) == f.page && f.pageErr != nil:
+		return nil, f.pageErr
+	case path.Join(dir, name) == f.page && f.pageEntry != nil:
+		return f.pageEntry, nil
+	default:
+		return f.memChunkStore.LookupEntry(ctx, dir, name)
+	}
+}
+
+func (f *repairFaultFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if dir == f.target && e.Name == layout.HeadName {
+		f.writes++
+		if f.writeErr != nil {
+			return f.writeErr
+		}
+	}
+	return f.memChunkStore.UpdateEntry(ctx, dir, e, expected)
+}
+
+func TestRepairDeleteIntentCLIWriteBoundary(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		fault  func(*repairFaultFiler)
+		writes int
+		code   string
+	}{
+		{"lookup internal", func(f *repairFaultFiler) { f.headErr = status.Error(codes.Internal, "read failed") }, 0, "internal"},
+		{"page timeout", func(f *repairFaultFiler) { f.pageErr = context.DeadlineExceeded }, 0, "remote_unavailable"},
+		{"corrupt page", func(f *repairFaultFiler) { f.pageEntry = &filerpb.Entry{IsDirectory: true} }, 0, "internal"},
+		{"page entry with missing blob", func(f *repairFaultFiler) {
+			name := path.Base(f.page)
+			f.pageEntry = &filerpb.Entry{Name: name, Extended: map[string][]byte{
+				"swb.layout.kind": []byte("object"), "swb.layout.session": []byte("page"),
+			}, Attributes: &filerpb.FuseAttributes{FileSize: 1}, Chunks: []*filerpb.FileChunk{{FileId: "1,missing", Size: 1}}}
+		}, 0, "internal"},
+		{"lost reply", func(f *repairFaultFiler) { f.writeErr = status.Error(codes.Internal, "reply lost") }, 1, "outcome_unknown"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			mem, v, _, h := testStuckDeleteIntent(t)
+			args := cliArgs("", volArgs("volume", v))[1:]
+			code, out, diag := runChunk(append([]string{"repair-intent", "inspect"}, args...)...)
+			var report struct{ Expect json.RawMessage }
+			if err := json.Unmarshal([]byte(out), &report); code != 0 || err != nil || len(report.Expect) == 0 {
+				t.Fatalf("inspection: %d %s %s %v", code, out, diag, err)
+			}
+			rel, err := h.List.Ref.Path()
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := path.Join(defaultChunkPathCLI, v.Dir())
+			f := &repairFaultFiler{memChunkStore: mem, target: target, page: path.Join(target, rel)}
+			row.fault(f)
+			if f.pageEntry != nil && !f.pageEntry.IsDirectory {
+				f.pageEntry.Extended["swb.layout.volume"] = []byte(v.ID.String())
+			}
+			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return f, func() error { return nil }, nil }
+			code, out, diag = runChunk(append(append([]string{"repair-intent", "apply"}, args...), "--expect", string(report.Expect))...)
+			if code == 0 || f.writes != row.writes || chunkErrorOut(t, out).Code != row.code {
+				t.Fatalf("writes=%d want=%d exit=%d code want=%s: %s %s", f.writes, row.writes, code, row.code, out, diag)
 			}
 		})
 	}
