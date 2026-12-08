@@ -504,20 +504,25 @@ def query_pages(s3v, args, **request):
             return time.perf_counter() - start, hits
 
 
+def hybrid_request(query, mode, k, tenant):
+    request = {"topK": k, "returnDistance": True}
+    if mode != "text":
+        request["queryVector"] = {"float32": query["vector"]}
+    if mode != "vector":
+        request["queryTexts"] = [{"metadataKey": "title", "text": query["title"]},
+                                 {"metadataKey": "body", "text": query["code"]}]
+    if tenant:
+        request["filter"] = {"tenant": tenant}
+    return request
+
+
 def hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants):
     eligible = [i for i in range(len(rows)) if tenant is None or tenants[i] == tenant]
     keep = set(eligible)
     latencies, ndcgs, recalls = [], [], []
+    query_pages(s3v, args, **hybrid_request(queries[0], mode, k, tenant))
     for query in queries:
-        request = {"topK": k, "returnDistance": True}
-        if mode != "text":
-            request["queryVector"] = {"float32": query["vector"]}
-        if mode != "vector":
-            request["queryTexts"] = [{"metadataKey": "title", "text": query["title"]},
-                                     {"metadataKey": "body", "text": query["code"]}]
-        if tenant:
-            request["filter"] = {"tenant": tenant}
-        seconds, hits = query_pages(s3v, args, **request)
+        seconds, hits = query_pages(s3v, args, **hybrid_request(query, mode, k, tenant))
         keys = [int(h["key"][1:]) for h in hits]
         assert len(set(keys)) == len(keys) and set(keys) <= keep and len(keys) <= k, hits
         latencies.append(seconds)
