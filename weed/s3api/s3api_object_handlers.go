@@ -1375,18 +1375,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				s3err.WriteErrorResponse(w, r, s3err.ErrServiceUnavailable)
 				return newStreamErrorWithResponse(fmt.Errorf("remote object not cached yet, will be available on retry"))
 			}
-		} else if totalSize > 0 && len(entry.Content) == 0 {
-			// Not a remote entry but has size without content - this is a data integrity issue
-			glog.Errorf("streamFromVolumeServers: Data integrity error - entry reports size %d but has no content or chunks", totalSize)
-			// Write S3-compliant XML error response
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return newStreamErrorWithResponse(fmt.Errorf("data integrity error: size %d reported but no content available", totalSize))
-		} else {
+		} else if totalSize <= 0 || len(entry.Content) > 0 {
 			// Empty object - set headers and write status
 			s3a.setResponseHeaders(w, r, entry, totalSize)
 			w.WriteHeader(http.StatusOK)
 			return nil
 		}
+		// A sparse file, truncated up or cut and grown back: the chunk reader
+		// serves its zeros, as the mount and the filer do.
 	}
 
 	// Log chunk details (verbose only - high frequency)
