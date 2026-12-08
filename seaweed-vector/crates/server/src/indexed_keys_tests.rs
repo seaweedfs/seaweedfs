@@ -1058,4 +1058,6 @@ fn a_paged_read_stops_at_its_token_expiry() {
     assert_eq!(after, Duration::from_secs(120));
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert!(crate::service::read_deadline(0, "", 1000).is_none());
+    let (after, _) = crate::service::read_deadline(u32::MAX, "", 1000).unwrap();
+    assert_eq!(after, weed_vector_core::maintenance::MAX_PAGE_LEASE);
 }
