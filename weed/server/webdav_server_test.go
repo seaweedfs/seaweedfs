@@ -247,8 +247,11 @@ func startFakeWebDavFiler(t *testing.T, impl filer_pb.SeaweedFilerServer) pb.Ser
 	filer_pb.RegisterSeaweedFilerServer(srv, impl)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
-	port := lis.Addr().(*net.TCPAddr).Port
-	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", port))
+	address := pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port))
+	// The gRPC connection cache is process-wide: a failed channel another test
+	// left for this port would fail the first RPC with a stale "connection refused".
+	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+	return address
 }
 
 // WebDavFile.Read must fail when chunk manifest resolution fails, instead of streaming zeros.
@@ -670,6 +673,12 @@ type stubDavFs struct {
 	present  map[string]bool
 	dirs     map[string]bool
 	errPaths map[string]bool
+}
+
+// OpenFile serves every collection as empty, for the guard's look for
+// encrypted files below a COPY source
+func (f *stubDavFs) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	return webdav.NewMemFS().OpenFile(ctx, "/", os.O_RDONLY, 0)
 }
 
 func (f *stubDavFs) Stat(_ context.Context, name string) (os.FileInfo, error) {

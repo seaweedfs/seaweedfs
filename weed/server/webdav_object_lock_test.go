@@ -37,7 +37,7 @@ func (f *webDavLockFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.
 	defer f.mu.Unlock()
 	key := strings.TrimSuffix(req.Directory, "/") + "/" + req.Name
 	if req.Name == "" {
-		key = req.Directory // a slashed path names the directory itself
+		key = req.Directory // a lookup of "dir/" names the collection itself
 	}
 	if entry, ok := f.entries[key]; ok {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil

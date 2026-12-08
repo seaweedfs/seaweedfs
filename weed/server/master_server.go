@@ -126,6 +126,8 @@ type MasterServer struct {
 
 	// telemetry
 	telemetryCollector *telemetry.Collector
+
+	statisticsCache statisticsCache
 }
 
 func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.ServerAddress) *MasterServer {
