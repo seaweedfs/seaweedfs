@@ -224,6 +224,7 @@ core/host/master/workspace_binding.go	MoveAdmission.Ack
 core/host/master/workspace_service.go	FormatGate.Grant
 core/host/master/workspace_service.go	FormatGate.Place
 core/host/master/workspace_service.go	FormatGate.Renew
+core/host/master/workspace_service.go	HolderInterface.Regrant
 core/host/master/workspace_service.go	MoveAdmission.ReadForMove
 core/host/master/workspace_service.go	StopAndRestart.ReadClean
 core/host/volume/chunk_control.go	CutTime.InProgress
