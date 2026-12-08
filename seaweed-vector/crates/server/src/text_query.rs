@@ -66,7 +66,9 @@ pub(crate) fn rank_text(hits: &mut [TextHit]) {
 /// 1 / (60 + rank), ranks from 1; ties go by key.
 pub(crate) fn fuse(text: &[TextHit], vector: &[VectorHit], top_k: usize) -> Vec<Ranked> {
     let mut fused: HashMap<&str, Ranked> = HashMap::new();
+    let mut ranks: HashMap<&str, Vec<u64>> = HashMap::new();
     for (rank, hit) in text.iter().enumerate() {
+        ranks.entry(&hit.key).or_default().push(rank as u64 + 1);
         let entry = fused.entry(&hit.key).or_insert_with(|| Ranked {
             key: hit.key.clone(),
             row_id: hit.row_id,
@@ -78,6 +80,7 @@ pub(crate) fn fuse(text: &[TextHit], vector: &[VectorHit], top_k: usize) -> Vec<
         entry.fields = hit.fields.clone();
     }
     for (rank, hit) in vector.iter().enumerate() {
+        ranks.entry(&hit.key).or_default().push(rank as u64 + 1);
         let entry = fused.entry(&hit.key).or_insert_with(|| Ranked {
             key: hit.key.clone(),
             row_id: hit.row_id,
@@ -88,15 +91,27 @@ pub(crate) fn fuse(text: &[TextHit], vector: &[VectorHit], top_k: usize) -> Vec<
         *entry.fused.as_mut().unwrap() += 1.0 / (RRF_K + rank as f64 + 1.0);
         entry.distance = Some(hit.distance);
     }
-    let mut ranked: Vec<Ranked> = fused.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.fused
-            .unwrap_or_default()
-            .total_cmp(&a.fused.unwrap_or_default())
-            .then_with(|| a.key.cmp(&b.key))
+    // Sums equal in exact arithmetic can differ by a float step, so order
+    // by the exact fraction and leave the float for the response.
+    let mut ranked: Vec<((u128, u128), Ranked)> = fused
+        .into_values()
+        .map(|r| (rrf_fraction(&ranks[r.key.as_str()]), r))
+        .collect();
+    ranked.sort_by(|(a, ra), (b, rb)| {
+        (b.0 * a.1)
+            .cmp(&(a.0 * b.1))
+            .then_with(|| ra.key.cmp(&rb.key))
     });
     ranked.truncate(top_k);
-    ranked
+    ranked.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The sum of 1 / (60 + rank) over `ranks` as numerator and denominator.
+pub(crate) fn rrf_fraction(ranks: &[u64]) -> (u128, u128) {
+    ranks.iter().fold((0, 1), |(num, den), rank| {
+        let d = u128::from(RRF_K as u64 + rank);
+        (num * d + den, den * d)
+    })
 }
 
 /// A text-search field a query may search: its column and language.
@@ -185,7 +200,16 @@ async fn keys_of(dataset: &Dataset, row_ids: &[u64]) -> Result<Vec<String>, Stat
 }
 
 /// Each matching row's per-field scores, in request order.
-type Matched = HashMap<u64, Vec<(String, f32)>>;
+type Matched = HashMap<u64, Vec<Option<f32>>>;
+
+/// A row's per-field scores under their metadata keys.
+fn named(fields: &[Searchable], scores: &[Option<f32>]) -> Vec<(String, f32)> {
+    fields
+        .iter()
+        .zip(scores)
+        .filter_map(|(field, score)| score.map(|s| (field.key.clone(), s)))
+        .collect()
+}
 
 /// The `limit` best rows matching the query texts, ranked by summed score
 /// and then key, and every matching row's per-field scores. Rows the filter
@@ -208,20 +232,15 @@ async fn text_hits(
         }
         per_field.push(matches);
     }
-    let matched: Matched = text_search::sum_fields(&per_field)
-        .into_iter()
-        .map(|(row_id, scores)| {
-            let fields = fields
-                .iter()
-                .zip(scores)
-                .filter_map(|(field, score)| score.map(|s| (field.key.clone(), s)))
-                .collect();
-            (row_id, fields)
-        })
-        .collect();
+    let matched: Matched = text_search::sum_fields(&per_field);
     let mut scored: Vec<(u64, f64)> = matched
         .iter()
-        .map(|(row_id, fields)| (*row_id, fields.iter().map(|(_, s)| f64::from(*s)).sum()))
+        .map(|(row_id, scores)| {
+            (
+                *row_id,
+                scores.iter().flatten().map(|s| f64::from(*s)).sum(),
+            )
+        })
         .collect();
     if limit > 0 && scored.len() > limit {
         scored.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1));
@@ -237,7 +256,7 @@ async fn text_hits(
             key,
             row_id,
             score,
-            fields: matched[&row_id].clone(),
+            fields: named(fields, &matched[&row_id]),
         })
         .collect();
     rank_text(&mut hits);
@@ -317,6 +336,13 @@ impl VectorServer {
         };
         let fields = searchable(&dataset, &req.texts)?;
         let allowed = filtered_rows(&dataset, &query.filter).await?;
+        // A filter no row passes leaves both rankings empty.
+        if allowed.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(pb::QueryTextVectorsResponse {
+                version: dataset.version().version,
+                ..Default::default()
+            });
+        }
         let paged =
             query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
         let nprobes = paged_probes(&dataset, hybrid && paged).await?;
@@ -328,9 +354,14 @@ impl VectorServer {
             let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
-                // Candidates past the window, so a tie running across its cut
-                // is cut by key.
-                k: window.saturating_add(window.min(TIE_MARGIN)),
+                // A paged query fetches past the window, so a tie running
+                // across its cut is cut by key; an unpaged one fetches the
+                // window, as the vector query does.
+                k: if paged {
+                    window.saturating_add(window.min(TIE_MARGIN))
+                } else {
+                    window
+                },
                 filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                 postfilter: false,
                 distance: index::distance_metric(&dataset, VECTOR_COLUMN),
@@ -355,15 +386,19 @@ impl VectorServer {
                 if !paged || !ties_past_fetch(&hits, window, ann.k) {
                     break hits;
                 }
-                // Lance kept an arbitrary part of the tie, so no page order
-                // would hold.
-                if ann.k >= self.max_tie_fetch {
+                // The last widening fetches a row past the cap: a tie still
+                // running past it is wider than the cap, and Lance kept an
+                // arbitrary part of it, so no page order would hold.
+                if ann.k > self.max_tie_fetch {
                     return Err(Status::invalid_argument(format!(
                         "more than {} vectors tie at the page cut; query with a smaller topK",
                         self.max_tie_fetch
                     )));
                 }
-                ann.k = ann.k.saturating_mul(2).min(self.max_tie_fetch);
+                ann.k = ann
+                    .k
+                    .saturating_mul(2)
+                    .min(self.max_tie_fetch.saturating_add(1));
             };
             hits.truncate(window);
             let vector: Vec<VectorHit> = hits
@@ -378,8 +413,8 @@ impl VectorServer {
             // A vector hit whose text match ranked past the window still
             // matched; report its field scores.
             for hit in fused.iter_mut().filter(|hit| hit.fields.is_empty()) {
-                if let Some(fields) = matched.get(&hit.row_id) {
-                    hit.fields = fields.clone();
+                if let Some(scores) = matched.get(&hit.row_id) {
+                    hit.fields = named(&fields, scores);
                 }
             }
             fused

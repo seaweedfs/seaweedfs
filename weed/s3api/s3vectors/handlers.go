@@ -2247,7 +2247,7 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idx := indexFromRecord(s, arns.bucket, arns.index, record)
-	if len(queryVector) > 0 && int32(len(queryVector)) != idx.Dimension {
+	if req.QueryVector != nil && int32(len(queryVector)) != idx.Dimension {
 		writeError(w, http.StatusBadRequest, "ValidationException",
 			fmt.Sprintf("queryVector has %d dimensions, the index declares %d", len(queryVector), idx.Dimension))
 		return

@@ -11,7 +11,7 @@ use weed_lance_worker::text_index;
 
 use crate::pb::vector::{self as pb, vector_service_server::VectorService};
 use crate::service::{VectorServer, json_to_struct};
-use crate::text_query::{TextHit, VectorHit, fuse};
+use crate::text_query::{TextHit, VectorHit, fuse, rrf_fraction};
 
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
@@ -156,7 +156,7 @@ fn tokens(text: &str) -> Vec<String> {
 fn oracle(counted: &[Vec<String>], scored: &[(&str, &str)], query: &str) -> HashMap<String, f32> {
     let n = counted.len() as f32;
     let avgdl = counted.iter().map(Vec::len).sum::<usize>() as f32 / n;
-    let terms: HashSet<String> = tokens(query).into_iter().collect();
+    let terms = tokens(query);
     let mut scores = HashMap::new();
     for (key, text) in scored {
         let doc = tokens(text);
@@ -232,6 +232,22 @@ fn titled(docs: &[(&str, &str)], tenant: &str) -> Vec<(&'static str, [f32; 2], s
             )
         })
         .collect()
+}
+
+#[tokio::test]
+async fn a_repeated_query_term_counts_each_time_indexed_or_not() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    fixture.index("title").await;
+    fixture.put(&titled(&LATER, "north")).await;
+    let all: Vec<(&str, &str)> = FIRST.iter().chain(&LATER).copied().collect();
+    let counted: Vec<Vec<String>> = all.iter().map(|(_, t)| tokens(t)).collect();
+    let want = ranked(&oracle(&counted, &all, "reset reset controller"));
+    let got = fixture
+        .query(&[("title", "reset reset controller")], None, 10, "")
+        .await
+        .unwrap();
+    assert_close(&hits(&got), &want);
 }
 
 #[tokio::test]
@@ -700,7 +716,7 @@ async fn a_hybrid_query_checks_its_vector_before_its_texts() {
 }
 
 #[tokio::test]
-async fn the_vector_cut_of_a_hybrid_query_goes_by_key_paged_or_not() {
+async fn the_vector_cut_of_a_paged_hybrid_query_goes_by_key() {
     let fixture = Fixture::new(&["title"]).await;
     let rows: Vec<(String, [f32; 2], serde_json::Value)> = (0..101)
         .rev()
@@ -726,6 +742,92 @@ async fn the_vector_cut_of_a_hybrid_query_goes_by_key_paged_or_not() {
         .query_page(&[("title", "zebra")], Some([1.0, 0.0]), 1, "", 0, 1)
         .await
         .unwrap();
-    assert_eq!(first(unpaged), "k000");
+    assert!(first(unpaged).starts_with('k'));
     assert_eq!(first(paged), "k000");
+}
+
+#[tokio::test]
+async fn a_filter_no_row_passes_answers_empty() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "south")).await;
+    for vector in [None, Some([1.0, 0.0])] {
+        let got = fixture
+            .query(&[("title", "controller reset")], vector, 10, NORTH)
+            .await
+            .unwrap();
+        assert!(got.vectors.is_empty() && got.total_hits == 0 && got.page_lease.is_empty());
+        assert!(got.version > 0);
+    }
+}
+
+#[test]
+fn equal_rrf_sums_tie_by_key() {
+    let filler = |prefix: &str, n: usize| {
+        (0..n)
+            .map(|i| format!("{prefix}{i:03}"))
+            .collect::<Vec<_>>()
+    };
+    let mut text: Vec<String> = filler("t", 39);
+    let mut vector: Vec<String> = filler("v", 39);
+    text[5] = "b".into();
+    vector[38] = "b".into();
+    text[11] = "a".into();
+    vector[27] = "a".into();
+    let text: Vec<TextHit> = text
+        .into_iter()
+        .map(|key| TextHit {
+            key,
+            row_id: 0,
+            score: 1.0,
+            fields: Vec::new(),
+        })
+        .collect();
+    let vector: Vec<VectorHit> = vector
+        .into_iter()
+        .map(|key| VectorHit {
+            key,
+            row_id: 0,
+            distance: 0.0,
+        })
+        .collect();
+    assert_eq!(
+        rrf_fraction(&[6, 39]).0 * rrf_fraction(&[12, 28]).1,
+        rrf_fraction(&[12, 28]).0 * rrf_fraction(&[6, 39]).1
+    );
+    let fused = fuse(&text, &vector, 80);
+    let at = |key: &str| fused.iter().position(|r| r.key == key).unwrap();
+    assert_eq!(at("a") + 1, at("b"));
+}
+
+async fn tied_hybrid_rows(
+    rows: usize,
+    cap: usize,
+) -> Result<pb::QueryTextVectorsResponse, tonic::Status> {
+    let mut fixture = Fixture::new(&["title"]).await;
+    fixture.server = VectorServer::new()
+        .with_schemes(&["shared-memory"])
+        .with_max_tie_fetch(cap);
+    let keys: Vec<String> = (0..rows).rev().map(|i| format!("k{i:04}")).collect();
+    let put: Vec<(&str, [f32; 2], serde_json::Value)> = keys
+        .iter()
+        .map(|k| {
+            (
+                k.as_str(),
+                [1.0, 0.0],
+                serde_json::json!({"title": "battery care"}),
+            )
+        })
+        .collect();
+    fixture.put(&put).await;
+    fixture
+        .query_page(&[("title", "zebra")], Some([1.0, 0.0]), 1, "", 0, 1)
+        .await
+}
+
+#[tokio::test]
+async fn a_hybrid_tie_exactly_as_wide_as_the_cap_still_pages() {
+    let got = tied_hybrid_rows(300, 300).await.unwrap();
+    assert_eq!(got.vectors[0].key, "k0000");
+    let err = tied_hybrid_rows(301, 300).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }

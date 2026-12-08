@@ -92,6 +92,11 @@ func TestQueryTextsValidation(t *testing.T) {
 			return q
 		}(), http.StatusOK},
 		"1024 characters": {textQuery(QueryText{"title", strings.Repeat("é", 1024)}), http.StatusOK},
+		"supplied empty vector": {func() map[string]interface{} {
+			q := textQuery(QueryText{"title", "a"})
+			q["queryVector"] = map[string]interface{}{"float32": []float32{}}
+			return q
+		}(), http.StatusBadRequest},
 	} {
 		t.Run(name, func(t *testing.T) {
 			engine := newHybridFake()
