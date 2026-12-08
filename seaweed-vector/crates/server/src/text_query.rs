@@ -235,7 +235,12 @@ async fn text_hits(
     let matched: Matched = text_search::sum_fields(&per_field);
     let mut scored: Vec<(u64, f64)> = matched
         .iter()
-        .map(|(row_id, fields)| (*row_id, fields.iter().map(|(_, s)| f64::from(*s)).sum()))
+        .map(|(row_id, scores)| {
+            (
+                *row_id,
+                scores.iter().flatten().map(|s| f64::from(*s)).sum(),
+            )
+        })
         .collect();
     if limit > 0 && scored.len() > limit {
         scored.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1));
@@ -376,15 +381,19 @@ impl VectorServer {
                 if !paged || !ties_past_fetch(&hits, window, ann.k) {
                     break hits;
                 }
-                // Lance kept an arbitrary part of the tie, so no page order
-                // would hold.
-                if ann.k >= self.max_tie_fetch {
+                // The last widening fetches a row past the cap: a tie still
+                // running past it is wider than the cap, and Lance kept an
+                // arbitrary part of it, so no page order would hold.
+                if ann.k > self.max_tie_fetch {
                     return Err(Status::invalid_argument(format!(
                         "more than {} vectors tie at the page cut; query with a smaller topK",
                         self.max_tie_fetch
                     )));
                 }
-                ann.k = ann.k.saturating_mul(2).min(self.max_tie_fetch);
+                ann.k = ann
+                    .k
+                    .saturating_mul(2)
+                    .min(self.max_tie_fetch.saturating_add(1));
             };
             hits.truncate(window);
             let vector: Vec<VectorHit> = hits
