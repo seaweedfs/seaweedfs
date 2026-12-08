@@ -1323,8 +1323,9 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 		}
 		// Volumes grown before the stop leave the writable list once the
 		// master drops rackC's server: wait for three answered refusals in a
-		// row. Deadlines and other calls with no answer break the run and
-		// are counted; three deadlines in a row end the cell UNKNOWN.
+		// row. The filer's own timeout keeps the run; a caller's deadline
+		// and other calls with no answer break it. Deadlines of both kinds
+		// are counted, and three in a row end the cell UNKNOWN.
 		var last, lastDeadline error
 		var unanswered []string
 		deadlines, deadlineRun, granted := 0, 0, 0
