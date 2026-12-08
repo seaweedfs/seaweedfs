@@ -60,6 +60,13 @@ pub fn refuses(dataset: &lance::Dataset) -> Option<&'static str> {
 /// the sort's version; the entry stays until the fields are requested again.
 pub const TEXT_FIELDS_CHECKED_KEY: &str = "seaweedfs.sort.text_fields_checked";
 
+/// The record a sort's overwrite commits of the version it checked, for an
+/// S3 Vectors index: no other table has text-search fields.
+fn text_check_record(id: &[String], checked: u64) -> Option<(String, String)> {
+    crate::jobs::vector_index::is_vector_table(id)
+        .then(|| (TEXT_FIELDS_CHECKED_KEY.to_string(), checked.to_string()))
+}
+
 /// Requests again the text-search fields a sort's overwrite dropped and
 /// clears the record the overwrite left: right after the sort, or on a later
 /// pass when the worker stopped first. Returns whether there was a record.
@@ -507,10 +514,7 @@ impl JobHandler for SortHandler {
             ..
         } = &mut transaction.operation
         {
-            values.insert(
-                TEXT_FIELDS_CHECKED_KEY.to_string(),
-                latest.version().version.to_string(),
-            );
+            values.extend(text_check_record(&id, latest.version().version));
         }
         let mut sorted = CommitBuilder::new(WriteDestination::Dataset(destination))
             .execute(transaction)
@@ -647,6 +651,13 @@ mod tests {
         assert_eq!(fields[0].status(), Some(text_index::BUILDING));
         assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
         assert!(!recover_text_fields(&mut sorted).await.unwrap());
+    }
+
+    #[test]
+    fn only_a_vector_index_records_its_text_check() {
+        let id = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert!(super::text_check_record(&id(&["b", "vector", "i"]), 7).is_some());
+        assert!(super::text_check_record(&id(&["warehouse", "sales", "orders"]), 7).is_none());
     }
 
     #[tokio::test]
