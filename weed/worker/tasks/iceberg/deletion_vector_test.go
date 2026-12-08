@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"path"
 	"strings"
@@ -393,23 +394,32 @@ func TestDetectSchedulesDeletionVector(t *testing.T) {
 		Operations:          "compact",
 		ApplyDeletes:        true,
 	}
+	upTo := func(n uint64) []uint64 {
+		positions := make([]uint64, n)
+		for i := range positions {
+			positions[i] = uint64(i)
+		}
+		return positions
+	}
 	for _, tc := range []struct {
 		name      string
 		threshold int64
 		want      int
 		positions []uint64
+		rows      int64
 	}{
-		{"ratio on", 30, 1, []uint64{0, 1, 2}},
-		{"ratio off", 0, 0, []uint64{0, 1, 2}},
-		{"vector names more rows than the file has", 30, 0, []uint64{0, 1, 2, 3}},
+		{"ratio on", 30, 1, []uint64{0, 1, 2}, 3},
+		{"ratio off", 0, 0, []uint64{0, 1, 2}, 3},
+		{"vector names more rows than the file has", 30, 0, []uint64{0, 1, 2, 3}, 3},
+		{"vector is more than one run decodes", 30, 0, upTo(600), 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, client := startFakeFiler(t)
 			setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
 			writeV3Table(t, fs, setup,
-				[]iceberg.ManifestEntry{dvDataEntry(t, "old.parquet", 3), dvDataEntry(t, "new.parquet", 3)},
+				[]iceberg.ManifestEntry{dvDataEntry(t, "old.parquet", tc.rows), dvDataEntry(t, "new.parquet", 3)},
 				[]iceberg.ManifestEntry{putDeletionVector(t, fs, setup, "dv.puffin", "data/old.parquet", tc.positions...)},
-				0, 6)
+				0, tc.rows+3)
 			cfg := config
 			cfg.DeleteRatioThresholdPercent = tc.threshold
 			tables, err := NewHandler(nil).scanTablesForMaintenance(context.Background(), client, cfg, "", "", "", 0)
@@ -691,33 +701,84 @@ func TestDeleteHeavyBinsFollowBounds(t *testing.T) {
 	}
 }
 
-// A vector naming more rows than its data file has is never loaded: its file
-// stays as it is, with its vector, while the other files compact.
+// A vector naming more rows than its data file has, or more positions than one
+// run decodes, is never loaded: its file stays as it is, with its vector, while
+// the other files compact. The writer sets the file's row count too, so raising
+// it to match the vector does not get the vector loaded.
 func TestCompactSkipsVectorLargerThanItsFile(t *testing.T) {
+	for _, claimed := range []int64{4, 1 << 28} {
+		t.Run(fmt.Sprintf("file claims %d rows", claimed), func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+			rows := []lineageDataRow{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}}
+			for _, name := range []string{"f1.parquet", "f2.parquet", "f3.parquet"} {
+				putDataFileRows(t, fs, name, rows)
+			}
+			bitmap := dv.NewRoaringPositionBitmap()
+			bitmap.SetRange(0, 1<<28)
+			writeV3Table(t, fs, setup,
+				[]iceberg.ManifestEntry{dvDataEntry(t, "f1.parquet", claimed), dvDataEntry(t, "f2.parquet", 4), dvDataEntry(t, "f3.parquet", 4)},
+				[]iceberg.ManifestEntry{putDeletionVectorBitmap(t, fs, setup, "dv.puffin", "data/f1.parquet", bitmap)}, 0, claimed+8)
+			var read bool
+			fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+				if req.Name == "dv.puffin" {
+					read = true
+				}
+			}
+			config := Config{TargetFileSizeBytes: 4096, MinInputFiles: 2, ApplyDeletes: true}
+			result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+			if err != nil {
+				t.Fatalf("compactDataFiles: %v", err)
+			}
+			if read {
+				t.Fatal("loaded a vector naming more rows than its file has")
+			}
+			if !strings.Contains(result, "compacted 2 files into 1") {
+				t.Fatalf("unexpected result: %q", result)
+			}
+			data, deletes := liveFiles(t, client, setup)
+			kept := false
+			for _, df := range data {
+				kept = kept || df.FilePath() == "data/f1.parquet"
+			}
+			if len(data) != 2 || !kept || len(deletes) != 1 {
+				t.Fatalf("live data %v, deletes %d; want f1 with its vector and the merged file", data, len(deletes))
+			}
+		})
+	}
+}
+
+// The positions one run decodes are bounded across vectors: once the vectors
+// read fill a target-size file's worth, the next is not read and its file waits.
+func TestCompactBoundsVectorPositionsPerRun(t *testing.T) {
 	fs, client := startFakeFiler(t)
 	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
 	rows := []lineageDataRow{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}}
 	for _, name := range []string{"f1.parquet", "f2.parquet", "f3.parquet"} {
 		putDataFileRows(t, fs, name, rows)
 	}
-	bitmap := dv.NewRoaringPositionBitmap()
-	bitmap.SetRange(0, 1<<28)
+	config := Config{TargetFileSizeBytes: 4096, MinInputFiles: 2, ApplyDeletes: true}
+	half := maxDeletionVectorPositions(config.TargetFileSizeBytes) * 2 / 3 // two of these do not fit
+	vector := func(name, ref string) iceberg.ManifestEntry {
+		bitmap := dv.NewRoaringPositionBitmap()
+		bitmap.SetRange(1, uint64(half)+1)
+		return putDeletionVectorBitmap(t, fs, setup, name, ref, bitmap)
+	}
 	writeV3Table(t, fs, setup,
-		[]iceberg.ManifestEntry{dvDataEntry(t, "f1.parquet", 4), dvDataEntry(t, "f2.parquet", 4), dvDataEntry(t, "f3.parquet", 4)},
-		[]iceberg.ManifestEntry{putDeletionVectorBitmap(t, fs, setup, "dv.puffin", "data/f1.parquet", bitmap)}, 0, 12)
-	var read bool
+		[]iceberg.ManifestEntry{dvDataEntry(t, "f1.parquet", half+1), dvDataEntry(t, "f2.parquet", half+1), dvDataEntry(t, "f3.parquet", 4)},
+		[]iceberg.ManifestEntry{vector("dv1.puffin", "data/f1.parquet"), vector("dv2.puffin", "data/f2.parquet")}, 0, 2*half+6)
+	read := map[string]bool{}
 	fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
-		if req.Name == "dv.puffin" {
-			read = true
+		if strings.HasSuffix(req.Name, ".puffin") {
+			read[req.Name] = true
 		}
 	}
-	config := Config{TargetFileSizeBytes: 4096, MinInputFiles: 2, ApplyDeletes: true}
 	result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
 	if err != nil {
 		t.Fatalf("compactDataFiles: %v", err)
 	}
-	if read {
-		t.Fatal("loaded a vector naming more rows than its file has")
+	if !read["dv1.puffin"] || read["dv2.puffin"] {
+		t.Fatalf("vectors read %v, want only dv1.puffin", read)
 	}
 	if !strings.Contains(result, "compacted 2 files into 1") {
 		t.Fatalf("unexpected result: %q", result)
@@ -725,10 +786,10 @@ func TestCompactSkipsVectorLargerThanItsFile(t *testing.T) {
 	data, deletes := liveFiles(t, client, setup)
 	kept := false
 	for _, df := range data {
-		kept = kept || df.FilePath() == "data/f1.parquet"
+		kept = kept || df.FilePath() == "data/f2.parquet"
 	}
 	if len(data) != 2 || !kept || len(deletes) != 1 {
-		t.Fatalf("live data %v, deletes %d; want f1 with its vector and the merged file", data, len(deletes))
+		t.Fatalf("live data %v, deletes %d; want f2 with its vector and the merged file", data, len(deletes))
 	}
 }
 

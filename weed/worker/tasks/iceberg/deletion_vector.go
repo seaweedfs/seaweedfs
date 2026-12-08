@@ -3,6 +3,8 @@ package iceberg
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -88,16 +90,20 @@ func (s *deletionVectorSet) covers(key string) bool {
 // read decodes the vectors of the given data files (keyed like the set, each
 // with its record count), each checked against its manifest cardinality
 // (dv.DeserializeDV checks length, magic and CRC too). A vector naming more rows
-// than its file has is not loaded at all: its cardinality is what decoding
-// allocates. A vector that cannot be read marks its file unusable; it never
-// fails the run, and it never lets the file merge without its deletes.
+// than its file has, or more positions than the run has left to hold, is not
+// loaded at all: its cardinality is what decoding allocates, and the table's
+// writer sets both counts. A vector that cannot be read marks its file
+// unusable; it never fails the run, and it never lets the file merge without
+// its deletes.
 func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string, covered map[string]int64) {
+	bucketName, dataPath string, covered map[string]int64, targetSize int64) {
 	if s == nil {
 		return
 	}
+	budget := maxDeletionVectorPositions(targetSize)
 	puffins := map[string][]byte{}
-	for key, records := range covered {
+	for _, key := range slices.Sorted(maps.Keys(covered)) {
+		records := covered[key]
 		entry, ok := s.entries[key]
 		if !ok || s.unusable[key] {
 			continue
@@ -105,8 +111,8 @@ func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.Seawe
 		if _, done := s.positions[key]; done {
 			continue
 		}
-		if s.cardinality[key] > records {
-			glog.Warningf("iceberg compact: deletion vector for %s names %d rows of a %d-row file, file left as it is", key, s.cardinality[key], records)
+		if s.cardinality[key] > records || s.cardinality[key] > budget {
+			glog.Warningf("iceberg compact: deletion vector for %s names %d rows of a %d-row file (%d more positions fit this run), file left as it is", key, s.cardinality[key], records, budget)
 			s.unusable[key] = true
 			continue
 		}
@@ -116,8 +122,16 @@ func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.Seawe
 			s.unusable[key] = true
 			continue
 		}
+		budget -= int64(len(positions))
 		s.positions[key] = positions
 	}
+}
+
+// maxDeletionVectorPositions is how many vector positions one compaction run
+// decodes: a target-size file's worth at 8 bytes each, the memory a merge
+// already takes for one bin
+func maxDeletionVectorPositions(targetSize int64) int64 {
+	return targetSize / 8
 }
 
 func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
@@ -178,8 +192,8 @@ func (s *deletionVectorSet) coversWholeFile(key string, records int64) bool {
 }
 
 // splitDeleteHeavy separates the files compaction rewrites because of their
-// deletes from the rest, and drops the files whose vector cannot be used or
-// names more rows than the file has.
+// deletes from the rest, and drops the files whose vector cannot be used,
+// names more rows than the file has, or is more than one run decodes.
 // thresholdPercent 0 turns the delete-driven selection off; covered files then
 // only merge in ordinary bins, with their deletes applied.
 func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, thresholdPercent, targetSize int64,
@@ -190,7 +204,7 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 			return nil, nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
 		}
 		df := entry.DataFile()
-		if dvs != nil && (dvs.unusable[key] || dvs.cardinality[key] > df.Count()) {
+		if dvs != nil && (dvs.unusable[key] || dvs.cardinality[key] > df.Count() || dvs.cardinality[key] > maxDeletionVectorPositions(targetSize)) {
 			continue
 		}
 		share := dvs.deletedShare(key, df.Count())
