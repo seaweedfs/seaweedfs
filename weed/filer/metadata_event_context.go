@@ -38,6 +38,21 @@ func recordCreatedParent(ctx context.Context, dirEntry *Entry) bool {
 	return true
 }
 
+type replacedChunksKeptKey struct{}
+
+// WithReplacedChunksKept has CreateEntry leave the chunks of the entry it
+// replaces in place. A caller creating inside a store transaction deletes them
+// with DeleteChunksIfNotNew once the transaction has committed: deleted before,
+// they are gone from the entry that stays when the commit is refused.
+func WithReplacedChunksKept(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replacedChunksKeptKey{}, true)
+}
+
+func replacedChunksKept(ctx context.Context) bool {
+	kept, _ := ctx.Value(replacedChunksKeptKey{}).(bool)
+	return kept
+}
+
 type peerLogFilesKey struct{}
 
 // WithPeerLogFiles makes persisted-log reads under ctx also list the log

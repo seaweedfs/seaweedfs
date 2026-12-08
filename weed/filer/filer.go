@@ -761,7 +761,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	f.NotifyUpdateEvent(ctx, oldEntry, entry, true, isFromOtherCluster, signatures)
 	emitted = true
 
-	f.deleteChunksIfNotNew(ctx, oldEntry, entry)
+	if !replacedChunksKept(ctx) {
+		f.DeleteChunksIfNotNew(ctx, oldEntry, entry)
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
