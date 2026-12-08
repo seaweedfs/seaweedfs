@@ -347,7 +347,7 @@ func (vs *VolumeServer) VolumeConfigure(ctx context.Context, req *volume_server_
 // first step of moving a volume off a server under evacuation (issue #11066).
 func (vs *VolumeServer) makeVolumeReadonly(ctx context.Context, v *storage.Volume, canDelete bool, persist bool) error {
 	// step 1: stop master from redirecting traffic here
-	if err := vs.notifyMasterVolumeReadonly(ctx, v, true); err != nil {
+	if err := vs.notifyMasterVolumeReadonly(ctx, v, true, canDelete); err != nil {
 		return err
 	}
 
@@ -371,20 +371,24 @@ func (vs *VolumeServer) makeVolumeReadonly(ctx context.Context, v *storage.Volum
 	}
 
 	// step 3: tell master from redirecting traffic here again, to prevent rare case 1.5
-	if err := vs.notifyMasterVolumeReadonly(ctx, v, true); err != nil {
+	if err := vs.notifyMasterVolumeReadonly(ctx, v, true, canDelete); err != nil {
 		return err
 	}
 
 	return persistErr
 }
 
-func (vs *VolumeServer) makeVolumeWritable(ctx context.Context, v *storage.Volume) error {
+func (vs *VolumeServer) makeVolumeWritable(ctx context.Context, v *storage.Volume, onlyCanDelete bool) error {
 	if err := vs.CheckMaintenanceMode(); err != nil {
 		return err
 	}
 
 	var persistErr error
-	if err := vs.store.MarkVolumeWritable(v.Id); err != nil {
+	if err := vs.store.MarkVolumeWritable(v.Id, onlyCanDelete); errors.Is(err, storage.ErrVolumeStrictReadOnly) {
+		// the master's quarantine lift raced a newer freeze, such as an encode's
+		glog.V(0).Infof("volume %d keeps its strict read-only mark", v.Id)
+		return nil
+	} else if err != nil {
 		var ndErr *volume_info.NotCrashDurableError
 		if !errors.As(err, &ndErr) {
 			glog.Errorf("mark volume %d writable: %v", v.Id, err)
@@ -400,7 +404,7 @@ func (vs *VolumeServer) makeVolumeWritable(ctx context.Context, v *storage.Volum
 	}
 
 	// enable master to redirect traffic here
-	if err := vs.notifyMasterVolumeReadonly(ctx, v, false); err != nil {
+	if err := vs.notifyMasterVolumeReadonly(ctx, v, false, false); err != nil {
 		return err
 	}
 
@@ -411,23 +415,23 @@ func isNotLeaderErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "Not current leader")
 }
 
-func (vs *VolumeServer) notifyMasterVolumeReadonly(ctx context.Context, v *storage.Volume, isReadOnly bool) error {
+func (vs *VolumeServer) notifyMasterVolumeReadonly(ctx context.Context, v *storage.Volume, isReadOnly, canDelete bool) error {
 	master := vs.GetMaster(ctx)
-	err := vs.volumeMarkReadonlyOnMaster(ctx, master, v, isReadOnly)
+	err := vs.volumeMarkReadonlyOnMaster(ctx, master, v, isReadOnly, canDelete)
 	if err != nil && isNotLeaderErr(err) {
 		leader, lookupErr := vs.lookupRaftLeaderMaster(ctx)
 		if lookupErr != nil {
 			return fmt.Errorf("heartbeat master %s rejected mark-readonly and leader lookup failed: %w", master, lookupErr)
 		}
 		master = leader
-		err = vs.volumeMarkReadonlyOnMaster(ctx, master, v, isReadOnly)
+		err = vs.volumeMarkReadonlyOnMaster(ctx, master, v, isReadOnly, canDelete)
 	}
 	return err
 }
 
-func (vs *VolumeServer) volumeMarkReadonlyOnMaster(ctx context.Context, master pb.ServerAddress, v *storage.Volume, isReadOnly bool) error {
+func (vs *VolumeServer) volumeMarkReadonlyOnMaster(ctx context.Context, master pb.ServerAddress, v *storage.Volume, isReadOnly, canDelete bool) error {
 	if grpcErr := pb.WithMasterClient(ctx, false, master, vs.grpcDialOption, false, func(client master_pb.SeaweedClient) error {
-		_, err := client.VolumeMarkReadonly(ctx, &master_pb.VolumeMarkReadonlyRequest{
+		req := &master_pb.VolumeMarkReadonlyRequest{
 			Ip:               vs.store.Ip,
 			Port:             uint32(vs.store.Port),
 			VolumeId:         uint32(v.Id),
@@ -436,7 +440,11 @@ func (vs *VolumeServer) volumeMarkReadonlyOnMaster(ctx context.Context, master p
 			Ttl:              v.Ttl.ToUint32(),
 			DiskType:         string(v.DiskType()),
 			IsReadonly:       isReadOnly,
-		})
+		}
+		if isReadOnly {
+			req.CanDelete = &canDelete
+		}
+		_, err := client.VolumeMarkReadonly(ctx, req)
 		if err != nil {
 			return fmt.Errorf("set volume %d to read only on master: %v", v.Id, err)
 		}
@@ -479,7 +487,7 @@ func (vs *VolumeServer) VolumeMarkWritable(ctx context.Context, req *volume_serv
 		return resp, fmt.Errorf("volume %d not found", req.VolumeId)
 	}
 
-	if err := vs.makeVolumeWritable(ctx, v); err != nil {
+	if err := vs.makeVolumeWritable(ctx, v, req.OnlyCanDelete); err != nil {
 		return resp, err
 	}
 

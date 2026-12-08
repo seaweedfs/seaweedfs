@@ -419,6 +419,25 @@ func ctIsDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
 }
 
+// filerAssignTimedOut: the filer relays its own wait on the master running
+// out as an answered error, which is no answer from the placement.
+func filerAssignTimedOut(msg string) bool {
+	return strings.Contains(msg, "DeadlineExceeded") || strings.Contains(msg, context.DeadlineExceeded.Error())
+}
+
+func TestE9FilerTimeoutAnswerIsNoRefusal(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"assign volume: rpc error: code = DeadlineExceeded desc = context deadline exceeded":                              true,
+		"assign volume: context deadline exceeded":                                                                        true,
+		`assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress`: false,
+		"assign volume: No writable volumes: Only has too few racks for the replica placement":                            false,
+	} {
+		if got := filerAssignTimedOut(msg); got != want {
+			t.Errorf("filerAssignTimedOut(%q) = %v, want %v", msg, got, want)
+		}
+	}
+}
+
 // C: lookup, exclusive and plain create, and name-ordered listing of one
 // directory's children (remote.go Filer).
 func cellLookupCreateList(t *testing.T, tg contractTarget, dir string) {
@@ -1202,10 +1221,12 @@ func cellChildUnderFilePromotesIt(t *testing.T, tg contractTarget, dir string) {
 // fails because a replica is gone, so an upload failure never counts. Only
 // an answered refusal shows the placement refused: the cell passes on three
 // in a row. A deadline is no answer: the released masters (4.52, 4.56,
-// measured) retry volume growth until the caller gives up, and a filer or
-// master that stopped answering looks the same to the caller, so three
-// deadlines in a row end the cell UNKNOWN (skipped, the counts recorded),
-// never PASS. Any other call with no answer, or a granted assign, breaks
+// measured) shed the growth they cannot place as retryable, and the filer
+// retries it for its 30 s assign budget before relaying the refusal, so a
+// probe waits longer than that budget and the window holds three such
+// refusals. A filer or master that stopped answering still waits out the
+// probe, so three deadlines in a row end the cell UNKNOWN (skipped, the
+// counts recorded), never PASS. Any other call with no answer, or a granted assign, breaks
 // the run of refusals; a granted assign after the stop is recorded.
 // A store with degraded growth (#13178) places it with exactly two copies,
 // one in rackA and one in rackB (degradedPlacements tries two copies in two
@@ -1231,7 +1252,7 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 		t.Fatalf("an assign with every rack up: copies in racks %v, want one in each of rackA, rackB, rackC", racks)
 	}
 	tp.stopRackC(t)
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(150 * time.Second)
 	if !tp.degradedGrowth {
 		if tp.assign == nil {
 			needMode(t, tg, "assign probe")
