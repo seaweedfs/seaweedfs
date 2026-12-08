@@ -223,6 +223,28 @@ func TestAssignPoolKeepsAssigningWhileTheMasterCannot(t *testing.T) {
 	}
 }
 
+// The master holds a batch's bytes for assignPoolMaxAge from when it handed
+// the batch out, so the batch's age counts from before the filer asked.
+func TestAssignPoolAgesABatchFromItsRequest(t *testing.T) {
+	p := newTestAssignPool(1)
+	slowMaster := func() { p.clock = p.clock.Add(20 * time.Second) }
+	asked := p.clock
+	p.master.onAssign = slowMaster
+	p.mustAssign(t)
+	sp := p.shapes[shapeOf(uploadRequest())]
+	if got := sp.batches[0].drawnAt; !got.Equal(asked) {
+		t.Fatalf("a batch asked for at %v is aged from %v", asked, got)
+	}
+
+	asked = p.clock
+	p.master.onAssign = slowMaster
+	p.mustAssign(t)
+	p.runRefills()
+	if got := sp.batches[len(sp.batches)-1].drawnAt; !got.Equal(asked) {
+		t.Fatalf("a refill asked for at %v is aged from %v", asked, got)
+	}
+}
+
 func TestAssignPoolDrawsAgainAfterTheBatchesAge(t *testing.T) {
 	p := newTestAssignPool(1)
 	// uploads keep coming, but the refills started meanwhile never finish

@@ -366,7 +366,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	if result.Count <= 1 {
 		return result, nil
 	}
-	b := p.newBatchLocked(result, p.now(), batch.ExpectedDataSize)
+	b := p.newBatchLocked(result, now, batch.ExpectedDataSize)
 	if b == nil {
 		// hand out the first id with the master's token
 		result.Count = 1
@@ -515,6 +515,7 @@ func (p *assignPool) refillLocked(shape assignShape, sp *assignShapePool, grpcDi
 }
 
 func (p *assignPool) refill(shape assignShape, sp *assignShapePool, grpcDialOption grpc.DialOption, request *operation.VolumeAssignRequest, invalidations uint64) {
+	drawnAt := p.now()
 	ctx, cancel := context.WithTimeout(context.Background(), assignPoolRefillTimeout)
 	result, err := p.assign(ctx, grpcDialOption, request)
 	cancel()
@@ -530,7 +531,7 @@ func (p *assignPool) refill(shape assignShape, sp *assignShapePool, grpcDialOpti
 	if p.invalidations != invalidations || p.shapes[shape] != sp {
 		return
 	}
-	if b := p.newBatchLocked(result, p.now(), request.ExpectedDataSize); b != nil {
+	if b := p.newBatchLocked(result, drawnAt, request.ExpectedDataSize); b != nil {
 		sp.batches = append(sp.batches, b)
 	}
 }
