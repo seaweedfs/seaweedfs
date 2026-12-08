@@ -1088,6 +1088,7 @@ func TestEcReleaseDuringMarkReopensDecodedVolume(t *testing.T) {
 	v := storage.VolumeInfo{Id: 7, Collection: "a", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, Version: needle.Version3}
 
 	reportVolume(topo, dn1, false)
+	topo.duplicateFlagChecks.Wait()
 	mountEcShards(topo, dn2, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
 	topo.duplicateFlagChecks.Wait()
 	require.True(t, released.Load())
