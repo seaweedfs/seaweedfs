@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
@@ -349,4 +350,26 @@ func TestVectorDiscoveryRefreshesMasterSnapshot(t *testing.T) {
 	}
 	d.release(client)
 	_ = d.Close()
+}
+
+func TestVectorDiscoverySendsATextSearchUpdateOnce(t *testing.T) {
+	servers := func([]pb.ServerAddress, grpc.DialOption) []string {
+		return []string{"127.0.0.1:9301", "127.0.0.1:9302"}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	d := &vectorDiscovery{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), discover: servers}
+	if _, err := d.UpdateTextSearchFields(ctx, &vector_pb.UpdateTextSearchFieldsRequest{}); err == nil {
+		t.Fatal("an update reached a server that is not there")
+	}
+	if d.failed != "127.0.0.1:9301" {
+		t.Fatalf("the update was sent again, to %s", d.failed)
+	}
+	reads := &vectorDiscovery{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), discover: servers}
+	if _, err := reads.TextSearchFields(ctx, &vector_pb.TextSearchFieldsRequest{}); err == nil {
+		t.Fatal("a read reached a server that is not there")
+	}
+	if reads.failed != "127.0.0.1:9302" {
+		t.Fatalf("the read was not retried on another server: %s", reads.failed)
+	}
 }

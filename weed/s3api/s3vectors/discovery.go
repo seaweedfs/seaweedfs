@@ -431,25 +431,19 @@ func (d *vectorDiscovery) TextSearchFields(ctx context.Context, in *vector_pb.Te
 	return nil, err
 }
 
-func (d *vectorDiscovery) UpdateTextSearchFields(ctx context.Context, in *vector_pb.UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (resp *vector_pb.TextSearchFieldsResponse, err error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		var c vector_pb.VectorServiceClient
-		if c, err = d.cli(ctx); err != nil {
-			return nil, err
-		}
-		resp, err = c.UpdateTextSearchFields(ctx, in, opts...)
-		if isTransportError(err) {
-			d.reset(c)
-		}
-		d.release(c)
-		if err == nil {
-			return resp, nil
-		}
-		if !isTransportError(err) {
-			return nil, err
-		}
+// UpdateTextSearchFields is sent once: a change whose response was lost may
+// have committed, and sending it again would be refused as a conflict.
+func (d *vectorDiscovery) UpdateTextSearchFields(ctx context.Context, in *vector_pb.UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
+	c, err := d.cli(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return nil, err
+	resp, err := c.UpdateTextSearchFields(ctx, in, opts...)
+	if isTransportError(err) {
+		d.reset(c)
+	}
+	d.release(c)
+	return resp, err
 }
 
 func discoverVectorServers(masters []pb.ServerAddress, grpcDialOption grpc.DialOption, filerGroup string) []string {
