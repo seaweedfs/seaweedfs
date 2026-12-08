@@ -40,15 +40,43 @@ pub(crate) fn invalid(err: impl Into<anyhow::Error>) -> Status {
     Status::invalid_argument(format!("{:#}", err.into()))
 }
 
-/// Whether a query that would take a page lease of `lease_seconds` ran at
-/// least that long, past the expiry of the token it would issue.
-pub(crate) fn outran(elapsed: Duration, lease_seconds: u32) -> bool {
-    lease_seconds > 0 && elapsed >= Duration::from_secs(lease_seconds.into())
+/// How long a paged read may run and how it fails past that: a first page
+/// until the token it issues expires, retryable; a later page until its
+/// lease expires, as an expired token.
+pub(crate) fn read_deadline(
+    lease_seconds: u32,
+    page_lease: &str,
+    now: u64,
+) -> Option<(Duration, Status)> {
+    if lease_seconds > 0 {
+        return Some((
+            Duration::from_secs(lease_seconds.into()),
+            Status::unavailable("the query outran the token it would issue; retry it"),
+        ));
+    }
+    let (expiry, _) = page_lease::parts(page_lease)?;
+    Some((
+        Duration::from_secs(expiry.saturating_sub(now)),
+        Status::failed_precondition(PageLeaseError::Expired.to_string()),
+    ))
 }
 
-/// Whether `lease`, a page lease or none, expired by `now`.
-pub(crate) fn outlived(lease: &str, now: u64) -> bool {
-    page_lease::parts(lease).is_some_and(|(expiry, _)| page_lease::expired(expiry, now))
+/// Runs `read`, a paged one only until [`read_deadline`], failing it as
+/// that says once past.
+pub(crate) async fn within_deadline<T>(
+    started: std::time::Instant,
+    lease_seconds: u32,
+    page_lease: &str,
+    read: impl std::future::Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    match read_deadline(lease_seconds, page_lease, page_lease::unix_seconds()) {
+        Some((after, expired)) => {
+            tokio::time::timeout(after.saturating_sub(started.elapsed()), read)
+                .await
+                .unwrap_or(Err(expired))
+        }
+        None => read.await,
+    }
 }
 
 /// A paged request whose version cleanup removed once its page lease
@@ -1417,28 +1445,13 @@ pub(crate) async fn hydrate(
 }
 
 /// A page lease on `dataset`'s version for `seconds` when hits remain after
-/// the page returned; empty otherwise. A page read past the lease it named,
-/// or a query that ran past the token it would issue, fails instead.
+/// the page returned; empty otherwise.
 pub(crate) async fn take_page_lease(
     dataset: &Dataset,
-    started: std::time::Instant,
-    named: &str,
     seconds: u32,
     digest: &str,
     more: bool,
 ) -> Result<String, Status> {
-    // The next token names this lease, so a page read that outlived it
-    // fails like an expired token.
-    if outlived(named, page_lease::unix_seconds()) {
-        return Err(Status::failed_precondition(
-            PageLeaseError::Expired.to_string(),
-        ));
-    }
-    if outran(started.elapsed(), seconds) {
-        return Err(Status::unavailable(
-            "the query outran the token it would issue; retry it",
-        ));
-    }
     if seconds == 0 || !more {
         return Ok(String::new());
     }
@@ -1508,109 +1521,108 @@ impl VectorServer {
                 req.page_lease_seconds,
             )
             .await?;
-        let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
-        let filter_keys = if req.filter.is_empty() {
-            Default::default()
-        } else {
-            indexed_filter::filter_keys(&dataset, &req.filter).unwrap_or_default()
-        };
-        if req.query_vector.len() != resolved.dimension {
-            return Err(Status::invalid_argument(format!(
-                "query vector carries {} floats, the index dimension is {}",
-                req.query_vector.len(),
-                resolved.dimension
-            )));
-        }
-        if req.top_k == 0 {
-            return Err(Status::invalid_argument("top_k must be positive"));
-        }
-        let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
-        let query = Query {
-            vector: req.query_vector,
-            k: req.top_k as usize,
-            filter: if req.filter.is_empty() {
-                None
+        let (lease_seconds, named) = (req.page_lease_seconds, req.page_lease.clone());
+        let read = async move {
+            let resolved =
+                VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
+            let filter_keys = if req.filter.is_empty() {
+                Default::default()
             } else {
-                Some(req.filter)
-            },
-            postfilter: req.postfilter,
-            distance,
-            nprobes: None,
-            index_segments: None,
-            fragments: None,
-            exact_match_limit: self.exact_match_limit,
-        };
-        let (mut hits, excluded) = if indexed_only {
-            query::indexed_only(&dataset, &resolved, &query)
-                .await
-                .map_err(|err| {
-                    if err.is::<query::IndexedOnlyError>() {
-                        invalid(err)
-                    } else {
-                        internal(err)
-                    }
-                })?
-        } else {
-            (
-                query::ann(&dataset, &resolved, &query)
-                    .await
-                    .map_err(internal)?,
-                0,
-            )
-        };
-        // Ties go by key, so every page of a query re-run at one version sees
-        // one order.
-        hits.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        let (total_hits, more) = page(&mut hits, req.page_offset, req.page_size);
-        let row_ids: Vec<u64> = hits.iter().map(|h| h.row_id).collect();
-        let (mut metas, mut data_map) =
-            hydrate(&dataset, &row_ids, req.return_metadata, req.return_data).await?;
-        let mut vectors = Vec::with_capacity(hits.len());
-        for hit in &hits {
-            vectors.push(pb::QueryResult {
-                key: hit.key.clone(),
-                distance: if req.return_distance {
-                    hit.distance
+                indexed_filter::filter_keys(&dataset, &req.filter).unwrap_or_default()
+            };
+            if req.query_vector.len() != resolved.dimension {
+                return Err(Status::invalid_argument(format!(
+                    "query vector carries {} floats, the index dimension is {}",
+                    req.query_vector.len(),
+                    resolved.dimension
+                )));
+            }
+            if req.top_k == 0 {
+                return Err(Status::invalid_argument("top_k must be positive"));
+            }
+            let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
+            let query = Query {
+                vector: req.query_vector,
+                k: req.top_k as usize,
+                filter: if req.filter.is_empty() {
+                    None
                 } else {
-                    0.0
+                    Some(req.filter)
                 },
-                metadata: metas.remove(&hit.key).flatten(),
-                data: data_map.remove(&hit.key).unwrap_or_default(),
+                postfilter: req.postfilter,
+                distance,
+                nprobes: None,
+                index_segments: None,
+                fragments: None,
+                exact_match_limit: self.exact_match_limit,
+            };
+            let (mut hits, excluded) = if indexed_only {
+                query::indexed_only(&dataset, &resolved, &query)
+                    .await
+                    .map_err(|err| {
+                        if err.is::<query::IndexedOnlyError>() {
+                            invalid(err)
+                        } else {
+                            internal(err)
+                        }
+                    })?
+            } else {
+                (
+                    query::ann(&dataset, &resolved, &query)
+                        .await
+                        .map_err(internal)?,
+                    0,
+                )
+            };
+            // Ties go by key, so every page of a query re-run at one version sees
+            // one order.
+            hits.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then_with(|| a.key.cmp(&b.key))
             });
-        }
-        let page_lease = take_page_lease(
-            &dataset,
-            started,
-            &req.page_lease,
-            req.page_lease_seconds,
-            &req.request_digest,
-            more,
-        )
-        .await?;
-        let index = table.id.join("/");
-        self.filter_stats
-            .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
-        let mut response = Response::new(pb::QueryVectorsResponse {
-            vectors,
-            version: dataset.version().version,
-            page_lease,
-            total_hits: total_hits as u32,
-        });
-        if indexed_only {
-            response.metadata_mut().insert(
-                "x-seaweedfs-vector-search-mode",
-                "indexed-only".parse().unwrap(),
-            );
-            response.metadata_mut().insert(
-                "x-seaweedfs-vector-excluded-fragments",
-                excluded.to_string().parse().unwrap(),
-            );
-        }
-        Ok(response)
+            let (total_hits, more) = page(&mut hits, req.page_offset, req.page_size);
+            let row_ids: Vec<u64> = hits.iter().map(|h| h.row_id).collect();
+            let (mut metas, mut data_map) =
+                hydrate(&dataset, &row_ids, req.return_metadata, req.return_data).await?;
+            let mut vectors = Vec::with_capacity(hits.len());
+            for hit in &hits {
+                vectors.push(pb::QueryResult {
+                    key: hit.key.clone(),
+                    distance: if req.return_distance {
+                        hit.distance
+                    } else {
+                        0.0
+                    },
+                    metadata: metas.remove(&hit.key).flatten(),
+                    data: data_map.remove(&hit.key).unwrap_or_default(),
+                });
+            }
+            let page_lease =
+                take_page_lease(&dataset, req.page_lease_seconds, &req.request_digest, more)
+                    .await?;
+            let index = table.id.join("/");
+            self.filter_stats
+                .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
+            let mut response = Response::new(pb::QueryVectorsResponse {
+                vectors,
+                version: dataset.version().version,
+                page_lease,
+                total_hits: total_hits as u32,
+            });
+            if indexed_only {
+                response.metadata_mut().insert(
+                    "x-seaweedfs-vector-search-mode",
+                    "indexed-only".parse().unwrap(),
+                );
+                response.metadata_mut().insert(
+                    "x-seaweedfs-vector-excluded-fragments",
+                    excluded.to_string().parse().unwrap(),
+                );
+            }
+            Ok(response)
+        };
+        within_deadline(started, lease_seconds, &named, read).await
     }
 }
 

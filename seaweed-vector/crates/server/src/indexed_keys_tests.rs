@@ -1048,17 +1048,14 @@ async fn a_page_returns_its_slice_and_leases_only_when_hits_remain() {
 }
 
 #[test]
-fn a_page_read_past_its_lease_expiry_is_outlived() {
-    let lease = "weed-vector-page-100-ab12-x";
-    assert!(!crate::service::outlived(lease, 99));
-    assert!(crate::service::outlived(lease, 100));
-    assert!(!crate::service::outlived("", 100));
-}
-
-#[test]
-fn a_first_page_read_past_its_token_lifetime_outran_it() {
+fn a_paged_read_stops_at_its_token_expiry() {
     use std::time::Duration;
-    assert!(!crate::service::outran(Duration::from_secs(299), 300));
-    assert!(crate::service::outran(Duration::from_secs(300), 300));
-    assert!(!crate::service::outran(Duration::from_secs(3600), 0));
+    let (after, status) = crate::service::read_deadline(300, "", 1000).unwrap();
+    assert_eq!(after, Duration::from_secs(300));
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    let (after, status) =
+        crate::service::read_deadline(0, "weed-vector-page-1120-ab12-x", 1000).unwrap();
+    assert_eq!(after, Duration::from_secs(120));
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(crate::service::read_deadline(0, "", 1000).is_none());
 }
