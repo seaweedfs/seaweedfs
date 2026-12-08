@@ -281,8 +281,8 @@ fn assert_hits(got: &Hits, want: &Hits) {
 
 fn index_files(dataset: &Dataset) -> Vec<(String, u64)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, out);
             } else {
@@ -362,6 +362,7 @@ async fn appended_segment_keeps_old_files_and_shares_statistics() {
     index(&mut dataset, "title").await;
     append(&mut dataset, &MORE).await;
     let before = index_files(&dataset);
+    assert!(!before.is_empty());
     append_segment(&mut dataset, "title").await;
     let after = index_files(&dataset);
     assert!(before.iter().all(|f| after.contains(f)));
