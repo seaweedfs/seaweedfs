@@ -559,9 +559,6 @@ def test_hybrid_workload(perf):
     s3v.create_index(**args, dataType="float32", dimension=DIM, distanceMetric="cosine",
                      metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "title"},
                                                                           {"metadataKey": "body"}]})
-    report = perf["report"]["hybrid"] = {
-        "rows": TEXT_ROWS, "topics": TEXT_TOPICS, "queries": TEXT_QUERIES, "tenants": planted,
-        "window": "clamp(4 x topK, 100, 10000), fixed by the engine", "runs": []}
     try:
         start = time.perf_counter()
         for offset in range(0, TEXT_ROWS, BATCH):
@@ -569,7 +566,10 @@ def test_hybrid_workload(perf):
                 {"key": f"h{i}", "data": {"float32": rows[i]["vector"]},
                  "metadata": {"title": rows[i]["title"], "body": rows[i]["body"], "tenant": tenants[i]}}
                 for i in range(offset, min(offset + BATCH, TEXT_ROWS))])
-        report["ingest_seconds"] = time.perf_counter() - start
+        report = perf["report"]["hybrid"] = {
+            "rows": TEXT_ROWS, "topics": TEXT_TOPICS, "queries": TEXT_QUERIES, "tenants": planted,
+            "window": "clamp(4 x topK, 100, 10000), fixed by the engine",
+            "ingest_seconds": time.perf_counter() - start, "runs": []}
 
         def scenarios(state, modes, ks, filters):
             for k in ks:
