@@ -366,18 +366,18 @@ def test_text_and_hybrid_queries(vectors, vector_clients):
     bucket = "hybrid-" + uuid.uuid4().hex[:16]
     vectors.create_vector_bucket(vectorBucketName=bucket)
     index = {"vectorBucketName": bucket, "indexName": "passages"}
-    vectors.create_index(**index, dataType="float32", dimension=2, distanceMetric="euclidean",
-                         metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "title"},
-                                                                              {"metadataKey": "body"}]})
     rows = [("near", [1, 0], "battery care", "charge it", "north"),
             ("both", [0.9, 0.1], "controller reset", "press reset", "north"),
             ("code", [-1, 0], "fault codes", "E1234 means overheating", "north"),
             ("south", [1, 0], "controller reset reset", "E1234", "south")]
-    vectors.put_vectors(**index, vectors=[
-        {"key": key, "data": {"float32": data}, "metadata": {"title": title, "body": body, "tenant": tenant}}
-        for key, data, title, body, tenant in rows])
     north = {"tenant": {"$eq": "north"}}
     try:
+        vectors.create_index(**index, dataType="float32", dimension=2, distanceMetric="euclidean",
+                             metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "title"},
+                                                                                  {"metadataKey": "body"}]})
+        vectors.put_vectors(**index, vectors=[
+            {"key": key, "data": {"float32": data}, "metadata": {"title": title, "body": body, "tenant": tenant}}
+            for key, data, title, body, tenant in rows])
         text = vectors.query_vectors(**index, topK=5, filter=north, returnScores=True, returnDistance=True,
                                      queryTexts=[{"metadataKey": "title", "text": "controller reset"},
                                                  {"metadataKey": "body", "text": "E1234"}])
@@ -411,8 +411,13 @@ def test_text_and_hybrid_queries(vectors, vector_clients):
     finally:
         with contextlib.suppress(ClientError):
             vectors.delete_vector_bucket_policy(vectorBucketName=bucket)
-        vectors.delete_index(**index)
-        vectors.delete_vector_bucket(vectorBucketName=bucket)
+        try:
+            vectors.delete_index(**index)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NotFoundException":
+                raise
+        finally:
+            vectors.delete_vector_bucket(vectorBucketName=bucket)
 
 
 def test_euclidean_distance(vectors, index):
