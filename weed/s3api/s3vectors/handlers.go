@@ -2278,11 +2278,11 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.queryVectors(w, r, query, indexedOnly)
 	if page != nil {
-		switch status.Code(err) {
-		case codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound:
+		switch {
+		case pageLeaseRefused(err):
 			writeError(w, http.StatusBadRequest, "ValidationException", "nextToken has expired or does not match this request")
 			return
-		case codes.OK:
+		case err == nil:
 			if resp.Version != page.Version {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}

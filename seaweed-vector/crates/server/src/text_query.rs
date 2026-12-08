@@ -18,8 +18,8 @@ use weed_vector_core::text_search;
 
 use crate::pb::vector as pb;
 use crate::service::{
-    KEY_COLUMN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page, paged_probes,
-    take_page_lease, within_deadline,
+    KEY_COLUMN, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page,
+    paged_probes, take_page_lease, within_deadline,
 };
 
 const RRF_K: f64 = 60.0;
@@ -251,16 +251,23 @@ impl VectorServer {
         req: pb::QueryTextVectorsRequest,
     ) -> Result<pb::QueryTextVectorsResponse, Status> {
         let started = std::time::Instant::now();
-        let (lease_seconds, page_lease) = req
+        let (lease_seconds, page_lease, digest) = req
             .query
             .as_ref()
-            .map(|q| (q.page_lease_seconds, q.page_lease.clone()))
+            .map(|q| {
+                (
+                    q.page_lease_seconds,
+                    q.page_lease.clone(),
+                    q.request_digest.clone(),
+                )
+            })
             .unwrap_or_default();
         within_deadline(
             lease_seconds,
             &page_lease,
+            &digest,
             started,
-            self.query_text_within(req),
+            |deadline| self.query_text_within(req, deadline),
             |response: &pb::QueryTextVectorsResponse| response.page_lease.as_str(),
         )
         .await
@@ -269,6 +276,7 @@ impl VectorServer {
     async fn query_text_within(
         &self,
         req: pb::QueryTextVectorsRequest,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<pb::QueryTextVectorsResponse, Status> {
         let query = req
             .query
@@ -323,7 +331,11 @@ impl VectorServer {
                 &resolved,
                 &Query {
                     vector: query.query_vector.clone(),
-                    k: window,
+                    k: if paged {
+                        window.saturating_add(window.min(TIE_MARGIN))
+                    } else {
+                        window
+                    },
                     filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                     postfilter: false,
                     distance: index::distance_metric(&dataset, VECTOR_COLUMN),
@@ -370,6 +382,7 @@ impl VectorServer {
             &query.request_digest,
             more,
             query_lease.is_some(),
+            deadline,
         )
         .await?;
         Ok(pb::QueryTextVectorsResponse {

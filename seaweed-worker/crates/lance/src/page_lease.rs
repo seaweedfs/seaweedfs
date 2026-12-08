@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lance::Dataset;
 
 pub const PREFIX: &str = "weed-vector-page-";
+/// The prefix of the tag a query pins its version with while it reads.
+pub const QUERY_PREFIX: &str = "weed-vector-query-";
 
 /// The expiry and request digest a page lease's name records.
 pub fn parts(tag: &str) -> Option<(u64, &str)> {
@@ -41,4 +43,17 @@ pub async fn reap_expired(dataset: &Dataset, now: u64) {
             let _ = dataset.tags().delete(name).await;
         }
     }
+}
+
+/// The oldest version a query or page lease holds on `dataset`, which
+/// cleanup keeps along with every later version.
+pub async fn oldest_leased(dataset: &Dataset) -> lance::Result<Option<u64>> {
+    Ok(dataset
+        .tags()
+        .list()
+        .await?
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(PREFIX) || name.starts_with(QUERY_PREFIX))
+        .map(|(_, tag)| tag.version)
+        .min())
 }

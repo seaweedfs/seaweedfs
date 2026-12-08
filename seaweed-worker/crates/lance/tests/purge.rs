@@ -393,7 +393,7 @@ async fn purge_refuses_a_sharded_vector_index() {
     assert_eq!(purge::pending(dataset.config()), Some(token));
 }
 
-/// A page lease pins its version only until it expires: a purge refuses it
+/// A page lease pins its version only until it expires: a purge keeps it
 /// while live and deletes it once expired, even when no query comes by.
 #[tokio::test]
 async fn purge_deletes_expired_page_leases() {
@@ -423,9 +423,10 @@ async fn purge_deletes_expired_page_leases() {
         .await
         .unwrap();
     let token = purge::request_purge(&mut dataset).await.unwrap();
-    assert!(purge::purge(&mut dataset, &token).await.is_err());
+    assert!(!purge::purge(&mut dataset, &token).await.unwrap().served);
     let tags = dataset.tags().list().await.unwrap();
     assert!(tags.contains_key(&live) && !tags.contains_key(&expired));
+    dataset.checkout_version(pinned).await.unwrap();
 
     dataset.tags().delete(&live).await.unwrap();
     dataset.checkout_latest().await.unwrap();

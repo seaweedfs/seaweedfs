@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
@@ -107,7 +108,11 @@ func parseQueryPage(token string) (*queryPage, error) {
 func queryDigest(identity, index string, created time.Time, req *QueryVectorsRequest, indexedOnly bool) string {
 	h := sha256.New()
 	filter, _ := json.Marshal(req.Filter)
-	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), req.QueryMode,
+	mode := req.QueryMode
+	if mode == "" {
+		mode = "ENHANCED"
+	}
+	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), mode,
 		strconv.Itoa(int(req.TopK)), strconv.FormatBool(indexedOnly), string(filter)} {
 		fmt.Fprintf(h, "%d:%s", len(part), part)
 	}
@@ -134,4 +139,17 @@ func (p *queryPage) next(n int, total uint32) string {
 		return ""
 	}
 	return queryPage{Lease: p.Lease, Version: p.Version, Offset: p.Offset + n}.token()
+}
+
+// pageLeaseRefused tells the engine's refusals of a later page's lease or
+// version from its other errors: an expired lease or a removed version, or a
+// lease that does not match the request.
+func pageLeaseRefused(err error) bool {
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.NotFound:
+		return true
+	case codes.InvalidArgument:
+		return strings.Contains(status.Convert(err).Message(), "page lease")
+	}
+	return false
 }

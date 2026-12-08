@@ -86,28 +86,44 @@ pub(crate) fn live(tag: &str, now: std::time::SystemTime) -> bool {
 /// page until the token it issues expires, a later page until its lease
 /// expires. A request names a page lease or asks for one, not both, and a
 /// result that completes past the deadline is refused.
-pub(crate) async fn within_deadline<T>(
+pub(crate) async fn within_deadline<T, F>(
     lease_seconds: u32,
     page_lease: &str,
+    digest: &str,
     started: std::time::Instant,
-    request: impl std::future::Future<Output = Result<T, Status>>,
+    request: impl FnOnce(Option<tokio::time::Instant>) -> F,
     issued: impl Fn(&T) -> &str,
-) -> Result<T, Status> {
+) -> Result<T, Status>
+where
+    F: std::future::Future<Output = Result<T, Status>>,
+{
     if !page_lease.is_empty() && lease_seconds > 0 {
         return Err(Status::invalid_argument(
             "a page request names a page lease or asks for one, not both",
         ));
     }
+    if lease_seconds > 0 && !maintenance::valid_digest(digest) {
+        return Err(Status::invalid_argument(
+            PageLeaseError::Invalid.to_string(),
+        ));
+    }
     let Some((budget, expired)) =
         read_deadline(lease_seconds, page_lease, std::time::SystemTime::now())
     else {
-        return request.await;
+        return request(None).await;
     };
     if budget.is_zero() {
         return Err(expired);
     }
-    let deadline = tokio::time::Instant::from_std(started) + budget;
-    match tokio::time::timeout_at(deadline, request).await {
+    // A first page's budget runs from the request start; a later page's is
+    // its lease's time left, read just now.
+    let from = if lease_seconds > 0 {
+        tokio::time::Instant::from_std(started)
+    } else {
+        tokio::time::Instant::now()
+    };
+    let deadline = from + budget;
+    match tokio::time::timeout_at(deadline, request(Some(deadline))).await {
         Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
         // The lease the response hands out must still be live as it is
         // accepted.
@@ -123,6 +139,9 @@ pub(crate) async fn within_deadline<T>(
         Err(_) => Err(expired),
     }
 }
+
+/// Candidates a paged query fetches past top_k, at most top_k more.
+pub(crate) const TIE_MARGIN: usize = 100;
 
 /// Lance admits extra IVF probes in completion order, so a paged query
 /// probes a fixed count and every page of it sees one candidate set.
@@ -143,10 +162,12 @@ pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: boo
         Ok(_) => false,
         Err(err) => open_status(err.into()).code() == tonic::Code::NotFound,
     };
-    if paged && removed {
-        return Status::failed_precondition(format!("the page lease has expired: {err:#}"));
+    match (removed, paged) {
+        (true, true) => Status::failed_precondition(format!("the page lease has expired: {err:#}")),
+        // Cleanup removed the latest version between its open and its pin.
+        (true, false) => Status::unavailable(format!("the version was replaced; retry: {err:#}")),
+        _ => internal(err),
     }
-    internal(err)
 }
 
 fn open_status(err: anyhow::Error) -> Status {
@@ -1428,7 +1449,7 @@ impl VectorService for VectorServer {
 pub(crate) fn page<T>(hits: &mut Vec<T>, offset: u32, size: u32) -> (usize, bool) {
     let total = hits.len();
     if size == 0 {
-        return (total, true);
+        return (total, false);
     }
     let start = (offset as usize).min(total);
     let end = start.saturating_add(size as usize).min(total);
@@ -1509,6 +1530,7 @@ pub(crate) async fn take_page_lease(
     digest: &str,
     more: bool,
     leased: bool,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<String, Status> {
     if seconds == 0 || !more {
         return Ok(String::new());
@@ -1529,7 +1551,10 @@ pub(crate) async fn take_page_lease(
                 internal(err)
             }
         })?;
-    if !live(&lease, std::time::SystemTime::now()) {
+    let late = deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+    if late || !live(&lease, std::time::SystemTime::now()) {
+        // A response refused now never hands its lease out.
+        let _ = dataset.tags().delete(&lease).await;
         return Err(Status::unavailable(
             "the page lease expired as it was taken; retry",
         ));
@@ -1573,12 +1598,17 @@ impl VectorServer {
     ) -> Result<Response<pb::QueryVectorsResponse>, Status> {
         let started = std::time::Instant::now();
         let req = request.into_inner();
-        let (lease_seconds, page_lease) = (req.page_lease_seconds, req.page_lease.clone());
+        let (lease_seconds, page_lease, digest) = (
+            req.page_lease_seconds,
+            req.page_lease.clone(),
+            req.request_digest.clone(),
+        );
         within_deadline(
             lease_seconds,
             &page_lease,
+            &digest,
             started,
-            self.query_within(req, indexed_only, started),
+            |deadline| self.query_within(req, indexed_only, started, deadline),
             |response: &Response<pb::QueryVectorsResponse>| response.get_ref().page_lease.as_str(),
         )
         .await
@@ -1589,6 +1619,7 @@ impl VectorServer {
         req: pb::QueryVectorsRequest,
         indexed_only: bool,
         started: std::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Response<pb::QueryVectorsResponse>, Status> {
         let table = req
             .table
@@ -1617,7 +1648,11 @@ impl VectorServer {
         let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
         let query = Query {
             vector: req.query_vector,
-            k: req.top_k as usize,
+            k: if paged {
+                (req.top_k as usize).saturating_add((req.top_k as usize).min(TIE_MARGIN))
+            } else {
+                req.top_k as usize
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
@@ -1655,6 +1690,9 @@ impl VectorServer {
                 .total_cmp(&b.distance)
                 .then_with(|| a.key.cmp(&b.key))
         });
+        // A paged query fetched past top_k, so the cut through a run of
+        // equal distances falls by key on every page alike.
+        hits.truncate(req.top_k as usize);
         let (total_hits, more) = page(&mut hits, req.page_offset, req.page_size);
         let row_ids: Vec<u64> = hits.iter().map(|h| h.row_id).collect();
         let (mut metas, mut data_map) =
@@ -1678,6 +1716,7 @@ impl VectorServer {
             &req.request_digest,
             more,
             query_lease.is_some(),
+            deadline,
         )
         .await?;
         let index = table.id.join("/");
