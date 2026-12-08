@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 type TopologyInfo struct {
@@ -92,8 +93,10 @@ func (t *Topology) ToVolumeMap() interface{} {
 // repeats the remote-tier subset so clients can route reads to a local
 // replica first when one exists on any node. EC shards are flattened into
 // NewEcVids so each vid is reported once even when its shards live on
-// multiple disks of the same node.
+// multiple disks of the same node. UnwritableVids lists the volumes the master
+// holds off its writable lists.
 func (t *Topology) ToVolumeLocations() (volumeLocations []*master_pb.VolumeLocation) {
+	heldOffWritable := t.heldOffWritable()
 	for _, c := range t.Children() {
 		dc := c.(*DataCenter)
 		for _, r := range dc.Children() {
@@ -103,6 +106,11 @@ func (t *Topology) ToVolumeLocations() (volumeLocations []*master_pb.VolumeLocat
 				volumeLocation := dn.ToVolumeLocation()
 
 				volumeLocation.NewVids, volumeLocation.RemoteVids, volumeLocation.ReadOnlyVids, volumeLocation.ReadOnlyCanDeleteVids = dn.AppendVolumeIds(nil, nil, nil, nil)
+				for _, vid := range volumeLocation.NewVids {
+					if _, held := heldOffWritable[needle.VolumeId(vid)]; held {
+						volumeLocation.UnwritableVids = append(volumeLocation.UnwritableVids, vid)
+					}
+				}
 
 				// A single EC volume's shards can live on multiple disks of
 				// one DataNode, so GetEcShards returns per-(vid,disk) entries.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
 
 func takeWritableChanges(t *testing.T, topo *Topology) (unwritable, writable map[string][]uint32) {
@@ -120,4 +121,32 @@ func TestWritableChangesReadAddressUnderRackLock(t *testing.T) {
 		topo.ToVolumeLocations()
 	}
 	<-done
+}
+
+// A client reconnecting after it missed a push learns from the snapshot which
+// volumes are held off the writable list, but not one still missing copies.
+func TestVolumeLocationsListHeldOffWritable(t *testing.T) {
+	topo, dn, _ := registerWritableChangeVolume(t)
+	rp, _ := super_block.NewReplicaPlacementFromString("001")
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{
+		sizeTrackingVolume(1, 1000, false),
+		{Id: 2, Size: 1000, Collection: "c", Version: 3, ReplicaPlacement: uint32(rp.Byte())},
+	}, dn)
+	unwritableOf := func() []uint32 {
+		for _, location := range topo.ToVolumeLocations() {
+			if location.Url == dn.Url() {
+				return location.UnwritableVids
+			}
+		}
+		t.Fatal("the snapshot left out the server")
+		return nil
+	}
+
+	if got := unwritableOf(); len(got) != 0 {
+		t.Fatalf("writable: unwritable %v, want none", got)
+	}
+	topo.SetDataNodeMaintenanceMode(dn, true)
+	if got := unwritableOf(); !slices.Equal(got, []uint32{1}) {
+		t.Fatalf("maintenance: unwritable %v, want [1]", got)
+	}
 }

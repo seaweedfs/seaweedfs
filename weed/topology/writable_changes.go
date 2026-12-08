@@ -56,6 +56,32 @@ func (vl *VolumeLayout) noteWritable(vid needle.VolumeId, writable bool) {
 	}
 }
 
+// heldOffWritable lists the volumes every layout holding them keeps off its
+// writable list although all their copies are known, so a client that missed
+// a push while disconnected learns it on reconnect. A volume still missing
+// copies, as right after a leader change, is left out.
+func (t *Topology) heldOffWritable() map[needle.VolumeId]struct{} {
+	held := make(map[needle.VolumeId]struct{})
+	writable := make(map[needle.VolumeId]struct{})
+	for _, c := range t.collectionMap.Items() {
+		for _, vl := range c.(*Collection).GetAllVolumeLayouts() {
+			vl.accessLock.RLock()
+			for vid := range vl.vid2location {
+				if _, ok := vl.writableMembers[vid]; ok {
+					writable[vid] = struct{}{}
+				} else if vl.enoughCopies(vid) {
+					held[vid] = struct{}{}
+				}
+			}
+			vl.accessLock.RUnlock()
+		}
+	}
+	for vid := range writable {
+		delete(held, vid)
+	}
+	return held
+}
+
 // WritableChanged is ready once a volume left or rejoined a writable list.
 func (t *Topology) WritableChanged() <-chan struct{} {
 	if t.writableChanges == nil {
