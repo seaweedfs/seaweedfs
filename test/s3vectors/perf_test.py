@@ -504,11 +504,11 @@ def query_pages(s3v, args, **request):
             return time.perf_counter() - start, hits
 
 
-def hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants, queries_used=None):
+def hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants):
     eligible = [i for i in range(len(rows)) if tenant is None or tenants[i] == tenant]
     keep = set(eligible)
     latencies, ndcgs, recalls = [], [], []
-    for query in queries[:queries_used]:
+    for query in queries:
         request = {"topK": k, "returnDistance": True}
         if mode != "text":
             request["queryVector"] = {"float32": query["vector"]}
@@ -571,12 +571,12 @@ def test_hybrid_workload(perf):
                 for i in range(offset, min(offset + BATCH, TEXT_ROWS))])
         report["ingest_seconds"] = time.perf_counter() - start
 
-        def scenarios(state, modes, ks, filters, queries_used=None):
+        def scenarios(state, modes, ks, filters):
             for k in ks:
                 for tenant in filters:
                     for mode in modes:
                         row = {"state": state, **hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant,
-                                                                 tenants, queries_used)}
+                                                                 tenants)}
                         report["runs"].append(row)
                         print(json.dumps(row))
 
