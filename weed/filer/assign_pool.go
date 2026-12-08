@@ -55,7 +55,7 @@ const (
 )
 
 // InitAssignPool makes the pool Assign hands file ids out of. The master
-// client tells it when a volume leaves a server.
+// client tells it when a volume leaves a server or stops taking writes.
 func (f *Filer) InitAssignPool() {
 	f.assignPool = newAssignPool(func(ctx context.Context, grpcDialOption grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
 		return operation.Assign(ctx, f.GetMaster, grpcDialOption, requests[0], requests[1:]...)
@@ -63,6 +63,7 @@ func (f *Filer) InitAssignPool() {
 		return f.MasterClient.GetLocations(vid)
 	})
 	f.MasterClient.SetOnVolumeLocationChangeFn(f.assignPool.volumeLocationChanged)
+	f.MasterClient.SetOnVolumeWritableChangeFn(f.assignPool.volumeWritableChanged)
 }
 
 // Assign assigns the file id of one upload of the kind primary asks for,
@@ -615,6 +616,23 @@ func (p *assignPool) volumeLocationChanged(location wdclient.Location, addedVids
 	for _, sp := range p.shapes {
 		sp.batches = slices.DeleteFunc(sp.batches, func(b *assignBatch) bool {
 			return slices.Contains(deletedVids, uint32(b.first.VolumeId)) && b.servedBy(location.Url)
+		})
+	}
+}
+
+// volumeWritableChanged forgets the batches on volumes the master stopped
+// assigning writes to, such as for maintenance, a vacuum or being full, so
+// uploads follow the master to the volumes it picks instead.
+func (p *assignPool) volumeWritableChanged(_ wdclient.Location, unwritableVids, _ []uint32) {
+	if len(unwritableVids) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.invalidations++
+	for _, sp := range p.shapes {
+		sp.batches = slices.DeleteFunc(sp.batches, func(b *assignBatch) bool {
+			return slices.Contains(unwritableVids, uint32(b.first.VolumeId))
 		})
 	}
 }

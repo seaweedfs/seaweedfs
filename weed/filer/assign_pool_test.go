@@ -29,6 +29,7 @@ type fakeAssignMaster struct {
 	failPrimary bool                            // fails the first request only
 	signingKey  security.SigningKey
 	readOnly    map[uint32]bool
+	unwritable  map[uint32]bool   // volumes the master no longer picks
 	movedTo     map[uint32]string // the server a volume is listed on now
 	replica     string            // a second server every volume is on
 	onAssign    func()            // runs once, while the next assignment is in flight
@@ -60,6 +61,10 @@ func (m *fakeAssignMaster) assign(ctx context.Context, _ grpc.DialOption, reques
 	}
 	vid := m.turn%m.volumes + 1
 	m.turn++
+	for tries := uint32(1); m.unwritable[vid] && tries < m.volumes; tries++ {
+		vid = m.turn%m.volumes + 1
+		m.turn++
+	}
 	if m.random != nil {
 		vid = m.random.Uint32N(m.volumes) + 1
 	}
@@ -117,7 +122,7 @@ type testAssignPool struct {
 // newTestAssignPool makes a pool whose refills wait for runRefills, on a clock
 // the test moves.
 func newTestAssignPool(volumes uint32) *testAssignPool {
-	m := &fakeAssignMaster{volumes: volumes, nextKey: 0x100, readOnly: map[uint32]bool{}}
+	m := &fakeAssignMaster{volumes: volumes, nextKey: 0x100, readOnly: map[uint32]bool{}, unwritable: map[uint32]bool{}}
 	t := &testAssignPool{master: m, clock: time.Unix(1_700_000_000, 0)}
 	t.assignPool = newAssignPool(m.assign, m.locations)
 	t.now = func() time.Time { return t.clock }
@@ -859,5 +864,64 @@ func TestAssignPoolKeepsFewBatchesForFewVolumes(t *testing.T) {
 	quiet.steadyUploads(t, 5*time.Second, time.Minute)
 	if n := len(quiet.shapes[shapeOf(uploadRequest())].batches); n > assignPoolVolumes {
 		t.Fatalf("a kind with an upload every 5 seconds keeps %d batches, want %d at most", n, assignPoolVolumes)
+	}
+}
+
+func (t *testAssignPool) pooledVolumes() map[needle.VolumeId]bool {
+	volumes := make(map[needle.VolumeId]bool)
+	if sp := t.shapes[shapeOf(uploadRequest())]; sp != nil {
+		for _, b := range sp.batches {
+			volumes[b.first.VolumeId] = true
+		}
+	}
+	return volumes
+}
+
+// A volume the master stops writing to, for maintenance, a vacuum or being
+// full, loses its batches with the push that says so, and the uploads go to
+// the batches the master draws elsewhere.
+func TestAssignPoolForgetsAVolumeTheMasterStoppedWritingTo(t *testing.T) {
+	p := newTestAssignPool(4)
+	for i := 0; i < 8; i++ {
+		p.mustAssign(t)
+		p.runRefills()
+	}
+	if pooled := p.pooledVolumes(); !pooled[1] {
+		t.Fatalf("no batch on volume 1 to drop: %v", pooled)
+	}
+
+	p.volumeWritableChanged(wdclient.Location{Url: volumeUrl(1)}, nil, []uint32{1})
+	if pooled := p.pooledVolumes(); !pooled[1] {
+		t.Fatal("a volume the master resumed writing to lost its batches")
+	}
+
+	p.master.mu.Lock()
+	p.master.unwritable[1] = true
+	p.master.mu.Unlock()
+	p.volumeWritableChanged(wdclient.Location{Url: volumeUrl(1)}, []uint32{1}, nil)
+	if pooled := p.pooledVolumes(); pooled[1] {
+		t.Fatalf("batches on a volume the master stopped writing to were kept: %v", pooled)
+	}
+	calls := p.master.callCount()
+	for i := 0; i < 200; i++ {
+		if vid := mustParseFid(t, p.mustAssign(t).Fid).VolumeId; vid == 1 {
+			t.Fatalf("upload %d got an id in a volume the master stopped writing to", i)
+		}
+		p.runRefills()
+	}
+	if p.master.callCount() == calls {
+		t.Fatal("the pool drew no batch to replace the dropped ones")
+	}
+}
+
+func TestAssignPoolDoesNotPoolABatchDrawnAcrossAnUnwritableVolume(t *testing.T) {
+	p := newTestAssignPool(1)
+	p.master.onAssign = func() {
+		p.volumeWritableChanged(wdclient.Location{Url: volumeUrl(1)}, []uint32{1}, nil)
+	}
+
+	p.mustAssign(t)
+	if pooled := p.pooledVolumes(); len(pooled) != 0 {
+		t.Fatal("a batch drawn while its volume stopped taking writes was pooled")
 	}
 }

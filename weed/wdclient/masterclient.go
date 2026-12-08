@@ -186,6 +186,10 @@ type MasterClient struct {
 	// the vids loc no longer serves in any form.
 	OnVolumeLocationChange     func(loc Location, addedVids, deletedVids []uint32)
 	OnVolumeLocationChangeLock sync.RWMutex
+	// OnVolumeWritableChange hears the vids the master stopped or resumed
+	// assigning writes to.
+	OnVolumeWritableChange     func(loc Location, unwritableVids, writableVids []uint32)
+	OnVolumeWritableChangeLock sync.RWMutex
 	// OnVidMapReset fires when a (re)connect makes the master re-tell its view;
 	// removals made while disconnected are never pushed.
 	OnVidMapReset     func()
@@ -415,6 +419,12 @@ func (mc *MasterClient) SetOnVolumeLocationChangeFn(fn func(loc Location, addedV
 	mc.OnVolumeLocationChangeLock.Lock()
 	mc.OnVolumeLocationChange = fn
 	mc.OnVolumeLocationChangeLock.Unlock()
+}
+
+func (mc *MasterClient) SetOnVolumeWritableChangeFn(fn func(loc Location, unwritableVids, writableVids []uint32)) {
+	mc.OnVolumeWritableChangeLock.Lock()
+	mc.OnVolumeWritableChange = fn
+	mc.OnVolumeWritableChangeLock.Unlock()
 }
 
 func (mc *MasterClient) SetOnVidMapResetFn(fn func()) {
@@ -892,6 +902,7 @@ func (mc *MasterClient) updateVidMap(resp *master_pb.KeepConnectedResponse) {
 		mc.deleteEcLocation(deletedEcVid, loc)
 	}
 	mc.notifyVolumeLocationChange(loc, resp.VolumeLocation)
+	mc.notifyVolumeWritableChange(loc, resp.VolumeLocation)
 	glog.V(1).Infof("updateVidMap(%s) %s.%s: %s volume add local: %d, remote: %d, del: %d, add ec: %d del ec: %d",
 		resp.VolumeLocation.DataCenter, mc.FilerGroup, mc.clientType, loc.Url,
 		len(resp.VolumeLocation.NewVids)-len(resp.VolumeLocation.RemoteVids),
@@ -923,6 +934,18 @@ func (mc *MasterClient) notifyVolumeLocationChange(loc Location, vl *master_pb.V
 	}
 	if len(added) > 0 || len(deleted) > 0 {
 		fn(loc, added, deleted)
+	}
+}
+
+func (mc *MasterClient) notifyVolumeWritableChange(loc Location, vl *master_pb.VolumeLocation) {
+	if len(vl.UnwritableVids) == 0 && len(vl.WritableVids) == 0 {
+		return
+	}
+	mc.OnVolumeWritableChangeLock.RLock()
+	fn := mc.OnVolumeWritableChange
+	mc.OnVolumeWritableChangeLock.RUnlock()
+	if fn != nil {
+		fn(loc, vl.UnwritableVids, vl.WritableVids)
 	}
 }
 
