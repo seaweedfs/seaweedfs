@@ -1116,3 +1116,72 @@ async fn an_expired_lease_fails_before_the_table_opens() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 }
+
+#[test]
+fn a_fetch_ending_in_a_tie_at_the_cut_widens() {
+    use weed_vector_core::query::Hit;
+    let hit = |d: f32| Hit {
+        key: String::new(),
+        distance: d,
+        row_id: 0,
+    };
+    let tied = vec![hit(0.1), hit(0.5), hit(0.5), hit(0.5)];
+    assert!(crate::service::ties_past_fetch(&tied, 2, 4));
+    let ended = vec![hit(0.1), hit(0.5), hit(0.5), hit(0.7)];
+    assert!(!crate::service::ties_past_fetch(&ended, 2, 4));
+    assert!(!crate::service::ties_past_fetch(&tied, 2, 8));
+    assert!(!crate::service::ties_past_fetch(&tied, 4, 4));
+}
+
+#[tokio::test]
+async fn every_page_of_a_tied_query_has_distinct_keys() {
+    let fixture = Fixture::new().await;
+    let tied: Vec<pb::Vector> = (0..300)
+        .map(|i| pb::Vector {
+            key: format!("t{i:03}"),
+            data: vector_of(0),
+            metadata: None,
+        })
+        .collect();
+    fixture.put(tied).await;
+    let page = |offset, lease: String, version| pb::QueryVectorsRequest {
+        table: Some(pb::Table {
+            version,
+            ..fixture.table.clone()
+        }),
+        query_vector: vector_of(0),
+        top_k: 10,
+        page_lease_seconds: if lease.is_empty() { 300 } else { 0 },
+        page_lease: lease,
+        request_digest: "ab12".into(),
+        page_offset: offset,
+        page_size: 5,
+        ..Default::default()
+    };
+    let first = fixture
+        .server
+        .query_vectors(Request::new(page(0, String::new(), 0)))
+        .await
+        .unwrap()
+        .into_inner();
+    let second = fixture
+        .server
+        .query_vectors(Request::new(page(
+            5,
+            first.page_lease.clone(),
+            first.version,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    let keys: Vec<String> = first
+        .vectors
+        .iter()
+        .chain(&second.vectors)
+        .map(|v| v.key.clone())
+        .collect();
+    assert_eq!(
+        keys,
+        (0..10).map(|i| format!("t{i:03}")).collect::<Vec<_>>()
+    );
+}
