@@ -13,6 +13,7 @@ use crate::grpc_tls;
 use crate::master_pb::list_cluster_nodes_response::ClusterNode;
 use crate::master_pb::{ListClusterNodesRequest, seaweed_client::SeaweedClient};
 use crate::security::{GrpcTls, Security};
+use sw_client::HttpsTls;
 
 /// Masters are configured by their HTTP address; gRPC lives +10000 like the
 /// weed conventions (server_address.ToGrpcAddress).
@@ -144,7 +145,8 @@ async fn filers_of(master: &str, filer_group: &str, tls: Option<&GrpcTls>) -> Re
 /// Namespace, or None when it serves none.
 fn lance_namespace_url(node: &ClusterNode) -> Option<String> {
     let (host, _) = node.address.rsplit_once(':')?;
-    (node.lance_port > 0).then(|| format!("http://{host}:{}", node.lance_port))
+    let scheme = if node.lance_tls { "https" } else { "http" };
+    (node.lance_port > 0).then(|| format!("{scheme}://{host}:{}", node.lance_port))
 }
 
 /// A filer registers as `host:port.grpc`, or `host:port` with its gRPC at
@@ -227,6 +229,8 @@ pub struct Cluster {
     pub filer_group: String,
     /// `grpc.client`'s credentials for the masters, when the cluster has them.
     pub master_tls: Option<GrpcTls>,
+    /// `https.client`, for a gateway that serves its namespace over TLS.
+    pub https_tls: Option<HttpsTls>,
 }
 
 impl Cluster {
@@ -235,6 +239,7 @@ impl Cluster {
             masters: master_addresses(masters)?,
             filer_group: filer_group.to_string(),
             master_tls: security.grpc_client_tls("grpc.client", "grpc.master")?,
+            https_tls: security.https_client_tls()?,
         })
     }
 
@@ -335,6 +340,14 @@ mod tests {
             lance_port,
             ..Default::default()
         };
+        let tls = ClusterNode {
+            lance_tls: true,
+            ..node("10.0.0.5:18333", 9101)
+        };
+        assert_eq!(
+            lance_namespace_url(&tls).as_deref(),
+            Some("https://10.0.0.5:9101")
+        );
         assert_eq!(
             lance_namespace_url(&node("10.0.0.5:18333", 9101)).as_deref(),
             Some("http://10.0.0.5:9101")
