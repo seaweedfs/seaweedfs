@@ -433,37 +433,50 @@ const (
 	e9Fail
 )
 
-// e9Run folds the probes' outcomes into the cell's run of refusals: three
-// answered refusals in a row pass; three deadlines in a row are UNKNOWN; a
-// grant, a deadline or any other call with no answer breaks the run.
-type e9Run struct{ refused, deadlineRun, deadlines, granted int }
+// e9Run folds the probes' outcomes into the cell's run of refusals. Only
+// answered outcomes move the run: an answered refusal counts, a grant resets
+// it. A call with no answer (a deadline, or any other) neither counts nor
+// resets: against a released filer a probe's 30 s budget ends in the
+// master's refusal or, by a timing race in the filer, in a relayed
+// DeadlineExceeded, and neither shows the placement granted. Three answered
+// refusals with no grant between pass; three calls in a row with no answer
+// end the cell UNKNOWN (a filer or master that stopped answering never
+// passes).
+type e9Run struct{ refused, unansweredRun, deadlines, granted int }
 
 func (r *e9Run) step(o e9Outcome) e9Verdict {
 	switch o {
 	case e9Refused:
 		r.refused++
-		r.deadlineRun = 0
-	case e9Deadline:
-		r.deadlines++
-		r.deadlineRun++
-		r.refused = 0
+		r.unansweredRun = 0
 	case e9Granted:
 		r.granted++
-		r.refused, r.deadlineRun = 0, 0
+		r.refused, r.unansweredRun = 0, 0
+	case e9Deadline:
+		r.deadlines++
+		r.unansweredRun++
 	case e9Unanswered:
-		r.refused, r.deadlineRun = 0, 0
+		r.unansweredRun++
 	}
 	switch {
 	case r.refused >= 3:
 		return e9Pass
-	case r.deadlineRun >= 3:
+	case r.unansweredRun >= 3:
 		return e9Unknown
 	}
 	return e9Open
 }
 
-// end is the verdict when the cell's window closes with the run open.
-func (r *e9Run) end() e9Verdict { return e9Fail }
+// end is the verdict when the cell's window closes with the run open: FAIL
+// once an assign was granted after the stop (the placement the cell exists
+// to catch), otherwise UNKNOWN (too few answers to show the placement
+// refused).
+func (r *e9Run) end() e9Verdict {
+	if r.granted > 0 {
+		return e9Fail
+	}
+	return e9Unknown
+}
 
 // ctIsDeadline is how the product recognises a request that ran out of
 // time (maintenance_request.go): the context's error or gRPC's code.
@@ -1272,14 +1285,18 @@ func cellChildUnderFilePromotesIt(t *testing.T, tg contractTarget, dir string) {
 // assign can still name a volume grown before the stop while its upload
 // fails because a replica is gone, so an upload failure never counts. Only
 // an answered refusal shows the placement refused: the cell passes on three
-// in a row. A deadline is no answer: the released masters (4.52, 4.56,
-// measured) shed the growth they cannot place as retryable, and the filer
-// retries it for its 30 s assign budget before relaying the refusal, so a
-// probe waits longer than that budget and the window holds three such
-// refusals. A filer or master that stopped answering still waits out the
-// probe, so three deadlines in a row end the cell UNKNOWN (skipped, the
-// counts recorded), never PASS. Any other call with no answer, or a granted assign, breaks
-// the run of refusals; a granted assign after the stop is recorded.
+// with no grant between (e9Run). A deadline is no answer: the released
+// masters (4.52, 4.56, measured) shed the growth they cannot place as
+// retryable, and the filer retries it for its 30 s assign budget, so a
+// probe waits longer than that budget. The budget ends in the master's
+// refusal or, when the budget's context wins the race against the filer's
+// last backoff sleep (clamped to the same instant), in a relayed
+// DeadlineExceeded; so a call with no answer neither counts nor breaks the
+// run. A filer or master that stopped answering still waits out the probe:
+// three calls in a row with no answer end the cell UNKNOWN (skipped, the
+// counts recorded), never PASS, and so does a window that closes with fewer
+// than three answered refusals. A granted assign resets the run; one after
+// the stop with no run of refusals since fails the cell.
 // A store with degraded growth (#13178) places it with exactly two copies,
 // one in rackA and one in rackB (degradedPlacements tries two copies in two
 // racks, 010, first). The expectation flips when a pinned release contains
@@ -1318,11 +1335,15 @@ func cellRackLossAssign(t *testing.T, tg contractTarget, dir string) {
 		var run e9Run
 		for verdict := e9Open; verdict != e9Pass; {
 			if verdict == e9Unknown {
-				t.Skipf("%s: E9 UNKNOWN: three assigns in a row waited out the caller's deadline (%d deadlines, %d granted, other calls with no answer %q; last %q): a released master retrying the placement's growth and a filer that stopped answering look the same, so the placement is not shown refused",
-					tg.name, run.deadlines, run.granted, unanswered, lastDeadline.Error())
+				t.Skipf("%s: E9 UNKNOWN: three assigns in a row had no answer (%d deadlines, %d granted, %d answered refusals, other calls with no answer %q; last deadline %v): a released master retrying the placement's growth and a filer that stopped answering look the same, so the placement is not shown refused",
+					tg.name, run.deadlines, run.granted, run.refused, unanswered, lastDeadline)
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: an assign whose placement the topology cannot hold was not refused three times in a row (last refusal %v; %d deadlines, %d granted; other calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, run.deadlines, run.granted, unanswered)
+				if run.end() == e9Fail {
+					t.Fatalf("%s: an assign whose placement the topology cannot hold was granted after the stop and not refused three times since (last refusal %v; %d deadlines, %d granted; other calls with no answer %q); a store with degraded growth (#13178) assigns it, so check the binary's ancestry", tg.name, last, run.deadlines, run.granted, unanswered)
+				}
+				t.Skipf("%s: E9 UNKNOWN: the window closed with %d answered refusals of the 3 needed and nothing granted (%d deadlines; other calls with no answer %q; last refusal %v): too few answers to show the placement refused",
+					tg.name, run.refused, run.deadlines, unanswered, last)
 			}
 			r, err := tp.assign(t)
 			switch {

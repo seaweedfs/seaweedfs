@@ -19,11 +19,12 @@ func TestE9RunOfRefusals(t *testing.T) {
 	for seq, want := range map[string]e9Verdict{
 		"RRR":    e9Pass,
 		"RRDRD":  e9Pass,
-		"DRDRD":  e9Pass,
+		"DRDRDR": e9Pass,
 		"RURR":   e9Pass,
 		"GRRR":   e9Pass,
 		"RRDDR":  e9Pass,
 		"DDD":    e9Unknown,
+		"DRDRD":  e9Unknown,
 		"RDD":    e9Unknown,
 		"UUU":    e9Unknown,
 		"RRDDD":  e9Unknown,
