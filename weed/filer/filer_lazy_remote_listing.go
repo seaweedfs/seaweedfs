@@ -107,7 +107,7 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 
 		// Entries listed under p must stay reachable by a walk from the mount
 		// directory, the same reason the lazy fetch fills in missing parents.
-		f.FetchMissingRemoteParents(context.WithoutCancel(ctx), mountDir, p)
+		f.fetchMissingRemoteParents(context.WithoutCancel(ctx), mountDir, p)
 
 		listErr := client.ListDirectory(persistCtx, objectLoc, func(dir string, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
 			childPath := p.Child(name)

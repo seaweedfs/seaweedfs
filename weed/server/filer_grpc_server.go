@@ -343,10 +343,8 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	// it behind a plain directory. The lookup above fetches parents only for a
 	// target the remote holds. A create that skips its parents makes none, and
 	// fetches none: a scoped caller's grant is not checked on them then.
-	if transactional && !req.SkipCheckParentDirectory && fs.filer.RemoteStorage != nil {
-		if mountDir, remoteLoc := fs.filer.RemoteStorage.FindMountDirectory(fullpath); remoteLoc != nil {
-			fs.filer.FetchMissingRemoteParents(ctx, mountDir, fullpath)
-		}
+	if transactional && !req.SkipCheckParentDirectory {
+		fs.filer.FetchMissingRemoteParents(ctx, fullpath)
 	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err

@@ -141,7 +141,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 			return lazyFetchResult{}, nil
 		}
 		if ctx.Value(lazyParentsContextKey{}) == nil {
-			f.FetchMissingRemoteParents(persistBaseCtx, mountDir, p)
+			f.fetchMissingRemoteParents(persistBaseCtx, mountDir, p)
 		}
 		saveErr := f.CreateEntry(persistCtx, entry, nil, false, false, nil, false, f.MaxFilenameLength)
 		if saveErr != nil {
@@ -176,12 +176,24 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	return result.entry, nil
 }
 
-// FetchMissingRemoteParents looks up p's missing parents under mountDir, top
+// FetchMissingRemoteParents fetches p's missing parents from the remote mount
+// holding p, if any. A write that makes them inside a store transaction calls
+// it before the transaction begins, whose lookups read the store only.
+func (f *Filer) FetchMissingRemoteParents(ctx context.Context, p util.FullPath) {
+	if f.RemoteStorage == nil {
+		return
+	}
+	if mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(p); remoteLoc != nil {
+		f.fetchMissingRemoteParents(ctx, mountDir, p)
+	}
+}
+
+// fetchMissingRemoteParents looks up p's missing parents under mountDir, top
 // down, through lazy fetch. A remote object stored at a parent's key is then
 // materialized first, so creating p promotes it to a prefix object instead of
 // hiding it behind a plain directory. Each missing parent costs one remote
 // stat, once per directory.
-func (f *Filer) FetchMissingRemoteParents(ctx context.Context, mountDir, p util.FullPath) {
+func (f *Filer) fetchMissingRemoteParents(ctx context.Context, mountDir, p util.FullPath) {
 	var missing []util.FullPath
 	for dir, _ := p.DirAndName(); len(dir) > len(mountDir); dir, _ = util.FullPath(dir).DirAndName() {
 		if _, err := f.Store.FindEntry(ctx, util.FullPath(dir)); !errors.Is(err, filer_pb.ErrNotFound) {
