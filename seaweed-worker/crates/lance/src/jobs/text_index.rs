@@ -92,11 +92,12 @@ pub async fn pending(
                     || rows >= thresholds.rows
                     || waited >= thresholds.age
                     || has_nulls(dataset, &key.column, &uncovered).await?
-                    || {
-                        let bytes = text_bytes(dataset, &key.column, &uncovered).await?;
+                    || (thresholds.bytes < u64::MAX && {
+                        let bytes =
+                            text_bytes(dataset, &key.column, &uncovered, thresholds.bytes).await?;
                         note.push_str(&format!(", {bytes} text bytes"));
                         bytes >= thresholds.bytes
-                    };
+                    });
                 if !due {
                     continue;
                 }
@@ -110,11 +111,13 @@ pub async fn pending(
     Ok(out)
 }
 
-/// The bytes of text `column` holds in `fragments`.
+/// The bytes of text `column` holds in `fragments`, read only until they
+/// reach `limit`.
 async fn text_bytes(
     dataset: &lance::Dataset,
     column: &str,
     fragments: &[(u32, u64)],
+    limit: u64,
 ) -> Result<u64> {
     let ids: Vec<u64> = fragments.iter().map(|(id, _)| *id as u64).collect();
     let mut scanner = dataset.scan();
@@ -134,6 +137,9 @@ async fn text_bytes(
         };
         if let Some(values) = lists.values().as_any().downcast_ref::<StringArray>() {
             bytes += values.value_data().len() as u64;
+        }
+        if bytes >= limit {
+            break;
         }
     }
     Ok(bytes)
