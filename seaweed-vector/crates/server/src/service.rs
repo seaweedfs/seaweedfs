@@ -62,7 +62,8 @@ pub(crate) fn read_deadline(
 }
 
 /// Runs `read`, a paged one only until [`read_deadline`], failing it as
-/// that says once past.
+/// that says once past. A first page's budget counts from `started`; a
+/// later page's runs to its lease expiry, already counted from now.
 pub(crate) async fn within_deadline<T>(
     started: std::time::Instant,
     lease_seconds: u32,
@@ -71,7 +72,12 @@ pub(crate) async fn within_deadline<T>(
 ) -> Result<T, Status> {
     match read_deadline(lease_seconds, page_lease, page_lease::unix_seconds()) {
         Some((after, expired)) => {
-            tokio::time::timeout(after.saturating_sub(started.elapsed()), read)
+            let left = if lease_seconds > 0 {
+                after.saturating_sub(started.elapsed())
+            } else {
+                after
+            };
+            tokio::time::timeout(left, read)
                 .await
                 .unwrap_or(Err(expired))
         }

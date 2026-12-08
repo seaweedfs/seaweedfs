@@ -522,3 +522,29 @@ async fn pages_slice_one_ranking() {
     };
     assert_eq!([keys(&first), keys(&rest)].concat(), keys(&all));
 }
+
+#[tokio::test]
+async fn a_later_page_gets_its_lease_time_left() {
+    use std::time::{Duration, Instant};
+    let now = weed_lance_worker::page_lease::unix_seconds();
+    let lease = format!("weed-vector-page-{}-ab-x", now + 3);
+    let started = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok::<_, tonic::Status>(7)
+    };
+    assert_eq!(
+        crate::service::within_deadline(started, 0, &lease, read)
+            .await
+            .unwrap(),
+        7
+    );
+    let first_page = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok::<_, tonic::Status>(7)
+    };
+    let err = crate::service::within_deadline(started, 5, "", first_page)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+}
