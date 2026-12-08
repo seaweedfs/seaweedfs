@@ -20,7 +20,7 @@ func TestSetLancePort(t *testing.T) {
 	c.SetS3Endpoint("", gateway, "http://other:8333")
 
 	nodes := c.ListClusterNode("group", S3Type)
-	if len(nodes) != 1 || nodes[0].LancePort.Load() != 9101 || !nodes[0].LanceTLS.Load() || nodes[0].GetS3Endpoint() != "https://s3.example.com" {
+	if len(nodes) != 1 || nodes[0].GetLance() != (LanceEndpoint{Port: 9101, TLS: true}) || nodes[0].GetS3Endpoint() != "https://s3.example.com" {
 		t.Fatalf("want the gateway listed with TLS port 9101 and its S3 endpoint, got %d nodes", len(nodes))
 	}
 	if nodes := c.ListClusterNode("", S3Type); len(nodes) != 0 {

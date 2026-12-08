@@ -16,11 +16,12 @@ func (ms *MasterServer) ListClusterNodes(ctx context.Context, req *master_pb.Lis
 	clusterNodes := ms.Cluster.ListClusterNode(filerGroup, req.ClientType)
 	clusterNodes = limitTo(clusterNodes, req.Limit)
 	for _, node := range clusterNodes {
+		lance := node.GetLance()
 		resp.ClusterNodes = append(resp.ClusterNodes, &master_pb.ListClusterNodesResponse_ClusterNode{
 			Address:     string(node.Address),
 			Version:     node.Version,
-			LancePort:   node.LancePort.Load(),
-			LanceTls:    node.LanceTLS.Load(),
+			LancePort:   lance.Port,
+			LanceTls:    lance.TLS,
 			S3Endpoint:  node.GetS3Endpoint(),
 			CreatedAtNs: node.CreatedTs.UnixNano(),
 			DataCenter:  string(node.DataCenter),
