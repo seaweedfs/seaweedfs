@@ -13,9 +13,10 @@ use anyhow::{Result, bail};
 use arrow_schema::{Field, Schema};
 use lance::Dataset;
 use lance::dataset::transaction::UpdateMapEntry;
+use lance_index::IndexType;
 use lance_index::scalar::InvertedIndexParams;
 
-use crate::metadata_index::{self, Kind, State};
+use crate::metadata_index::{self, Folded, Kind, State};
 
 pub const COLUMN_PREFIX: &str = "_ts_";
 pub const KEY_FIELD_META: &str = "weed:text_field";
@@ -108,6 +109,45 @@ pub fn language_of(dataset: &Dataset, column: &str) -> String {
         .field(column)
         .and_then(|f| f.metadata.get(LANGUAGE_FIELD_META).cloned())
         .unwrap_or_default()
+}
+
+/// Indexes the fragments of `column` no segment covers, once they hold at
+/// least `min_unindexed_rows` (any number on the first build): each run of
+/// up to `segment_rows` rows becomes a new segment. Segments already built
+/// are never rewritten.
+pub async fn index_fragments(
+    dataset: &mut Dataset,
+    column: &str,
+    segment_rows: u64,
+    min_unindexed_rows: u64,
+) -> Result<Folded> {
+    let existing = metadata_index::segments(dataset, column).await?;
+    let pending = metadata_index::unindexed(dataset, &existing);
+    let rows: u64 = pending.iter().map(|(_, r)| r).sum();
+    if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
+        return Ok(Folded::Deferred);
+    }
+    let params = index_params(&language_of(dataset, column))?;
+    let count = metadata_index::build_segments(
+        dataset,
+        column,
+        IndexType::Inverted,
+        &params,
+        metadata_index::chunks(pending, segment_rows),
+    )
+    .await?;
+    Ok(if existing.is_empty() {
+        Folded::Built(count)
+    } else {
+        Folded::NewSegment
+    })
+}
+
+/// The field metadata a requested key's column records besides its key and
+/// state: the language its request named.
+pub fn column_meta(request: &str) -> Vec<(&'static str, String)> {
+    let language = if request == STANDARD { "" } else { request };
+    vec![(LANGUAGE_FIELD_META, language.to_string())]
 }
 
 /// The field of the column holding `key`, analyzed in `language`.

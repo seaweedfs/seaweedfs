@@ -881,6 +881,15 @@ pub async fn index_fragments(
     segment_rows: u64,
     min_unindexed_rows: u64,
 ) -> Result<Folded> {
+    if kind_of(column) == Some(&crate::text_index::TEXT_FIELDS) {
+        return crate::text_index::index_fragments(
+            dataset,
+            column,
+            segment_rows,
+            min_unindexed_rows,
+        )
+        .await;
+    }
     let existing = segments(dataset, column).await?;
     let pending = unindexed(dataset, &existing);
     let rows: u64 = pending.iter().map(|(_, r)| r).sum();
@@ -947,12 +956,27 @@ pub(crate) async fn build_segments(
     let read_version = dataset.version().version;
     let mut built = Vec::with_capacity(chunks.len());
     for chunk in chunks {
+        // Replace only lifts the name check: the commit below removes no
+        // segment.
         let segment = dataset
             .create_index_builder(&[column], index_type, params)
             .name(name.clone())
+            .replace(true)
             .fragments(chunk)
             .execute_uncommitted()
             .await?;
+        // An inverted index built over some fragments leaves a shard that
+        // becomes the segment's files once merged.
+        if index_type == IndexType::Inverted {
+            dataset
+                .merge_index_metadata(
+                    &segment.uuid,
+                    index_type,
+                    None,
+                    Arc::new(lance::index::NoopIndexBuildProgress),
+                )
+                .await?;
+        }
         built.push(segment);
     }
     let count = built.len();
