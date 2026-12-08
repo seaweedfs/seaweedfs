@@ -354,9 +354,14 @@ impl VectorServer {
             let window = limit;
             let mut ann = Query {
                 vector: query.query_vector.clone(),
-                // Candidates past the window, so a tie running across its cut
-                // is cut by key.
-                k: window.saturating_add(window.min(TIE_MARGIN)),
+                // A paged query fetches past the window, so a tie running
+                // across its cut is cut by key; an unpaged one fetches the
+                // window, as the vector query does.
+                k: if paged {
+                    window.saturating_add(window.min(TIE_MARGIN))
+                } else {
+                    window
+                },
                 filter: (!query.filter.is_empty()).then(|| query.filter.clone()),
                 postfilter: false,
                 distance: index::distance_metric(&dataset, VECTOR_COLUMN),

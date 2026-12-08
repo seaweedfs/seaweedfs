@@ -128,6 +128,11 @@ where
     let deadline = from + budget;
     match tokio::time::timeout_at(deadline, request(Some(deadline))).await {
         Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
+        // A later page's own lease, read on the wall clock, must also have
+        // held through the read.
+        Ok(Ok(_)) if !page_lease.is_empty() && !live(page_lease, std::time::SystemTime::now()) => {
+            Err(expired)
+        }
         // The lease the response hands out must still be live as it is
         // accepted.
         Ok(Ok(response))
@@ -1673,8 +1678,14 @@ impl VectorServer {
         let cut = req.top_k as usize;
         let mut query = Query {
             vector: req.query_vector,
-            // Rows past the cut, so a tie running across it is cut by key.
-            k: cut.saturating_add(cut.min(TIE_MARGIN)),
+            // A paged query fetches rows past the cut, so a tie running
+            // across it is cut by key; an unpaged one fetches exactly top_k,
+            // so a short fetch still means ANN could not fill it.
+            k: if paged {
+                cut.saturating_add(cut.min(TIE_MARGIN))
+            } else {
+                cut
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
@@ -1721,15 +1732,19 @@ impl VectorServer {
             if !paged || !ties_past_fetch(&hits, cut, query.k) {
                 break (hits, excluded);
             }
-            // Lance kept an arbitrary part of the tie, so no page order would
-            // hold.
-            if query.k >= self.max_tie_fetch {
+            // The last widening fetches a row past the cap: a tie still
+            // running past it is wider than the cap, and Lance kept an
+            // arbitrary part of it, so no page order would hold.
+            if query.k > self.max_tie_fetch {
                 return Err(Status::invalid_argument(format!(
                     "more than {} vectors tie at the page cut; query with a smaller topK",
                     self.max_tie_fetch
                 )));
             }
-            query.k = query.k.saturating_mul(2).min(self.max_tie_fetch);
+            query.k = query
+                .k
+                .saturating_mul(2)
+                .min(self.max_tie_fetch.saturating_add(1));
         };
         hits.truncate(cut);
         let (total_hits, more) = page(&mut hits, req.page_offset, req.page_size);
