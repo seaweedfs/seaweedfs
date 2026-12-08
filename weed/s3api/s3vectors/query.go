@@ -112,16 +112,16 @@ func queryDigest(identity, index string, created time.Time, req *QueryVectorsReq
 	if mode == "" {
 		mode = "ENHANCED"
 	}
-	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), mode,
-		strconv.Itoa(int(req.TopK)), strconv.FormatBool(indexedOnly), string(filter)} {
-		fmt.Fprintf(h, "%d:%s", len(part), part)
-	}
 	if len(req.QueryTexts) > 0 {
 		vectorBytes := 0
 		if req.QueryVector != nil {
 			vectorBytes = 4 * len(req.QueryVector.Float32)
 		}
 		fmt.Fprintf(h, "texts%d:", vectorBytes)
+	}
+	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), mode,
+		strconv.Itoa(int(req.TopK)), strconv.FormatBool(indexedOnly), string(filter)} {
+		fmt.Fprintf(h, "%d:%s", len(part), part)
 	}
 	if req.QueryVector != nil {
 		_ = binary.Write(h, binary.LittleEndian, req.QueryVector.Float32)
