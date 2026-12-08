@@ -1680,7 +1680,13 @@ impl VectorServer {
             vector: req.query_vector,
             // Rows past the cut, so a tie running across it is cut by key;
             // only a fetch short of the cut itself falls back to exact scoring.
-            k: cut.saturating_add(cut.min(TIE_MARGIN)),
+            // A post-filter applies to the top_k ranked rows, so it fetches
+            // exactly those.
+            k: if req.postfilter {
+                cut
+            } else {
+                cut.saturating_add(cut.min(TIE_MARGIN))
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
@@ -1731,7 +1737,7 @@ impl VectorServer {
             // every page.
             // Only a paged query searches again, since its pages must agree;
             // an unpaged one keeps its single search.
-            if !paged || !ties_past_fetch(&hits, cut, query.k) {
+            if !paged || query.postfilter || !ties_past_fetch(&hits, cut, query.k) {
                 break (hits, excluded);
             }
             // The last widening fetches a row past the cap: a tie still
