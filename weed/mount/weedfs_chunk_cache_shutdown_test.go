@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -20,14 +21,34 @@ func TestClearCacheDirStopsTheChunkCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := chunk_cache.NewTieredChunkCache(256, wfs.option.getUniqueCacheDirForRead(), 64, 1024*1024, floor)
+	// Stop the cache before t.TempDir is removed, on every way out of the
+	// test. A second Shutdown after ClearCacheDir does nothing.
+	t.Cleanup(cache.Shutdown)
 	wfs.chunkCache = cache
-	if givingBackStack(cache) == "" {
+	// The loop runs in a goroutine of its own, which may not have started yet.
+	if !waitForGivingBack(cache, true) {
+		wfs.ClearCacheDir()
 		t.Skip("the cache keeps no disk files here (no room above the floor), so it gives nothing back")
 	}
 
 	wfs.ClearCacheDir()
-	if stack := givingBackStack(cache); stack != "" {
-		t.Fatalf("ClearCacheDir left the chunk cache giving disk space back in the directory it removed:\n%s", headLines(stack, 20))
+	if !waitForGivingBack(cache, false) {
+		t.Fatalf("ClearCacheDir left the chunk cache giving disk space back in the directory it removed:\n%s", headLines(givingBackStack(cache), 20))
+	}
+}
+
+// waitForGivingBack waits up to 5 s for cache's loop that gives disk space
+// back to be running, or to be gone, and reports whether it got there.
+func waitForGivingBack(cache *chunk_cache.TieredChunkCache, running bool) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if (givingBackStack(cache) != "") == running {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
