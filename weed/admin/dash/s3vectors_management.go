@@ -40,8 +40,10 @@ type S3VectorsBucketData struct {
 	Panels       []S3VectorsIndexPanel  `json:"panels"`
 	Operations   VectorOperationsData   `json:"operations"`
 	TotalIndexes int                    `json:"total_indexes"`
-	Truncated    bool                   `json:"truncated,omitempty"`
-	LastUpdated  time.Time              `json:"last_updated"`
+	// Indexes whose text-search fields the engine could not report.
+	TextSearchUnknown map[string]bool `json:"text_search_unknown,omitempty"`
+	Truncated         bool            `json:"truncated,omitempty"`
+	LastUpdated       time.Time       `json:"last_updated"`
 }
 
 // The S3 Vectors operations reach the filer through the admin server's own
@@ -150,11 +152,16 @@ func (s *AdminServer) GetS3VectorsBucketData(ctx context.Context, bucket string)
 				continue
 			}
 			// An index whose text-search fields the engine cannot report
-			// is listed from its catalog summary, so the page still shows
-			// the engines.
+			// is listed from its catalog record, its fields marked unknown,
+			// so the page still shows the engines.
 			if isS3VectorsUnavailable(err) {
-				index.Index = &s3vectors.Index{IndexName: summary.IndexName, IndexArn: summary.IndexArn,
-					VectorBucketName: summary.VectorBucketName, CreationTime: summary.CreationTime}
+				if index.Index, err = s.s3VectorsServer.CatalogIndex(ctx, bucket, summary.IndexName); err != nil {
+					return S3VectorsBucketData{}, err
+				}
+				if data.TextSearchUnknown == nil {
+					data.TextSearchUnknown = map[string]bool{}
+				}
+				data.TextSearchUnknown[summary.IndexName] = true
 			} else if err != nil {
 				return S3VectorsBucketData{}, err
 			}
