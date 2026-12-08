@@ -448,3 +448,25 @@ func TestUpdateMetadataConfigurationWaitsForCreateIndex(t *testing.T) {
 		t.Fatal("the recreated index being created was marked")
 	}
 }
+
+func TestAnAddWhoseReplyIsLostStillMarksTheIndex(t *testing.T) {
+	engine := &textFake{fakeVectors: newFakeVectors(0)}
+	s := textServer(t, engine, allowAllAuth{})
+	if w := postJSON(t, s.handleCreateIndex, textIndex()); w.Code != http.StatusOK {
+		t.Fatalf("create index: %d %s", w.Code, w.Body.String())
+	}
+	// The index is dropped and created again while the add reaches the
+	// engine, which commits it and loses the reply.
+	engine.onUpdate = func() {
+		editIndexRecord(t, s, func(full map[string]interface{}) { delete(full, "textSearch") })
+		engine.updateErr = status.Error(codes.Unavailable, "reply lost")
+	}
+	add := updateMetadataConfiguration([]TextSearchConfiguration{{MetadataKey: "title"}}, nil)
+	if w := postJSON(t, s.handleUpdateMetadataConfiguration, add); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("add with a lost reply: %d %s", w.Code, w.Body.String())
+	}
+	record, _ := s.indexRecord(context.Background(), "vec-bucket", "idx")
+	if !hasTextSearch(record) {
+		t.Fatal("the index the add may have reached is not marked")
+	}
+}
