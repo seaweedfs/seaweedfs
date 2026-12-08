@@ -111,6 +111,13 @@ func queryDigest(identity, index string, created time.Time, req *QueryVectorsReq
 		strconv.Itoa(int(req.TopK)), strconv.FormatBool(indexedOnly), string(filter)} {
 		fmt.Fprintf(h, "%d:%s", len(part), part)
 	}
+	if len(req.QueryTexts) > 0 {
+		vectorBytes := 0
+		if req.QueryVector != nil {
+			vectorBytes = 4 * len(req.QueryVector.Float32)
+		}
+		fmt.Fprintf(h, "texts%d:", vectorBytes)
+	}
 	if req.QueryVector != nil {
 		_ = binary.Write(h, binary.LittleEndian, req.QueryVector.Float32)
 	}

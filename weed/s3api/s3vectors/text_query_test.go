@@ -2,7 +2,9 @@ package s3vectors
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,5 +240,19 @@ func TestQueryDigestCoversQueryTextsOnly(t *testing.T) {
 	vectorOnly.QueryTexts = []QueryText{{"title", "resets"}}
 	if withText == before || queryDigest("alice", "b/i", created, vectorOnly, false) == withText {
 		t.Fatal("queryTexts do not change the digest")
+	}
+}
+
+func TestQueryDigestTellsTextOnlyFromHybrid(t *testing.T) {
+	created := time.Unix(1, 0)
+	spelled := []byte("text2:ab2:xy")
+	vector := make([]float32, 3)
+	for i := range vector {
+		vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(spelled[4*i:]))
+	}
+	hybrid := &QueryVectorsRequest{QueryVector: &QueryVector{Float32: vector}, QueryTexts: []QueryText{{"title", "reset"}}, TopK: 3}
+	textOnly := &QueryVectorsRequest{QueryTexts: []QueryText{{"ab", "xy"}, {"title", "reset"}}, TopK: 3}
+	if queryDigest("alice", "b/i", created, hybrid, false) == queryDigest("alice", "b/i", created, textOnly, false) {
+		t.Fatal("a hybrid query whose vector spells a text entry shares the text-only digest")
 	}
 }
