@@ -1303,6 +1303,9 @@ impl VectorServer {
             return self.query_within(req, indexed_only, started, None).await;
         };
         if budget.is_zero() {
+        // The monotonic clock is read first, so converting a lease's time
+        // left onto it cannot extend the deadline.
+        let sampled = tokio::time::Instant::now();
             return Err(expired);
         }
         // A first page's budget runs from the request start; a later page's
@@ -1310,7 +1313,7 @@ impl VectorServer {
         let from = if req.page_lease_seconds > 0 {
             tokio::time::Instant::from_std(started)
         } else {
-            tokio::time::Instant::now()
+            sampled
         };
         let deadline = from + budget;
         match tokio::time::timeout_at(
