@@ -942,9 +942,15 @@ func (ms *MasterServer) broadcastVolumeLocationsToClients(locations []*master_pb
 // broadcastWritableChanges tells the clients the volumes that left or rejoined
 // a writable list, which heartbeats do not carry when the master decided it:
 // maintenance mode, a vacuum drain, an assignment that filled the volume.
-func (ms *MasterServer) broadcastWritableChanges() {
-	for range ms.Topo.WritableChanged() {
-		ms.broadcastVolumeLocationsToClients(ms.Topo.TakeWritableChanges())
+func (ms *MasterServer) broadcastWritableChanges(ctx context.Context) {
+	changed := ms.Topo.WritableChanged()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			ms.broadcastVolumeLocationsToClients(ms.Topo.TakeWritableChanges())
+		}
 	}
 }
 

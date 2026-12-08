@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -17,7 +18,9 @@ func TestMaintenanceModeTellsClientsTheVolumeIsUnwritable(t *testing.T) {
 	ms := newCollectionTestMaster(topo)
 	client := make(chan *master_pb.KeepConnectedResponse, 16)
 	ms.clientChans = map[string]chan *master_pb.KeepConnectedResponse{"filer@10.0.0.9:8888": client}
-	go ms.broadcastWritableChanges()
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	go ms.broadcastWritableChanges(ctx)
 
 	awaitPush := func(what string) *master_pb.VolumeLocation {
 		t.Helper()
@@ -46,5 +49,22 @@ func TestMaintenanceModeTellsClientsTheVolumeIsUnwritable(t *testing.T) {
 	topo.SetDataNodeMaintenanceMode(dn, false)
 	if got := awaitPush("maintenance over"); !sameVids(got.WritableVids, 7) || len(got.UnwritableVids) != 0 {
 		t.Fatalf("maintenance over: unwritable %v writable %v, want only 7 writable", got.UnwritableVids, got.WritableVids)
+	}
+}
+
+func TestShutdownStopsWritableChangesBroadcast(t *testing.T) {
+	ms := newCollectionTestMaster(topology.NewTopology("test", nil, 32*1024, 5, false))
+	ctx, stop := context.WithCancel(context.Background())
+	ms.stopWritableChanges = stop
+	done := make(chan struct{})
+	go func() {
+		ms.broadcastWritableChanges(ctx)
+		close(done)
+	}()
+	ms.Shutdown()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writable changes broadcast kept running after Shutdown")
 	}
 }
