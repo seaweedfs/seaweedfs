@@ -260,8 +260,9 @@ def test_upsert_existing(perf):
 def build_index(perf, index):
     cli = Path(os.environ.get("VECTOR_CLI_BINARY", HERE / "weed-vector-cli")).resolve()
     assert cli.is_file(), f"missing {cli}; run make ./weed-vector-cli"
-    command = [str(cli), "--namespace", perf["cluster"]["catalog"], "--masters", perf["cluster"]["masters"],
+    command = [str(cli), "--masters", perf["cluster"]["masters"],
                "--filer-signing-key", perf["cluster"]["filer_signing_key"],
+               "--filer-group", os.environ.get("VECTOR_FILER_GROUP", ""),
                "index", "build", f"{perf['bucket']}$vector${index}"]
     if os.environ.get("PERF_PARTITIONS"):
         command += ["--partitions", os.environ["PERF_PARTITIONS"]]
