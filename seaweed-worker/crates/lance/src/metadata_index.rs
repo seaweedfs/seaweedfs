@@ -47,6 +47,34 @@ pub const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// before the add has committed, and its rows are derived again, first.
 pub const RACE_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// A family of hidden columns, each derived from one metadata key: how its
+/// columns are named and where the field and schema metadata record them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Kind {
+    pub prefix: &'static str,
+    pub key_meta: &'static str,
+    pub state_meta: &'static str,
+    pub request_prefix: &'static str,
+    pub max: usize,
+    pub noun: &'static str,
+}
+
+pub const METADATA_KEYS: Kind = Kind {
+    prefix: COLUMN_PREFIX,
+    key_meta: KEY_FIELD_META,
+    state_meta: STATE_FIELD_META,
+    request_prefix: REQUEST_SCHEMA_META_PREFIX,
+    max: MAX_KEYS,
+    noun: "indexed metadata keys",
+};
+
+const KINDS: [&Kind; 1] = [&METADATA_KEYS];
+
+/// The kind of the derived column `column`.
+pub fn kind_of(column: &str) -> Option<&'static Kind> {
+    KINDS.into_iter().find(|k| column.starts_with(k.prefix))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// The column exists; its scalar index may not.
@@ -92,10 +120,15 @@ pub fn column_type() -> DataType {
 
 /// The field of the column holding `key`.
 pub fn field(column: &str, key: &str, state: State) -> Field {
+    field_in(&METADATA_KEYS, column, key, state)
+}
+
+/// The field of a `kind` column holding `key`.
+pub fn field_in(kind: &Kind, column: &str, key: &str, state: State) -> Field {
     Field::new(column, column_type(), true).with_metadata(
         [
-            (KEY_FIELD_META.to_string(), key.to_string()),
-            (STATE_FIELD_META.to_string(), state.as_str().to_string()),
+            (kind.key_meta.to_string(), key.to_string()),
+            (kind.state_meta.to_string(), state.as_str().to_string()),
         ]
         .into_iter()
         .collect(),
@@ -104,25 +137,48 @@ pub fn field(column: &str, key: &str, state: State) -> Field {
 
 /// The indexed-key columns of `schema`, in schema order.
 pub fn indexed_keys(schema: &Schema) -> Vec<IndexedKey> {
+    columns_in(&METADATA_KEYS, schema)
+}
+
+/// The `kind` columns of `schema`, in schema order.
+pub fn columns_in(kind: &Kind, schema: &Schema) -> Vec<IndexedKey> {
     schema
         .fields()
         .iter()
-        .filter_map(|f| indexed_key(f))
+        .filter_map(|f| key_in(kind, f))
+        .collect()
+}
+
+/// The derived columns of every kind in `schema`, in schema order.
+pub fn derived_keys(schema: &Schema) -> Vec<IndexedKey> {
+    schema
+        .fields()
+        .iter()
+        .filter_map(|f| derived_key(f))
         .collect()
 }
 
 /// The key `field` holds, when it is an indexed-key column.
 pub fn indexed_key(field: &Field) -> Option<IndexedKey> {
-    if !field.name().starts_with(COLUMN_PREFIX) {
+    key_in(&METADATA_KEYS, field)
+}
+
+/// The key `field` holds, when it is a derived column of any kind.
+pub fn derived_key(field: &Field) -> Option<IndexedKey> {
+    key_in(kind_of(field.name())?, field)
+}
+
+fn key_in(kind: &Kind, field: &Field) -> Option<IndexedKey> {
+    if !field.name().starts_with(kind.prefix) {
         return None;
     }
-    let key = field.metadata().get(KEY_FIELD_META)?;
+    let key = field.metadata().get(kind.key_meta)?;
     Some(IndexedKey {
         column: field.name().clone(),
         key: key.clone(),
         state: field
             .metadata()
-            .get(STATE_FIELD_META)
+            .get(kind.state_meta)
             .and_then(|s| State::parse(s)),
     })
 }
@@ -221,7 +277,17 @@ const METADATA_COLUMN: &str = "metadata";
 
 /// The indexed keys of `dataset`.
 pub fn keys_of(dataset: &Dataset) -> Vec<IndexedKey> {
-    indexed_keys(&Schema::from(dataset.schema()))
+    keys_in(&METADATA_KEYS, dataset)
+}
+
+/// The `kind` columns of `dataset`.
+pub fn keys_in(kind: &Kind, dataset: &Dataset) -> Vec<IndexedKey> {
+    columns_in(kind, &Schema::from(dataset.schema()))
+}
+
+/// The derived column of any kind named `column`.
+fn derived_column(dataset: &Dataset, column: &str) -> Option<IndexedKey> {
+    derived_key(&Field::from(dataset.schema().field(column)?))
 }
 
 /// Schema metadata naming a key an operator asked to index, before the
@@ -230,14 +296,23 @@ pub const REQUEST_SCHEMA_META_PREFIX: &str = "weed:metadata_key_request:";
 
 /// Keys asked for whose column does not exist yet.
 pub fn requests(dataset: &Dataset) -> Vec<String> {
-    let columns = keys_of(dataset);
-    let mut keys: Vec<String> = dataset
+    requests_in(&METADATA_KEYS, dataset)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// `kind` keys asked for whose column does not exist yet, with the value
+/// each request records.
+pub fn requests_in(kind: &Kind, dataset: &Dataset) -> Vec<(String, String)> {
+    let columns = keys_in(kind, dataset);
+    let mut keys: Vec<(String, String)> = dataset
         .schema()
         .metadata
-        .keys()
-        .filter_map(|k| k.strip_prefix(REQUEST_SCHEMA_META_PREFIX))
-        .filter(|k| !columns.iter().any(|c| c.key == *k))
-        .map(str::to_string)
+        .iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix(kind.request_prefix)?, v)))
+        .filter(|(k, _)| !columns.iter().any(|c| c.key == *k))
+        .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
     keys.sort();
     keys
@@ -247,10 +322,15 @@ pub fn requests(dataset: &Dataset) -> Vec<String> {
 /// again for a key requested or indexed already is done; refused for a key
 /// being removed and past [`MAX_KEYS`].
 pub async fn request(dataset: &mut Dataset, key: &str) -> Result<()> {
+    request_in(&METADATA_KEYS, dataset, key, "add").await
+}
+
+/// [`request`] for a `kind` column, recording `value` with the request.
+pub async fn request_in(kind: &Kind, dataset: &mut Dataset, key: &str, value: &str) -> Result<()> {
     if key.is_empty() {
         bail!("the metadata key is empty");
     }
-    let keys = keys_of(dataset);
+    let keys = keys_in(kind, dataset);
     if let Some(existing) = keys.iter().find(|k| k.key == key) {
         // Asking again for a key being indexed or indexed already is done.
         if existing.state == Some(State::Off) {
@@ -258,16 +338,16 @@ pub async fn request(dataset: &mut Dataset, key: &str) -> Result<()> {
         }
         return Ok(());
     }
-    let requested = requests(dataset);
-    if requested.iter().any(|k| k == key) {
+    let requested = requests_in(kind, dataset);
+    if requested.iter().any(|(k, _)| k == key) {
         return Ok(());
     }
-    if keys.len() + requested.len() >= MAX_KEYS {
-        bail!("an index has at most {MAX_KEYS} indexed metadata keys");
+    if keys.len() + requested.len() >= kind.max {
+        bail!("an index has at most {} {}", kind.max, kind.noun);
     }
-    let entry = format!("{REQUEST_SCHEMA_META_PREFIX}{key}");
+    let entry = format!("{}{key}", kind.request_prefix);
     dataset
-        .update_schema_metadata([(entry.as_str(), "add")])
+        .update_schema_metadata([(entry.as_str(), value)])
         .await?;
     Ok(())
 }
@@ -276,22 +356,27 @@ pub async fn request(dataset: &mut Dataset, key: &str) -> Result<()> {
 /// so queries stop using it, and the worker removes it. A key not indexed
 /// needs nothing, so asking again is done.
 pub async fn request_removal(dataset: &mut Dataset, key: &str) -> Result<()> {
+    request_removal_in(&METADATA_KEYS, dataset, key).await
+}
+
+/// [`request_removal`] for a `kind` column.
+pub async fn request_removal_in(kind: &Kind, dataset: &mut Dataset, key: &str) -> Result<()> {
     // An add that stopped before setting again what it overwrote may hide
     // this key's request, which its recovery would bring back later.
-    for added in keys_of(dataset) {
+    for added in derived_keys(&Schema::from(dataset.schema())) {
         recover_add(dataset, &added).await?;
     }
-    if let Some(column) = keys_of(dataset).into_iter().find(|k| k.key == key) {
+    if let Some(column) = keys_in(kind, dataset).into_iter().find(|k| k.key == key) {
         if column.state != Some(State::Off) {
             set_state(dataset, &column.column, State::Off).await?;
         }
         // A build that stopped before finishing leaves its request.
-        return clear_request(dataset, key).await;
+        return clear_request(kind, dataset, key).await;
     }
-    clear_request(dataset, key).await?;
+    clear_request(kind, dataset, key).await?;
     // The withdrawal commits over an add that read the request before it.
     dataset.checkout_latest().await?;
-    if let Some(column) = keys_of(dataset).into_iter().find(|k| k.key == key)
+    if let Some(column) = keys_in(kind, dataset).into_iter().find(|k| k.key == key)
         && column.state != Some(State::Off)
     {
         set_state(dataset, &column.column, State::Off).await?;
@@ -300,8 +385,8 @@ pub async fn request_removal(dataset: &mut Dataset, key: &str) -> Result<()> {
 }
 
 /// Withdraws the request to index `key`, if the table holds one.
-async fn clear_request(dataset: &mut Dataset, key: &str) -> Result<()> {
-    let entry = format!("{REQUEST_SCHEMA_META_PREFIX}{key}");
+async fn clear_request(kind: &Kind, dataset: &mut Dataset, key: &str) -> Result<()> {
+    let entry = format!("{}{key}", kind.request_prefix);
     if dataset.schema().metadata.contains_key(&entry) {
         dataset
             .update_schema_metadata([(entry.as_str(), None::<&str>)])
@@ -314,10 +399,20 @@ async fn clear_request(dataset: &mut Dataset, key: &str) -> Result<()> {
 /// Writers fill it from the commit on; a write that raced the add leaves its
 /// rows NULL, which [`finish`] fills.
 pub async fn add_column(dataset: &mut Dataset, key: &str) -> Result<IndexedKey> {
-    if let Some(existing) = keys_of(dataset).into_iter().find(|k| k.key == key) {
+    add_column_in(&METADATA_KEYS, dataset, key, &[]).await
+}
+
+/// [`add_column`] for a `kind` column whose field also records `meta`.
+pub async fn add_column_in(
+    kind: &Kind,
+    dataset: &mut Dataset,
+    key: &str,
+    meta: &[(&str, &str)],
+) -> Result<IndexedKey> {
+    if let Some(existing) = keys_in(kind, dataset).into_iter().find(|k| k.key == key) {
         return Ok(existing);
     }
-    let column = commit_column(dataset, key).await?;
+    let column = commit_column_in(kind, dataset, key, meta).await?;
     let added = dataset.version().version;
     let state = reapply_metadata(dataset, Some(added), &column, key).await?;
     Ok(IndexedKey {
@@ -328,13 +423,26 @@ pub async fn add_column(dataset: &mut Dataset, key: &str) -> Result<IndexedKey> 
 }
 
 /// The add_columns commit of [`add_column`]; returns the column.
+#[cfg(test)]
 pub(crate) async fn commit_column(dataset: &mut Dataset, key: &str) -> Result<String> {
+    commit_column_in(&METADATA_KEYS, dataset, key, &[]).await
+}
+
+pub(crate) async fn commit_column_in(
+    kind: &Kind,
+    dataset: &mut Dataset,
+    key: &str,
+    meta: &[(&str, &str)],
+) -> Result<String> {
     let column = (0..)
-        .map(|n| format!("{COLUMN_PREFIX}{n}"))
+        .map(|n| format!("{}{n}", kind.prefix))
         .find(|c| dataset.schema().field(c).is_none())
         .unwrap_or_default();
     let read_version = dataset.version().version;
-    let mut added = field(&column, key, State::Building);
+    let mut added = field_in(kind, &column, key, State::Building);
+    for (k, v) in meta {
+        added.metadata_mut().insert(k.to_string(), v.to_string());
+    }
     added.metadata_mut().insert(
         READ_VERSION_FIELD_META.to_string(),
         read_version.to_string(),
@@ -380,10 +488,11 @@ async fn reapply_metadata(
     column: &str,
     key: &str,
 ) -> Result<State> {
+    let Some(kind) = kind_of(column) else {
+        bail!("{column} is not a derived column");
+    };
     let state_of = |d: &Dataset| {
-        keys_of(d)
-            .into_iter()
-            .find(|k| k.column == column)
+        derived_column(d, column)
             .and_then(|k| k.state)
             .unwrap_or(State::Building)
     };
@@ -412,14 +521,14 @@ async fn reapply_metadata(
         Some((prior, read)) => overwritten(dataset, prior, read),
         None => Default::default(),
     };
-    let request = format!("{REQUEST_SCHEMA_META_PREFIX}{key}");
+    let request = format!("{}{key}", kind.request_prefix);
     let withdrawn = schema_updates
         .iter()
         .any(|e| e.key == request && e.value.is_none());
     let own_updates = field_updates.entry(own).or_default();
     own_updates.push(map_entry(RESTORE_FIELD_META, None));
     if withdrawn {
-        own_updates.push(map_entry(STATE_FIELD_META, Some(State::Off.as_str())));
+        own_updates.push(map_entry(kind.state_meta, Some(State::Off.as_str())));
     }
     commit_metadata(dataset, schema_updates, field_updates).await?;
     if history.is_none() {
@@ -460,9 +569,9 @@ fn overwritten(
         }
         schema_updates.push(map_entry(k, before.map(String::as_str)));
     }
-    let wrote = indexed_keys(read);
-    let current = indexed_keys(&now);
-    for before in indexed_keys(prior) {
+    let wrote = derived_keys(read);
+    let current = derived_keys(&now);
+    for before in derived_keys(prior) {
         let same = |k: &&IndexedKey| k.column == before.column && k.key == before.key;
         let Some(overwritten) = wrote.iter().find(same) else {
             continue;
@@ -474,11 +583,12 @@ fn overwritten(
         if let (Some(state), true, true) =
             (before.state, overwritten.state != before.state, unchanged)
             && let Some(field) = dataset.schema().field(&before.column)
+            && let Some(kind) = kind_of(&before.column)
         {
             field_updates
                 .entry(field.id)
                 .or_default()
-                .push(map_entry(STATE_FIELD_META, Some(state.as_str())));
+                .push(map_entry(kind.state_meta, Some(state.as_str())));
         }
     }
     (schema_updates, field_updates)
@@ -559,9 +669,12 @@ pub async fn recover_add(dataset: &mut Dataset, key: &IndexedKey) -> Result<Opti
 
 /// Records `state` on `column`'s field.
 pub async fn set_state(dataset: &mut Dataset, column: &str, state: State) -> Result<()> {
+    let Some(kind) = kind_of(column) else {
+        bail!("{column} is not a derived column");
+    };
     dataset
         .update_field_metadata()
-        .update(column, [(STATE_FIELD_META, state.as_str())])?
+        .update(column, [(kind.state_meta, state.as_str())])?
         .await?;
     Ok(())
 }
@@ -869,14 +982,15 @@ pub async fn finish_after(
     fixed += rederive(dataset, columns, Some(&since)).await?;
     // An operator may have removed the key while it was built: keep it off.
     dataset.checkout_latest().await?;
-    let building = keys_of(dataset)
-        .iter()
-        .any(|k| k.column == key.column && k.state == Some(State::Building));
+    let building = derived_column(dataset, &key.column)
+        .is_some_and(|k| k.key == key.key && k.state == Some(State::Building));
     if !building {
         return Ok(fixed);
     }
     set_state(dataset, &key.column, State::Ready).await?;
-    clear_request(dataset, &key.key).await?;
+    if let Some(kind) = kind_of(&key.column) {
+        clear_request(kind, dataset, &key.key).await?;
+    }
     Ok(fixed)
 }
 
@@ -906,13 +1020,13 @@ pub async fn maintain(
 /// Removes `column`: off first, so queries stop using it at once, then its
 /// index and the column itself.
 pub async fn remove_column(dataset: &mut Dataset, column: &str) -> Result<()> {
-    let Some(key) = keys_of(dataset).into_iter().find(|k| k.column == column) else {
+    let (Some(key), Some(kind)) = (derived_column(dataset, column), kind_of(column)) else {
         return Ok(());
     };
     if key.state != Some(State::Off) {
         set_state(dataset, column, State::Off).await?;
     }
-    clear_request(dataset, &key.key).await?;
+    clear_request(kind, dataset, &key.key).await?;
     if !segments(dataset, column).await?.is_empty() {
         dataset.drop_index(&index_name(column)).await?;
     }
@@ -1089,7 +1203,7 @@ pub(crate) mod tests {
                                 .map(|m| Some(m.to_string()))
                                 .collect::<Vec<_>>(),
                         )),
-                        _ => column_from_json(metas.iter().map(Some), &indexed_key(f).unwrap().key),
+                        _ => column_from_json(metas.iter().map(Some), &derived_key(f).unwrap().key),
                     }
                 })
                 .collect();
