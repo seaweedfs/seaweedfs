@@ -1293,7 +1293,14 @@ impl VectorServer {
         if budget.is_zero() {
             return Err(expired);
         }
-        let deadline = tokio::time::Instant::from_std(started) + budget;
+        // A first page's budget runs from the request start; a later page's
+        // is its lease's time left, read just now.
+        let from = if req.page_lease_seconds > 0 {
+            tokio::time::Instant::from_std(started)
+        } else {
+            tokio::time::Instant::now()
+        };
+        let deadline = from + budget;
         match tokio::time::timeout_at(
             deadline,
             self.query_within(req, indexed_only, started, Some(deadline)),
