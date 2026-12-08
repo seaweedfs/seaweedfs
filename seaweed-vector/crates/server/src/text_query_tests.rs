@@ -156,7 +156,7 @@ fn tokens(text: &str) -> Vec<String> {
 fn oracle(counted: &[Vec<String>], scored: &[(&str, &str)], query: &str) -> HashMap<String, f32> {
     let n = counted.len() as f32;
     let avgdl = counted.iter().map(Vec::len).sum::<usize>() as f32 / n;
-    let terms: HashSet<String> = tokens(query).into_iter().collect();
+    let terms = tokens(query);
     let mut scores = HashMap::new();
     for (key, text) in scored {
         let doc = tokens(text);
@@ -232,6 +232,22 @@ fn titled(docs: &[(&str, &str)], tenant: &str) -> Vec<(&'static str, [f32; 2], s
             )
         })
         .collect()
+}
+
+#[tokio::test]
+async fn a_repeated_query_term_counts_each_time_indexed_or_not() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    fixture.index("title").await;
+    fixture.put(&titled(&LATER, "north")).await;
+    let all: Vec<(&str, &str)> = FIRST.iter().chain(&LATER).copied().collect();
+    let counted: Vec<Vec<String>> = all.iter().map(|(_, t)| tokens(t)).collect();
+    let want = ranked(&oracle(&counted, &all, "reset reset controller"));
+    let got = fixture
+        .query(&[("title", "reset reset controller")], None, 10, "")
+        .await
+        .unwrap();
+    assert_close(&hits(&got), &want);
 }
 
 #[tokio::test]

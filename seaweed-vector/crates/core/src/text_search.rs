@@ -203,12 +203,15 @@ async fn count_uncovered(
     Ok(docs)
 }
 
+/// Each query term counts once per occurrence in the query, as the index
+/// scores it; `counts` holds a term's count at its `token_index`.
 fn score(scorer: &MemBM25Scorer, tokens: &Tokens, doc_tokens: u32, counts: &[u32]) -> f32 {
     tokens
         .into_iter()
-        .zip(counts)
-        .filter(|(_, count)| **count > 0)
-        .map(|(token, count)| scorer.query_weight(token) * scorer.doc_weight(*count, doc_tokens))
+        .filter_map(|token| {
+            let count = counts[tokens.token_index(token)?];
+            (count > 0).then(|| scorer.query_weight(token) * scorer.doc_weight(count, doc_tokens))
+        })
         .sum()
 }
 
