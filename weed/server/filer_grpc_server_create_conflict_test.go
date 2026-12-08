@@ -996,3 +996,26 @@ func TestCreatesRacingThroughTwoFilersLetOneThroughEach(t *testing.T) {
 		checkNoStampInFlight(t, a, b)
 	})
 }
+
+// A rename into a directory it makes keeps a remote object at that
+// directory's key readable, as a create does: fetched before the rename's
+// transaction, whose parent lookups read the store only, it is promoted to a
+// prefix object.
+func TestRenamePromotesARemoteObjectAtTheKeyOfAParentItMakes(t *testing.T) {
+	server, base, _ := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
+		"/m/reports": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"reports"`},
+	})
+	base.entries["/data/m/a.csv"] = newFileEntry("/data/m/a.csv", 101)
+
+	if err := renameFile(server, "/data/m/a.csv", "/data/m/reports/a.csv"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	parent, err := base.FindEntry(context.Background(), "/data/m/reports")
+	if err != nil {
+		t.Fatalf("the parent: %v", err)
+	}
+	if !parent.IsDirectory() || string(parent.Extended[s3_constants.SeaweedFSPrefixObject]) != "true" || parent.Remote.GetRemoteSize() != 10 {
+		t.Fatalf("the parent is %+v, want the remote object promoted to a prefix object", parent)
+	}
+}
