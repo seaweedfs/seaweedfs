@@ -502,10 +502,10 @@ func (fs *FilerServer) s3GrpcDialOption() grpc.DialOption {
 	return fs.grpcDialOption
 }
 
+// checkWithMaster reads the masters' configuration from the first master that
+// answers.
 func (fs *FilerServer) checkWithMaster() {
-
-	isConnected := false
-	for !isConnected {
+	for {
 		fs.option.Masters.RefreshBySrvIfAvailable()
 		for _, master := range fs.option.Masters.GetInstances() {
 			readErr := operation.WithMasterServerClient(context.Background(), false, master, fs.masterGrpcDialOption(), func(masterClient master_pb.SeaweedClient) error {
@@ -518,11 +518,11 @@ func (fs *FilerServer) checkWithMaster() {
 				return nil
 			})
 			if readErr == nil {
-				isConnected = true
-			} else {
-				time.Sleep(7 * time.Second)
+				return
 			}
+			glog.V(0).Infof("checkWithMaster %s: %v", master, readErr)
 		}
+		time.Sleep(7 * time.Second)
 	}
 }
 
