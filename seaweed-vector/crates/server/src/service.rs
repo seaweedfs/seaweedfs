@@ -81,6 +81,9 @@ pub(crate) fn live(tag: &str, now: std::time::SystemTime) -> bool {
         .is_some_and(|at| at > now)
 }
 
+/// Candidates a paged query fetches past top_k, at most top_k more.
+const TIE_MARGIN: usize = 100;
+
 /// A paged request whose version cleanup removed once its page lease
 /// expired gets the expired-lease error; any other pin failure is internal.
 pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: bool) -> Status {
@@ -1359,7 +1362,11 @@ impl VectorServer {
         let distance = index::distance_metric(&dataset, VECTOR_COLUMN);
         let query = Query {
             vector: req.query_vector,
-            k: req.top_k as usize,
+            k: if paged {
+                (req.top_k as usize).saturating_add((req.top_k as usize).min(TIE_MARGIN))
+            } else {
+                req.top_k as usize
+            },
             filter: if req.filter.is_empty() {
                 None
             } else {
@@ -1409,6 +1416,9 @@ impl VectorServer {
         };
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.
+        // A paged query fetched past top_k, so the cut through a run of
+        // equal distances falls by key on every page alike.
+        hits.truncate(req.top_k as usize);
         let mut metas: std::collections::HashMap<String, Option<Struct>> =
             std::collections::HashMap::new();
         let mut data_map: std::collections::HashMap<String, Vec<f32>> =
