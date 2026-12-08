@@ -317,6 +317,13 @@ impl VectorServer {
         };
         let fields = searchable(&dataset, &req.texts)?;
         let allowed = filtered_rows(&dataset, &query.filter).await?;
+        // A filter no row passes leaves both rankings empty.
+        if allowed.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(pb::QueryTextVectorsResponse {
+                version: dataset.version().version,
+                ..Default::default()
+            });
+        }
         let paged =
             query.page_size > 0 || !query.page_lease.is_empty() || query.page_lease_seconds > 0;
         let nprobes = paged_probes(&dataset, hybrid && paged).await?;

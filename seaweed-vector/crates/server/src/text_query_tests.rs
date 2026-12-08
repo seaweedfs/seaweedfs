@@ -745,3 +745,17 @@ async fn the_vector_cut_of_a_hybrid_query_goes_by_key_paged_or_not() {
     assert_eq!(first(unpaged), "k000");
     assert_eq!(first(paged), "k000");
 }
+
+#[tokio::test]
+async fn a_filter_no_row_passes_answers_empty() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "south")).await;
+    for vector in [None, Some([1.0, 0.0])] {
+        let got = fixture
+            .query(&[("title", "controller reset")], vector, 10, NORTH)
+            .await
+            .unwrap();
+        assert!(got.vectors.is_empty() && got.total_hits == 0 && got.page_lease.is_empty());
+        assert!(got.version > 0);
+    }
+}
