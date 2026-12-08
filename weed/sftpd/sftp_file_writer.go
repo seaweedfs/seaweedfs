@@ -179,6 +179,9 @@ func (w *SeaweedSftpFileWriter) stat(entry *filer_pb.Entry) error {
 	if err != nil {
 		return err
 	}
+	if mode := os.FileMode(entry.Attributes.FileMode); mode.Perm() == 0 {
+		entry.Attributes.FileMode = uint32(mode | w.permissions)
+	}
 	for _, st := range w.setStats {
 		applyFileStat(entry, st.flags, st.attrs)
 	}

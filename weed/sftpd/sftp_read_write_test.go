@@ -503,3 +503,29 @@ func TestStatIgnoresUnchangedUpload(t *testing.T) {
 		t.Fatalf("uploaded = %q, want one upload of %q", got, "abcdefghijk")
 	}
 }
+
+// An entry stored without a mode is uploaded with the default one, so a stat
+// of its buffering upload reports that.
+func TestStatReportsUploadDefaultMode(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/empty.txt"].Attributes.FileMode = 0
+	rw.fake.mu.Unlock()
+	f, err := rw.client.OpenFile("/b/empty.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := f.Write([]byte("hi")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("fstat: %v", err)
+	}
+	if fi.Size() != 2 || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("size %d mode %v, want 2 %v", fi.Size(), fi.Mode().Perm(), os.FileMode(0o644))
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
