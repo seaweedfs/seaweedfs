@@ -105,6 +105,7 @@ func TestParseBytesExactInteger(t *testing.T) {
 		{"9007199254740993 B", 9007199254740993},
 		{"18446744073709551615", ^uint64(0)},
 		{"1.25 KiB", 1280},
+		{"2.01 GB", 2010000000},
 		{"0.5 B", 0},
 	}
 	for _, tt := range tests {

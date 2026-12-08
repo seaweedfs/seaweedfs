@@ -740,17 +740,28 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
         .unwrap_or(s.len());
     let num = s[..digits_end].replace(',', "");
-    let value: f64 = num
-        .parse()
+    num.parse::<f64>()
         .map_err(|e| format!("invalid byte size {:?}: {}", s, e))?;
     let unit = s[digits_end..].trim().to_lowercase();
     let multiplier =
         byte_unit_multiplier(&unit).ok_or_else(|| format!("unhandled size name: {}", unit))?;
-    let bytes = value * multiplier as f64;
-    if bytes >= u64::MAX as f64 {
-        return Err(format!("too large: {}", s));
-    }
-    Ok(bytes as u64)
+    scale_decimal(&num, multiplier).ok_or_else(|| format!("too large: {}", s))
+}
+
+/// Go's `util.scaleDecimal`: the digits-and-dot decimal `num` times `m`,
+/// rounded down, or `None` when the product does not fit in a `u64`.
+fn scale_decimal(num: &str, m: u64) -> Option<u64> {
+    let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let frac = frac
+        .bytes()
+        .rev()
+        .fold(0u64, |f, d| (u64::from(d - b'0') * m + f) / 10);
+    whole.checked_mul(m)?.checked_add(frac)
 }
 
 /// Parse one `-minFreeSpace` entry like Go's `util.ParseMinFreeSpace()`: a
@@ -1718,7 +1729,7 @@ mod tests {
     #[test]
     fn test_parse_bytes_matches_go_parse_bytes() {
         // Expected values are what Go's util.ParseBytes returns (weed/util/bytes_test.go).
-        let cases: [(&str, u64); 14] = [
+        let cases: [(&str, u64); 23] = [
             ("42", 42),
             ("42MB", 42_000_000),
             ("42 MB", 42_000_000),
@@ -1735,6 +1746,15 @@ mod tests {
             ("1,024", 1024),
             ("1PiB", 1 << 50),
             ("1eb", 1_000_000_000_000_000_000),
+            ("9007199254740993 B", 9_007_199_254_740_993),
+            ("18446744073709551615", u64::MAX),
+            ("2.01 GB", 2_010_000_000),
+            ("2.03 KB", 2_030),
+            ("0.000000001 GB", 1),
+            ("1.0000000000000000001 EB", 1_000_000_000_000_000_000),
+            ("12.5 EiB", 25 << 59),
+            ("5.", 5),
+            (".5 KiB", 512),
         ];
         for (input, expected) in cases {
             assert_eq!(parse_bytes(input), Ok(expected), "input={:?}", input);
@@ -1747,6 +1767,10 @@ mod tests {
             "1.2.3GB",
             "10 Gi B",
             "99999999999999999999EB",
+            ".",
+            "18446744073709551616",
+            "16 EiB",
+            "18446744073709551615.5 KB",
         ] {
             assert!(
                 parse_bytes(input).is_err(),
