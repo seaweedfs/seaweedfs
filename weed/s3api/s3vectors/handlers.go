@@ -2188,6 +2188,12 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
+	if len(req.Filter) > 0 || req.ReturnMetadata {
+		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
+			catalogErr(w, err)
+			return
+		}
+	}
 	record, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
 	if err != nil {
 		catalogErr(w, err)

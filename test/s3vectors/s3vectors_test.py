@@ -637,6 +637,9 @@ def test_tag_conditions(vectors, vector_clients, index):
         assert reader.get_index(**index)["index"]["indexArn"] == index_arn
         expect_error("AccessDeniedException", reader.get_index, **other)
         assert reader.query_vectors(**other, queryVector={"float32": [1, 0, 0, 0]}, topK=1)["vectors"] == []
+        for needs_get_vectors in ({"filter": {"color": "red"}}, {"returnMetadata": True}):
+            expect_error("AccessDeniedException", reader.query_vectors, **other,
+                         queryVector={"float32": [1, 0, 0, 0]}, topK=1, **needs_get_vectors)
         writer.tag_resource(resourceArn=index_arn, tags={"team": "search"})
         expect_error("AccessDeniedException", writer.tag_resource, resourceArn=index_arn, tags={"team": "other"})
         expect_error("AccessDeniedException", writer.tag_resource, resourceArn=index_arn,

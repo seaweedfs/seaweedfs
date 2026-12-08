@@ -185,3 +185,33 @@ func TestQueryVectorsFitsOnePageWithoutToken(t *testing.T) {
 		t.Fatalf("%d, %d hits, nextToken %q, lease seconds %d", w.Code, len(keys), next, engine.seen[0].PageLeaseSeconds)
 	}
 }
+
+// denyAction denies one IAM action and allows the rest.
+type denyAction struct {
+	allowAllAuth
+	action string
+}
+
+func (a denyAction) EvaluateIAMPolicy(r *http.Request, action, resource string, _ *s3tables.PolicyContext) (bool, bool) {
+	return action != a.action, action == a.action
+}
+
+func TestQueryVectorsNeedsGetVectorsToFilterOrReadMetadata(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*QueryVectorsRequest)
+		code int
+	}{
+		"keys and distances": {func(*QueryVectorsRequest) {}, http.StatusOK},
+		"filter":             {func(q *QueryVectorsRequest) { q.Filter = map[string]interface{}{"a": "x"} }, http.StatusForbidden},
+		"metadata":           {func(q *QueryVectorsRequest) { q.ReturnMetadata = true }, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := pagedServerWith(t, &pagedFake{fakeVectors: newFakeVectors(0), hits: 1, version: 7}, denyAction{action: "s3vectors:GetVectors"})
+			q := pagedQuery("")
+			tc.edit(q)
+			if w := postJSON(t, s.handleQueryVectors, q); w.Code != tc.code {
+				t.Fatalf("%d %s, want %d", w.Code, w.Body.String(), tc.code)
+			}
+		})
+	}
+}
