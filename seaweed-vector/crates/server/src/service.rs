@@ -1306,6 +1306,17 @@ impl VectorServer {
                 "a paged query needs a version lease this storage identity cannot write",
             ));
         }
+        // Lance admits extra IVF probes in completion order; a paged query
+        // probes a fixed count so every page of it sees one candidate set.
+        let paged = req.page_size > 0 || !req.page_lease.is_empty() || req.page_lease_seconds > 0;
+        let nprobes = if paged {
+            index::default_probes(&dataset, VECTOR_COLUMN)
+                .await
+                .map_err(internal)?
+                .map(|probes| probes.max)
+        } else {
+            None
+        };
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()
@@ -1333,7 +1344,7 @@ impl VectorServer {
             },
             postfilter: req.postfilter,
             distance,
-            nprobes: None,
+            nprobes,
             index_segments: None,
             fragments: None,
             exact_match_limit: self.exact_match_limit,
