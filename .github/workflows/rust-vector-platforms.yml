@@ -10,7 +10,14 @@ on:
       - 'install.sh'
       - 'test/installer/**'
   push:
+    branches: [master]
     tags: ['*']
+    paths:
+      - 'seaweed-vector/**'
+      - 'seaweed-worker/**'
+      - 'seaweed-common/**'
+      - 'weed/pb/**'
+      - '.github/workflows/rust-vector-platforms.yml'
   workflow_dispatch:
 permissions:
   contents: read
