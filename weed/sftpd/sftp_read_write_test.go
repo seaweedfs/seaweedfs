@@ -468,3 +468,38 @@ func TestStatReportsBufferingUpload(t *testing.T) {
 		t.Fatalf("uploaded on close = %q, want one upload of %q", got, "abcd")
 	}
 }
+
+// A handle that changed nothing is not uploaded on close, so it must not hide
+// what another handle stored on the path meanwhile.
+func TestStatIgnoresUnchangedUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	idle, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open idle handle: %v", err)
+	}
+	other, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open writing handle: %v", err)
+	}
+	if _, err := other.WriteAt([]byte("ghijk"), 6); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatalf("close writing handle: %v", err)
+	}
+	for _, stat := range []func() (os.FileInfo, error){idle.Stat, func() (os.FileInfo, error) { return rw.client.Stat("/b/rw.txt") }} {
+		fi, err := stat()
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if fi.Size() != 11 {
+			t.Fatalf("size %d, want the stored 11", fi.Size())
+		}
+	}
+	if err := idle.Close(); err != nil {
+		t.Fatalf("close idle handle: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 1 || got[0] != "abcdefghijk" {
+		t.Fatalf("uploaded = %q, want one upload of %q", got, "abcdefghijk")
+	}
+}
