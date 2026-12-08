@@ -115,7 +115,7 @@ func TestCopyExistingContentFillsSparseGaps(t *testing.T) {
 // A remote-only file has no local chunks: copying nothing would upload an
 // empty replacement on close. Refusing the read keeps the remote object.
 func TestCopyExistingContentRejectsUnreadableEntry(t *testing.T) {
-	remoteOnly := chunkedEntry(0)
+	remoteOnly := chunkedEntry(100)
 	remoteOnly.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 100}
 	entries := map[string]*filer_pb.Entry{
 		"/home/remote.bin": remoteOnly,
