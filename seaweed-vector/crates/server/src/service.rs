@@ -1288,13 +1288,17 @@ impl VectorServer {
             &req.page_lease,
             std::time::SystemTime::now(),
         ) else {
-            return self.query_within(req, indexed_only, started).await;
+            return self.query_within(req, indexed_only, started, None).await;
         };
         if budget.is_zero() {
             return Err(expired);
         }
         let deadline = tokio::time::Instant::from_std(started) + budget;
-        match tokio::time::timeout_at(deadline, self.query_within(req, indexed_only, started)).await
+        match tokio::time::timeout_at(
+            deadline,
+            self.query_within(req, indexed_only, started, Some(deadline)),
+        )
+        .await
         {
             Ok(Ok(_)) | Err(_) if tokio::time::Instant::now() >= deadline => Err(expired),
             // The lease the response hands out must still be live as it is
@@ -1317,6 +1321,7 @@ impl VectorServer {
         req: pb::QueryVectorsRequest,
         indexed_only: bool,
         started: std::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Response<pb::QueryVectorsResponse>, Status> {
         let table = req
             .table
@@ -1411,6 +1416,9 @@ impl VectorServer {
                 .total_cmp(&b.distance)
                 .then_with(|| a.key.cmp(&b.key))
         });
+        // A paged query fetched past top_k, so the cut through a run of
+        // equal distances falls by key on every page alike.
+        hits.truncate(req.top_k as usize);
         let total_hits = hits.len();
         let more = if req.page_size > 0 {
             let start = (req.page_offset as usize).min(total_hits);
@@ -1423,9 +1431,6 @@ impl VectorServer {
         };
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.
-        // A paged query fetched past top_k, so the cut through a run of
-        // equal distances falls by key on every page alike.
-        hits.truncate(req.top_k as usize);
         let mut metas: std::collections::HashMap<String, Option<Struct>> =
             std::collections::HashMap::new();
         let mut data_map: std::collections::HashMap<String, Vec<f32>> =
@@ -1503,7 +1508,7 @@ impl VectorServer {
                     "a paged query needs a version lease this storage identity cannot write",
                 ));
             }
-            maintenance::take_page_lease(
+            let lease = maintenance::take_page_lease(
                 &dataset,
                 Duration::from_secs(req.page_lease_seconds.into()),
                 &req.request_digest,
@@ -1515,16 +1520,16 @@ impl VectorServer {
                 } else {
                     internal(err)
                 }
-            })
-            .and_then(|lease| {
-                if live(&lease, std::time::SystemTime::now()) {
-                    Ok(lease)
-                } else {
-                    Err(Status::unavailable(
-                        "the page lease expired as it was taken; retry",
-                    ))
-                }
-            })?
+            })?;
+            let late = deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+            if late || !live(&lease, std::time::SystemTime::now()) {
+                // A response refused now never hands its lease out.
+                let _ = dataset.tags().delete(&lease).await;
+                return Err(Status::unavailable(
+                    "the page lease expired as it was taken; retry",
+                ));
+            }
+            lease
         } else {
             String::new()
         };
