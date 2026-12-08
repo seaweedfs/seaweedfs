@@ -1392,11 +1392,18 @@ func (s *Server) handleGetIndex(w http.ResponseWriter, r *http.Request) {
 	idx := indexFromRecord(s, arns.bucket, arns.index, resp)
 	if hasTextSearch(resp) {
 		fields, err := s.vectors.TextSearchFields(r.Context(), &vector_pb.TextSearchFieldsRequest{Table: tableID(arns.bucket, arns.index)})
-		if err != nil {
+		switch {
+		case err == nil:
+			addTextSearchConfigurations(idx, fields.Fields)
+		case status.Code(err) == codes.NotFound && indexInitializing(resp):
+			// CreateIndex is still making the table; it has no fields yet.
+		default:
+			if status.Code(err) == codes.Unimplemented {
+				err = status.Error(codes.Unavailable, "text-search fields require an updated vector engine")
+			}
 			vectorErr(w, r, arns, err)
 			return
 		}
-		addTextSearchConfigurations(idx, fields.Fields)
 	}
 	writeJSON(w, http.StatusOK, &GetIndexResponse{Index: idx})
 }

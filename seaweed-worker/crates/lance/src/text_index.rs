@@ -22,6 +22,11 @@ pub const KEY_FIELD_META: &str = "weed:text_field";
 pub const STATE_FIELD_META: &str = "weed:text_field_state";
 pub const LANGUAGE_FIELD_META: &str = "weed:text_field_language";
 pub const REQUEST_SCHEMA_META_PREFIX: &str = "weed:text_field_request:";
+/// Schema metadata every [`update`] rewrites, with the version it read, so
+/// two concurrent updates conflict and the later one checks its change again.
+pub const UPDATE_SCHEMA_META: &str = "weed:text_field_update";
+/// Attempts [`update`] makes against concurrent schema metadata commits.
+const UPDATE_ATTEMPTS: usize = 8;
 pub const MAX_FIELDS: usize = 10;
 /// The analyzer languages accepted; "" is the standard analyzer.
 pub const LANGUAGES: [&str; 7] = ["en", "fr", "es", "pt", "it", "de", "nl"];
@@ -233,8 +238,38 @@ pub fn check_update(
 
 /// Adds or deletes text fields as one checked change, in one commit: an
 /// added key is requested for the worker to build, a deleted one goes off at
-/// once.
+/// once. A concurrent schema metadata commit makes it check again on the
+/// latest version.
 pub async fn update(
+    dataset: &mut Dataset,
+    add: &[(String, String)],
+    delete: &[String],
+) -> Result<()> {
+    for attempt in 1.. {
+        match update_once(dataset, add, delete).await {
+            Err(err) if attempt < UPDATE_ATTEMPTS && conflicted(&err) => {
+                dataset.checkout_latest().await?;
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn conflicted(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<lance::Error>(),
+            Some(
+                lance::Error::IncompatibleTransaction { .. }
+                    | lance::Error::CommitConflict { .. }
+                    | lance::Error::RetryableCommitConflict { .. }
+            )
+        )
+    })
+}
+
+async fn update_once(
     dataset: &mut Dataset,
     add: &[(String, String)],
     delete: &[String],
@@ -246,7 +281,10 @@ pub async fn update(
     }
     let current = fields_of(dataset);
     check_update(&current, add, delete)?;
-    let mut schema_updates = Vec::new();
+    let mut schema_updates = vec![metadata_index::map_entry(
+        UPDATE_SCHEMA_META,
+        Some(&dataset.version().version.to_string()),
+    )];
     for (key, language) in add {
         let value = if language.is_empty() {
             STANDARD
@@ -366,6 +404,62 @@ mod tests {
             check_update(&[off], &[pair("title", "")], &[]),
             Err(UpdateError::Busy(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_check_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = table(&dir, 2).await;
+        let mut second = first.clone();
+        let six = |prefix: &str| {
+            (0..6)
+                .map(|i| pair(&format!("{prefix}{i}"), ""))
+                .collect::<Vec<_>>()
+        };
+        update(&mut first, &six("a"), &[]).await.unwrap();
+        let err = update(&mut second, &six("b"), &[]).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<UpdateError>(),
+            Some(UpdateError::Busy(_))
+        ));
+        second.checkout_latest().await.unwrap();
+        assert_eq!(fields_of(&second).len(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_delete_racing_an_add_checks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 2).await;
+        let title = metadata_index::add_column_in(
+            &TEXT_FIELDS,
+            &mut dataset,
+            "title",
+            &[(LANGUAGE_FIELD_META, "")],
+        )
+        .await
+        .unwrap();
+        metadata_index::set_state(&mut dataset, &title.column, State::Ready)
+            .await
+            .unwrap();
+        let mut stale = dataset.clone();
+        update(&mut dataset, &[pair("body", "")], &[])
+            .await
+            .unwrap();
+        let err = update(&mut stale, &[], &["title".into()])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<UpdateError>(),
+            Some(UpdateError::Busy(_))
+        ));
+        stale.checkout_latest().await.unwrap();
+        assert_eq!(
+            fields_of(&stale)
+                .iter()
+                .map(|f| (f.key.as_str(), f.status()))
+                .collect::<Vec<_>>(),
+            [("body", Some(BUILDING)), ("title", Some(ACTIVE))]
+        );
     }
 
     #[tokio::test]
