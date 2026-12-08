@@ -55,19 +55,29 @@ pub(crate) fn read_deadline(
         ));
     }
     let (expiry, _) = page_lease::parts(page_lease)?;
+    let Some(at) = expires_at(expiry) else {
+        return Some((
+            Duration::ZERO,
+            Status::invalid_argument(PageLeaseError::Invalid.to_string()),
+        ));
+    };
     Some((
-        expires_at(expiry).duration_since(now).unwrap_or_default(),
+        at.duration_since(now).unwrap_or_default(),
         Status::failed_precondition(PageLeaseError::Expired.to_string()),
     ))
 }
 
-fn expires_at(expiry: u64) -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + Duration::from_secs(expiry)
+/// When a lease expiring at Unix second `expiry` expires; None past what the
+/// clock can hold, which no lease the engine takes reaches.
+fn expires_at(expiry: u64) -> Option<std::time::SystemTime> {
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(expiry))
 }
 
 /// Whether the page lease `tag` is still live at `now`.
 pub(crate) fn live(tag: &str, now: std::time::SystemTime) -> bool {
-    page_lease::parts(tag).is_some_and(|(expiry, _)| expires_at(expiry) > now)
+    page_lease::parts(tag)
+        .and_then(|(expiry, _)| expires_at(expiry))
+        .is_some_and(|at| at > now)
 }
 
 /// Runs a paged request under one deadline taken from its start: a first

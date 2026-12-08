@@ -1064,6 +1064,11 @@ fn a_paged_read_stops_at_its_token_expiry() {
     assert_eq!(after, weed_vector_core::maintenance::MAX_PAGE_LEASE);
     assert!(live(lease, now));
     assert!(!live(lease, UNIX_EPOCH + Duration::from_secs(1010)));
+    let forged = "weed-vector-page-18446744073709551615-ab12-x";
+    let (after, status) = read_deadline(0, forged, now).unwrap();
+    assert_eq!(after, Duration::ZERO);
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(!live(forged, now));
 }
 
 #[tokio::test]
