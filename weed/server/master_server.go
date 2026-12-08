@@ -98,6 +98,8 @@ type MasterServer struct {
 	// notifying clients
 	clientChansLock sync.RWMutex
 	clientChans     map[string]chan *master_pb.KeepConnectedResponse
+	// stopWritableChanges ends broadcastWritableChanges on Shutdown.
+	stopWritableChanges context.CancelFunc
 	// clientOverflows holds a *clientOverflow for each client's message
 	// channel registered by addClient.
 	clientOverflows sync.Map
@@ -196,6 +198,9 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 	ms.Topo = topology.NewTopology("topo", seq, uint64(ms.option.VolumeSizeLimitMB)*1024*1024, 5, replicationAsMin)
 	ms.Topo.SetMaxWritableVolumes(ms.option.MaxWritableVolumes)
+	writableChangesCtx, stopWritableChanges := context.WithCancel(context.Background())
+	ms.stopWritableChanges = stopWritableChanges
+	go ms.broadcastWritableChanges(writableChangesCtx)
 	ms.Topo.SetGrowthFreezeConfig(
 		v.GetBool("master.volume_growth.freeze_on_topology_mismatch"),
 		v.GetDuration("master.volume_growth.state_loss_recovery_wait"))
@@ -756,6 +761,9 @@ func (ms *MasterServer) missingRaftPeerName(peerAddress pb.ServerAddress) (strin
 }
 
 func (ms *MasterServer) Shutdown() {
+	if ms.stopWritableChanges != nil {
+		ms.stopWritableChanges()
+	}
 	if ms.Topo == nil {
 		return
 	}

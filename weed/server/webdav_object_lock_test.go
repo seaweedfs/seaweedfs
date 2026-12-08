@@ -35,7 +35,11 @@ type webDavLockFiler struct {
 func (f *webDavLockFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.entries[strings.TrimSuffix(req.Directory, "/")+"/"+req.Name]; ok {
+	key := strings.TrimSuffix(req.Directory, "/") + "/" + req.Name
+	if req.Name == "" {
+		key = req.Directory // a lookup of "dir/" names the collection itself
+	}
+	if entry, ok := f.entries[key]; ok {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return nil, status.Error(codes.NotFound, "no entry is found")

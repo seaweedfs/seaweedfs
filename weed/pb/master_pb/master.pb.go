@@ -1178,8 +1178,11 @@ type VolumeLocation struct {
 	RemoteVids            []uint32               `protobuf:"varint,10,rep,packed,name=remote_vids,json=remoteVids,proto3" json:"remote_vids,omitempty"`
 	ReadOnlyVids          []uint32               `protobuf:"varint,11,rep,packed,name=read_only_vids,json=readOnlyVids,proto3" json:"read_only_vids,omitempty"`
 	ReadOnlyCanDeleteVids []uint32               `protobuf:"varint,12,rep,packed,name=read_only_can_delete_vids,json=readOnlyCanDeleteVids,proto3" json:"read_only_can_delete_vids,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// volumes the master stopped or resumed assigning writes to
+	UnwritableVids []uint32 `protobuf:"varint,13,rep,packed,name=unwritable_vids,json=unwritableVids,proto3" json:"unwritable_vids,omitempty"`
+	WritableVids   []uint32 `protobuf:"varint,14,rep,packed,name=writable_vids,json=writableVids,proto3" json:"writable_vids,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *VolumeLocation) Reset() {
@@ -1292,6 +1295,20 @@ func (x *VolumeLocation) GetReadOnlyVids() []uint32 {
 func (x *VolumeLocation) GetReadOnlyCanDeleteVids() []uint32 {
 	if x != nil {
 		return x.ReadOnlyCanDeleteVids
+	}
+	return nil
+}
+
+func (x *VolumeLocation) GetUnwritableVids() []uint32 {
+	if x != nil {
+		return x.UnwritableVids
+	}
+	return nil
+}
+
+func (x *VolumeLocation) GetWritableVids() []uint32 {
+	if x != nil {
+		return x.WritableVids
 	}
 	return nil
 }
@@ -5422,7 +5439,7 @@ const file_master_proto_rawDesc = "" +
 	"lance_port\x18\n" +
 	" \x01(\rR\tlancePort\x12\x1f\n" +
 	"\vs3_endpoint\x18\v \x01(\tR\n" +
-	"s3Endpoint\"\x9e\x03\n" +
+	"s3Endpoint\"\xec\x03\n" +
 	"\x0eVolumeLocation\x12\x10\n" +
 	"\x03url\x18\x01 \x01(\tR\x03url\x12\x1d\n" +
 	"\n" +
@@ -5439,7 +5456,9 @@ const file_master_proto_rawDesc = "" +
 	" \x03(\rR\n" +
 	"remoteVids\x12$\n" +
 	"\x0eread_only_vids\x18\v \x03(\rR\freadOnlyVids\x128\n" +
-	"\x19read_only_can_delete_vids\x18\f \x03(\rR\x15readOnlyCanDeleteVids\"\xa6\x01\n" +
+	"\x19read_only_can_delete_vids\x18\f \x03(\rR\x15readOnlyCanDeleteVids\x12'\n" +
+	"\x0funwritable_vids\x18\r \x03(\rR\x0eunwritableVids\x12#\n" +
+	"\rwritable_vids\x18\x0e \x03(\rR\fwritableVids\"\xa6\x01\n" +
 	"\x11ClusterNodeUpdate\x12\x1b\n" +
 	"\tnode_type\x18\x01 \x01(\tR\bnodeType\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x15\n" +

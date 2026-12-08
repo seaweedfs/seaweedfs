@@ -2206,6 +2206,11 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	page, err := parseQueryPage(req.NextToken)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	var queryVector []float32
 	if req.QueryVector != nil {
 		queryVector = req.QueryVector.Float32
@@ -2223,9 +2228,19 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if err := checkQueryMode(req.QueryMode); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
+	}
+	if len(req.Filter) > 0 || req.ReturnMetadata {
+		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
+			catalogErr(w, err)
+			return
+		}
 	}
 	record, err := s.indexRecord(r.Context(), arns.bucket, arns.index)
 	if err != nil {
@@ -2249,19 +2264,50 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	resp, err := s.queryVectors(w, r, &vector_pb.QueryVectorsRequest{
+	query := &vector_pb.QueryVectorsRequest{
 		Table:          tableID(arns.bucket, arns.index),
 		QueryVector:    queryVector,
 		TopK:           uint32(req.TopK),
 		Filter:         filter,
 		ReturnMetadata: req.ReturnMetadata,
 		ReturnDistance: req.ReturnDistance,
-	}, indexedOnly)
+	}
+	digest := queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
+	if page != nil {
+		query.Table.Version = page.Version
+		query.PageLease = page.Lease
+		query.RequestDigest = digest
+		query.PageOffset = uint32(page.Offset)
+		query.PageSize = queryPageSize
+	} else if req.TopK > queryPageSize {
+		query.PageLeaseSeconds = uint32(queryPageLease / time.Second)
+		query.RequestDigest = digest
+		query.PageSize = queryPageSize
+	}
+	resp, err := s.queryVectors(w, r, query, indexedOnly)
+	if page != nil {
+		switch {
+		case pageLeaseRefused(err):
+			writeError(w, http.StatusBadRequest, "ValidationException", "nextToken has expired or does not match this request")
+			return
+		case err == nil:
+			if resp.Version != page.Version {
+				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
+			}
+		}
+	} else if err == nil && query.PageLeaseSeconds > 0 && resp.Version > 0 {
+		// An engine older than paging reports no version and answers in
+		// full; its hits go out as they are, without a token.
+		if resp.PageLease == "" && len(resp.Vectors) < int(resp.TotalHits) {
+			err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
+		}
+		page = &queryPage{Lease: resp.PageLease, Version: resp.Version}
+	}
 	if err != nil {
 		vectorErr(w, r, arns, err)
 		return
 	}
-	out := &QueryVectorsResponse{DistanceMetric: metric, Vectors: []*QueryOutputVector{}}
+	out := &QueryVectorsResponse{DistanceMetric: metric, NextToken: page.next(len(resp.Vectors), resp.TotalHits), Vectors: []*QueryOutputVector{}}
 	for _, v := range resp.Vectors {
 		o := &QueryOutputVector{Key: v.Key}
 		if req.ReturnDistance {
