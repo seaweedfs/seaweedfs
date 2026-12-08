@@ -9,8 +9,10 @@ use anyhow::Result;
 use lance::Dataset;
 use lance::dataset::refs::Ref;
 use uuid::Uuid;
+use weed_lance_worker::page_lease::{self, PREFIX as PAGE_TAG_PREFIX, unix_seconds};
 
 const QUERY_TAG_PREFIX: &str = "weed-vector-query-";
+pub const MAX_PAGE_LEASE: Duration = Duration::from_secs(3600);
 /// A lease outliving this is treated as abandoned by a dead or cancelled
 /// request and reaped by the next [`pin`].
 const LEASE_TTL: Duration = Duration::from_secs(3600);
@@ -120,6 +122,81 @@ pub async fn try_pin(dataset: &Dataset) -> Result<Option<Lease>> {
             Ok(None)
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Why a page lease does not hold its version for a request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageLeaseError {
+    /// Not a page lease, or one taken for another request or version.
+    Invalid,
+    /// Past its expiry, or already reaped.
+    Expired,
+    /// The lease could not be read.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for PageLeaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "the page lease does not match this request",
+            Self::Expired => "the page lease has expired",
+            Self::Unavailable(err) => err,
+        })
+    }
+}
+
+impl std::error::Error for PageLeaseError {}
+
+fn valid_digest(digest: &str) -> bool {
+    (1..=64).contains(&digest.len())
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Tag `dataset`'s version with a page lease for the request whose digest is
+/// `digest`, lasting `ttl` up to [`MAX_PAGE_LEASE`], and return the tag.
+pub async fn take_page_lease(dataset: &Dataset, ttl: Duration, digest: &str) -> Result<String> {
+    if !valid_digest(digest) {
+        anyhow::bail!(PageLeaseError::Invalid);
+    }
+    let expiry = unix_seconds() + ttl.min(MAX_PAGE_LEASE).as_secs();
+    let tag = format!(
+        "{PAGE_TAG_PREFIX}{expiry}-{digest}-{}",
+        Uuid::new_v4().simple()
+    );
+    let version = dataset.version().version;
+    dataset
+        .tags()
+        .create(&tag, Ref::Version(None, Some(version)))
+        .await?;
+    if dataset.checkout_version(version).await.is_err() {
+        let _ = dataset.tags().delete(&tag).await;
+        anyhow::bail!("dataset version {version} was removed before it could be leased");
+    }
+    Ok(tag)
+}
+
+/// Check that `tag` is a live page lease on `dataset`'s version for the
+/// request whose digest is `digest`.
+pub async fn check_page_lease(
+    dataset: &Dataset,
+    tag: &str,
+    digest: &str,
+) -> std::result::Result<(), PageLeaseError> {
+    let (expiry, recorded) = page_lease::parts(tag).ok_or(PageLeaseError::Invalid)?;
+    if recorded != digest {
+        return Err(PageLeaseError::Invalid);
+    }
+    if page_lease::expired(expiry, unix_seconds()) {
+        return Err(PageLeaseError::Expired);
+    }
+    match dataset.tags().get_version(tag).await {
+        Ok(version) if version == dataset.version().version => Ok(()),
+        Ok(_) => Err(PageLeaseError::Invalid),
+        Err(lance::Error::RefNotFound { .. }) => Err(PageLeaseError::Expired),
+        Err(err) => Err(PageLeaseError::Unavailable(err.to_string())),
     }
 }
 
@@ -284,6 +361,9 @@ async fn reap_expired(dataset: &Dataset, now: u128) {
             })
             .is_some_and(|(own, stamp)| {
                 now.saturating_sub(stamp) > if own { LEASE_TTL } else { FOREIGN_TTL }.as_nanos()
+            })
+            || page_lease::parts(name).is_some_and(|(expiry, _)| {
+                page_lease::expired(expiry, (now / Duration::from_secs(1).as_nanos()) as u64)
             });
         if expired && !held {
             let _ = dataset.tags().delete(name).await;
@@ -738,5 +818,99 @@ mod tests {
             exact_match_limit: None,
         };
         assert!(query::flat(&dataset, &resolved, &q).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_page_lease_holds_its_version_for_its_request() {
+        let dir = TempDir::new().unwrap();
+        let mut dataset =
+            testing::write_dataset(&dir, &testing::vectors(4, 4), &["a", "b", "c", "d"]).await;
+        let v1 = dataset.version().version;
+        let tag = take_page_lease(&dataset, Duration::from_secs(300), "abc123")
+            .await
+            .unwrap();
+        check_page_lease(&dataset, &tag, "abc123").await.unwrap();
+        assert_eq!(
+            check_page_lease(&dataset, &tag, "abc124").await,
+            Err(PageLeaseError::Invalid)
+        );
+        assert_eq!(
+            check_page_lease(&dataset, "weed-vector-query-x-1-y", "abc123").await,
+            Err(PageLeaseError::Invalid)
+        );
+
+        testing::append_dataset(&mut dataset, &testing::vectors(4, 4), &["e", "f", "g", "h"]).await;
+        assert_eq!(
+            check_page_lease(&dataset, &tag, "abc123").await,
+            Err(PageLeaseError::Invalid)
+        );
+        let policy = CleanupPolicy {
+            before_version: Some(dataset.version().version),
+            delete_unverified: true,
+            error_if_tagged_old_versions: true,
+            ..Default::default()
+        };
+        cleanup_old_versions(&dataset, policy).await.unwrap_err();
+        let old = dataset.checkout_version(v1).await.unwrap();
+        check_page_lease(&old, &tag, "abc123").await.unwrap();
+
+        old.tags().delete(&tag).await.unwrap();
+        assert_eq!(
+            check_page_lease(&old, &tag, "abc123").await,
+            Err(PageLeaseError::Expired)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_lease_takes_only_a_hex_digest() {
+        let dir = TempDir::new().unwrap();
+        let dataset = testing::write_dataset(&dir, &testing::vectors(1, 4), &["a"]).await;
+        for digest in ["", "ABC", "a-b", &"a".repeat(65)] {
+            let err = take_page_lease(&dataset, Duration::from_secs(60), digest)
+                .await
+                .unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&PageLeaseError::Invalid));
+        }
+        assert!(dataset.tags().list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_page_leases_fail_and_are_reaped() {
+        let dir = TempDir::new().unwrap();
+        let dataset = testing::write_dataset(&dir, &testing::vectors(1, 4), &["a"]).await;
+        let past = unix_seconds() - 1;
+        let expired = format!("{PAGE_TAG_PREFIX}{past}-abc-0");
+        let live = take_page_lease(&dataset, Duration::from_secs(300), "abc")
+            .await
+            .unwrap();
+        dataset
+            .tags()
+            .create(
+                &expired,
+                Ref::Version(None, Some(dataset.version().version)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            check_page_lease(&dataset, &expired, "abc").await,
+            Err(PageLeaseError::Expired)
+        );
+
+        let lease = pin(&dataset).await.unwrap();
+        let tags = dataset.tags().list().await.unwrap();
+        assert!(!tags.contains_key(&expired));
+        assert!(tags.contains_key(&live));
+        lease.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_lease_lasts_at_most_the_cap() {
+        let dir = TempDir::new().unwrap();
+        let dataset = testing::write_dataset(&dir, &testing::vectors(1, 4), &["a"]).await;
+        let tag = take_page_lease(&dataset, Duration::from_secs(10 * 3600), "abc")
+            .await
+            .unwrap();
+        let (expiry, _) = page_lease::parts(&tag).unwrap();
+        assert!(expiry <= unix_seconds() + MAX_PAGE_LEASE.as_secs());
     }
 }

@@ -14,6 +14,7 @@ use lance::table::format::Fragment;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tonic::{Request, Response, Status};
 use weed_lance_worker::catalog::TableDescription;
 use weed_lance_worker::dataset;
@@ -23,7 +24,7 @@ use weed_lance_worker::metadata_index;
 use weed_lance_worker::text_index::{self, UpdateError};
 use weed_vector_core::index;
 use weed_vector_core::indexed_filter;
-use weed_vector_core::maintenance::SharedLeases;
+use weed_vector_core::maintenance::{self, PageLeaseError, SharedLeases};
 use weed_vector_core::query::{self, Query};
 use weed_vector_core::table::VectorTable;
 
@@ -36,6 +37,19 @@ fn internal(err: impl Into<anyhow::Error>) -> Status {
 
 fn invalid(err: impl Into<anyhow::Error>) -> Status {
     Status::invalid_argument(format!("{:#}", err.into()))
+}
+
+/// A paged request whose version cleanup removed once its page lease
+/// expired gets the expired-lease error; any other pin failure is internal.
+pub(crate) async fn pin_status(dataset: &Dataset, err: anyhow::Error, paged: bool) -> Status {
+    let removed = match dataset.checkout_version(dataset.version().version).await {
+        Ok(_) => false,
+        Err(err) => open_status(err.into()).code() == tonic::Code::NotFound,
+    };
+    if paged && removed {
+        return Status::failed_precondition(format!("the page lease has expired: {err:#}"));
+    }
+    internal(err)
 }
 
 fn open_status(err: anyhow::Error) -> Status {
@@ -924,8 +938,13 @@ impl VectorServer {
             version => dataset.checkout_version(version).await,
         };
         moved.map(Some).map_err(|err| {
-            self.handles.invalidate(&key);
-            open_status(err.into())
+            let status = open_status(err.into());
+            // A version gone from the table, such as an expired page token's,
+            // leaves the handle good for every other read.
+            if table.version == 0 || status.code() != tonic::Code::NotFound {
+                self.handles.invalidate(&key);
+            }
+            status
         })
     }
 
@@ -1310,9 +1329,23 @@ impl VectorServer {
             .table
             .ok_or_else(|| Status::invalid_argument("missing table"))?;
         let dataset = self.open_to_read(&table).await?;
+        // A live page lease keeps cleanup off its version, so check it before
+        // pinning that version.
+        if !req.page_lease.is_empty() {
+            maintenance::check_page_lease(&dataset, &req.page_lease, &req.request_digest)
+                .await
+                .map_err(|err| match err {
+                    PageLeaseError::Invalid => Status::invalid_argument(err.to_string()),
+                    PageLeaseError::Expired => Status::failed_precondition(err.to_string()),
+                    PageLeaseError::Unavailable(_) => Status::unavailable(err.to_string()),
+                })?;
+        }
         // Lease the resolved version so maintenance cannot reclaim its files
         // while this query runs against it.
-        let _lease = self.leases.try_pin(&dataset).await.map_err(internal)?;
+        let _lease = match self.leases.try_pin(&dataset).await {
+            Ok(lease) => lease,
+            Err(err) => return Err(pin_status(&dataset, err, !req.page_lease.is_empty()).await),
+        };
         let resolved = VectorTable::resolve(&dataset, None, Some(KEY_COLUMN)).map_err(invalid)?;
         let filter_keys = if req.filter.is_empty() {
             Default::default()
@@ -1345,7 +1378,7 @@ impl VectorServer {
             fragments: None,
             exact_match_limit: self.exact_match_limit,
         };
-        let (hits, excluded) = if indexed_only {
+        let (mut hits, excluded) = if indexed_only {
             query::indexed_only(&dataset, &resolved, &query)
                 .await
                 .map_err(|err| {
@@ -1362,6 +1395,23 @@ impl VectorServer {
                     .map_err(internal)?,
                 0,
             )
+        };
+        // Ties go by key, so every page of a query re-run at one version sees
+        // one order.
+        hits.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let total_hits = hits.len();
+        let more = if req.page_size > 0 {
+            let start = (req.page_offset as usize).min(total_hits);
+            let end = start.saturating_add(req.page_size as usize).min(total_hits);
+            hits.truncate(end);
+            hits.drain(..start);
+            end < total_hits
+        } else {
+            true
         };
         // One batched read for every hit's columns; keyed by the hit key so
         // row order does not matter.
@@ -1434,10 +1484,32 @@ impl VectorServer {
                 data: data_map.remove(&hit.key).unwrap_or_default(),
             });
         }
+        let page_lease = if req.page_lease_seconds > 0 && more {
+            maintenance::take_page_lease(
+                &dataset,
+                Duration::from_secs(req.page_lease_seconds.into()),
+                &req.request_digest,
+            )
+            .await
+            .map_err(|err| {
+                if err.is::<PageLeaseError>() {
+                    invalid(err)
+                } else {
+                    internal(err)
+                }
+            })?
+        } else {
+            String::new()
+        };
         let index = table.id.join("/");
         self.filter_stats
             .record(&index, table_id(&dataset), &filter_keys, started.elapsed());
-        let mut response = Response::new(pb::QueryVectorsResponse { vectors });
+        let mut response = Response::new(pb::QueryVectorsResponse {
+            vectors,
+            version: dataset.version().version,
+            page_lease,
+            total_hits: total_hits as u32,
+        });
         if indexed_only {
             response.metadata_mut().insert(
                 "x-seaweedfs-vector-search-mode",

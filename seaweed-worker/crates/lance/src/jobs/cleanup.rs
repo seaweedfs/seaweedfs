@@ -20,6 +20,7 @@ use crate::catalog::parse_id;
 use crate::dataset;
 use crate::jobs::purge::{self, Retention};
 use crate::jobs::{clamp, string_list, table_id};
+use crate::page_lease;
 
 pub const JOB_TYPE: &str = "lance_cleanup_versions";
 
@@ -71,13 +72,14 @@ async fn version_floor(dataset: &Dataset, min_versions: usize) -> Result<Option<
 }
 
 /// The cleanup that keeps `min_versions` and every version younger than
-/// `retain_hours`, or None when the floor leaves nothing to remove. A purge
-/// cleans up through it too.
+/// `retain_hours`, or None when the floor leaves nothing to remove, after
+/// deleting expired page leases. A purge cleans up through it too.
 pub async fn retention_policy(
     dataset: &Dataset,
     retain_hours: i64,
     min_versions: usize,
 ) -> Result<Option<CleanupPolicy>> {
+    page_lease::reap_expired(dataset, page_lease::unix_seconds()).await;
     let Some(floor) = version_floor(dataset, min_versions).await? else {
         return Ok(None);
     };

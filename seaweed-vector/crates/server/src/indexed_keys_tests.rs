@@ -908,3 +908,141 @@ async fn indexed_queries_acknowledge_coverage_and_skip_recent_writes() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
+
+#[tokio::test]
+async fn a_paged_query_reads_its_leased_version() {
+    let fixture = Fixture::new().await;
+    fixture.put((0..4).map(|i| row(i, None)).collect()).await;
+    let first = pb::QueryVectorsRequest {
+        table: Some(fixture.table.clone()),
+        query_vector: vector_of(0),
+        top_k: 10,
+        return_distance: true,
+        page_lease_seconds: 300,
+        request_digest: "ab12".into(),
+        ..Default::default()
+    };
+    let issued = fixture
+        .server
+        .query_vectors(Request::new(first.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(issued.version > 0);
+    assert!(issued.page_lease.starts_with("weed-vector-page-"));
+    fixture.put(vec![row(0, None), row(9, None)]).await;
+
+    let mut table = fixture.table.clone();
+    table.version = issued.version;
+    let page = pb::QueryVectorsRequest {
+        table: Some(table),
+        page_lease: issued.page_lease.clone(),
+        page_lease_seconds: 0,
+        ..first
+    };
+    let served = fixture
+        .server
+        .query_vectors(Request::new(page.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    let keys =
+        |r: &pb::QueryVectorsResponse| r.vectors.iter().map(|v| v.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&served), keys(&issued));
+    assert_eq!(served.version, issued.version);
+    assert!(served.page_lease.is_empty());
+
+    let other = pb::QueryVectorsRequest {
+        request_digest: "ab13".into(),
+        ..page.clone()
+    };
+    let err = fixture
+        .server
+        .query_vectors(Request::new(other))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    fixture
+        .dataset(0)
+        .await
+        .tags()
+        .delete(&issued.page_lease)
+        .await
+        .unwrap();
+    let err = fixture
+        .server
+        .query_vectors(Request::new(page))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+}
+
+#[tokio::test]
+async fn a_paged_pin_of_a_removed_version_is_an_expired_lease() {
+    let fixture = Fixture::new().await;
+    fixture.put(vec![row(0, None)]).await;
+    let old = fixture.dataset(0).await;
+    fixture.put(vec![row(1, None)]).await;
+    let latest = fixture.dataset(0).await;
+    lance::dataset::cleanup::cleanup_old_versions(
+        &latest,
+        lance::dataset::cleanup::CleanupPolicy {
+            before_version: Some(latest.version().version),
+            delete_unverified: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let err = || anyhow::anyhow!("version removed");
+    let status = crate::service::pin_status(&old, err(), true).await;
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    let status = crate::service::pin_status(&old, err(), false).await;
+    assert_eq!(status.code(), tonic::Code::Internal);
+    let status = crate::service::pin_status(&latest, err(), true).await;
+    assert_eq!(status.code(), tonic::Code::Internal);
+}
+
+#[tokio::test]
+async fn a_page_returns_its_slice_and_leases_only_when_hits_remain() {
+    let fixture = Fixture::new().await;
+    fixture.put((0..5).map(|i| row(i, None)).collect()).await;
+    let query = |offset, size| pb::QueryVectorsRequest {
+        table: Some(fixture.table.clone()),
+        query_vector: vector_of(0),
+        top_k: 10,
+        return_metadata: true,
+        page_lease_seconds: 300,
+        request_digest: "ab12".into(),
+        page_offset: offset,
+        page_size: size,
+        ..Default::default()
+    };
+    let run = |request| async {
+        fixture
+            .server
+            .query_vectors(Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    let all = run(query(0, 0)).await;
+    let keys =
+        |r: &pb::QueryVectorsResponse| r.vectors.iter().map(|v| v.key.clone()).collect::<Vec<_>>();
+    assert_eq!(all.total_hits, 5);
+
+    let first = run(query(0, 2)).await;
+    assert_eq!(keys(&first), keys(&all)[..2]);
+    assert_eq!(first.total_hits, 5);
+    assert!(!first.page_lease.is_empty());
+    assert!(first.vectors.iter().all(|v| v.metadata.is_some()));
+
+    let last = run(query(4, 2)).await;
+    assert_eq!(keys(&last), keys(&all)[4..]);
+    assert!(last.page_lease.is_empty());
+
+    let whole = run(query(0, 10)).await;
+    assert_eq!(keys(&whole), keys(&all));
+    assert!(whole.page_lease.is_empty());
+}
