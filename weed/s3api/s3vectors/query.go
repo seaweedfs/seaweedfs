@@ -1,9 +1,17 @@
 package s3vectors
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -55,4 +63,83 @@ func (s *Server) queryVectors(w http.ResponseWriter, r *http.Request, req *vecto
 	w.Header().Set(excludedFragmentsHeader, excluded[0])
 	w.Header().Set(dataExcludedHeader, strconv.FormatBool(count > 0))
 	return resp, nil
+}
+
+const (
+	queryPageSize  = 100
+	queryPageLease = 5 * time.Minute
+)
+
+// queryPage is a nextToken: the page lease holding the version the query
+// read, that version, and where the next page starts.
+type queryPage struct {
+	Lease   string `json:"l"`
+	Version uint64 `json:"v"`
+	Offset  int    `json:"o"`
+}
+
+var errInvalidNextToken = errors.New("nextToken is invalid")
+
+func (p queryPage) token() string {
+	b, _ := json.Marshal(p)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func parseQueryPage(token string) (*queryPage, error) {
+	if token == "" {
+		return nil, nil
+	}
+	if len(token) > 4096 {
+		return nil, errInvalidNextToken
+	}
+	b, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return nil, errInvalidNextToken
+	}
+	var p queryPage
+	if json.Unmarshal(b, &p) != nil || p.Lease == "" || p.Version == 0 || p.Offset <= 0 || p.Offset >= vectorsMaxTopK {
+		return nil, errInvalidNextToken
+	}
+	return &p, nil
+}
+
+// queryDigest identifies a paged query by its caller, its index incarnation
+// and every parameter a later page must repeat.
+func queryDigest(identity, index string, created time.Time, req *QueryVectorsRequest, indexedOnly bool) string {
+	h := sha256.New()
+	filter, _ := json.Marshal(req.Filter)
+	mode := req.QueryMode
+	if mode == "" {
+		mode = "ENHANCED"
+	}
+	for _, part := range []string{identity, index, strconv.FormatInt(created.UnixNano(), 10), mode,
+		strconv.Itoa(int(req.TopK)), strconv.FormatBool(indexedOnly), string(filter)} {
+		fmt.Fprintf(h, "%d:%s", len(part), part)
+	}
+	if req.QueryVector != nil {
+		_ = binary.Write(h, binary.LittleEndian, req.QueryVector.Float32)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+// next is the token of the page after page p, which returned n of the
+// query's total hits; empty when none remain.
+func (p *queryPage) next(n int, total uint32) string {
+	if p == nil || p.Offset+n >= int(total) {
+		return ""
+	}
+	return queryPage{Lease: p.Lease, Version: p.Version, Offset: p.Offset + n}.token()
+}
+
+// pageLeaseRefused tells the engine's refusals of a later page's lease or
+// version from its other errors: an expired lease or a removed version, or a
+// lease that does not match the request.
+func pageLeaseRefused(err error) bool {
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.NotFound:
+		return true
+	case codes.InvalidArgument:
+		return strings.Contains(status.Convert(err).Message(), "page lease")
+	}
+	return false
 }
