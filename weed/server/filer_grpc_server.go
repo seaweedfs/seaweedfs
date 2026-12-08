@@ -337,15 +337,6 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		}
 		existing = current
 	}
-	// A remote object stored at the key of a parent the create makes is
-	// fetched before the transaction, whose lookups read the store only:
-	// creating the entry then promotes it to a prefix object instead of hiding
-	// it behind a plain directory. The lookup above fetches parents only for a
-	// target the remote holds. A create that skips its parents makes none, and
-	// fetches none: a scoped caller's grant is not checked on them then.
-	if transactional && !req.SkipCheckParentDirectory {
-		fs.filer.FetchMissingRemoteParents(ctx, fullpath)
-	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
@@ -354,6 +345,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	}
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
+	}
+	// A remote object stored at the key of a parent the create makes is
+	// fetched before the transaction, whose lookups read the store only:
+	// creating the entry then promotes it to a prefix object instead of hiding
+	// it behind a plain directory. The lookup above fetches parents only for a
+	// target the remote holds. A create that skips its parents makes none, and
+	// fetches none: a scoped caller's grant is not checked on them then. A
+	// create its scope refuses fetches none either.
+	if transactional && !req.SkipCheckParentDirectory {
+		fs.filer.FetchMissingRemoteParents(ctx, fullpath)
 	}
 
 	// The chunks are prepared under the path lock, which keeps the entry this
@@ -477,13 +478,15 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			// The store's own read tells whether a row is there; a lookup could
 			// ask a remote mount, holding the transaction open on the remote.
 			if _, err := fs.filer.Store.FindEntry(ctx, newEntry.FullPath); err == nil {
-				return errExpiredSinceLookup
+				return &filer.ExpiredEntryError{Path: newEntry.FullPath}
 			} else if !errors.Is(err, filer_pb.ErrNotFound) {
 				return fmt.Errorf("find entry %s: %w", newEntry.FullPath, err)
 			}
 		}
 		replaced = current
-		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(ctx), &parents)
+		// a parent that expired comes back as ExpiredEntryError, as the entry
+		// itself does above
+		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(filer.WithExpiredParentsRefused(ctx)), &parents)
 		// An exclusive create that found the path empty, the store's row
 		// included, needs no exclusive lookup from CreateEntry: the commit
 		// refuses it once another writer fills the path, and the lookup before
@@ -499,11 +502,12 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		return nil
 	}
 	uncertain, err := fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
-	for expiries := 1; errors.Is(err, errExpiredSinceLookup) && expiries < entryUpdateAttempts; expiries++ {
-		// removes the expired entry, telling subscribers, before the create
-		// runs again over an empty path
-		if _, findErr := fs.filer.FindEntry(ctx, newEntry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
-			err = fmt.Errorf("find entry %s: %w", newEntry.FullPath, findErr)
+	var expired *filer.ExpiredEntryError
+	for expiries := 1; errors.As(err, &expired) && expiries < entryUpdateAttempts; expiries++ {
+		// removes the expired entry, the create's own or a parent's, telling
+		// subscribers, before the create runs again
+		if _, findErr := fs.filer.FindEntry(ctx, expired.Path); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+			err = fmt.Errorf("find entry %s: %w", expired.Path, findErr)
 			break
 		}
 		uncertain, err = fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
@@ -532,10 +536,6 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
 	return nil
 }
-
-// errExpiredSinceLookup refuses a transactional create's attempt that would
-// write over an entry that expired after the create's lookup.
-var errExpiredSinceLookup = errors.New("entry expired since its lookup")
 
 // filerErrorCode maps a filer error to its proto code so a client can match it
 // with errors.Is against the sentinels instead of parsing the message.

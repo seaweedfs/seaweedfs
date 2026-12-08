@@ -1,6 +1,11 @@
 package filer
 
-import "context"
+import (
+	"context"
+	"fmt"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
 
 type suppressMetadataEventsKey struct{}
 
@@ -51,6 +56,28 @@ func WithReplacedChunksKept(ctx context.Context) context.Context {
 func replacedChunksKept(ctx context.Context) bool {
 	kept, _ := ctx.Value(replacedChunksKeptKey{}).(bool)
 	return kept
+}
+
+type expiredParentsRefusedKey struct{}
+
+// WithExpiredParentsRefused is for a caller that creates inside a store
+// transaction and can expire an entry with a lookup outside it. A parent the
+// store holds but a lookup inside the transaction reports absent, an entry
+// that expired, stays stored until the commit; CreateEntry answers it with
+// ExpiredEntryError instead of making a directory over it unseen.
+func WithExpiredParentsRefused(ctx context.Context) context.Context {
+	return context.WithValue(ctx, expiredParentsRefusedKey{}, true)
+}
+
+// ExpiredEntryError is an entry that expired but stays stored inside a store
+// transaction, where a lookup reports it absent. A lookup outside a transaction
+// removes it, telling subscribers.
+type ExpiredEntryError struct {
+	Path util.FullPath
+}
+
+func (e *ExpiredEntryError) Error() string {
+	return fmt.Sprintf("%s expired, and stays stored inside the transaction", e.Path)
 }
 
 type peerLogFilesKey struct{}

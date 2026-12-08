@@ -868,6 +868,15 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
 	}
+	if dirEntry == nil && ctx.Value(expiredParentsRefusedKey{}) != nil {
+		// An expired entry stays stored inside a transaction, where the lookup
+		// reports it absent: a directory made here would go over it unseen.
+		if _, rowErr := f.Store.FindEntry(ctx, util.FullPath(dirPath)); rowErr == nil {
+			return &ExpiredEntryError{Path: util.FullPath(dirPath)}
+		} else if !errors.Is(rowErr, filer_pb.ErrNotFound) {
+			return rowErr
+		}
+	}
 
 	// no such existing directory
 	if dirEntry == nil {

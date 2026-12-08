@@ -759,6 +759,35 @@ func TestExclusiveCreateInTransactionRefusesTheRemoteObjectItsLookupFound(t *tes
 	}
 }
 
+// An expired S3 object stored where the create makes a parent stays stored
+// inside the transaction, where its lookup reports it absent. The create
+// gives way: a lookup outside the transaction removes the object, telling
+// subscribers, and the create runs again, making the directory.
+func TestCreateLetsAnExpiredParentGoFirst(t *testing.T) {
+	a, _, store, queue := twoFilersOnOneStore(t)
+	expired := fileEntryWithChunk("/ckpt/run/a", 101, storedChunk)
+	expired.TtlSec = 60
+	expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	store.entries["/ckpt/run/a"] = expired
+	req := exclusiveCreateOfHead("a")
+	req.Directory = "/ckpt/run/a"
+
+	resp, err := a.CreateEntry(context.Background(), req)
+
+	if err != nil || resp.Error != "" {
+		t.Fatalf("CreateEntry: %v %v", err, resp)
+	}
+	if !storedEntry(t, store, "/ckpt/run/a").IsDirectory() {
+		t.Fatalf("/ckpt/run/a is not a directory")
+	}
+	events := queue.snapshot()
+	if len(events) != 3 || events[0].notification.GetNewEntry() != nil || events[0].notification.GetOldEntry().GetName() != "a" ||
+		!events[1].notification.GetNewEntry().GetIsDirectory() || events[2].notification.GetNewEntry().GetName() != "head" {
+		t.Fatalf("metadata events %+v, want the expired object's delete, the directory, then the entry", events)
+	}
+	checkNoStampInFlight(t, a)
+}
+
 // A create that fails for certain deletes the manifests its preparation wrote,
 // which nothing will read; it keeps the request's own chunks and those of the
 // entry it was to replace. One whose commit may have landed keeps them all.
