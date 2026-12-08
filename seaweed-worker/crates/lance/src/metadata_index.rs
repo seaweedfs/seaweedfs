@@ -881,53 +881,33 @@ pub async fn index_fragments(
     segment_rows: u64,
     min_unindexed_rows: u64,
 ) -> Result<Folded> {
+    if kind_of(column) == Some(&crate::text_index::TEXT_FIELDS) {
+        return crate::text_index::index_fragments(
+            dataset,
+            column,
+            segment_rows,
+            min_unindexed_rows,
+        )
+        .await;
+    }
     let existing = segments(dataset, column).await?;
-    let mut pending = unindexed(dataset, &existing);
+    let pending = unindexed(dataset, &existing);
     let rows: u64 = pending.iter().map(|(_, r)| r).sum();
     if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
         return Ok(Folded::Deferred);
     }
     let name = index_name(column);
-    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList);
     if existing.is_empty() {
-        pending.sort();
-        let mut chunks: Vec<Vec<u32>> = Vec::new();
-        let mut chunk_rows = 0;
-        for (id, rows) in pending {
-            if chunks.is_empty() || (chunk_rows > 0 && chunk_rows + rows > segment_rows) {
-                chunks.push(Vec::new());
-                chunk_rows = 0;
-            }
-            if let Some(chunk) = chunks.last_mut() {
-                chunk.push(id);
-            }
-            chunk_rows += rows;
-        }
-        let read_version = dataset.version().version;
-        let mut built = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            built.push(
-                dataset
-                    .create_index_builder(&[column], IndexType::LabelList, &params)
-                    .name(name.clone())
-                    .fragments(chunk)
-                    .execute_uncommitted()
-                    .await?,
-            );
-        }
-        let count = built.len();
-        let transaction = TransactionBuilder::new(
-            read_version,
-            Operation::CreateIndex {
-                new_indices: built,
-                removed_indices: Vec::new(),
-            },
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList);
+        let count = build_segments(
+            dataset,
+            column,
+            IndexType::LabelList,
+            &params,
+            chunks(pending, segment_rows),
+            &[],
         )
-        .build();
-        let committed = CommitBuilder::new(WriteDestination::Dataset(Arc::new(dataset.clone())))
-            .execute(transaction)
-            .await?;
-        *dataset = committed;
+        .await?;
         return Ok(Folded::Built(count));
     }
     let full = existing
@@ -943,6 +923,102 @@ pub async fn index_fragments(
     } else {
         Folded::Head
     })
+}
+
+/// `fragments` in fragment order, cut into runs of up to `segment_rows` rows.
+pub(crate) fn chunks(mut fragments: Vec<(u32, u64)>, segment_rows: u64) -> Vec<Vec<u32>> {
+    fragments.sort();
+    let mut chunks: Vec<Vec<u32>> = Vec::new();
+    let mut chunk_rows = 0;
+    for (id, rows) in fragments {
+        if chunks.is_empty() || (chunk_rows > 0 && chunk_rows + rows > segment_rows) {
+            chunks.push(Vec::new());
+            chunk_rows = 0;
+        }
+        if let Some(chunk) = chunks.last_mut() {
+            chunk.push(id);
+        }
+        chunk_rows += rows;
+    }
+    chunks
+}
+
+/// Builds one segment of `column`'s index over each of `chunks` and commits
+/// them together in place of the segments `replacing` names, leaving the
+/// others as they are. Returns how many it built.
+pub(crate) async fn build_segments(
+    dataset: &mut Dataset,
+    column: &str,
+    index_type: IndexType,
+    params: &dyn lance_index::IndexParams,
+    chunks: Vec<Vec<u32>>,
+    replacing: &[uuid::Uuid],
+) -> Result<usize> {
+    let name = index_name(column);
+    let removed_indices: Vec<_> = dataset
+        .load_indices()
+        .await?
+        .iter()
+        .filter(|i| i.name == name && replacing.contains(&i.uuid))
+        .cloned()
+        .collect();
+    let read_version = dataset.version().version;
+    let mut built = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        // Replace only lifts the name check: the commit below removes no
+        // segment.
+        let mut segment = dataset
+            .create_index_builder(&[column], index_type, params)
+            .name(name.clone())
+            .replace(true)
+            .fragments(chunk)
+            .execute_uncommitted()
+            .await?;
+        // An inverted index built over some fragments leaves a shard that
+        // becomes the segment's files once merged.
+        if index_type == IndexType::Inverted {
+            dataset
+                .merge_index_metadata(
+                    &segment.uuid,
+                    index_type,
+                    None,
+                    Arc::new(lance::index::NoopIndexBuildProgress),
+                )
+                .await?;
+            segment.files = Some(merged_files(dataset, &segment.uuid).await?);
+        }
+        built.push(segment);
+    }
+    let count = built.len();
+    let transaction = TransactionBuilder::new(
+        read_version,
+        Operation::CreateIndex {
+            new_indices: built,
+            removed_indices,
+        },
+    )
+    .build();
+    *dataset = CommitBuilder::new(WriteDestination::Dataset(Arc::new(dataset.clone())))
+        .execute(transaction)
+        .await?;
+    Ok(count)
+}
+
+/// The files a merged inverted index segment is left with, after deleting
+/// the staging shards the merge read.
+async fn merged_files(
+    dataset: &Dataset,
+    uuid: &uuid::Uuid,
+) -> Result<Vec<lance_table::format::IndexFile>> {
+    let dir = dataset.indices_dir().join(uuid.to_string());
+    let store = dataset.object_store(None).await?;
+    let mut files = lance_table::format::list_index_files_with_sizes(&store, &dir).await?;
+    let staged = files.len();
+    files.retain(|file| !file.path.starts_with("staging/"));
+    if files.len() < staged {
+        store.remove_dir_all(dir.child("staging")).await?;
+    }
+    Ok(files)
 }
 
 /// Completes adding `key`: derives its column again where a write that
@@ -1277,9 +1353,11 @@ pub(crate) mod tests {
             meta: &dyn Fn(usize) -> serde_json::Value,
         ) -> Dataset {
             let mut schema = base_schema();
-            let fields: Vec<Field> = indexed_keys(&Schema::from(dataset.schema()))
+            let fields: Vec<Field> = Schema::from(dataset.schema())
+                .fields()
                 .iter()
-                .map(|k| field(&k.column, &k.key, State::Building))
+                .filter(|f| derived_key(f).is_some())
+                .map(|f| f.as_ref().clone())
                 .collect();
             let mut all: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
             all.extend(fields);

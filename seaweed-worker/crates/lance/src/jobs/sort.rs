@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::transaction::Operation;
@@ -45,6 +45,14 @@ const MAX_ROWS_PER_FILE_FLOOR: i64 = 1024;
 const MAX_ROWS_PER_FILE_CEILING: i64 = 16_777_216;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
+
+/// Why a table must not be sorted: a sort commits an overwrite that drops
+/// every index, and a text-search field's index would be rebuilt from
+/// scratch while its queries scan every row.
+pub fn refuses(dataset: &lance::Dataset) -> Option<&'static str> {
+    (!crate::text_index::fields_of(dataset).is_empty())
+        .then_some("the table has text-search fields")
+}
 
 /// Rewrites a table so its rows are stored in the order its fields declare,
 /// which is what lets a range scan read a few files instead of all of them.
@@ -214,6 +222,13 @@ impl JobHandler for SortHandler {
                 }
             };
 
+            if let Some(reason) = refuses(&table.dataset) {
+                if let Some(counters) = &self.metrics {
+                    counters.worker.object_skipped(JOB_TYPE, "text_search");
+                }
+                tracing::info!("sort detection: skipping {encoded}: {reason}");
+                continue;
+            }
             let config = table.dataset.config().clone();
             let spec = match resolve(
                 config.get(DECLARED_FIELDS_KEY).map(String::as_str),
@@ -344,6 +359,9 @@ impl JobHandler for SortHandler {
         // been repointed, its declared order changed, and the vended credentials
         // have expired.
         let table = dataset::open(&client, &id, &storage).await?;
+        if let Some(reason) = refuses(&table.dataset) {
+            bail!("{} not sorted: {reason}", id.join("/"));
+        }
         let before = table.stats().await?;
         let config = table.dataset.config().clone();
         let spec = resolve(
@@ -421,6 +439,13 @@ impl JobHandler for SortHandler {
             }
         }
 
+        // A text-search field may have been added while the scan ran, and the
+        // overwrite would drop it.
+        let mut latest = (*destination).clone();
+        latest.checkout_latest().await?;
+        if let Some(reason) = refuses(&latest) {
+            bail!("{} not sorted: {reason}", id.join("/"));
+        }
         let sorted = CommitBuilder::new(WriteDestination::Dataset(destination))
             .execute(transaction)
             .await
