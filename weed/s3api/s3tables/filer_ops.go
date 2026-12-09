@@ -140,7 +140,7 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 	absent []string,
 	mutate func(entry *filer_pb.Entry) error,
 ) error {
-	if IsCatalogEntryPath(path) {
+	if isCatalogEntryPath(path) {
 		return mutateCatalogEntry(ctx, client, path, nil, absent, mutate)
 	}
 	dir, name := splitPath(path)

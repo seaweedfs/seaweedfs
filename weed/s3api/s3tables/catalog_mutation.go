@@ -40,9 +40,9 @@ const (
 	tableLockWait = time.Minute
 )
 
-// IsCatalogEntryPath reports whether p is where a table or view record
+// isCatalogEntryPath reports whether p is where a table or view record
 // lives: <TablesPath>/<bucket>/<namespace>/<name>.
-func IsCatalogEntryPath(p string) bool {
+func isCatalogEntryPath(p string) bool {
 	rel, ok := strings.CutPrefix(path.Clean(p), TablesPath+"/")
 	return ok && strings.Count(rel, "/") == 2
 }
