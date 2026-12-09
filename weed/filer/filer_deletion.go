@@ -963,7 +963,9 @@ func (f *Filer) DeleteChunksNotRecursive(chunks []*filer_pb.FileChunk) {
 	}
 }
 
-func (f *Filer) deleteChunksIfNotNew(ctx context.Context, oldEntry, newEntry *Entry) {
+// DeleteChunksIfNotNew deletes the chunks of oldEntry that newEntry, written
+// over it, no longer holds.
+func (f *Filer) DeleteChunksIfNotNew(ctx context.Context, oldEntry, newEntry *Entry) {
 	if f.hardLinkStillHeld(ctx, oldEntry, newEntry) {
 		// newEntry replaced one name of a hard-linked file; the other names
 		// still read every chunk oldEntry has

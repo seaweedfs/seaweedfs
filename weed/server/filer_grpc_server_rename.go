@@ -57,6 +57,7 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 
 	defer fs.acquireRenamePathLocks("AtomicRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 
 	// a SQL store keeps the transaction in the context and refuses calls
 	// through it once committed; the work after the commit uses this one
@@ -133,6 +134,7 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	}
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	fs.filer.FetchMissingRemoteParents(stream.Context(), newParent.Child(req.NewName))
 
 	afterCommitCtx := context.Background()
 	if scopeKeepOnly(stream.Context()) {
