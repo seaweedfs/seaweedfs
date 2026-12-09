@@ -211,7 +211,9 @@ func TestLockMarkAppliesLockedWrites(t *testing.T) {
 		return err
 	})
 	requireLockNotHeld(t, "update with another token", c.callAt(t, c.addrB, update(changed(markedEntry("marked", name)), "other-id/secret", false)))
-	requireLockNotHeld(t, "update forwarded to a filer that is not the primary", c.callAt(t, c.addrB, update(changed(markedEntry("marked", name)), token, true)))
+	if err := c.callAt(t, c.addrB, update(changed(markedEntry("marked", name)), token, true)); status.Code(err) != codes.Unavailable {
+		t.Fatalf("update forwarded to a filer that is not the primary: err=%v, want Unavailable", err)
+	}
 	_, movedBefore := c.callsA.counts()
 	viaB("update", update(changed(markedEntry("marked", name)), token, false))
 	if _, moved := c.callsA.counts(); moved != movedBefore+1 {
