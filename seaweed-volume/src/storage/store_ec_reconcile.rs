@@ -1797,6 +1797,15 @@ mod tests {
 
         // Disk B (sdf): partial EC — one shard, plus .ecx / .ecj / .vif.
         write_shard(ec_dir.to_str().unwrap(), collection, vid, 1);
+        // The shard is as long as the encode of the recorded source makes it.
+        std::fs::File::options()
+            .write(true)
+            .open(ec_dir.join(format!("{}_{}.ec01", collection, vid)))
+            .unwrap()
+            .set_len(
+                crate::storage::erasure_coding::ec_shard::ERASURE_CODING_SMALL_BLOCK_SIZE as u64,
+            )
+            .unwrap();
         write_index_files(ec_dir.to_str().unwrap(), collection, vid, 10, 4);
         // Record the encode-time source size in the EC .vif so the prune's
         // byte-exact credibility gate recognizes the 1024-byte sibling .dat as
@@ -1908,6 +1917,15 @@ mod tests {
         // records the source .dat size at encode time; the safety
         // check compares the sibling .dat against this value.
         write_shard(ec_dir.to_str().unwrap(), collection, vid, 1);
+        // The shard is as long as the encode of the recorded source makes it.
+        std::fs::File::options()
+            .write(true)
+            .open(ec_dir.join(format!("{}_{}.ec01", collection, vid)))
+            .unwrap()
+            .set_len(
+                crate::storage::erasure_coding::ec_shard::ERASURE_CODING_SMALL_BLOCK_SIZE as u64,
+            )
+            .unwrap();
         let vif = VifVolumeInfo {
             version: 3,
             dat_file_size: source_size as i64,

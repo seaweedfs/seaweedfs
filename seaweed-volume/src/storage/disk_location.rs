@@ -1351,17 +1351,30 @@ impl DiskLocation {
         }
 
         let shard_ids: Vec<ShardId> = shards.iter().map(|(_, sid)| *sid).collect();
-        if let Err(e) = self.mount_ec_shards(vid, collection, &shard_ids, "") {
-            // A mount failure (corrupt/locked .ecx, EMFILE, transient I/O) is
-            // not proof the shards are disposable -- validate_ec_volume already
-            // decided they may be the only copy. Release partially-mounted
-            // shards (mirror-decrements the metric) but keep the files; never
-            // delete on a load error.
-            warn!(
-                volume_id = vid.0,
-                "Failed to load EC shards: {}; keeping files for retry", e,
-            );
-            self.unmount_ec_shards(vid, &shard_ids);
+        for (name, shard_id) in shards.iter().cloned() {
+            match self.mount_ec_shards(vid, collection, &[shard_id], "") {
+                Ok(()) => {}
+                Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    warn!(
+                        volume_id = vid.0,
+                        "leaving ec shard {} unmounted: {}", name, e
+                    );
+                }
+                Err(e) => {
+                    // A mount failure (corrupt/locked .ecx, EMFILE, transient
+                    // I/O) is not proof the shards are disposable --
+                    // validate_ec_volume already decided they may be the only
+                    // copy. Release partially-mounted shards (mirror-decrements
+                    // the metric) but keep the files; never delete on a load
+                    // error.
+                    warn!(
+                        volume_id = vid.0,
+                        "Failed to load EC shards: {}; keeping files for retry", e,
+                    );
+                    self.unmount_ec_shards(vid, &shard_ids);
+                    return;
+                }
+            }
         }
     }
 
@@ -3045,6 +3058,87 @@ mod tests {
 
         let ec_vol = loc.find_ec_volume(vid).expect("EcVolume should be mounted");
         assert_eq!(ec_vol.shard_count(), 2, "both shards should be loaded");
+    }
+
+    fn load_short_shard_fixture(
+        tmp: &TempDir,
+        vid: VolumeId,
+        dat_file_size: i64,
+        shards: &[(ShardId, i64)],
+    ) -> (DiskLocation, String) {
+        let dir = tmp.path().to_str().unwrap();
+        let base = volume_file_name(dir, "", vid);
+        write_ec_vif(&base, dat_file_size);
+        write_sized(&format!("{}.ecx", base), 0);
+        for &(sid, size) in shards {
+            write_sized(&format!("{}.ec{:02}", base, sid), size);
+        }
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.load_existing_volumes(NeedleMapKind::InMemory).unwrap();
+        (loc, base)
+    }
+
+    fn assert_ec_shards_mounted(
+        loc: &DiskLocation,
+        vid: VolumeId,
+        base: &str,
+        mounted: &[ShardId],
+        unmounted: &[ShardId],
+    ) {
+        let ec_vol = loc.find_ec_volume(vid).expect("EcVolume should be mounted");
+        for &sid in mounted {
+            assert!(
+                ec_vol.has_shard(sid),
+                "shard {} of a consistent encode was not mounted",
+                sid
+            );
+        }
+        for &sid in unmounted {
+            assert!(!ec_vol.has_shard(sid), "short shard {} was mounted", sid);
+            assert!(
+                std::path::Path::new(&format!("{}.ec{:02}", base, sid)).exists(),
+                "short shard {} must stay on disk",
+                sid
+            );
+        }
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_skips_shard_short_of_vif_size() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(81);
+        let dat_file_size = 25 * 1024 * 1024 + 100;
+        let shard_size = 3 * 1024 * 1024;
+        let (mut loc, base) = load_short_shard_fixture(
+            &tmp,
+            vid,
+            dat_file_size,
+            &[
+                (0, shard_size),
+                (1, shard_size),
+                (2, shard_size / 2),
+                (3, shard_size),
+            ],
+        );
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 1, 3], &[2]);
+
+        let err = loc
+            .mount_ec_shards(vid, "", &[2], "")
+            .expect_err("mounting the short shard directly must fail");
+        assert!(
+            matches!(&err, VolumeError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "got {:?}",
+            err
+        );
+        assert!(!loc.find_ec_volume(vid).unwrap().has_shard(2));
     }
 
     /// Orphan shards with no `.ecx` and no `.dat` must stay on disk
