@@ -122,10 +122,15 @@ func compileField(nf iceberg.NestedField, index int, path string, depth int) (*f
 }
 
 func checkPrimitive(t iceberg.Type) error {
-	switch t.(type) {
+	switch t := t.(type) {
+	case iceberg.FixedType:
+		if t.Len() == 0 {
+			return fmt.Errorf("type %s has no bytes, which Parquet cannot store", t)
+		}
+		return nil
 	case iceberg.BooleanType, iceberg.Int32Type, iceberg.Int64Type, iceberg.Float32Type, iceberg.Float64Type,
 		iceberg.DecimalType, iceberg.DateType, iceberg.TimeType, iceberg.TimestampType, iceberg.TimestampTzType,
-		iceberg.StringType, iceberg.UUIDType, iceberg.BinaryType, iceberg.FixedType:
+		iceberg.StringType, iceberg.UUIDType, iceberg.BinaryType:
 		return nil
 	case iceberg.TimestampNsType, iceberg.TimestampTzNsType, iceberg.VariantType, iceberg.GeometryType,
 		iceberg.GeographyType, iceberg.UnknownType:

@@ -76,6 +76,7 @@ func TestUnsupportedSchemas(t *testing.T) {
 		{"unknown", iceberg.UnknownType{}, "c", "needs an Iceberg v3 table"},
 		{"timestamp_ns", iceberg.TimestampNsType{}, "c", "needs an Iceberg v3 table"},
 		{"nested timestamptz_ns", nested(iceberg.TimestampTzNsType{}), "c.x", "needs an Iceberg v3 table"},
+		{"fixed[0]", iceberg.FixedTypeOf(0), "c", "has no bytes"},
 		{"struct map key", &iceberg.MapType{KeyID: 102, KeyType: nested(iceberg.PrimitiveTypes.Int32), ValueID: 103, ValueType: iceberg.PrimitiveTypes.Int32}, "c", "map key must be a primitive"},
 	}
 	for _, c := range cases {
