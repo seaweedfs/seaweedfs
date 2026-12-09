@@ -5436,10 +5436,7 @@ impl Volume {
             VifVolumeInfo::from_pb(&vi)
         };
 
-        let content = serde_json::to_string_pretty(&vif)
-            .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?;
-        fs::write(&vif_path, content)?;
-        Ok(())
+        crate::storage::store::save_vif_volume_info(&vif_path, &vif)
     }
 
     /// Save full VolumeInfo to .vif file (for tiered storage).
@@ -5460,18 +5457,7 @@ impl Volume {
             }
             VifVolumeInfo::from_pb(&vi)
         };
-        let content = serde_json::to_string_pretty(&vif)
-            .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?;
-        // fsync the .vif so a tiered volume's remote reference is durable before the
-        // caller acts on it, e.g. deletes the remote object (matches Go util.WriteFile).
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.vif_path())?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
+        crate::storage::store::save_vif_volume_info(&self.vif_path(), &vif)
     }
 
     /// Get the remote storage backend name and key from this volume .vif.
@@ -11357,6 +11343,38 @@ mod tests {
         vacuum(&v);
         assert_eq!(v.super_block().compaction_revision, 2);
         assert_vacuum_record(&v, (9, 0), "after a vacuum past an unrecorded one");
+    }
+
+    #[test]
+    fn test_vif_saves_replace_the_file_instead_of_rewriting_it() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        v.save_vif().unwrap();
+        let vif = v.vif_path();
+        let before = format!("{}.before", vif);
+
+        let check = |key: u64, save: &dyn Fn(&Volume) -> Result<(), VolumeError>| {
+            let _ = std::fs::remove_file(&before);
+            std::fs::hard_link(&vif, &before).unwrap();
+            let old = std::fs::read(&before).unwrap();
+            v.volume_info.write().unwrap().vacuumed_max_file_key = key;
+            save(&v).unwrap();
+
+            assert_eq!(std::fs::read(&before).unwrap(), old, "key {}", key);
+            let saved = std::fs::read_to_string(&vif).unwrap();
+            let want = format!("\"vacuumedMaxFileKey\": \"{}\"", key);
+            assert!(saved.contains(&want), "{}", saved);
+        };
+        check(7, &|v| v.save_vif());
+        check(8, &|v| v.save_volume_info());
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".vif.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
     }
 
     #[test]
