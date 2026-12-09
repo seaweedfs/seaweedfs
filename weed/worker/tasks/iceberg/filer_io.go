@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -670,7 +669,7 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadat
 	} else {
 		metadataObj = make(map[string]json.RawMessage)
 	}
-	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !sameTableUUID(stored, staged) {
+	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !s3tables.SameTableUUID(stored, staged) {
 		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
@@ -729,15 +728,6 @@ func icebergTableUUID(fullMetadata []byte) string {
 		return ""
 	}
 	return meta.TableUUID
-}
-
-func sameTableUUID(a, b string) bool {
-	ua, errA := uuid.Parse(a)
-	ub, errB := uuid.Parse(b)
-	if errA != nil || errB != nil {
-		return a == b
-	}
-	return ua == ub
 }
 
 func metadataVersionXattr(version int) []byte {

@@ -174,7 +174,7 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 	// the mark is read from the record of the table just loaded, not one that replaced it at the name since
 	loaded := metadata.TableUUID().String()
 	if err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
-		if recorded := s3tables.RecordTableUUID(entry); recorded != loaded {
+		if !s3tables.SameTableUUID(s3tables.RecordTableUUID(entry), loaded) {
 			return false, errTopicTableMoved
 		}
 		mark = string(entry.Extended[s3tables.ExtendedKeyTopicDetached])

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -148,6 +149,17 @@ func RecordTableUUID(entry *filer_pb.Entry) string {
 		return ""
 	}
 	return stored.Metadata.Iceberg.TableUUID
+}
+
+// SameTableUUID reports whether a and b name the same table UUID, however
+// each is spelled; two strings that do not parse must be equal.
+func SameTableUUID(a, b string) bool {
+	ua, errA := uuid.Parse(a)
+	ub, errB := uuid.Parse(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return ua == ub
 }
 
 func icebergTableUUID(record []byte) string {

@@ -560,6 +560,39 @@ func TestTopicTakingATableBackLeavesTheMarkOfItsReplacement(t *testing.T) {
 	}
 }
 
+// A record spelling its table UUID in capitals records the table loaded, so
+// taking the table back clears its mark.
+func TestTopicTakesBackATableItsRecordSpellsInCapitals(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+	id := tableUUIDOf(t, tables, "events")
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+	record := extended[s3tables.ExtendedKeyMetadata]
+	if !strings.Contains(string(record), id) {
+		t.Fatalf("record does not spell table %s", id)
+	}
+	extended[s3tables.ExtendedKeyMetadata] = []byte(strings.ReplaceAll(string(record), id, strings.ToUpper(id)))
+	tables.filer.Put(dir, "events", extended)
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatalf("take back a table recorded as %s: %v", strings.ToUpper(id), err)
+	}
+	if stored := f.topicConf(t).Table; !topictable.SameTable(stored, events) {
+		t.Fatalf("stored %v", stored)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("table taken back still marked %q", mark)
+	}
+}
+
 // A copier whose lease lapsed can publish after the broker's snapshot check;
 // the broker marks the table in a write conditioned on what that check read,
 // so the publish fails the mark and the topic stays on its table.
