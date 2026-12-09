@@ -277,6 +277,14 @@ func TestWebDavRemoteOnlyDownloadFailure(t *testing.T) {
 			e.Attributes.FileSize++
 			return e, nil
 		}, http.StatusServiceUnavailable},
+		{"replaced by an empty encrypted object", func(e *filer_pb.Entry) (*filer_pb.Entry, error) {
+			e.Content = nil
+			e.Extended = map[string][]byte{
+				s3_constants.AmzServerSideEncryption: []byte(s3_constants.SSEAlgorithmAES256),
+				s3_constants.SeaweedFSSSES3Key:       []byte("key"),
+			}
+			return e, nil
+		}, http.StatusForbidden},
 		{"replaced by an encrypted object", func(e *filer_pb.Entry) (*filer_pb.Entry, error) {
 			e.Extended = map[string][]byte{
 				s3_constants.AmzServerSideEncryption: []byte(s3_constants.SSEAlgorithmAES256),

@@ -39,13 +39,16 @@ func (fs *WebDavFileSystem) cacheRemoteContent(ctx context.Context, fullPath str
 	if err != nil {
 		return nil, fmt.Errorf("download %s from its remote store: %w", fullPath, err)
 	}
-	if cached == nil || !filer.HasData(cached) {
+	if cached == nil {
 		return nil, fmt.Errorf("content of %s is not readable", fullPath)
 	}
 	// The filer returns the path's current entry, which S3 may have replaced
 	// with an encrypted object since the lookup.
 	if cached.SSEType() != filer_pb.SSEType_NONE {
 		return nil, errEncryptedContent
+	}
+	if !filer.HasData(cached) {
+		return nil, fmt.Errorf("content of %s is not readable", fullPath)
 	}
 	// A newer remote object can have replaced the one looked up; its bytes
 	// would not match the size and ETag already answered for this read.
