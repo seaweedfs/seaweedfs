@@ -949,8 +949,16 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 }
 
 // handleDeleteTable deletes a table from a namespace
+// handleDeleteTable deletes a table. A table with row ingestion enabled has
+// its channel closed first, without waiting for pending rows, and discarded
+// once the record is gone.
 func (h *S3TablesHandler) handleDeleteTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+	return h.withIngestFence(w, r, filerClient, true, func(w http.ResponseWriter, r *http.Request) error {
+		return h.deleteTable(w, r, filerClient)
+	})
+}
 
+func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
 	var req DeleteTableRequest
 	if err := h.readRequestBody(r, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
@@ -1093,6 +1101,12 @@ func (h *S3TablesHandler) handleDeleteTable(w http.ResponseWriter, r *http.Reque
 	if req.VersionToken != "" && metadata.VersionToken != req.VersionToken {
 		h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
 		return ErrVersionTokenMismatch
+	}
+	if _, err := ingestGate(r.Context(), tablePath, tableEntry.Extended); err != nil {
+		if !isNeedsFence(err) {
+			h.writeFenceError(w, err)
+		}
+		return err
 	}
 
 	// Delete the table
@@ -1480,7 +1494,9 @@ func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwne
 // the destination keeps the source's MetadataLocation, and the source name is
 // soft-deleted in place (its catalog xattrs are dropped, its data is left intact).
 func (h *S3TablesHandler) handleRenameTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
-	return h.renameCatalogEntry(w, r, filerClient, tableEntryKind)
+	return h.withIngestFence(w, r, filerClient, false, func(w http.ResponseWriter, r *http.Request) error {
+		return h.renameCatalogEntry(w, r, filerClient, tableEntryKind)
+	})
 }
 
 // handleRenameView is handleRenameTable for views, which live in the same
@@ -1807,6 +1823,16 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
 
+	// A table with row ingestion enabled moves with its fence closed and its
+	// rows committed; the record carries the fence to the new name.
+	hold, err := ingestGate(r.Context(), srcPath, srcExtended)
+	if err != nil {
+		if !isNeedsFence(err) {
+			h.writeFenceError(w, err)
+		}
+		return err
+	}
+
 	// Claim the source record before publishing the destination: a delete or
 	// a second rename that wins the claim backs out here — while no
 	// destination entry exists — instead of leaving one behind pointing at
@@ -2024,6 +2050,9 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 
+	if hold != nil {
+		hold.Path = destPath
+	}
 	h.writeJSON(w, http.StatusOK, &RenameTableResponse{
 		TableARN:         kind.resourceARN(h, metadata.OwnerAccountID, bucketName, destNamespace+"/"+destName),
 		MetadataLocation: metadata.MetadataLocation,
@@ -2197,8 +2226,15 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 	}, nil
 }
 
-// handleUpdateTable updates table metadata
+// handleUpdateTable updates table metadata. On a table with row ingestion
+// enabled it runs inside the closing handshake.
 func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+	return h.withIngestFence(w, r, filerClient, false, func(w http.ResponseWriter, r *http.Request) error {
+		return h.updateTable(w, r, filerClient)
+	})
+}
+
+func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
 	var req UpdateTableRequest
 	if err := h.readRequestBody(r, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
@@ -2267,6 +2303,10 @@ func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Reque
 	// lives in the mutation, where it sees the value that is current now.
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		write := func(extended map[string][]byte) error {
+			hold, err := ingestGate(r.Context(), target.tablePath, extended)
+			if err != nil {
+				return err
+			}
 			if !bytes.Equal(extended[ExtendedKeyMetadata], target.storedMetadata) {
 				return fmt.Errorf("%w: %s", ErrConcurrentUpdate, ExtendedKeyMetadata)
 			}
@@ -2276,6 +2316,12 @@ func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Reque
 			// applied afterwards.
 			if !bytes.Equal(extended[ExtendedKeyPolicy], target.storedPolicy) {
 				return fmt.Errorf("%w: %s", ErrConcurrentUpdate, ExtendedKeyPolicy)
+			}
+			if hold != nil {
+				// the change lands with the fence moving to releasing
+				if err := hold.Publish(extended); err != nil {
+					return err
+				}
 			}
 			extended[ExtendedKeyMetadata] = metadataBytes
 			delete(extended, ExtendedKeyMoving)
@@ -2288,8 +2334,15 @@ func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Reque
 	})
 
 	if err != nil {
+		if isNeedsFence(err) {
+			return err
+		}
 		if errors.Is(err, ErrLocationInUse) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
+			return err
+		}
+		if errors.Is(err, ErrRowsPending) || errors.Is(err, ErrFenceLost) {
+			h.writeFenceError(w, err)
 			return err
 		}
 		if errors.Is(err, ErrConcurrentUpdate) {
