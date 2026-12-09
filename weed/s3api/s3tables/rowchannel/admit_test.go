@@ -515,3 +515,19 @@ func TestEnableBoundsReservationTimeout(t *testing.T) {
 		t.Fatalf("deadline %d before now %d", res.DeadlineNs, h.now().UnixNano())
 	}
 }
+
+// Enabling an enabled table returns its channel without resolving a
+// replication, as the first enable named one the filer and master do not
+// give; a marked table whose channel is invalid is not taken as enabled.
+func TestEnableEnabledTable(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	again, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{})
+	if err != nil || again != h.table {
+		t.Fatalf("enable again: %+v %v", again, err)
+	}
+	h.fs.Put(h.table.Root(), channelName, nil)
+	if _, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{}); err == nil {
+		t.Fatal("a marked table whose channel is invalid taken as enabled")
+	}
+}

@@ -144,8 +144,14 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 	if err := t.validate(); err != nil {
 		return Table{}, err
 	}
-	if mark := s3tables.TableLockName(entry); mark != "" && mark != t.LockName() {
+	mark := s3tables.TableLockName(entry)
+	if mark != "" && mark != t.LockName() {
 		return Table{}, fmt.Errorf("table %s is marked for lock %s, not %s", tablePath, mark, t.LockName())
+	}
+	if mark != "" {
+		if _, _, err := readChannel(ctx, client, t); err == nil {
+			return t, nil
+		}
 	}
 
 	config, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
