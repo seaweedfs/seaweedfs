@@ -263,6 +263,11 @@ func TestWebDavRemoteOnlyDownloadFailure(t *testing.T) {
 			e.Content = nil
 			return e, nil
 		}, http.StatusServiceUnavailable},
+		{"cut and grown back while downloading", func(e *filer_pb.Entry) (*filer_pb.Entry, error) {
+			e.Content = nil
+			e.MarkRemoteCut()
+			return e, nil
+		}, http.StatusServiceUnavailable},
 		{"newer remote object", func(e *filer_pb.Entry) (*filer_pb.Entry, error) {
 			e.RemoteEntry.RemoteETag = "etag-2"
 			return e, nil
