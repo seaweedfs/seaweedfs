@@ -33,18 +33,7 @@ func TestRenameOrCopyFile(t *testing.T) {
 // Across filesystems the copy lands under a temp name and replaces dst by
 // rename, so an existing dst is never truncated and rewritten in place.
 func TestRenameOrCopyFileAcrossFilesystems(t *testing.T) {
-	shm, err := os.MkdirTemp("/dev/shm", "rename-or-copy-")
-	if err != nil {
-		t.Skipf("no /dev/shm: %v", err)
-	}
-	t.Cleanup(func() { os.RemoveAll(shm) })
-	dir := t.TempDir()
-	probe := filepath.Join(dir, "probe")
-	require.NoError(t, os.WriteFile(probe, nil, 0o644))
-	if os.Rename(probe, filepath.Join(shm, "probe")) == nil {
-		t.Skip("/dev/shm and the temp dir share a filesystem")
-	}
-
+	dir, shm := crossDeviceDirs(t)
 	src := filepath.Join(dir, "a.idx")
 	dst := filepath.Join(shm, "a.idx")
 	content := []byte("index-bytes")
@@ -65,6 +54,43 @@ func TestRenameOrCopyFileAcrossFilesystems(t *testing.T) {
 	require.False(t, os.SameFile(before, after), "dst was rewritten in place")
 	_, err = os.Stat(dst + ".tmp")
 	require.True(t, os.IsNotExist(err), "temp copy left behind")
+}
+
+// A failed cross-device copy keeps src and drops an older dst, so the loader
+// cannot pick the stale dst over src.
+func TestRenameOrCopyFileAcrossFilesystemsFailureDropsDst(t *testing.T) {
+	dir, shm := crossDeviceDirs(t)
+	src := filepath.Join(dir, "a.idx")
+	dst := filepath.Join(shm, "a.idx")
+	content := []byte("index-bytes")
+	require.NoError(t, os.WriteFile(src, content, 0o644))
+	require.NoError(t, os.WriteFile(dst, []byte("stale"), 0o644))
+	require.NoError(t, os.Mkdir(dst+".tmp", 0o755))
+
+	require.Error(t, RenameOrCopyFile(src, dst))
+
+	got, err := os.ReadFile(src)
+	require.NoError(t, err)
+	require.Equal(t, content, got, "source must survive a failed move")
+	_, err = os.Stat(dst)
+	require.True(t, os.IsNotExist(err), "stale dst survived a failed move")
+}
+
+// crossDeviceDirs returns a temp dir and a /dev/shm dir on another filesystem,
+// skipping the test when no such pair exists.
+func crossDeviceDirs(t *testing.T) (string, string) {
+	shm, err := os.MkdirTemp("/dev/shm", "rename-or-copy-")
+	if err != nil {
+		t.Skipf("no /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shm) })
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe")
+	require.NoError(t, os.WriteFile(probe, nil, 0o644))
+	if os.Rename(probe, filepath.Join(shm, "probe")) == nil {
+		t.Skip("/dev/shm and the temp dir share a filesystem")
+	}
+	return dir, shm
 }
 
 // newIdxSplitStore builds a single-disk store whose index directory differs
