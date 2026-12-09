@@ -443,3 +443,33 @@ func TestDeleteAMarkedTable(t *testing.T) {
 	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
 	assert.False(t, fs.LockHeld(lockName))
 }
+
+// A rename takes a name over from an orphan ingest attribute, or from an
+// abandoned create, as a create does: the table keeps its own attribute there.
+func TestRenameTakesOverAnOrphanIngestAttribute(t *testing.T) {
+	for name, left := range map[string]map[string][]byte{
+		"orphan":           {},
+		"abandoned create": {ExtendedKeyMetadata: []byte(`{}`), ExtendedKeyDeleting: []byte(createClaim)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			nsPath := GetNamespacePath(renameTestBucket, "ns")
+			orphan, err := newIngestState(nil).Encode()
+			require.NoError(t, err)
+			left[ExtendedKeyIngest] = orphan
+			fs.Put(nsPath, "left", left)
+			source, err := newIngestState(nil).Encode()
+			require.NoError(t, err)
+			extended := fs.Get(nsPath, "t").Extended
+			extended[ExtendedKeyIngest] = source
+			fs.Put(nsPath, "t", extended)
+
+			require.NoError(t, runRename(t, m, fs, &RenameTableRequest{
+				TableBucketARN:  mustBucketARN(t),
+				SourceNamespace: []string{"ns"}, SourceName: "t",
+				DestNamespace: []string{"ns"}, DestName: "left",
+			}))
+			assert.Equal(t, source, fs.Get(nsPath, "left").Extended[ExtendedKeyIngest])
+		})
+	}
+}
