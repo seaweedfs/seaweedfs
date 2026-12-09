@@ -498,3 +498,20 @@ func TestReadBatchChecksSchemaAndSpec(t *testing.T) {
 		})
 	}
 }
+
+// A reservation timeout whose deadline cannot be represented is refused at
+// enable, and the largest one allowed gives a deadline after now.
+func TestEnableBoundsReservationTimeout(t *testing.T) {
+	h := newBareHarness(t)
+	if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001", Limits: Limits{ReservationTimeout: 10_000_000_000}}); err == nil {
+		t.Fatal("enabled with a reservation timeout of 10^10 seconds")
+	}
+	h = newHarness(t, Limits{ReservationTimeout: MaxReservationTimeout})
+	res, _, err := h.in.reserve(context.Background(), h.table, 1, "b", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DeadlineNs <= h.now().UnixNano() {
+		t.Fatalf("deadline %d before now %d", res.DeadlineNs, h.now().UnixNano())
+	}
+}

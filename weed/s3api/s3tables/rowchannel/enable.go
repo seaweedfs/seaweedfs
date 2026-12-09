@@ -92,6 +92,9 @@ var (
 // run on another store, refuses the channel write, and the table stays
 // unmarked. Enabling an enabled table changes nothing.
 func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, opts EnableOptions) (Table, error) {
+	if opts.Limits.ReservationTimeout > MaxReservationTimeout {
+		return Table{}, fmt.Errorf("reservation timeout %ds is above %ds", opts.Limits.ReservationTimeout, MaxReservationTimeout)
+	}
 	tablePath = path.Clean(tablePath)
 	bucket, ok := tableBucket(tablePath)
 	if !ok {
