@@ -5,11 +5,15 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // volumeHarness admits through real volume uploads to an in-memory volume
@@ -81,5 +85,53 @@ func TestRefusedCreateDeletesItsChunks(t *testing.T) {
 	uploads := volume.Uploads()
 	if stored := storedChunks(t, h, volume); len(stored) != 1 || stored[0] != uploads[0].FileID {
 		t.Fatalf("chunks %v stored of uploads %v", stored, uploads)
+	}
+}
+
+// replayingFiler replays fn once after a transport error, as the gateway's
+// filer failover does.
+type replayingFiler struct{ testFiler }
+
+func (r replayingFiler) WithFilerClient(streaming bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	err := r.testFiler.WithFilerClient(streaming, fn)
+	if status.Code(err) == codes.Unavailable {
+		err = r.testFiler.WithFilerClient(streaming, fn)
+	}
+	return err
+}
+
+// A create whose first attempt was lost in transit and whose replay the
+// filer refused keeps its chunks: the first attempt may still link them.
+func TestReplayedCreateKeepsChunksOfUnknownAttempt(t *testing.T) {
+	h, volume := volumeHarness(t)
+	h.in.filer = replayingFiler{testFiler{h.fs.Client}}
+	h.in.blobs = volumeBlobs{filer: h.in.filer}
+	var mu sync.Mutex
+	var inFlight *filer_pb.CreateEntryRequest
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		if req.Directory != h.table.batchesDir() {
+			return nil, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if inFlight == nil {
+			inFlight = proto.Clone(req).(*filer_pb.CreateEntryRequest)
+			return nil, status.Error(codes.Unavailable, "connection reset")
+		}
+		return &filer_pb.CreateEntryResponse{Error: "read only", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+	})
+	if _, err := h.in.Admit(context.Background(), h.table, 1, h.batch(t, 1)); err == nil {
+		t.Fatal("admitted a batch the filer refused")
+	}
+	// the first attempt lands now
+	h.fs.OnCreate(nil)
+	if _, err := h.fs.Client.CreateEntry(context.Background(), inFlight); err != nil {
+		t.Fatal(err)
+	}
+	stored := storedChunks(t, h, volume)
+	for _, chunk := range inFlight.Entry.Chunks {
+		if !slices.Contains(stored, chunk.GetFileIdString()) {
+			t.Fatalf("chunk %s of the landed create deleted; stored %v", chunk.GetFileIdString(), stored)
+		}
 	}
 }
