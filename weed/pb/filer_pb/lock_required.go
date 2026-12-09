@@ -14,6 +14,11 @@ import (
 // name, as CreateEntryRequest.lock_name with a token that holds it.
 const ExtLockRequiredKey = "Seaweed-X-Lock-Required"
 
+// CapabilityLockRequiredMark is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it enforces the
+// lock-required mark and checks lock-named writes. An older filer omits it.
+const CapabilityLockRequiredMark = "lock-required-mark"
+
 // lockUnsettledReason marks a lock-named write a filer turned down without
 // applying it, because the lock had no settled primary.
 const lockUnsettledReason = "LOCK_UNSETTLED"

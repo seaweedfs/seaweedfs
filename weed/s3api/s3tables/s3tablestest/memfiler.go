@@ -448,7 +448,7 @@ func (f *MemFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeReq
 }
 
 func (f *MemFiler) GetFilerConfiguration(_ context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath, Capabilities: []string{filer_pb.CapabilityLockRequiredMark}}, nil
 }
 
 func (f *MemFiler) Ping(_ context.Context, _ *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {
