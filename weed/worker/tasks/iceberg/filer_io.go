@@ -497,9 +497,20 @@ const (
 	filerFileChunkSize = 8 * 1024 * 1024
 )
 
+// saveOptions say how saveFilerFile writes.
+type saveOptions struct {
+	// durable fsyncs the volume upload, whatever the path's storage rule
+	// says, and the filer entry before either replies.
+	durable bool
+}
+
 // saveFilerFile saves a file to the filer, inline when it is small and as
 // volume chunks when it is not.
 func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte) error {
+	return saveFilerFileWith(ctx, client, dir, fileName, content, saveOptions{})
+}
+
+func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte, opts saveOptions) error {
 	entry := &filer_pb.Entry{
 		Name: fileName,
 		Attributes: &filer_pb.FuseAttributes{
@@ -512,7 +523,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 	if len(content) <= inlineContentLimit {
 		entry.Content = content
 	} else {
-		chunks, err := uploadFilerChunks(ctx, client, path.Join(dir, fileName), content)
+		chunks, err := uploadFilerChunks(ctx, client, path.Join(dir, fileName), content, opts)
 		if err != nil {
 			return fmt.Errorf("upload %s/%s: %w", dir, fileName, err)
 		}
@@ -522,6 +533,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 	resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry:     entry,
+		Fsync:     opts.durable,
 	})
 	if err != nil {
 		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
@@ -534,7 +546,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 
 // uploadFilerChunks writes content to volume servers, assigning through the
 // filer so the entry's storage rules apply.
-func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, fullPath string, content []byte) ([]*filer_pb.FileChunk, error) {
+func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, fullPath string, content []byte, opts saveOptions) ([]*filer_pb.FileChunk, error) {
 	assignFn := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
 		resp, err := client.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{
 			Count:            int32(count),
@@ -556,7 +568,7 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			PublicUrl: resp.Location.PublicUrl,
 			Count:     uint64(count),
 			Auth:      security.EncodedJwt(resp.Auth),
-			Fsync:     resp.Fsync,
+			Fsync:     resp.Fsync || opts.durable,
 		}, nil
 	}
 

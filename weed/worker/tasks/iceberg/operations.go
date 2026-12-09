@@ -669,6 +669,18 @@ func (h *Handler) commitWithRetry(
 	config Config,
 	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
 ) error {
+	return h.commitWithSaveOptions(ctx, filerClient, bucketName, tablePath, currentMetadataFileName, config, saveOptions{}, mutate)
+}
+
+// commitWithSaveOptions is commitWithRetry writing the metadata file with save.
+func (h *Handler) commitWithSaveOptions(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, tablePath, currentMetadataFileName string,
+	config Config,
+	save saveOptions,
+	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
+) error {
 	maxRetries := config.MaxCommitRetries
 	if maxRetries <= 0 || maxRetries > 20 {
 		maxRetries = defaultMaxCommitRetries
@@ -734,7 +746,7 @@ func (h *Handler) commitWithRetry(
 
 		// Save new metadata file
 		metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
-		if err := saveFilerFile(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes); err != nil {
+		if err := saveFilerFileWith(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes, save); err != nil {
 			return fmt.Errorf("save metadata file (attempt %d): %w", attempt, err)
 		}
 

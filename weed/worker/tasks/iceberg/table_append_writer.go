@@ -39,6 +39,10 @@ type tableAppend struct {
 	properties map[string]string
 }
 
+// tableAppendSave writes every file an append commits durably, so a crash
+// after the commit cannot lose one the snapshot references.
+var tableAppendSave = saveOptions{durable: true}
+
 // tableAppendWriter writes a source's rows as data files of a table and
 // appends them to it in one snapshot.
 type tableAppendWriter struct {
@@ -69,7 +73,7 @@ func (w *tableAppendWriter) writeDataFile(ctx context.Context, group, dir, name 
 		return 0, err
 	}
 	filerDir := path.Join(s3tables.TablesPath, w.bucket, w.dataPath, dir)
-	if err := saveFilerFile(ctx, w.client, filerDir, name, data); err != nil {
+	if err := saveFilerFileWith(ctx, w.client, filerDir, name, data, tableAppendSave); err != nil {
 		return 0, err
 	}
 	w.files = append(w.files, tableAppendFile{group: group, dir: filerDir, name: name})
@@ -163,7 +167,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 	var committed bool
 	var kept, dropped []tableAppendFile
 	var attemptSnapshotID int64
-	err := w.h.commitWithRetry(ctx, w.client, w.bucket, tablePath, metadataFileName, Config{}, func(current table.Metadata, builder *table.MetadataBuilder) error {
+	err := w.h.commitWithSaveOptions(ctx, w.client, w.bucket, tablePath, metadataFileName, Config{}, tableAppendSave, func(current table.Metadata, builder *table.MetadataBuilder) error {
 		removeAttempt()
 		committed, kept, dropped, attemptSnapshotID = false, nil, nil, 0
 		if err := check(current); err != nil {
@@ -217,7 +221,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 			if err != nil {
 				return fmt.Errorf("write manifest: %w", err)
 			}
-			if err := saveFilerFile(ctx, w.client, metaDir, name, buf.Bytes()); err != nil {
+			if err := saveFilerFileWith(ctx, w.client, metaDir, name, buf.Bytes(), tableAppendSave); err != nil {
 				return err
 			}
 			attemptArtifacts = append(attemptArtifacts, name)
@@ -231,7 +235,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 			return fmt.Errorf("write manifest list: %w", err)
 		}
 		listName := fmt.Sprintf("snap-%d-%s.avro", snapshotID, suffix)
-		if err := saveFilerFile(ctx, w.client, metaDir, listName, buf.Bytes()); err != nil {
+		if err := saveFilerFileWith(ctx, w.client, metaDir, listName, buf.Bytes(), tableAppendSave); err != nil {
 			return err
 		}
 		attemptArtifacts = append(attemptArtifacts, listName)
