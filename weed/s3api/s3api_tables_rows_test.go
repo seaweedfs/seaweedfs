@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -513,6 +514,32 @@ func TestRowsCircuitBreaker(t *testing.T) {
 		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
 
 	load(true)
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, body)),
+		http.StatusTooManyRequests, s3tables.ErrCodeTooManyRequestsException, "")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "full", query)),
+		http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+}
+
+// A put waits for an upload slot, and is refused in the S3 Tables envelope
+// when none comes free, before its body is buffered for authentication.
+func TestRowsUploadLimit(t *testing.T) {
+	s3a, router := newRowsTestServer(t)
+	addRowsIdentity(s3a, "full", append(append([]Action{}, rowsTestPutActions...), s3_constants.S3TABLES_ACTION_GET_CHANNEL)...)
+	body := []byte("{\"id\":1}\n")
+	query := rowsQuery(rowsTestTableARN)
+
+	s3a.option.ConcurrentFileUploadLimit = 1
+	s3a.option.InflightUploadDataTimeout = 50 * time.Millisecond
+	s3a.inFlightDataLimitCond = sync.NewCond(new(sync.Mutex))
+	s3a.cb = &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64), s3a: s3a}
+
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, body)),
+		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+	if n, size := s3a.inFlightUploads.Load(), s3a.inFlightDataSize.Load(); n != 0 || size != 0 {
+		t.Fatalf("put left %d uploads, %d bytes in flight", n, size)
+	}
+
+	s3a.inFlightUploads.Store(1)
 	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, body)),
 		http.StatusTooManyRequests, s3tables.ErrCodeTooManyRequestsException, "")
 	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "full", query)),

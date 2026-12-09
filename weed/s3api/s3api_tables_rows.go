@@ -62,8 +62,8 @@ func parseRowsTarget(r *http.Request) (rowsTarget, error) {
 	return rowsTarget{tableARN: arns[0], bucket: bucket, channelID: channelID}, nil
 }
 
-// rowsRoute resolves the table bucket from tableArn and charges it to the
-// circuit breaker before authenticating, since authenticating an s3tables
+// rowsRoute resolves the table bucket from tableArn and charges it, and a put
+// to the upload limits, before authenticating, since authenticating an s3tables
 // request without x-amz-content-sha256 buffers its body, up to bodyLimit when
 // that is set.
 func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, handle func(http.ResponseWriter, *http.Request, rowsTarget)) http.HandlerFunc {
@@ -79,6 +79,20 @@ func (s3a *S3ApiServer) rowsRoute(operation, action string, bodyLimit int64, han
 				return
 			}
 			r = r.WithContext(s3_constants.SetRequestBodyLimitInContext(r.Context(), bodyLimit))
+		}
+		if action == s3_constants.ACTION_WRITE && s3a.cb.uploadLimited() {
+			charged := rowsRequestCharge(r)
+			if limit := s3a.option.ConcurrentUploadLimit; limit > 0 {
+				charged = min(charged, max(limit/2, 1))
+			}
+			if errCode := s3a.cb.acquireUploadSlot(r, charged); errCode != s3err.ErrNone {
+				if r.ProtoMajor == 1 {
+					w.Header().Set("Connection", "close")
+				}
+				writeRowsError(w, operation, rowsErrorFromS3(errCode))
+				return
+			}
+			defer s3a.cb.releaseUploadSlot(charged)
 		}
 		release, errCode := s3a.cb.limitBucket(target.bucket, action, rowsRequestCharge(r))
 		defer release()

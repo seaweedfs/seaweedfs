@@ -106,24 +106,12 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), action string) (http.HandlerFunc, Action) {
 	inner := func(w http.ResponseWriter, r *http.Request) {
 		// Apply upload limiting for write actions if configured
-		if cb.s3a != nil && (action == s3_constants.ACTION_WRITE) &&
-			(cb.s3a.option.ConcurrentUploadLimit != 0 || cb.s3a.option.ConcurrentFileUploadLimit != 0) {
-
+		if action == s3_constants.ACTION_WRITE && cb.uploadLimited() {
 			charged := cb.uploadCharge(r)
 			if !cb.waitForUploadSlot(w, r, charged) {
 				return
 			}
-			defer func() {
-				cb.s3a.inFlightDataLimitCond.L.Lock()
-				defer cb.s3a.inFlightDataLimitCond.L.Unlock()
-				// Decrement counters
-				newUploads := cb.s3a.inFlightUploads.Add(-1)
-				newSize := cb.s3a.inFlightDataSize.Add(-charged)
-				// Update metrics
-				stats.S3InFlightUploadCountGauge.Set(float64(newUploads))
-				stats.S3InFlightUploadBytesGauge.Set(float64(newSize))
-				cb.s3a.inFlightDataLimitCond.Broadcast()
-			}()
+			defer cb.releaseUploadSlot(charged)
 		}
 
 		// Apply circuit breaker logic
@@ -189,9 +177,35 @@ func (cb *CircuitBreaker) uploadCharge(r *http.Request) int64 {
 	return util.GatewayUploadCharge(declaredUploadSize(r), int64(cb.s3a.uploadChunkSize()), cb.s3a.option.ConcurrentUploadLimit)
 }
 
+// uploadLimited reports whether a write reserves an upload slot first.
+func (cb *CircuitBreaker) uploadLimited() bool {
+	return cb != nil && cb.s3a != nil &&
+		(cb.s3a.option.ConcurrentUploadLimit != 0 || cb.s3a.option.ConcurrentFileUploadLimit != 0)
+}
+
 // waitForUploadSlot reserves charged bytes and one upload slot, or writes the
 // rejection and returns false. The caller releases exactly charged.
 func (cb *CircuitBreaker) waitForUploadSlot(w http.ResponseWriter, r *http.Request, charged int64) bool {
+	errCode := cb.acquireUploadSlot(r, charged)
+	if errCode == s3err.ErrNone {
+		return true
+	}
+	// Reject without reading the body: draining it would send an
+	// Expect: 100-continue client the go-ahead, and closing an HTTP/1
+	// connection stops net/http from reading it before the reply.
+	if r.ProtoMajor == 1 {
+		w.Header().Set("Connection", "close")
+	}
+	rejected := r.WithContext(r.Context())
+	rejected.Body = http.NoBody
+	s3err.WriteErrorResponse(w, rejected, errCode)
+	return false
+}
+
+// acquireUploadSlot is waitForUploadSlot for a caller that answers the
+// refusal itself: ErrClientDisconnected when r ends first, ErrTooManyRequest
+// when no slot comes free in time.
+func (cb *CircuitBreaker) acquireUploadSlot(r *http.Request, charged int64) s3err.ErrorCode {
 	s3a := cb.s3a
 	s3a.inFlightDataLimitCond.L.Lock()
 	err := util.WaitUntil(r.Context(), s3a.inFlightDataLimitCond, s3a.option.InflightUploadDataTimeout, func() bool {
@@ -218,24 +232,26 @@ func (cb *CircuitBreaker) waitForUploadSlot(w http.ResponseWriter, r *http.Reque
 	s3a.inFlightDataLimitCond.L.Unlock()
 
 	if err == nil {
-		return true
+		return s3err.ErrNone
 	}
-	// Reject without reading the body: draining it would send an
-	// Expect: 100-continue client the go-ahead, and closing an HTTP/1
-	// connection stops net/http from reading it before the reply.
-	if r.ProtoMajor == 1 {
-		w.Header().Set("Connection", "close")
-	}
-	rejected := r.WithContext(r.Context())
-	rejected.Body = http.NoBody
 	if r.Context().Err() != nil {
 		glog.V(1).Infof("upload from %s cancelled while waiting for an upload slot: %v", r.RemoteAddr, err)
-		s3err.WriteErrorResponse(w, rejected, s3err.ErrClientDisconnected)
-		return false
+		return s3err.ErrClientDisconnected
 	}
 	glog.V(1).Infof("reject upload from %s: no upload slot within %v", r.RemoteAddr, s3a.option.InflightUploadDataTimeout)
-	s3err.WriteErrorResponse(w, rejected, s3err.ErrTooManyRequest)
-	return false
+	return s3err.ErrTooManyRequest
+}
+
+// releaseUploadSlot returns what acquireUploadSlot reserved.
+func (cb *CircuitBreaker) releaseUploadSlot(charged int64) {
+	s3a := cb.s3a
+	s3a.inFlightDataLimitCond.L.Lock()
+	defer s3a.inFlightDataLimitCond.L.Unlock()
+	newUploads := s3a.inFlightUploads.Add(-1)
+	newSize := s3a.inFlightDataSize.Add(-charged)
+	stats.S3InFlightUploadCountGauge.Set(float64(newUploads))
+	stats.S3InFlightUploadBytesGauge.Set(float64(newSize))
+	s3a.inFlightDataLimitCond.Broadcast()
 }
 
 func (cb *CircuitBreaker) limit(r *http.Request, bucket string, action string) (rollback []func(), errCode s3err.ErrorCode) {
