@@ -223,11 +223,25 @@ func rowsRequestCharge(r *http.Request) int64 {
 	return util.CountedUploadSize(rowsDeclaredSize(r), maxRowsPayloadBytes)
 }
 
-// readAtMost reads r to the end into a buffer first sized to hint, which never
-// grows past limit+1 bytes, and fails with errRowsPayloadTooLarge as soon as
-// r has more than limit.
+// rowsFirstBufferBytes caps the buffer a declared size gets before any of its
+// bytes arrive.
+const rowsFirstBufferBytes = 1 << 20
+
+// readAtMost reads r to the end into a buffer first sized to hint, at most
+// rowsFirstBufferBytes, which never grows past limit+1 bytes, and fails with
+// errRowsPayloadTooLarge as soon as r has more than limit.
 func readAtMost(r io.Reader, limit, hint int64) ([]byte, error) {
-	buf := make([]byte, 0, min(max(hint, 512), limit+1))
+	size := int64(512)
+	if hint > size {
+		size = hint
+	}
+	if size > rowsFirstBufferBytes {
+		size = rowsFirstBufferBytes
+	}
+	if size > limit+1 {
+		size = limit + 1
+	}
+	buf := make([]byte, 0, size)
 	for {
 		if int64(len(buf)) > limit {
 			return nil, errRowsPayloadTooLarge

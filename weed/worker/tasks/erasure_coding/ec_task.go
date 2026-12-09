@@ -68,6 +68,11 @@ type ErasureCodingTask struct {
 	// same one before the source volume may be deleted.
 	encodedBlockSize int64
 
+	// encodedDataShards/encodedParityShards are the ratio WriteEcFiles actually
+	// encoded with, read back off the EC context. 0 until shards are generated.
+	encodedDataShards   int
+	encodedParityShards int
+
 	// shardGenTsNs is the generation this attempt stamped into the .vif of the
 	// shards it encoded (encodeTsNs, or the local fallback timestamp on the
 	// legacy path). rollbackDistribute fences its teardown on it so a stale
@@ -680,9 +685,10 @@ func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate EC shard files: %w", err)
 	}
-	// The layout the shards were actually written in, for the holder agreement
-	// check before the source is deleted.
+	// The layout the shards were actually written in, for the checks that gate
+	// deleting the source: holder agreement and recoverability.
 	t.encodedBlockSize = ecCtx.BlockSize
+	t.encodedDataShards, t.encodedParityShards = ecCtx.DataShards, ecCtx.ParityShards
 	// Persist the bitrot checksum sidecar (generation 0) alongside the shards so
 	// it travels with them during distribution. Protection was asked for, and
 	// this write is orders of magnitude smaller than the shards that just
@@ -856,7 +862,10 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 		return fmt.Errorf("no destinations to verify; shardAssignment is empty")
 	}
 
-	totalShards := int(t.dataShards + t.parityShards)
+	// Recoverability is a property of the encode, not of the request: this path
+	// encodes with the EC context's ratio even when the job asked for another,
+	// and a rebuild needs that many distinct shards of that layout.
+	totalShards := t.encodedDataShards + t.encodedParityShards
 	union, perServer := erasure_coding.VerifyShardsAcrossServers(ctx, t.volumeID, servers, t.grpcDialOption)
 
 	summary := erasure_coding.SummarizeShardInventory(perServer)
@@ -867,7 +876,7 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 		"per_server":    summary,
 	}).Info("EC shard inventory before source deletion")
 
-	degraded, err := erasure_coding.RequireRecoverableShardSet(t.volumeID, union, int(t.dataShards), totalShards)
+	degraded, err := erasure_coding.RequireRecoverableShardSet(t.volumeID, union, t.encodedDataShards, totalShards)
 	if err != nil {
 		t.GetLogger().WithFields(map[string]interface{}{
 			"volume_id":  t.volumeID,

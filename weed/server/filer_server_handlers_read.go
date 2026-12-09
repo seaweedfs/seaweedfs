@@ -220,9 +220,9 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 	statOrigin := statOriginAt(fs.filer.RemoteReadPath(entry, entryDir, entryName))
 
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
-		if offset+size <= int64(len(entry.Content)) {
+		if offset+size <= int64(len(entry.Content)) || entry.IsInlineFile() {
 			return func(writer io.Writer) error {
-				_, err := writer.Write(entry.Content[offset : offset+size])
+				err := filer.WriteInlineContent(writer, entry.Content, offset, size)
 				if err != nil {
 					stats.FilerHandlerCounter.WithLabelValues(stats.ErrorWriteEntry).Inc()
 					glog.ErrorfCtx(ctx, "failed to write entry content: %v", err)
