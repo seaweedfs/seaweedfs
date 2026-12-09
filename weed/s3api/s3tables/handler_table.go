@@ -63,6 +63,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 
 	// Check if a table or view already exists at this name. Names are unique
 	// across tables and views in a namespace.
+	var existing *filer_pb.Entry
 	var existingMetadata tableMetadataInternal
 	var existingIsView bool
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -70,6 +71,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		if err != nil {
 			return err
 		}
+		existing = entry
 		if isUnfinishedCreate(entry.Extended) {
 			// Another create wrote this record and may still back it out, so
 			// it is not an existing table; the claim below refuses the name.
@@ -95,7 +97,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 			return fmt.Errorf("view name conflict: %s", tableName)
 		}
 		// only a caller who may read the existing table gets it back
-		readable, readErr := h.mayReadTable(r, filerClient, bucketName, namespaceName, tableName, tablePath, existingMetadata.OwnerAccountID)
+		readable, readErr := h.mayReadTable(r, filerClient, existing, bucketName, namespaceName, tableName, existingMetadata.OwnerAccountID)
 		if readErr != nil {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to check table")
 			return readErr
@@ -2504,23 +2506,18 @@ func (h *S3TablesHandler) refuseClaimedNamespace(w http.ResponseWriter, r *http.
 }
 
 // mayReadTable reports whether the caller may read (GetTable) the existing
-// table at tablePath, under its own and its bucket's policies and tags.
-func (h *S3TablesHandler) mayReadTable(r *http.Request, filerClient FilerClient, bucketName, namespaceName, tableName, tablePath, ownerAccountID string) (bool, error) {
-	tablePolicy, bucketPolicy, bucketTags, bucketMetadata, err := h.loadAuthContext(r, filerClient, tablePath, GetTableBucketPath(bucketName))
+// table entry, under its own and its bucket's policies and tags.
+func (h *S3TablesHandler) mayReadTable(r *http.Request, filerClient FilerClient, table *filer_pb.Entry, bucketName, namespaceName, tableName, ownerAccountID string) (bool, error) {
+	auth, err := h.loadAuthContext(r, filerClient, table, GetTableBucketPath(bucketName))
 	if err != nil {
 		return false, err
 	}
-	var tableTags map[string]string
-	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		var err error
-		tableTags, err = h.readTags(r.Context(), client, tablePath)
-		return err
-	})
+	tableTags, err := tagsFromEntry(table)
 	if err != nil {
 		return false, err
 	}
 	tableARN := h.generateTableARN(ownerAccountID, bucketName, namespaceName+"/"+tableName)
-	bucketARN := h.generateTableBucketARN(bucketMetadata.OwnerAccountID, bucketName)
-	return h.canReadEntry("GetTable", h.getAccountID(r), ownerAccountID, bucketMetadata.OwnerAccountID, tablePolicy, bucketPolicy,
-		tableARN, bucketARN, bucketName, namespaceName, tableName, bucketTags, tableTags, getIdentityActions(r), r), nil
+	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
+	return h.canReadEntry("GetTable", h.getAccountID(r), ownerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy,
+		tableARN, bucketARN, bucketName, namespaceName, tableName, auth.bucketTags, tableTags, getIdentityActions(r), r), nil
 }

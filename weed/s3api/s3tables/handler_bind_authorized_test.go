@@ -494,10 +494,14 @@ func TestCreateRefusedBeforeWritingIntoAReplacedNamespace(t *testing.T) {
 			requireOK(t, m, fs, "CreateNamespace", createNamespaceNsRequest(t))
 			bucketPath := GetTableBucketPath(renameTestBucket)
 			recreated := recreatedNamespace(t, "ns")
-			// The create reads the namespace record three times before it writes: for
-			// its metadata, for its policy, and for the early check. The namespace is
-			// replaced as the third read starts.
-			const earlyCheck = 3
+			// The create reads the namespace record for its metadata and policy, and
+			// once more for the early check, before it writes. A table create reads
+			// the metadata and the policy with a lookup each; a view create reads
+			// both from one. The namespace is replaced as the early check starts.
+			earlyCheck := 3
+			if op.operation == "CreateView" {
+				earlyCheck = 2
+			}
 			reads := 0
 			fs.OnLookup = func(dir, name string) {
 				if dir != bucketPath || name != "ns" {
