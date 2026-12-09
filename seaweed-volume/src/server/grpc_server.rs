@@ -5102,9 +5102,17 @@ impl VolumeServer for VolumeGrpcService {
                             )));
                         }
 
+                        // The .vif rename must be durable before the local .dat goes.
+                        let dat = vol.dat_path();
+                        if let Err(e) = crate::storage::volume::fsync_dir(&dat) {
+                            return Err(Status::internal(format!(
+                                "volume {} fsync dir for {} after saving remote file info: {}",
+                                vid, dat, e
+                            )));
+                        }
+
                         // Optionally remove local .dat file from disk
                         if !keep_local {
-                            let dat = vol.dat_path();
                             let _ = std::fs::remove_file(&dat);
                         }
                     }
