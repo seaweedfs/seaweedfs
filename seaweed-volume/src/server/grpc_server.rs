@@ -7395,11 +7395,12 @@ async fn ping_filer_target(
 // call site.
 use super::grpc_client::parse_grpc_address;
 
-/// Records a file volume_ec_shards_copy is about to add, so a failed copy
-/// removes it; a file already on the disk is left out.
 /// Staging copies of EC files that receive_file is writing.
 static RECEIVING_EC_FILES: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Numbers each received EC file's staging copy.
+static RECEIVE_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A staging path for a received EC file that no other writer shares. Unless
 /// it was renamed into place, dropping it removes the copy, also when the RPC
@@ -7413,8 +7414,6 @@ impl ReceivingEcFile {
     /// Copies of `final_path` that interrupted receives left behind are
     /// removed, as Go's stageReceivedEcFile does.
     fn begin(final_path: &str) -> Self {
-        static RECEIVE_FILE_SEQ: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
         let seq = RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let staged = format!("{}.{}.copying", final_path, seq);
         receiving_ec_files().insert(staged.clone());
@@ -7465,6 +7464,8 @@ fn receiving_ec_files() -> std::sync::MutexGuard<'static, std::collections::BTre
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Records a file volume_ec_shards_copy is about to add, so a failed copy
+/// removes it; a file already on the disk is left out.
 fn track_ec_copy_created(created: &mut Vec<crate::server::store_ec::RemoveIncomplete>, path: &str) {
     if matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         created.push(crate::server::store_ec::RemoveIncomplete::new(path));
@@ -12246,7 +12247,11 @@ mod tests {
         let dir = tmp.path().to_str().unwrap().to_string();
         let (port, _shutdown) = serve_source(service).await;
         let final_path = format!("{}/6.ec03", dir);
-        let abandoned = format!("{}.99.copying", final_path);
+        let abandoned = format!(
+            "{}.{}.copying",
+            final_path,
+            RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+        );
         std::fs::write(&abandoned, b"interrupted receive").unwrap();
         let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
             format!("http://127.0.0.1:{}", port),
