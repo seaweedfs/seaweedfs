@@ -196,7 +196,7 @@ func TestRowIngestionPermissions(t *testing.T) {
 }
 
 // An identity granted the row actions only by attached IAM policies is
-// authorized by them, and a table policy Deny still refuses it.
+// authorized by them, and a table or bucket policy Deny still refuses it.
 func TestRowIngestionAttachedPolicies(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
@@ -247,4 +247,13 @@ func TestRowIngestionAttachedPolicies(t *testing.T) {
 		`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:PutTableData","Resource":"*"}]}`))
 	result, err = attached.PutRows(tableARN, "", "JSON", payload)
 	requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+
+	result, err = attached.GetChannel(tableARN, "")
+	requireRowsError(t, result, err, http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+	require.NoError(t, admin.PutTableBucketPolicy(bucketARN, fmt.Sprintf(
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:GetChannel","Resource":"%s/table/*"}]}`, bucketARN)))
+	for _, arn := range []string{tableARN, missingARN} {
+		result, err = attached.GetChannel(arn, "")
+		requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
+	}
 }
