@@ -142,6 +142,10 @@ func (erb *ecRebuilder) selectAndReserveRebuilder(collection string, volumeId ne
 			minSlotsNeeded = slotsNeeded
 		}
 
+		if erb.holdsEcIndexStub(node, volumeId) {
+			continue
+		}
+
 		if node.FreeEcSlot >= slotsNeeded {
 			if bestNode == nil || node.FreeEcSlot > bestNode.FreeEcSlot {
 				bestNode = node
