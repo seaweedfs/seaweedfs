@@ -67,7 +67,7 @@ func init() {
 	filerBackupOptions.retentionDays = cmdFilerBackup.Flag.Int("retentionDays", 0, "incremental backup retention days")
 	filerBackupOptions.disableErrorRetry = cmdFilerBackup.Flag.Bool("disableErrorRetry", false, "disables errors retry, only logs will print")
 	filerBackupOptions.ignore404Error = cmdFilerBackup.Flag.Bool("ignore404Error", true, "ignore 404 errors from filer")
-	filerBackupOptions.initialSnapshot = cmdFilerBackup.Flag.Bool("initialSnapshot", false, "before subscribing to metadata updates, walk the live filer tree under -filerPath and seed the destination, then subscribe from the walk-start timestamp so concurrent changes are still captured. Runs on every start when -timeAgo is 0 and overwrites the saved checkpoint, so it also re-seeds a reinitialized destination. Remove it once the backup is caught up, otherwise it re-walks the whole tree on each restart.")
+	filerBackupOptions.initialSnapshot = cmdFilerBackup.Flag.Bool("initialSnapshot", false, "before subscribing to metadata updates, walk the live filer tree under -filerPath and seed the destination, then subscribe from the walk-start timestamp so concurrent changes are still captured. Runs on every start when -timeAgo is 0 and overwrites the saved checkpoint, so it also re-seeds a reinitialized destination. Remove it once the backup is caught up, otherwise it re-walks the whole tree on each restart. A fresh sync with no checkpoint walks the tree without this flag.")
 	filerBackupOptions.concurrency = cmdFilerBackup.Flag.Int("concurrency", DefaultConcurrencyLimit, "the maximum number of files that will be backed up concurrently.")
 	filerBackupOptions.s3FlattenVersions = cmdFilerBackup.Flag.Bool("s3.flattenVersions", false, "mirror the current S3 view of versioned buckets: under each <key>.versions directory only the latest version is written to <key>, a latest delete marker or the removal of the last version deletes <key> when -doDeleteFiles is set, and version files are not mirrored individually")
 }
@@ -81,13 +81,12 @@ var cmdFilerBackup = &Command{
 	and write to the destination. This is to replace filer.replicate command since additional message queue is not needed.
 
 	If restarted and "-timeAgo" is not set, the synchronization will resume from the previous checkpoints, persisted every minute.
-	A fresh sync will start from the earliest metadata logs.
+	A fresh sync, with no checkpoint and no "-timeAgo", walks the live filer tree first and seeds the destination with
+	the current tree, then subscribes from the walk-start timestamp. Entries deleted before the backup started are
+	therefore not recreated, even though deletes are skipped unless "-doDeleteFiles" is set.
 
-	On a fresh sync the metadata event log only re-materializes files that still exist on the source; entries that were
-	created and later deleted are replayed as a create-then-delete pair and therefore never appear on the destination.
-	Pass "-initialSnapshot" to walk the live filer tree first and seed the destination with the current tree, then
-	subscribe from the walk-start timestamp. This also re-seeds a reinitialized destination: it overwrites the saved
-	checkpoint and re-walks on every start, so remove it once the backup is caught up.
+	Pass "-initialSnapshot" to re-seed a reinitialized destination: it overwrites the saved checkpoint and re-walks on
+	every start, so remove it once the backup is caught up.
 
 `,
 }
@@ -164,7 +163,10 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 				startFrom = time.Unix(0, lastOffsetTsNs)
 				glog.V(0).Infof("resuming from %v", startFrom)
 			} else {
-				glog.V(0).Infof("starting from %v (no prior checkpoint)", startFrom)
+				// Replaying the log from the epoch skips deletes unless
+				// -doDeleteFiles is set, bringing back removed entries.
+				runSnapshot = true
+				glog.V(0).Infof("no prior checkpoint — walking live tree before subscribing")
 			}
 		}
 	} else {
