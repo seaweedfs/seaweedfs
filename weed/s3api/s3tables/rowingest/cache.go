@@ -1,12 +1,20 @@
 package rowingest
 
 import (
+	"crypto/sha256"
+
 	"github.com/apache/iceberg-go"
 	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // DefaultCacheSize bounds each of a Cache's LRUs.
 const DefaultCacheSize = 1024
+
+// maxCachedSymbolBytes is the most enum symbol text a cached writer schema
+// may keep, so the writer schema LRU holds at most its size times this
+// (64 MiB at DefaultCacheSize) beyond plans sized by the table. A larger
+// schema is compiled for its request only.
+const maxCachedSymbolBytes = 64 << 10
 
 // Table is the table a payload is validated against: its current schema and
 // default partition spec. Schema and spec IDs are only unique within one
@@ -29,14 +37,23 @@ type specKey struct {
 	specID int
 }
 
+// writerKey is an Avro writer schema, by the SHA-256 of its header text,
+// compiled against one table schema.
+type writerKey struct {
+	schemaKey
+	fingerprint [sha256.Size]byte
+}
+
 func (t Table) schemaKey() schemaKey {
 	return schemaKey{tenant: t.Tenant, table: t.UUID, schemaID: t.Schema.ID}
 }
 
-// Cache shares compiled validators and partitioners between requests.
+// Cache shares compiled validators, partitioners and Avro writer schemas
+// between requests.
 type Cache struct {
-	validators   *lru.Cache[schemaKey, *Validator]
-	partitioners *lru.Cache[specKey, *Partitioner]
+	validators    *lru.Cache[schemaKey, *Validator]
+	partitioners  *lru.Cache[specKey, *Partitioner]
+	writerSchemas *lru.Cache[writerKey, *avroPlan]
 }
 
 // NewCache returns a cache holding up to size entries of each kind, or
@@ -47,7 +64,8 @@ func NewCache(size int) *Cache {
 	}
 	validators, _ := lru.New[schemaKey, *Validator](size)
 	partitioners, _ := lru.New[specKey, *Partitioner](size)
-	return &Cache{validators: validators, partitioners: partitioners}
+	writerSchemas, _ := lru.New[writerKey, *avroPlan](size)
+	return &Cache{validators: validators, partitioners: partitioners, writerSchemas: writerSchemas}
 }
 
 // Validator returns the table's validator for its schema.
@@ -88,7 +106,20 @@ func (c *Cache) Decode(t Table, format Format, payload []byte) (*Batch, error) {
 	if err != nil {
 		return nil, err
 	}
-	batch, err := v.Decode(format, payload)
+	batch, err := v.decode(format, payload, func(text []byte) (*avroPlan, error) {
+		key := writerKey{schemaKey: t.schemaKey(), fingerprint: sha256.Sum256(text)}
+		if plan, ok := c.writerSchemas.Get(key); ok {
+			return plan, nil
+		}
+		plan, err := v.compileAvroPlan(text)
+		if err != nil {
+			return nil, err
+		}
+		if plan.symbolBytes <= maxCachedSymbolBytes {
+			c.writerSchemas.Add(key, plan)
+		}
+		return plan, nil
+	})
 	if err != nil {
 		return nil, err
 	}
