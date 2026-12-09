@@ -638,6 +638,44 @@ func TestTopicTakeBackThatLeavesItsMarkFailsAndIsRetried(t *testing.T) {
 	}
 }
 
+// Naming the table again with another change, here retention, also takes off
+// the mark a failed take-back left.
+func TestTopicTakeBackRetriedWithAnotherChangeTakesItsMark(t *testing.T) {
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	bumps := 0
+	tables.filer.OnUpdate = func(updateDir, name string) {
+		if updateDir != dir || name != "events" {
+			return
+		}
+		bumps++
+		extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+		extended[s3tables.ExtendedKeyMaintenanceStatus] = []byte(strconv.Itoa(bumps))
+		tables.filer.Put(dir, "events", extended)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("take-back that left the table marked: %v, want Unavailable", err)
+	}
+
+	tables.filer.OnUpdate = nil
+	retention := &mq_pb.TopicRetention{RetentionSeconds: 60, Enabled: true}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events, Retention: retention}); err != nil {
+		t.Fatal(err)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("a configure naming the table with a retention change left it marked %q", mark)
+	}
+}
+
 // A copier whose lease lapsed can publish after the broker's snapshot check;
 // the broker marks the table in a write conditioned on what that check read,
 // so the publish fails the mark and the topic stays on its table.

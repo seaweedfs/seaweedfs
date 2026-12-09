@@ -125,17 +125,17 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		table := requestedTopicTable(request.Table, resp.Table)
 		tableChanged := !topictable.SameTable(table, resp.Table)
 
+		// naming its table again takes off a mark left on it, whatever else changes; ensureTopicTable reads it on a schema change
+		var takenMark string
+		if tableHeld != nil && request.Table != nil && table != nil && !tableChanged && !schemaChanged {
+			var markErr error
+			if takenMark, markErr = b.topicTableMark(ctx, table); markErr != nil {
+				glog.Warningf("topic %s: read table %s.%s's mark: %v", t, table.Namespace, table.Name, markErr)
+			}
+		}
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
-			if tableHeld != nil && request.Table != nil && table != nil {
-				mark, markErr := b.topicTableMark(ctx, table)
-				if markErr != nil {
-					glog.Warningf("topic %s: read table %s.%s's mark: %v", t, table.Namespace, table.Name, markErr)
-				} else if err := b.takeTopicTableMark(ctx, t, table, mark); err != nil {
-					return nil, nil, err
-				}
-			}
-			return resp, replaced, nil
+			return resp, replaced, b.takeTopicTableMark(ctx, t, table, takenMark)
 		}
 		if tableChanged && resp.Table != nil {
 			if tableHeld == nil {
@@ -154,7 +154,6 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 				return nil, nil, err
 			}
 		}
-		var takenMark string
 		if table != nil && (tableChanged || schemaChanged) {
 			recordType := resp.MessageRecordType
 			if schemaChanged {
