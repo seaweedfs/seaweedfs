@@ -160,7 +160,7 @@ var createHandleVisible = func(fh *FileHandle) {}
 
 // openExistingForCreate answers a create whose name already exists: an
 // exclusive create fails, any other opens the entry, truncating it if asked.
-func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, entryFullPath util.FullPath, entry *filer_pb.Entry, out *fuse.CreateOut) fuse.Status {
+func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, entryFullPath util.FullPath, entry *filer_pb.Entry, out *fuse.CreateOut) (code fuse.Status) {
 	if entry == nil || entry.Attributes == nil {
 		return fuse.EIO
 	}
@@ -170,6 +170,12 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return fuse.Status(syscall.EEXIST)
 	}
 	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
+	defer func() {
+		// The kernel gets no entry with an error, so it never forgets this lookup.
+		if code != fuse.OK {
+			wfs.Forget(inode, 1)
+		}
+	}()
 	fileHandle, openFh, status := wfs.AcquireHandle(ctx, inode, in.Flags, in.Uid, in.Gid)
 	if status != fuse.OK {
 		return status
@@ -181,9 +187,15 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		}
 		entry = fileHandle.GetEntry().GetEntry()
 	}
+	// As Open, after the truncate, which drops an encryption with the content.
+	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
+	if sseStatus != fuse.OK {
+		wfs.ReleaseHandle(openFh)
+		return sseStatus
+	}
 	wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	out.Fh = uint64(openFh)
-	out.OpenFlags = 0
+	out.OpenFlags = openFlags
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
 	return fuse.OK
 }
@@ -665,7 +677,7 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		next.Content = nil
 		next.Chunks = nil
 		next.Attributes.FileSize = 0
-		next.Attributes.Md5 = nil
+		next.ClearContentDigest()
 		next.MarkRemoteCut()
 		next.ClearSSE()
 		truncNow := time.Now()

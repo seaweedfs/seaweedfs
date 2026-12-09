@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -70,6 +71,12 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	if entry == nil {
 		return 0, fuse.OK
 	}
+	// Plain bytes among an S3 object's ciphertext corrupt it, and the
+	// object keeps its key metadata, so S3 would decrypt them into garbage.
+	// A truncate to zero first clears the encryption and lets writes in.
+	if entry.sseType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
+	}
 
 	// The bytes the filer kept inside the entry, as a write before this one.
 	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {
@@ -102,7 +109,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	oldFileSize := int64(entry.Attributes.FileSize)
 	newFileSize := max(offset+int64(len(data)), oldFileSize)
 	entry.Attributes.FileSize = uint64(newFileSize)
-	entry.Attributes.Md5 = nil
+	entry.ClearContentDigest()
 
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any

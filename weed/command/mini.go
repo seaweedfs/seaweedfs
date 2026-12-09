@@ -458,7 +458,7 @@ func initMiniMasterFlags() {
 	miniMasterOptions.portGrpc = cmdMini.Flag.Int("master.port.grpc", 0, "master server grpc listen port")
 	miniMasterOptions.metaFolder = cmdMini.Flag.String("master.dir", "", "data directory to store meta data, default to same as -dir specified")
 	miniMasterOptions.peers = cmdMini.Flag.String("master.peers", "", "all master nodes in comma separated ip:masterPort list (default: none for single master)")
-	miniMasterOptions.volumeSizeLimitMB = cmdMini.Flag.Uint("master.volumeSizeLimitMB", defaultMiniVolumeSizeMB, "Master stops directing writes to oversized volumes (default: 128MB for mini)")
+	miniMasterOptions.volumeSizeLimitMB = cmdMini.Flag.Uint("master.volumeSizeLimitMB", defaultMiniVolumeSizeMB, "Master stops directing writes to oversized volumes (mini picks about 1% of the -dir disk capacity, rounded up to a power of 2 within 64MB-1024MB; the listed default applies only when the disk size is unknown)")
 	miniMasterOptions.volumePreallocate = cmdMini.Flag.Bool("master.volumePreallocate", false, "Preallocate disk space for volumes.")
 	miniMasterOptions.maxParallelVacuumPerServer = cmdMini.Flag.Int("master.maxParallelVacuumPerServer", 1, "maximum number of volumes to vacuum in parallel on one volume server; 0 for no limit (deprecated, use master.vacuum.max_parallel_per_server in master.toml)")
 	miniMasterOptions.vacuumIntervalSeconds = cmdMini.Flag.Int("master.vacuumIntervalSeconds", 840, "seconds between automatic vacuum sweeps")
@@ -2450,12 +2450,16 @@ func printWelcomeMessage() {
 		fmt.Fprintf(&sb, "    WebDAV:          http://%s:%d\n", webDavIP, *miniWebDavOptions.port)
 	}
 	if *miniEnableS3 {
-		fmt.Fprintf(&sb, "    S3 Endpoint:     http://%s:%d\n", *miniIp, *miniS3Options.port)
+		scheme := "http"
+		if miniS3Options.catalogTLS() {
+			scheme = "https"
+		}
+		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s:%d\n", scheme, *miniIp, *miniS3Options.port)
 		if miniS3Options.portIceberg != nil && *miniS3Options.portIceberg > 0 {
-			fmt.Fprintf(&sb, "    Iceberg Catalog: http://%s:%d\n", *miniIp, *miniS3Options.portIceberg)
+			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portIceberg)
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
-			fmt.Fprintf(&sb, "    Lance Namespace: http://%s:%d\n", *miniIp, *miniS3Options.portLance)
+			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portLance)
 		}
 		if addr := miniMqBrokerAddress(); addr != "" {
 			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)

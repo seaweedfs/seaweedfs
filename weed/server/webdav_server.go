@@ -206,7 +206,9 @@ func (w *putOutcomeWriter) Write(b []byte) (int, error) {
 
 // an overwriting MOVE or COPY removes the destination before reading the
 // source, so a destination that contains the source removes it too; a
-// destination under the source copies itself unless the copy is shallow
+// destination under the source copies itself unless the copy is shallow.
+// It also refuses PROPFIND Depth infinity on a collection, reads a missing
+// PROPFIND Depth as 1, and fixes up PUT and MOVE defaults.
 type copyMoveGuardHandler struct {
 	fs   webdav.FileSystem
 	next http.Handler
@@ -348,6 +350,38 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	if r.Method == "MOVE" && len(r.Header.Values("Overwrite")) == 0 {
 		r.Header.Set("Overwrite", "T")
 	}
+	// webdav.Handler answers Depth infinity, and a PROPFIND without Depth,
+	// with the whole subtree in one response. Refuse infinity on a
+	// collection as RFC 4918 9.1 allows; a missing Depth, infinity in the
+	// RFC, lists one level instead so clients that leave it out keep working
+	if r.Method == "PROPFIND" {
+		switch r.Header.Get("Depth") {
+		case "infinity":
+			fi, err := h.fs.Stat(r.Context(), r.URL.Path)
+			if err == nil && fi.IsDir() {
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>`+"\n"+`<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
+				return
+			}
+			if err != nil && !os.IsNotExist(err) {
+				glog.V(1).Infof("webdav PROPFIND %s: %v", r.URL.Path, err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			// infinity on a file is Depth 0; never pass infinity on, in case
+			// the path has become a collection since the Stat above
+			r.Header.Set("Depth", "0")
+		case "":
+			r.Header.Set("Depth", "1")
+		}
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost:
+		if h.refuseEncryptedRead(w, r) {
+			return
+		}
+	}
 	next := h.next
 	if r.Method == "MOVE" {
 		next = h.moveHandler(r)
@@ -378,6 +412,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			} else {
 				w.WriteHeader(http.StatusInternalServerError)
 			}
+			return
+		}
+		if r.Method == "COPY" && h.refuseEncryptedCopy(w, r, fi) {
 			return
 		}
 		// a file copied onto a collection URL ("dir/") is created without the
@@ -431,6 +468,7 @@ type FileInfo struct {
 	etag         string
 	md5          []byte // content MD5 when the filer has it
 	isDirectory  bool
+	encrypted    bool // an S3 server-side encrypted file: the stored bytes are ciphertext
 }
 
 func (fi *FileInfo) Name() string       { return fi.name }
@@ -845,8 +883,17 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 // contentETag is the filer ETag when it tells contents apart: one built from
 // chunks stored without a digest is shared by every file with as many chunks,
 // and one for inline content by every inline file, so those are tagged by the
-// inline bytes or by where the chunks are stored.
+// inline bytes or by where the chunks are stored. Inline content of another
+// size than the file (an SFTP setstat changes only the size) is tagged with
+// the size as well, which changes what is read; an MD5 stored with it may be
+// of the content alone.
 func contentETag(entry *filer_pb.Entry) string {
+	if inlineContentResized(entry) {
+		h := util.NewMd5()
+		fmt.Fprintf(h, "%d;", filer.FileSize(entry))
+		h.Write(entry.Content)
+		return fmt.Sprintf("resized-%x", h.Sum(nil))
+	}
 	if entry.Attributes == nil || entry.Attributes.Md5 == nil {
 		if len(entry.Content) > 0 {
 			return util.Md5String(entry.Content)
@@ -858,6 +905,12 @@ func contentETag(entry *filer_pb.Entry) string {
 		}
 	}
 	return filer.ETag(entry)
+}
+
+// inlineContentResized reports whether entry is a file stored inline whose
+// size is not its content's: it reads cut, or followed by zeros.
+func inlineContentResized(entry *filer_pb.Entry) bool {
+	return len(entry.Content) > 0 && len(entry.GetChunks()) == 0 && filer.FileSize(entry) != uint64(len(entry.Content))
 }
 
 // chunkLayoutETag tags chunks by their file ids and placement: rewritten
@@ -882,6 +935,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		etag:         contentETag(entry),
 		md5:          contentMd5(entry),
 		isDirectory:  entry.IsDirectory,
+		encrypted:    !entry.IsDirectory && entry.SSEType() != filer_pb.SSEType_NONE,
 	}
 
 	if fp == "/" {
@@ -1166,17 +1220,26 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 	if err != nil {
 		return 0, err
 	}
+	if f.entry.SSEType() != filer_pb.SSEType_NONE {
+		return 0, errEncryptedContent
+	}
 	fileSize := int64(filer.FileSize(f.entry))
-	if fileSize == 0 {
+	if f.off >= fileSize {
 		return 0, io.EOF
 	}
-	if len(f.entry.Content) > 0 {
-		if f.off >= int64(len(f.entry.Content)) {
-			return 0, io.EOF
-		}
-		readSize = copy(p, f.entry.Content[f.off:])
+	// Inline content is the file's first bytes, up to its size (a size-only
+	// shrink leaves the content); a larger size reads as zeros after it, from
+	// the chunk reader below.
+	if content := f.entry.Content; f.off < int64(len(content)) {
+		readSize = copy(p, content[f.off:min(int64(len(content)), fileSize)])
 		f.off += int64(readSize)
 		return readSize, nil
+	} else if len(content) > 0 && len(f.entry.GetChunks()) > 0 {
+		// Content next to chunks means different things to different
+		// writers: the chunks after it (a mount), or stale chunks a rewrite
+		// of the content left behind (filer.SaveInsideFiler). Serve the
+		// content alone, as before.
+		return 0, io.EOF
 	}
 	if f.visibleIntervals == nil {
 		f.visibleIntervals, err = filer.NonOverlappingVisibleIntervals(f.ctx, f.fs.filerClient.GetLookupFileIdFunction(), f.entry.GetChunks(), 0, fileSize)
@@ -1253,19 +1316,25 @@ func (f *WebDavFile) Seek(offset int64, whence int) (int64, error) {
 
 	ctx := f.requestContext()
 
-	var err error
+	base := f.off
 	switch whence {
 	case io.SeekStart:
-		f.off = 0
+		base = 0
+	case io.SeekCurrent:
 	case io.SeekEnd:
-		if fi, err := f.fs.stat(ctx, f.name); err != nil {
-			return 0, err
-		} else {
-			f.off = fi.Size()
+		fi, err := f.fs.stat(ctx, f.name)
+		if err != nil {
+			return f.off, err
 		}
+		base = fi.Size()
+	default:
+		return f.off, fmt.Errorf("seek %s: invalid whence %d", f.name, whence)
 	}
-	f.off += offset
-	return f.off, err
+	if base < 0 || offset < -base || offset > math.MaxInt64-base {
+		return f.off, fmt.Errorf("seek %s: position %d%+d is out of range", f.name, base, offset)
+	}
+	f.off = base + offset
+	return f.off, nil
 }
 
 func (f *WebDavFile) Stat() (os.FileInfo, error) {

@@ -28,7 +28,7 @@ var ErrTruncatedBody = errors.New("truncated request body")
 // ChunkedUploadResult contains the result of a chunked upload
 type ChunkedUploadResult struct {
 	FileChunks   []*filer_pb.FileChunk
-	Md5Hash      hash.Hash
+	Md5Hash      hash.Hash // nil when ChunkedUploadOption.SkipMd5Hash is set
 	TotalSize    int64
 	SmallContent []byte // For files smaller than threshold
 }
@@ -55,6 +55,11 @@ type ChunkedUploadOption struct {
 	// digests match what that filer holds; empty uses this process's mode.
 	Digest string
 
+	// SkipMd5Hash leaves the body out of the whole-content digest, for a
+	// caller that hashes the body itself or does not read
+	// ChunkedUploadResult.Md5Hash, which is then nil. Chunk digests are kept.
+	SkipMd5Hash bool
+
 	// BodyDeadline opts every chunk write (relay and fan-out) into the body
 	// deadline; see UploadOption.BodyDeadline.
 	BodyDeadline bool
@@ -75,8 +80,12 @@ func UploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUpl
 
 func uploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUploadOption, prepare func([]byte, *UploadOption) (*preparedUpload, error)) (*ChunkedUploadResult, error) {
 
-	md5Hash := util.NewMd5For(opt.Digest)
-	var partReader = io.TeeReader(reader, md5Hash)
+	var md5Hash hash.Hash
+	var partReader = reader
+	if !opt.SkipMd5Hash {
+		md5Hash = util.NewMd5For(opt.Digest)
+		partReader = io.TeeReader(reader, md5Hash)
+	}
 
 	var fileChunks []*filer_pb.FileChunk
 	var fileChunksLock sync.Mutex

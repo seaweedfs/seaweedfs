@@ -243,6 +243,8 @@ message KeepConnectedRequest {
   uint32 lance_port = 10;
   // URL an S3 gateway serves the S3 API on, or empty when it advertises none.
   string s3_endpoint = 11;
+  // Whether the Lance Namespace port speaks HTTPS.
+  bool lance_tls = 12;
 }
 
 message VolumeLocation {
@@ -258,6 +260,9 @@ message VolumeLocation {
   repeated uint32 remote_vids = 10;
   repeated uint32 read_only_vids = 11;
   repeated uint32 read_only_can_delete_vids = 12;
+  // volumes the master stopped or resumed assigning writes to
+  repeated uint32 unwritable_vids = 13;
+  repeated uint32 writable_vids = 14;
 }
 
 message ClusterNodeUpdate {
@@ -581,6 +586,7 @@ message ListClusterNodesResponse {
     string s3_endpoint = 8;
     string data_center = 5;
     string rack = 6;
+    bool lance_tls = 9;
   }
   repeated ClusterNode cluster_nodes = 1;
 }

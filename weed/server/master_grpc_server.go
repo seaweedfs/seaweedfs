@@ -698,7 +698,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 		ms.broadcastToClients(update)
 	}
 	if req.ClientType == cluster.S3Type {
-		ms.Cluster.SetLancePort(req.FilerGroup, peerAddress, req.LancePort)
+		ms.Cluster.SetLancePort(req.FilerGroup, peerAddress, req.LancePort, req.LanceTls)
 		ms.Cluster.SetS3Endpoint(req.FilerGroup, peerAddress, req.S3Endpoint)
 	}
 	ms.updateLockRing(req, peerAddress)
@@ -936,6 +936,21 @@ func (ms *MasterServer) clientDropped(messageChan chan *master_pb.KeepConnectedR
 func (ms *MasterServer) broadcastVolumeLocationsToClients(locations []*master_pb.VolumeLocation) {
 	for _, location := range locations {
 		ms.broadcastVolumeLocation(location)
+	}
+}
+
+// broadcastWritableChanges tells the clients the volumes that left or rejoined
+// a writable list, which heartbeats do not carry when the master decided it:
+// maintenance mode, a vacuum drain, an assignment that filled the volume.
+func (ms *MasterServer) broadcastWritableChanges(ctx context.Context) {
+	changed := ms.Topo.WritableChanged()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			ms.broadcastVolumeLocationsToClients(ms.Topo.TakeWritableChanges())
+		}
 	}
 }
 

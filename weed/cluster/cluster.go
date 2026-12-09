@@ -26,12 +26,17 @@ type Rack string
 type ClusterNode struct {
 	Address    pb.ServerAddress
 	Version    string
-	LancePort  atomic.Uint32 // set after the node is listed, so read atomically
+	Lance      atomic.Pointer[LanceEndpoint] // set after the node is listed, so read atomically
 	S3Endpoint atomic.Pointer[string]
 	counter    int
 	CreatedTs  time.Time
 	DataCenter DataCenter
 	Rack       Rack
+}
+
+type LanceEndpoint struct {
+	Port uint32
+	TLS  bool
 }
 
 type ClusterNodeGroups struct {
@@ -207,14 +212,15 @@ func buildClusterNodeUpdateMessage(isAdd bool, filerGroup FilerGroupName, nodeTy
 	return
 }
 
-// SetLancePort records the Lance Namespace port a registered S3 gateway serves.
-func (cluster *Cluster) SetLancePort(ns string, address pb.ServerAddress, port uint32) {
+// SetLancePort records the Lance Namespace port a registered S3 gateway serves,
+// and whether it serves it over TLS.
+func (cluster *Cluster) SetLancePort(ns string, address pb.ServerAddress, port uint32, tls bool) {
 	g := cluster.s3Groups
 	g.RLock()
 	defer g.RUnlock()
 	if m := g.getGroupMembers(FilerGroupName(ns), false); m != nil {
 		if node, found := m.members[address]; found {
-			node.LancePort.Store(port)
+			node.Lance.Store(&LanceEndpoint{Port: port, TLS: tls})
 		}
 	}
 }
@@ -229,6 +235,13 @@ func (cluster *Cluster) SetS3Endpoint(ns string, address pb.ServerAddress, endpo
 			node.S3Endpoint.Store(&endpoint)
 		}
 	}
+}
+
+func (node *ClusterNode) GetLance() LanceEndpoint {
+	if lance := node.Lance.Load(); lance != nil {
+		return *lance
+	}
+	return LanceEndpoint{}
 }
 
 func (node *ClusterNode) GetS3Endpoint() string {

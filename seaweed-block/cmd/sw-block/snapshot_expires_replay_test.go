@@ -104,7 +104,7 @@ func TestSnapshotRelativeReplayAnswersTheConflictNamingThePrintedValue(t *testin
 	if !strings.Contains(diag, "replay with --request-id req-1 --expires-at-ns N, where N is the absolute expiry the first run printed ('request id req-1: this attempt's absolute expiry is N')") {
 		t.Fatalf("stderr %s; want the replay line naming --expires-at-ns and the printed value", diag)
 	}
-	if !strings.Contains(diag, "if that print is lost, N is the expiresAtNs of the entry whose operationID is req-1 in the holder's snapshot list (GET "+server.URL+"/chunk/snapshots?prefix=daily&volume=v1)") {
+	if !strings.Contains(diag, "if that print is lost, N is the expiresAtNs of the entry named daily whose operationID is req-1 in the holder's snapshot list (GET "+server.URL+"/chunk/snapshots?prefix=daily&volume=v1)") {
 		t.Fatalf("stderr %s; want where to read N if the print is lost", diag)
 	}
 }

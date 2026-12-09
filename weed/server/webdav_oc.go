@@ -21,7 +21,9 @@ var ocChecksums = xml.Name{Space: ownCloudNS, Local: "checksums"}
 // for files written in one pass, or computed from content stored inline. The ETag
 // of a chunked file is not a content MD5, so such files report none.
 func contentMd5(entry *filer_pb.Entry) []byte {
-	if entry.IsDirectory {
+	// inline content of another size than the file is read cut or followed
+	// by zeros, so neither its MD5 nor one stored with it is the file's
+	if entry.IsDirectory || inlineContentResized(entry) {
 		return nil
 	}
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {

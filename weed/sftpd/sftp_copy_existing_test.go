@@ -62,11 +62,13 @@ func newCopyTestServer(t *testing.T, volumeUrl string, entries map[string]*filer
 	t.Cleanup(grpcServer.Stop)
 
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	return &SftpServer{
+	fs := &SftpServer{
 		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user:           &user.User{Username: "alice", Uid: 1000, HomeDir: "/"},
 	}
+	fs.downloads = newDownloads(&SFTPServiceOptions{Filer: fs.filerAddr, GrpcDialOption: fs.grpcDialOption})
+	return fs
 }
 
 func chunkedEntry(size int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {

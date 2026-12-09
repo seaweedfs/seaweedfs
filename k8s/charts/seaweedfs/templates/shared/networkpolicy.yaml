@@ -213,17 +213,18 @@ spec:
 {{- end }}
   ingress:
 {{- $extraIngress := concat ($np.extraIngress | default list) ($override.extraIngress | default list) }}
-{{- if and (not $target.ports) (not $extraIngress) }}
+{{- $releasePorts := ternary (list) $target.ports (eq $override.allowReleasePods false) }}
+{{- if and (not $releasePorts) (not $extraIngress) }}
     []
 {{- end }}
-{{- if $target.ports }}
+{{- if $releasePorts }}
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: {{ include "seaweedfs.name" $ | quote }}
               app.kubernetes.io/instance: {{ $.Release.Name | quote }}
       ports:
-{{- range $port := $target.ports }}
+{{- range $port := $releasePorts }}
         - protocol: TCP
           port: {{ $port }}
 {{- end }}

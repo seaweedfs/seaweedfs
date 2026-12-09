@@ -80,7 +80,7 @@ func mergeNamedFiles(t *testing.T, client filer_pb.SeaweedFilerClient, names []s
 		entries = append(entries, schemaFileEntry(t, "data/"+name, counts[name]))
 	}
 	return mergeParquetFiles(context.Background(), client, "test-bucket", "ns/tbl",
-		entries, nil, eqGroups, schema, 0, lineage)
+		entries, nil, nil, eqGroups, schema, 0, lineage)
 }
 
 // mergedValues returns the merged file's schema and each row's leaf values

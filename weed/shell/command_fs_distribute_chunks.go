@@ -668,7 +668,7 @@ func computeOwnerTarget(activeNodeList, nodeList []string, activeSet map[string]
 
 // executeChunkMoves runs all moves concurrently and returns the number of successfully moved chunks.
 // Old chunk cleanup is handled automatically by the filer: filer.UpdateEntry calls
-// deleteChunksIfNotNew which removes chunks present in the old entry but not the new one.
+// DeleteChunksIfNotNew which removes chunks present in the old entry but not the new one.
 func executeChunkMoves(
 	commandEnv *CommandEnv,
 	writer io.Writer,

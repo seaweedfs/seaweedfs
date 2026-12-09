@@ -444,6 +444,12 @@ func (h *S3TablesHandler) readNamespaceMetadataAttr(ctx context.Context, client 
 	if err != nil {
 		return nil, err
 	}
+	return namespaceMetadataAttr(entry, namespacePath)
+}
+
+// namespaceMetadataAttr is readNamespaceMetadataAttr on the entry already
+// looked up at namespacePath.
+func namespaceMetadataAttr(entry *filer_pb.Entry, namespacePath string) ([]byte, error) {
 	data, ok := entry.Extended[ExtendedKeyMetadata]
 	if !ok || isUnfinishedCreate(entry.Extended) {
 		return nil, fmt.Errorf("%w: %s", filer_pb.ErrNotFound, namespacePath)
@@ -462,19 +468,32 @@ func isFinishedNamespaceEntry(entry *filer_pb.Entry) bool {
 // reports the same absence as a missing entry and every caller tests one
 // condition instead of forgetting the second.
 func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient FilerClient, bucketName, namespaceName string) (*namespaceMetadata, error) {
-	var metadata namespaceMetadata
+	var metadata *namespaceMetadata
 	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.readNamespaceMetadataAttr(ctx, client, GetNamespacePath(bucketName, namespaceName))
+		namespacePath := GetNamespacePath(bucketName, namespaceName)
+		entry, err := h.lookupEntry(ctx, client, namespacePath)
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal(data, &metadata); err != nil {
-			return fmt.Errorf("failed to unmarshal namespace metadata: %w", err)
-		}
-		return nil
+		metadata, err = namespaceMetadataFromEntry(entry, namespacePath)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	return metadata, nil
+}
+
+// namespaceMetadataFromEntry is loadNamespaceMetadata on the entry already
+// looked up at namespacePath.
+func namespaceMetadataFromEntry(entry *filer_pb.Entry, namespacePath string) (*namespaceMetadata, error) {
+	data, err := namespaceMetadataAttr(entry, namespacePath)
+	if err != nil {
+		return nil, err
+	}
+	var metadata namespaceMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal namespace metadata: %w", err)
 	}
 	return &metadata, nil
 }

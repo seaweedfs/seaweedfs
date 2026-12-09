@@ -11,6 +11,8 @@ pub mod metrics;
 pub mod observed;
 pub mod read_cache;
 pub mod service;
+#[cfg(test)]
+mod text_fields_tests;
 
 pub mod remote_pb {
     tonic::include_proto!("remote_pb");

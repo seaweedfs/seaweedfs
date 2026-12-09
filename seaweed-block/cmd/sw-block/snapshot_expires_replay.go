@@ -33,5 +33,5 @@ func snapshotRelativeConflictLine(code int, answer []byte, statusAddr, volumeID,
 		"computes a new one on every run, so the absolute expiry this run printed is this attempt's, not the original's; replay with "+
 		"--request-id %s --expires-at-ns N, where N is the absolute expiry the first run printed ('request id %s: this attempt's "+
 		"absolute expiry is N'), and the other original flags; if that print is lost, N is the expiresAtNs of the entry "+
-		"whose operationID is %s in the holder's snapshot list (GET %s)\n", requestID, requestID, requestID, requestID, list)
+		"named %s whose operationID is %s in the holder's snapshot list (GET %s)\n", requestID, requestID, requestID, name, requestID, list)
 }

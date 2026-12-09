@@ -93,7 +93,8 @@ type VolumeLayout struct {
 	accessLock         sync.RWMutex
 	sizeTracking       map[needle.VolumeId]*volumeSizeTracking
 	// dropped: the layout went away with its collection; late registrations must re-resolve.
-	dropped bool
+	dropped         bool
+	writableChanges *writableChanges
 }
 
 type VolumeLayoutStats struct {
@@ -1206,6 +1207,7 @@ func (vl *VolumeLayout) removeFromWritable(vid needle.VolumeId) bool {
 			glog.V(0).Infoln("Volume", vid, "becomes unwritable")
 			vl.writables = append(vl.writables[0:k], vl.writables[k+1:]...)
 			delete(vl.writableMembers, vid)
+			vl.noteWritable(vid, false)
 			return true
 		}
 	}
@@ -1226,6 +1228,7 @@ func (vl *VolumeLayout) setVolumeWritable(vid needle.VolumeId) bool {
 		return false
 	}
 	glog.V(1).Infoln("Volume", vid, "becomes writable")
+	vl.noteWritable(vid, true)
 	vl.writables = append(vl.writables, vid)
 	vl.writableMembers[vid] = struct{}{}
 	return true

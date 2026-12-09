@@ -171,6 +171,7 @@ impl Tables {
             return dataset::open_at(&description, self.storage.wrapper(id).await?, None).await;
         }
         let client = NamespaceClient::new(cluster.lance_namespace().await?)
+            .with_tls(cluster.https_tls.as_ref())?
             .with_signing_key(self.signing_key.as_ref());
         Ok(dataset::open(&client, &parse_id(id), &self.storage)
             .await?

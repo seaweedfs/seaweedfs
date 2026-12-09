@@ -1,6 +1,7 @@
 package s3vectors
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -12,8 +13,11 @@ import (
 // metadata configuration, and on a query's filter, from
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-vectors-limitations.html.
 // Where AWS differs by index mode the ENHANCED value applies: this
-// implementation prefilters, as ENHANCED indexes do, and takes no indexMode.
+// implementation prefilters, as ENHANCED indexes do, so every index and
+// bucket reports that mode.
 const (
+	indexModeEnhanced = "ENHANCED"
+
 	// vectorKeyMaxLength is the PutInputVector key length limit.
 	vectorKeyMaxLength = 1024
 	// vectorMetadataMaxBytes is the total metadata size per vector, which
@@ -21,7 +25,10 @@ const (
 	// 40 KB on CLASSIC).
 	vectorMetadataMaxBytes = 100 * 1024
 	// vectorFilterableMetadataMaxBytes is the filterable metadata size per vector.
-	vectorFilterableMetadataMaxBytes = 2 * 1024
+	vectorFilterableMetadataMaxBytes = 40 * 1024
+	// filterableStringMaxBytes bounds each filterable string value, including
+	// each element of a string list.
+	filterableStringMaxBytes = 2 * 1024
 	// vectorMetadataMaxKeys is the number of metadata keys per vector.
 	vectorMetadataMaxKeys = 50
 	// indexNonFilterableMaxKeys and nonFilterableKeyMaxLength bound
@@ -81,6 +88,44 @@ func validateMetadataConfiguration(cfg *MetadataConfiguration) error {
 			return fmt.Errorf("nonFilterableMetadataKeys entries must be 1 to %d characters", nonFilterableKeyMaxLength)
 		}
 	}
+	return validateTextSearchConfigurations(cfg.TextSearchConfigurations)
+}
+
+// textSearchMaxFields bounds an index's text-search fields; the languages are
+// the analyzers the engine builds, with zh, ja and ko waiting on a
+// segmenting tokenizer.
+const textSearchMaxFields = 10
+
+var textSearchLanguages = []string{"en", "fr", "es", "pt", "it", "de", "nl"}
+
+func validateTextSearchConfigurations(fields []TextSearchConfiguration) error {
+	if len(fields) > textSearchMaxFields {
+		return fmt.Errorf("textSearchConfigurations has %d entries, the maximum is %d", len(fields), textSearchMaxFields)
+	}
+	seen := map[string]bool{}
+	for _, f := range fields {
+		if err := validateTextSearchKey(f.MetadataKey, seen); err != nil {
+			return err
+		}
+		switch {
+		case f.Language == "" || slices.Contains(textSearchLanguages, f.Language):
+		case f.Language == "zh" || f.Language == "ja" || f.Language == "ko":
+			return fmt.Errorf("language %s is not supported yet", f.Language)
+		default:
+			return fmt.Errorf("unknown language %q", f.Language)
+		}
+	}
+	return nil
+}
+
+func validateTextSearchKey(key string, seen map[string]bool) error {
+	if n := utf8.RuneCountInString(key); n < 1 || n > nonFilterableKeyMaxLength {
+		return fmt.Errorf("text-search metadataKey must be 1 to %d characters", nonFilterableKeyMaxLength)
+	}
+	if seen[key] {
+		return fmt.Errorf("metadata key %s is given more than once", key)
+	}
+	seen[key] = true
 	return nil
 }
 
@@ -108,6 +153,10 @@ func checkVectorMetadata(key string, metadata map[string]interface{}, cfg *Metad
 		total += size
 		if !slices.Contains(nonFilterable, k) {
 			filterable += size
+			if n, over := oversizedString(v); over {
+				return fmt.Errorf("vector %q metadata %q has a %d-byte string, the maximum for a filterable value is %d; declare large keys in nonFilterableMetadataKeys",
+					key, k, n, filterableStringMaxBytes)
+			}
 		}
 	}
 	if total > vectorMetadataMaxBytes {
@@ -122,13 +171,47 @@ func checkVectorMetadata(key string, metadata map[string]interface{}, cfg *Metad
 
 // metadataEntrySize is the encoded size of one `"key":value,` member.
 func metadataEntrySize(k string, v interface{}) (int, error) {
-	encodedKey, err := json.Marshal(k)
+	keySize, err := jsonSize(k)
 	if err != nil {
 		return 0, err
 	}
-	encodedValue, err := json.Marshal(v)
+	valueSize, err := jsonSize(v)
 	if err != nil {
 		return 0, err
 	}
-	return len(encodedKey) + 1 + len(encodedValue) + 1, nil
+	return keySize + 1 + valueSize + 1, nil
+}
+
+// jsonSize is the length of v encoded as a client sends it, without Go's
+// HTML escaping of '<', '>' and '&'.
+func jsonSize(v interface{}) (int, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return 0, err
+	}
+	return b.Len() - 1, nil
+}
+
+// oversizedString reports the byte length of the first string in a value, at
+// any nesting depth, longer than filterableStringMaxBytes.
+func oversizedString(v interface{}) (int, bool) {
+	switch v := v.(type) {
+	case string:
+		return len(v), len(v) > filterableStringMaxBytes
+	case []interface{}:
+		for _, item := range v {
+			if n, over := oversizedString(item); over {
+				return n, true
+			}
+		}
+	case map[string]interface{}:
+		for _, item := range v {
+			if n, over := oversizedString(item); over {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }

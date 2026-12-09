@@ -75,6 +75,11 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if status != fuse.OK || entry == nil {
 		return status
 	}
+	if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(fh, entry, size) {
+		// Nothing to change, and the size path's flush would merge the
+		// ciphertext chunks. Other sizes are refused under the lock below.
+		input.Valid &^= fuse.FATTR_SIZE
+	}
 	if input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
 		var unlock func()
 		if path, fh, entry, unlock, status = wfs.lockNodePublication(ctx, input.NodeId, path, fh, entry); status != fuse.OK || entry == nil {
@@ -144,6 +149,12 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if size, ok := input.GetSize(); ok {
 		glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
+		// Cutting an S3 object's ciphertext, or padding it with plain zeros,
+		// corrupts it: S3 keeps the key metadata. Size 0 drops the
+		// encryption with the content.
+		if size != 0 && entry.SSEType() != filer_pb.SSEType_NONE {
+			return fuse.ENOTSUP
+		}
 		// Refused before anything changes: the flush would refuse it after.
 		if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
 			return fuse.Status(syscall.ENOSPC)
@@ -193,7 +204,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		entry.Attributes.Mtime = truncNow.Unix()
 		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
 		if size != oldFileSize {
-			entry.Attributes.Md5 = nil
+			entry.ClearContentDigest()
 		}
 		entry.Attributes.FileSize = size
 		if size == 0 {
@@ -658,4 +669,16 @@ func toOsFileType(mode uint32) os.FileMode {
 
 func toOsFileMode(mode uint32) os.FileMode {
 	return toOsFileType(mode) | os.FileMode(mode&07777)
+}
+
+// isSSEAtSize reports whether the entry is S3-encrypted and already size
+// bytes long, reading through the handle's lock when one is open, since
+// upload workers change its chunk list.
+func isSSEAtSize(fh *FileHandle, entry *filer_pb.Entry, size uint64) bool {
+	if fh != nil && fh.entry != nil {
+		fh.entry.RLock()
+		defer fh.entry.RUnlock()
+		return fh.entry.sseTypeLocked() != filer_pb.SSEType_NONE && size == filer.FileSize(fh.entry.Entry)
+	}
+	return entry.SSEType() != filer_pb.SSEType_NONE && size == filer.FileSize(entry)
 }

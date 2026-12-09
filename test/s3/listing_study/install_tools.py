@@ -53,11 +53,53 @@ SOURCE_PATCHES = {
             ),
         ),
     ),
+    "s3kor": (
+        "list.go",
+        (
+            (
+                "func (bl *BucketLister) printAllObjects(versions bool) {\n\tdefer bl.wg.Done()\n",
+                "func (bl *BucketLister) printAllObjects(versions bool, printed chan<- struct{}) {\n\tdefer close(printed)\n",
+            ),
+            (
+                "\tgo bl.printAllObjects(versions)\n"
+                "\tvar err error\n"
+                "\tif versions {\n"
+                "\t\tbl.versions = make(chan []*s3.ObjectIdentifier, bl.threads)\n"
+                "\t\terr = bl.listObjectVersions(false)\n"
+                "\t\tbl.wg.Add(1)\n"
+                "\t} else {\n"
+                "\t\tbl.objects = make(chan []*s3.Object, bl.threads)\n"
+                "\t\terr = bl.listObjects(false)\n"
+                "\t\tbl.wg.Add(1)\n"
+                "\t}\n"
+                "\n"
+                "\tbl.wg.Wait()\n",
+                "\tvar err error\n"
+                "\tprinted := make(chan struct{})\n"
+                "\tif versions {\n"
+                "\t\tbl.versions = make(chan []*s3.ObjectIdentifier, bl.threads)\n"
+                "\t\tgo bl.printAllObjects(versions, printed)\n"
+                "\t\terr = bl.listObjectVersions(false)\n"
+                "\t} else {\n"
+                "\t\tbl.objects = make(chan []*s3.Object, bl.threads)\n"
+                "\t\tgo bl.printAllObjects(versions, printed)\n"
+                "\t\terr = bl.listObjects(false)\n"
+                "\t}\n"
+                "\n"
+                "\t<-printed\n",
+            ),
+        ),
+    ),
 }
 """Source fixes applied before a build. s3-fast-list's data map reads the channel
 and then the list-task state, so a last page sent and completed between the two
 reads is dropped and the run exits 0 with a short or empty listing. Reading the
-state first means a finished task's pages are already in the channel."""
+state first means a finished task's pages are already in the channel.
+
+s3kor's ls starts its printer and then swaps in the buffered page channel, so a
+printer that reads the field first waits on the old channel forever and the
+listing hangs; the printer's WaitGroup Done can also land before the Add.
+Creating the channel first and waiting on a done channel removes both."""
 
 
 def patch_source(tool: str, work: Path) -> None:
@@ -161,7 +203,18 @@ def install(tool: str, study: Path, tools_dir: Path) -> None:
             (bin_dir / "rclone").write_bytes(zf.read(member))
         executable(bin_dir / "rclone")
     elif tool == "s3kor":
-        tar_member(fetch(url, sha, dl / name), "s3kor", bin_dir / "s3kor")
+        # Built from the release tag's module source so SOURCE_PATCHES applies.
+        module = f"github.com/sethkor/s3kor@{image['tool_version']}"
+        download = json.loads(
+            subprocess.run(["go", "mod", "download", "-json", module], check=True, capture_output=True, text=True).stdout
+        )
+        work = tools_dir / "s3kor-src"
+        shutil.rmtree(work, ignore_errors=True)
+        with zipfile.ZipFile(download["Zip"]) as zf:
+            zf.extractall(work)
+        work = work / module
+        patch_source(tool, work)
+        subprocess.run(["go", "build", "-o", str(bin_dir / "s3kor"), "."], cwd=work, check=True)
     elif tool == "s5cmd":
         tar_member(fetch(url, sha, dl / name), "s5cmd", bin_dir / "s5cmd")
     elif tool == "s7cmd":

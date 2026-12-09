@@ -433,3 +433,32 @@ func TestCreateExistingTableAnswersOnlyAReaderWithIt(t *testing.T) {
 	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&created))
 	assert.Equal(t, "s3://"+renameTestBucket+"/ns/t/metadata/v3.metadata.json", created.MetadataLocation)
 }
+
+// CreateView of a name that exists answers the existing view only to a caller
+// who may read it, as CreateTable does for a table.
+func TestCreateExistingViewAnswersOnlyAReaderWithIt(t *testing.T) {
+	fs, manager := startRenameManager(t)
+	requireOK(t, manager, fs, "CreateView", createViewRequest(t, "v"))
+	manager.SetTrusted(false)
+	manager.SetDefaultAllow(false)
+	request := createViewRequest(t, "v")
+	request.MetadataLocation = ""
+
+	got := runRequestAs(t, manager, fs, "CreateView", request, []string{"s3tables:CreateView"})
+	assert.Equal(t, 409, got.status)
+	assert.Equal(t, ErrCodeViewAlreadyExists, got.body.Type)
+	assert.NotContains(t, got.body.Message, "metadata", "the refusal names no location")
+
+	// positive control: a reader gets the existing view
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	identity := &testIdentity{Name: "reader", Account: &testIdentityAccount{Id: "reader"}, Actions: []string{"s3tables:CreateView", "s3tables:GetView"}}
+	req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "CreateView", body, "reader")
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	manager.handler.HandleRequest(recorder, req, NewManagerClient(fs.Client))
+	require.Equal(t, 200, recorder.Code, recorder.Body.String())
+	var created CreateViewResponse
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&created))
+	assert.Equal(t, "s3://"+renameTestBucket+"/ns/v/metadata/v1.metadata.json", created.MetadataLocation)
+}

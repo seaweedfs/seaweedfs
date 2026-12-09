@@ -453,6 +453,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		wfs.stopMetadataFollow()
 		if asyncDrained {
 			wfs.metaCache.Shutdown()
+			wfs.chunkCache.Shutdown() // before its directory goes, as in ClearCacheDir
 			os.RemoveAll(option.getUniqueCacheDirForWrite())
 			os.RemoveAll(option.getUniqueCacheDirForRead())
 		}
@@ -1611,6 +1612,9 @@ func (wfs *WFS) ClearCacheDir() {
 	// event still in flight cannot land on a closed store.
 	wfs.stopMetadataFollow()
 	wfs.metaCache.Shutdown()
+	// Stop the chunk cache before its directory goes: giving disk space back
+	// resets and reopens files in it.
+	wfs.chunkCache.Shutdown()
 	os.RemoveAll(wfs.option.getUniqueCacheDirForWrite())
 	os.RemoveAll(wfs.option.getUniqueCacheDirForRead())
 }

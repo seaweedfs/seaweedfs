@@ -761,7 +761,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	f.NotifyUpdateEvent(ctx, oldEntry, entry, true, isFromOtherCluster, signatures)
 	emitted = true
 
-	f.deleteChunksIfNotNew(ctx, oldEntry, entry)
+	if !replacedChunksKept(ctx) {
+		f.DeleteChunksIfNotNew(ctx, oldEntry, entry)
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
@@ -852,9 +854,23 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// check the store directly
 	glog.V(4).InfofCtx(ctx, "find uncached directory: %s", dirPath)
-	dirEntry, findErr := f.FindEntry(ctx, util.FullPath(dirPath))
+	findCtx := ctx
+	if ctx.Value(storeTransactionKey{}) != nil {
+		// Read the store only, so no remote stat holds the transaction open;
+		// the caller ran FetchMissingRemoteParents before it began.
+		findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
+	}
+	dirEntry, findErr := f.FindEntry(findCtx, util.FullPath(dirPath))
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
+	}
+	if dirEntry == nil && ctx.Value(expiredParentsRefusedKey{}) != nil {
+		// An expired parent is hidden from the lookup but still stored.
+		if _, rowErr := f.Store.FindEntry(ctx, util.FullPath(dirPath)); rowErr == nil {
+			return &ExpiredEntryError{Path: util.FullPath(dirPath)}
+		} else if !errors.Is(rowErr, filer_pb.ErrNotFound) {
+			return rowErr
+		}
 	}
 
 	// no such existing directory
@@ -914,7 +930,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		unlock()
 		if mkdirErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			if fEntry, err := f.FindEntry(ctx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
+			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %v", dirPath, mkdirErr)
 			}
