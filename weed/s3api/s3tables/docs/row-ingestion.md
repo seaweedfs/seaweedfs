@@ -157,3 +157,49 @@ An ingesting table commits a snapshot about once a minute, roughly 1,440 a day. 
 | Power-cycle storage immediately after the catalog commit that advances the watermark. | Every file the committed snapshot references is readable, and no covered batch is lost. |
 | Pause DDL A after closing. Let recovery release A, then pause DDL B from the same principal after acquiring a new epoch. Resume A, including its delayed close and reopen messages. | A cannot publish or alter B's fence. A successful put during the interval is committed against its validated schema. |
 | Interleave admission and commit between the two GetChannel reads, then delete and recreate the table between reads. | Every reported count is nonnegative and belongs to one incarnation. |
+
+## Development plan
+
+Each phase lands as one or more PRs, each building and passing its tests on its own. Ingestion stays off until phase 8 enables it per table, so an earlier phase can merge without exposing half a pipeline.
+
+### Facts this plan builds on
+
+Checked against master `e7431c03e5`.
+
+* **Durable compare-and-swap exists.** `CreateEntryRequest` carries `condition` (`WriteCondition` with `IF_ENTRY_EQUAL` and `expected_entry`) and `fsync`. `UpdateEntryRequest` has no `fsync`, so every durable mutation below is a conditional `CreateEntry`.
+* **Catalog writers.** `UpdateTable`, which the Iceberg REST commit calls, already goes through `mutateCatalogRecord`. The direct writers are the maintenance worker's `updateTableMetadataXattr` (used by `commitWithRetry` for compaction, expiry, manifest rewrites and the topic copier), `persistPlanningIndex` and `recordJobStatus`. All use an `UpdateEntry` with `SnapshotExtended`. The admin's `SetTableBucketOwner` writes a bucket entry without a condition.
+* **No TTL guard.** A zero TTL on a request always inherits the path rule; nothing lets a request require an effective TTL of zero.
+* **Stale-owner fence.** No durable, cluster-monotonic token exists. The lock generation is per process and in memory, the lock ring version resets on a master change, and `LeaseAdminToken` is random. The one real guard is in the store: `RefusesConflictingCommits` (FoundationDB and TiKV) decides a conditional write inside one store transaction, whichever filer sends it.
+* **Sync writes.** Only the LevelDB stores check the sync flag. FoundationDB and TiKV are durable at commit.
+* **Volume servers.** Go (`store_replicate.go`) and Rust (`seaweed-volume/src/server/handlers.rs`) both honor `fsync=true` locally, forward it to every replica and wait for the replicas. Ingestion needs no volume server change. Both stay in the end-to-end matrix.
+* **SDK.** botocore 1.44.21 models `PutRows` (`POST /tables/rows`) and `GetChannel` (`GET /tables/channel`). Against an endpoint override it sends today's `table/<namespace>/<name>` ARN without client-side validation, uses no account-prefixed host, signs for `s3tables`, and sends the CRC32 as an `x-amz-checksum-crc32` header. The table-ID alias therefore stays out of the first version. `go.mod` has no AWS Go SDK client for S3 Tables, so the SDK tests use boto3.
+* **Reuse.** `topic_table_copy.go` already turns rows into Parquet with Iceberg field IDs (`topictable.Rows`, arrow-go `pqarrow`), computes metrics (`collectColumnStats`), writes manifests and lists, and commits through `commitWithRetry`. iceberg-go v0.7.0 supplies schemas, transforms and metadata, and `goavro` and `twmb/avro` are already dependencies.
+
+### Decision: the fence
+
+Close the open decision with the store's own transaction. Admission, revocation, paging trims and the catalog commit are conditional `CreateEntry` writes. The filer applies them only when the condition is decided atomically in the store, or when this filer is the only writer the store can have:
+
+* FoundationDB and TiKV qualify today through `RefusesConflictingCommits`.
+* Postgres and MySQL qualify once their stores implement `RefusesConflictingCommits` by running the compare and the write in one transaction (phase 3).
+* An embedded store (LevelDB) qualifies only on a cluster whose lock ring has one filer, such as `weed mini` and `weed server`. Adding a filer to such a cluster while a channel holds uncommitted rows is unsupported; the table must be drained first.
+
+A new `CreateEntryRequest` flag, `require_fenced_condition`, makes the filer refuse a conditional write it cannot fence this way, so the gateway and worker never depend on filer configuration they cannot see. The per-table enable runs a fenced probe write and refuses when the filer rejects it.
+
+### Phases
+
+| Phase | Scope | Tests |
+| --- | --- | --- |
+| 1. Gateway contract | Literal routes for `PutRows` and `GetChannel` before the S3 Tables catch-all; `tableArn` parsing for today's ARNs; `channelId` other than `default` refused; the four table grants for a put and `s3tables:GetChannel`; modeled `*Exception` error names for these two operations; streamed body with the five checksums (header and aws-chunked trailer), gzip, and the 50 MiB limits; circuit-breaker charge on the resolved table bucket. A table without ingestion enabled answers `NotFoundException` for `GetChannel` and `BadRequestException` for `PutRows`. | Router and collision tests with ordinary S3 objects `tables/rows` and `tables/channel`; boto3 requests captured at an endpoint override as fixtures; checksum, size and permission tables. |
+| 2. Row validator | Package `weed/s3api/s3tables/rowingest`: NDJSON and Avro (null and deflate) decoding against an iceberg-go v2 schema by field ID, defaults and nullability, type ranges, partition tuples through iceberg-go transforms, the row, tuple, value-length and depth limits, and validator caches keyed by tenant, table UUID, schema ID and spec ID. Output is an Arrow record batch carrying Iceberg field IDs, which the worker writes to Parquet unchanged. | Table-driven JSON/Avro equivalence, omission versus null, renamed fields by ID, every primitive and nested type, boundary sizes, a malformed final row, two tables sharing schema and spec IDs. |
+| 3. Filer guarantees | `CreateEntryRequest.require_no_ttl` and `AssignVolumeRequest.require_no_ttl`, checked after path rules resolve; `require_fenced_condition`; `RefusesConflictingCommits` for the Postgres and MySQL stores. | Filer unit tests for each flag across rule changes; store tests for a conditional write racing from two filers. |
+| 4. One catalog mutation | Export one catalog-entry mutation from `s3tables` built on the durable conditional `CreateEntry`. Move `updateTableMetadataXattr`, `persistPlanningIndex` and `recordJobStatus` onto it, and add a test that fails when other code writes `ExtendedKeyMetadata`. Add the ingest attribute: incarnation, fence state and epoch, committed watermark. | Existing S3 Tables, Iceberg REST and maintenance suites; the writer-audit test; fence-state transitions. |
+| 5. Shared Iceberg writer | Factor the topic copier's Parquet, data-file, manifest and append-commit code into a writer over a source of ordered row batches, with the topic copier as its first source. `saveFilerFile` passes `fsync` and `require_no_ttl`. | The topic copier's tests unchanged and green; a warehouse path with a TTL rule fails the commit. |
+| 6. Durable admission | The private ingest root `/etc/s3tables/ingest/<owner>/<table-uuid>/<incarnation>/`; channel entry with reservations, head and ring; batch writes with the table bucket's collection, explicit replication and `fsync`; publication, revocation, ambiguous-reply reconciliation, paging and trims, 429 on a full ring. `PutRows` returns `acceptedRows`; `GetChannel` reports the head against the watermark. | Kill a gateway or a volume replica on each side of publication; a stale reservation after revocation; fill the ring with workers stopped and confirm paging keeps admission open; TTL rules on the ingest root. |
+| 7. Row-ingest worker | Job `s3tables_row_ingest` beside `iceberg_maintenance`: detect channels whose head is above the watermark, hold a per-table lock, read whole batches forward from the watermark, write Parquet per partition through the shared writer, and publish the pointer and watermark in one catalog mutation; delete covered batches afterwards; reconciliation pages full rings. | Every crash point of the recovery table; competing workers; a stale worker after losing its lock; commit reply lost; zero duplicates under replay. |
+| 8. Fence handshake and enable | The closing handshake for every external commit (Iceberg REST, `UpdateTableMetadataLocation`, register, rename) and closing on delete; drain; a per-table enable and disable in `weed shell`, refused when the fenced probe fails. | Every row of the failure-injection table above; a REST commit racing admission; schema and spec change; delete and recreate. |
+| 9. End-to-end and moves | A pytest suite in `test/s3tables/row_ingest` with boto3 for the API and DuckDB for an independent read of the committed table, run with Go and with Rust volume servers. Each operation, every payload format and checksum, and recovery across `volume.move`, `volume.balance` and `ec.encode` of the ingest collection while rows are pending. | The suite in CI for both volume servers. |
+| 10. Measure and document | The measurements of the "Measure before rollout" step and the wiki page for the API, enabling a table, and the deployment requirements of the fence. | Recorded numbers in the PR. |
+
+Phases 1, 2, 3 and 5 depend only on master and can proceed in parallel. Phase 4 follows 3, phase 6 follows 1 to 4, phase 7 follows 5 and 6, and phase 8 follows 7. Each phase adds its own end-to-end cases to the phase 9 suite as soon as it has an observable effect.
+
+Later, outside the first version: Iceberg v3 tables, snappy, SSE-KMS, the table-ID ARN alias, the remaining channel states, and moving the topic copier's exactly-once mark to the catalog watermark.
