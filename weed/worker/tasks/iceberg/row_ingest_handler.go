@@ -23,7 +23,7 @@ const (
 	rowIngestJobType = "s3tables_row_ingest"
 	// a table is due once this many admitted bytes are pending
 	rowIngestDueBytes = 128 << 20
-	// or once its oldest pending batch is this old
+	// or once its oldest pending batch is this old, by default
 	rowIngestDueAge = time.Minute
 	// rowIngestMaxRuns bounds the commits of one job
 	rowIngestMaxRuns = 16
@@ -67,7 +67,7 @@ func (h *RowIngestHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 	return &plugin_pb.JobTypeDescriptor{
 		JobType:           rowIngestJobType,
 		DisplayName:       "S3 Tables Row Ingest",
-		Description:       "Appends the batches admitted to each table with row ingestion enabled to the table once 128 MiB is pending or its oldest batch is a minute old, advancing the table's committed watermark in the same catalog write, then deletes the committed batches, also for a table a failed run left them in. Each run also revokes overdue reservations, pages a ring above half its capacity and sweeps orphaned batches.",
+		Description:       "Appends the batches admitted to each table with row ingestion enabled to the table once 128 MiB is pending or its oldest batch reaches the due age, a minute by default, advancing the table's committed watermark in the same catalog write, then deletes the committed batches, also for a table a failed run left them in. Each run also revokes overdue reservations, pages a ring above half its capacity and sweeps orphaned batches.",
 		Icon:              "fas fa-file-import",
 		DescriptorVersion: 1,
 		AdminRuntimeDefaults: &plugin_pb.AdminRuntimeDefaults{
@@ -82,8 +82,44 @@ func (h *RowIngestHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 			JobTypeMaxRuntimeSeconds:      3600,
 			ExecutionTimeoutSeconds:       3600,
 		},
-		WorkerDefaultValues: map[string]*plugin_pb.ConfigValue{},
+		WorkerConfigForm: &plugin_pb.ConfigForm{
+			FormId:      "s3tables-row-ingest-worker",
+			Title:       "S3 Tables Row Ingest Worker Config",
+			Description: "When admitted rows are committed.",
+			Sections: []*plugin_pb.ConfigSection{
+				{
+					SectionId:   "commit",
+					Title:       "Commit",
+					Description: "How soon admitted rows become visible in their table.",
+					Fields: []*plugin_pb.ConfigField{
+						{
+							Name:        "due_age_seconds",
+							Label:       "Due Age (seconds)",
+							Description: "Commit a table's rows once its oldest pending batch is this old. Rows become visible up to this plus the scheduled detection interval after they are admitted; set the interval in seconds to commit within the minute. Shorter makes more, smaller files and snapshots.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+						},
+					},
+				},
+			},
+			DefaultValues: map[string]*plugin_pb.ConfigValue{
+				"due_age_seconds": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: int64(rowIngestDueAge / time.Second)}},
+			},
+		},
+		WorkerDefaultValues: map[string]*plugin_pb.ConfigValue{
+			"due_age_seconds": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: int64(rowIngestDueAge / time.Second)}},
+		},
 	}
+}
+
+// rowIngestDueAgeConfig is the due age values set, or the default.
+func rowIngestDueAgeConfig(values map[string]*plugin_pb.ConfigValue) time.Duration {
+	seconds := readInt64Config(values, "due_age_seconds", int64(rowIngestDueAge/time.Second))
+	if seconds < 0 {
+		return rowIngestDueAge
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (h *RowIngestHandler) Detect(ctx context.Context, request *plugin_pb.RunDetectionRequest, sender pluginworker.DetectionSender) error {
@@ -115,7 +151,7 @@ func (h *RowIngestHandler) Detect(ctx context.Context, request *plugin_pb.RunDet
 	}
 	client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
 
-	due, scanErrors := scanRowIngestTables(ctx, client, time.Now())
+	due, scanErrors := scanRowIngestTables(ctx, client, time.Now(), rowIngestDueAgeConfig(request.GetWorkerConfigValues()))
 	deleted, err := rowchannel.DeletedChannels(ctx, client)
 	if err != nil {
 		scanErrors = append(scanErrors, fmt.Sprintf("sweep %s: %v", rowchannel.IngestRoot, err))
@@ -187,7 +223,7 @@ type rowIngestDue struct {
 // scanRowIngestTables finds every table with ingestion enabled whose channel
 // needs the worker: rows due for a commit, a ring to page, a reservation to
 // revoke or committed batches to delete. A table that cannot be read is reported and passed over.
-func scanRowIngestTables(ctx context.Context, client filer_pb.SeaweedFilerClient, now time.Time) (due []rowIngestDue, scanErrors []string) {
+func scanRowIngestTables(ctx context.Context, client filer_pb.SeaweedFilerClient, now time.Time, dueAge time.Duration) (due []rowIngestDue, scanErrors []string) {
 	buckets, err := listFilerEntries(ctx, client, s3tables.TablesPath, "")
 	if err != nil {
 		return nil, []string{fmt.Sprintf("list %s: %v", s3tables.TablesPath, err)}
@@ -219,7 +255,7 @@ func scanRowIngestTables(ctx context.Context, client filer_pb.SeaweedFilerClient
 				if err != nil || !record.Enabled(entry) {
 					continue
 				}
-				reason, err := rowIngestDueReason(ctx, in, record, now)
+				reason, err := rowIngestDueReason(ctx, in, record, now, dueAge)
 				if err != nil {
 					scanErrors = append(scanErrors, fmt.Sprintf("table %s/%s/%s: %v", bucket.Name, namespace, entry.Name, err))
 					continue
@@ -234,7 +270,8 @@ func scanRowIngestTables(ctx context.Context, client filer_pb.SeaweedFilerClient
 }
 
 // rowIngestDueReason says why a table's channel needs the worker, or "".
-func rowIngestDueReason(ctx context.Context, in *rowchannel.Ingester, record *rowchannel.Record, now time.Time) (string, error) {
+// Pending rows are due once the oldest is dueAge old.
+func rowIngestDueReason(ctx context.Context, in *rowchannel.Ingester, record *rowchannel.Record, now time.Time, dueAge time.Duration) (string, error) {
 	state, _, err := in.Read(ctx, record.Table())
 	if errors.Is(err, rowchannel.ErrNotEnabled) {
 		return "", nil
@@ -258,7 +295,7 @@ func rowIngestDueReason(ctx context.Context, in *rowchannel.Ingester, record *ro
 			return fmt.Sprintf("pending batches paged through %d", state.PagedThrough), nil
 		}
 		for _, ref := range state.Ring {
-			if ref.Sequence == watermark.Sequence+1 && now.Sub(time.Unix(0, ref.AdmittedNs)) >= rowIngestDueAge {
+			if ref.Sequence == watermark.Sequence+1 && now.Sub(time.Unix(0, ref.AdmittedNs)) >= dueAge {
 				return fmt.Sprintf("batch %d pending since %s", ref.Sequence, time.Unix(0, ref.AdmittedNs).UTC().Format(time.RFC3339)), nil
 			}
 		}

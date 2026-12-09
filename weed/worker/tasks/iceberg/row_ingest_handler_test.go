@@ -75,7 +75,7 @@ func TestRowIngestReconcilesTheChannel(t *testing.T) {
 	}
 	f.onCreate(nil)
 	time.Sleep(1100 * time.Millisecond)
-	due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now())
+	due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now(), rowIngestDueAge)
 	if len(errs) != 0 || len(due) != 1 || !strings.Contains(due[0].reason, "ring holds 4 of 6") {
 		t.Fatalf("due %+v errors %v", due, errs)
 	}
@@ -100,20 +100,46 @@ func TestRowIngestDetection(t *testing.T) {
 	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
 	now := time.Now()
 	ctx := context.Background()
-	if due, errs := scanRowIngestTables(ctx, f.fs.Client, now); len(due) != 0 || len(errs) != 0 {
+	if due, errs := scanRowIngestTables(ctx, f.fs.Client, now, rowIngestDueAge); len(due) != 0 || len(errs) != 0 {
 		t.Fatalf("due %+v errors %v with nothing admitted", due, errs)
 	}
 	f.admit(t, 1)
-	if due, _ := scanRowIngestTables(ctx, f.fs.Client, now); len(due) != 0 {
+	if due, _ := scanRowIngestTables(ctx, f.fs.Client, now, rowIngestDueAge); len(due) != 0 {
 		t.Fatalf("due %+v with a fresh batch", due)
 	}
-	due, errs := scanRowIngestTables(ctx, f.fs.Client, now.Add(rowIngestDueAge+time.Second))
+	due, errs := scanRowIngestTables(ctx, f.fs.Client, now.Add(rowIngestDueAge+time.Second), rowIngestDueAge)
 	if len(errs) != 0 || len(due) != 1 || due[0].bucket != riBucket || due[0].namespace != "ns" || due[0].name != "t" || due[0].table != f.table {
 		t.Fatalf("due %+v errors %v", due, errs)
 	}
+	// a shorter due age makes it due sooner
+	if due, _ := scanRowIngestTables(ctx, f.fs.Client, now.Add(11*time.Second), rowIngestDueAge); len(due) != 0 {
+		t.Fatalf("due %+v after 11s at the default due age", due)
+	}
+	if due, _ := scanRowIngestTables(ctx, f.fs.Client, now.Add(11*time.Second), 10*time.Second); len(due) != 1 {
+		t.Fatalf("due %+v after 11s at a 10s due age", due)
+	}
 	f.mustRun(t)
-	if due, _ := scanRowIngestTables(ctx, f.fs.Client, now.Add(time.Hour)); len(due) != 0 {
+	if due, _ := scanRowIngestTables(ctx, f.fs.Client, now.Add(time.Hour), rowIngestDueAge); len(due) != 0 {
 		t.Fatalf("due %+v after the commit", due)
+	}
+}
+
+// The due age comes from the worker config, a minute when unset.
+func TestRowIngestDueAgeConfig(t *testing.T) {
+	descriptor := NewRowIngestHandler(nil).Descriptor()
+	for _, defaults := range []map[string]*plugin_pb.ConfigValue{descriptor.WorkerDefaultValues, descriptor.WorkerConfigForm.DefaultValues} {
+		if got := rowIngestDueAgeConfig(defaults); got != time.Minute {
+			t.Fatalf("default due age %s", got)
+		}
+	}
+	for value, want := range map[int64]time.Duration{10: 10 * time.Second, 0: 0, -1: time.Minute} {
+		values := map[string]*plugin_pb.ConfigValue{"due_age_seconds": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: value}}}
+		if got := rowIngestDueAgeConfig(values); got != want {
+			t.Fatalf("due_age_seconds %d: %s, want %s", value, got, want)
+		}
+	}
+	if got := rowIngestDueAgeConfig(nil); got != time.Minute {
+		t.Fatalf("unset due age %s", got)
 	}
 }
 
@@ -165,7 +191,7 @@ func TestRowIngestDetectsUntrimmedBatches(t *testing.T) {
 		t.Fatalf("run %+v %v batches %v, want a commit and no trim", result, err, f.batchFiles())
 	}
 
-	due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now())
+	due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now(), rowIngestDueAge)
 	if len(errs) != 0 || len(due) != 1 || !strings.Contains(due[0].reason, "not deleted") {
 		t.Fatalf("due %+v errors %v", due, errs)
 	}
@@ -176,7 +202,7 @@ func TestRowIngestDetectsUntrimmedBatches(t *testing.T) {
 	if n := len(f.snapshots(t)); n != 1 {
 		t.Fatalf("%d snapshots", n)
 	}
-	if due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now()); len(due) != 0 || len(errs) != 0 {
+	if due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now(), rowIngestDueAge); len(due) != 0 || len(errs) != 0 {
 		t.Fatalf("due %+v errors %v after the trim", due, errs)
 	}
 }
