@@ -410,6 +410,14 @@ func TestSignedStreamingUploadWithTrailerLayouts(t *testing.T) {
 			wantErr: errLineTooLong.Error(),
 		},
 		{
+			name: "whitespace padding before the trailer signature",
+			rewrite: func(body string) string {
+				padding := strings.Repeat(strings.Repeat(" ", 1000)+"\r\n", 8)
+				return strings.Replace(body, "x-amz-trailer-signature:", padding+"x-amz-trailer-signature:", 1)
+			},
+			wantErr: errLineTooLong.Error(),
+		},
+		{
 			name: "tampered trailer checksum",
 			rewrite: func(body string) string {
 				return strings.Replace(body, "x-amz-checksum-crc32:", "x-amz-checksum-crc32:A", 1)

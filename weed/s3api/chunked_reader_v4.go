@@ -508,7 +508,7 @@ func readChunkLine(b *bufio.Reader) ([]byte, error) {
 	if len(buf) >= maxLineLength {
 		return nil, errLineTooLong
 	}
-	return trimTrailingWhitespace(buf), nil
+	return buf, nil
 }
 
 // trimTrailingWhitespace - trim trailing white space.
@@ -549,14 +549,15 @@ func parseS3ChunkExtension(buf []byte) ([]byte, []byte) {
 func parseChunkChecksum(b *bufio.Reader, signed bool) (checksumAlgorithm ChecksumAlgorithm, checksum []byte, signedTrailer []byte, trailerSignature []byte, err error) {
 	trailerLength := 0
 	for {
-		bytesRead, err := readChunkLine(b)
+		line, err := readChunkLine(b)
 		if err != nil {
 			return ChecksumAlgorithmNone, nil, nil, nil, err
 		}
-		trailerLength += len(bytesRead) + 1
+		trailerLength += len(line)
 		if signed && trailerLength > maxLineLength {
 			return ChecksumAlgorithmNone, nil, nil, nil, errLineTooLong
 		}
+		bytesRead := trimTrailingWhitespace(line)
 
 		if len(bytesRead) == 0 {
 			if signed && trailerSignature == nil {
