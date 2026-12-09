@@ -235,3 +235,26 @@ func openFDCount() int {
 	}
 	return -1
 }
+
+func TestChunksSurviveAMapRebuiltFromTheIndex(t *testing.T) {
+	dir := t.TempDir()
+	cache := NewTieredChunkCache(2, dir, 64, 1024, nil)
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+	cache.Shutdown()
+
+	// After an unclean exit, or when the .idx and the map share an mtime,
+	// the map is rebuilt from the .idx on reopening.
+	maps, _ := filepath.Glob(filepath.Join(dir, "*.ldb"))
+	for _, m := range maps {
+		if err := os.RemoveAll(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cache = NewTieredChunkCache(2, dir, 64, 1024, nil)
+	defer cache.Shutdown()
+	if !cachedChunk(cache, fid, data) {
+		t.Errorf("the first chunk of a cache file is gone after its map was rebuilt")
+	}
+}

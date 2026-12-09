@@ -240,9 +240,13 @@ func (v *ChunkCacheVolume) readNeedleSliceAt(data []byte, key types.NeedleId, of
 	return n, err
 }
 
+// firstNeedleOffset keeps chunks off offset 0, which a needle map rebuilt
+// from the .idx, as after an unclean exit, reads as a deleted entry.
+const firstNeedleOffset = types.NeedlePaddingSize
+
 func (v *ChunkCacheVolume) WriteNeedle(key types.NeedleId, data []byte) error {
 
-	offset := v.fileSize
+	offset := max(v.fileSize, firstNeedleOffset)
 
 	written, err := v.DataBackend.WriteAt(data, offset)
 	if err != nil {
@@ -251,7 +255,7 @@ func (v *ChunkCacheVolume) WriteNeedle(key types.NeedleId, data []byte) error {
 		return fmt.Errorf("partial written %d, expected %d", written, len(data))
 	}
 
-	v.fileSize += int64(written)
+	v.fileSize = offset + int64(written)
 	extraSize := written % types.NeedlePaddingSize
 	if extraSize != 0 {
 		_, err = v.DataBackend.WriteAt(v.smallBuffer[:types.NeedlePaddingSize-extraSize], offset+int64(written))
@@ -274,7 +278,7 @@ func (v *ChunkCacheVolume) WriteNeedle(key types.NeedleId, data []byte) error {
 // newSpaceFor is how much new disk space WriteNeedle of n bytes takes: what
 // it writes past the blocks the file already holds.
 func (v *ChunkCacheVolume) newSpaceFor(n int) int64 {
-	end := v.fileSize + int64(n)
+	end := max(v.fileSize, firstNeedleOffset) + int64(n)
 	if extra := end % types.NeedlePaddingSize; extra != 0 {
 		end += types.NeedlePaddingSize - extra
 	}
