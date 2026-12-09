@@ -48,7 +48,12 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 		in.release(ctx, t, res)
 		return BatchRef{}, err
 	}
-	if err := in.writeFile(ctx, t.batchesDir(), batchID, state.placement(), data, map[string][]byte{BatchHeaderKey: headerJSON}, batchMime); err != nil {
+	// An upload ends well within the retention of its reservation's
+	// revocation, so a publication after it is told revoked from published.
+	uploadCtx, cancel := context.WithTimeout(ctx, time.Unix(0, res.DeadlineNs).Add(revokedRetention/2).Sub(in.now()))
+	err = in.writeFile(uploadCtx, t.batchesDir(), batchID, state.placement(), data, map[string][]byte{BatchHeaderKey: headerJSON}, batchMime)
+	cancel()
+	if err != nil {
 		in.release(ctx, t, res)
 		return BatchRef{}, err
 	}
@@ -126,23 +131,20 @@ func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, bat
 	return res, state, err
 }
 
-// revokeExpired drops the reservations past their deadline, records their
-// batch IDs as revoked, and returns them.
+// revokeExpired drops the reservations past their deadline, records them as
+// revoked, and returns them.
 func (s *State) revokeExpired(now time.Time) []Reservation {
 	var revoked []Reservation
 	kept := s.Reservations[:0]
 	for _, r := range s.Reservations {
 		if r.DeadlineNs < now.UnixNano() {
 			revoked = append(revoked, r)
-			s.Revoked = append(s.Revoked, r.BatchID)
+			s.recordRevoked(r, now)
 		} else {
 			kept = append(kept, r)
 		}
 	}
 	s.Reservations = kept
-	if n := len(s.Revoked) - maxRevokedKept; n > 0 {
-		s.Revoked = append([]string(nil), s.Revoked[n:]...)
-	}
 	return revoked
 }
 
