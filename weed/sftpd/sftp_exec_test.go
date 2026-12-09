@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -24,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -62,7 +64,7 @@ func newExecTestServer(t *testing.T) *SftpServer {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	return &SftpServer{
+	fs := &SftpServer{
 		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user: &user.User{
@@ -73,6 +75,8 @@ func newExecTestServer(t *testing.T) *SftpServer {
 			},
 		},
 	}
+	fs.downloads = newDownloads(&SFTPServiceOptions{Filer: fs.filerAddr, GrpcDialOption: fs.grpcDialOption})
+	return fs
 }
 
 func TestExecCommands(t *testing.T) {
@@ -180,6 +184,66 @@ func TestFileHashStopsWhenCanceled(t *testing.T) {
 		if _, err := fs.fileHash(ctx, "sha1", p); !errors.Is(err, context.Canceled) {
 			t.Fatalf("hash of %s with a canceled context: err = %v, want context.Canceled", p, err)
 		}
+	}
+}
+
+// One user's hashes read content one at a time however many channels they
+// open, so a file grown far past its data keeps at most one CPU busy. A wait
+// ends with its channel, and another user's hash does not wait.
+func TestFileHashTakesTurnsPerUser(t *testing.T) {
+	fs := newCopyTestServer(t, "127.0.0.1:1", map[string]*filer_pb.Entry{
+		"/home/holes.bin": chunkedEntry(1 << 40),
+		"/home/small.bin": chunkedEntry(10),
+	})
+	fs.user.Permissions = map[string][]string{"/": {"read"}}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	hugeDone := make(chan error, 1)
+	go func() {
+		_, err := fs.fileHash(ctx, "sha1", "/home/holes.bin")
+		hugeDone <- err
+	}()
+
+	held := func() bool {
+		v, ok := fs.downloads.hashing.Load("alice")
+		if !ok {
+			return false
+		}
+		turn := v.(*semaphore.Weighted)
+		if turn.TryAcquire(1) {
+			turn.Release(1)
+			return false
+		}
+		return true
+	}
+	for deadline := time.Now().Add(10 * time.Second); !held(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the hash of the grown file never took the user's turn")
+		}
+	}
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := fs.fileHash(short, "md5", "/home/small.bin"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a second hash by the same user: err = %v, want it to wait until its deadline", err)
+	}
+
+	bob := &SftpServer{
+		filerAddr:      fs.filerAddr,
+		grpcDialOption: fs.grpcDialOption,
+		user:           &user.User{Username: "bob", Uid: 1001, HomeDir: "/", Permissions: map[string][]string{"/": {"read"}}},
+		downloads:      fs.downloads,
+	}
+	zeros := sha1.Sum(make([]byte, 10))
+	if sum, err := bob.fileHash(context.Background(), "sha1", "/home/small.bin"); err != nil || sum != hex.EncodeToString(zeros[:]) {
+		t.Fatalf("another user's hash = %s, %v", sum, err)
+	}
+
+	stop()
+	if err := <-hugeDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("hash of the grown file: err = %v, want context.Canceled", err)
+	}
+	if sum, err := fs.fileHash(context.Background(), "sha1", "/home/small.bin"); err != nil || sum != hex.EncodeToString(zeros[:]) {
+		t.Fatalf("hash after the turn was released = %s, %v", sum, err)
 	}
 }
 
