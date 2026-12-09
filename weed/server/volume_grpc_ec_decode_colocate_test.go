@@ -20,7 +20,8 @@ import (
 
 // With -dir.idx the decode moves the rebuilt .idx next to the .dat for the
 // mount. If that move fails, the decode must fail so the caller keeps the
-// shards rather than mounting whatever the data dir holds.
+// shards, still covered by their .ecsum, rather than mounting whatever the
+// data dir holds.
 func TestVolumeEcShardsToVolume_FailsWhenIndexCannotBeCoLocated(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "data")
@@ -70,8 +71,10 @@ func TestVolumeEcShardsToVolume_FailsWhenIndexCannotBeCoLocated(t *testing.T) {
 	datStat, err := os.Stat(dataBase + ".dat")
 	require.NoError(t, err)
 	ecCtx := erasure_coding.BackgroundECContext()
-	_, err = erasure_coding.WriteEcFiles(dataBase, ecCtx)
+	prot, err := erasure_coding.WriteEcFiles(dataBase, ecCtx)
 	require.NoError(t, err)
+	sidecar := erasure_coding.BitrotSidecarPath(dataBase, 0)
+	require.NoError(t, erasure_coding.SaveBitrotSidecar(sidecar, prot))
 	require.NoError(t, erasure_coding.WriteSortedFileFromIdx(idxBase, ".ecx"))
 	require.NoError(t, os.WriteFile(idxBase+".ecj", nil, 0o644))
 	require.NoError(t, volume_info.SaveVolumeInfo(dataBase+".vif", &volume_server_pb.VolumeInfo{
@@ -99,4 +102,6 @@ func TestVolumeEcShardsToVolume_FailsWhenIndexCannotBeCoLocated(t *testing.T) {
 	require.ErrorContains(t, err, "co-locate rebuilt index")
 	_, statErr := os.Stat(idxBase + ".idx")
 	require.NoError(t, statErr, "the rebuilt index must stay in the index dir")
+	_, statErr = os.Stat(sidecar)
+	require.NoError(t, statErr, "the kept shards must keep their bitrot sidecar")
 }

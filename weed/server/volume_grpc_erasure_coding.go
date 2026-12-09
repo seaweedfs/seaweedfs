@@ -1643,13 +1643,6 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		return nil, fmt.Errorf("WriteIdxFileFromEcIndex %s: %v", v.IndexBaseFileName(), err)
 	}
 
-	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
-	// re-encode cannot mistake a stale .ecsum for protection.
-	removeBitrotSidecars(dataBaseFileName)
-	if indexBaseFileName != dataBaseFileName {
-		removeBitrotSidecars(indexBaseFileName)
-	}
-
 	if err := vs.store.CompactVolumeFiles(
 		needle.VolumeId(req.VolumeId),
 		v.Collection,
@@ -1685,6 +1678,13 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 				return nil, fmt.Errorf("co-locate rebuilt index %s -> %s: %w", idxSrc, idxDst, moveErr)
 			}
 		}
+	}
+
+	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
+	// re-encode cannot mistake a stale .ecsum for protection.
+	removeBitrotSidecars(dataBaseFileName)
+	if indexBaseFileName != dataBaseFileName {
+		removeBitrotSidecars(indexBaseFileName)
 	}
 
 	return &volume_server_pb.VolumeEcShardsToVolumeResponse{}, nil
