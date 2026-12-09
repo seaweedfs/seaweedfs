@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -54,8 +55,8 @@ func parseAvroSchema(text []byte) (*avroType, error) {
 	if err := dec.Decode(&root); err != nil {
 		return nil, errors.New("writer schema is not JSON")
 	}
-	if dec.More() {
-		return nil, errors.New("writer schema holds more than one JSON value")
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("writer schema has text after its JSON value")
 	}
 	p := &avroSchemaParser{named: map[string]*avroType{}}
 	return p.parse(root, "", 0)

@@ -298,6 +298,8 @@ func TestAvroContainerRejects(t *testing.T) {
 		{"malformed final row", cat(good, ocfBlock(2, cat(row(3), []byte{0x80}))), 4, "a: Avro data ends inside a value"},
 		{"writer schema not a record", cat(ocfHeader(`"long"`, "null"), ocfBlock(1, row(1))), 0, "must be a record"},
 		{"writer schema not JSON", cat(ocfHeader(`{`, "null"), ocfBlock(1, row(1))), 0, "not JSON"},
+		{"writer schema with a trailing brace", cat(ocfHeader(schema+"}", "null"), ocfBlock(1, row(1))), 0, "text after its JSON value"},
+		{"writer schema with a second value", cat(ocfHeader(schema+" {}", "null"), ocfBlock(1, row(1))), 0, "text after its JSON value"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
