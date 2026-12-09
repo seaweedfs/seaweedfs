@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,6 +135,11 @@ func (tables *testTables) replace(t *testing.T, name string) {
 	}
 	createForeignTable(t, tables, name, testRecordType, nil)
 	tables.appendSnapshot(t, name)
+}
+
+// leftMark is the mark a topic leaving table name put on its record, or nil.
+func (tables *testTables) leftMark(name string) []byte {
+	return tables.filer.Get(path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace), name).GetExtended()[s3tables.ExtendedKeyTopicDetached]
 }
 
 func testTableBucketARN(t *testing.T) string {
@@ -392,6 +398,57 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	if stored := f.topicConf(t).Table; stored != nil {
 		t.Fatalf("detached topic still names %v", stored)
 	}
+	// each table left is marked, so a copier past its last look at topic.conf cannot publish to it
+	for _, name := range []string{"events", "other"} {
+		if mark := tables.leftMark(name); string(mark) != fenceTestTopic.String() {
+			t.Fatalf("table %s left with mark %q", name, mark)
+		}
+	}
+
+	// coming back lets the copier publish again
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("table taken back still marked %q", mark)
+	}
+}
+
+// A copier whose lease lapsed can publish after the broker's snapshot check;
+// the broker marks the table in a write conditioned on what that check read,
+// so the publish fails the mark and the topic stays on its table.
+func TestTopicStaysOnATableAPublishLandsOnWhileLeaving(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	tableDir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	published := false
+	tables.filer.OnUpdate = func(dir, name string) {
+		if dir == tableDir && name == "events" && !published {
+			published = true
+			tables.appendSnapshot(t, "events")
+		}
+	}
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("detach while a publish landed: %v, want Unavailable", err)
+	}
+	if !published {
+		t.Fatal("the detach wrote nothing to the table after its check")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v after a publish landed during the detach", f.topicConf(t).Table)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("table holding a snapshot marked %q", mark)
+	}
+	// the retry sees the snapshot
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("detach retry: %v, want FailedPrecondition", err)
+	}
 }
 
 // The catalog sees its own answers through the broker's filers unwrapped,
@@ -531,6 +588,9 @@ func TestTopicTableChangeChecksItsLockBeforeSaving(t *testing.T) {
 	}
 	if !topictable.SameTable(f.topicConf(t).Table, events) {
 		t.Fatalf("stored table %v after a detach that lost its lock", f.topicConf(t).Table)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("the topic stays on its table, marked %q", mark)
 	}
 	if writerErr != nil {
 		t.Fatalf("the writer did not get the lapsed lock: %v", writerErr)

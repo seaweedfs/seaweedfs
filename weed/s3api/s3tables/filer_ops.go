@@ -215,6 +215,7 @@ func (h *S3TablesHandler) removeExtendedAttributes(ctx context.Context, client f
 var catalogRecordKeys = []string{
 	ExtendedKeyMetadata, ExtendedKeyMetadataVersion, ExtendedKeyPolicy, ExtendedKeyTags, ExtendedKeyEntryType,
 	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving,
+	ExtendedKeyTopicDetached,
 }
 
 // removeExtendedAttributesIf drops the given attributes only while they still
@@ -387,6 +388,7 @@ var s3tablesExtendedKeys = []string{
 	ExtendedKeyDeleting,
 	ExtendedKeyMoving,
 	ExtendedKeyVectorPolicy,
+	ExtendedKeyTopicDetached,
 }
 
 // SnapshotExtended captures an entry's attributes as an UpdateEntry

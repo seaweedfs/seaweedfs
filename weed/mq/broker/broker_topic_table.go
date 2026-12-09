@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -166,6 +168,9 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 	if err := topictable.CheckSchema(metadata.CurrentSchema(), schema); err != nil {
 		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
 	}
+	if err := b.unmarkTopicTable(ctx, bucket, tt); err != nil {
+		return "", status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s: let topic %s back: %v", tt.Namespace, tt.Name, bucket, t, err)
+	}
 	return metadata.TableUUID().String(), nil
 }
 
@@ -261,7 +266,8 @@ func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t to
 // one, only while tt holds no snapshot: its history would be stranded with no
 // topic to read or trim it. A table its owner has dropped holds nothing, and
 // neither does another table created at the name since: only a UUID other
-// than the one recorded proves that, a changed property does not.
+// than the one recorded proves that, a changed property does not. The empty
+// table is left marked, as markTopicTableLeft does.
 func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) error {
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err != nil {
@@ -269,6 +275,14 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 	}
 	if b.topicTables == nil {
 		return status.Errorf(codes.Unavailable, "no table catalog")
+	}
+	// read before the snapshot check, so the mark lands only on the record that check saw
+	var checked *filer_pb.Entry
+	if err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
+		checked = entry
+		return false, nil
+	}); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
 	}
 	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, []string{tt.Namespace}, tt.Name, "")
 	var tableErr *s3tables.S3TablesError
@@ -296,7 +310,85 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 	if n := len(metadata.Snapshots()); n > 0 {
 		return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
 	}
+	return b.markTopicTableLeft(ctx, t, bucket, tt, checked)
+}
+
+// markTopicTableLeft marks tt, the empty table topic t leaves, in a write
+// conditioned on its record being the one checked. A copier whose lease
+// lapsed after its last look at topic.conf either published first, failing
+// this write, or finds the mark, or has its own conditional write failed by it.
+func (b *MessageQueueBroker) markTopicTableLeft(ctx context.Context, t topic.Topic, bucket string, tt *mq_pb.TopicTable, checked *filer_pb.Entry) error {
+	err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
+		if checked == nil || !bytes.Equal(entry.Extended[s3tables.ExtendedKeyMetadata], checked.Extended[s3tables.ExtendedKeyMetadata]) {
+			return false, errTopicTableMoved
+		}
+		entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(t.String())
+		return true, nil
+	})
+	if errors.Is(err, errTopicTableMoved) || errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.FailedPrecondition {
+		return status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s changed while topic %s was leaving it, try again", tt.Namespace, tt.Name, bucket, t)
+	}
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "mark table %s.%s in table bucket %s left by topic %s: %v", tt.Namespace, tt.Name, bucket, t, err)
+	}
 	return nil
+}
+
+var errTopicTableMoved = errors.New("table changed since its check")
+
+// unmarkTopicTable lets the copier of a topic naming tt publish to it again.
+func (b *MessageQueueBroker) unmarkTopicTable(ctx context.Context, bucket string, tt *mq_pb.TopicTable) error {
+	err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
+		if _, marked := entry.Extended[s3tables.ExtendedKeyTopicDetached]; !marked {
+			return false, nil
+		}
+		delete(entry.Extended, s3tables.ExtendedKeyTopicDetached)
+		return true, nil
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// keepTopicTableIfNamed unmarks tt, the table a configure that failed after
+// releaseTopicTable was leaving, while topic.conf still names it.
+func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topicConfTimeout)
+	defer cancel()
+	conf, err := b.fca.ReadTopicConfFromFiler(ctx, t)
+	if err != nil || !topictable.SameTable(conf.Table, tt) {
+		return
+	}
+	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
+	if err == nil {
+		err = b.unmarkTopicTable(ctx, bucket, tt)
+	}
+	if err != nil {
+		glog.Warningf("topic %s stays on table %s.%s, still marked as left: %v", t, tt.Namespace, tt.Name, err)
+	}
+}
+
+// withTopicTableEntry reads tt's catalog record and, when change reports
+// one, writes it back conditioned on the attributes read.
+func (b *MessageQueueBroker) withTopicTableEntry(ctx context.Context, bucket string, tt *mq_pb.TopicTable, change func(*filer_pb.Entry) (bool, error)) error {
+	dir, name := util.FullPath(s3tables.GetTablePath(bucket, tt.Namespace, tt.Name)).DirAndName()
+	return b.tableFilers.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if err != nil {
+			return err
+		}
+		entry := resp.Entry
+		expected := s3tables.SnapshotExtended(entry.Extended)
+		if entry.Extended == nil {
+			entry.Extended = map[string][]byte{}
+		}
+		if changed, err := change(entry); err != nil || !changed {
+			return err
+		}
+		_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry, ExpectedExtended: expected})
+		return err
+	})
 }
 
 func isNoSuchTable(err error) bool {

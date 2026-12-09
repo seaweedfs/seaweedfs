@@ -136,6 +136,12 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
 				return nil, nil, err
 			}
+			left := resp.Table
+			defer func() {
+				if err != nil {
+					b.keepTopicTableIfNamed(ctx, t, left)
+				}
+			}()
 		}
 		if table != nil && (tableChanged || schemaChanged) {
 			recordType := resp.MessageRecordType
@@ -191,6 +197,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
 			return nil, nil, err
 		}
+		defer func() {
+			if err != nil {
+				b.keepTopicTableIfNamed(ctx, t, prevTable)
+			}
+		}()
 	}
 	if table != nil {
 		tableUUID, err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType)
