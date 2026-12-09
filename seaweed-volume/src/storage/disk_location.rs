@@ -1394,8 +1394,9 @@ impl DiskLocation {
     /// Leaves out the shards shorter than the size most of the volume's shard
     /// files on this disk share, for an encode whose `.vif` records no source
     /// size to check them against (`EcVolume::add_shard` does that otherwise).
-    /// The majority counts every local shard file, mounted or not, so a shard
-    /// left out at startup stays out when a later pass retries it alone.
+    /// The majority counts every non-empty local shard file, mounted or not,
+    /// so a shard left out at startup stays out when a later pass retries it
+    /// alone.
     /// Without a strict majority it keeps them all. The skipped files stay on
     /// disk. Mirrors Go's skipShortEcShards.
     fn skip_short_ec_shards(
@@ -1427,7 +1428,9 @@ impl DiskLocation {
         let mut sizes: HashMap<String, u64> = HashMap::new();
         for sid in 0..MAX_SHARD_COUNT {
             let path = format!("{}.ec{:02}", base, sid);
-            if let Ok(m) = fs::metadata(&path) {
+            if let Ok(m) = fs::metadata(&path)
+                && m.len() > 0
+            {
                 sizes.insert(file_name(&path), m.len());
             }
         }
@@ -3249,6 +3252,25 @@ mod tests {
         loc.load_ec_shards_with_idx_dir(vid, "", &[(short, 4)], &idx_dir)
             .unwrap();
         assert_ec_shards_mounted(&loc, vid, &base, &[0, 7, 11], &[4]);
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_majority_ignores_empty_shard_files() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(84);
+        let shard_size = 3 * 1024 * 1024;
+        let (loc, base) = load_short_shard_fixture(
+            &tmp,
+            vid,
+            0,
+            &[
+                (0, shard_size),
+                (1, shard_size),
+                (2, shard_size / 3),
+                (3, 0),
+            ],
+        );
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 1], &[2]);
     }
 
     #[test]
