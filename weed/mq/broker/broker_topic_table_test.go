@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"path"
 	"strings"
@@ -868,6 +869,33 @@ func TestTopicLeavesATableReplacedAtItsName(t *testing.T) {
 		if got := f.topicConf(t).Table; !topictable.SameTable(got, requestedTopicTable(request, nil)) {
 			t.Fatalf("stored %v after leaving for %v", got, request)
 		}
+	}
+}
+
+// A configure failing after its topic left a table replaced at its name
+// leaves that table's mark alone: the topic never marked it.
+func TestTopicLeavingAReplacedTableKeepsItsMark(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	tables.replace(t, "events")
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+	extended[s3tables.ExtendedKeyTopicDetached] = []byte("another topic")
+	tables.filer.Put(dir, "events", extended)
+	createForeignTable(t, tables, "other", testRecordType, nil)
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "other")}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("move to a foreign table: %v, want FailedPrecondition", err)
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v after a failed move", f.topicConf(t).Table)
+	}
+	if mark := tables.leftMark("events"); string(mark) != "another topic" {
+		t.Fatalf("replacement table's mark is %q after a failed move", mark)
 	}
 }
 

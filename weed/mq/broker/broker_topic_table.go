@@ -267,14 +267,15 @@ func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t to
 // topic to read or trim it. A table its owner has dropped holds nothing, and
 // neither does another table created at the name since: only a UUID other
 // than the one recorded proves that, a changed property does not. The empty
-// table is left marked, as markTopicTableLeft does.
-func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) error {
+// table is left marked, as markTopicTableLeft does; marked reports a mark
+// may have been written.
+func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) (marked bool, err error) {
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err != nil {
-		return status.Errorf(codes.FailedPrecondition, "topic %s table: %v", t, err)
+		return false, status.Errorf(codes.FailedPrecondition, "topic %s table: %v", t, err)
 	}
 	if b.topicTables == nil {
-		return status.Errorf(codes.Unavailable, "no table catalog")
+		return false, status.Errorf(codes.Unavailable, "no table catalog")
 	}
 	// read before the snapshot check, so the mark lands only on the record that check saw
 	var checked *filer_pb.Entry
@@ -282,7 +283,7 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 		checked = entry
 		return false, nil
 	}); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
+		return false, status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
 	}
 	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, []string{tt.Namespace}, tt.Name, "")
 	var tableErr *s3tables.S3TablesError
@@ -293,24 +294,24 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 			registered, err = s3tables.TableRegistered(ctx, client, bucket, tt.Namespace, tt.Name)
 			return err
 		}); lookupErr != nil {
-			return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, lookupErr)
+			return false, status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, lookupErr)
 		}
 		if registered {
-			return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s exists but its policy keeps the broker from reading it, so topic %s cannot leave it", tt.Namespace, tt.Name, bucket, t)
+			return false, status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s exists but its policy keeps the broker from reading it, so topic %s cannot leave it", tt.Namespace, tt.Name, bucket, t)
 		}
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
+		return false, status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
 	}
 	if loaded := metadata.TableUUID().String(); tt.TableUuid != "" && loaded != tt.TableUuid {
 		glog.V(0).Infof("topic %s leaves table %s.%s in table bucket %s: it is now table %s, not %s", t, tt.Namespace, tt.Name, bucket, loaded, tt.TableUuid)
-		return nil
+		return false, nil
 	}
 	if n := len(metadata.Snapshots()); n > 0 {
-		return status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
+		return false, status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
 	}
-	return b.markTopicTableLeft(ctx, t, bucket, tt, checked)
+	return true, b.markTopicTableLeft(ctx, t, bucket, tt, checked)
 }
 
 // markTopicTableLeft marks tt, the empty table topic t leaves, in a write
