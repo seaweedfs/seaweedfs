@@ -144,7 +144,7 @@ func (l *tableLocks) release() {
 	}
 }
 
-func (l *tableLocks) lock(lockName string) (TableLock, error) {
+func (l *tableLocks) lock(ctx context.Context, lockName string) (TableLock, error) {
 	if l.held != nil {
 		if l.held.Key() != lockName {
 			return nil, fmt.Errorf("%w: the entry takes %s, not %s", ErrTableLockMismatch, lockName, l.held.Key())
@@ -155,7 +155,7 @@ func (l *tableLocks) lock(lockName string) (TableLock, error) {
 		return l.taken, nil
 	}
 	l.release()
-	taken, err := cluster.NewLockClientVia(l.client).NewBlockingLongLivedLockWithin(lockName, tableLockOwner, 0, tableLockWait)
+	taken, err := cluster.NewLockClientVia(l.client).NewBlockingLongLivedLockContext(ctx, lockName, tableLockOwner, 0, tableLockWait)
 	if err != nil {
 		return nil, fmt.Errorf("take table lock %s: %w", lockName, err)
 	}
@@ -167,7 +167,7 @@ func (l *tableLocks) lock(lockName string) (TableLock, error) {
 // table lock. The entry read before the lock was taken is written as is: one
 // that changed meanwhile fails the compare and is read again.
 func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, entry *filer_pb.Entry) (retry bool, err error) {
-	lock, err := l.lock(lockName)
+	lock, err := l.lock(ctx, lockName)
 	if err != nil {
 		return false, err
 	}

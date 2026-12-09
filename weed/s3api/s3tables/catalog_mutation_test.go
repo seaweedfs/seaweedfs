@@ -298,3 +298,20 @@ func TestCreateTakesOverAnOrphanIngestAttribute(t *testing.T) {
 	require.NotNil(t, created)
 	assert.NotEqual(t, orphan, created)
 }
+
+// A mutation waiting for a table lock another writer holds stops when its
+// request ends, writing nothing.
+func TestCatalogMutationStopsWaitingWithItsContext(t *testing.T) {
+	fs, tablePath, lockName := startMarkedTable(t, true)
+	held, err := cluster.NewLockClientVia(fs.Client).NewBlockingLongLivedLockWithin(lockName, "worker", 0, time.Second)
+	require.NoError(t, err)
+	defer held.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err = MutateCatalogEntry(ctx, fs.Client, tablePath, nil, increment)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), 3*time.Second)
+	assert.Equal(t, 0, counterOf(fs))
+}
