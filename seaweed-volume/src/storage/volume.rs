@@ -7122,13 +7122,17 @@ fn rename_or_copy(src: &str, dst: &str) -> io::Result<()> {
         Err(e) if e.raw_os_error() != Some(libc::EXDEV) => return Err(e),
         Err(_) => {}
     }
-    fs::copy(src, dst)?;
-    // fsync the destination before dropping the source, matching Go's out.Sync().
-    if let Err(e) = OpenOptions::new()
-        .write(true)
-        .open(dst)
+    // Copy under a temp name so a crash never leaves a partial dst.
+    let tmp = format!("{}.tmp", dst);
+    let staged = fs::copy(src, &tmp)
+        .and_then(|_| OpenOptions::new().write(true).open(&tmp))
         .and_then(|f| f.sync_all())
-    {
+        .and_then(|()| fs::rename(&tmp, dst));
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fsync_dir(dst) {
         let _ = fs::remove_file(dst);
         return Err(e);
     }
@@ -10741,6 +10745,40 @@ mod tests {
             v.live_meta_idx_size_for_test(),
             Some(1001 * NEEDLE_MAP_ENTRY_SIZE as u64)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_replaces_dst() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(shm) = tempfile::Builder::new()
+            .prefix("rename-or-copy-")
+            .tempdir_in("/dev/shm")
+        else {
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, b"").unwrap();
+        if fs::rename(&probe, shm.path().join("probe")).is_ok() {
+            return;
+        }
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        let before = fs::metadata(&dst).unwrap().ino();
+
+        rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"index-bytes");
+        assert_ne!(
+            fs::metadata(&dst).unwrap().ino(),
+            before,
+            "dst rewritten in place"
+        );
+        assert!(!shm.path().join("a.idx.tmp").exists());
     }
 
     #[test]
