@@ -148,13 +148,21 @@ func testMetadata(t testing.TB) []byte {
 // putTable stores an unmarked Iceberg table record at testTablePath.
 func putTable(t testing.TB, fs *s3tablestest.MemFiler) {
 	t.Helper()
+	putTableRecord(t, fs, "metadata", map[string]any{"fullMetadata": json.RawMessage(testMetadata(t))})
+}
+
+// putTableRecord stores an unmarked Iceberg table record created now at
+// testTablePath, with its metadata under key.
+func putTableRecord(t testing.TB, fs *s3tablestest.MemFiler, key string, metadata any) {
+	t.Helper()
 	record, err := json.Marshal(map[string]any{
 		"name":            "t",
 		"namespace":       "ns",
 		"format":          s3tables.FormatIceberg,
 		"ownerAccountId":  testOwner,
 		"metadataVersion": 1,
-		"metadata":        map[string]any{"fullMetadata": json.RawMessage(testMetadata(t))},
+		"createdAt":       time.Now(),
+		key:               metadata,
 	})
 	if err != nil {
 		t.Fatal(err)
