@@ -60,12 +60,12 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	})
 	unlock()
 	unlockTable()
-	if err != nil {
-		return nil, err
-	}
 	// topic.conf no longer names them, so their drain needs neither the lock nor its deadline
 	if len(replaced) > 0 {
 		b.drainReplacedPartitions(request.Topic, replaced)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
@@ -127,6 +127,14 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
+			if tableHeld != nil && request.Table != nil && table != nil {
+				mark, markErr := b.topicTableMark(ctx, table)
+				if markErr != nil {
+					glog.Warningf("topic %s: read table %s.%s's mark: %v", t, table.Namespace, table.Name, markErr)
+				} else if err := b.takeTopicTableMark(ctx, t, table, mark); err != nil {
+					return nil, nil, err
+				}
+			}
 			return resp, replaced, nil
 		}
 		if tableChanged && resp.Table != nil {
@@ -175,10 +183,12 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, nil, fmt.Errorf("update topic conf: %w", err)
 		}
-		b.takeTopicTableMark(ctx, t, table, takenMark)
 
 		// Invalidate topic cache since we just updated the topic
 		b.invalidateTopicCache(t)
+		if err := b.takeTopicTableMark(ctx, t, table, takenMark); err != nil {
+			return nil, nil, err
+		}
 
 		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v table=%v)", request.Topic, repaired, schemaChanged, retentionChanged, tableChanged)
 		return resp, replaced, nil
@@ -246,7 +256,6 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 		return nil, nil, fmt.Errorf("configure topic: %w", err)
 	}
-	b.takeTopicTableMark(ctx, t, table, takenMark)
 
 	// Invalidate topic cache since we just created/updated the topic
 	b.invalidateTopicCache(t)
@@ -261,5 +270,6 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 	glog.V(0).Infof("ConfigureTopic: topic %s partition assignments: %v", request.Topic, resp.BrokerPartitionAssignments)
 
-	return resp, replaced, nil
+	// the saved ranges replaced the old ones whether or not the mark comes off
+	return resp, replaced, b.takeTopicTableMark(ctx, t, table, takenMark)
 }

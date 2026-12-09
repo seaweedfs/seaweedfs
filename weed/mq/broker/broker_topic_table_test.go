@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -590,6 +591,50 @@ func TestTopicTakesBackATableItsRecordSpellsInCapitals(t *testing.T) {
 	}
 	if mark := tables.leftMark("events"); mark != nil {
 		t.Fatalf("table taken back still marked %q", mark)
+	}
+}
+
+// A take-back that saved topic.conf but could not take the table's mark off
+// fails, and the same configure again takes the mark off.
+func TestTopicTakeBackThatLeavesItsMarkFailsAndIsRetried(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// every write of the table's record loses its compare, so the unmark gives up
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	bumps := 0
+	tables.filer.OnUpdate = func(updateDir, name string) {
+		if updateDir != dir || name != "events" {
+			return
+		}
+		bumps++
+		extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+		extended[s3tables.ExtendedKeyMaintenanceStatus] = []byte(strconv.Itoa(bumps))
+		tables.filer.Put(dir, "events", extended)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("take-back that left the table marked: %v, want Unavailable", err)
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v", f.topicConf(t).Table)
+	}
+	if tables.leftMark("events") == nil {
+		t.Fatal("the unmark landed through a filer refusing it")
+	}
+
+	tables.filer.OnUpdate = nil
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("the same configure again left the table marked %q", mark)
 	}
 }
 

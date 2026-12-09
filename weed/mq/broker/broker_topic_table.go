@@ -190,11 +190,11 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 // takeTopicTableMark removes mark, the left mark ensureTopicTable found on
 // tt, once topic.conf names tt, so the topic's copier may publish to it
 // again. A mark written since is left. A failure leaves the table named and
-// marked: the copier then fails its runs until the topic leaves the table
-// and comes back.
-func (b *MessageQueueBroker) takeTopicTableMark(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, mark string) {
+// marked, and is returned as Unavailable: the same configure again, taking
+// the table writer's lock, removes the mark.
+func (b *MessageQueueBroker) takeTopicTableMark(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, mark string) error {
 	if mark == "" {
-		return
+		return nil
 	}
 	// topic.conf is saved, so a caller giving up now must not leave the mark
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topicConfTimeout)
@@ -204,8 +204,28 @@ func (b *MessageQueueBroker) takeTopicTableMark(ctx context.Context, t topic.Top
 		err = b.unmarkTopicTable(ctx, bucket, tt, mark)
 	}
 	if err != nil {
-		glog.Warningf("topic %s is back on table %s.%s, still marked as left: %v", t, tt.Namespace, tt.Name, err)
+		return status.Errorf(codes.Unavailable, "topic %s is saved on table %s.%s, but the table is still marked as left, so its copier refuses it; configure the topic with the table again: %v", t, tt.Namespace, tt.Name, err)
 	}
+	return nil
+}
+
+// topicTableMark is the left mark tt's record carries while it is still the
+// table tt records, or "".
+func (b *MessageQueueBroker) topicTableMark(ctx context.Context, tt *mq_pb.TopicTable) (mark string, err error) {
+	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
+	if err != nil {
+		return "", err
+	}
+	err = b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
+		if tt.TableUuid == "" || s3tables.SameTableUUID(s3tables.RecordTableUUID(entry), tt.TableUuid) {
+			mark = string(entry.Extended[s3tables.ExtendedKeyTopicDetached])
+		}
+		return false, nil
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return "", nil
+	}
+	return mark, err
 }
 
 // topicTableLockWait bounds how long a configure waits for the table writer,
@@ -293,7 +313,18 @@ func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t to
 	if err != nil {
 		return true
 	}
-	return stored.Table != nil && !topictable.SameTable(requestedTopicTable(request.Table, stored.Table), stored.Table)
+	if stored.Table == nil {
+		return false
+	}
+	if !topictable.SameTable(requestedTopicTable(request.Table, stored.Table), stored.Table) {
+		return true
+	}
+	// naming its table again takes off a mark a take-back or a detach left on it
+	if b.topicTables == nil {
+		return false
+	}
+	mark, err := b.topicTableMark(ctx, stored.Table)
+	return err == nil && mark != ""
 }
 
 // releaseTopicTable lets topic t leave its table tt, for no table or another
