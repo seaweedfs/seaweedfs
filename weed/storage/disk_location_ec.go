@@ -347,6 +347,10 @@ func (l *DiskLocation) loadEcShards(shards []string, collection string, vid need
 		}
 
 		ecVolume, err := l.LoadEcShard(collection, vid, erasure_coding.ShardId(shardId))
+		if errors.Is(err, erasure_coding.ErrShortShard) {
+			glog.Warningf("leaving ec shard %v unmounted: %v", shard, err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("failed to load ec shard %v: %w", shard, err)
 		}
@@ -503,6 +507,10 @@ func (l *DiskLocation) loadEcShardsWithIdxDir(shards []string, collection string
 		}
 
 		ecVolume, err := l.loadEcShardWithIdxDir(collection, vid, erasure_coding.ShardId(shardId), idxDir)
+		if errors.Is(err, erasure_coding.ErrShortShard) {
+			glog.Warningf("leaving ec shard %v unmounted: %v", shard, err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("failed to load ec shard %v: %w", shard, err)
 		}
