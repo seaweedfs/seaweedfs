@@ -349,3 +349,32 @@ func TestAvroRowLimit(t *testing.T) {
 	_, err := v.Decode(FormatAvro, cat(ocfHeader(schema, "null"), ocfBlock(MaxRows, data), ocfBlock(1, []byte{2})))
 	wantError(t, err, MaxRows+1, "", "more than 500000 rows")
 }
+
+func TestAvroEmptyItemLimit(t *testing.T) {
+	elem := &iceberg.StructType{FieldList: []iceberg.NestedField{{ID: 4, Name: "a", Type: iceberg.PrimitiveTypes.Int64}}}
+	v := mustValidator(t, iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "l", Type: &iceberg.ListType{ElementID: 3, Element: elem}},
+		iceberg.NestedField{ID: 2, Name: "pad", Type: iceberg.PrimitiveTypes.Binary},
+	))
+	schema := `{"type":"record","name":"Row","fields":[{"name":"l","type":{"type":"array","items":{"type":"record","name":"E","fields":[]}}},{"name":"pad","type":"bytes"}]}`
+	// Every row lists n items that take no bytes, fewer than the bytes the
+	// last row pads the block with.
+	payload := func(rows, n int) []byte {
+		var data []byte
+		for i := 1; i <= rows; i++ {
+			data = append(binary.AppendVarint(data, int64(n)), 0)
+			pad := 0
+			if i == rows {
+				pad = n
+			}
+			data = avroBytes(data, make([]byte, pad))
+		}
+		return cat(ocfHeader(schema, "null"), ocfBlock(int64(rows), data))
+	}
+	batch := mustDecode(t, v, FormatAvro, payload(2, maxEmptyItems/2))
+	if got := batch.Record.Column(0).(*array.List).ListValues().Len(); got != maxEmptyItems {
+		t.Fatalf("decoded %d list items, want %d", got, maxEmptyItems)
+	}
+	_, err := v.Decode(FormatAvro, payload(2, maxEmptyItems/2+1))
+	wantError(t, err, 2, "", "too many empty items")
+}

@@ -253,7 +253,8 @@ func (d *avroData) readString() (string, error) {
 	return string(b), nil
 }
 
-// readBlocks reads an array's or a map's blocks of items.
+// readBlocks reads an array's or a map's blocks of items. Items that take no
+// bytes count against maxEmptyItems, since only bytes bound the others.
 func (d *avroData) readBlocks(empty bool, item func() error) error {
 	for {
 		count, err := d.readLong()
@@ -272,11 +273,13 @@ func (d *avroData) readBlocks(empty bool, item func() error) error {
 				return err
 			}
 		}
-		if count > int64(len(d.buf)-d.pos) {
-			if !empty || int64(d.emptyItems)+count > maxEmptyItems {
-				return errors.New("Avro block declares more items than it holds")
+		if empty {
+			if int64(d.emptyItems)+count > maxEmptyItems {
+				return errors.New("Avro data holds too many empty items")
 			}
 			d.emptyItems += int(count)
+		} else if count > int64(len(d.buf)-d.pos) {
+			return errors.New("Avro block declares more items than it holds")
 		}
 		for ; count > 0; count-- {
 			if err := item(); err != nil {
