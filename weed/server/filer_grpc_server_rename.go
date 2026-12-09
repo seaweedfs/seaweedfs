@@ -38,17 +38,28 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
 
+	if req.LockName != "" || req.LockToken != "" {
+		oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
+		newPath := util.FullPath(filepath.ToSlash(req.NewDirectory)).Child(req.NewName)
+		return fs.atomicRenameEntryUnderLock(ctx, req, oldPath, newPath)
+	}
+	return fs.atomicRenameEntry(ctx, req, true)
+}
+
+// atomicRenameEntry renames on this filer. A routed rename may be forwarded
+// to, or have been forwarded from, its source's write owner.
+func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	oldPath := oldParent.Child(req.OldName)
-	if req.IsMoved {
+	if routed && req.IsMoved {
 		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
 			return nil, err
 		}
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
-		if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
+		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
 			if resp, handled, forwardErr := fs.forwardAtomicRenameEntry(ctx, req, oldPath); handled {
 				return resp, forwardErr
 			}
@@ -93,12 +104,12 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		}
 
 		if moveErr := fs.moveEntry(ctx, nil, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
-			return false, fmt.Errorf("%s/%s move error: %v", req.OldDirectory, req.OldName, moveErr)
+			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
 		}
 		return fs.filer.TransactionCovers(ctx, oldParent.Child(req.OldName), newParent.Child(req.NewName)) && retryableRename(oldEntry, effects), nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, lockRefusalStatus(err)
 	}
 	lastEventTsNs := fs.finishRename(afterCommitCtx, effects, req.Signatures)
 	if req.IsMoved {
@@ -111,21 +122,31 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 
 	glog.V(1).Infof("StreamRenameEntry %v", req)
 
+	if req.LockName != "" || req.LockToken != "" {
+		oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
+		newPath := util.FullPath(filepath.ToSlash(req.NewDirectory)).Child(req.NewName)
+		return fs.streamRenameEntryUnderLock(req, stream, oldPath, newPath)
+	}
+	return fs.streamRenameEntry(stream.Context(), req, stream, true)
+}
+
+// streamRenameEntry renames on this filer; see atomicRenameEntry for routed.
+func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routed bool) (err error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	oldPath := oldParent.Child(req.OldName)
-	if req.IsMoved {
-		if err := fs.checkForwardedWrite(stream.Context(), entryRouteKey(oldPath)); err != nil {
+	if routed && req.IsMoved {
+		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
 			return err
 		}
 	}
-	if err := fs.filer.CanRename(stream.Context(), oldParent, newParent, req.OldName); err != nil {
+	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
 		// Exclusive and conditional creates land on the write owner, so a
 		// source missing here may only not have replicated yet: the owner
 		// renames it. A scoped rename stays local, since the owner would skip
 		// the scope's checks.
-		if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(stream.Context()) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
+		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
 			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, oldPath); handled {
 				return forwardErr
 			}
@@ -134,11 +155,14 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	}
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
-	fs.filer.FetchMissingRemoteParents(stream.Context(), newParent.Child(req.NewName))
+	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 
 	afterCommitCtx := context.Background()
-	if scopeKeepOnly(stream.Context()) {
+	if scopeKeepOnly(ctx) {
 		afterCommitCtx = withScopeKeepOnly(afterCommitCtx)
+	}
+	if lockName := filer.HeldLock(ctx); lockName != "" {
+		afterCommitCtx = filer.WithHeldLock(afterCommitCtx, lockName)
 	}
 	var held *renameResponseBuffer
 	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
@@ -190,12 +214,12 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 			responses = held
 		}
 		if moveErr := fs.moveEntry(ctx, responses, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
-			return false, fmt.Errorf("%s/%s move error: %v", req.OldDirectory, req.OldName, moveErr)
+			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
 		}
 		return held != nil && retryableRename(oldEntry, effects), nil
 	})
 	if err != nil {
-		return err
+		return lockRefusalStatus(err)
 	}
 	if held == nil {
 		return sendForwardedRenameEnd(req, stream, fs.finishRename(afterCommitCtx, effects, req.Signatures))
@@ -457,7 +481,7 @@ func (fs *FilerServer) moveEntry(ctx context.Context, stream filer_pb.SeaweedFil
 		}
 		return nil
 	}, signatures, skipTargetLookup, metadataEvents, pendingChunkDeletes, pendingRemoteCopies); err != nil {
-		return fmt.Errorf("fail to move %s => %s: %v", oldParent.Child(entry.Name()), newParent.Child(newName), err)
+		return fmt.Errorf("fail to move %s => %s: %w", oldParent.Child(entry.Name()), newParent.Child(newName), err)
 	}
 
 	return nil
@@ -527,6 +551,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		case !existingTarget.IsDirectory() && entry.IsDirectory():
 			return fmt.Errorf("%s: %w", existingTarget.FullPath, filer_pb.ErrExistingIsFile)
 		}
+	}
+	if err := filer.CheckLockMark(ctx, sourceEntry, nil); err != nil {
+		return err
+	}
+	if err := filer.CheckLockMark(ctx, existingTarget, entry); err != nil {
+		return err
 	}
 
 	// a remote-only entry is copied on the remote before anything changes:

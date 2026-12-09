@@ -565,6 +565,13 @@ func (f *Filer) RefusesConflictingCommits(path util.FullPath) bool {
 	return ok && fsw.refusesConflictingCommits(path)
 }
 
+// DefaultStoreHolds reports whether the entry at path is kept in the default
+// store, the one whose signature peers compare.
+func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return !ok || fsw.getActualStore(path) == fsw.defaultStore
+}
+
 // OverwritesAtOnce reports whether an entry inserted at path replaces what is
 // stored there at once and whole: the default store says that its inserts do,
 // and it holds the entry.
@@ -659,6 +666,12 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			if oldEntry, oldFromStore, findErr = f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
 			}
+		}
+	}
+
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
+			return err
 		}
 	}
 
@@ -800,6 +813,9 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	}
 	if current != nil && current.IsDirectory() {
 		return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+	}
+	if err := CheckLockMark(ctx, current, entry); err != nil {
+		return err
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
@@ -1071,6 +1087,11 @@ func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool, oldFromStore bool) (err error) {
 	if entry.FullPath.HasDotSegment() {
 		return fmt.Errorf("invalid path %s", entry.FullPath)
+	}
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
+			return err
+		}
 	}
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {
