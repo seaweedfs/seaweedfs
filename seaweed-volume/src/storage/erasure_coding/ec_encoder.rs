@@ -39,8 +39,12 @@ pub fn write_ec_files(
     let idx_base = volume_file_name(idx_dir, collection, volume_id);
     let idx_path = format!("{}.idx", idx_base);
 
-    // Create sorted .ecx from .idx
-    write_sorted_ecx_from_idx(&idx_path, &format!("{}.ecx", base))?;
+    // The .ecx is staged now and renamed into place only after the shards
+    // are synced: the loader drops shards that have no .ecx while the .dat is
+    // still there, so a crash mid-encode never leaves a mountable set.
+    let ecx_path = format!("{}.ecx", base);
+    let staged_ecx_path = format!("{}.tmp", ecx_path);
+    write_sorted_ecx_from_idx(&idx_path, &staged_ecx_path)?;
 
     // Encode .dat into shards
     let dat_file = File::open(&dat_path)?;
@@ -83,10 +87,15 @@ pub fn write_ec_files(
         },
     )?;
 
-    // Close all shards
     for shard in &mut shards {
+        shard.try_clone_file()?.sync_all()?;
         shard.close();
     }
+    if let Some(shard) = shards.first() {
+        crate::storage::volume::fsync_dir(&shard.file_name())?;
+    }
+    std::fs::rename(&staged_ecx_path, &ecx_path)?;
+    crate::storage::volume::fsync_dir(&ecx_path)?;
 
     // Write the generation-0 bitrot sidecar (`<base>.ecsum`). Finalizing each
     // builder yields covered_size (== total bytes written to that shard) and
@@ -626,6 +635,7 @@ pub(crate) fn write_sorted_ecx_from_idx(idx_path: &str, ecx_path: &str) -> io::R
     for &(key, offset, size) in &entries {
         idx::write_index_entry(&mut ecx_file, key, offset, size)?;
     }
+    ecx_file.sync_all()?;
 
     Ok(())
 }
@@ -1142,6 +1152,30 @@ mod tests {
                 mm
             );
         }
+    }
+
+    #[test]
+    fn test_encode_publishes_staged_ecx() {
+        let tmp = make_volume_with_needles(5);
+        let dir = tmp.path().to_str().unwrap();
+        write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+
+        let idx_len = std::fs::metadata(format!("{}/1.idx", dir)).unwrap().len();
+        assert_eq!(
+            std::fs::metadata(format!("{}/1.ecx", dir)).unwrap().len(),
+            idx_len
+        );
+        assert!(!std::path::Path::new(&format!("{}/1.ecx.tmp", dir)).exists());
+    }
+
+    #[test]
+    fn test_encode_failure_leaves_ecx_unpublished() {
+        let tmp = make_volume_with_needles(5);
+        let dir = tmp.path().to_str().unwrap();
+        std::fs::remove_file(format!("{}/1.dat", dir)).unwrap();
+
+        assert!(write_ec_files(dir, dir, "", VolumeId(1), 10, 4).is_err());
+        assert!(!std::path::Path::new(&format!("{}/1.ecx", dir)).exists());
     }
 
     // encode_sample_volume writes a small volume and EC-encodes it, returning

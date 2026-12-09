@@ -3497,6 +3497,7 @@ impl VolumeServer for VolumeGrpcService {
                 let _ = std::fs::remove_file(format!("{}.ec{:02}", base, i));
             }
             let _ = std::fs::remove_file(format!("{}.ecx", base));
+            let _ = std::fs::remove_file(format!("{}.ecx.tmp", base));
             let _ = std::fs::remove_file(
                 crate::storage::erasure_coding::ec_bitrot::bitrot_sidecar_path(&base, 0),
             );
