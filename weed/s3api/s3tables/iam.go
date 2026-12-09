@@ -48,6 +48,34 @@ func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identit
 	return len(identityPolicyNames) > 0
 }
 
+// iamGrant reports whether the caller's IAM policies allow action on resource,
+// whose tags and bucket tags ctx carries for aws:ResourceTag and
+// s3tables:TableBucketTag conditions.
+type iamGrant func(action, resource string, ctx *PolicyContext) bool
+
+// iamGrantFor is the caller's IAM grant, or nil for a caller shouldUseIAM keeps
+// on inline actions.
+func (h *S3TablesHandler) iamGrantFor(r *http.Request) iamGrant {
+	policyNames := getIdentityPolicyNames(r)
+	if !h.shouldUseIAM(r, getIdentityActions(r), policyNames) {
+		return nil
+	}
+	return func(action, resource string, ctx *PolicyContext) bool {
+		requestContext := buildIAMRequestContext(r, getIdentityClaims(r), nil)
+		if requestContext == nil {
+			requestContext = make(map[string]interface{})
+		}
+		for key, value := range ctx.ResourceTags {
+			requestContext["aws:ResourceTag/"+key] = value
+		}
+		for key, value := range ctx.TableBucketTags {
+			requestContext["s3tables:TableBucketTag/"+key] = value
+		}
+		allowed, err := h.authorizeIAMActionIn(r, policyNames, action, requestContext, resource)
+		return err == nil && allowed
+	}
+}
+
 // defaultAllowFor reports whether the open-by-default fallback applies: only for
 // trusted tooling or when no principal was resolved at all. A resolved identity
 // — the configured anonymous identity included — is scoped by its grant and
@@ -108,6 +136,11 @@ func extractSessionToken(r *http.Request) string {
 }
 
 func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resources ...string) (bool, error) {
+	return h.authorizeIAMActionIn(r, identityPolicyNames, action, buildIAMRequestContext(r, getIdentityClaims(r), requestTags), resources...)
+}
+
+// authorizeIAMActionIn is authorizeIAMAction under a built request context.
+func (h *S3TablesHandler) authorizeIAMActionIn(r *http.Request, identityPolicyNames []string, action string, requestContext map[string]interface{}, resources ...string) (bool, error) {
 	if h.iamAuthorizer == nil {
 		err := fmt.Errorf("nil iamAuthorizer in authorizeIAMAction")
 		glog.V(2).Infof("S3Tables: %v", err)
@@ -127,7 +160,6 @@ func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyName
 
 	sessionToken := extractSessionToken(r)
 
-	requestContext := buildIAMRequestContext(r, getIdentityClaims(r), requestTags)
 	policyNames := identityPolicyNames
 	if len(policyNames) == 0 {
 		policyNames = getIdentityPolicyNames(r)
@@ -230,6 +262,14 @@ func getIdentityClaims(r *http.Request) map[string]interface{} {
 	return claims
 }
 
+// tagConditionKey reports a condition key only the request's or the
+// catalog's tags may set.
+func tagConditionKey(key string) bool {
+	return key == "aws:TagKeys" || strings.HasPrefix(key, "aws:RequestTag/") ||
+		strings.HasPrefix(key, "aws:ResourceTag/") || strings.HasPrefix(key, "s3tables:TableBucketTag/") ||
+		strings.HasPrefix(key, "s3vectors:VectorBucketTag/")
+}
+
 func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requestTags map[string]string) map[string]interface{} {
 	ctx := make(map[string]interface{})
 	for key, value := range requestTags {
@@ -255,7 +295,8 @@ func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requ
 		if strings.HasPrefix(k, "jwt:") {
 			continue
 		}
-		if _, exists := ctx[k]; !exists {
+		// A claim may not stand in for a tag the request or catalog lacks.
+		if _, exists := ctx[k]; !exists && !tagConditionKey(k) {
 			ctx[k] = v
 		}
 		jwtKey := "jwt:" + k
