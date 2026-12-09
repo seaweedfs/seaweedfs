@@ -130,7 +130,8 @@ func (p *Partitioner) partition(values []any, human []string) Partition {
 
 // value is the transformed partition value of row, nil when null.
 func (src *partitionSource) value(rec arrow.RecordBatch, row int) (iceberg.Literal, error) {
-	if _, ok := src.field.Transform.(iceberg.VoidTransform); ok {
+	switch src.field.Transform.(type) {
+	case iceberg.VoidTransform, *iceberg.VoidTransform:
 		return nil, nil
 	}
 	arr := rec.Column(src.path[0])
