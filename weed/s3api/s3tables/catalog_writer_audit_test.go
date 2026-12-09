@@ -27,6 +27,7 @@ var catalogKeyNames = map[string]bool{
 	"ExtendedKeyDeleting":          true,
 	"ExtendedKeyMoving":            true,
 	"ExtendedKeyIngest":            true,
+	"ExtendedKeyTopicDetached":     true,
 	"ExtS3TablesPrefix":            true,
 	"SnapshotExtended":             true,
 	"snapshotExtended":             true,

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -611,10 +610,15 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 // it with a retryable metadata version conflict.
 // newMetadataLocation is the absolute location of the new metadata file
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
-// the S3 Tables catalog stores.
-func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
+// the S3 Tables catalog stores. A table entry carrying fence, when set, is
+// refused, and so is one gaining it before the update lands.
+func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation, fence string) error {
 	var mutateErr error
 	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		if _, fenced := entry.Extended[fence]; fence != "" && fenced {
+			mutateErr = fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableMarkedLeft)
+			return mutateErr
+		}
 		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)
 		return mutateErr
 	})
@@ -665,7 +669,7 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadat
 	} else {
 		metadataObj = make(map[string]json.RawMessage)
 	}
-	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !sameTableUUID(stored, staged) {
+	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !s3tables.SameTableUUID(stored, staged) {
 		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
@@ -724,15 +728,6 @@ func icebergTableUUID(fullMetadata []byte) string {
 		return ""
 	}
 	return meta.TableUUID
-}
-
-func sameTableUUID(a, b string) bool {
-	ua, errA := uuid.Parse(a)
-	ub, errB := uuid.Parse(b)
-	if errA != nil || errB != nil {
-		return a == b
-	}
-	return ua == ub
 }
 
 func metadataVersionXattr(version int) []byte {

@@ -677,13 +677,11 @@ type commitOptions struct {
 	// save is how the metadata file is written
 	save saveOptions
 	// beforeUpdate runs once the metadata file is saved, right before the
-	// table update; its error stops the commit, or retries it when it is
-	// errCommitStale
+	// table update; its error stops the commit
 	beforeUpdate func() error
+	// fence is an attribute of the table entry that refuses the update
+	fence string
 }
-
-// errCommitStale is an attempt that took too long to reach its table update.
-var errCommitStale = errors.New("commit attempt is stale")
 
 func (h *Handler) commitWithOptions(
 	ctx context.Context,
@@ -766,10 +764,6 @@ func (h *Handler) commitWithOptions(
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
 				cleanupCancel()
-				if errors.Is(err, errCommitStale) && attempt < maxRetries-1 {
-					glog.V(1).Infof("iceberg maintenance: %s/%s: %v, retrying (attempt %d)", bucketName, tablePath, err, attempt)
-					continue
-				}
 				return fmt.Errorf("before table update (attempt %d): %w", attempt, err)
 			}
 		}
@@ -777,7 +771,7 @@ func (h *Handler) commitWithOptions(
 		// Update the table entry's xattr with new metadata (CAS on version)
 		tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 		newMetadataLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", newMetadataFileName)
-		err = updateTableMetadataXattr(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation)
+		err = updateTableMetadataXattr(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation, opts.fence)
 		if err != nil {
 			// Use a detached context for cleanup so staged files are removed
 			// even if the original context was canceled.
