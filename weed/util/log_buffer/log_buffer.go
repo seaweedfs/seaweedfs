@@ -207,7 +207,7 @@ type LogBuffer struct {
 	// advance the flushed watermark or wake subscribers as if it had landed.
 	flushDroppedBytes atomic.Int64
 	loopsDone         sync.WaitGroup // loopFlush and loopInterval signal exit
-	isAllFlushed      bool
+	isAllFlushed      atomic.Bool
 	flushChan         chan *dataToFlush
 	flushBudget       *flushBudget
 	flushSeq          uint64     // seal counter, assigned under the write lock
@@ -815,7 +815,7 @@ func (logBuffer *LogBuffer) GetLastFlushedOffset() int64 {
 
 // IsAllFlushed returns true if all data in the buffer has been flushed, after calling ShutdownLogBuffer().
 func (logBuffer *LogBuffer) IsAllFlushed() bool {
-	return logBuffer.isAllFlushed
+	return logBuffer.isAllFlushed.Load()
 }
 
 // queueFlush hands a sealed window to loopFlush. The caller holds writeMu
@@ -869,7 +869,7 @@ func (logBuffer *LogBuffer) loopFlush() {
 			close(d.done)
 		}
 	}
-	logBuffer.isAllFlushed = true
+	logBuffer.isAllFlushed.Store(true)
 }
 
 func (logBuffer *LogBuffer) loopInterval() {

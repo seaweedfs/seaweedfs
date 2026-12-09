@@ -15,6 +15,7 @@ import (
 	transport "github.com/Jille/raft-grpc-transport"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
@@ -170,7 +171,13 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	registerMaxVolumeIdCommand()
 
 	var err error
-	transporter := raft.NewGrpcTransporter(option.GrpcDialOption)
+	// gRPC backs off for up to two minutes between dials of a peer that is
+	// down, far longer than the election timeout the peer has once it is back
+	// up to hear from the leader. Dial raft peers every few seconds.
+	transporter := raft.NewGrpcTransporter(option.GrpcDialOption, grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 3 * time.Second},
+		MinConnectTimeout: 5 * time.Second,
+	}))
 	glog.V(0).Infof("Starting RaftServer with %v", option.ServerAddr)
 
 	if !option.RaftResumeState {
