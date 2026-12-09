@@ -1398,8 +1398,9 @@ impl DiskLocation {
     /// The majority counts every non-empty local shard file, mounted or not,
     /// so a shard left out at startup stays out when a later pass retries it
     /// alone.
-    /// Without a strict majority it keeps them all. The skipped files stay on
-    /// disk. Mirrors Go's skipShortEcShards.
+    /// Without a strict majority, or when the sibling `.vif` lookup is
+    /// ambiguous, it keeps them all. The skipped files stay on disk. Mirrors
+    /// Go's skipShortEcShards.
     fn skip_short_ec_shards(
         &self,
         shards: &[(String, ShardId)],
@@ -1407,12 +1408,10 @@ impl DiskLocation {
         vid: VolumeId,
         idx_dir: &str,
     ) -> Vec<(String, ShardId)> {
-        let recorded = ec_encode_vif(&self.directory, idx_dir, &self.store_dirs, collection, vid)
-            .ok()
-            .flatten()
-            .map_or(0, |vi| vi.dat_file_size);
-        if recorded > 0 {
-            return shards.to_vec();
+        match ec_encode_vif(&self.directory, idx_dir, &self.store_dirs, collection, vid) {
+            Ok(Some(vi)) if vi.dat_file_size > 0 => return shards.to_vec(),
+            Err(()) => return shards.to_vec(),
+            _ => {}
         }
         let file_name = |p: &str| {
             std::path::Path::new(p)
@@ -3297,6 +3296,66 @@ mod tests {
 
         let name = format!("{}.ec00", vid.0);
         loc.load_ec_shards_with_idx_dir(vid, "", &[(name, 0)], owner_dir)
+            .unwrap();
+        assert_ec_shards_mounted(&loc, vid, &base, &[0], &[]);
+    }
+
+    #[test]
+    fn test_load_ec_shards_with_idx_dir_keeps_shards_when_sibling_vif_ambiguous() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(86);
+        let shard_size = 3 * 1024 * 1024;
+        let path = |name: &str| {
+            let p = tmp.path().join(name);
+            fs::create_dir_all(&p).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let (dir, sibling_a, sibling_b, idx) = (path("d"), path("a"), path("b"), path("idx"));
+        for (sibling, encode_ts_ns) in [(&sibling_a, 1), (&sibling_b, 2)] {
+            let vif = VifVolumeInfo {
+                ec_shard_config: Some(crate::storage::volume::VifEcShardConfig {
+                    data_shards: 10,
+                    parity_shards: 4,
+                    encode_ts_ns,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            fs::write(
+                format!("{}.vif", volume_file_name(sibling, "", vid)),
+                serde_json::to_string(&vif).unwrap(),
+            )
+            .unwrap();
+        }
+        write_sized(&format!("{}.ecx", volume_file_name(&idx, "", vid)), 0);
+
+        let base = volume_file_name(&dir, "", vid);
+        let local = VifVolumeInfo {
+            version: 3,
+            dat_file_size: 25 * 1024 * 1024 + 100,
+            ..Default::default()
+        };
+        fs::write(
+            format!("{}.vif", base),
+            serde_json::to_string(&local).unwrap(),
+        )
+        .unwrap();
+        write_sized(&format!("{}.ec00", base), shard_size);
+        write_sized(&format!("{}.ec01", base), 2 * shard_size);
+        write_sized(&format!("{}.ec02", base), 2 * shard_size);
+        let mut loc = DiskLocation::new(
+            &dir,
+            &idx,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.store_dirs = vec![dir.clone(), sibling_a, sibling_b];
+
+        let name = format!("{}.ec00", vid.0);
+        loc.load_ec_shards_with_idx_dir(vid, "", &[(name, 0)], &idx)
             .unwrap();
         assert_ec_shards_mounted(&loc, vid, &base, &[0], &[]);
     }
