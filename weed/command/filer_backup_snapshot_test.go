@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -77,6 +78,43 @@ func TestInitialSnapshotSkipsSyncCursors(t *testing.T) {
 	want := []string{"/data", "/data/a.txt", "/etc", "/etc/seaweedfs", "/etc/seaweedfs/filer.conf"}
 	if strings.Join(created, ",") != strings.Join(want, ",") {
 		t.Fatalf("seeded %v, want %v", created, want)
+	}
+}
+
+func seedLiveTree(t *testing.T, dirs map[string][]*filer_pb.Entry, dataSink sink.ReplicationSink) error {
+	t.Helper()
+	filerAddr, _ := startFiler(t, &snapshotListFiler{dirs: dirs})
+	filerSource := &source.FilerSource{}
+	if err := filerSource.DoInitialize("localhost:1", filerAddr.ToGrpcAddress(), "/", false); err != nil {
+		t.Fatal(err)
+	}
+	_, err := runInitialSnapshot(filerAddr.ToGrpcAddress(), filerSource, "/", "/", nil, nil, nil, nil, dataSink, false, nil)
+	return err
+}
+
+func seededKeys(sink *recordSink) string {
+	var created []string
+	for key := range sink.created {
+		created = append(created, key)
+	}
+	sort.Strings(created)
+	return strings.Join(created, ",")
+}
+
+func TestInitialSnapshotSkipsMultipartUploadParts(t *testing.T) {
+	dirs := map[string][]*filer_pb.Entry{
+		"/":                        {{Name: "buckets", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets":                 {{Name: "bkt", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/bkt":             {{Name: ".uploads", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, {Name: "obj", Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/bkt/.uploads":    {{Name: "u1", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/bkt/.uploads/u1": {{Name: "0001_x.part", Attributes: &filer_pb.FuseAttributes{}}},
+	}
+	sink := &recordSink{created: map[string]*filer_pb.Entry{}}
+	if err := seedLiveTree(t, dirs, sink); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := seededKeys(sink), "/buckets,/buckets/bkt,/buckets/bkt/.uploads,/buckets/bkt/obj"; got != want {
+		t.Fatalf("seeded %s, want %s", got, want)
 	}
 }
 

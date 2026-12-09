@@ -575,7 +575,7 @@ func runInitialSnapshot(
 		// check).
 		if parent == filer.SystemLogDir || strings.HasPrefix(parent, filer.SystemLogDir+"/") ||
 			source == filer.SystemLogDir || strings.HasPrefix(source, filer.SystemLogDir+"/") ||
-			isSyncCursor(sourceKey) {
+			isSyncCursor(sourceKey) || isMultipartUploadDir(parent+"/") {
 			return nil
 		}
 		if matchesExcludePath(parent, excludePaths) || matchesExcludePath(source, excludePaths) {
