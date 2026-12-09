@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"os"
+	"path"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -69,6 +70,15 @@ func TestLoadAllEcShardsSkipsShortShardByMajorityWithoutVifSize(t *testing.T) {
 	l, base := loadShortShardFixture(t, vid, 0, map[int]int64{
 		0: shardSize, 4: shardSize / 3, 7: shardSize, 11: shardSize,
 	})
+	assertEcShardsMounted(t, l, vid, base, []int{0, 7, 11}, []int{4})
+
+	short := path.Base(base + erasure_coding.ToExt(4))
+	if err := l.loadEcShards([]string{short}, "", vid, nil); err != nil {
+		t.Fatalf("loadEcShards: %v", err)
+	}
+	if err := l.loadEcShardsWithIdxDir([]string{short}, "", vid, l.IdxDirectory, nil); err != nil {
+		t.Fatalf("loadEcShardsWithIdxDir: %v", err)
+	}
 	assertEcShardsMounted(t, l, vid, base, []int{0, 7, 11}, []int{4})
 }
 

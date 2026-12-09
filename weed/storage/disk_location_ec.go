@@ -335,7 +335,7 @@ func (l *DiskLocation) UnloadEcShard(vid needle.VolumeId, shardId erasure_coding
 
 func (l *DiskLocation) loadEcShards(shards []string, collection string, vid needle.VolumeId, onShardLoad func(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, ecVolume *erasure_coding.EcVolume)) (err error) {
 
-	for _, shard := range shards {
+	for _, shard := range l.skipShortEcShards(shards, collection, vid) {
 		shardId, err := strconv.ParseInt(path.Ext(shard)[3:], 10, 64)
 		if err != nil {
 			return fmt.Errorf("failed to parse ec shard name %v: %w", shard, err)
@@ -493,7 +493,7 @@ func (l *DiskLocation) loadAllEcShards(onShardLoad func(collection string, vid n
 // failure so the caller can log and continue with other volumes.
 func (l *DiskLocation) loadEcShardsWithIdxDir(shards []string, collection string, vid needle.VolumeId, idxDir string, onShardLoad func(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, ecVolume *erasure_coding.EcVolume)) error {
 
-	for _, shard := range shards {
+	for _, shard := range l.skipShortEcShards(shards, collection, vid) {
 		ext := path.Ext(shard)
 		if len(ext) < 4 {
 			return fmt.Errorf("unexpected ec shard name %v", shard)
@@ -593,7 +593,6 @@ func (l *DiskLocation) handleFoundEcxFile(shards []string, collection string, vo
 	// A load failure (corrupt/locked .ecx, EMFILE, transient I/O) is not proof
 	// the shards are disposable -- validateEcVolume already decided they may be
 	// the only copy. Release FDs but keep the files for retry; never delete here.
-	shards = l.skipShortEcShards(shards, collection, volumeId)
 	if err := l.loadEcShards(shards, collection, volumeId, onShardLoad); err != nil {
 		glog.Warningf("Failed to load EC shards for volume %d: %v; keeping files for retry", volumeId, err)
 		l.unloadEcVolume(volumeId)
@@ -601,35 +600,41 @@ func (l *DiskLocation) handleFoundEcxFile(shards []string, collection string, vo
 	}
 }
 
-// skipShortEcShards leaves out the shards shorter than the size most local
-// shards share, for an encode whose .vif records no source size to check them
-// against (AddEcVolumeShard does that otherwise). Without a strict majority it
-// keeps them all. The skipped files stay on disk.
+// skipShortEcShards leaves out the shards shorter than the size most of the
+// volume's shard files on this disk share, for an encode whose .vif records no
+// source size to check them against (AddEcVolumeShard does that otherwise).
+// The majority counts every local shard file, mounted or not, so a shard left
+// out at startup stays out when a later pass retries it alone. Without a
+// strict majority it keeps them all. The skipped files stay on disk.
 func (l *DiskLocation) skipShortEcShards(shards []string, collection string, vid needle.VolumeId) []string {
 	if info, _ := l.ecEncodeVolumeInfo(collection, vid); info.GetDatFileSize() > 0 {
 		return shards
 	}
-	sizes := make([]int64, len(shards))
+	base := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
+	sizes := make(map[string]int64)
 	counts := make(map[int64]int)
-	for i, shard := range shards {
-		fi, err := os.Stat(path.Join(l.Directory, shard))
+	for i := 0; i < erasure_coding.MaxShardCount; i++ {
+		fi, err := os.Stat(base + erasure_coding.ToExt(i))
 		if err != nil {
-			return shards
+			continue
 		}
-		sizes[i] = fi.Size()
-		counts[sizes[i]]++
+		sizes[path.Base(base+erasure_coding.ToExt(i))] = fi.Size()
+		counts[fi.Size()]++
 	}
 	var majority int64
 	for size, n := range counts {
-		if n*2 > len(shards) {
+		if n*2 > len(sizes) {
 			majority = size
 		}
 	}
+	if majority == 0 {
+		return shards
+	}
 	var kept []string
-	for i, shard := range shards {
-		if sizes[i] < majority {
+	for _, shard := range shards {
+		if size, ok := sizes[path.Base(shard)]; ok && size < majority {
 			glog.Warningf("ec volume %d: %s is %d bytes, short of the %d bytes the other local shards have; leaving it unmounted",
-				vid, path.Join(l.Directory, shard), sizes[i], majority)
+				vid, path.Join(l.Directory, shard), size, majority)
 			continue
 		}
 		kept = append(kept, shard)
