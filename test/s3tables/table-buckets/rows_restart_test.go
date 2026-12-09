@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +27,9 @@ func weedBinary(t *testing.T) string {
 	}
 	bin := filepath.Join(t.TempDir(), "weed")
 	build := exec.Command("go", "build", "-o", bin, "github.com/seaweedfs/seaweedfs/weed")
+	// the in-process cluster changes the working directory
+	_, source, _, _ := runtime.Caller(0)
+	build.Dir = filepath.Dir(source)
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	require.NoError(t, build.Run(), "build weed")
 	return bin
