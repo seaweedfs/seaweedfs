@@ -12,8 +12,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func lockNameServedBy(t *testing.T, ring *lock_manager.LockRing, primary pb.ServerAddress) string {
@@ -188,13 +186,13 @@ func TestCreateEntryUnderLockForwardedToPrimary(t *testing.T) {
 		t.Fatalf("stale token through A: resp=%v err=%v, want LOCK_NOT_HELD from B", resp, err)
 	}
 
-	// A forward reaching a filer that is not the primary is refused, not
-	// forwarded again.
+	// A forward reaching a filer that is not the primary is not forwarded
+	// again; the rings disagree, so the sender may retry.
 	moved := lockedCreate(refused, name, token)
 	moved.IsMoved = true
 	resp, err = c.fsA.CreateEntry(ringPeerCtx(), moved)
-	if err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD || c.exists(refused) {
-		t.Fatalf("forwarded create on a non-primary: resp=%v err=%v, want LOCK_NOT_HELD", resp, err)
+	if !filer_pb.IsLockUnsettled(err) || c.exists(refused) {
+		t.Fatalf("forwarded create on a non-primary: resp=%v err=%v, want a lock-unsettled Unavailable", resp, err)
 	}
 }
 
@@ -461,8 +459,17 @@ func TestCreateEntryUnderLockDuringHandoff(t *testing.T) {
 
 	p := util.FullPath("/test/handoff")
 	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, locked.RenewToken))
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("create during a handoff: resp=%v err=%v, want Unavailable", resp, err)
+	if !filer_pb.IsLockUnsettled(err) {
+		t.Fatalf("create during a handoff: resp=%v err=%v, want a lock-unsettled Unavailable", resp, err)
+	}
+	if _, found := store.entries[string(p)]; found {
+		t.Fatal("the create reached the local store")
+	}
+
+	fs.filer.Dlm.LockRing.SetSnapshot(nil, 3)
+	resp, err = fs.CreateEntry(context.Background(), lockedCreate(p, name, locked.RenewToken))
+	if !filer_pb.IsLockUnsettled(err) {
+		t.Fatalf("create with an empty ring: resp=%v err=%v, want a lock-unsettled Unavailable", resp, err)
 	}
 	if _, found := store.entries[string(p)]; found {
 		t.Fatal("the create reached the local store")
