@@ -503,6 +503,8 @@ type saveOptions struct {
 	// durable fsyncs the volume upload, whatever the path's storage rule
 	// says, and the filer entry before either replies.
 	durable bool
+	// requireNoTtl fails the write when the path resolves to a TTL.
+	requireNoTtl bool
 }
 
 // saveFilerFile saves a file to the filer, inline when it is small and as
@@ -532,17 +534,27 @@ func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	}
 
 	resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
-		Directory: dir,
-		Entry:     entry,
-		Fsync:     opts.durable,
+		Directory:    dir,
+		Entry:        entry,
+		Fsync:        opts.durable,
+		RequireNoTtl: opts.requireNoTtl,
 	})
 	if err != nil {
 		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
 	}
-	if resp.Error != "" {
-		return fmt.Errorf("create entry %s/%s: %s", dir, fileName, resp.Error)
+	if resp.Error != "" || resp.ErrorCode != filer_pb.FilerError_OK {
+		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, filerResponseError(resp.ErrorCode, resp.Error))
 	}
 	return nil
+}
+
+// filerResponseError is the error a filer response carries, wrapping the
+// sentinel of its code.
+func filerResponseError(code filer_pb.FilerError, msg string) error {
+	if sentinel := filer_pb.FilerErrorToSentinel(code); sentinel != nil {
+		return fmt.Errorf("%w: %s", sentinel, msg)
+	}
+	return errors.New(msg)
 }
 
 // uploadFilerChunks writes content to volume servers, assigning through the
@@ -553,12 +565,13 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			Count:            int32(count),
 			Path:             fullPath,
 			ExpectedDataSize: expectedDataSize,
+			RequireNoTtl:     opts.requireNoTtl,
 		})
 		if err != nil {
 			return nil, nil, err
 		}
-		if resp.Error != "" {
-			return nil, nil, errors.New(resp.Error)
+		if err := filer_pb.AssignVolumeResponseError(resp); err != nil {
+			return nil, nil, err
 		}
 		if resp.Location == nil || resp.FileId == "" {
 			return nil, nil, fmt.Errorf("assign volume returned no location")
@@ -613,9 +626,20 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
 // the S3 Tables catalog stores.
 func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
+	return updateTableMetadataXattrWith(ctx, client, tableDir, expectedVersion, newFullMetadata, newMetadataLocation, commitOptions{})
+}
+
+// updateTableMetadataXattrWith is updateTableMetadataXattr under the table
+// lock opts.held, when set, also applying opts.catalog to the entry in the
+// same write. A held lock the filer no longer honors fails it unretried.
+func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string, opts commitOptions) error {
 	var mutateErr error
-	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+	held := opts.held
+	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, held, func(entry *filer_pb.Entry) error {
 		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)
+		if mutateErr == nil && opts.catalog != nil {
+			mutateErr = opts.catalog(entry)
+		}
 		return mutateErr
 	})
 	switch {
@@ -623,6 +647,8 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		return nil
 	case mutateErr != nil && errors.Is(err, mutateErr):
 		return err
+	case held != nil && (errors.Is(err, filer_pb.ErrLockNotHeld) || errors.Is(err, s3tables.ErrTableLockMismatch)):
+		return fmt.Errorf("%w: %w", errTableLockLost, err)
 	case errors.Is(err, s3tables.ErrConcurrentUpdate), errors.Is(err, filer_pb.ErrLockNotHeld), errors.Is(err, s3tables.ErrTableLockMismatch):
 		return fmt.Errorf("%w: table metadata changed during update: %v", errMetadataVersionConflict, err)
 	case errors.Is(err, filer_pb.ErrNotFound):
