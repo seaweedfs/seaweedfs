@@ -18,6 +18,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 REGION = "us-east-1"
 VOLUME_SERVERS = 3
+ROW_INGEST_JOB = "s3tables_row_ingest"
 CREDENTIALS = {
     "admin": "admin-secret",
     "writer": "writer-secret",
@@ -94,7 +95,8 @@ def free_ports(count):
 
 
 class Cluster:
-    def __init__(self, impl, directory, weed, master, filer, filer_http, s3, iceberg, volumes, processes):
+    def __init__(self, impl, directory, weed, master, filer, filer_http, s3, iceberg, volumes, processes,
+                 start, admin):
         self.impl = impl
         self.directory = directory
         self.weed = weed
@@ -105,6 +107,8 @@ class Cluster:
         self.iceberg = f"http://127.0.0.1:{iceberg}"
         self.volumes = volumes  # volume.list names a server by ip:port; shell commands want ip:port.grpc
         self.processes = processes
+        self.start = start
+        self.admin = admin
 
     def client(self, service, user="admin"):
         return boto3.client(service, endpoint_url=self.endpoint, region_name=REGION,
@@ -112,8 +116,22 @@ class Cluster:
                             config=Config(connect_timeout=5, read_timeout=60, retries={"max_attempts": 0},
                                           s3={"addressing_style": "path"}))
 
-    def shell(self, *commands):
-        """Runs weed shell commands under the shell lock and returns their output."""
+    def stop(self, name):
+        """Stops a cluster process by its PID; start(name) runs it again with the same arguments."""
+        stop(self.processes[name])
+
+    def restart_volume(self, server):
+        """Stops the volume server at ip:port and starts it again on its data directory."""
+        name = f"volume{list(self.volumes).index(server)}"
+        self.stop(name)
+        self.start(name)
+        grpc = int(self.volumes[server].rsplit(".", 1)[1])
+        wait_for(lambda: listening(grpc) and server in self.topology(), {name: self.processes[name]},
+                 f"{name} did not register again")
+
+    def shell(self, *commands, check=True):
+        """Runs weed shell commands under the shell lock and returns their output; with
+        check=False returns (ok, output) instead of failing."""
         script = ["lock", *commands, "unlock"]
         result = subprocess.run(
             [self.weed, "shell", f"-master={self.master}", f"-filer={self.filer}"],
@@ -121,9 +139,45 @@ class Cluster:
             cwd=self.directory)
         with (self.directory / "shell.log").open("a") as log:
             log.write(f"$ {commands}\n{result.stdout}{result.stderr}\n")
-        if result.returncode != 0 or re.search(r"(?m)^(error|unknown command)", result.stderr):
+        ok = result.returncode == 0 and not re.search(r"(?m)^(error|unknown command)", result.stderr)
+        if not check:
+            return ok, result.stdout + result.stderr
+        if not ok:
             raise AssertionError(f"weed shell {commands} failed ({result.returncode}):\n{result.stdout}{result.stderr}")
         return result.stdout
+
+    def admin_api(self, path, body=None, method=None, timeout=300):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(f"{self.admin}/api/plugin{path}", data=data, method=method,
+                                         headers={"Content-Type": "application/json"} if data else {})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+
+    def enable(self, table, *flags):
+        """Enables row ingestion on a table from weed shell and returns its channel's ingest
+        root. The filers' lock-named writes wait for the lock ring to settle after startup."""
+        name = f"{table['bucket']}/{table['namespace']}/{table['name']}"
+        deadline = time.monotonic() + 60
+        while True:
+            ok, output = self.shell(f"s3tables.ingest.enable -table {name} {' '.join(flags)}", check=False)
+            if ok and (m := re.search(r"row ingestion enabled on \S+: channel (\S+)", output)):
+                return m.group(1)
+            assert time.monotonic() < deadline, output
+            time.sleep(1)
+
+    def commit(self, table):
+        """Runs the row-ingest job for a table on the worker, as the admin's scheduler would,
+        and returns its completion."""
+        job = {"job_id": f"e2e-{uuid.uuid4().hex[:12]}", "job_type": ROW_INGEST_JOB, "parameters": {
+            "table_bucket": {"string_value": table["bucket"]},
+            "table_namespace": {"string_value": table["namespace"]},
+            "table_name": {"string_value": table["name"]},
+            "filer_address": {"string_value": self.filer},
+        }}
+        try:
+            return self.admin_api("/jobs/execute", {"job": job, "timeout_seconds": 240})
+        except urllib.error.HTTPError as error:
+            return json.load(error)
 
     def topology(self):
         """Volumes and EC shards by server, parsed from volume.list."""
@@ -179,9 +233,10 @@ class Cluster:
 def start_cluster(impl, directory):
     weed = binary("WEED_BINARY", "weed")
     volume_binary = binary("RUST_VOLUME_SERVER_BINARY", "weed-volume") if impl == "rust" else weed
-    processes = {}
+    processes, arguments = {}, {}
     with contextlib.ExitStack() as stack:
-        def start(name, args):
+        def start(name, args=None):
+            args = arguments.setdefault(name, args)
             log = stack.enter_context((directory / f"{name}.log").open("a"))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "WEED_"))}
             process = subprocess.Popen(args, cwd=directory, stdout=log, stderr=log, env=env)
@@ -189,13 +244,15 @@ def start_cluster(impl, directory):
             stack.callback(stop, process)
             return process
 
-        master, master_grpc, filer, filer_grpc, s3, s3_grpc, iceberg, *volume_ports = free_ports(7 + 2 * VOLUME_SERVERS)
+        (master, master_grpc, filer, filer_grpc, s3, s3_grpc, iceberg, admin, admin_grpc,
+         *volume_ports) = free_ports(9 + 2 * VOLUME_SERVERS)
         master_addr = f"127.0.0.1:{master}.{master_grpc}"
         filer_addr = f"127.0.0.1:{filer}.{filer_grpc}"
+        # Small volumes: volume.balance ranks servers by bytes in volume-size units.
         (directory / "master").mkdir()
         start("master", [weed, "master", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", f"-port={master}",
                          f"-port.grpc={master_grpc}", f"-mdir={directory / 'master'}", "-peers=none",
-                         "-volumeSizeLimitMB=32", "-defaultReplication=000"])
+                         "-volumeSizeLimitMB=1", "-defaultReplication=000"])
         wait_for(lambda: http_json(f"http://127.0.0.1:{master}/cluster/status").get("IsLeader"), processes,
                  "master not ready")
         volumes = {}
@@ -204,7 +261,7 @@ def start_cluster(impl, directory):
             data = directory / f"volume{i}"
             data.mkdir()
             options = {"master": master_addr, "ip": "127.0.0.1", "ip.bind": "127.0.0.1", "port": port,
-                       "port.grpc": grpc, "dir": data, "max": 40, "preStopSeconds": 0, "rack": f"rack{i}"}
+                       "port.grpc": grpc, "dir": data, "max": 100, "preStopSeconds": 0, "rack": f"rack{i}"}
             # Moves and EC copies between servers on loopback need the endpoint guard relaxed.
             if impl == "rust":
                 args = [volume_binary, "--volume.allowUntrustedRemoteEndpoints"] + [f"--{k}={v}" for k, v in options.items()]
@@ -229,8 +286,24 @@ def start_cluster(impl, directory):
                      f"-port.iceberg={iceberg}", "-port.lance=0"])
         wait_for(lambda: listening(s3) and listening(iceberg), processes, "s3 gateway not ready")
         wait_for(lambda: http_ready(f"http://127.0.0.1:{iceberg}/v1/config"), processes, "iceberg catalog not ready")
-        yield Cluster(impl, directory, weed, master_addr, filer_addr, f"http://127.0.0.1:{filer}", s3, iceberg,
-                      volumes, processes)
+
+        # The row-ingest worker commits only when a test runs its job (Cluster.commit): the
+        # scheduler is off, so rows stay pending as long as a test needs them to.
+        (directory / "admin").mkdir()
+        admin_url = f"http://127.0.0.1:{admin}"
+        start("admin", [weed, "admin", f"-master={master_addr}", "-ip=127.0.0.1", f"-port={admin}",
+                        f"-port.grpc={admin_grpc}", "-port.legacy=0", "-iceberg.port=0", "-lance.port=0",
+                        f"-dataDir={directory / 'admin'}"])
+        wait_for(lambda: http_ready(f"{admin_url}/api/plugin/job-types"), processes, "admin not ready")
+        (directory / "worker").mkdir()
+        start("worker", [weed, "worker", f"-admin=127.0.0.1:{admin}.{admin_grpc}", "-id=row-ingest-worker",
+                         f"-jobType={ROW_INGEST_JOB}", f"-workingDir={directory / 'worker'}"])
+        wait_for(lambda: ROW_INGEST_JOB in [j["job_type"] for j in http_json(f"{admin_url}/api/plugin/job-types")],
+                 processes, "the row-ingest worker never registered with admin")
+        cluster = Cluster(impl, directory, weed, master_addr, filer_addr, f"http://127.0.0.1:{filer}", s3, iceberg,
+                          volumes, processes, start, admin_url)
+        cluster.admin_api(f"/job-types/{ROW_INGEST_JOB}/config", {"admin_runtime": {"enabled": False}}, "PUT")
+        yield cluster
 
 
 @pytest.fixture(scope="session", params=volume_impls())
@@ -254,20 +327,25 @@ def unique(prefix):
     return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
-@pytest.fixture
-def table(tables, catalog):
-    """A table bucket and namespace made with boto3 holding an Iceberg v2 table events,
-    created through the REST catalog so its metadata carries the schema."""
+def create_events_table(catalog, bucket):
+    """Creates the Iceberg v2 table ns.events through the REST catalog, so its metadata
+    carries the schema."""
     from pyiceberg.schema import Schema
     from pyiceberg.types import LongType, NestedField, StringType
 
-    bucket = unique("rows")
-    bucket_arn = tables.create_table_bucket(name=bucket)["arn"]
-    tables.create_namespace(tableBucketARN=bucket_arn, namespace=["ns"])
     catalog(bucket).create_table(("ns", "events"), Schema(
         NestedField(1, "id", LongType(), required=True),
         NestedField(2, "label", StringType(), required=False),
     ), properties={"format-version": "2"})
+
+
+@pytest.fixture
+def table(tables, catalog):
+    """A table bucket and namespace made with boto3 holding the Iceberg v2 table events."""
+    bucket = unique("rows")
+    bucket_arn = tables.create_table_bucket(name=bucket)["arn"]
+    tables.create_namespace(tableBucketARN=bucket_arn, namespace=["ns"])
+    create_events_table(catalog, bucket)
     arn = tables.get_table(tableBucketARN=bucket_arn, namespace="ns", name="events")["tableARN"]
     yield {"bucket": bucket, "bucket_arn": bucket_arn, "arn": arn, "namespace": "ns", "name": "events"}
     drop_bucket(tables, bucket_arn)
