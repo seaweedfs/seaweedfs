@@ -303,3 +303,66 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
     assert read_table(table) == expected
     refused(lambda: tables.put_rows(tableARN=table["arn"], payload=ROWS, payloadFormat="JSON"),
             400, "BadRequestException", NOT_ENABLED)
+
+
+@pytest.mark.skip(reason="phase 6: durable admission")
+@pytest.mark.parametrize("payload_format", ["JSON", "AVRO"])
+def test_put_rows_admits_batch(tables, table, payload_format):
+    pass
+
+
+@pytest.mark.skip(reason="phase 6: durable admission")
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_put_rows_admits_with_every_checksum(tables, table, algorithm):
+    pass
+
+
+@pytest.mark.skip(reason="phase 6: durable admission")
+def test_get_channel_reports_buffered_rows(tables, table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 6: durable admission")
+def test_gateway_restart_keeps_acknowledged_batch(cluster, tables, table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 6: durable admission")
+def test_volume_replica_loss_around_publication(cluster, tables, table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 6: durable admission")
+def test_full_ring_pages_and_keeps_admission_open(cluster, tables, table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 7: row-ingest worker")
+def test_worker_commit_is_readable_by_duckdb(tables, table, read_table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 7: row-ingest worker")
+def test_worker_replay_appends_each_batch_once(cluster, tables, table, read_table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 7: row-ingest worker")
+@pytest.mark.parametrize("operation", ["volume.move", "volume.balance", "ec.encode"])
+def test_pending_rows_survive_volume_maintenance(cluster, tables, table, read_table, operation):
+    pass
+
+
+@pytest.mark.skip(reason="phase 8: fence handshake and enable")
+def test_enable_and_disable_ingestion_from_shell(cluster, tables, table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 8: fence handshake and enable")
+def test_rest_commit_racing_admission(cluster, tables, table, catalog, read_table):
+    pass
+
+
+@pytest.mark.skip(reason="phase 8: fence handshake and enable")
+def test_delete_and_recreate_table_starts_a_new_channel(tables, table):
+    pass
