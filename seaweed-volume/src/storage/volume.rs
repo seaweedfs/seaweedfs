@@ -7122,21 +7122,17 @@ fn rename_or_copy(src: &str, dst: &str) -> io::Result<()> {
         Err(e) if e.raw_os_error() != Some(libc::EXDEV) => return Err(e),
         Err(_) => {}
     }
-    // Copy under a temp name so a crash never leaves a partial dst.
+    // Copy under a temp name so a crash never leaves a partial dst. Any
+    // failure also drops an older dst, so only src remains.
     let tmp = format!("{}.tmp", dst);
-    let staged = fs::copy(src, &tmp)
+    let moved = fs::copy(src, &tmp)
         .and_then(|_| OpenOptions::new().write(true).open(&tmp))
         .and_then(|f| f.sync_all())
-        .and_then(|()| fs::rename(&tmp, dst));
-    if let Err(e) = staged {
+        .and_then(|()| fs::rename(&tmp, dst))
+        .and_then(|()| fsync_dir(dst))
+        .and_then(|()| fs::remove_file(src));
+    if let Err(e) = moved {
         let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fsync_dir(dst) {
-        let _ = fs::remove_file(dst);
-        return Err(e);
-    }
-    if let Err(e) = fs::remove_file(src) {
         let _ = fs::remove_file(dst);
         return Err(e);
     }
@@ -10747,22 +10743,47 @@ mod tests {
         );
     }
 
+    /// A temp dir and a /dev/shm dir on another filesystem, if the host has one.
     #[cfg(unix)]
-    #[test]
-    fn test_rename_or_copy_across_filesystems_replaces_dst() {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(shm) = tempfile::Builder::new()
+    fn cross_device_dirs() -> Option<(TempDir, TempDir)> {
+        let shm = tempfile::Builder::new()
             .prefix("rename-or-copy-")
             .tempdir_in("/dev/shm")
-        else {
-            return;
-        };
+            .ok()?;
         let dir = TempDir::new().unwrap();
         let probe = dir.path().join("probe");
         fs::write(&probe, b"").unwrap();
         if fs::rename(&probe, shm.path().join("probe")).is_ok() {
-            return;
+            return None;
         }
+        Some((dir, shm))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_failure_drops_dst() {
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::create_dir(shm.path().join("a.idx.tmp")).unwrap();
+
+        assert!(rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).is_err());
+
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+        assert!(!dst.exists(), "stale dst survived a failed move");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_replaces_dst() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
         let src = dir.path().join("a.idx");
         let dst = shm.path().join("a.idx");
         fs::write(&src, b"index-bytes").unwrap();
