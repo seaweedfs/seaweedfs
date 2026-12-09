@@ -528,9 +528,10 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		}
-		// a COPY that will not overwrite an existing destination answers 412
-		// without reading the source
-		if r.Method == "COPY" && !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
+		// a COPY that will not overwrite an existing destination answers 412,
+		// and one with a Depth other than 0 or infinity 400, without reading
+		// the source
+		if d := r.Header.Get("Depth"); r.Method == "COPY" && (d == "" || d == "0" || d == "infinity") && !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
 			return
 		}
 	}

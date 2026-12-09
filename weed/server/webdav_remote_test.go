@@ -200,6 +200,11 @@ func TestWebDavReadsRemoteOnlyContent(t *testing.T) {
 		if rec := serveDav(h, "COPY", "/buckets/b/dir", map[string]string{"Destination": "http://x/buckets/b/dir2", "Depth": "0"}); rec.Code != http.StatusCreated {
 			t.Errorf("Depth 0 COPY of a collection = %d, want 201", rec.Code)
 		}
+		for _, src := range []string{"/buckets/b/remote.bin", "/buckets/b/dir"} {
+			if rec := serveDav(h, "COPY", src, map[string]string{"Destination": "http://x/buckets/b/copy3", "Depth": "1"}); rec.Code != http.StatusBadRequest {
+				t.Errorf("Depth 1 COPY of %s = %d, want 400", src, rec.Code)
+			}
+		}
 		if calls := fake.cacheCalls(); len(calls) != 0 {
 			t.Errorf("cached %v", calls)
 		}
