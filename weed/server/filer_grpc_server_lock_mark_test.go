@@ -91,6 +91,7 @@ func requireRefusal(t *testing.T, what string, err, sentinel error) {
 func TestLockMarkRefusesUnlockedWrites(t *testing.T) {
 	c := newTwoFilers(t)
 	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+	aloneAggregator(t, c.fsA)
 	name := lockNameServedBy(t, c.fsA.filer.Dlm.LockRing, c.addrA)
 	otherName := name + ".other"
 	token := c.lock(t, c.fsA, name, "", 60)

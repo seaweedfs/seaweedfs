@@ -81,6 +81,17 @@ func (c *twoFilers) noteStores(t *testing.T, shared bool) {
 	}
 }
 
+// aloneAggregator gives fs a metadata aggregator that follows only fs itself,
+// as after the master lists no other filer in its group.
+func aloneAggregator(t *testing.T, fs *FilerServer) *filer.MetaAggregator {
+	t.Helper()
+	ma := filer.NewMetaAggregator(fs.filer, fs.option.Host, fs.grpcDialOption)
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(fs.option.Host)
+	fs.filer.MetaAggregator = ma
+	return ma
+}
+
 func (c *twoFilers) exists(p util.FullPath) bool {
 	_, err := c.store.FindEntry(context.Background(), p)
 	return err == nil
@@ -274,6 +285,8 @@ func TestCreateEntryUnderLockNeedsSharedStore(t *testing.T) {
 
 	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
 	c.fsA.filer.MetaAggregator = nil
+	expect("single filer without a filer list", "/single-unlisted", filer_pb.FilerError_STORE_NOT_SHARED)
+	aloneAggregator(t, c.fsA)
 	expect("single filer", "/single", filer_pb.FilerError_OK)
 
 	// Peers compare the default store's signature only.
@@ -299,4 +312,42 @@ func TestCreateEntryUnderLockNeedsSharedStore(t *testing.T) {
 	expect("followed peer outside the ring", "/followed", filer_pb.FilerError_STORE_NOT_SHARED)
 	followed.NotePeerStoreForTesting(c.addrB, true)
 	expect("followed peer on this store", "/followed-shared", filer_pb.FilerError_OK)
+}
+
+// A filer applies a lock-named write only once the master has sent it a lock
+// ring and the members of its filer group, and every member is known to
+// share its store: before then, or with a member not yet confirmed, it may
+// not be alone.
+func TestCreateEntryUnderLockNeedsMasterMembership(t *testing.T) {
+	c := newTwoFilers(t)
+	fs := c.fsA
+	fs.filer.Dlm.LockRing = lock_manager.NewLockRing(0)
+	fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA}, 0)
+	both := lock_manager.NewLockRing(0)
+	both.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 1)
+	name := lockNameServedBy(t, both, c.addrA)
+	token := c.lock(t, fs, name, "", 60)
+	ma := aloneAggregator(t, fs)
+	expect := func(what string, p util.FullPath, want filer_pb.FilerError) {
+		t.Helper()
+		resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, token))
+		if err != nil || resp.ErrorCode != want {
+			t.Fatalf("%s: resp=%v err=%v, want %v", what, resp, err, want)
+		}
+		if stored := c.exists(p); stored != (want == filer_pb.FilerError_OK) {
+			t.Fatalf("%s: stored=%v", what, stored)
+		}
+	}
+
+	expect("self-seeded ring", "/seeded", filer_pb.FilerError_STORE_NOT_SHARED)
+	fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA}, 1)
+	expect("master reports this filer alone", "/alone", filer_pb.FilerError_OK)
+	ma.TrackPeerForTesting(c.addrB)
+	expect("master lists a filer not yet confirmed", "/listed", filer_pb.FilerError_STORE_NOT_SHARED)
+	fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 2)
+	expect("and puts it in the ring", "/ringed", filer_pb.FilerError_STORE_NOT_SHARED)
+	ma.NotePeerStoreForTesting(c.addrB, true)
+	expect("once it is confirmed on this store", "/confirmed", filer_pb.FilerError_OK)
+	fs.filer.Dlm.LockRing.Reset()
+	expect("after a master change, before the new master's ring", "/reset", filer_pb.FilerError_STORE_NOT_SHARED)
 }
