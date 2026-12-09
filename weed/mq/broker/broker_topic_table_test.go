@@ -677,11 +677,13 @@ func TestTopicTakeBackRetriedWithAnotherChangeTakesItsMark(t *testing.T) {
 }
 
 // flakyTableFilers fails the calls fail picks, counted from 1, as a filer
-// that is briefly unreachable does.
+// that is briefly unreachable does, and runs after, when set, once a call
+// returns.
 type flakyTableFilers struct {
 	icebergcatalog.FilerClient
 	calls int
 	fail  func(call int) bool
+	after func(call int)
 }
 
 func (f *flakyTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
@@ -689,7 +691,11 @@ func (f *flakyTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.
 	if f.fail(f.calls) {
 		return status.Error(codes.Unavailable, "filer unreachable")
 	}
-	return f.FilerClient.WithFilerClient(streamingMode, fn)
+	err := f.FilerClient.WithFilerClient(streamingMode, fn)
+	if f.after != nil {
+		f.after(f.calls)
+	}
+	return err
 }
 
 // A configure naming the topic's table again, whose read of the table's mark
@@ -740,6 +746,43 @@ func TestTopicTableMarkReadFailureIsNotASuccess(t *testing.T) {
 				t.Fatalf("the retry left the table marked %q", mark)
 			}
 		})
+	}
+}
+
+// A mark that lands on the topic's table after a same-table configure found
+// none, before the table writer's lock, does not let the configure answer
+// success with the table marked: it answers Unavailable, and the retry takes
+// the lock and the mark off.
+func TestSameTableConfigureRechecksAMarkLandingAfterItsCheck(t *testing.T) {
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	// a detach that marked the table and failed to save, and to take the mark back
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	flaky := &flakyTableFilers{FilerClient: b.tableFilers, fail: func(int) bool { return false }, after: func(call int) {
+		if call == 1 {
+			extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+			extended[s3tables.ExtendedKeyTopicDetached] = []byte(fenceTestTopic.String() + " failed")
+			tables.filer.Put(dir, "events", extended)
+		}
+	}}
+	b.tableFilers = flaky
+
+	_, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events})
+	if mark := tables.leftMark("events"); err == nil && mark != nil {
+		t.Fatalf("configure answered success with the table marked %q", mark)
+	}
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("configure whose table was marked after its check: %v, want Unavailable", err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("the retry left the table marked %q", mark)
 	}
 }
 

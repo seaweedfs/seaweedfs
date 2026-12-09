@@ -127,10 +127,14 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 		// naming its table again takes off a mark left on it, whatever else changes; ensureTopicTable reads it on a schema change
 		var takenMark string
-		if tableHeld != nil && request.Table != nil && table != nil && !tableChanged && !schemaChanged {
+		if request.Table != nil && table != nil && !tableChanged && !schemaChanged {
 			var markErr error
 			if takenMark, markErr = b.topicTableMark(ctx, table); markErr != nil {
 				return nil, nil, status.Errorf(codes.Unavailable, "topic %s: read table %s.%s's record for a left mark to take off, try again: %v", t, table.Namespace, table.Name, markErr)
+			}
+			// marked since the check before topicConfLock, which marks are written under; the retry takes the table writer's lock
+			if takenMark != "" && tableHeld == nil {
+				return nil, nil, status.Errorf(codes.Unavailable, "topic %s: table %s.%s was marked as left after this configure's check, try again", t, table.Namespace, table.Name)
 			}
 		}
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
