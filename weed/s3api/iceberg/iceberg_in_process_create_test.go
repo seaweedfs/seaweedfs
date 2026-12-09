@@ -84,3 +84,54 @@ func TestCreateTableInProcess(t *testing.T) {
 		t.Fatal("stage-create registered a table")
 	}
 }
+
+// A table created through the S3 Tables API with a schema loads with that
+// schema and keeps its UUID from one load to the next.
+func TestS3TablesCreatedTableLoadsItsSchema(t *testing.T) {
+	filer := s3tablestest.Start(t)
+	server := NewServer(s3tables.NewManagerClient(filer.Client), nil)
+	admin := s3tables.NewManager()
+	admin.SetTrusted(true)
+	arn, err := s3tables.BuildBucketARN(s3tables.DefaultRegion, s3tables.DefaultAccountID, "whouse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrClient := s3tables.NewManagerClient(filer.Client)
+	if err := admin.Execute(t.Context(), mgrClient, "CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: "whouse", Format: s3tables.FormatIceberg}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Execute(t.Context(), mgrClient, "CreateNamespace", &s3tables.CreateNamespaceRequest{TableBucketARN: arn, Namespace: []string{"ns"}}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Execute(t.Context(), mgrClient, "CreateTable", &s3tables.CreateTableRequest{
+		TableBucketARN: arn,
+		Namespace:      []string{"ns"},
+		Name:           "typed",
+		Format:         s3tables.FormatIceberg,
+		Metadata: &s3tables.TableMetadata{Iceberg: &s3tables.IcebergMetadata{Schema: s3tables.IcebergSchema{Fields: []s3tables.IcebergSchemaField{
+			{Name: "id", Type: "long", Required: true},
+			{Name: "name", Type: "string"},
+		}}}},
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	_, first, err := server.LoadTable(t.Context(), "whouse", []string{"ns"}, "typed", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	)
+	if !first.CurrentSchema().Equals(want) || first.LastColumnID() != 2 {
+		t.Fatalf("loaded schema %v last column id %d, want %v", first.CurrentSchema(), first.LastColumnID(), want)
+	}
+	_, second, err := server.LoadTable(t.Context(), "whouse", []string{"ns"}, "typed", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.TableUUID() != first.TableUUID() {
+		t.Fatalf("table uuid changed between loads: %s then %s", first.TableUUID(), second.TableUUID())
+	}
+}

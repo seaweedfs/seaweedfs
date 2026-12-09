@@ -678,8 +678,6 @@ func (s *Server) loadTableMetadata(ctx context.Context, getResp s3tables.GetTabl
 			tableUUID = parsed
 		}
 	}
-	// Use Nil UUID if not found in storage (legacy table)
-	// Stability is guaranteed by not generating random UUIDs on read
 
 	metadataBytes, err := s.currentMetadataBytes(ctx, getResp, bucketName)
 	if err != nil {
@@ -696,9 +694,10 @@ func (s *Server) loadTableMetadata(ctx context.Context, getResp s3tables.GetTabl
 		}
 		metadata = cached.parsed
 	} else {
-		// No full metadata, create synthetic
-		// TODO: If we had stored schema in IcebergMetadata, we would pass it here
-		metadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
+		if tableUUID == uuid.Nil {
+			tableUUID = legacyTableUUID(location)
+		}
+		metadata, err = newTableMetadata(tableUUID, location, legacyTableSchema(getResp), nil, nil, nil)
 	}
 	// A nil metadata would serialize as "metadata":null under HTTP 200, which no
 	// Iceberg client can parse. Fail the request instead.

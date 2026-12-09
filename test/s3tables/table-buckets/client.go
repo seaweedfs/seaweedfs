@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/url"
@@ -466,4 +468,63 @@ func (c *S3TablesClient) UntagResource(resourceARN string, tagKeys []string) err
 		path = path + "?" + encoded
 	}
 	return c.doRestRequestAndDecode("UntagResource", http.MethodDelete, path, nil, nil)
+}
+
+// Row ingestion operations
+
+// rowsResult is a PutRows or GetChannel answer: the status, the body, and the
+// S3 Tables error envelope when there is one.
+type rowsResult struct {
+	status int
+	body   []byte
+	err    s3tables.S3TablesError
+}
+
+// doRowsRequest sends a row ingestion request signed for s3tables, with the
+// tableArn and optional channelId query parameters the SDK sends.
+func (c *S3TablesClient) doRowsRequest(method, path, tableARN, channelID string, body []byte, header http.Header) (*rowsResult, error) {
+	query := url.Values{}
+	query.Set("tableArn", tableARN)
+	if channelID != "" {
+		query.Set("channelId", channelID)
+	}
+	req, err := http.NewRequest(method, c.endpoint+path+"?"+query.Encode(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	if err := c.signRequest(req, body); err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	result := &rowsResult{status: resp.StatusCode}
+	if result.body, err = io.ReadAll(resp.Body); err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		if err := json.Unmarshal(result.body, &result.err); err != nil {
+			return nil, fmt.Errorf("%s %s answered %d without a JSON error: %s", method, path, resp.StatusCode, result.body)
+		}
+	}
+	return result, nil
+}
+
+// PutRows sends payload with a CRC32 checksum header, as botocore does.
+func (c *S3TablesClient) PutRows(tableARN, channelID, payloadFormat string, payload []byte) (*rowsResult, error) {
+	header := http.Header{}
+	header.Set("X-Amz-Payload-Format", payloadFormat)
+	header.Set("X-Amz-Sdk-Checksum-Algorithm", "CRC32")
+	crc := crc32.ChecksumIEEE(payload)
+	header.Set("X-Amz-Checksum-Crc32", base64.StdEncoding.EncodeToString([]byte{byte(crc >> 24), byte(crc >> 16), byte(crc >> 8), byte(crc)}))
+	return c.doRowsRequest(http.MethodPost, "/tables/rows", tableARN, channelID, payload, header)
+}
+
+func (c *S3TablesClient) GetChannel(tableARN, channelID string) (*rowsResult, error) {
+	return c.doRowsRequest(http.MethodGet, "/tables/channel", tableARN, channelID, nil, nil)
 }

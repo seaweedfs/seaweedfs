@@ -256,7 +256,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 	if identity.Claims != nil {
 		for k, v := range identity.Claims {
 			// Only add the claim if this key doesn't already exist in request context
-			if _, exists := requestContext[k]; !exists {
+			if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
 				requestContext[k] = v
 			}
 
@@ -398,6 +398,26 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
+}
+
+// requestOnlyConditionKey reports whether only the request may set key, so an
+// identity claim of that name must not fill it in. Of the aws: keys, only the
+// principal and session ones come from the identity.
+func requestOnlyConditionKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, ns := range []string{"s3:", "s3vectors:", "s3tables:", "s3express:"} {
+		if strings.HasPrefix(lower, ns) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(lower, "aws:") {
+		return false
+	}
+	switch lower {
+	case "aws:userid", "aws:username", "aws:federatedprovider", "aws:sourceidentity", "aws:tokenissuetime":
+		return false
+	}
+	return !strings.HasPrefix(lower, "aws:principal") && !strings.HasPrefix(lower, "aws:multifactorauth")
 }
 
 // extractRequestContext extracts request context for policy conditions
