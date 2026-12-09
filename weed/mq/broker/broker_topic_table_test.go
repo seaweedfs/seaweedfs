@@ -126,6 +126,22 @@ func (tables *testTables) record(t *testing.T, name string) s3tables.GetTableRes
 	return record
 }
 
+// trackByLocation leaves table name's record holding its metadata location
+// alone, as a table whose metadata outgrew a request is tracked.
+func (tables *testTables) trackByLocation(t *testing.T, name string) {
+	t.Helper()
+	record := tables.record(t, name)
+	if err := tables.admin.Execute(t.Context(), tables.client, "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: testTableBucketARN(t), Namespace: []string{testTableNamespace}, Name: name,
+		VersionToken: record.VersionToken, MetadataLocation: record.MetadataLocation, ClearFullMetadata: true,
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if full := tables.record(t, name).Metadata.FullMetadata; len(full) != 0 {
+		t.Fatalf("table %s's record still holds its metadata", name)
+	}
+}
+
 // replace drops table name and creates an unrelated table holding data there.
 func (tables *testTables) replace(t *testing.T, name string) {
 	t.Helper()
@@ -287,6 +303,23 @@ func TestConfigureTopicAdoptsItsOwnTable(t *testing.T) {
 	}
 	if !topictable.SameTable(f.topicConf(t).Table, testTopicTable(t, "events")) {
 		t.Fatalf("stored %v", f.topicConf(t).Table)
+	}
+}
+
+// A table of the topic's tracked by its metadata location alone is taken back
+// too.
+func TestConfigureTopicAdoptsItsOwnTableTrackedByLocation(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	catalog := withTableBucket(t, b)
+	createForeignTable(t, catalog, "events", testRecordType, iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(fenceTestTopic)})
+	catalog.trackByLocation(t, "events")
+	_, metadata := loadTestTable(t, catalog, "events")
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	if stored := f.topicConf(t).Table; !topictable.SameTable(stored, testTopicTable(t, "events")) || stored.TableUuid != metadata.TableUUID().String() {
+		t.Fatalf("stored %v, want table %s", stored, metadata.TableUUID())
 	}
 }
 

@@ -134,9 +134,20 @@ func (s IngestState) ValidateTransition(next IngestState) error {
 }
 
 // RecordTableUUID is the UUID of the Iceberg table a catalog entry records,
-// or "" when it records none.
+// or "" when it records none. A record tracking its table by metadata
+// location alone keeps the UUID beside the location.
 func RecordTableUUID(entry *filer_pb.Entry) string {
-	return icebergTableUUID(entry.GetExtended()[ExtendedKeyMetadata])
+	record := entry.GetExtended()[ExtendedKeyMetadata]
+	if id := icebergTableUUID(record); id != "" {
+		return id
+	}
+	var stored struct {
+		Metadata *TableMetadata `json:"metadata"`
+	}
+	if json.Unmarshal(record, &stored) != nil || stored.Metadata == nil || stored.Metadata.Iceberg == nil {
+		return ""
+	}
+	return stored.Metadata.Iceberg.TableUUID
 }
 
 func icebergTableUUID(record []byte) string {
