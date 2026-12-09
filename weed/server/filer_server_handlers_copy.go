@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -154,6 +155,11 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 		if !overwrite {
 			err = fmt.Errorf("destination file %s already exists", finalDstPath)
 			writeJsonError(w, r, http.StatusConflict, err)
+			return
+		}
+		if fs.filer.FilerConf.WormEnforced(string(finalDstPath), dstEntry.WORMEnforcedAtTsNs) {
+			err = fmt.Errorf("cannot copy over write-once entry '%s': %s", finalDstPath, constants.ErrMsgOperationNotPermitted)
+			writeJsonError(w, r, http.StatusForbidden, err)
 			return
 		}
 	}
