@@ -994,6 +994,11 @@ def test_text_index_job(vectors, cluster):
     run = call("/run", "POST", {"timeout_seconds": 590})
     assert run["success_count"] == 1 and run["error_count"] == 0, run
     assert text_search_fields(vectors, index) == [("title", "en", "ACTIVE")]
+    # The engine also scores rows no segment covers, so the query alone would
+    # pass without an index: the field's segments must cover every fragment.
+    table = run_cli(cluster, "describe", f"{index['vectorBucketName']}$vector${index['indexName']}")
+    segments = [i for i in table["indices"] if i["columns"][:1] and i["columns"][0].startswith("_ts_")]
+    assert segments and sum(i["fragments"] for i in segments) == table["fragments"], table["indices"]
     hits = vectors.query_vectors(**index, topK=3, queryTexts=[{"metadataKey": "title", "text": "part 7"}])
     assert hits["vectors"][0]["key"] == "p7"
     vectors.update_metadata_configuration(**index, delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
