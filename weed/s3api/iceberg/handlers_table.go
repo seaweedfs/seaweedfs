@@ -649,7 +649,7 @@ func (s *Server) getTable(ctx context.Context, bucketName string, namespace []st
 }
 
 func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) (LoadTableResult, error) {
-	location := tableLocation(getResp, bucketName, namespace, tableName)
+	location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 	metadata, cached, err := s.loadTableMetadata(r.Context(), getResp, bucketName, namespace, tableName)
 	if err != nil {
 		return LoadTableResult{}, err
@@ -671,7 +671,7 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 // loadTableMetadata is the current metadata of the table GetTable answered
 // with, parsed once per version.
 func (s *Server) loadTableMetadata(ctx context.Context, getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) (table.Metadata, *cachedMetadata, error) {
-	location := tableLocation(getResp, bucketName, namespace, tableName)
+	location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 	tableUUID := uuid.Nil
 	if getResp.Metadata != nil && getResp.Metadata.Iceberg != nil && getResp.Metadata.Iceberg.TableUUID != "" {
 		if parsed, err := uuid.Parse(getResp.Metadata.Iceberg.TableUUID); err == nil {

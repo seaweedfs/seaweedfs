@@ -160,7 +160,7 @@ func (r *rowIngest) run(ctx context.Context, bucket, tablePath string, want *row
 		return result, errors.Join(append(cleanup, err)...)
 	}
 	meta := state.Metadata
-	if !sameTableUUID(meta.TableUUID().String(), t.TableUUID) {
+	if !s3tables.SameTableUUID(meta.TableUUID().String(), t.TableUUID) {
 		return result, fmt.Errorf("%s holds table %s, its channel table %s", catalogPath, meta.TableUUID(), t.TableUUID)
 	}
 	schema, spec := meta.CurrentSchema(), meta.PartitionSpec()

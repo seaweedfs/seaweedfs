@@ -154,6 +154,8 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) {
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("DeleteTable", buildDeleteTableRequest)), "S3Tables-DeleteTable"))
 	router.Methods(http.MethodPut).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/rename").MatcherFunc(serviceMatcher).
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("RenameTable", buildRenameTableRequest)), "S3Tables-RenameTable"))
+	router.Methods(http.MethodGet).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/metadata-location").MatcherFunc(serviceMatcher).
+		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("GetTableMetadataLocation", buildGetTableMetadataLocationRequest)), "S3Tables-GetTableMetadataLocation"))
 
 	router.Methods(http.MethodPut).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/policy").MatcherFunc(serviceMatcher).
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("PutTablePolicy", buildPutTablePolicyRequest)), "S3Tables-PutTablePolicy"))
@@ -831,7 +833,7 @@ func (s3a *S3ApiServer) authenticateS3TablesRequest(r *http.Request) (*http.Requ
 }
 
 // maintenanceTableTarget pulls the bucket/namespace/table triple every
-// table-scoped maintenance route carries in its path.
+// table-scoped route carries in its path.
 func maintenanceTableTarget(r *http.Request) (tableBucketARN string, namespace []string, name string, err error) {
 	if tableBucketARN, err = getDecodedPathParam(r, "tableBucketARN"); err != nil {
 		return "", nil, "", err
@@ -903,6 +905,18 @@ func buildGetTableMaintenanceConfigurationRequest(r *http.Request) (interface{},
 		return nil, err
 	}
 	return &s3tables.GetTableMaintenanceConfigurationRequest{
+		TableBucketARN: tableBucketARN,
+		Namespace:      namespace,
+		Name:           name,
+	}, nil
+}
+
+func buildGetTableMetadataLocationRequest(r *http.Request) (interface{}, error) {
+	tableBucketARN, namespace, name, err := maintenanceTableTarget(r)
+	if err != nil {
+		return nil, err
+	}
+	return &s3tables.GetTableRequest{
 		TableBucketARN: tableBucketARN,
 		Namespace:      namespace,
 		Name:           name,
