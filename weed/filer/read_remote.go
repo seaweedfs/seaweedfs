@@ -13,6 +13,10 @@ func (entry *Entry) IsInRemoteOnly() bool {
 		!filer_pb.IsRemoteCut(entry.Extended, entry.Remote)
 }
 
+func (entry *Entry) IsInlineFile() bool {
+	return len(entry.Content) > 0 && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
+}
+
 // sameRemoteObject reports whether two stamps describe the same generation of
 // a remote object.
 func sameRemoteObject(a, b *filer_pb.RemoteEntry) bool {
