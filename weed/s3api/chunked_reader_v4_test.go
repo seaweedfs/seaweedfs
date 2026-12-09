@@ -568,3 +568,35 @@ func TestTrailerStreamingUploadWithoutIAM(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, expectedData, string(data))
 }
+
+// The trailer is bounded as a whole, for unsigned and signed streams alike:
+// the decoded length does not count it.
+func TestTrailerLengthIsBounded(t *testing.T) {
+	s3a := &S3ApiServer{iam: setupIam()}
+	padding := strings.Repeat("x-amz-meta-pad:"+strings.Repeat("p", 40)+"\r\n", 100)
+	read := func(req *http.Request, rewrite func(string) string) error {
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(t, err)
+		rewritten := rewrite(string(body))
+		req.Body = io.NopCloser(strings.NewReader(rewritten))
+		req.ContentLength = int64(len(rewritten))
+		reader, errCode := getRequestDataReader(s3a, req)
+		assert.Equal(t, s3err.ErrNone, errCode)
+		_, err = io.ReadAll(reader)
+		return err
+	}
+
+	unsigned, err := NewRequestStreamingUnsignedPayloadTrailer(true)
+	assert.NoError(t, err)
+	assert.ErrorIs(t, read(unsigned, func(body string) string {
+		return strings.Replace(body, "x-amz-checksum-crc32:", padding+"x-amz-checksum-crc32:", 1)
+	}), errTrailerTooLong)
+
+	signed, _ := createTrailerStreamingRequest(t, true)
+	assert.ErrorIs(t, read(signed, func(body string) string {
+		return strings.Replace(body, "x-amz-checksum-crc32:", padding+"x-amz-checksum-crc32:", 1)
+	}), errTrailerTooLong)
+
+	signed, _ = createTrailerStreamingRequest(t, true)
+	assert.NoError(t, read(signed, func(body string) string { return body }))
+}
