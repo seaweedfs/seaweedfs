@@ -450,6 +450,42 @@ def test_text_and_hybrid_queries(vectors, vector_clients):
             vectors.delete_vector_bucket(vectorBucketName=bucket)
 
 
+def test_text_query_pages(vectors):
+    bucket = "textpages-" + uuid.uuid4().hex[:16]
+    vectors.create_vector_bucket(vectorBucketName=bucket)
+    index = {"vectorBucketName": bucket, "indexName": "passages"}
+    keys = [f"p{i:03d}" for i in range(150)]
+    try:
+        vectors.create_index(**index, dataType="float32", dimension=2, distanceMetric="euclidean",
+                             metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "title"}]})
+        vectors.put_vectors(**index, vectors=[{"key": key, "data": {"float32": [1, i / 200]},
+                                               "metadata": {"title": "controller reset"}}
+                                              for i, key in enumerate(keys)])
+        late = {"key": "late", "data": {"float32": [1, 0]}, "metadata": {"title": "reset reset"}}
+        # Equal BM25 scores go by key, and the vector ranking agrees, so both
+        # the text-only and the hybrid ranking are the keys in order.
+        for vector in ({}, {"queryVector": {"float32": [1, 0]}}):
+            args = dict(index, topK=150, queryTexts=[{"metadataKey": "title", "text": "reset"}], **vector)
+            first = vectors.query_vectors(**args)
+            assert len(first["vectors"]) == 100 and first["nextToken"]
+            vectors.put_vectors(**index, vectors=[late])
+            second = vectors.query_vectors(**args, nextToken=first["nextToken"])
+            assert "nextToken" not in second
+            assert [v["key"] for v in first["vectors"] + second["vectors"]] == keys
+            expect_error("ValidationException", vectors.query_vectors,
+                         **dict(args, queryTexts=[{"metadataKey": "title", "text": "controller"}]),
+                         nextToken=first["nextToken"])
+            vectors.delete_vectors(**index, keys=["late"])
+    finally:
+        try:
+            vectors.delete_index(**index)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NotFoundException":
+                raise
+        finally:
+            vectors.delete_vector_bucket(vectorBucketName=bucket)
+
+
 def test_query_pages(vectors, index):
     vectors.put_vectors(**index, vectors=[{"key": f"p{i:03d}", "data": {"float32": [1, i / 200, 0, 0]}}
                                          for i in range(150)])
@@ -958,6 +994,8 @@ def test_text_index_job(vectors, cluster):
     run = call("/run", "POST", {"timeout_seconds": 590})
     assert run["success_count"] == 1 and run["error_count"] == 0, run
     assert text_search_fields(vectors, index) == [("title", "en", "ACTIVE")]
+    hits = vectors.query_vectors(**index, topK=3, queryTexts=[{"metadataKey": "title", "text": "part 7"}])
+    assert hits["vectors"][0]["key"] == "p7"
     vectors.update_metadata_configuration(**index, delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
     assert text_search_fields(vectors, index) == []
 
