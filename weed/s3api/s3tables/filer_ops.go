@@ -532,14 +532,23 @@ func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.S
 // text, which that helper reads as a completed delete.
 func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, expected *filer_pb.Entry) error {
 	dir, name := splitPath(path)
-	resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
+	req := &filer_pb.DeleteEntryRequest{
 		Directory:            dir,
 		Name:                 name,
 		IsDeleteData:         true,
 		IsRecursive:          true,
 		IgnoreRecursiveError: true,
 		ExpectedExtended:     snapshotExtended(expected.Extended),
-	})
+	}
+	release, err := nameTableLock(ctx, client, req, expected)
+	if err != nil {
+		return err
+	}
+	defer release()
+	resp, err := client.DeleteEntry(ctx, req)
+	if coded := filer_pb.FilerErrorFromStatus(err); errors.Is(coded, filer_pb.ErrLockNotHeld) || errors.Is(coded, filer_pb.ErrStoreNotShared) {
+		return fmt.Errorf("delete %s: %w", path, coded)
+	}
 	if status.Code(err) == codes.FailedPrecondition {
 		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
 	}

@@ -183,6 +183,22 @@ func (l *tableLocks) lock(ctx context.Context, lockName string) (TableLock, erro
 	return taken, nil
 }
 
+// nameTableLock makes req, a delete of an entry expected to carry the
+// lock-required mark, name the table lock, taken until release.
+func nameTableLock(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.DeleteEntryRequest, expected *filer_pb.Entry) (release func(), err error) {
+	locks := &tableLocks{client: client}
+	lockName := TableLockName(expected)
+	if lockName == "" {
+		return locks.release, nil
+	}
+	lock, err := locks.lock(ctx, lockName)
+	if err != nil {
+		return nil, err
+	}
+	req.LockName, req.LockToken = lockName, lock.Token()
+	return locks.release, nil
+}
+
 // write stores entry by a durable create conditioned on expected, naming the
 // table lock. The entry read before the lock was taken is written as is: one
 // that changed meanwhile fails the compare and is read again.

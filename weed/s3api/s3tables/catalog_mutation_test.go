@@ -433,3 +433,13 @@ func TestCatalogMutationStoreNotShared(t *testing.T) {
 	assert.Equal(t, 1, calls, "not retried")
 	assert.Equal(t, 0, counterOf(fs))
 }
+
+// A marked table can be deleted: the delete's writes name its lock, and the
+// record's removal drops the mark before the directory goes.
+func TestDeleteAMarkedTable(t *testing.T) {
+	fs, m := startRenameManager(t)
+	lockName := markTable(t, fs, true)
+	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
+	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
+	assert.False(t, fs.LockHeld(lockName))
+}
