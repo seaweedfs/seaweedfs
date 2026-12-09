@@ -831,3 +831,34 @@ async fn a_hybrid_tie_exactly_as_wide_as_the_cap_still_pages() {
     let err = tied_hybrid_rows(301, 300).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
+
+#[tokio::test]
+async fn text_and_hybrid_filters_are_counted() {
+    let fixture = Fixture::new(&["title"]).await;
+    fixture.put(&titled(&FIRST, "north")).await;
+    for (vector, filter) in [
+        (None, NORTH),
+        (Some([1.0, 0.0]), NORTH),
+        (
+            None,
+            "COALESCE(json_extract(`metadata`, '$[\"tenant\"]') = '\"west\"', false)",
+        ),
+        (None, ""),
+    ] {
+        fixture
+            .query(&[("title", "controller reset")], vector, 10, filter)
+            .await
+            .unwrap();
+    }
+    let keys = fixture
+        .server
+        .filter_stats(Request::new(pb::FilterStatsRequest {
+            table: Some(fixture.table.clone()),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .keys;
+    let counted: Vec<(&str, u64)> = keys.iter().map(|k| (k.key.as_str(), k.queries)).collect();
+    assert_eq!(counted, [("tenant", 3)]);
+}
