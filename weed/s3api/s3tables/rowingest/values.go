@@ -530,6 +530,9 @@ func defaultValue(t iceberg.Type, def any) (any, error) {
 		}
 		return parseText(t, textFalse, "false")
 	case float64:
+		if _, ok := t.(iceberg.Int64Type); ok && math.Abs(d) > maxSafeJSONInteger {
+			return nil, errors.New("is beyond 2^53-1, where decoding the table metadata may have rounded it")
+		}
 		return parseText(t, textNumber, strconv.FormatFloat(d, 'f', -1, 64))
 	case float32:
 		return parseText(t, textNumber, strconv.FormatFloat(float64(d), 'f', -1, 32))

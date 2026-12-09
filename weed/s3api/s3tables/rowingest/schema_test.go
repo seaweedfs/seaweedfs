@@ -126,3 +126,19 @@ func TestTypedDecimalDefault(t *testing.T) {
 		t.Errorf("1.505 at scale 2: %v", err)
 	}
 }
+
+// Metadata JSON decodes a long write-default as a float64, which rounds
+// values beyond 2^53-1.
+func TestLongDefaultBeyondFloatPrecision(t *testing.T) {
+	schemaWithDefault := func(def string) *iceberg.Schema {
+		var schema iceberg.Schema
+		if err := json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[
+			{"id":1,"name":"big","required":true,"type":"long","write-default":`+def+`}]}`), &schema); err != nil {
+			t.Fatal(err)
+		}
+		return &schema
+	}
+	mustValidator(t, schemaWithDefault("-9007199254740991"))
+	_, err := NewValidator(schemaWithDefault("9007199254740993"))
+	wantError(t, err, 0, "big", "beyond 2^53-1")
+}
