@@ -1294,30 +1294,40 @@ func RenameOrCopyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
+	// Copy under a temp name so a crash never leaves a partial dst, which the
+	// loader would prefer over the complete src. Any failure also drops an
+	// older dst, so only src remains and two divergent copies never coexist.
+	tmp := dst + ".tmp"
+	fail := func(err error) error {
+		os.Remove(tmp)
+		if rmErr := os.Remove(dst); rmErr != nil && !os.IsNotExist(rmErr) {
+			return errors.Join(err, rmErr)
+		}
 		return err
+	}
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return fail(err)
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
 	if err := out.Sync(); err != nil {
 		out.Close()
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
-	// Roll the copy back if the source cannot be removed, so a failure never
-	// leaves two divergent copies (the loader would keep using the data-dir one
-	// while the idx-dir orphan goes stale).
+	if err := os.Rename(tmp, dst); err != nil {
+		return fail(err)
+	}
+	if err := util.FsyncDir(filepath.Dir(dst)); err != nil {
+		return fail(err)
+	}
 	if err := os.Remove(src); err != nil {
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
 	return nil
 }
