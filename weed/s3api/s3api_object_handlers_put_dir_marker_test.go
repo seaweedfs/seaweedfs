@@ -233,3 +233,25 @@ func TestPutObjectDirectoryKeyLargerThanMarkerInSuspendedBucket(t *testing.T) {
 	require.Nil(t, filer.entries["/buckets/b/dir"], "directory marker created")
 	require.Nil(t, filer.entries["/buckets/b/dir/dir"], "PUT dir/ created the object dir/dir")
 }
+
+// A "dir/" body that fails to decode is answered as the regular upload path
+// answers it, not with a 500 a client would retry.
+func TestPutObjectDirectoryKeyOversizedTrailerIsInvalidRequest(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	req, probe := newDirKeyPut(func(payload []byte) *http.Request {
+		req := unsignedChunkedRequest(string(payload), strconv.Itoa(len(payload)))
+		req.URL.Path = "/b/dir/"
+		encoded, _ := io.ReadAll(req.Body)
+		padded := strings.Replace(string(encoded), "x-amz-checksum-crc32:", strings.Repeat("x-pad: a\r\n", 600)+"x-amz-checksum-crc32:", 1)
+		req.Body = io.NopCloser(strings.NewReader(padded))
+		return req
+	}, []byte("marker"))
+	s3a.PutObjectHandler(probe, req)
+
+	apiErr := s3err.GetAPIError(s3err.ErrInvalidRequest)
+	require.Equal(t, apiErr.HTTPStatusCode, probe.Code, probe.Body.String())
+	require.Contains(t, probe.Body.String(), "<Code>"+apiErr.Code+"</Code>")
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Nil(t, filer.entries["/buckets/b/dir"], "directory marker created")
+}

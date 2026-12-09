@@ -32,6 +32,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -248,12 +249,16 @@ func SaveBitrotSidecar(path string, prot *volume_server_pb.EcBitrotProtection) e
 	copy(buf[bitrotHeaderSize:], payload)
 
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0644); err != nil {
+	if err := util.WriteFile(tmp, buf, 0644); err != nil {
+		os.Remove(tmp)
 		return fmt.Errorf("write bitrot sidecar tmp %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("rename bitrot sidecar %s: %w", path, err)
+	}
+	if err := util.FsyncDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("sync bitrot sidecar dir %s: %w", path, err)
 	}
 	return nil
 }

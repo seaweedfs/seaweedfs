@@ -1,10 +1,22 @@
 package shell
 
 import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/placement"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestVolumeSelectionByDataCenter(t *testing.T) {
@@ -33,4 +45,269 @@ func locationNodeIds(locations []location) (ids []string) {
 		ids = append(ids, loc.dataNode.Id)
 	}
 	return
+}
+
+func tierMoveQueues(destinations int, jobsEach int, src func(dest int) pb.ServerAddress) ([]location, map[pb.ServerAddress]chan volumeTierMoveJob) {
+	var locations []location
+	queues := make(map[pb.ServerAddress]chan volumeTierMoveJob)
+	for i := 0; i < destinations; i++ {
+		dn := &master_pb.DataNodeInfo{Id: fmt.Sprintf("10.0.0.%d:8080", i+1)}
+		locations = append(locations, newLocation("dc1", "r1", dn))
+		queue := make(chan volumeTierMoveJob, jobsEach)
+		for v := 0; v < jobsEach; v++ {
+			queue <- volumeTierMoveJob{vid: needle.VolumeId(i*10 + v), src: src(i)}
+		}
+		close(queue)
+		queues[pb.NewServerAddressFromDataNode(dn)] = queue
+	}
+	return locations, queues
+}
+
+func TestStartTierMoveWorkersCapsConcurrencyNotDestinations(t *testing.T) {
+	for _, limit := range []int{0, 2} {
+		destinations, queues := tierMoveQueues(6, 3, func(i int) pb.ServerAddress {
+			return pb.ServerAddress(fmt.Sprintf("10.1.0.%d:8080", i+1)) // distinct sources
+		})
+		c := &commandVolumeTierMove{}
+		var running, peak atomic.Int32
+		full := make(chan struct{})
+		var fullOnce sync.Once
+		var mu sync.Mutex
+		moved := map[string]int{}
+		wait := startTierMoveWorkers(destinations, queues, limit, c.Lock, func(dst location, job volumeTierMoveJob) {
+			n := running.Add(1)
+			for {
+				p := peak.Load()
+				if n <= p || peak.CompareAndSwap(p, n) {
+					break
+				}
+			}
+			if limit > 0 {
+				if int(n) >= limit {
+					fullOnce.Do(func() { close(full) })
+				}
+				// hold the first moves until the cap is reached, so the test
+				// sees parallel moves rather than trusting scheduling luck
+				select {
+				case <-full:
+				case <-time.After(5 * time.Second):
+				}
+			}
+			mu.Lock()
+			moved[dst.dataNode.Id]++
+			mu.Unlock()
+			running.Add(-1)
+		})
+		wait()
+
+		if limit > 0 {
+			assert.Equal(t, limit, int(peak.Load()), "parallelLimit %d: moves must run in parallel up to the cap, never above it", limit)
+		}
+		assert.Len(t, moved, len(destinations), "parallelLimit %d must keep every destination", limit)
+		for _, dst := range destinations {
+			assert.Equal(t, 3, moved[dst.dataNode.Id], "destination %s with parallelLimit %d", dst.dataNode.Id, limit)
+		}
+	}
+}
+
+func TestStartTierMoveWorkersDoNotHoldASlotWhileWaitingForTheSource(t *testing.T) {
+	busySource := pb.ServerAddress("10.1.0.1:8080")
+	idleSource := pb.ServerAddress("10.1.0.2:8080")
+	// destination 0 reads from the busy source; the job of the second destination,
+	// from an idle source, is queued only once the busy move waits for its source
+	destinations, queues := tierMoveQueues(1, 1, func(int) pb.ServerAddress { return busySource })
+	idleDst := &master_pb.DataNodeInfo{Id: "10.0.0.9:8080"}
+	destinations = append(destinations, newLocation("dc1", "r1", idleDst))
+	idleQueue := make(chan volumeTierMoveJob, 1)
+	queues[pb.NewServerAddressFromDataNode(idleDst)] = idleQueue
+
+	c := &commandVolumeTierMove{}
+	release := c.Lock(busySource) // another move holds the busy source
+	waiting := make(chan struct{})
+	lockSource := func(src pb.ServerAddress) func() {
+		if src == busySource {
+			close(waiting)
+		}
+		return c.Lock(src)
+	}
+	idleDone := make(chan struct{})
+	wait := startTierMoveWorkers(destinations, queues, 1, lockSource, func(dst location, job volumeTierMoveJob) {
+		if job.src == idleSource {
+			close(idleDone)
+		}
+	})
+	<-waiting
+	idleQueue <- volumeTierMoveJob{vid: 99, src: idleSource}
+	close(idleQueue)
+	select {
+	case <-idleDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the only slot was held by a move waiting for its busy source")
+	}
+	release()
+	wait()
+}
+
+// tierMoveTopology puts each named cold server on its own rack in one data
+// center, with the given free bytes.
+func tierMoveTopology(free map[string]uint64) *master_pb.TopologyInfo {
+	dc := &master_pb.DataCenterInfo{Id: "dc1"}
+	for id, bytes := range free {
+		dc.RackInfos = append(dc.RackInfos, &master_pb.RackInfo{
+			Id: "rack-" + id,
+			DataNodeInfos: []*master_pb.DataNodeInfo{{
+				Id: id,
+				DiskInfos: map[string]*master_pb.DiskInfo{
+					"cold": {Type: "cold", VolumeCount: 10, MaxVolumeCount: 100, FreeVolumeCount: 90, DiskFreeBytes: bytes, DiskTotalBytes: 1 << 40},
+				},
+			}},
+		})
+	}
+	return &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{dc}}
+}
+
+// freshSnapshot is what each worker of ensureReplicationFulfilled places from:
+// its own copy of the topology, blind to copies other workers are streaming.
+func freshSnapshot(topo *master_pb.TopologyInfo) *master_pb.TopologyInfo {
+	return proto.Clone(topo).(*master_pb.TopologyInfo)
+}
+
+func noCopy(*master_pb.DataNodeInfo) error { return nil }
+
+func TestPlaceReplicaPassesOverServersBeingCopiedInto(t *testing.T) {
+	c := &commandVolumeTierMove{}
+	topo := tierMoveTopology(map[string]uint64{"a": 4000, "b": 3000, "c": 2000, "src": 1000})
+	pref := placement.PlacementPreference{Source: "src", DiskType: types.ToDiskType("cold")}
+
+	// keep the first worker's copy streaming while a second worker places
+	streaming, release := make(chan string), make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := c.placeReplica(freshSnapshot(topo), pref, func(dst *master_pb.DataNodeInfo) error {
+			streaming <- dst.Id
+			<-release
+			return nil
+		})
+		firstDone <- err
+	}()
+	assert.Equal(t, "a", <-streaming, "the emptiest server goes first")
+
+	second, err := c.placeReplica(freshSnapshot(topo), pref, noCopy)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	assert.Equal(t, "b", second.Id, "a concurrent copy must not queue behind the one streaming into a")
+
+	close(release)
+	require.NoError(t, <-firstDone)
+	third, err := c.placeReplica(freshSnapshot(topo), pref, noCopy)
+	require.NoError(t, err)
+	require.NotNil(t, third)
+	assert.Equal(t, "a", third.Id, "a is free again once its copy is done")
+	assert.Empty(t, c.copyingInto)
+}
+
+func TestPlaceReplicaCountsTheCopyOnlyWhileItStreams(t *testing.T) {
+	c := &commandVolumeTierMove{}
+	topo := tierMoveTopology(map[string]uint64{"a": 4000, "src": 1000})
+	pref := placement.PlacementPreference{Source: "src", DiskType: types.ToDiskType("cold")}
+	streamingCount := func(id string) int {
+		c.copyingLock.Lock()
+		defer c.copyingLock.Unlock()
+		return c.copyingInto[id]
+	}
+	failed := errors.New("copy failed")
+
+	dst, err := c.placeReplica(freshSnapshot(topo), pref, func(dst *master_pb.DataNodeInfo) error {
+		assert.Equal(t, 1, streamingCount(dst.Id), "an extra replica counts while it streams")
+		return failed
+	})
+	require.NotNil(t, dst)
+	assert.ErrorIs(t, err, failed)
+	assert.Empty(t, c.copyingInto, "a failed copy must not leave its server busy")
+
+	err = c.copyInto("a", func() error {
+		assert.Equal(t, 1, streamingCount("a"), "a first copy counts while it streams")
+		return failed
+	})
+	assert.ErrorIs(t, err, failed)
+	assert.Empty(t, c.copyingInto)
+
+	ran := false
+	dst, err = c.placeReplica(freshSnapshot(topo), placement.PlacementPreference{Source: "src", DiskType: types.ToDiskType("cold"), Exclude: map[string]bool{"a": true}},
+		func(*master_pb.DataNodeInfo) error { ran = true; return nil })
+	assert.Nil(t, dst, "no server qualifies")
+	assert.NoError(t, err)
+	assert.False(t, ran, "nothing to copy into")
+	assert.Empty(t, c.copyingInto)
+}
+
+func TestPlaceReplicaPicksABusyServerWhenEveryServerIsBusy(t *testing.T) {
+	c := &commandVolumeTierMove{}
+	topo := tierMoveTopology(map[string]uint64{"a": 4000, "b": 3000, "c": 2000, "src": 1000})
+	cold := types.ToDiskType("cold")
+	c.copyingLock.Lock()
+	for _, id := range []string{"a", "b", "c"} {
+		c.beginCopyLocked(id)
+	}
+	c.copyingLock.Unlock()
+
+	dst, err := c.placeReplica(freshSnapshot(topo), placement.PlacementPreference{Source: "src", DiskType: cold}, noCopy)
+	require.NoError(t, err)
+	require.NotNil(t, dst, "busy servers stay candidates")
+	assert.Equal(t, "a", dst.Id)
+
+	// Exclude still applies when every server is busy
+	dst, err = c.placeReplica(freshSnapshot(topo), placement.PlacementPreference{Source: "src", DiskType: cold, Exclude: map[string]bool{"a": true}}, noCopy)
+	require.NoError(t, err)
+	require.NotNil(t, dst)
+	assert.Equal(t, "b", dst.Id)
+
+	for _, id := range []string{"a", "b", "c"} {
+		c.endCopy(id)
+	}
+	assert.Empty(t, c.copyingInto)
+}
+
+func TestPlaceReplicaConcurrentCopiesNeverShareAServer(t *testing.T) {
+	const servers = 8
+	free := map[string]uint64{"src": 1}
+	for i := 0; i < servers; i++ {
+		free[fmt.Sprintf("n%d", i)] = uint64(10000 - i)
+	}
+	topo := tierMoveTopology(free)
+	pref := placement.PlacementPreference{Source: "src", DiskType: types.ToDiskType("cold")}
+	c := &commandVolumeTierMove{}
+
+	var mu sync.Mutex
+	streaming := map[string]int{}
+	shared := 0
+	var wg sync.WaitGroup
+	// no more workers than servers, so an idle server exists at every pick
+	for w := 0; w < servers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				dst, _ := c.placeReplica(freshSnapshot(topo), pref, func(dst *master_pb.DataNodeInfo) error {
+					mu.Lock()
+					if streaming[dst.Id]++; streaming[dst.Id] > 1 {
+						shared++
+					}
+					mu.Unlock()
+					runtime.Gosched()
+					mu.Lock()
+					streaming[dst.Id]--
+					mu.Unlock()
+					return nil
+				})
+				if dst == nil {
+					t.Error("no target picked")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Zero(t, shared, "two copies streamed into one server while others were idle")
+	assert.Empty(t, c.copyingInto)
 }

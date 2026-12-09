@@ -28,6 +28,8 @@ type options struct {
 	bto *gorocksdb.BlockBasedTableOptions
 	ro  *gorocksdb.ReadOptions
 	wo  *gorocksdb.WriteOptions
+	// syncWo is wo with sync, for writes the filer asks to make durable
+	syncWo *gorocksdb.WriteOptions
 }
 
 func (opt *options) init() {
@@ -35,6 +37,8 @@ func (opt *options) init() {
 	opt.bto = gorocksdb.NewDefaultBlockBasedTableOptions()
 	opt.ro = gorocksdb.NewDefaultReadOptions()
 	opt.wo = gorocksdb.NewDefaultWriteOptions()
+	opt.syncWo = gorocksdb.NewDefaultWriteOptions()
+	opt.syncWo.SetSync(true)
 }
 
 func (opt *options) close() {
@@ -42,6 +46,14 @@ func (opt *options) close() {
 	opt.bto.Destroy()
 	opt.ro.Destroy()
 	opt.wo.Destroy()
+	opt.syncWo.Destroy()
+}
+
+func (opt *options) writeOptions(ctx context.Context) *gorocksdb.WriteOptions {
+	if filer.SyncWrite(ctx) {
+		return opt.syncWo
+	}
+	return opt.wo
 }
 
 type RocksDBStore struct {
@@ -102,7 +114,7 @@ func (store *RocksDBStore) InsertEntry(ctx context.Context, entry *filer.Entry) 
 		return fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
 	}
 
-	err = store.db.Put(store.wo, key, value)
+	err = store.db.Put(store.writeOptions(ctx), key, value)
 
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -148,7 +160,7 @@ func (store *RocksDBStore) DeleteEntry(ctx context.Context, fullpath weed_util.F
 	dir, name := fullpath.DirAndName()
 	key := genKey(dir, name)
 
-	err = store.db.Delete(store.wo, key)
+	err = store.db.Delete(store.writeOptions(ctx), key)
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -176,7 +188,7 @@ func (store *RocksDBStore) DeleteFolderChildren(ctx context.Context, fullpath we
 		return fmt.Errorf("delete list %s : %v", fullpath, err)
 	}
 
-	err = store.db.Write(store.wo, batch)
+	err = store.db.Write(store.writeOptions(ctx), batch)
 
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)

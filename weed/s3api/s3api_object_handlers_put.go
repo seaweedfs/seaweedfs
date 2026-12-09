@@ -264,13 +264,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
 			if readErr != nil {
 				glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-				if strings.Contains(readErr.Error(), s3err.ErrMsgContentSha256Mismatch) {
-					s3err.WriteErrorResponse(w, r, s3err.ErrContentSHA256Mismatch)
-				} else if errors.Is(readErr, errDecodedLengthExceeded) {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
-				} else {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-				}
+				s3err.WriteErrorResponse(w, r, mapChunkedUploadErrorToS3Error(r.Context(), readErr))
 				return
 			}
 			if len(dirContent) > maxDirectoryMarkerContentSize {
@@ -2070,9 +2064,11 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrContentSHA256Mismatch
 	case strings.Contains(err.Error(), s3err.ErrMsgPayloadChecksumMismatch):
 		return s3err.ErrInvalidDigest
+	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
+		return s3err.ErrSignatureDoesNotMatch
 	case errors.Is(err, operation.ErrTruncatedBody):
 		return s3err.ErrIncompleteBody
-	case errors.Is(err, errDecodedLengthExceeded):
+	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
 	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled):
 		// The volumes are short of upload budget, or a stalled write used up

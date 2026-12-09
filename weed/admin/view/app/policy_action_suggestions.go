@@ -104,7 +104,6 @@ func buildPolicyActionSuggestions() []string {
 		s3_constants.S3TABLES_ACTION_UPDATE_TABLE,
 		s3_constants.S3TABLES_ACTION_DELETE_TABLE,
 		s3_constants.S3TABLES_ACTION_RENAME_TABLE,
-		s3_constants.S3TABLES_ACTION_GET_TABLE_METADATA_LOCATION,
 		s3_constants.S3TABLES_ACTION_CREATE_VIEW,
 		s3_constants.S3TABLES_ACTION_GET_VIEW,
 		s3_constants.S3TABLES_ACTION_LIST_VIEWS,
@@ -122,6 +121,11 @@ func buildPolicyActionSuggestions() []string {
 		s3_constants.S3TABLES_ACTION_TAG_RESOURCE,
 		s3_constants.S3TABLES_ACTION_LIST_TAGS_FOR_RESOURCE,
 		s3_constants.S3TABLES_ACTION_UNTAG_RESOURCE,
+		s3_constants.S3TABLES_ACTION_GET_TABLE_DATA,
+		s3_constants.S3TABLES_ACTION_PUT_TABLE_DATA,
+		s3_constants.S3TABLES_ACTION_GET_TABLE_METADATA_LOCATION,
+		s3_constants.S3TABLES_ACTION_UPDATE_TABLE_METADATA_LOCATION,
+		s3_constants.S3TABLES_ACTION_GET_CHANNEL,
 	}
 	suggestions = append(suggestions, "s3vectors:*")
 	for _, operation := range s3vectors.Operations() {

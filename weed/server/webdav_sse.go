@@ -69,9 +69,17 @@ func (h copyMoveGuardHandler) refuseEncryptedCopy(w http.ResponseWriter, r *http
 const maxCopyWalkDepth = 1000
 
 // encryptedBelow reports whether the collection holds an encrypted file at
-// any depth. Entries removed while it walks are skipped, as the copy would
-// skip them.
+// any depth.
 func encryptedBelow(ctx context.Context, fs webdav.FileSystem, name string, depth int) (bool, error) {
+	return walkFiles(ctx, fs, name, depth, func(_ string, fi os.FileInfo) (bool, error) {
+		return isEncrypted(fi), nil
+	})
+}
+
+// walkFiles visits the files of the collection at any depth, as a copy would
+// read them, until visit stops it. Entries removed while it walks are
+// skipped, as the copy would skip them.
+func walkFiles(ctx context.Context, fs webdav.FileSystem, name string, depth int, visit func(name string, fi os.FileInfo) (stop bool, err error)) (bool, error) {
 	if depth >= maxCopyWalkDepth {
 		return false, nil
 	}
@@ -89,21 +97,26 @@ func encryptedBelow(ctx context.Context, fs webdav.FileSystem, name string, dept
 	if os.IsNotExist(err) {
 		return false, nil
 	}
-	if err != nil || !fi.IsDir() {
-		return isEncrypted(fi), err
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() {
+		return visit(name, fi)
 	}
 	children, err := dir.Readdir(-1)
 	if err != nil {
 		return false, err
 	}
 	for _, child := range children {
-		if isEncrypted(child) {
-			return true, nil
-		}
+		childName := path.Join(name, child.Name())
+		var stop bool
 		if child.IsDir() {
-			if found, err := encryptedBelow(ctx, fs, path.Join(name, child.Name()), depth+1); found || err != nil {
-				return found, err
-			}
+			stop, err = walkFiles(ctx, fs, childName, depth+1, visit)
+		} else {
+			stop, err = visit(childName, child)
+		}
+		if stop || err != nil {
+			return stop, err
 		}
 	}
 	return false, nil

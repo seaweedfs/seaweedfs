@@ -95,6 +95,11 @@ func parseTableFromARN(arn string) (bucketName, namespace, tableName string, err
 	return bucketName, namespace, tableNameUnescaped, nil
 }
 
+// ParseTableFromARN is a wrapper to parse a table ARN for other packages.
+func ParseTableFromARN(arn string) (bucketName, namespace, tableName string, err error) {
+	return parseTableFromARN(arn)
+}
+
 // Path helpers
 
 // GetTableBucketPath returns the filer path for a table bucket
