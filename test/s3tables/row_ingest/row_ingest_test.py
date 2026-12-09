@@ -16,6 +16,7 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
+import pyarrow as pa
 import pytest
 
 from conftest import CREDENTIALS, REGION, drop_bucket, unique
@@ -255,3 +256,50 @@ def test_routes_beside_s3_objects_named_tables(tables, s3, table):
         for key in ("rows", "channel"):
             s3.delete_object(Bucket="tables", Key=key)
         s3.delete_bucket(Bucket="tables")
+
+
+def append_rows(catalog, table, start, count):
+    iceberg = catalog(table["bucket"]).load_table((table["namespace"], table["name"]))
+    rows = [(i, f"row-{i}-" + "x" * (i % 89)) for i in range(start, start + count)]
+    iceberg.append(pa.Table.from_pylist([{"id": i, "label": label} for i, label in rows],
+                                        schema=iceberg.schema().as_arrow()))
+    return rows
+
+
+def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catalog, read_table):
+    """Ordinary Iceberg data in a table bucket stays readable by an independent reader
+    after volume.move, volume.balance, ec.encode and ec.rebuild of the bucket's collection."""
+    collection = table["bucket"]
+    expected = []
+    for batch in range(3):
+        expected += append_rows(catalog, table, batch * 20000, 20000)
+    assert read_table(table) == expected
+
+    data = cluster.chunk_volumes(f"/buckets/{collection}/{table['namespace']}")
+    volumes = cluster.collection_volumes(collection)
+    assert data and data <= set(volumes), (data, volumes)
+    for vid in sorted(data):
+        target = next(s for s in cluster.volumes if s not in volumes[vid])
+        source = cluster.volumes[volumes[vid][0]]
+        cluster.shell(f"volume.move -volumeId={vid} -source={source} -target={cluster.volumes[target]}")
+        assert cluster.collection_volumes(collection)[vid] == [target]
+    assert read_table(table) == expected
+
+    cluster.shell(f"volume.balance -collection={collection} -apply")
+    assert read_table(table) == expected
+
+    encoded = sorted(data)
+    cluster.shell(f"ec.encode -collection={collection} -volumeIds={','.join(map(str, encoded))} -force")
+    shards = cluster.collection_ec_shards(collection)
+    assert not set(encoded) & set(cluster.collection_volumes(collection))
+    for vid in encoded:
+        assert sorted(s for held in shards[vid].values() for s in held) == list(range(14)), shards
+    assert read_table(table) == expected
+
+    cluster.shell(f"ec.rebuild -collection={collection} -apply")
+    assert read_table(table) == expected
+
+    expected += append_rows(catalog, table, 60000, 5000)
+    assert read_table(table) == expected
+    refused(lambda: tables.put_rows(tableARN=table["arn"], payload=ROWS, payloadFormat="JSON"),
+            400, "BadRequestException", NOT_ENABLED)
