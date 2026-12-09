@@ -2,6 +2,7 @@ package rowchannel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path"
 	"strings"
@@ -237,21 +238,24 @@ func TestLostReplies(t *testing.T) {
 		t.Run(lose, func(t *testing.T) {
 			h := newHarness(t, Limits{})
 			h.admit(t, 1)
-			var lost sync.Once
-			h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, _ *filer_pb.CreateEntryResponse) error {
-				if req.Entry.GetName() != channelName {
+			var lost bool
+			h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, resp *filer_pb.CreateEntryResponse) error {
+				if req.Entry.GetName() != channelName || resp.GetErrorCode() != filer_pb.FilerError_OK || lost {
 					return nil
 				}
 				s := decodeWritten(t, h, req)
 				reserving := len(s.Reservations) == 1 && s.Head.Sequence == 1
 				publishing := len(s.Reservations) == 0 && s.Head.Sequence == 2
-				var err error
 				if lose == "reservation" && reserving || lose == "publication" && publishing {
-					lost.Do(func() { err = status.Error(codes.Unavailable, "connection reset") })
+					lost = true
+					return status.Error(codes.Unavailable, "connection reset")
 				}
-				return err
+				return nil
 			})
 			ref := h.admit(t, 2, 3)
+			if !lost {
+				t.Fatalf("no %s reply was lost", lose)
+			}
 			s := h.state(t)
 			if ref.Sequence != 2 || s.Head.Sequence != 2 || s.Head.Rows != 3 || len(s.Ring) != 2 || len(s.Reservations) != 0 {
 				t.Fatalf("after a lost %s reply: ref %+v state %+v", lose, ref, s)
@@ -399,7 +403,7 @@ func TestVolumeAssignment(t *testing.T) {
 		return &filer_pb.AssignVolumeResponse{Error: "resolves to ttl 60s", ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED}, nil
 	})
 	v := volumeBlobs{filer: testFiler{fs.Client}}
-	_, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "010"}, []byte("data"))
+	_, _, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "010"}, []byte("data"))
 	if !errors.Is(err, filer_pb.ErrTtlNotAllowed) {
 		t.Fatalf("upload under a ttl rule: %v", err)
 	}
@@ -469,5 +473,185 @@ func TestVolumeUploadsAreDurable(t *testing.T) {
 		if a.Collection != testBucket || a.Replication != "001" || !a.RequireNoTtl || !strings.HasPrefix(a.Path, h.table.Root()+"/") {
 			t.Fatalf("assign %+v", a)
 		}
+	}
+}
+
+// A batch whose stored header names another schema or partition spec than
+// its reference is refused, though its bytes match their checksum.
+func TestReadBatchChecksSchemaAndSpec(t *testing.T) {
+	for _, field := range []string{"schemaId", "specId"} {
+		t.Run(field, func(t *testing.T) {
+			h := newHarness(t, Limits{})
+			ref := h.admit(t, 1)
+			entry := h.fs.Get(h.table.batchesDir(), ref.BatchID)
+			var header map[string]any
+			if err := json.Unmarshal(entry.Extended[BatchHeaderKey], &header); err != nil {
+				t.Fatal(err)
+			}
+			header[field] = 7
+			data, err := json.Marshal(header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry.Extended[BatchHeaderKey] = data
+			if _, rec, err := h.in.ReadBatch(context.Background(), h.table, ref); err == nil {
+				rec.Release()
+				t.Fatalf("read a batch whose header has %s 7", field)
+			}
+		})
+	}
+}
+
+// A reservation timeout whose deadline cannot be represented is refused at
+// enable, and the largest one allowed gives a deadline after now.
+func TestEnableBoundsReservationTimeout(t *testing.T) {
+	h := newBareHarness(t)
+	if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001", Limits: Limits{ReservationTimeout: 10_000_000_000}}); err == nil {
+		t.Fatal("enabled with a reservation timeout of 10^10 seconds")
+	}
+	h = newHarness(t, Limits{ReservationTimeout: MaxReservationTimeout})
+	res, _, err := h.in.reserve(context.Background(), h.table, 1, "b", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DeadlineNs <= h.now().UnixNano() {
+		t.Fatalf("deadline %d before now %d", res.DeadlineNs, h.now().UnixNano())
+	}
+}
+
+// Enabling an enabled table returns its channel without resolving a
+// replication, as the first enable named one the filer and master do not
+// give; a marked table whose channel is invalid is not taken as enabled.
+func TestEnableEnabledTable(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	again, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{})
+	if err != nil || again != h.table {
+		t.Fatalf("enable again: %+v %v", again, err)
+	}
+	h.fs.Put(h.table.Root(), channelName, nil)
+	if _, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{}); err == nil {
+		t.Fatal("a marked table whose channel is invalid taken as enabled")
+	}
+}
+
+// A mutation waiting at the table's gate behind one that holds it ends
+// when its request does.
+func TestGateWaitEndsWithRequest(t *testing.T) {
+	h := newHarness(t, Limits{})
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		if req.Entry.GetName() == channelName {
+			once.Do(func() {
+				close(held)
+				<-release
+			})
+		}
+		return nil, nil
+	})
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(context.Background(), h.table, 1, "holder", 10)
+		first <- err
+	}()
+	<-held
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(ctx, h.table, 1, "waiter", 10)
+		waited <- err
+	}()
+	var err error
+	select {
+	case err = <-waited:
+	case <-time.After(5 * time.Second):
+		t.Error("waiter still blocked at the gate after its request ended")
+	}
+	close(release)
+	if ferr := <-first; ferr != nil {
+		t.Fatal(ferr)
+	}
+	if t.Failed() {
+		<-waited
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter: %v", err)
+	}
+}
+
+// A revocation whose reply is lost after the filer applied it still deletes
+// the revoked batches, whether a reservation or the periodic pass revoked
+// them, and the pass counts them.
+func TestLostRevocationReplyDeletesStaged(t *testing.T) {
+	for _, by := range []string{"reservation", "pass"} {
+		t.Run(by, func(t *testing.T) {
+			h := newHarness(t, Limits{ReservationTimeout: 10})
+			ctx := context.Background()
+			if _, _, err := h.in.reserve(ctx, h.table, 1, "stale", 10); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.in.writeFile(ctx, h.table.batchesDir(), "stale", placement{}, []byte("staged"), nil, batchMime); err != nil {
+				t.Fatal(err)
+			}
+			h.advance(time.Minute)
+			var lost bool
+			h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, resp *filer_pb.CreateEntryResponse) error {
+				if req.Entry.GetName() != channelName || resp.GetErrorCode() != filer_pb.FilerError_OK || lost {
+					return nil
+				}
+				if s := decodeWritten(t, h, req); s.reservation("stale") < 0 {
+					lost = true
+					return status.Error(codes.Unavailable, "connection reset")
+				}
+				return nil
+			})
+			if by == "pass" {
+				if n, err := h.in.RevokeExpired(ctx, h.table); err != nil || n != 1 {
+					t.Fatalf("revoke: %d %v", n, err)
+				}
+			} else if _, _, err := h.in.reserve(ctx, h.table, 1, "fresh", 10); err != nil {
+				t.Fatal(err)
+			}
+			if !lost {
+				t.Fatal("no revocation reply was lost")
+			}
+			if h.fs.Get(h.table.batchesDir(), "stale") != nil {
+				t.Fatal("revoked batch kept")
+			}
+		})
+	}
+}
+
+// A chunk read ends with the request that asked for it.
+func TestVolumeReadEndsWithRequest(t *testing.T) {
+	fs := s3tablestest.Start(t)
+	fs.ServeVolumes(t)
+	v := volumeBlobs{filer: testFiler{fs.Client}}
+	chunks, _, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "000"}, []byte("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &filer_pb.Entry{Name: "b", Chunks: chunks, Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+	if data, err := v.get(context.Background(), entry); err != nil || string(data) != "data" {
+		t.Fatalf("read %q %v", data, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if data, err := v.get(ctx, entry); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read with an ended request: %q %v", data, err)
+	}
+}
+
+// A table written before ingestion records existed, dropped and created
+// again while it is being enabled, is not enabled in its place.
+func TestEnableRefusesReplacedLegacyTable(t *testing.T) {
+	h := newBareHarness(t)
+	h.fs.BeforeUpdate = func() { putTable(t, h.fs) }
+	if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err == nil {
+		t.Fatal("enabled the table that replaced the one checked")
+	}
+	if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
+		t.Fatalf("replacement marked %s", mark)
 	}
 }

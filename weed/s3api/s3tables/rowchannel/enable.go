@@ -99,6 +99,9 @@ var (
 // marked entry. Enabling an enabled table changes nothing; enabling a
 // disabled one reopens its channel where it stopped.
 func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, opts EnableOptions) (Table, error) {
+	if opts.Limits.ReservationTimeout > MaxReservationTimeout {
+		return Table{}, fmt.Errorf("reservation timeout %ds is above %ds", opts.Limits.ReservationTimeout, MaxReservationTimeout)
+	}
 	tablePath = path.Clean(tablePath)
 	bucket, ok := tableBucket(tablePath)
 	if !ok {
@@ -127,7 +130,12 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		return Table{}, fmt.Errorf("table %s has no owner", tablePath)
 	}
 	if !record.HasIngest {
+		checked := entry
+		replaced := fmt.Errorf("table %s was replaced while ingestion was being enabled", tablePath)
 		if err := s3tables.MutateCatalogEntry(ctx, client, tablePath, nil, func(e *filer_pb.Entry) error {
+			if !sameTable(checked, e) {
+				return replaced
+			}
 			if _, ok := e.Extended[s3tables.ExtendedKeyIngest]; ok {
 				return nil
 			}
@@ -142,6 +150,9 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		}
 		if entry, record, err = lookup(); err != nil {
 			return Table{}, err
+		}
+		if !sameTable(checked, entry) {
+			return Table{}, replaced
 		}
 	}
 	if record.Ingest.Fence.State != s3tables.FenceOpen {
@@ -164,6 +175,11 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 	mark := s3tables.TableLockName(entry)
 	if mark != "" && mark != t.LockName() {
 		return Table{}, fmt.Errorf("table %s is marked for lock %s, not %s", tablePath, mark, t.LockName())
+	}
+	if mark != "" {
+		if _, _, err := readChannel(ctx, client, t); err == nil {
+			return t, nil
+		}
 	}
 
 	config, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
@@ -248,6 +264,28 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		return Table{}, fmt.Errorf("mark table %s: %w", tablePath, err)
 	}
 	return t, nil
+}
+
+// sameTable reports whether current is the table catalog entry original
+// was, not one created again at its path: the same Iceberg table UUID and
+// creation time.
+func sameTable(original, current *filer_pb.Entry) bool {
+	return icebergTableUUID(original) == icebergTableUUID(current) &&
+		original.GetAttributes().GetCrtime() == current.GetAttributes().GetCrtime()
+}
+
+func icebergTableUUID(entry *filer_pb.Entry) string {
+	record, err := ReadRecord(entry)
+	if err != nil {
+		return ""
+	}
+	var metadata struct {
+		TableUUID string `json:"table-uuid"`
+	}
+	if json.Unmarshal(record.FullMetadata, &metadata) != nil {
+		return ""
+	}
+	return metadata.TableUUID
 }
 
 // createChannel creates the channel entry, or verifies the one a previous
