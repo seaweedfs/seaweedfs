@@ -298,6 +298,15 @@ func (c *S3TablesClient) GetTable(bucketARN string, namespace []string, name str
 	return &result, nil
 }
 
+func (c *S3TablesClient) GetTableMetadataLocation(bucketARN, namespace, name string) (*s3tables.GetTableMetadataLocationResponse, error) {
+	path := "/tables/" + url.PathEscape(bucketARN) + "/" + url.PathEscape(namespace) + "/" + url.PathEscape(name) + "/metadata-location"
+	var result s3tables.GetTableMetadataLocationResponse
+	if err := c.doRestRequestAndDecode("GetTableMetadataLocation", http.MethodGet, path, nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *S3TablesClient) ListTables(bucketARN string, namespace []string, prefix, continuationToken string, maxTables int) (*s3tables.ListTablesResponse, error) {
 	query := url.Values{}
 	if len(namespace) > 0 {
