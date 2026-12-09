@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -138,6 +139,10 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 	}
 
 	fc, err := filer.ReadFilerConfFromFilers(s3a.option.Filers, s3a.option.GrpcDialOption, nil, security.FilerAdminToken)
+	if errors.Is(err, filer.ErrDataInChunks) {
+		glog.Warningf("bucket quotas not enforced: %v", err)
+		return
+	}
 	if err != nil {
 		glog.V(1).Infof("read filer.conf for quota enforcement: %v", err)
 		return
