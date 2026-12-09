@@ -185,7 +185,10 @@ func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placemen
 		Chunks:   chunks,
 		Extended: extended,
 	}
-	var refused bool
+	// A filer client may replay the create on another filer after a
+	// transport error, so a refusal settles nothing once any attempt's
+	// outcome was unknown: that attempt may still link the chunks.
+	var refused, unknown bool
 	err = in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
 			Directory:    dir,
@@ -194,6 +197,7 @@ func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placemen
 			RequireNoTtl: true,
 		})
 		if err != nil {
+			unknown = true
 			return fmt.Errorf("create %s: %w", fullPath, err)
 		}
 		if resp.ErrorCode != filer_pb.FilerError_OK || resp.Error != "" {
@@ -205,9 +209,9 @@ func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placemen
 		}
 		return nil
 	})
-	// Only a filer that answered can have refused the create; after a lost
-	// reply the entry may hold the chunks, and its deletion frees them.
-	if refused && !in.holdsChunks(ctx, dir, name, chunks) {
+	// After a lost reply the entry may hold the chunks, and its deletion
+	// frees them.
+	if refused && !unknown && !in.holdsChunks(ctx, dir, name, chunks) {
 		discard()
 	}
 	return err
