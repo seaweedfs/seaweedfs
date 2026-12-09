@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 )
 
@@ -113,4 +114,15 @@ func TestDepthLimit(t *testing.T) {
 	schema, _ = deepSchema(MaxDepth + 1)
 	_, err := NewValidator(schema)
 	wantError(t, err, 0, strings.TrimSuffix(strings.Repeat("f.", MaxDepth+1), "."), "deeper than 32")
+}
+
+func TestTypedDecimalDefault(t *testing.T) {
+	typ := iceberg.DecimalTypeOf(5, 2)
+	v, err := defaultValue(typ, iceberg.Decimal{Val: decimal128.FromI64(-1500), Scale: 3})
+	if err != nil || v.(decimal128.Num).ToString(2) != "-1.50" {
+		t.Errorf("1.500 at scale 2 = %v, %v", v, err)
+	}
+	if _, err := defaultValue(typ, iceberg.Decimal{Val: decimal128.FromI64(1505), Scale: 3}); err == nil || !strings.Contains(err.Error(), "beyond scale 2") {
+		t.Errorf("1.505 at scale 2: %v", err)
+	}
 }

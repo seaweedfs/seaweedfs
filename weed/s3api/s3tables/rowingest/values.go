@@ -297,7 +297,11 @@ func parseDecimal(text string, precision, scale int) (decimal128.Num, error) {
 // and precision without losing a digit.
 func rescaleDecimal(n *big.Int, from, precision, scale int) (decimal128.Num, error) {
 	if from > scale {
-		return decimal128.Num{}, fmt.Errorf("scale %d is larger than the column's %d", from, scale)
+		var rem big.Int
+		n, _ = new(big.Int).QuoRem(n, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(from-scale)), nil), &rem)
+		if rem.Sign() != 0 {
+			return decimal128.Num{}, fmt.Errorf("has nonzero digits beyond scale %d", scale)
+		}
 	}
 	if from < scale {
 		n = new(big.Int).Mul(n, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale-from)), nil))
