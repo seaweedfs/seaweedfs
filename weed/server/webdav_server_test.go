@@ -1478,6 +1478,25 @@ func TestPutNewFileStoredBeforeTheCreate(t *testing.T) {
 	}
 }
 
+// a file deleted while its replacement arrives is stored again, and the PUT
+// answers for what it stored
+func TestPutReplaceOfAFileDeletedMeanwhile(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.files = map[string]bool{"/f.txt": true}
+	filer.existing = map[string]*filer_pb.Entry{"/f.txt": {Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}}
+	body := &cutBody{data: "new", err: io.EOF, atEnd: func() {
+		delete(filer.files, "/f.txt")
+		delete(filer.existing, "/f.txt")
+	}}
+	rec := httptest.NewRecorder()
+	davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+	assert.Equal(t, http.StatusCreated, rec.Code)
+	if assert.NotNil(t, filer.req) {
+		assert.EqualValues(t, 3, filer.req.Entry.Attributes.FileSize)
+	}
+}
+
 // a replacing PUT that Close refuses to store stores nothing and deletes the
 // chunks it saved; a folder deleted while the body arrived is not brought
 // back by the create at Close

@@ -1435,6 +1435,10 @@ func (f *WebDavFile) Stat() (os.FileInfo, error) {
 
 	glog.V(2).Infof("WebDavFile.Stat %v", f.name)
 
+	if f.replacing && f.entry != nil {
+		// what Close stores, whether or not the file it replaces is still there
+		return toFileInfo(util.FullPath(f.name), f.entry), nil
+	}
 	return f.fs.stat(f.requestContext(), f.name)
 }
 
