@@ -211,7 +211,7 @@ func (cr *s3ChunkedReader) readS3ChunkHeader() {
 	}
 
 	// Save the incoming chunk signature.
-	if hexChunkSignature == nil {
+	if len(hexChunkSignature) == 0 {
 		if cr.cred != nil {
 			cr.err = errors.New(s3err.ErrMsgChunkSignatureMismatch)
 			return

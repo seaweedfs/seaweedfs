@@ -546,6 +546,12 @@ func TestSignedStreamingUploadRejectsUnsignedChunks(t *testing.T) {
 			},
 		},
 		{
+			name: "data chunk with an empty signature",
+			rewrite: func(body string) string {
+				return strings.Replace(body, chunkSignature.FindString(body), ";chunk-signature=", 1)
+			},
+		},
+		{
 			name: "every chunk without signature",
 			rewrite: func(body string) string {
 				return chunkSignature.ReplaceAllString(body, "")
