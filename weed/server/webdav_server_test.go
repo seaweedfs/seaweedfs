@@ -1306,3 +1306,63 @@ func TestWebDavBasicAuth(t *testing.T) {
 		t.Fatalf("Basic Auth is on without a password")
 	}
 }
+
+// one PROPFIND must not walk the whole tree: Depth infinity on a
+// collection is refused (RFC 4918 9.1) and a missing Depth lists one level
+func TestPropfindDepth(t *testing.T) {
+	fs, _ := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b/d":       {Name: "d", IsDirectory: true},
+		"/buckets/b/d/f.txt": {Name: "f.txt"},
+	})
+	h := davHandler(fs)
+	propfindDepth := func(name, depth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("PROPFIND", name, nil)
+		if depth != "" {
+			req.Header.Set("Depth", depth)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := propfindDepth("/buckets/b", "infinity"); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "<D:propfind-finite-depth/>") {
+		t.Fatalf("Depth infinity = %d %q, want 403 with propfind-finite-depth", rec.Code, rec.Body.String())
+	}
+	// below the request, f.txt is the only grandchild
+	for _, depth := range []string{"", "1"} {
+		rec := propfindDepth("/buckets/b", depth)
+		if body := rec.Body.String(); rec.Code != http.StatusMultiStatus || !strings.Contains(body, "<D:href>/buckets/b/d/</D:href>") || strings.Contains(body, "f.txt") {
+			t.Errorf("Depth %q = %d, want /buckets/b and its children only:\n%s", depth, rec.Code, body)
+		}
+	}
+	if rec := propfindDepth("/buckets/b", "0"); rec.Code != http.StatusMultiStatus || strings.Contains(rec.Body.String(), "/buckets/b/d/") {
+		t.Errorf("Depth 0 = %d, want /buckets/b only:\n%s", rec.Code, rec.Body.String())
+	}
+	// on a file infinity is Depth 0, so there is nothing to refuse
+	if rec := propfindDepth("/buckets/b/d/f.txt", "infinity"); rec.Code != http.StatusMultiStatus || strings.Count(rec.Body.String(), "<D:href>") != 1 {
+		t.Errorf("Depth infinity on a file = %d, want 207", rec.Code)
+	}
+	if rec := propfindDepth("/buckets/b/nope", "infinity"); rec.Code != http.StatusNotFound {
+		t.Errorf("Depth infinity on a missing path = %d, want 404", rec.Code)
+	}
+
+	// infinity never reaches webdav.Handler; a failed Stat stops the request
+	var passed string
+	guard := copyMoveGuardHandler{
+		fs:   &stubDavFs{present: map[string]bool{"/f": true}, errPaths: map[string]bool{"/broken": true}},
+		next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { passed = r.Header.Get("Depth") }),
+	}
+	for name, want := range map[string]string{"/f": "0", "/missing": "0", "/broken": ""} {
+		req := httptest.NewRequest("PROPFIND", name, nil)
+		req.Header.Set("Depth", "infinity")
+		passed = ""
+		rec := httptest.NewRecorder()
+		guard.ServeHTTP(rec, req)
+		if passed != want {
+			t.Errorf("Depth infinity on %s passed on Depth %q, want %q", name, passed, want)
+		}
+		if want == "" && rec.Code != http.StatusInternalServerError {
+			t.Errorf("Depth infinity on %s = %d, want 500", name, rec.Code)
+		}
+	}
+}
