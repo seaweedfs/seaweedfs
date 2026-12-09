@@ -196,10 +196,13 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 	}
 	var refs []BatchRef
 	next := after + 1
+	// pages is sorted by first, and a page passed over for next cannot hold
+	// a later next, so the search goes on where the last one stopped.
+	i := 0
 	for next <= through {
 		var found *pageFile
-		for i := range pages {
-			if p := pages[i]; p.first <= next && next <= p.last && p.last <= through {
+		for ; i < len(pages) && pages[i].first <= next; i++ {
+			if p := pages[i]; next <= p.last && p.last <= through {
 				found = &pages[i]
 				break
 			}
