@@ -437,6 +437,7 @@ func generateMissingEcFiles(baseFileName string, bufferSize int, ctx *ECContext,
 			return nil, fmt.Errorf("publish rebuilt shard %d (%s -> %s): %w", shardId, writePaths[shardId], finalPaths[shardId], rerr)
 		}
 		if derr := util.FsyncDir(filepath.Dir(finalPaths[shardId])); derr != nil {
+			cleanupRebuildOutputs(outputFiles, writePaths)
 			return nil, fmt.Errorf("publish rebuilt shard %d: %w", shardId, derr)
 		}
 	}

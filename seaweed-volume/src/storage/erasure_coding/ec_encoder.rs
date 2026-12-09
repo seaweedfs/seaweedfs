@@ -451,8 +451,13 @@ pub fn rebuild_ec_files(
                 ),
             ));
         }
-        crate::storage::volume::fsync_dir(final_path)
-            .map_err(|e| io::Error::new(e.kind(), format!("publish rebuilt shard {}: {}", i, e)))?;
+        if let Err(e) = crate::storage::volume::fsync_dir(final_path) {
+            cleanup_outputs(outputs);
+            return Err(io::Error::new(
+                e.kind(),
+                format!("publish rebuilt shard {}: {}", i, e),
+            ));
+        }
     }
     drop(outputs);
 
