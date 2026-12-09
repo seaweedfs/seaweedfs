@@ -622,3 +622,23 @@ func TestLostRevocationReplyDeletesStaged(t *testing.T) {
 		})
 	}
 }
+
+// A chunk read ends with the request that asked for it.
+func TestVolumeReadEndsWithRequest(t *testing.T) {
+	fs := s3tablestest.Start(t)
+	fs.ServeVolumes(t)
+	v := volumeBlobs{filer: testFiler{fs.Client}}
+	chunks, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "000"}, []byte("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &filer_pb.Entry{Name: "b", Chunks: chunks, Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+	if data, err := v.get(context.Background(), entry); err != nil || string(data) != "data" {
+		t.Fatalf("read %q %v", data, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if data, err := v.get(ctx, entry); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read with an ended request: %q %v", data, err)
+	}
+}

@@ -121,10 +121,8 @@ func (v volumeBlobs) get(ctx context.Context, entry *filer_pb.Entry) ([]byte, er
 		return entry.Content, nil
 	}
 	initHTTPClientOnce.Do(util_http.InitGlobalHttpClient)
-	reader := filer.NewFileReader(v.filer, entry)
-	if closer, ok := reader.(io.Closer); ok {
-		defer closer.Close()
-	}
+	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(v.filer), entry.GetChunks())
+	defer reader.Close()
 	return io.ReadAll(reader)
 }
 
