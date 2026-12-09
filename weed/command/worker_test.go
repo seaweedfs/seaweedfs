@@ -25,6 +25,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 		"meta_log_purge",
 		"mq_topic_table",
 		"s3_lifecycle",
+		"s3tables_row_ingest",
 		"vacuum",
 		"volume_balance",
 	}

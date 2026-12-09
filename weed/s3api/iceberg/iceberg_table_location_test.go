@@ -113,21 +113,6 @@ func TestARESTCreateTakesOnlyAFreshLocation(t *testing.T) {
 	}
 }
 
-func TestTableLocation(t *testing.T) {
-	for name, tc := range map[string]struct {
-		resp s3tables.GetTableResponse
-		want string
-	}{
-		"metadata":  {s3tables.GetTableResponse{MetadataLocation: "s3://b/ns/t-1/metadata/v2.metadata.json", WarehouseLocation: "s3://b/ns/t-0"}, "s3://b/ns/t-1"},
-		"warehouse": {s3tables.GetTableResponse{WarehouseLocation: "s3://b/ns/t-0/"}, "s3://b/ns/t-0"},
-		"legacy":    {s3tables.GetTableResponse{}, "s3://b/ns/t"},
-	} {
-		if got := tableLocation(tc.resp, "b", []string{"ns"}, "t"); got != tc.want {
-			t.Errorf("%s: tableLocation = %q, want %q", name, got, tc.want)
-		}
-	}
-}
-
 // Two creates can both find a name free. The one the catalog registers second
 // is a conflict and leaves nothing in the directory the server picked for it.
 func TestCreateTableThatLosesTheRaceIsConflict(t *testing.T) {

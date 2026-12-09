@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/viant/ptrie"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -23,6 +24,12 @@ const cutoffTimeNewEmptyDir = 3
 func (entry *Entry) IsInRemoteOnly() bool {
 	return len(entry.GetChunks()) == 0 && entry.RemoteEntry != nil && entry.RemoteEntry.RemoteSize > 0 &&
 		!IsRemoteCut(entry.Extended, entry.RemoteEntry)
+}
+
+// IsInlineFile reports whether all of the file's data is its content: a size
+// past the content reads as zeros, as no chunk or remote object follows it.
+func (entry *Entry) IsInlineFile() bool {
+	return len(entry.GetContent()) > 0 && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
 }
 
 // ExtRemoteCutKey names the remote stamp a truncate to zero cut: while the
@@ -363,6 +370,9 @@ var (
 	ErrEntryAlreadyExists  = errors.New("entry already exists")
 	ErrReadOnly            = errors.New("read only")
 	ErrPreconditionFailed  = errors.New("precondition failed")
+	ErrTtlNotAllowed       = errors.New("ttl not allowed")
+	ErrLockNotHeld         = errors.New("lock not held")
+	ErrStoreNotShared      = errors.New("store not shared")
 )
 
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
@@ -383,6 +393,12 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrReadOnly
 	case FilerError_PRECONDITION_FAILED:
 		return ErrPreconditionFailed
+	case FilerError_TTL_NOT_ALLOWED:
+		return ErrTtlNotAllowed
+	case FilerError_LOCK_NOT_HELD:
+		return ErrLockNotHeld
+	case FilerError_STORE_NOT_SHARED:
+		return ErrStoreNotShared
 	default:
 		return nil
 	}
@@ -430,6 +446,24 @@ func LegacyReadOnlyError(msg string) error {
 
 // codedError is a filer error message paired with the sentinel of the code
 // sent alongside it (nil for OK or an unknown code).
+// FilerErrorFromStatus returns err unwrapping to the sentinel of the FilerError
+// a filer named as the reason of a gRPC status, for RPCs whose responses carry
+// no error code, or err itself otherwise.
+func FilerErrorFromStatus(err error) error {
+	st, ok := util.ServerStatus(err)
+	if !ok {
+		return err
+	}
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetDomain() == "seaweedfs" {
+			if sentinel := FilerErrorToSentinel(FilerError(FilerError_value[info.GetReason()])); sentinel != nil {
+				return &codedError{msg: st.Message(), sentinel: sentinel}
+			}
+		}
+	}
+	return err
+}
+
 type codedError struct {
 	msg      string
 	sentinel error

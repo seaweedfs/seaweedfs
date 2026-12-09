@@ -127,6 +127,11 @@ func (f *Filer) DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if findErr != nil {
 		return findErr
 	}
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, entry, nil); err != nil {
+			return err
+		}
+	}
 	if !notModifiedAfter.IsZero() && entry.Attr.Mtime.After(notModifiedAfter) {
 		return nil
 	}
@@ -160,9 +165,7 @@ func (f *Filer) DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	}
 
 	if shouldDeleteChunks && !dropsCollection {
-		if len(entry.HardLinkId) == 0 || f.lastLinkDropped(ctx, entry) {
-			f.DeleteChunks(ctx, p, entry.GetChunks())
-		}
+		f.deleteUnlinkedChunks(ctx, p, entry)
 	}
 
 	if isDeleteCollection {
@@ -183,6 +186,24 @@ func (f *Filer) DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	}
 
 	return nil
+}
+
+// AnnounceDeletedEntry finishes a delete that ran inside a store transaction
+// with its event suppressed and its chunks kept: once the commit is through, it
+// announces entry and deletes its chunks unless another hard link reads them.
+func (f *Filer) AnnounceDeletedEntry(ctx context.Context, entry *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32) {
+	f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, signatures)
+	if shouldDeleteChunks {
+		f.deleteUnlinkedChunks(ctx, entry.FullPath, entry)
+	}
+}
+
+// deleteUnlinkedChunks deletes the chunks of entry, a name the store has just
+// deleted, unless another hard link still reads them.
+func (f *Filer) deleteUnlinkedChunks(ctx context.Context, p util.FullPath, entry *Entry) {
+	if len(entry.HardLinkId) == 0 || f.lastLinkDropped(ctx, entry) {
+		f.DeleteChunks(ctx, p, entry.GetChunks())
+	}
 }
 
 func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isDeletingBucket, isFromOtherCluster bool, signatures []int32) (err error) {

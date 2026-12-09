@@ -38,6 +38,8 @@ type fakeReceiveFileStream struct {
 	index  int
 	resp   *volume_server_pb.ReceiveFileResponse
 	onRecv func(i int)
+	// err, when set, is returned in place of io.EOF once reqs run out.
+	err error
 }
 
 func (s *fakeReceiveFileStream) Recv() (*volume_server_pb.ReceiveFileRequest, error) {
@@ -45,6 +47,9 @@ func (s *fakeReceiveFileStream) Recv() (*volume_server_pb.ReceiveFileRequest, er
 		s.onRecv(s.index)
 	}
 	if s.index >= len(s.reqs) {
+		if s.err != nil {
+			return nil, s.err
+		}
 		return nil, io.EOF
 	}
 	r := s.reqs[s.index]
