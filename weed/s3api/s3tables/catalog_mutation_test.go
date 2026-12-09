@@ -3,6 +3,7 @@ package s3tables
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"sync"
 	"testing"
@@ -442,4 +443,24 @@ func TestDeleteAMarkedTable(t *testing.T) {
 	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
 	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
 	assert.False(t, fs.LockHeld(lockName))
+}
+
+// A namespace or bucket delete removes what is under it without naming any
+// table's lock, so neither goes while it holds a marked table: the table is
+// a child that makes it not empty.
+func TestParentOfAMarkedTableIsNotDeleted(t *testing.T) {
+	fs, m := startRenameManager(t)
+	markTable(t, fs, true)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	table := fs.Get(nsPath, "t")
+
+	code, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
+	assert.Equal(t, http.StatusConflict, code)
+	assert.Equal(t, ErrCodeNamespaceNotEmpty, resp.Type)
+
+	code, resp = runHandler(t, m, fs.Client, "DeleteTableBucket", &DeleteTableBucketRequest{TableBucketARN: mustBucketARN(t)})
+	assert.Equal(t, http.StatusConflict, code)
+	assert.Equal(t, ErrCodeBucketNotEmpty, resp.Type)
+
+	assert.True(t, proto.Equal(table, fs.Get(nsPath, "t")), "the table is untouched")
 }
