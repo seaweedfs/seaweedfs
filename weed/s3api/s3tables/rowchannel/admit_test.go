@@ -357,6 +357,20 @@ func TestFailedUploadReleasesReservation(t *testing.T) {
 			t.Fatalf("state %+v", s)
 		}
 	})
+	t.Run("cancelled request", func(t *testing.T) {
+		h := newHarness(t, Limits{})
+		ctx, cancel := context.WithCancel(context.Background())
+		h.blobs.setOnPut(func(string) error {
+			cancel()
+			return context.Canceled
+		})
+		if _, err := h.in.Admit(ctx, h.table, 1, h.batch(t, 1)); err == nil {
+			t.Fatal("admit succeeded without an upload")
+		}
+		if s := h.state(t); s.Admitted() || len(s.Reservations) != 0 {
+			t.Fatalf("state %+v", s)
+		}
+	})
 	t.Run("ttl rule", func(t *testing.T) {
 		h := newHarness(t, Limits{})
 		h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {

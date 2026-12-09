@@ -190,8 +190,11 @@ func (in *Ingester) publish(ctx context.Context, t Table, res Reservation, ref B
 	return published, state, nil
 }
 
-// release gives a reservation back after its upload failed.
+// release gives a reservation back after its upload failed, even for a
+// cancelled request, so it does not hold the channel until its deadline.
 func (in *Ingester) release(ctx context.Context, t Table, res Reservation) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockWait)
+	defer cancel()
 	_, err := in.mutate(ctx, t, func(s *State) (bool, error) {
 		i := s.reservation(res.BatchID)
 		if i < 0 || s.Reservations[i].Token != res.Token {
