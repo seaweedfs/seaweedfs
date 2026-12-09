@@ -544,10 +544,15 @@ func parseS3ChunkExtension(buf []byte) ([]byte, []byte) {
 // ("name:value\n" each) and the x-amz-trailer-signature value, which comes
 // last and may follow an empty line.
 func parseChunkChecksum(b *bufio.Reader, signed bool) (checksumAlgorithm ChecksumAlgorithm, checksum []byte, signedTrailer []byte, trailerSignature []byte, err error) {
+	trailerLength := 0
 	for {
 		bytesRead, err := readChunkLine(b)
 		if err != nil {
 			return ChecksumAlgorithmNone, nil, nil, nil, err
+		}
+		trailerLength += len(bytesRead) + 1
+		if signed && trailerLength > maxLineLength {
+			return ChecksumAlgorithmNone, nil, nil, nil, errLineTooLong
 		}
 
 		if len(bytesRead) == 0 {

@@ -402,6 +402,14 @@ func TestSignedStreamingUploadWithTrailerLayouts(t *testing.T) {
 			wantErr: io.ErrUnexpectedEOF.Error(),
 		},
 		{
+			name: "oversized trailer",
+			rewrite: func(body string) string {
+				padding := strings.Repeat("x-amz-meta-pad:"+strings.Repeat("a", 100)+"\r\n", 64)
+				return strings.Replace(body, "x-amz-trailer-signature:", padding+"x-amz-trailer-signature:", 1)
+			},
+			wantErr: errLineTooLong.Error(),
+		},
+		{
 			name: "tampered trailer checksum",
 			rewrite: func(body string) string {
 				return strings.Replace(body, "x-amz-checksum-crc32:", "x-amz-checksum-crc32:A", 1)
