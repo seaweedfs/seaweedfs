@@ -344,13 +344,14 @@ impl JobHandler for TextIndexHandler {
         let max_results = usize::try_from(request.max_results).unwrap_or(0);
         let client = self.cluster.client()?;
         let storage = self.cluster.storage()?;
-        let mut proposals = Vec::new();
-        let mut has_more = false;
+        let mut pass = Pass {
+            max: max_results,
+            ..Default::default()
+        };
         let seen = Mutex::new(std::collections::HashSet::new());
         let mut unread = Vec::new();
         let tables = client.list_all_tables().await?;
         let resume = self.resume.lock().ok().and_then(|r| r.clone());
-        let mut stopped = None;
         let resume_table = resume.as_ref().map(|(table, _)| table.as_str());
         'tables: for encoded in scan_order(&tables, resume_table) {
             let id = parse_id(encoded);
@@ -394,15 +395,15 @@ impl JobHandler for TextIndexHandler {
                 .as_ref()
                 .filter(|(table, _)| table == encoded)
                 .map(|(_, key)| key.as_str());
-            for (key, action, note) in resume_work(work, from) {
-                if max_results > 0 && proposals.len() >= max_results {
-                    has_more = true;
-                    stopped = Some((encoded.clone(), key));
-                    break 'tables;
-                }
-                proposals.push(proposal(&id, encoded, &key, action, &note));
+            if !pass.offer(&id, encoded, work, from) {
+                break 'tables;
             }
         }
+        pass.finish();
+        let Pass {
+            proposals, stopped, ..
+        } = pass;
+        let has_more = stopped.is_some();
         if let Ok(mut resume) = self.resume.lock() {
             *resume = stopped;
         }
@@ -478,15 +479,56 @@ impl JobHandler for TextIndexHandler {
     }
 }
 
-/// A table's `work` from the field `key` names, round to the one before it.
-fn resume_work(
-    mut work: Vec<(String, Action, String)>,
-    key: Option<&str>,
-) -> Vec<(String, Action, String)> {
-    if let Some(start) = key.and_then(|key| work.iter().position(|(k, _, _)| k == key)) {
-        work.rotate_left(start);
+type Work = Vec<(String, Action, String)>;
+
+/// The proposals of one detection pass, at most `max` of them (0: no cap).
+/// The table the last capped pass stopped at goes on from the field it
+/// stopped at; its fields before that wait until every other table had its
+/// turn, so fields that stay due in one table cannot hold back the others.
+#[derive(Default)]
+struct Pass {
+    max: usize,
+    proposals: Vec<JobProposal>,
+    deferred: Vec<(Vec<String>, String, Work)>,
+    stopped: Option<(String, String)>,
+}
+
+impl Pass {
+    /// Proposes table `encoded`'s `work` from the field `from` names; false
+    /// once the cap stopped the pass.
+    fn offer(&mut self, id: &[String], encoded: &str, mut work: Work, from: Option<&str>) -> bool {
+        if let Some(start) = from.and_then(|key| work.iter().position(|(k, _, _)| k == key)) {
+            let rest = work.split_off(start);
+            self.deferred.push((id.to_vec(), encoded.to_string(), work));
+            work = rest;
+        }
+        self.propose(id, encoded, work)
     }
-    work
+
+    /// Proposes the fields [`Pass::offer`] held back, after every table,
+    /// unless the cap stopped the pass first.
+    fn finish(&mut self) {
+        if self.stopped.is_some() {
+            return;
+        }
+        for (id, encoded, work) in std::mem::take(&mut self.deferred) {
+            if !self.propose(&id, &encoded, work) {
+                return;
+            }
+        }
+    }
+
+    fn propose(&mut self, id: &[String], encoded: &str, work: Work) -> bool {
+        for (key, action, note) in work {
+            if self.max > 0 && self.proposals.len() >= self.max {
+                self.stopped = Some((encoded.to_string(), key));
+                return false;
+            }
+            self.proposals
+                .push(proposal(id, encoded, &key, action, &note));
+        }
+        true
+    }
 }
 
 /// `tables` from `resume`, or from the first table after it, round to the
@@ -526,22 +568,61 @@ fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str)
 
 #[cfg(test)]
 mod tests {
+    /// The fields `passes` detection passes capped at `max` propose over
+    /// `tables`, each a table and its due fields, as `table/field`.
+    fn capped_passes(tables: &[(&str, &[&str])], max: usize, passes: usize) -> Vec<String> {
+        let names: Vec<String> = tables.iter().map(|(t, _)| t.to_string()).collect();
+        let mut resume: Option<(String, String)> = None;
+        let mut proposed = Vec::new();
+        for _ in 0..passes {
+            let mut pass = super::Pass {
+                max,
+                ..Default::default()
+            };
+            for encoded in super::scan_order(&names, resume.as_ref().map(|(t, _)| t.as_str())) {
+                let fields = tables.iter().find(|(t, _)| t == encoded).unwrap().1;
+                let work = fields
+                    .iter()
+                    .map(|k| (k.to_string(), super::Action::Add, String::new()))
+                    .collect();
+                let from = resume
+                    .as_ref()
+                    .filter(|(t, _)| t == encoded)
+                    .map(|(_, k)| k.as_str());
+                if !pass.offer(&[encoded.clone()], encoded, work, from) {
+                    break;
+                }
+            }
+            pass.finish();
+            proposed.extend(pass.proposals.iter().map(|p| {
+                let parts: Vec<&str> = p.dedupe_key.split(':').collect();
+                format!("{}/{}", parts[1], parts[2])
+            }));
+            resume = pass.stopped;
+        }
+        proposed
+    }
+
     #[test]
     fn capped_passes_take_turns_among_a_tables_fields() {
-        let work = || {
-            ["a", "b", "c"]
-                .iter()
-                .map(|k| (k.to_string(), super::Action::Add, String::new()))
-                .collect::<Vec<_>>()
-        };
-        let mut from: Option<String> = None;
-        let mut proposed = Vec::new();
-        for _ in 0..4 {
-            let mut order = super::resume_work(work(), from.as_deref()).into_iter();
-            proposed.push(order.next().unwrap().0);
-            from = order.next().map(|(key, _, _)| key);
-        }
-        assert_eq!(proposed, ["a", "b", "c", "a"]);
+        assert_eq!(
+            capped_passes(&[("t", &["a", "b", "c"])], 1, 4),
+            ["t/a", "t/b", "t/c", "t/a"]
+        );
+    }
+
+    #[test]
+    fn fields_that_stay_due_in_one_table_do_not_hold_back_the_others() {
+        let tables: &[(&str, &[&str])] = &[("a", &["x", "y"]), ("b", &["z"])];
+        assert_eq!(
+            capped_passes(tables, 1, 6),
+            ["a/x", "a/y", "b/z", "a/x", "a/y", "b/z"]
+        );
+        assert_eq!(
+            capped_passes(tables, 2, 3),
+            ["a/x", "a/y", "b/z", "a/x", "a/y", "b/z"]
+        );
+        assert_eq!(capped_passes(tables, 0, 1), ["a/x", "a/y", "b/z"]);
     }
 
     #[test]
