@@ -218,6 +218,13 @@ func rowIngestDueReason(ctx context.Context, in *rowchannel.Ingester, record *ro
 		return "", err
 	}
 	watermark := record.Ingest.Watermark
+	switch fence := record.Ingest.Fence; {
+	case fence.State == s3tables.FenceClosing && state.State != rowchannel.StateDeleting && state.Head.Sequence > watermark.Sequence:
+		return fmt.Sprintf("a change at epoch %d waits for %d batches", fence.Epoch, state.Head.Sequence-watermark.Sequence), nil
+	case fence.State == s3tables.FenceReleasing,
+		fence.State == s3tables.FenceClosing && now.UnixNano() >= fence.DeadlineNs:
+		return fmt.Sprintf("the fence at epoch %d was left %s", fence.Epoch, fence.State), nil
+	}
 	if state.Head.Sequence > watermark.Sequence {
 		if pending := state.Head.Bytes - watermark.Bytes; pending >= rowIngestDueBytes {
 			return fmt.Sprintf("%d bytes pending", pending), nil
