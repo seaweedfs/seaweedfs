@@ -120,7 +120,7 @@ func discardChannel(ctx context.Context, client filer_pb.SeaweedFilerClient, t T
 		if len(state.Reservations) == 0 || !time.Now().Before(deadline) {
 			// the channel goes last, so a discard cut short leaves it
 			// deleting for SweepDeleted to finish
-			for _, dir := range []string{batchesDir, pagesDir} {
+			for _, dir := range []string{batchesDir, pagesDir, trimmedDir} {
 				if err := removeAll(ctx, client, t.Root(), dir); err != nil {
 					return err
 				}

@@ -230,6 +230,42 @@ func TestDiscardRemovesTheIngestRoot(t *testing.T) {
 	}
 }
 
+// A discard removes the pages a trim kept before the channel entry, so a
+// discard cut short after it leaves no ingest root without a channel.
+func TestDiscardRemovesTrimmedPagesFirst(t *testing.T) {
+	h := newHarness(t, Limits{RingCapacity: 4})
+	ctx := context.Background()
+	for i := 1; i <= 8; i++ {
+		h.admit(t, i)
+	}
+	if err := h.in.Trim(ctx, h.table, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.files(t, h.table.trimmedDir())) == 0 {
+		t.Fatal("the trim kept no page")
+	}
+	entry := h.tableEntry(t)
+	if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	var trimmedLeft []string
+	h.fs.RejectDelete = func(dir, name string) string {
+		if dir == h.table.Root() && name == channelName {
+			trimmedLeft = h.files(t, h.table.trimmedDir())
+		}
+		return ""
+	}
+	if err := (fenceChannels{}).Discard(ctx, h.fs.Client, entry); err != nil {
+		t.Fatalf("discard: %v", err)
+	}
+	if len(trimmedLeft) != 0 {
+		t.Fatalf("trimmed pages left when the channel went: %v", trimmedLeft)
+	}
+	if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
+		t.Fatalf("ingest root left: %+v", e)
+	}
+}
+
 // sweepFinds reports whether DeletedChannels lists the harness's channel.
 func (h *harness) sweepFinds(t *testing.T) bool {
 	t.Helper()
