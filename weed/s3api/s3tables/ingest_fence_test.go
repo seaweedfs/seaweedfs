@@ -444,3 +444,27 @@ func TestDeleteFencesATableEnabledDuringIt(t *testing.T) {
 	assert.Nil(t, fs.Get(nsPath, "t"))
 	assert.True(t, testChannels.wasDiscarded(lockName))
 }
+
+// A disabled table keeps its channel closed for a later enable; deleting
+// the table discards it.
+func TestDeleteDiscardsADisabledTablesChannel(t *testing.T) {
+	fs, m := startRenameManager(t)
+	lockName := markTable(t, fs, true)
+	ctx := context.Background()
+	tablePath := GetTablePath(renameTestBucket, "ns", "t")
+	hold, err := CloseFence(ctx, fs.Client, tablePath, "test", false, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, MutateCatalogEntry(ctx, fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		if err := hold.Publish(entry.Extended); err != nil {
+			return err
+		}
+		delete(entry.Extended, filer_pb.ExtLockRequiredKey)
+		return nil
+	}))
+	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, hold.State))
+	require.False(t, testChannels.get(lockName).open)
+
+	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
+	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
+	assert.True(t, testChannels.wasDiscarded(lockName))
+}

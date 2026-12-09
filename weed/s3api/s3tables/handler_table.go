@@ -1102,7 +1102,8 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
 		return ErrVersionTokenMismatch
 	}
-	if _, err := ingestGate(r.Context(), tablePath, tableEntry.Extended); err != nil {
+	hold, err := ingestGate(r.Context(), tablePath, tableEntry.Extended)
+	if err != nil {
 		if !isNeedsFence(err) {
 			h.writeFenceError(w, err)
 		}
@@ -1325,6 +1326,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		}
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete table")
 		return err
+	}
+	if hold == nil {
+		discardDisabledChannel(r.Context(), filerClient, tableEntry)
 	}
 
 	h.writeJSON(w, http.StatusOK, nil)
