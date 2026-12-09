@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
@@ -33,6 +35,11 @@ func init() {
 // snapshot expiration, orphan file removal, and manifest rewriting.
 type Handler struct {
 	grpcDialOption grpc.DialOption
+
+	// sightings are when this worker first loaded each snapshot of the
+	// topic tables it copies to, by table UUID
+	sightingsMu sync.Mutex
+	sightings   map[string]topictable.Sightings
 }
 
 const filerConnectTimeout = 5 * time.Second

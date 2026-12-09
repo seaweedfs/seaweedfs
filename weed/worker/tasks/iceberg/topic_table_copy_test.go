@@ -76,6 +76,7 @@ func (f *topicTableFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVo
 }
 
 type topicTableFixture struct {
+	h       *Handler
 	fs      *fakeFilerServer
 	address *net.TCPAddr
 	client  filer_pb.SeaweedFilerClient
@@ -116,7 +117,7 @@ func newTopicTableFixture(t *testing.T, recordType *schema_pb.RecordType) *topic
 	t.Cleanup(func() { conn.Close() })
 
 	f := &topicTableFixture{
-		fs: srv.fakeFilerServer, client: filer_pb.NewSeaweedFilerClient(conn), volume: volume, address: listener.Addr().(*net.TCPAddr),
+		h: &Handler{}, fs: srv.fakeFilerServer, client: filer_pb.NewSeaweedFilerClient(conn), volume: volume, address: listener.Addr().(*net.TCPAddr),
 		topic: topic.NewTopic("ns", "events"),
 		table: &mq_pb.TopicTable{TableBucketArn: "arn:aws:s3tables:us-east-1:000000000000:bucket/lake", Namespace: "mq", Name: "events"},
 	}
@@ -204,7 +205,7 @@ func (f *topicTableFixture) fence(p topic.Partition, sealed bool) {
 
 func (f *topicTableFixture) copy(t *testing.T) *topicTableResult {
 	t.Helper()
-	result, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	result, err := f.h.copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
 	if err != nil {
 		t.Fatalf("copy: %v", err)
 	}
@@ -1092,7 +1093,7 @@ func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanup := func(held func() bool) {
-		deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+		f.h.deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
 			[]topic.Partition{p}, held, time.Now().Add(topictable.LogDeleteGrace))
 	}
 
@@ -1152,9 +1153,9 @@ func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
 	}
 }
 
-// A table update that lands past the snapshot's grace keeps the topic's lock,
-// which every log delete takes, until readers' cached views hold the
-// snapshot, so its own cleanup deletes nothing before then.
+// A table update that lands past the snapshot's grace is new to readers
+// then: no log file below the snapshot goes until a grace after a load first
+// returned it, however old its timestamp.
 func TestTopicTableLateTableUpdateKeepsTheGrace(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)
@@ -1186,13 +1187,62 @@ func TestTopicTableLateTableUpdateKeepsTheGrace(t *testing.T) {
 	if result := f.copy(t); !result.committed {
 		t.Fatalf("copy %+v", result)
 	}
+	if len(deletes) != 0 {
+		t.Fatalf("the run deleted %d log files right after its late table update", len(deletes))
+	}
+
+	// a later cleanup, a grace on
+	elapsed.Add(int64(topictable.LogDeleteGrace))
+	conf, err := topicTableOf(context.Background(), f.client, f.topic, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h.deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+		[]topic.Partition{p}, nil, appendClock())
 	if len(deletes) == 0 {
-		t.Fatal("the cleanup deleted nothing once readers held the snapshot")
+		t.Fatal("nothing deleted a grace after the snapshot was first loaded")
 	}
 	for _, at := range deletes {
-		if at.Before(landed.Add(topictable.ViewRefresh)) {
-			t.Fatalf("a log file went %v after the table update, within the %v readers' views lag", at.Sub(landed), topictable.ViewRefresh)
+		if at.Before(landed.Add(topictable.LogDeleteGrace)) {
+			t.Fatalf("a log file went %v after the table update, within the %v grace", at.Sub(landed), topictable.LogDeleteGrace)
 		}
+	}
+}
+
+// A snapshot this worker first loads graces after its timestamp, committed
+// by another worker or by an update that landed after its run gave up, is
+// new to readers too: a run deletes below it only a grace after loading it.
+func TestTopicTableRunWaitsAGraceFromItsFirstLoad(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+	if result, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); err != nil || !result.committed {
+		t.Fatalf("copy by another worker: %+v %v", result, err)
+	}
+
+	var elapsed atomic.Int64
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	appendClock = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
+	deletes := 0
+	f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+		if req.Directory == topic.PartitionDir(f.topic, p) {
+			deletes++
+		}
+	}
+	elapsed.Store(int64(2 * topictable.LogDeleteGrace))
+	f.copy(t)
+	if deletes != 0 {
+		t.Fatalf("the run deleted %d log files below a snapshot it first loaded", deletes)
+	}
+	elapsed.Add(int64(topictable.LogDeleteGrace))
+	f.copy(t)
+	if deletes != 2 {
+		t.Fatalf("a grace after its first load the run deleted %d log files, want 2", deletes)
 	}
 }
 
@@ -1269,7 +1319,7 @@ func TestTopicTableCleanupStopsWhenTheTableMovesAway(t *testing.T) {
 				}
 			}
 			f.fs.mu.Unlock()
-			deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+			f.h.deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
 				[]topic.Partition{p}, nil, time.Now().Add(topictable.LogDeleteGrace))
 			var logs []string
 			for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {

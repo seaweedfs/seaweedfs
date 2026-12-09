@@ -95,6 +95,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err := checkTopicTableOwner(meta, t, tt); err != nil {
 		return nil, err
 	}
+	h.sight(meta)
 	committed, err := topictable.CommittedOffsets(meta)
 	if err != nil {
 		return nil, err
@@ -107,7 +108,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	outcomeUnknown := false
 	defer func() {
 		if !outcomeUnknown {
-			deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock())
+			h.deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock())
 		}
 	}()
 
@@ -175,13 +176,27 @@ func holdPastLateSnapshot(stamped, visible time.Time) {
 	}
 }
 
+// sight records the snapshots of meta this handler has not loaded before as
+// loaded now, and returns when it first loaded each.
+func (h *Handler) sight(meta table.Metadata) topictable.Sightings {
+	h.sightingsMu.Lock()
+	defer h.sightingsMu.Unlock()
+	if h.sightings == nil {
+		h.sightings = map[string]topictable.Sightings{}
+	}
+	key := meta.TableUUID().String()
+	seen := h.sightings[key].Sight(meta, appendClock())
+	h.sightings[key] = seen
+	return seen
+}
+
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot
-// at least topictable.LogDeleteGrace older than now holds wholly, of the
-// table as it is then, and only while this run still holds the topic's lock
-// and topic.conf still names the table as tt; all three are checked again
-// before each file. A failure is only logged: the next run, or the
-// partition's leader, retries.
-func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
+// committed and first loaded by this handler at least
+// topictable.LogDeleteGrace before now holds wholly, of the table as it is
+// then, and only while this run still holds the topic's lock and topic.conf
+// still names the table as tt; all three are checked again before each file.
+// A failure is only logged: a later run, or the partition's leader, retries.
+func (h *Handler) deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
 	deletable := func() (map[string]int64, error) {
 		if held != nil && !held() {
 			return nil, fmt.Errorf("lost lock %s", topictable.LockKey(t))
@@ -196,7 +211,7 @@ func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		if err := checkTopicTableOwner(state.Metadata, t, tt); err != nil {
 			return nil, err
 		}
-		return topictable.DeletableOffsets(state.Metadata, now)
+		return topictable.DeletableOffsets(state.Metadata, h.sight(state.Metadata), now)
 	}
 	marks, err := deletable()
 	if err != nil {
