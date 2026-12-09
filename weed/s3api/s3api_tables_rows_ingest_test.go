@@ -366,3 +366,42 @@ func TestRowsIngestSchemaChangeHandshake(t *testing.T) {
 		t.Fatalf("buffered rows %d", got)
 	}
 }
+
+// A chunked metadata read ends with the put that asked for it, though the
+// volume server never answers.
+func TestRowsMetadataReadEndsWithRequest(t *testing.T) {
+	s3a, _, fs := newRowsTestServerOnFiler(t)
+	stalled := make(chan struct{})
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-stalled:
+		}
+	}))
+	t.Cleanup(volume.Close)
+	t.Cleanup(func() { close(stalled) })
+	fs.VolumeURL = strings.TrimPrefix(volume.URL, "http://")
+	dir := s3tables.GetTableBucketPath(rowsTestBucket) + "/ns/events/metadata"
+	if _, err := fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: dir, Entry: &filer_pb.Entry{
+		Name:       "v1.metadata.json",
+		Chunks:     []*filer_pb.FileChunk{{FileId: "7,01234567", Size: 2}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := newTableRowIngester(s3a).readMetadataFile(ctx, rowsTestBucket, "s3://"+rowsTestBucket+"/ns/events/metadata/v1.metadata.json")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("read a metadata file the volume server never served")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("metadata read still running after its request ended")
+	}
+}

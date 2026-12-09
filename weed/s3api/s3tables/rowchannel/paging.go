@@ -196,10 +196,13 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 	}
 	var refs []BatchRef
 	next := after + 1
+	// pages is sorted by first, and a page passed over for next cannot hold
+	// a later next, so the search goes on where the last one stopped.
+	i := 0
 	for next <= through {
 		var found *pageFile
-		for i := range pages {
-			if p := pages[i]; p.first <= next && next <= p.last && p.last <= through {
+		for ; i < len(pages) && pages[i].first <= next; i++ {
+			if p := pages[i]; next <= p.last && p.last <= through {
 				found = &pages[i]
 				break
 			}
@@ -217,6 +220,9 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 	return refs, nil
 }
 
+// findPaged searches the pages after the sequence after for batchID. Every
+// sequence through the paged-through one must be in a page: one a trim
+// deleted could have held it.
 func (in *Ingester) findPaged(ctx context.Context, t Table, after uint64, batchID string) (BatchRef, bool, error) {
 	state, _, err := in.Read(ctx, t)
 	if err != nil {

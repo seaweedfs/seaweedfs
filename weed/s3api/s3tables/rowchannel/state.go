@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -39,6 +41,7 @@ const (
 	DefaultMaxReservations    = 64
 	DefaultMaxReservedBytes   = 4 << 30
 	DefaultReservationTimeout = 5 * 60 // seconds
+	MaxReservationTimeout     = 24 * 60 * 60
 )
 
 var (
@@ -182,6 +185,16 @@ type State struct {
 	Limits       Limits        `json:"limits"`
 	Reservations []Reservation `json:"reservations,omitempty"`
 	Ring         []BatchRef    `json:"ring,omitempty"`
+	// Revoked records the revoked reservations, the evidence that a batch
+	// missing from the ring and its pages was never published, while their
+	// uploads may still complete.
+	Revoked []Revocation `json:"revoked,omitempty"`
+}
+
+// Revocation is a revoked reservation's batch ID and deadline.
+type Revocation struct {
+	BatchID    string `json:"batchId"`
+	DeadlineNs int64  `json:"deadlineNs"`
 }
 
 // Admitted reports whether a batch was ever published, which is when the
@@ -207,6 +220,31 @@ func (s *State) reservation(batchID string) int {
 	return -1
 }
 
+const (
+	// revokedRetention is how long past its deadline a revocation is kept:
+	// longer than an upload outlives its reservation. A publication after
+	// that is answered from complete pages, or fails.
+	revokedRetention = time.Hour
+	// maxRevokedKept bounds State.Revoked; past it the oldest go first,
+	// which only turns their late publications into errors.
+	maxRevokedKept = 1024
+)
+
+func (s *State) revoked(batchID string) bool {
+	return slices.ContainsFunc(s.Revoked, func(r Revocation) bool { return r.BatchID == batchID })
+}
+
+// recordRevoked records r and drops the revocations past their retention.
+func (s *State) recordRevoked(r Reservation, now time.Time) {
+	s.Revoked = slices.DeleteFunc(s.Revoked, func(old Revocation) bool {
+		return now.UnixNano()-old.DeadlineNs > int64(revokedRetention)
+	})
+	s.Revoked = append(s.Revoked, Revocation{BatchID: r.BatchID, DeadlineNs: r.DeadlineNs})
+	if n := len(s.Revoked) - maxRevokedKept; n > 0 {
+		s.Revoked = append([]Revocation(nil), s.Revoked[n:]...)
+	}
+}
+
 func (s *State) ringRef(batchID string) (BatchRef, bool) {
 	for _, ref := range s.Ring {
 		if ref.BatchID == batchID {
@@ -220,6 +258,7 @@ func (s *State) clone() *State {
 	c := *s
 	c.Reservations = append([]Reservation(nil), s.Reservations...)
 	c.Ring = append([]BatchRef(nil), s.Ring...)
+	c.Revoked = append([]Revocation(nil), s.Revoked...)
 	return &c
 }
 

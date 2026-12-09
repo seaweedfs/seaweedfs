@@ -82,6 +82,7 @@ func newRowIngestFixtureWith(t *testing.T, spec iceberg.PartitionSpec, limits ro
 	record, err := json.Marshal(map[string]any{
 		"name": "t", "namespace": "ns", "format": s3tables.FormatIceberg, "ownerAccountId": "111122223333",
 		"metadataVersion":  1,
+		"createdAt":        time.Now(),
 		"metadataLocation": "s3://" + riBucket + "/" + riTablePath + "/metadata/v1.metadata.json",
 		"metadata":         map[string]any{"fullMetadata": json.RawMessage(full)},
 	})

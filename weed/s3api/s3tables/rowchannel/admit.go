@@ -48,7 +48,12 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 		in.release(ctx, t, res)
 		return BatchRef{}, err
 	}
-	if err := in.writeFile(ctx, t.batchesDir(), batchID, state.placement(), data, map[string][]byte{BatchHeaderKey: headerJSON}, batchMime); err != nil {
+	// An upload ends well within the retention of its reservation's
+	// revocation, so a publication after it is told revoked from published.
+	uploadCtx, cancel := context.WithTimeout(ctx, time.Unix(0, res.DeadlineNs).Add(revokedRetention/2).Sub(in.now()))
+	err = in.writeFile(uploadCtx, t.batchesDir(), batchID, state.placement(), data, map[string][]byte{BatchHeaderKey: headerJSON}, batchMime)
+	cancel()
+	if err != nil {
 		in.release(ctx, t, res)
 		return BatchRef{}, err
 	}
@@ -84,9 +89,10 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, batchID string, size uint64) (Reservation, *State, error) {
 	token := randomID()
 	var res Reservation
-	var revoked []Reservation
+	var revoked, earlier []Reservation
 	state, err := in.mutate(ctx, t, func(s *State) (bool, error) {
-		res, revoked = Reservation{}, nil
+		res = Reservation{}
+		earlier, revoked = append(earlier, revoked...), nil
 		if i := s.reservation(batchID); i >= 0 && s.Reservations[i].Token == token {
 			res = s.Reservations[i]
 			return false, nil
@@ -115,8 +121,8 @@ func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, bat
 		s.Reservations = append(s.Reservations, res)
 		return true, nil
 	})
-	if err == nil && len(revoked) > 0 {
-		in.deleteStaged(ctx, t, revoked)
+	if err == nil {
+		in.deleteStaged(ctx, t, revokedBy(state, revoked, earlier))
 	}
 	if err == nil && res.Token == "" {
 		// Only revocations were written: the channel is still full.
@@ -125,13 +131,15 @@ func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, bat
 	return res, state, err
 }
 
-// revokeExpired drops the reservations past their deadline and returns them.
+// revokeExpired drops the reservations past their deadline, records them as
+// revoked, and returns them.
 func (s *State) revokeExpired(now time.Time) []Reservation {
 	var revoked []Reservation
 	kept := s.Reservations[:0]
 	for _, r := range s.Reservations {
 		if r.DeadlineNs < now.UnixNano() {
 			revoked = append(revoked, r)
+			s.recordRevoked(r, now)
 		} else {
 			kept = append(kept, r)
 		}
@@ -154,7 +162,7 @@ func (in *Ingester) publish(ctx context.Context, t Table, res Reservation, ref B
 				published = stored
 				return false, nil
 			}
-			if s.PagedThrough > res.After {
+			if !s.revoked(res.BatchID) && s.PagedThrough > res.After {
 				searchPages = true
 			}
 			return false, ErrRevoked
@@ -174,7 +182,9 @@ func (in *Ingester) publish(ctx context.Context, t Table, res Reservation, ref B
 		return true, nil
 	})
 	if errors.Is(err, ErrRevoked) && searchPages {
-		// Published, then paged before the reply was seen.
+		// Published, then paged before the reply was seen, or revoked and
+		// no longer recorded: only pages covering every sequence since the
+		// reservation tell which.
 		if stored, found, pageErr := in.findPaged(ctx, t, res.After, res.BatchID); pageErr != nil {
 			return BatchRef{}, nil, pageErr
 		} else if found {
@@ -216,16 +226,39 @@ func (in *Ingester) release(ctx context.Context, t Table, res Reservation) {
 // batches are deleted once the revocation is stored, so a late publication
 // can never name them.
 func (in *Ingester) RevokeExpired(ctx context.Context, t Table) (int, error) {
-	var revoked []Reservation
-	_, err := in.mutate(ctx, t, func(s *State) (bool, error) {
+	var revoked, earlier []Reservation
+	state, err := in.mutate(ctx, t, func(s *State) (bool, error) {
+		earlier = append(earlier, revoked...)
 		revoked = s.revokeExpired(in.now())
 		return len(revoked) > 0, nil
 	})
 	if err != nil {
 		return 0, err
 	}
+	revoked = revokedBy(state, revoked, earlier)
 	in.deleteStaged(ctx, t, revoked)
 	return len(revoked), nil
+}
+
+// revokedBy returns the reservations a mutation revoked: revoked, from the
+// run whose state was stored, and those of earlier, from runs a lost reply
+// or a changed entry repeated, that state, as stored after it, records as
+// revoked and no longer reserves.
+func revokedBy(state *State, revoked, earlier []Reservation) []Reservation {
+	seen := make(map[Reservation]bool, len(revoked))
+	for _, r := range revoked {
+		seen[r] = true
+	}
+	for _, r := range earlier {
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		if state.reservation(r.BatchID) < 0 && state.revoked(r.BatchID) {
+			revoked = append(revoked, r)
+		}
+	}
+	return revoked
 }
 
 func (in *Ingester) deleteStaged(ctx context.Context, t Table, revoked []Reservation) {
