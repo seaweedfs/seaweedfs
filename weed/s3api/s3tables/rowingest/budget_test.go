@@ -2,6 +2,7 @@ package rowingest
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -83,4 +84,20 @@ func TestOutputBudgetCountsDefaults(t *testing.T) {
 	mustDecode(t, v, FormatJSON, bytes.Repeat([]byte("{\"id\":1}\n"), 500))
 	_, err := v.Decode(FormatJSON, bytes.Repeat([]byte("{\"id\":1}\n"), 2000))
 	wantError(t, err, 1017, "s", "decoded rows exceed 1048576 bytes")
+}
+
+func TestAvroOutputBudget(t *testing.T) {
+	v := mustValidator(t, wideSchema())
+	idOnly := `{"type":"record","name":"Row","fields":[{"name":"id","type":"int"}]}`
+	_, err := v.Decode(FormatAvro, cat(ocfHeader(idOnly, "null"), ocfBlock(MaxRows, bytes.Repeat([]byte{2}, MaxRows))))
+	wantError(t, err, int(MaxOutputBytes/v.root.slot)+1, "", "decoded rows exceed 536870912 bytes")
+
+	withOutputBudget(t, 1<<20)
+	nullItems := `{"type":"record","name":"Row","fields":[{"name":"l","type":{"type":"array","items":["null",{"type":"fixed","name":"F","size":4096}]}}]}`
+	list := func(n int) []byte {
+		return cat(binary.AppendVarint(nil, int64(n)), make([]byte, n), []byte{0})
+	}
+	mustDecode(t, v, FormatAvro, cat(ocfHeader(nullItems, "null"), ocfBlock(1, list(2))))
+	_, err = v.Decode(FormatAvro, cat(ocfHeader(nullItems, "null"), ocfBlock(1, list(300))))
+	wantError(t, err, 1, "l", "decoded rows exceed 1048576 bytes")
 }

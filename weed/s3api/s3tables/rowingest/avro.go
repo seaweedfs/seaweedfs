@@ -114,9 +114,15 @@ func (v *Validator) decodeAvro(payload []byte, builder *array.RecordBuilder, pla
 		if count > int64(len(data)) && !plan.empty {
 			return 0, rowError(rows+1, "", "Avro block declares more rows than it holds")
 		}
+		if limit := (maxOutputBytes - out.bytes) / v.root.slot; count > limit {
+			return 0, rowError(rows+int(limit)+1, "", "decoded rows exceed %d bytes; send fewer rows", maxOutputBytes)
+		}
 		block := &avroData{buf: data, emptyItems: d.emptyItems, out: out}
 		for i := 0; i < int(count); i++ {
 			block.row = rows + 1
+			if err := out.charge(v.root.slot, block.row, ""); err != nil {
+				return 0, err
+			}
 			start := block.pos
 			if err := plan.read(block, columns); err != nil {
 				return 0, avroRowError(err, block.row)
@@ -433,7 +439,12 @@ func compileAvroReader(w *avroType, f *field) (avroReader, bool, error) {
 		return func(d *avroData, b array.Builder) error {
 			lb := b.(*array.ListBuilder)
 			lb.Append(true)
-			return d.readBlocks(itemEmpty, func() error { return item(d, lb.ValueBuilder()) })
+			return d.readBlocks(itemEmpty, func() error {
+				if err := d.out.charge(f.elem.slot, d.row, f.path); err != nil {
+					return err
+				}
+				return item(d, lb.ValueBuilder())
+			})
 		}, false, nil
 	case *iceberg.MapType:
 		return compileAvroMap(w, f, t)
@@ -446,6 +457,9 @@ func compileAvroReader(w *avroType, f *field) (avroReader, bool, error) {
 		v, err := value(d)
 		if err != nil {
 			return rowError(d.row, f.path, "%s", err.Error())
+		}
+		if err := d.out.charge(valueBytes(f, v), d.row, f.path); err != nil {
+			return err
 		}
 		appendValue(b, v)
 		return nil
@@ -536,6 +550,9 @@ func compileAvroMap(w *avroType, f *field, t *iceberg.MapType) (avroReader, bool
 				return rowError(d.row, f.key.path, "duplicate map key")
 			}
 			seen[id] = struct{}{}
+			if err := d.out.charge(f.key.slot+f.value.slot+valueBytes(f.key, k), d.row, f.path); err != nil {
+				return err
+			}
 			appendValue(mb.KeyBuilder(), k)
 			return value(d, mb.ItemBuilder())
 		})
