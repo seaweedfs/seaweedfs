@@ -12,6 +12,7 @@ use lance::dataset::ProjectionRequest;
 use tonic::Status;
 use weed_lance_worker::text_index;
 use weed_vector_core::index;
+use weed_vector_core::indexed_filter;
 use weed_vector_core::query::{self, Query};
 use weed_vector_core::table::VectorTable;
 use weed_vector_core::text_search;
@@ -19,7 +20,7 @@ use weed_vector_core::text_search;
 use crate::pb::vector as pb;
 use crate::service::{
     KEY_COLUMN, TIE_MARGIN, VECTOR_COLUMN, VectorServer, hydrate, internal, invalid, page,
-    paged_probes, take_page_lease, ties_past_fetch, within_deadline,
+    paged_probes, table_id, take_page_lease, ties_past_fetch, within_deadline,
 };
 
 const RRF_K: f64 = 60.0;
@@ -286,7 +287,7 @@ impl VectorServer {
             &page_lease,
             &digest,
             started,
-            |deadline| self.query_text_within(req, deadline),
+            |deadline| self.query_text_within(req, started, deadline),
             |response: &pb::QueryTextVectorsResponse| response.page_lease.as_str(),
         )
         .await
@@ -295,6 +296,7 @@ impl VectorServer {
     async fn query_text_within(
         &self,
         req: pb::QueryTextVectorsRequest,
+        started: std::time::Instant,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<pb::QueryTextVectorsResponse, Status> {
         let query = req
@@ -335,9 +337,20 @@ impl VectorServer {
             None
         };
         let fields = searchable(&dataset, &req.texts)?;
+        let filter_keys = if query.filter.is_empty() {
+            Default::default()
+        } else {
+            indexed_filter::filter_keys(&dataset, &query.filter).unwrap_or_default()
+        };
+        let index = table.id.join("/");
+        let record = || {
+            self.filter_stats
+                .record(&index, table_id(&dataset), &filter_keys, started.elapsed())
+        };
         let allowed = filtered_rows(&dataset, &query.filter).await?;
         // A filter no row passes leaves both rankings empty.
         if allowed.as_ref().is_some_and(HashSet::is_empty) {
+            record();
             return Ok(pb::QueryTextVectorsResponse {
                 version: dataset.version().version,
                 ..Default::default()
@@ -438,6 +451,7 @@ impl VectorServer {
             deadline,
         )
         .await?;
+        record();
         Ok(pb::QueryTextVectorsResponse {
             vectors: ranked
                 .into_iter()

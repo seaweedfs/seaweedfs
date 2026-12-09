@@ -926,7 +926,7 @@ pub struct VectorServer {
     leases: SharedLeases,
     pub(crate) exact_match_limit: Option<usize>,
     pub(crate) max_tie_fetch: usize,
-    filter_stats: crate::filter_stats::FilterStats,
+    pub(crate) filter_stats: crate::filter_stats::FilterStats,
     /// URI schemes a table's location may have.
     schemes: &'static [&'static str],
 }
