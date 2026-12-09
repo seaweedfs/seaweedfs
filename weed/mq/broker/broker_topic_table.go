@@ -189,6 +189,9 @@ func (b *MessageQueueBroker) takeTopicTableMark(ctx context.Context, t topic.Top
 	if mark == "" {
 		return
 	}
+	// topic.conf is saved, so a caller giving up now must not leave the mark
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topicConfTimeout)
+	defer cancel()
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err == nil {
 		err = b.unmarkTopicTable(ctx, bucket, tt, mark)

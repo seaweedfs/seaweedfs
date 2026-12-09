@@ -457,6 +457,30 @@ func TestTopicTakingATableBackKeepsItsMarkUntilSaved(t *testing.T) {
 	}
 }
 
+// A configure whose caller gives up right after topic.conf names the table
+// again still takes the mark off it.
+func TestTopicTakingATableBackOutlivesItsCaller(t *testing.T) {
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+	left := tables.leftMark("events")
+	if left == nil {
+		t.Fatal("the table left is not marked")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	b.takeTopicTableMark(ctx, fenceTestTopic, events, string(left))
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("table taken back still marked %q after its caller gave up", mark)
+	}
+}
+
 // A copier whose lease lapsed can publish after the broker's snapshot check;
 // the broker marks the table in a write conditioned on what that check read,
 // so the publish fails the mark and the topic stays on its table.
