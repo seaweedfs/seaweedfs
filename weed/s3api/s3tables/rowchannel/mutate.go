@@ -123,9 +123,15 @@ func (in *Ingester) mutate(ctx context.Context, t Table, m mutation) (*State, er
 }
 
 func mutateChannel(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table, m mutation) (*State, error) {
-	var lock *cluster.LiveLock
+	return mutateChannelHeld(ctx, client, t, nil, m)
+}
+
+// mutateChannelHeld is mutateChannel under held, a table lock its caller
+// holds, or under one it takes for its own length when held is nil.
+func mutateChannelHeld(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table, held *cluster.LiveLock, m mutation) (*State, error) {
+	lock := held
 	defer func() {
-		if lock != nil {
+		if lock != nil && lock != held {
 			lock.Stop()
 		}
 	}()
@@ -152,6 +158,9 @@ func mutateChannel(ctx context.Context, client filer_pb.SeaweedFilerClient, t Ta
 		case err == nil && !retry:
 			return next, nil
 		case errors.Is(err, filer_pb.ErrLockNotHeld):
+			if lock == held {
+				return nil, err
+			}
 			lock.Stop()
 			lock = nil
 		case !retry:

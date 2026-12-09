@@ -25,10 +25,12 @@ const (
 	stateVersion = 1
 )
 
-// The channel's admission states.
+// The channel's admission states: open, closed by a fence at its epoch or
+// by a disable, and deleting once its table's delete closed it.
 const (
-	StateOpen   = "open"
-	StateClosed = "closed"
+	StateOpen     = "open"
+	StateClosed   = "closed"
+	StateDeleting = "deleting"
 )
 
 // Defaults of a channel's limits.
