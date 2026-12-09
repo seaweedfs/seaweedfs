@@ -28,7 +28,14 @@ type field struct {
 	typ      iceberg.Type
 
 	// writeDefault appends the field's write-default; nil when it has none.
+	// defaultBytes is what it adds beyond the field's slot.
 	writeDefault func(array.Builder)
+	defaultBytes int64
+	// slot is the bytes one value takes in fixed-width and offset buffers,
+	// null or not: a struct's is the sum of its children's.
+	slot int64
+	// variable marks a string or binary field, whose value bytes add to it.
+	variable bool
 
 	children []*field
 	byName   map[string]*field
@@ -73,6 +80,7 @@ func compileStruct(f *field, fields []iceberg.NestedField, depth int) (*field, e
 		f.children = append(f.children, child)
 		f.byName[child.name] = child
 		f.byID[child.id] = child
+		f.slot += child.slot
 	}
 	return f, nil
 }
@@ -96,6 +104,7 @@ func compileField(nf iceberg.NestedField, index int, path string, depth int) (*f
 			return nil, err
 		}
 		f.elem = elem
+		f.slot = offsetBytes
 	case *iceberg.MapType:
 		key, err := compileField(t.KeyField(), 0, path+".key", depth+1)
 		if err != nil {
@@ -109,17 +118,19 @@ func compileField(nf iceberg.NestedField, index int, path string, depth int) (*f
 			return nil, err
 		}
 		f.key, f.value = key, value
+		f.slot = offsetBytes
 	default:
 		if err := checkPrimitive(nf.Type); err != nil {
 			return nil, &Error{Path: path, Reason: err.Error()}
 		}
+		f.slot, f.variable = primitiveSlot(nf.Type)
 	}
 	if nf.WriteDefault != nil {
-		appendDefault, err := defaultAppender(f, nf.WriteDefault)
+		appendDefault, size, err := defaultAppender(f, nf.WriteDefault)
 		if err != nil {
 			return nil, &Error{Path: path, Reason: "write-default: " + err.Error()}
 		}
-		f.writeDefault = appendDefault
+		f.writeDefault, f.defaultBytes = appendDefault, size
 	}
 	return f, nil
 }
@@ -142,6 +153,40 @@ func checkPrimitive(t iceberg.Type) error {
 	return fmt.Errorf("type %s is not supported", t)
 }
 
+const offsetBytes = 4
+
+// primitiveSlot is a primitive's fixed width in its Arrow buffer, a boolean
+// rounded up to a byte, and whether its value bytes come on top.
+func primitiveSlot(t iceberg.Type) (int64, bool) {
+	switch t := t.(type) {
+	case iceberg.BooleanType:
+		return 1, false
+	case iceberg.Int32Type, iceberg.Float32Type, iceberg.DateType:
+		return 4, false
+	case iceberg.DecimalType, iceberg.UUIDType:
+		return 16, false
+	case iceberg.FixedType:
+		return int64(t.Len()), false
+	case iceberg.StringType, iceberg.BinaryType:
+		return offsetBytes, true
+	}
+	return 8, false
+}
+
+// valueBytes is what a parsed value of f adds beyond its slot.
+func valueBytes(f *field, v any) int64 {
+	if !f.variable {
+		return 0
+	}
+	switch v := v.(type) {
+	case string:
+		return int64(len(v))
+	case []byte:
+		return int64(len(v))
+	}
+	return 0
+}
+
 func isPrimitive(t iceberg.Type) bool {
 	switch t.(type) {
 	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
@@ -158,10 +203,13 @@ func joinPath(parent, name string) string {
 }
 
 // appendAbsent fills a field a row leaves out: its write-default, otherwise
-// null when it is optional.
-func appendAbsent(f *field, b array.Builder, row int) error {
+// null when it is optional. Its slot is charged with its parent's.
+func appendAbsent(f *field, b array.Builder, row int, out *output) error {
 	switch {
 	case f.writeDefault != nil:
+		if err := out.charge(f.defaultBytes, row, f.path); err != nil {
+			return err
+		}
 		f.writeDefault(b)
 	case f.required:
 		return rowError(row, f.path, "required field is missing")

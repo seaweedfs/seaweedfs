@@ -511,15 +511,15 @@ func keyIdentity(v any) any {
 
 // defaultAppender compiles a field's write-default, as metadata JSON or as
 // an iceberg-go value, into what appends it.
-func defaultAppender(f *field, def any) (func(array.Builder), error) {
+func defaultAppender(f *field, def any) (func(array.Builder), int64, error) {
 	if !isPrimitive(f.typ) {
-		return nil, fmt.Errorf("a default for %s is not supported", f.typ)
+		return nil, 0, fmt.Errorf("a default for %s is not supported", f.typ)
 	}
 	v, err := defaultValue(f.typ, def)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return func(b array.Builder) { appendValue(b, v) }, nil
+	return func(b array.Builder) { appendValue(b, v) }, valueBytes(f, v), nil
 }
 
 func defaultValue(t iceberg.Type, def any) (any, error) {
