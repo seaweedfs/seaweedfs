@@ -163,6 +163,7 @@ func (lc *LockClient) PriorOwnerForKey(key string) pb.ServerAddress {
 type LiveLock struct {
 	generation          int64 // fencing token from the lock server; MUST stay first so the 64-bit atomic ops stay 8-byte aligned on 32-bit ARM
 	key                 string
+	tokenMu             sync.Mutex // guards renewToken, which the renewal goroutine rotates
 	renewToken          string
 	expireAtNs          int64
 	hostFiler           pb.ServerAddress
@@ -448,7 +449,7 @@ func (lock *LiveLock) StopShortLivedLock() error {
 		}
 		_, err := client.DistributedUnlock(ctx, &filer_pb.UnlockRequest{
 			Name:       lock.key,
-			RenewToken: lock.renewToken,
+			RenewToken: lock.Token(),
 		})
 		return err
 	})
@@ -510,7 +511,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 		resp, err := client.DistributedLock(ctx, &filer_pb.LockRequest{
 			Name:          lock.key,
 			SecondsToLock: int64(lockDuration.Seconds()),
-			RenewToken:    lock.renewToken,
+			RenewToken:    lock.Token(),
 			IsMoved:       false,
 			Owner:         lock.self,
 		})
@@ -522,7 +523,9 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 			// the next attempt can still renew with it on the new host.
 			granted = resp.Error == "" && resp.RenewToken != ""
 			if resp.RenewToken != "" || resp.Error != "" {
+				lock.tokenMu.Lock()
 				lock.renewToken = resp.RenewToken
+				lock.tokenMu.Unlock()
 			}
 			if resp.Generation > 0 {
 				atomic.StoreInt64(&lock.generation, resp.Generation)
@@ -572,6 +575,14 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 	}
 
 	return
+}
+
+// Token returns the lock's current renewal token, which a lock-checked write
+// names as its lock_token. Renewals rotate it but keep its acquisition.
+func (lock *LiveLock) Token() string {
+	lock.tokenMu.Lock()
+	defer lock.tokenMu.Unlock()
+	return lock.renewToken
 }
 
 func (lock *LiveLock) LockOwner() string {

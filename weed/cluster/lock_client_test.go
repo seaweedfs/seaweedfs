@@ -845,3 +845,30 @@ func TestLiveLockOwnerReadDuringRenewal(t *testing.T) {
 		}
 	}
 }
+
+// A holder reads the token for its lock-checked writes while the renewal
+// goroutine rotates it.
+func TestLiveLockTokenReadDuringRenewal(t *testing.T) {
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("lock not granted")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			lock.AttemptToLock(5 * time.Second)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if got := lock.Token(); got != "tok" {
+				t.Fatalf("token = %q, want tok", got)
+			}
+			return
+		default:
+			_ = lock.Token()
+		}
+	}
+}
