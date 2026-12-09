@@ -6427,7 +6427,7 @@ impl Volume {
             .open(&marker_path)?;
         f.sync_all()?;
         drop(f);
-        fsync_dir(&marker_path)?;
+        fsync_dir_if_openable(&marker_path)?;
         Ok(())
     }
 
@@ -6486,9 +6486,9 @@ impl Volume {
             fs::rename(self.file_name(".cpx"), &idx_path)?;
         }
         if cpd_exists || cpx_exists {
-            fsync_dir(&dat_path)?;
+            fsync_dir_if_openable(&dat_path)?;
             if self.dir != *self.dir_idx.read().unwrap() {
-                fsync_dir(&idx_path)?;
+                fsync_dir_if_openable(&idx_path)?;
             }
             let _ = fs::remove_dir_all(self.file_name(".ldb"));
             let _ = fs::remove_file(self.file_name(".rdb"));
@@ -6502,7 +6502,7 @@ impl Volume {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        fsync_dir(&marker_path)?;
+        fsync_dir_if_openable(&marker_path)?;
         Ok(())
     }
 
@@ -7151,6 +7151,26 @@ pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
             _ => Path::new("."),
         };
         File::open(dir)?.sync_all()
+    }
+}
+
+/// `fsync_dir` that skips a directory it cannot open, like Go's storage
+/// `fsyncDir`: the compaction commit calls it after closing the needle map,
+/// and failing there would leave the volume without its files.
+pub(crate) fn fsync_dir_if_openable(path: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = Path::new(path).parent()
+            && let Ok(d) = File::open(parent)
+        {
+            return d.sync_all();
+        }
+        Ok(())
     }
 }
 
@@ -14113,6 +14133,51 @@ mod tests {
         assert!(v.commit_compact().is_err());
         assert!(!Path::new(&v.file_name(".cpc")).exists());
         v.write_needle(&mut needle(4), true, false).unwrap();
+        let mut n1 = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        v.read_needle(&mut n1).unwrap();
+        assert_eq!(n1.data, b"data-1");
+    }
+
+    /// A directory it may write and search but not read: the commit closes the
+    /// needle map before the marker's directory sync, so that sync must not
+    /// fail the commit and strand the volume without its files.
+    #[cfg(unix)]
+    #[test]
+    fn test_commit_compact_in_unreadable_directory_keeps_volume_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let set_mode =
+            |mode| fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o300);
+        let readable = File::open(tmp.path()).is_ok();
+        set_mode(0o755);
+        if readable {
+            // Root opens it regardless; nothing to test.
+            return;
+        }
+        let v = make_test_volume(dir);
+        let needle = |i: u64| Needle {
+            id: NeedleId(i),
+            cookie: Cookie(i as u32),
+            data: format!("data-{}", i).into_bytes(),
+            data_size: format!("data-{}", i).len() as u32,
+            ..Needle::default()
+        };
+        for i in 1..=3u64 {
+            v.write_needle(&mut needle(i), true, false).unwrap();
+        }
+        v.compact_by_index(0, 0, |_| true).unwrap();
+
+        set_mode(0o300);
+        let committed = v.commit_compact();
+        set_mode(0o755);
+
+        committed.unwrap();
+        assert!(!Path::new(&v.file_name(".cpc")).exists());
         let mut n1 = Needle {
             id: NeedleId(1),
             ..Needle::default()
