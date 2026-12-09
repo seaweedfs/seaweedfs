@@ -365,6 +365,7 @@ var (
 	ErrPreconditionFailed  = errors.New("precondition failed")
 	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 	ErrLockNotHeld         = errors.New("lock not held")
+	ErrStoreNotShared      = errors.New("store not shared")
 )
 
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
@@ -389,6 +390,8 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrTtlNotAllowed
 	case FilerError_LOCK_NOT_HELD:
 		return ErrLockNotHeld
+	case FilerError_STORE_NOT_SHARED:
+		return ErrStoreNotShared
 	default:
 		return nil
 	}

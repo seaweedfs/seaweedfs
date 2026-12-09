@@ -236,6 +236,19 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	return ma.peerSharesStore[peer]
 }
 
+// PeerOnOtherStore returns a followed peer not known to run on this filer's
+// store, or "" when every followed peer does. A peer not yet connected counts.
+func (ma *MetaAggregator) PeerOnOtherStore() pb.ServerAddress {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer := range ma.peerChans {
+		if !peer.Equals(ma.self) && !ma.peerSharesStore[peer] {
+			return peer
+		}
+	}
+	return ""
+}
+
 // peerLogListTimeout bounds one peer's log directory listing.
 const peerLogListTimeout = 30 * time.Second
 

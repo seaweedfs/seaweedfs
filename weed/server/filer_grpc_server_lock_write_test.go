@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -61,6 +62,25 @@ func (c *twoFilers) create(addr pb.ServerAddress, req *filer_pb.CreateEntryReque
 	return
 }
 
+// noteStores gives each filer a metadata aggregator that has seen the other
+// filer's store signature, matching its own or not.
+func (c *twoFilers) noteStores(t *testing.T, shared bool) {
+	t.Helper()
+	for _, pair := range []struct {
+		fs   *FilerServer
+		self pb.ServerAddress
+		peer pb.ServerAddress
+	}{{c.fsA, c.addrA, c.addrB}, {c.fsB, c.addrB, c.addrA}} {
+		ma := pair.fs.filer.MetaAggregator
+		if ma == nil {
+			ma = filer.NewMetaAggregator(pair.fs.filer, pair.self, c.dial)
+			pair.fs.filer.MetaAggregator = ma
+			t.Cleanup(ma.Shutdown)
+		}
+		ma.NotePeerStoreForTesting(pair.peer, shared)
+	}
+}
+
 func (c *twoFilers) exists(p util.FullPath) bool {
 	_, err := c.store.FindEntry(context.Background(), p)
 	return err == nil
@@ -71,6 +91,7 @@ func TestCreateEntryUnderLockChecksToken(t *testing.T) {
 	servers := []pb.ServerAddress{c.addrA, c.addrB}
 	setRing(c.fsA, 0, servers)
 	setRing(c.fsB, 0, servers)
+	c.noteStores(t, true)
 	name := lockNameServedBy(t, c.fsA.filer.Dlm.LockRing, c.addrA)
 	ctx := context.Background()
 	token := c.lock(t, c.fsA, name, "", 60)
@@ -136,6 +157,7 @@ func TestCreateEntryUnderLockForwardedToPrimary(t *testing.T) {
 	servers := []pb.ServerAddress{c.addrA, c.addrB}
 	setRing(c.fsA, 0, servers)
 	setRing(c.fsB, 0, servers)
+	c.noteStores(t, true)
 	name := lockNameServedBy(t, c.fsA.filer.Dlm.LockRing, c.addrB)
 	token := c.lock(t, c.fsB, name, "", 60)
 	ownedByA := c.keyOwnedBy(t, c.addrA, c.addrA)
@@ -199,6 +221,7 @@ func TestCreateEntryUnderLockMovedByRingChange(t *testing.T) {
 
 	setRing(c.fsA, 0, both)
 	setRing(c.fsB, 0, both)
+	c.noteStores(t, true)
 	p := util.FullPath("/moved")
 	resp, err := c.create(c.addrA, lockedCreate(p, name, token))
 	if err != nil || resp.ErrorCode != filer_pb.FilerError_OK || !c.exists(p) {
@@ -212,4 +235,56 @@ func TestCreateEntryUnderLockMovedByRingChange(t *testing.T) {
 	if resp, err := c.create(c.addrB, lockedCreate(p, name, renewed)); err != nil || resp.ErrorCode != filer_pb.FilerError_OK || !c.exists(p) {
 		t.Fatalf("create at B with the renewed token: resp=%v err=%v", resp, err)
 	}
+}
+
+// A lock-named write compares against the applying filer's store, so it is
+// applied only while every lock ring peer is known to share that store.
+func TestCreateEntryUnderLockNeedsSharedStore(t *testing.T) {
+	c := newTwoFilers(t)
+	servers := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, servers)
+	setRing(c.fsB, 0, servers)
+	name := lockNameServedBy(t, c.fsA.filer.Dlm.LockRing, c.addrA)
+	token := c.lock(t, c.fsA, name, "", 60)
+	ctx := context.Background()
+	expect := func(what string, p util.FullPath, want filer_pb.FilerError) {
+		t.Helper()
+		resp, err := c.fsA.CreateEntry(ctx, lockedCreate(p, name, token))
+		if err != nil || resp.ErrorCode != want {
+			t.Fatalf("%s: resp=%v err=%v, want %v", what, resp, err, want)
+		}
+		if stored := c.exists(p); stored != (want == filer_pb.FilerError_OK) {
+			t.Fatalf("%s: stored=%v", what, stored)
+		}
+	}
+
+	expect("no aggregator", "/no-aggregator", filer_pb.FilerError_STORE_NOT_SHARED)
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.TrackPeerForTesting(c.addrB)
+	expect("peer not connected yet", "/not-connected", filer_pb.FilerError_STORE_NOT_SHARED)
+	ma.NotePeerStoreForTesting(c.addrB, false)
+	expect("peer on another store", "/other-store", filer_pb.FilerError_STORE_NOT_SHARED)
+	if _, err := filer_pb.CreateEntryWithResponse(ctx, directCreateClient{fs: c.fsA}, lockedCreate("/client", name, token)); !errors.Is(err, filer_pb.ErrStoreNotShared) || errors.Is(err, filer_pb.ErrLockNotHeld) {
+		t.Fatalf("client error %v, want ErrStoreNotShared only", err)
+	}
+	ma.NotePeerStoreForTesting(c.addrB, true)
+	expect("peer on this store", "/shared", filer_pb.FilerError_OK)
+
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+	c.fsA.filer.MetaAggregator = nil
+	expect("single filer", "/single", filer_pb.FilerError_OK)
+
+	// A ring that has dropped a peer the aggregator still follows is not a
+	// single filer.
+	followed := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = followed
+	t.Cleanup(followed.Shutdown)
+	followed.TrackPeerForTesting(c.addrA)
+	followed.TrackPeerForTesting(c.addrB)
+	followed.NotePeerStoreForTesting(c.addrA, true)
+	expect("followed peer outside the ring", "/followed", filer_pb.FilerError_STORE_NOT_SHARED)
+	followed.NotePeerStoreForTesting(c.addrB, true)
+	expect("followed peer on this store", "/followed-shared", filer_pb.FilerError_OK)
 }

@@ -291,6 +291,15 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 	var resp *filer_pb.CreateEntryResponse
 	var applyErr error
 	movedTo, lockErr := fs.filer.Dlm.WithLock(req.LockName, req.LockToken, func() {
+		// A handoff moves only lock state, so the compare must read the store
+		// every other primary of this lock would read.
+		if peer := fs.lockPeerOnOtherStore(); peer != "" {
+			resp = &filer_pb.CreateEntryResponse{
+				Error:     fmt.Sprintf("%v: lock ring peer %s is not known to share this filer's store", filer_pb.ErrStoreNotShared, peer),
+				ErrorCode: filer_pb.FilerError_STORE_NOT_SHARED,
+			}
+			return
+		}
 		resp, applyErr = fs.applyCreateEntry(ctx, req, req.OExcl || conditionIsSet(req.Condition))
 	})
 	if lockErr != nil {
@@ -320,6 +329,22 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 		return &filer_pb.CreateEntryResponse{}, err
 	}
 	return resp, nil
+}
+
+// lockPeerOnOtherStore returns a lock ring member or followed peer that the
+// metadata aggregator has not seen running on this filer's store, or "" when
+// every one shares it. A peer not yet connected counts as another store.
+func (fs *FilerServer) lockPeerOnOtherStore() pb.ServerAddress {
+	ma := fs.filer.MetaAggregator
+	for _, member := range fs.filer.Dlm.LockRing.GetSnapshot() {
+		if !member.Equals(fs.option.Host) && (ma == nil || !ma.SharesStore(member)) {
+			return member
+		}
+	}
+	if ma == nil {
+		return ""
+	}
+	return ma.PeerOnOtherStore()
 }
 
 func lockNotHeldResponse(req *filer_pb.CreateEntryRequest, reason error) *filer_pb.CreateEntryResponse {
