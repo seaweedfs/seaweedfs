@@ -37,6 +37,8 @@ type memBlobs struct {
 	mu    sync.Mutex
 	files map[string][]byte
 	puts  []blobPut
+	// uploadBudgets holds the time each put's context had left.
+	uploadBudgets []time.Duration
 	// onPut runs before each upload; an error fails it.
 	onPut func(fullPath string) error
 	// onGet may change the bytes a read returns.
@@ -62,9 +64,12 @@ func (m *memBlobs) setOnGet(hook func(string, []byte) []byte) {
 	m.onGet = hook
 }
 
-func (m *memBlobs) put(_ context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
+func (m *memBlobs) put(ctx context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
 	m.mu.Lock()
 	hook := m.onPut
+	if deadline, ok := ctx.Deadline(); ok {
+		m.uploadBudgets = append(m.uploadBudgets, time.Until(deadline))
+	}
 	m.mu.Unlock()
 	if hook != nil {
 		if err := hook(fullPath); err != nil {
@@ -148,13 +153,21 @@ func testMetadata(t testing.TB) []byte {
 // putTable stores an unmarked Iceberg table record at testTablePath.
 func putTable(t testing.TB, fs *s3tablestest.MemFiler) {
 	t.Helper()
+	putTableRecord(t, fs, "metadata", map[string]any{"fullMetadata": json.RawMessage(testMetadata(t))})
+}
+
+// putTableRecord stores an unmarked Iceberg table record created now at
+// testTablePath, with its metadata under key.
+func putTableRecord(t testing.TB, fs *s3tablestest.MemFiler, key string, metadata any) {
+	t.Helper()
 	record, err := json.Marshal(map[string]any{
 		"name":            "t",
 		"namespace":       "ns",
 		"format":          s3tables.FormatIceberg,
 		"ownerAccountId":  testOwner,
 		"metadataVersion": 1,
-		"metadata":        map[string]any{"fullMetadata": json.RawMessage(testMetadata(t))},
+		"createdAt":       time.Now(),
+		key:               metadata,
 	})
 	if err != nil {
 		t.Fatal(err)

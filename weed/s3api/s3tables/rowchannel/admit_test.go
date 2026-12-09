@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -646,12 +647,68 @@ func TestVolumeReadEndsWithRequest(t *testing.T) {
 // A table written before ingestion records existed, dropped and created
 // again while it is being enabled, is not enabled in its place.
 func TestEnableRefusesReplacedLegacyTable(t *testing.T) {
-	h := newBareHarness(t)
-	h.fs.BeforeUpdate = func() { putTable(t, h.fs) }
-	if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err == nil {
-		t.Fatal("enabled the table that replaced the one checked")
+	for name, put := range map[string]func(t *testing.T, fs *s3tablestest.MemFiler){
+		"inline metadata": func(t *testing.T, fs *s3tablestest.MemFiler) { putTable(t, fs) },
+		// no table UUID, and the same creation second
+		"metadata location": func(t *testing.T, fs *s3tablestest.MemFiler) {
+			putTableRecord(t, fs, "metadataLocation", "s3://tb/ns/t/metadata/00001.metadata.json")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &harness{fs: s3tablestest.Start(t), blobs: newMemBlobs(), creates: &createRecorder{}}
+			put(t, h.fs)
+			h.fs.BeforeUpdate = func() { put(t, h.fs) }
+			if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err == nil {
+				t.Fatal("enabled the table that replaced the one checked")
+			}
+			if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
+				t.Fatalf("replacement marked %s", mark)
+			}
+		})
 	}
-	if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
-		t.Fatalf("replacement marked %s", mark)
+}
+
+// The channel keeps a revocation for its retention past the deadline, and
+// at most maxRevokedKept of them.
+func TestRevokedRecordRetention(t *testing.T) {
+	s := &State{}
+	revoke := func(id string, deadline time.Time, now time.Time) {
+		s.Reservations = append(s.Reservations, Reservation{BatchID: id, DeadlineNs: deadline.UnixNano()})
+		if n := len(s.revokeExpired(now)); n != 1 {
+			t.Fatalf("revoked %d", n)
+		}
+	}
+	start := time.Unix(1_700_000_000, 0)
+	revoke("old", start, start.Add(time.Second))
+	for i := 0; i < 100; i++ {
+		revoke(fmt.Sprintf("b%d", i), start, start.Add(time.Second))
+	}
+	if !s.revoked("old") || len(s.Revoked) != 101 {
+		t.Fatalf("within the retention: %d recorded", len(s.Revoked))
+	}
+	late := start.Add(revokedRetention + time.Minute)
+	revoke("new", late, late.Add(time.Second))
+	if s.revoked("old") || s.revoked("b99") || !s.revoked("new") || len(s.Revoked) != 1 {
+		t.Fatalf("past the retention: %v", s.Revoked)
+	}
+	for i := 0; i < maxRevokedKept+1; i++ {
+		revoke(fmt.Sprintf("c%d", i), late, late.Add(time.Second))
+	}
+	if s.revoked("new") || len(s.Revoked) != maxRevokedKept {
+		t.Fatalf("past the bound: %d recorded", len(s.Revoked))
+	}
+}
+
+// A batch's upload ends half the revocation retention past its
+// reservation's deadline, so its publication still finds the revocation.
+func TestUploadEndsWithinRevocationRetention(t *testing.T) {
+	h := newHarness(t, Limits{ReservationTimeout: 10})
+	h.admit(t, 1)
+	h.blobs.mu.Lock()
+	budgets := append([]time.Duration(nil), h.blobs.uploadBudgets...)
+	h.blobs.mu.Unlock()
+	want := 10*time.Second + revokedRetention/2
+	if len(budgets) != 1 || budgets[0] > want || budgets[0] < want-time.Minute {
+		t.Fatalf("upload budgets %v, want about %v", budgets, want)
 	}
 }

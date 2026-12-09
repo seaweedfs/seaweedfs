@@ -8,6 +8,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -23,6 +24,9 @@ type Record struct {
 	Format           string
 	FullMetadata     json.RawMessage
 	MetadataLocation string
+	// CreatedAt is kept by every update of the record and new for a table
+	// created again under its name.
+	CreatedAt time.Time
 	// Ingest is the table's ingestion record, when it has one.
 	Ingest    s3tables.IngestState
 	HasIngest bool
@@ -31,9 +35,10 @@ type Record struct {
 // ReadRecord parses the table catalog entry.
 func ReadRecord(entry *filer_pb.Entry) (*Record, error) {
 	var stored struct {
-		Format           string `json:"format"`
-		OwnerAccountID   string `json:"ownerAccountId"`
-		MetadataLocation string `json:"metadataLocation"`
+		Format           string    `json:"format"`
+		OwnerAccountID   string    `json:"ownerAccountId"`
+		MetadataLocation string    `json:"metadataLocation"`
+		CreatedAt        time.Time `json:"createdAt"`
 		Metadata         *struct {
 			FullMetadata json.RawMessage `json:"fullMetadata"`
 		} `json:"metadata"`
@@ -45,7 +50,7 @@ func ReadRecord(entry *filer_pb.Entry) (*Record, error) {
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return nil, fmt.Errorf("table %s record: %w", entry.GetName(), err)
 	}
-	r := &Record{Owner: stored.OwnerAccountID, Format: stored.Format, MetadataLocation: stored.MetadataLocation}
+	r := &Record{Owner: stored.OwnerAccountID, Format: stored.Format, MetadataLocation: stored.MetadataLocation, CreatedAt: stored.CreatedAt}
 	if stored.Metadata != nil {
 		r.FullMetadata = stored.Metadata.FullMetadata
 	}
@@ -267,18 +272,18 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 }
 
 // sameTable reports whether current is the table catalog entry original
-// was, not one created again at its path: the same Iceberg table UUID and
-// creation time.
+// was, not one created again at its path: the same record creation time and
+// Iceberg table UUID. A record without a creation time matches nothing.
 func sameTable(original, current *filer_pb.Entry) bool {
-	return icebergTableUUID(original) == icebergTableUUID(current) &&
-		original.GetAttributes().GetCrtime() == current.GetAttributes().GetCrtime()
+	o, err := ReadRecord(original)
+	if err != nil || o.CreatedAt.IsZero() {
+		return false
+	}
+	c, err := ReadRecord(current)
+	return err == nil && c.CreatedAt.Equal(o.CreatedAt) && icebergTableUUID(c) == icebergTableUUID(o)
 }
 
-func icebergTableUUID(entry *filer_pb.Entry) string {
-	record, err := ReadRecord(entry)
-	if err != nil {
-		return ""
-	}
+func icebergTableUUID(record *Record) string {
 	var metadata struct {
 		TableUUID string `json:"table-uuid"`
 	}
