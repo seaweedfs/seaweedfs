@@ -209,6 +209,7 @@ func NewStore(
 		wg.Add(1)
 		go func(id uint32, diskLoc *DiskLocation) {
 			defer wg.Done()
+			diskLoc.removeStaleStagingFiles()
 			diskLoc.loadExistingVolumesWithId(needleMapKind, ldbTimeout, id)
 		}(diskId, location)
 	}

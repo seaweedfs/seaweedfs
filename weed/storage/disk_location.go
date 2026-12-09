@@ -440,7 +440,6 @@ func (l *DiskLocation) loadExistingVolumesWithId(needleMapKind NeedleMapKind, ld
 	// .idx/.vif entries and would miss the marker-only or already-renamed-.idx
 	// states a mid-commit crash can leave behind.
 	l.reconcileCompactStates()
-	l.removeStaleStagingFiles()
 
 	l.concurrentLoadingVolumes(needleMapKind, workerNum, ldbTimeout, diskId)
 	glog.V(2).Infof("Store started on dir: %s with %d volumes max %d (disk ID: %d)", l.Directory, len(l.volumes), l.MaxVolumeCount, diskId)

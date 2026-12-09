@@ -9,9 +9,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
-// staleStagingFileAge spares the staging file of an in-flight copy, rebuild
-// or rewrite: the sweep also runs from LoadNewVolumes while the server serves,
-// and such a file is written until it is renamed into place.
+// staleStagingFileAge spares a staging file that another process sharing the
+// directory, such as weed fix, may still be writing. The sweep runs only when
+// the store starts, before the server takes requests, so none of its own
+// copies, rebuilds or rewrites is in flight.
 const staleStagingFileAge = time.Hour
 
 var stagingFileSuffixes = []string{".copying", ".rebuilding", ".tmp"}

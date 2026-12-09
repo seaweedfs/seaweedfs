@@ -93,3 +93,33 @@ func TestRemoveStaleStagingFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestStagingSweepRunsOnlyAtStoreStart(t *testing.T) {
+	dir := t.TempDir()
+	staged := filepath.Join(dir, "7.dat.tmp")
+	writeStale := func() {
+		t.Helper()
+		if err := os.WriteFile(staged, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-2 * staleStagingFileAge)
+		if err := os.Chtimes(staged, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeStale()
+	store := NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}}, "", NeedleMapInMemory,
+		[]types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	defer store.Close()
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("store start kept stale %s (err=%v)", staged, err)
+	}
+
+	writeStale()
+	store.LoadNewVolumes()
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("a reload must not sweep while operations may be in flight: %v", err)
+	}
+}

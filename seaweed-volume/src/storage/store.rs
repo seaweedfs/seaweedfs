@@ -175,6 +175,7 @@ impl Store {
         )?;
         loc.load_guard = self.load_guard.clone();
         loc.store_dirs = self.store_dirs.clone();
+        loc.remove_stale_staging_files();
         loc.load_existing_volumes(self.needle_map_kind)?;
 
         // Check for duplicate volume IDs across existing locations
@@ -2285,6 +2286,45 @@ mod tests {
             .unwrap();
         assert_eq!(store.locations.len(), 1);
         assert_eq!(store.max_volume_count(), 10);
+    }
+
+    #[test]
+    fn test_staging_sweep_runs_only_at_add_location() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let staged = tmp.path().join("7.dat.tmp");
+        let write_stale = || {
+            std::fs::write(&staged, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&staged)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+                )
+                .unwrap();
+        };
+
+        write_stale();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                10,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(0.0),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(!staged.exists(), "startup must remove the stale staging file");
+
+        write_stale();
+        store.load_new_volumes();
+        assert!(
+            staged.exists(),
+            "a reload must not sweep while operations may be in flight"
+        );
     }
 
     #[test]

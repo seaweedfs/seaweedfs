@@ -211,7 +211,6 @@ impl DiskLocation {
         // files and would miss the marker-only or already-renamed-.idx states a
         // mid-commit crash can leave behind.
         self.reconcile_compact_states();
-        self.remove_stale_staging_files();
 
         // Scan for .dat files
         let entries = fs::read_dir(&self.directory)?;
@@ -431,7 +430,7 @@ impl DiskLocation {
         opened.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn remove_stale_staging_files(&self) {
+    pub(crate) fn remove_stale_staging_files(&self) {
         let mut dirs = vec![self.directory.as_str()];
         if self.idx_directory != self.directory {
             dirs.push(self.idx_directory.as_str());
@@ -1752,8 +1751,9 @@ fn remove_empty_ec_dat_stub(volume_name: &str, idx_name: &str, vid: VolumeId) ->
     true
 }
 
-/// Keeps the staging file of an in-flight copy, rebuild or rewrite: the sweep
-/// also runs on a runtime reload while the server is serving.
+/// Spares a staging file that another process sharing the directory may still
+/// be writing. The sweep runs only from `Store::add_location` at startup,
+/// before the server takes requests, so none of its own operations is in flight.
 const STALE_STAGING_FILE_AGE: Duration = Duration::from_secs(3600);
 
 /// The volume file a staging file was written for, or `None` when `name` is
