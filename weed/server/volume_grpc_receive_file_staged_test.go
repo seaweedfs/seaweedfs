@@ -113,6 +113,46 @@ func TestReceiveFile_RejectsSecondInfo(t *testing.T) {
 	}
 }
 
+func TestReceiveFile_ReclaimsOnlyAbandonedStagedCopies(t *testing.T) {
+	storeDir := t.TempDir()
+	vs := &VolumeServer{store: newTraversalTestStore(storeDir)}
+	final := filepath.Join(storeDir, "6.ec03")
+	abandoned := final + ".99.copying"
+	if err := os.WriteFile(abandoned, []byte("interrupted receive"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info := infoReq(&volume_server_pb.ReceiveFileInfo{VolumeId: 6, Ext: ".ec03", IsEcVolume: true, ShardId: 3})
+
+	outer := &fakeReceiveFileStream{
+		reqs: []*volume_server_pb.ReceiveFileRequest{info, contentReq([]byte("outer"))},
+		onRecv: func(i int) {
+			if i != 1 {
+				return
+			}
+			live := stagedReceives(t, final)
+			if len(live) != 1 || live[0] == abandoned {
+				t.Fatalf("staged files after the first info: %v", live)
+			}
+			inner := &fakeReceiveFileStream{reqs: []*volume_server_pb.ReceiveFileRequest{info, contentReq([]byte("inner"))}}
+			if err := vs.ReceiveFile(inner); err != nil || inner.resp == nil || inner.resp.Error != "" {
+				t.Fatalf("second ReceiveFile: %v %+v", err, inner.resp)
+			}
+			if _, err := os.Stat(live[0]); err != nil {
+				t.Fatalf("a concurrent receive removed a live staged copy: %v", err)
+			}
+		},
+	}
+	if err := vs.ReceiveFile(outer); err != nil || outer.resp == nil || outer.resp.Error != "" {
+		t.Fatalf("ReceiveFile: %v %+v", err, outer.resp)
+	}
+	if got, _ := os.ReadFile(final); string(got) != "outer" {
+		t.Fatalf("shard is %q, want the last completed receive", got)
+	}
+	if staged := stagedReceives(t, final); len(staged) != 0 {
+		t.Fatalf("staged files left behind: %v", staged)
+	}
+}
+
 func stagedReceives(t *testing.T, final string) []string {
 	t.Helper()
 	staged, err := filepath.Glob(final + ".*.copying")

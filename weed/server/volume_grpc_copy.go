@@ -1129,6 +1129,46 @@ func diskHoldsEcShardFile(dir, collection string, vid needle.VolumeId) bool {
 // writers of one shard never share it.
 var receiveFileSeq atomic.Uint64
 
+// receivingEcFiles holds the staging copies of EC files being received.
+var receivingEcFiles = struct {
+	sync.Mutex
+	staged map[string]struct{}
+}{staged: make(map[string]struct{})}
+
+// stageReceivedEcFile returns a staging path for finalPath that no other writer
+// shares, and a func that releases it once the copy is renamed or removed.
+// Copies of finalPath that interrupted receives left behind are removed.
+func stageReceivedEcFile(finalPath string) (string, func()) {
+	staged := fmt.Sprintf("%s.%d.copying", finalPath, receiveFileSeq.Add(1))
+	receivingEcFiles.Lock()
+	receivingEcFiles.staged[staged] = struct{}{}
+	receivingEcFiles.Unlock()
+
+	dir, name := filepath.Split(finalPath)
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		seq, ok := strings.CutPrefix(entry.Name(), name+".")
+		if !ok {
+			continue
+		}
+		if seq, ok = strings.CutSuffix(seq, ".copying"); !ok || seq == "" || strings.Trim(seq, "0123456789") != "" {
+			continue
+		}
+		leftover := finalPath + "." + seq + ".copying"
+		receivingEcFiles.Lock()
+		if _, live := receivingEcFiles.staged[leftover]; !live {
+			os.Remove(leftover)
+		}
+		receivingEcFiles.Unlock()
+	}
+
+	return staged, func() {
+		receivingEcFiles.Lock()
+		delete(receivingEcFiles.staged, staged)
+		receivingEcFiles.Unlock()
+	}
+}
+
 // ReceiveFile receives a file stream from client and writes it to storage
 func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_ReceiveFileServer) error {
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -1146,6 +1186,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 	// Set while an EC .ecj is being received; released only after the file is
 	// closed and any partial copy removed.
 	var ecjWriteDone func()
+	var stagedDone func()
 
 	defer func() {
 		if targetFile != nil {
@@ -1156,6 +1197,9 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 		}
 		if ecjWriteDone != nil {
 			ecjWriteDone()
+		}
+		if stagedDone != nil {
+			stagedDone()
 		}
 	}()
 
@@ -1284,7 +1328,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 				}
 				if fileInfo.Ext != ".ecj" {
 					finalPath = filePath
-					filePath = fmt.Sprintf("%s.%d.copying", finalPath, receiveFileSeq.Add(1))
+					filePath, stagedDone = stageReceivedEcFile(finalPath)
 				}
 			} else {
 				// Regular volume file
