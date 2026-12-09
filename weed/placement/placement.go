@@ -21,11 +21,7 @@ type PlacementPreference struct {
 	// placing several copies does not stack them on one node.
 	Exclude map[string]bool
 	// Busy names nodes the caller is copying into right now. Within a locality
-	// tier they rank after idle nodes, so copies running in parallel spread
-	// instead of all streaming into the emptiest node. An idle node goes first
-	// even when a busy one has more room; free slots still gate every
-	// candidate. Busy nodes stay candidates: when every node that qualifies is
-	// busy, the emptiest busy one is chosen.
+	// tier they rank after idle nodes, but stay candidates.
 	Busy map[string]bool
 	// Accept rejects candidates the caller cannot use for reasons placement does
 	// not model -- replica placement rules, a node already holding the volume.

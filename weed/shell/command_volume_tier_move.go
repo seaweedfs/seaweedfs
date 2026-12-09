@@ -46,8 +46,7 @@ type commandVolumeTierMove struct {
 	//activeServersLock sync.Mutex
 	//activeServersCond *sync.Cond
 
-	// copies this run is streaming right now, first copies and extra
-	// replicas, counted by destination data node id
+	// copies streaming right now, by destination data node id
 	copyingLock sync.Mutex
 	copyingInto map[string]int
 }
@@ -151,8 +150,6 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 		return fmt.Errorf("no volume server found with disk type %s%s", toDiskType.ReadableString(), dataCenterSuffix(*toDataCenter))
 	}
 
-	// every destination keeps a queue, so a queue's buffer must not grow with
-	// the number of destinations
 	c.queues = make(map[pb.ServerAddress]chan volumeTierMoveJob)
 	for _, dst := range allLocations {
 		c.queues[pb.NewServerAddressFromDataNode(dst.dataNode)] = make(chan volumeTierMoveJob, tierMoveQueueLength)
@@ -193,13 +190,9 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	return nil
 }
 
-// startTierMoveWorkers starts one worker per destination. A worker drains its
-// destination's queue in order, so a destination takes one first copy at a
-// time. Each move takes its source's lock, then one of parallelLimit slots, so
-// a move waiting for a busy source never holds a slot. parallelLimit > 0 caps
-// how many moves run at once across all workers. It must not narrow the
-// destinations: cutting the list to the first N servers would send every move
-// of the run to those N servers.
+// startTierMoveWorkers starts one worker per destination. Each move takes its
+// source's lock before one of parallelLimit slots, so a move waiting for a busy
+// source never holds a slot.
 func startTierMoveWorkers(destinations []location, queues map[pb.ServerAddress]chan volumeTierMoveJob, parallelLimit int, lockSource func(pb.ServerAddress) func(), process func(dst location, job volumeTierMoveJob)) (wait func()) {
 	var slots chan struct{}
 	if parallelLimit > 0 {
@@ -438,14 +431,9 @@ func (c *commandVolumeTierMove) copyInto(id string, run func() error) error {
 }
 
 // placeReplica picks the server for one more replica and runs the copy into
-// it. Each worker places from its own topology snapshot, and a copy still
-// streaming shows in none of them, so concurrent workers would all pick the
-// same emptiest server and queue their copies on one disk. Servers this run
-// is copying into go to placement as busy, which ranks them after idle servers
-// of the same locality. The pick and its count happen under one lock, so two
-// workers cannot both take the same idle server; a server counts only while a
-// copy streams into it, so this spreads copies without promising one per
-// server. It returns nil when no server qualifies.
+// it. Each worker places from its own topology snapshot, blind to the others'
+// copies in flight, so servers being copied into are passed as busy; the pick
+// and its count share one lock. It returns nil when no server qualifies.
 func (c *commandVolumeTierMove) placeReplica(topo *master_pb.TopologyInfo, pref placement.PlacementPreference, run func(dst *master_pb.DataNodeInfo) error) (*master_pb.DataNodeInfo, error) {
 	c.copyingLock.Lock()
 	pref.Busy = make(map[string]bool, len(c.copyingInto))
