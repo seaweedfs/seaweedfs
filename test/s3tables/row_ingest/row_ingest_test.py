@@ -7,6 +7,7 @@ the row-ingestion plan that makes them observable."""
 import base64
 import gzip
 import hashlib
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -258,6 +259,15 @@ def test_routes_beside_s3_objects_named_tables(tables, s3, table):
         s3.delete_bucket(Bucket="tables")
 
 
+def eventually(check, what, timeout=60):
+    """The master learns of moved and deleted volumes from heartbeats, a moment after the
+    shell command returns."""
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(1)
+
+
 def append_rows(catalog, table, start, count):
     iceberg = catalog(table["bucket"]).load_table((table["namespace"], table["name"]))
     rows = [(i, f"row-{i}-" + "x" * (i % 89)) for i in range(start, start + count)]
@@ -282,7 +292,7 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
         target = next(s for s in cluster.volumes if s not in volumes[vid])
         source = cluster.volumes[volumes[vid][0]]
         cluster.shell(f"volume.move -volumeId={vid} -source={source} -target={cluster.volumes[target]}")
-        assert cluster.collection_volumes(collection)[vid] == [target]
+        eventually(lambda: cluster.collection_volumes(collection)[vid] == [target], f"volume {vid} on {target} only")
     assert read_table(table) == expected
 
     cluster.shell(f"volume.balance -collection={collection} -apply")
@@ -290,10 +300,12 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
 
     encoded = sorted(data)
     cluster.shell(f"ec.encode -collection={collection} -volumeIds={','.join(map(str, encoded))} -force")
-    shards = cluster.collection_ec_shards(collection)
-    assert not set(encoded) & set(cluster.collection_volumes(collection))
-    for vid in encoded:
-        assert sorted(s for held in shards[vid].values() for s in held) == list(range(14)), shards
+    def encoded_fully():
+        shards = cluster.collection_ec_shards(collection)
+        return (not set(encoded) & set(cluster.collection_volumes(collection)) and
+                all(sorted(s for held in shards.get(vid, {}).values() for s in held) == list(range(14))
+                    for vid in encoded))
+    eventually(encoded_fully, f"volumes {encoded} replaced by all 14 EC shards")
     assert read_table(table) == expected
 
     cluster.shell(f"ec.rebuild -collection={collection} -apply")
