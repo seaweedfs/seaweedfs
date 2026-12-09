@@ -75,7 +75,7 @@ webpki-roots = "1"
 rusty-leveldb = "3"
 
 # Disk-backed needle map (alternative to in-memory HashMap)
-redb = "4"
+redb = "5"
 
 # Reed-Solomon erasure coding
 reed-solomon-erasure = "6"

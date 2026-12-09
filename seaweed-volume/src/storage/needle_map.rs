@@ -23,7 +23,9 @@ use compact_map::CompactMap;
 use idx_metric::metrics_from_idx;
 use sorted_file::SortedFileNeedleMap;
 
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    CompactionMode, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition,
+};
 
 use crate::storage::idx;
 use crate::storage::needle::needle::get_actual_size;
@@ -526,8 +528,8 @@ const METRIC_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("metric_
 const METRIC_AT_CLOSE: &str = "close";
 const METRIC_SNAPSHOT_LEN: usize = 7 * 8;
 
-/// redb 4.6 starts a new file at 72 KiB: 64 KiB of pages plus the header
-/// and the region tracker.
+/// redb 4.6 and 5.0.1 start a new file at 72 KiB: 64 KiB of pages plus the
+/// header and the region tracker.
 const REDB_SMALL_FILE_BYTES: u64 = 72 * 1024;
 /// redb 4.2 started at 1 MiB of pages plus that same 8 KiB.
 const REDB_OLD_FLOOR_BYTES: u64 = 1024 * 1024 + 8 * 1024;
@@ -858,7 +860,7 @@ impl RedbNeedleMap {
             .db
             .as_mut()
             .ok_or_else(|| io::Error::other("redb database is closed"))?
-            .compact();
+            .compact(CompactionMode::Balanced);
         match compact_result {
             Ok(_) => self.record_floor_compact_if_still_in_band(),
             Err(e) => match compact_follow_up(&e) {

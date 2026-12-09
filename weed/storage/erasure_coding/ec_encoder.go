@@ -55,6 +55,10 @@ func WriteSortedFileFromIdx(baseFileName string, ext string) (e error) {
 		return fmt.Errorf("failed to visit idx file: %w", err)
 	}
 
+	if err = ecxFile.Sync(); err != nil {
+		return fmt.Errorf("failed to sync %s: %w", baseFileName+ext, err)
+	}
+
 	return nil
 }
 
@@ -359,11 +363,12 @@ func generateMissingEcFiles(baseFileName string, bufferSize int, ctx *ECContext,
 	glog.V(0).Infof("rebuilding %s: %d shards present, %d missing %v, config %s",
 		baseFileName, presentCount, len(generatedShardIds), generatedShardIds, ctx.String())
 
-	// Pass 2: create output files for missing shards. A genuinely-absent shard
-	// is written at baseFileName+ext; a reclassified-corrupt shard is written to
-	// a temp file beside its discovered location and atomically renamed over the
-	// corrupt original after the rebuild (and checksum) succeed, so we never
-	// leave a duplicate shard id or a half-written file.
+	// Pass 2: create output files for missing shards. Each one is written to a
+	// temp file beside its final path (baseFileName+ext for a genuinely-absent
+	// shard, the discovered location for a reclassified-corrupt one) and renamed
+	// into place only after the rebuild (and checksum) succeed, so a failed or
+	// interrupted rebuild never leaves a duplicate shard id or a half-written
+	// file under a shard name.
 	outputFiles := make([]*os.File, ctx.Total())
 	writePaths := make([]string, ctx.Total())
 	finalPaths := make([]string, ctx.Total())
@@ -372,13 +377,13 @@ func generateMissingEcFiles(baseFileName string, bufferSize int, ctx *ECContext,
 			continue
 		}
 		finalPath := baseFileName + ctx.ToExt(shardId)
-		writePath := finalPath
 		if corruptOwned[shardId] && shardPaths[shardId] != "" {
 			finalPath = shardPaths[shardId]
-			writePath = shardPaths[shardId] + ".rebuilding"
 		}
+		writePath := finalPath + ".rebuilding"
 		outputFiles[shardId], err = os.OpenFile(writePath, os.O_TRUNC|os.O_WRONLY|os.O_CREATE, 0644)
 		if err != nil {
+			cleanupRebuildOutputs(outputFiles, writePaths)
 			return nil, err
 		}
 		defer outputFiles[shardId].Close()
@@ -387,6 +392,7 @@ func generateMissingEcFiles(baseFileName string, bufferSize int, ctx *ECContext,
 	}
 
 	if err = rebuildEcFiles(shardHasData, inputFiles, outputFiles, ctx); err != nil {
+		cleanupRebuildOutputs(outputFiles, writePaths)
 		return nil, fmt.Errorf("rebuildEcFiles: %w", err)
 	}
 
@@ -423,24 +429,29 @@ func generateMissingEcFiles(baseFileName string, bufferSize int, ctx *ECContext,
 		}
 	}
 
-	// Atomically move reclassified-corrupt rebuilds over their originals.
+	// Atomically move every rebuilt shard into place: a genuinely-missing one
+	// onto its shard name, a reclassified-corrupt one over its original.
 	for shardId := 0; shardId < ctx.Total(); shardId++ {
-		if writePaths[shardId] != "" && writePaths[shardId] != finalPaths[shardId] {
-			outputFiles[shardId].Close()
-			if rerr := os.Rename(writePaths[shardId], finalPaths[shardId]); rerr != nil {
-				return nil, fmt.Errorf("bitrot: replace corrupt shard %d (%s -> %s): %w", shardId, writePaths[shardId], finalPaths[shardId], rerr)
-			}
+		if writePaths[shardId] == "" {
+			continue
+		}
+		outputFiles[shardId].Close()
+		if rerr := os.Rename(writePaths[shardId], finalPaths[shardId]); rerr != nil {
+			cleanupRebuildOutputs(outputFiles, writePaths)
+			return nil, fmt.Errorf("publish rebuilt shard %d (%s -> %s): %w", shardId, writePaths[shardId], finalPaths[shardId], rerr)
+		}
+		if derr := util.FsyncDir(filepath.Dir(finalPaths[shardId])); derr != nil {
+			cleanupRebuildOutputs(outputFiles, writePaths)
+			return nil, fmt.Errorf("publish rebuilt shard %d: %w", shardId, derr)
 		}
 	}
 	return
 }
 
-// cleanupRebuildOutputs removes every generated output on a failed fail-closed
-// rebuild: temp replacements AND genuinely-missing shards written directly at
-// their final path, so no unverified bytes are published. A reclassified-corrupt
-// shard's untouched original (at finalPath, distinct from its temp writePath) is
-// left in place; a genuinely-missing shard (writePath == finalPath) returns to
-// missing.
+// cleanupRebuildOutputs removes every generated temp output on a failed
+// rebuild, so no unverified bytes are published: a reclassified-corrupt
+// shard's untouched original is left in place and a genuinely-missing shard
+// returns to missing.
 func cleanupRebuildOutputs(outputFiles []*os.File, writePaths []string) {
 	for i := range writePaths {
 		if writePaths[i] == "" {
@@ -639,7 +650,12 @@ func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, lar
 		remainingSize -= smallRowSize
 		processedSize += smallRowSize
 	}
-	return nil
+	for i, f := range outputs {
+		if err = f.Sync(); err != nil {
+			return fmt.Errorf("failed to sync %s: %w", baseFileName+ctx.ToExt(i), err)
+		}
+	}
+	return util.FsyncDir(filepath.Dir(baseFileName))
 }
 
 func rebuildEcFiles(shardHasData []bool, inputFiles []*os.File, outputFiles []*os.File, ctx *ECContext) error {

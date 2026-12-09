@@ -218,33 +218,23 @@ func parseInteger(text string, t iceberg.Type) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("is out of range for %s", t)
 	}
-	var magnitude uint64
+	var n int64
 	if digits != "" {
-		if magnitude, err = strconv.ParseUint(digits, 10, 64); err != nil {
+		if neg {
+			digits = "-" + digits
+		}
+		if n, err = strconv.ParseInt(digits, 10, 64); err != nil {
 			return nil, fmt.Errorf("is out of range for %s", t)
 		}
 	}
-	limit := uint64(math.MaxInt64)
-	if _, ok := t.(iceberg.Int32Type); ok {
-		limit = math.MaxInt32
-	}
-	if neg {
-		limit++
-	}
-	if fractional {
-		limit = min(limit, maxSafeJSONInteger)
-	}
-	if magnitude > limit {
-		if fractional {
-			return nil, fmt.Errorf("is out of range for %s; write an integer beyond 2^53-1 without a fraction or exponent", t)
-		}
+	_, isInt := t.(iceberg.Int32Type)
+	if isInt && (n < math.MinInt32 || n > math.MaxInt32) {
 		return nil, fmt.Errorf("is out of range for %s", t)
 	}
-	n := int64(magnitude)
-	if neg {
-		n = -int64(magnitude-1) - 1
+	if fractional && (n < -maxSafeJSONInteger || n > maxSafeJSONInteger) {
+		return nil, fmt.Errorf("is out of range for %s; write an integer beyond 2^53-1 without a fraction or exponent", t)
 	}
-	if _, ok := t.(iceberg.Int32Type); ok {
+	if isInt {
 		return int32(n), nil
 	}
 	return n, nil
