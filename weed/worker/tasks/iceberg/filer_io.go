@@ -593,29 +593,34 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 }
 
 // updateTableMetadataXattr updates the table entry's metadata xattr with
-// the new Iceberg metadata. It verifies the stored metadataVersion before
-// writing and passes the previous metadata xattr back to the filer as a
-// server-side precondition so concurrent writers fail with a retryable
-// metadata version conflict.
+// the new Iceberg metadata through the catalog's one mutation. The stored
+// metadataVersion must still be expectedVersion; a concurrent writer fails
+// it with a retryable metadata version conflict.
 // newMetadataLocation is the absolute location of the new metadata file
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
 // the S3 Tables catalog stores.
 func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
-	tableName := path.Base(tableDir)
-	parentDir := path.Dir(tableDir)
-
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: parentDir,
-		Name:      tableName,
+	var mutateErr error
+	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)
+		return mutateErr
 	})
-	if err != nil {
-		return fmt.Errorf("lookup table entry: %w", err)
+	switch {
+	case err == nil:
+		return nil
+	case mutateErr != nil && errors.Is(err, mutateErr):
+		return err
+	case errors.Is(err, s3tables.ErrConcurrentUpdate), errors.Is(err, filer_pb.ErrLockNotHeld), errors.Is(err, s3tables.ErrTableLockMismatch):
+		return fmt.Errorf("%w: table metadata changed during update: %v", errMetadataVersionConflict, err)
+	case errors.Is(err, filer_pb.ErrNotFound):
+		return fmt.Errorf("table entry not found: %w", err)
 	}
-	if resp == nil || resp.Entry == nil {
-		return fmt.Errorf("table entry not found")
-	}
+	return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
+}
 
-	existingXattr, ok := resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
+// setTableMetadata is updateTableMetadataXattr's change to the entry.
+func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
+	existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
 	if !ok {
 		return fmt.Errorf("no metadata xattr on table entry")
 	}
@@ -626,8 +631,6 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		return fmt.Errorf("unmarshal existing xattr: %w", err)
 	}
 
-	// Verify the stored metadataVersion matches what we expect before issuing
-	// the conditional UpdateEntry request below.
 	versionRaw, ok := internalMeta["metadataVersion"]
 	if !ok {
 		return fmt.Errorf("%w: metadataVersion field missing from xattr", errMetadataVersionConflict)
@@ -677,24 +680,8 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 	if err != nil {
 		return fmt.Errorf("marshal updated xattr: %w", err)
 	}
-
-	// Assert the whole attribute set, not just the version: this rewrites the
-	// entry from the snapshot above, so a narrower precondition would delete an
-	// attribute a concurrent writer created, such as a maintenance configuration.
-	expectedExtended := s3tables.SnapshotExtended(resp.Entry.Extended)
-	resp.Entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
-	resp.Entry.Extended[s3tables.ExtendedKeyMetadataVersion] = metadataVersionXattr(newVersion)
-	_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-		Directory:        parentDir,
-		Entry:            resp.Entry,
-		ExpectedExtended: expectedExtended,
-	})
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return fmt.Errorf("%w: table metadata changed during update", errMetadataVersionConflict)
-		}
-		return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
-	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
+	entry.Extended[s3tables.ExtendedKeyMetadataVersion] = metadataVersionXattr(newVersion)
 	return nil
 }
 

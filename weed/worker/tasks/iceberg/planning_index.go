@@ -14,8 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type planningIndex struct {
@@ -271,57 +269,40 @@ func persistPlanningIndex(
 	}
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
-	tableName := path.Base(tableDir)
-	parentDir := path.Dir(tableDir)
-
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: parentDir,
-		Name:      tableName,
-	})
-	if err != nil {
-		return fmt.Errorf("lookup table entry: %w", err)
-	}
-	if resp == nil || resp.Entry == nil {
-		return fmt.Errorf("table entry not found")
-	}
-
-	existingXattr, ok := resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
-	if !ok || len(existingXattr) == 0 {
-		return fmt.Errorf("no metadata xattr on table entry")
-	}
-
-	var internalMeta map[string]json.RawMessage
-	if err := json.Unmarshal(existingXattr, &internalMeta); err != nil {
-		return fmt.Errorf("unmarshal metadata xattr: %w", err)
-	}
-	if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
-		index = mergePlanningIndexSections(index, existingState.PlanningIndex)
-	}
-
-	indexJSON, err := json.Marshal(index)
-	if err != nil {
-		return fmt.Errorf("marshal planning index: %w", err)
-	}
-	internalMeta["planningIndex"] = indexJSON
-
-	updatedXattr, err := json.Marshal(internalMeta)
-	if err != nil {
-		return fmt.Errorf("marshal updated metadata xattr: %w", err)
-	}
-
-	expectedExtended := s3tables.SnapshotExtended(resp.Entry.Extended)
-	resp.Entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
-	_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-		Directory:        parentDir,
-		Entry:            resp.Entry,
-		ExpectedExtended: expectedExtended,
-	})
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return nil
+	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
+		if !ok || len(existingXattr) == 0 {
+			return fmt.Errorf("no metadata xattr on table entry")
 		}
+
+		var internalMeta map[string]json.RawMessage
+		if err := json.Unmarshal(existingXattr, &internalMeta); err != nil {
+			return fmt.Errorf("unmarshal metadata xattr: %w", err)
+		}
+		merged := index
+		if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
+			merged = mergePlanningIndexSections(index, existingState.PlanningIndex)
+		}
+
+		indexJSON, err := json.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("marshal planning index: %w", err)
+		}
+		internalMeta["planningIndex"] = indexJSON
+
+		updatedXattr, err := json.Marshal(internalMeta)
+		if err != nil {
+			return fmt.Errorf("marshal updated metadata xattr: %w", err)
+		}
+		entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
+		return nil
+	})
+	// The index is advisory: one that lost a race is rebuilt by the next plan.
+	if errors.Is(err, s3tables.ErrConcurrentUpdate) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("update table entry: %w", err)
 	}
-
 	return nil
 }
