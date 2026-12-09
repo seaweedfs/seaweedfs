@@ -642,3 +642,16 @@ func TestVolumeReadEndsWithRequest(t *testing.T) {
 		t.Fatalf("read with an ended request: %q %v", data, err)
 	}
 }
+
+// A table written before ingestion records existed, dropped and created
+// again while it is being enabled, is not enabled in its place.
+func TestEnableRefusesReplacedLegacyTable(t *testing.T) {
+	h := newBareHarness(t)
+	h.fs.BeforeUpdate = func() { putTable(t, h.fs) }
+	if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err == nil {
+		t.Fatal("enabled the table that replaced the one checked")
+	}
+	if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
+		t.Fatalf("replacement marked %s", mark)
+	}
+}
