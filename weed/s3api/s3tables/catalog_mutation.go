@@ -38,6 +38,9 @@ const (
 	// tableLockWait bounds how long a mutation waits for another holder of
 	// the table lock, such as a worker committing.
 	tableLockWait = time.Minute
+	// retryPause spaces the retries of a write the filer could not apply
+	// while the table lock moved between primaries.
+	retryPause = 200 * time.Millisecond
 )
 
 // isCatalogEntryPath reports whether p is where a table or view record
@@ -76,7 +79,7 @@ func mutateCatalogEntry(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	dir, name := splitPath(tablePath)
 	locks := &tableLocks{client: client, held: held}
 	defer locks.release()
-	var refused error
+	var refused, unavailable error
 	for attempt := 0; attempt < 2*extendedAttributeUpdateAttempts; attempt++ {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err != nil {
@@ -101,6 +104,13 @@ func mutateCatalogEntry(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		var retry bool
 		if lockName != "" {
 			retry, err = locks.write(ctx, tablePath, lockName, expected, entry)
+			if unavailable = nil; retry && err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				unavailable = err
+				continue
+			}
 		} else {
 			if refused != nil {
 				// Refused for a lock, yet read again without a mark.
@@ -116,7 +126,23 @@ func mutateCatalogEntry(ctx context.Context, client filer_pb.SeaweedFilerClient,
 			return err
 		}
 	}
+	if unavailable != nil {
+		return unavailable
+	}
 	return fmt.Errorf("%w: %s", ErrConcurrentUpdate, tablePath)
+}
+
+// pauseForRetry waits a moment before a retry, and returns err; it ends early
+// with the context's error.
+func pauseForRetry(ctx context.Context, err error) error {
+	timer := time.NewTimer(retryPause)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
 }
 
 // updateEntryIfUnchanged writes entry while the stored attributes are still
@@ -227,6 +253,10 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 		// is not applied again.
 		if writeLanded(ctx, l.client, dir, name, entry) {
 			return false, nil
+		}
+		if status.Code(err) == codes.Unavailable {
+			// The lock is moving between primaries: try again once it lands.
+			return true, pauseForRetry(ctx, fmt.Errorf("write %s: %w", p, err))
 		}
 		return false, fmt.Errorf("write %s: %w", p, err)
 	}

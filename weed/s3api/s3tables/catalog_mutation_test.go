@@ -514,3 +514,39 @@ func TestRenameTakesOverAnOrphanIngestAttribute(t *testing.T) {
 		})
 	}
 }
+
+// handoffClient answers lock-named creates with Unavailable, without
+// applying them, as a filer does while the lock moves between primaries.
+type handoffClient struct {
+	filer_pb.SeaweedFilerClient
+	refusals int
+}
+
+func (c *handoffClient) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	if in.LockName != "" && c.refusals > 0 {
+		c.refusals--
+		return nil, status.Error(codes.Unavailable, "lock moving to a new primary")
+	}
+	return c.SeaweedFilerClient.CreateEntry(ctx, in, opts...)
+}
+
+// A write refused while the table lock moves between primaries is read and
+// tried again; one that keeps being refused reports Unavailable.
+func TestCatalogMutationRetriesALockHandoff(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	client := &handoffClient{SeaweedFilerClient: fs.Client, refusals: 2}
+	calls := 0
+	err := MutateCatalogEntry(context.Background(), client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		calls++
+		return increment(entry)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 3, calls)
+	assert.Equal(t, 1, counterOf(fs))
+
+	client.refusals = 1 << 10
+	err = MutateCatalogEntry(context.Background(), client, tablePath, nil, increment)
+	assert.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	assert.NotErrorIs(t, err, ErrConcurrentUpdate)
+	assert.Equal(t, 1, counterOf(fs))
+}
