@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
@@ -143,10 +144,16 @@ func TestChunkManifestDeleteRemovesChildChunks(t *testing.T) {
 		t.Fatalf("manifest upload expected 201, got %d", manifestUploadResp.StatusCode)
 	}
 
+	// Deleting the manifest looks its chunks up on the master, which learns
+	// about the hand-allocated volume only from a later heartbeat.
+	if !waitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), volumeID, 1, 10*time.Second) {
+		t.Fatalf("master did not report volume %d within deadline", volumeID)
+	}
+
 	deleteResp := framework.DoRequest(t, client, mustNewRequest(t, http.MethodDelete, clusterHarness.VolumeAdminURL()+"/"+manifestFID))
 	deleteBody := framework.ReadAllAndClose(t, deleteResp)
 	if deleteResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("manifest delete expected 202, got %d", deleteResp.StatusCode)
+		t.Fatalf("manifest delete expected 202, got %d: %s", deleteResp.StatusCode, deleteBody)
 	}
 	var deleteResult map[string]int64
 	if err = json.Unmarshal(deleteBody, &deleteResult); err != nil {
