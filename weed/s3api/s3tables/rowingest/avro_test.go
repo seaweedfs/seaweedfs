@@ -336,6 +336,9 @@ func TestAvroValueRejects(t *testing.T) {
 			wantError(t, err, 1, c.field, c.reason)
 		})
 	}
+	widened := `{"type":"record","name":"Row","fields":[{"name":"id","type":"int"}]}`
+	_, err := v.Decode(FormatAvro, cat(ocfHeader(widened, "null"), ocfBlock(1, binary.AppendVarint(nil, math.MaxInt32+1))))
+	wantError(t, err, 1, "id", "out of range")
 }
 
 func TestAvroRowLimit(t *testing.T) {

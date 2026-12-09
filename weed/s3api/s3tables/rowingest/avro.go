@@ -561,7 +561,13 @@ func compileAvroValue(w *avroType, f *field) (avroValue, bool, error) {
 			return func(d *avroData) (any, error) { return d.readInt() }, false, nil
 		}
 	case iceberg.Int64Type:
-		if (w.kind == "int" || w.kind == "long") && plain {
+		if w.kind == "int" && plain {
+			return func(d *avroData) (any, error) {
+				n, err := d.readInt()
+				return int64(n), err
+			}, false, nil
+		}
+		if w.kind == "long" && plain {
 			return func(d *avroData) (any, error) { return d.readLong() }, false, nil
 		}
 	case iceberg.Float32Type:
