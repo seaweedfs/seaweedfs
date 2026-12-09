@@ -173,6 +173,7 @@ type DeleteNamespaceRequest struct {
 // Table types
 
 type IcebergSchemaField struct {
+	ID       int    `json:"id,omitempty"`
 	Name     string `json:"name"`
 	Type     string `json:"type"`
 	Required bool   `json:"required,omitempty"`

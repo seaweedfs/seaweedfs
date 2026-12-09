@@ -266,6 +266,17 @@ func TestReadAtMostBoundsAllocation(t *testing.T) {
 	if cap(got) > 1<<20+1 {
 		t.Fatalf("buffer capacity %d exceeds the limit", cap(got))
 	}
+	got, err = readAtMost(bytes.NewReader(data), maxRowsPayloadBytes, maxRowsPayloadBytes)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("declared the most: %d bytes, %v", len(got), err)
+	}
+	if cap(got) > rowsFirstBufferBytes {
+		t.Fatalf("a declared size got a %d byte buffer before its bytes arrived", cap(got))
+	}
+	big := bytes.Repeat([]byte("y"), 3*rowsFirstBufferBytes+7)
+	if got, err := readAtMost(bytes.NewReader(big), maxRowsPayloadBytes, int64(len(big))); err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("a body past the first buffer: %d bytes, %v", len(got), err)
+	}
 	if _, err := readAtMost(bytes.NewReader(data), 4095, 0); !errors.Is(err, errRowsPayloadTooLarge) {
 		t.Fatalf("err = %v, want errRowsPayloadTooLarge", err)
 	}
