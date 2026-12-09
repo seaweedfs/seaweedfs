@@ -63,14 +63,22 @@ func TestCreateTableSchemaFieldIDs(t *testing.T) {
 	}
 	assert.Equal(t, []int{8, 7, 9}, ids, "given ids are kept, the rest follow the highest")
 
+	schema, err = (&TableMetadata{Iceberg: &IcebergMetadata{Schema: IcebergSchema{Fields: []IcebergSchemaField{
+		{ID: iceberg.MaxStructFieldID, Name: "a", Type: "int"},
+	}}}}).icebergSchema()
+	require.NoError(t, err, "the largest user field id is allowed")
+	assert.Equal(t, iceberg.MaxStructFieldID, schema.Fields()[0].ID)
+
 	for name, fields := range map[string][]IcebergSchemaField{
-		"unknown type":  {{Name: "a", Type: "varchar"}},
-		"nested type":   {{Name: "a", Type: "struct<b: int>"}},
-		"repeated name": {{Name: "a", Type: "int"}, {Name: "a", Type: "long"}},
-		"repeated id":   {{ID: 1, Name: "a", Type: "int"}, {ID: 1, Name: "b", Type: "int"}},
-		"missing type":  {{Name: "a"}},
-		"negative id":   {{ID: -1, Name: "a", Type: "int"}},
-		"missing name":  {{Type: "int"}},
+		"unknown type":              {{Name: "a", Type: "varchar"}},
+		"nested type":               {{Name: "a", Type: "struct<b: int>"}},
+		"repeated name":             {{Name: "a", Type: "int"}, {Name: "a", Type: "long"}},
+		"repeated id":               {{ID: 1, Name: "a", Type: "int"}, {ID: 1, Name: "b", Type: "int"}},
+		"missing type":              {{Name: "a"}},
+		"negative id":               {{ID: -1, Name: "a", Type: "int"}},
+		"missing name":              {{Type: "int"}},
+		"reserved id":               {{ID: iceberg.MaxStructFieldID + 1, Name: "a", Type: "int"}},
+		"assigned past the last id": {{ID: iceberg.MaxStructFieldID, Name: "a", Type: "int"}, {Name: "b", Type: "int"}},
 	} {
 		_, err := (&TableMetadata{Iceberg: &IcebergMetadata{Schema: IcebergSchema{Fields: fields}}}).icebergSchema()
 		assert.Error(t, err, name)

@@ -40,6 +40,9 @@ func (m *TableMetadata) icebergSchema() (*iceberg.Schema, error) {
 			nextID++
 			f.ID = nextID
 		}
+		if f.ID > iceberg.MaxStructFieldID {
+			return nil, fmt.Errorf("schema field %q id %d is above the largest field id %d", f.Name, f.ID, iceberg.MaxStructFieldID)
+		}
 		if ids[f.ID] || names[f.Name] {
 			return nil, fmt.Errorf("schema field %q repeats a name or id", f.Name)
 		}
