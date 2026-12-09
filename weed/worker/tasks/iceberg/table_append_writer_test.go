@@ -306,6 +306,7 @@ func TestTableAppendWriterUnknownOutcome(t *testing.T) {
 		f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
 			return status.Error(codes.Unavailable, "connection reset")
 		}
+		metadataBefore := len(f.fs.listDir(f.dir("metadata")))
 		w, committed, err := commit(t, f)
 		if !errors.Is(err, errCommitOutcomeUnknown) || committed {
 			t.Fatalf("commit: %v, committed %v, want an unknown outcome", err, committed)
@@ -315,6 +316,10 @@ func TestTableAppendWriterUnknownOutcome(t *testing.T) {
 			if f.fs.getEntry(file.dir, file.name) == nil {
 				t.Fatalf("%s/%s was removed", file.dir, file.name)
 			}
+		}
+		// as do the manifest, the manifest list and the metadata file it would point at
+		if got := len(f.fs.listDir(f.dir("metadata"))); got != metadataBefore+3 {
+			t.Fatalf("%d metadata files, want %d", got, metadataBefore+3)
 		}
 	})
 }
