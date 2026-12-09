@@ -26,9 +26,9 @@ func (h *harness) queued() int {
 }
 
 // holdFirst holds the first channel write until n mutations queue behind
-// it, so they go in the next write together, which grouped answers when it
-// is set.
-func (h *harness) holdFirst(t *testing.T, n int, grouped func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)) {
+// it and held, when set, has run, so they go in the next write together,
+// which grouped answers when it is set.
+func (h *harness) holdFirst(t *testing.T, n int, held func(), grouped func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)) {
 	t.Helper()
 	var writes atomic.Int32
 	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -42,6 +42,9 @@ func (h *harness) holdFirst(t *testing.T, n int, grouped func(*filer_pb.CreateEn
 			for h.queued() < n && time.Now().Before(deadline) {
 				time.Sleep(time.Millisecond)
 			}
+			if held != nil {
+				held()
+			}
 		case 2:
 			if grouped != nil {
 				return grouped(req)
@@ -54,10 +57,15 @@ func (h *harness) holdFirst(t *testing.T, n int, grouped func(*filer_pb.CreateEn
 // group runs n calls of fn at once behind a held reservation and returns
 // their errors in call order.
 func (h *harness) group(t *testing.T, n int, grouped func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error), fn func(i int) error) []error {
+	return h.groupHeld(t, n, nil, grouped, fn)
+}
+
+// groupHeld is group running held while the queue waits.
+func (h *harness) groupHeld(t *testing.T, n int, held func(), grouped func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error), fn func(i int) error) []error {
 	t.Helper()
 	ctx := context.Background()
 	generation := h.state(t).Generation
-	h.holdFirst(t, n, grouped)
+	h.holdFirst(t, n, held, grouped)
 	defer h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 		h.creates.record(req)
 		return nil, nil
@@ -296,16 +304,10 @@ func TestGroupSkipsAnEndedMember(t *testing.T) {
 	h := newHarness(t, Limits{})
 	generation := h.state(t).Generation
 	ended, cancel := context.WithCancel(context.Background())
-	errs := h.group(t, 3, nil, func(i int) error {
+	errs := h.groupHeld(t, 3, cancel, nil, func(i int) error {
 		ctx := context.Background()
 		if i == 0 {
 			ctx = ended
-			go func() {
-				for h.queued() < 3 {
-					time.Sleep(time.Millisecond)
-				}
-				cancel()
-			}()
 		}
 		_, _, err := h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1)
 		return err
