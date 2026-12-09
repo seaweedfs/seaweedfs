@@ -743,25 +743,77 @@ func TestAlphaBlockStack_EnablesProductOwnedLauncherApply(t *testing.T) {
 	}
 }
 
-func TestAlphaRBAC_MasterLauncherCanReconcilePVCOwnerNamespaces(t *testing.T) {
-	rbac := g15dReadFile(t, "deploy", "k8s", "alpha", "rbac.yaml")
-	for _, want := range []string{
-		"kind: ClusterRole",
-		"kind: ClusterRoleBinding",
-		"name: sw-block-master-launcher",
-		`resources: ["deployments"]`,
-		`verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]`,
-		"kind: ServiceAccount",
-		"name: sw-block-master",
-		"kind: ClusterRole",
-		"name: sw-block-master-launcher",
+// The launcher only manages Deployments in --launcher-namespace, so it gets a Role there.
+func TestMasterLauncherRBAC_IsScopedToLauncherNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		rbac, stack         []string
+		name, sa, namespace string
+	}{
+		{
+			rbac:      []string{"deploy", "k8s", "alpha", "rbac.yaml"},
+			stack:     []string{"deploy", "k8s", "alpha", "block-stack.yaml"},
+			name:      "sw-block-master-launcher",
+			sa:        "sw-block-master",
+			namespace: "kube-system",
+		},
+		{
+			rbac:      []string{"charts", "seaweed-block", "templates", "rbac.yaml"},
+			stack:     []string{"charts", "seaweed-block", "templates", "blockmaster.yaml"},
+			name:      `{{ include "seaweed-block.fullname" . }}-master-launcher`,
+			sa:        `{{ include "seaweed-block.fullname" . }}-master`,
+			namespace: "{{ .Release.Namespace }}",
+		},
 	} {
-		if !strings.Contains(rbac, want) {
-			t.Fatalf("alpha rbac missing %q", want)
+		rbac := g15dReadFile(t, tc.rbac...)
+		stack := g15dReadFile(t, tc.stack...)
+		if want := "--launcher-namespace=" + tc.namespace; !strings.Contains(stack, want) {
+			t.Fatalf("%s: blockmaster missing %q", filepath.Join(tc.stack...), want)
+		}
+		// object returns the RBAC object that starts with header, up to the next document.
+		object := func(header string) string {
+			i := strings.Index(rbac, header)
+			if i < 0 {
+				t.Fatalf("%s: master launcher RBAC missing %q", filepath.Join(tc.rbac...), header)
+			}
+			obj, _, _ := strings.Cut(rbac[i:], "\n---")
+			return obj
+		}
+		role := object("kind: Role\nmetadata:\n  name: " + tc.name + "\n  namespace: " + tc.namespace + "\n")
+		binding := object("kind: RoleBinding\nmetadata:\n  name: " + tc.name + "\n  namespace: " + tc.namespace + "\n")
+		if want := `  - apiGroups: ["apps"]` + "\n" + `    resources: ["deployments"]` + "\n" + `    verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]`; !strings.Contains(role, want) {
+			t.Fatalf("%s: master launcher Role missing %q", filepath.Join(tc.rbac...), want)
+		}
+		for _, want := range []string{
+			"  - kind: ServiceAccount\n    name: " + tc.sa + "\n    namespace: " + tc.namespace + "\n",
+			"  kind: Role\n  name: " + tc.name,
+		} {
+			if !strings.Contains(binding, want) {
+				t.Fatalf("%s: master launcher RoleBinding missing %q", filepath.Join(tc.rbac...), want)
+			}
+		}
+		for _, kind := range []string{"ClusterRole", "ClusterRoleBinding"} {
+			if strings.Contains(rbac, "kind: "+kind+"\nmetadata:\n  name: "+tc.name+"\n") {
+				t.Fatalf("%s: master launcher must not get a %s; generated Deployments live only in the launcher namespace", filepath.Join(tc.rbac...), kind)
+			}
 		}
 	}
-	if strings.Contains(rbac, "kind: Role\nmetadata:\n  name: sw-block-master-launcher") {
-		t.Fatalf("master launcher RBAC must not be namespace-local; PVC-owned blockvolumes are reconciled in app namespaces")
+	// An alpha install made with the earlier cluster-wide binding loses it on reinstall or cleanup.
+	for _, path := range [][]string{
+		{"scripts", "install-k8s-alpha.sh"},
+		{"scripts", "uninstall-k8s-alpha.sh"},
+		{"scripts", "run-alpha-app-demo.sh"},
+		{"deploy", "k8s", "alpha", "README.md"},
+	} {
+		want := "kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true"
+		lines := strings.Split(g15dReadFile(t, path...), "\n")
+		for i, line := range lines {
+			if !strings.Contains(line, "-f ") || !strings.Contains(line, "deploy/k8s/alpha/rbac.yaml") {
+				continue
+			}
+			if next := strings.Join(lines[i+1:min(i+3, len(lines))], "\n"); !strings.Contains(next, want) {
+				t.Fatalf("%s:%d: %q is not followed by %q", filepath.Join(path...), i+1, strings.TrimSpace(line), want)
+			}
+		}
 	}
 }
 

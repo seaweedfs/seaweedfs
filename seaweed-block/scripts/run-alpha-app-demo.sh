@@ -1288,6 +1288,7 @@ cleanup() {
   kubectl delete -f "$CSI_CONTROLLER_RENDERED" --ignore-not-found=true >>"$ARTIFACT_DIR/cleanup.log" 2>&1
   kubectl delete -f "$ROOT/deploy/k8s/alpha/csi-driver.yaml" --ignore-not-found=true >>"$ARTIFACT_DIR/cleanup.log" 2>&1
   kubectl delete -f "$ROOT/deploy/k8s/alpha/rbac.yaml" --ignore-not-found=true >>"$ARTIFACT_DIR/cleanup.log" 2>&1
+  kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true >>"$ARTIFACT_DIR/cleanup.log" 2>&1
   kubectl delete -f "$STACK_RENDERED" --ignore-not-found=true >>"$ARTIFACT_DIR/cleanup.log" 2>&1
   if [[ -s "$ARTIFACT_DIR/cordoned-primary-node.txt" ]]; then
     primary_node="$(cat "$ARTIFACT_DIR/cordoned-primary-node.txt" 2>/dev/null || true)"
@@ -1540,6 +1541,8 @@ trap on_exit EXIT
 
 log "apply RBAC"
 kubectl apply -f "$ROOT/deploy/k8s/alpha/rbac.yaml" | tee "$ARTIFACT_DIR/apply-rbac.log"
+# Earlier alpha manifests bound the launcher cluster-wide; it now has a Role in kube-system.
+kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true | tee -a "$ARTIFACT_DIR/apply-rbac.log"
 
 log "apply seaweed-block service stack"
 log "apply mutual TLS Secrets (keys kept outside the artifact directory)"

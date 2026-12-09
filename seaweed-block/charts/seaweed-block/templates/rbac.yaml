@@ -16,9 +16,10 @@ metadata:
     {{- include "seaweed-block.labels" . | nindent 4 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: {{ include "seaweed-block.fullname" . }}-master-launcher
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "seaweed-block.labels" . | nindent 4 }}
 rules:
@@ -27,9 +28,10 @@ rules:
     verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: {{ include "seaweed-block.fullname" . }}-master-launcher
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "seaweed-block.labels" . | nindent 4 }}
 subjects:
@@ -38,7 +40,7 @@ subjects:
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
   name: {{ include "seaweed-block.fullname" . }}-master-launcher
 ---
 apiVersion: rbac.authorization.k8s.io/v1

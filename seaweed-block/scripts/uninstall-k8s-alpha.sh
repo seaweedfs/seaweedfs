@@ -71,6 +71,7 @@ kubectl delete -f "$ROOT/deploy/k8s/alpha/csi-driver.yaml" --ignore-not-found=tr
 kubectl delete -f "$ROOT/deploy/k8s/alpha/failback-executor.yaml" --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-failback-executor.log"
 kubectl delete -f "$ROOT/charts/seaweed-block/crds/swblockreplicafailbacks.block.seaweedfs.com.yaml" --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-failback-crd.log"
 kubectl delete -f "$ROOT/deploy/k8s/alpha/rbac.yaml" --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-rbac.log"
+kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true | tee -a "$ARTIFACT_DIR/delete-rbac.log"
 
 log "delete alpha StorageClass"
 if kubectl get storageclass "$STORAGECLASS_NAME" >/dev/null 2>&1; then
