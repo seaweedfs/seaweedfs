@@ -1,6 +1,7 @@
 package s3tables
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -83,4 +84,45 @@ func TestCreateTableSchemaLoadsFromCatalog(t *testing.T) {
 	}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), s3tables.ErrCodeInvalidRequest)
+}
+
+// A table created through the S3 Tables API without a schema loaded with a
+// new random table-uuid every time, so a commit asserting the loaded one failed.
+func TestSchemalessTableKeepsItsUUID(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+	client := NewS3TablesClient(sharedCluster.s3Endpoint, testRegion, testAccessKey, testSecretKey)
+
+	bucketName := "uuid-" + randomString(8)
+	created, err := client.CreateTableBucket(bucketName, nil)
+	require.NoError(t, err)
+	defer client.DeleteTableBucket(created.ARN)
+	_, err = client.CreateNamespace(created.ARN, []string{"ns"})
+	require.NoError(t, err)
+	defer client.DeleteNamespace(created.ARN, []string{"ns"})
+	_, err = client.CreateTable(created.ARN, []string{"ns"}, "bare", "ICEBERG", nil, nil)
+	require.NoError(t, err)
+	defer client.DeleteTable(created.ARN, []string{"ns"}, "bare")
+
+	tableUUID := loadIcebergTable(t, client, bucketName, "ns", "bare")["metadata"].(map[string]any)["table-uuid"]
+	again := loadIcebergTable(t, client, bucketName, "ns", "bare")["metadata"].(map[string]any)["table-uuid"]
+	require.Equal(t, tableUUID, again, "table-uuid changed between loads")
+
+	body := []byte(`{"requirements":[{"type":"assert-table-uuid","uuid":"` + tableUUID.(string) + `"}],` +
+		`"updates":[{"action":"set-properties","updates":{"owner":"test"}}]}`)
+	req, err := http.NewRequest(http.MethodPost, sharedCluster.icebergEndpoint+"/v1/"+bucketName+"/namespaces/ns/tables/bare", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	require.NoError(t, client.signRequest(req, body))
+	resp, err := client.client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "commit: %s", respBody)
+
+	committed := loadIcebergTable(t, client, bucketName, "ns", "bare")["metadata"].(map[string]any)
+	assert.Equal(t, tableUUID, committed["table-uuid"])
+	assert.Equal(t, "test", committed["properties"].(map[string]any)["owner"])
 }
