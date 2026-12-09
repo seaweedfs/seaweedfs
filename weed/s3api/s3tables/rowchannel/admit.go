@@ -48,7 +48,12 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 		in.release(ctx, t, res)
 		return BatchRef{}, err
 	}
-	if err := in.writeFile(ctx, t.batchesDir(), batchID, state.placement(), data, map[string][]byte{BatchHeaderKey: headerJSON}, batchMime); err != nil {
+	// An upload ends well within the retention of its reservation's
+	// revocation, so a publication after it is told revoked from published.
+	uploadCtx, cancel := context.WithTimeout(ctx, time.Unix(0, res.DeadlineNs).Add(revokedRetention/2).Sub(in.now()))
+	err = in.writeFile(uploadCtx, t.batchesDir(), batchID, state.placement(), data, map[string][]byte{BatchHeaderKey: headerJSON}, batchMime)
+	cancel()
+	if err != nil {
 		in.release(ctx, t, res)
 		return BatchRef{}, err
 	}

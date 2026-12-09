@@ -698,3 +698,17 @@ func TestRevokedRecordRetention(t *testing.T) {
 		t.Fatalf("past the bound: %d recorded", len(s.Revoked))
 	}
 }
+
+// A batch's upload ends half the revocation retention past its
+// reservation's deadline, so its publication still finds the revocation.
+func TestUploadEndsWithinRevocationRetention(t *testing.T) {
+	h := newHarness(t, Limits{ReservationTimeout: 10})
+	h.admit(t, 1)
+	h.blobs.mu.Lock()
+	budgets := append([]time.Duration(nil), h.blobs.uploadBudgets...)
+	h.blobs.mu.Unlock()
+	want := 10*time.Second + revokedRetention/2
+	if len(budgets) != 1 || budgets[0] > want || budgets[0] < want-time.Minute {
+		t.Fatalf("upload budgets %v, want about %v", budgets, want)
+	}
+}
