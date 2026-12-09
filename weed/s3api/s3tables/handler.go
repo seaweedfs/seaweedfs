@@ -632,7 +632,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		return true
 	}
 	return grant != nil && !matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) &&
-		grant(operation, canonicalARN)
+		grant(operation, canonicalARN, ctx)
 }
 
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {

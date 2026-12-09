@@ -430,6 +430,43 @@ func TestRowsAttachedPolicies(t *testing.T) {
 		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
 }
 
+// Attached policies are judged with the table's tags: a Deny or an Allow
+// conditioned on aws:ResourceTag follows the tags the table carries.
+func TestRowsAttachedPoliciesSeeTableTags(t *testing.T) {
+	s3a, _ := newRowsTestServer(t)
+	resource := "arn:aws:s3tables:*:*:bucket/" + rowsTestBucket + "/table/ns/*"
+	prod := map[string]interface{}{"StringEquals": map[string]string{"aws:ResourceTag/env": "prod"}}
+	actions := []string{"s3tables:GetTableData", "s3tables:PutTableData", "s3tables:GetTableMetadataLocation", "s3tables:UpdateTableMetadataLocation"}
+	doc, _ := json.Marshal(map[string]interface{}{"Version": "2012-10-17", "Statement": []map[string]interface{}{
+		{"Effect": "Allow", "Action": actions, "Resource": resource},
+		{"Effect": "Deny", "Action": "s3tables:PutTableData", "Resource": resource, "Condition": prod},
+		{"Effect": "Allow", "Action": "s3tables:GetChannel", "Resource": resource, "Condition": prod},
+	}})
+	router := withRowsIAMPolicies(t, s3a, map[string]string{"RowsByTag": string(doc)},
+		&iam_pb.Identity{Name: "tagged", PolicyNames: []string{"RowsByTag"},
+			Credentials: []*iam_pb.Credential{{AccessKey: "tagged", SecretKey: "tagged-secret"}}})
+	body := []byte("{\"id\":1}\n")
+	query := rowsQuery(rowsTestTableARN)
+
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "tagged", query, body)),
+		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "tagged", query)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
+
+	tags, _ := json.Marshal(s3tables.TagResourceRequest{Tags: map[string]string{"env": "prod"}})
+	r := httptest.NewRequest(http.MethodPost, "http://localhost:8333/tag/"+url.PathEscape(rowsTestTableARN), bytes.NewReader(tags))
+	r.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	signRoutingTestRequest(t, r, string(tags), "s3tables")
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, r)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "tagged", query, body)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "tagged", query)),
+		http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+}
+
 func TestRowsTarget(t *testing.T) {
 	s3a, router := newRowsTestServer(t)
 	addRowsIdentity(s3a, "full", append(append([]Action{}, rowsTestPutActions...), s3_constants.S3TABLES_ACTION_GET_CHANNEL)...)
