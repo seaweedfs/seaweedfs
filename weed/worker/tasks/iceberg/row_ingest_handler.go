@@ -116,6 +116,13 @@ func (h *RowIngestHandler) Detect(ctx context.Context, request *plugin_pb.RunDet
 	client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
 
 	due, scanErrors := scanRowIngestTables(ctx, client, time.Now())
+	deleted, err := rowchannel.DeletedChannels(ctx, client)
+	if err != nil {
+		scanErrors = append(scanErrors, fmt.Sprintf("sweep %s: %v", rowchannel.IngestRoot, err))
+	}
+	for _, t := range deleted {
+		due = append(due, rowIngestDue{table: t, reason: "its table was deleted"})
+	}
 	for _, scanErr := range scanErrors {
 		_ = sender.SendActivity(pluginworker.BuildDetectorActivity("scan_error", scanErr, nil))
 	}
@@ -126,6 +133,22 @@ func (h *RowIngestHandler) Detect(ctx context.Context, request *plugin_pb.RunDet
 	}
 	proposals := make([]*plugin_pb.JobProposal, 0, len(due))
 	for _, d := range due {
+		if d.bucket == "" {
+			proposals = append(proposals, &plugin_pb.JobProposal{
+				JobType:    rowIngestJobType,
+				ProposalId: fmt.Sprintf("row-ingest-discard-%s-%s-%d", d.table.TableUUID, d.table.Incarnation, time.Now().UnixNano()),
+				DedupeKey:  fmt.Sprintf("%s:%s", rowIngestJobType, d.table.Root()),
+				Priority:   plugin_pb.JobPriority_JOB_PRIORITY_LOW,
+				Summary:    fmt.Sprintf("Discard the channel %s: %s", d.table.Root(), d.reason),
+				Parameters: map[string]*plugin_pb.ConfigValue{
+					"discard_owner": stringValue(d.table.Owner),
+					"table_uuid":    stringValue(d.table.TableUUID),
+					"incarnation":   stringValue(d.table.Incarnation),
+					"filer_address": stringValue(string(filerAddress)),
+				},
+			})
+			continue
+		}
 		proposals = append(proposals, &plugin_pb.JobProposal{
 			JobType:    rowIngestJobType,
 			ProposalId: fmt.Sprintf("row-ingest-%s-%s-%s-%d", d.bucket, d.namespace, d.name, time.Now().UnixNano()),
@@ -153,6 +176,8 @@ func (h *RowIngestHandler) Detect(ctx context.Context, request *plugin_pb.RunDet
 	})
 }
 
+// rowIngestDue is a table's channel the worker commits, or with no bucket,
+// the channel of a deleted table it discards.
 type rowIngestDue struct {
 	bucket, namespace, name string
 	table                   rowchannel.Table
@@ -269,6 +294,9 @@ func (h *RowIngestHandler) Execute(ctx context.Context, request *plugin_pb.Execu
 		return fmt.Errorf("job type %q is not handled by the row ingest handler", request.Job.JobType)
 	}
 	params := request.Job.Parameters
+	if owner := readStringConfig(params, "discard_owner", ""); owner != "" {
+		return h.discard(ctx, request, sender, rowchannel.Table{Owner: owner, TableUUID: readStringConfig(params, "table_uuid", ""), Incarnation: readStringConfig(params, "incarnation", "")})
+	}
 	bucket := readStringConfig(params, "table_bucket", "")
 	namespace := readStringConfig(params, "table_namespace", "")
 	name := readStringConfig(params, "table_name", "")
@@ -340,6 +368,43 @@ func (h *RowIngestHandler) Execute(ctx context.Context, request *plugin_pb.Execu
 		JobType:     rowIngestJobType,
 		Success:     err == nil,
 		Result:      &plugin_pb.JobResult{Summary: summary, OutputValues: outputs},
+		Activities:  []*plugin_pb.ActivityEvent{pluginworker.BuildExecutorActivity("completed", summary)},
+		CompletedAt: timestamppb.Now(),
+	}
+	if err != nil {
+		completed.ErrorMessage = err.Error()
+	}
+	return sender.SendCompleted(completed)
+}
+
+// discard finishes the discard of the channel of a deleted table, which
+// rowchannel.SweepDeleted checks again before it removes anything.
+func (h *RowIngestHandler) discard(ctx context.Context, request *plugin_pb.ExecuteJobRequest, sender pluginworker.ExecutionSender, t rowchannel.Table) error {
+	filerAddress := pb.ServerAddress(readStringConfig(request.Job.Parameters, "filer_address", ""))
+	if filerAddress == "" {
+		return fmt.Errorf("missing parameters: filer address")
+	}
+	conn, err := h.maintenance.dialFiler(ctx, filerAddress.ToGrpcAddress())
+	if err != nil {
+		return fmt.Errorf("connect to filer %s: %w", filerAddress, err)
+	}
+	defer conn.Close()
+	client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
+	discarded, err := rowchannel.SweepDeleted(ctx, client, t)
+	summary := fmt.Sprintf("channel %s: ", t.Root())
+	switch {
+	case err != nil:
+		summary += err.Error()
+	case discarded:
+		summary += "discarded, its table was deleted"
+	default:
+		summary += "skipped, its table is not deleted"
+	}
+	completed := &plugin_pb.JobCompleted{
+		JobId:       request.Job.JobId,
+		JobType:     rowIngestJobType,
+		Success:     err == nil,
+		Result:      &plugin_pb.JobResult{Summary: summary},
 		Activities:  []*plugin_pb.ActivityEvent{pluginworker.BuildExecutorActivity("completed", summary)},
 		CompletedAt: timestamppb.Now(),
 	}

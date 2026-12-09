@@ -170,7 +170,10 @@ type State struct {
 	Generation uint64 `json:"generation"`
 	// Epoch is the catalog fence epoch the channel last took.
 	Epoch uint64 `json:"epoch"`
-	Head  Head   `json:"head"`
+	// DeletedFrom is the catalog path of the table whose delete set the
+	// channel deleting.
+	DeletedFrom string `json:"deletedFrom,omitempty"`
+	Head        Head   `json:"head"`
 	// PagedThrough is the last sequence moved from the ring into pages.
 	PagedThrough uint64 `json:"pagedThrough"`
 	// Collection and Replication place every batch and page.
