@@ -1140,6 +1140,42 @@ func TestTopicTableLateTableUpdateKeepsTheGrace(t *testing.T) {
 	}
 }
 
+// A table update whose outcome is unknown may still land, past its grace,
+// after the run lets go of the lock, so the run's own cleanup deletes nothing.
+func TestTopicTableUnknownOutcomeSkipsTheCleanup(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+
+	// the first commit is a grace old when the next run's update goes unanswered
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	appendClock = func() time.Time { return time.Now().Add(2 * topictable.LogDeleteGrace) }
+	f.writeLog(t, p, ts, entries(12, 14, ts)...)
+	f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+		return status.Error(codes.Unavailable, "connection reset")
+	}
+	deletes := 0
+	f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+		if req.Directory == topic.PartitionDir(f.topic, p) {
+			deletes++
+		}
+	}
+	if _, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); !errors.Is(err, errCommitOutcomeUnknown) {
+		t.Fatalf("got %v, want an unknown outcome", err)
+	}
+	if deletes != 0 {
+		t.Fatalf("the run deleted %d log files after an unknown outcome", deletes)
+	}
+}
+
 // A run whose topic leaves the table, or whose table is dropped or replaced,
 // after its cleanup started deletes no further log file: each delete checks
 // the lock, topic.conf and the table again first.

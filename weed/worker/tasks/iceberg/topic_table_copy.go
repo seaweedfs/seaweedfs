@@ -103,8 +103,13 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err != nil {
 		return nil, fmt.Errorf("list partitions of %s: %w", t, err)
 	}
-	// what an earlier run committed goes whether or not this one commits
-	defer func() { deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock()) }()
+	// what an earlier run committed goes whether or not this one commits, unless its update may still land late
+	outcomeUnknown := false
+	defer func() {
+		if !outcomeUnknown {
+			deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock())
+		}
+	}()
 
 	w := &topicTableWriter{
 		h: h, client: client, t: t, bucket: bucket, dataPath: state.DataPath,
@@ -152,6 +157,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return checkTopicTableOwner(current, t, tt)
 	})
 	done = true
+	outcomeUnknown = errors.Is(err, errCommitOutcomeUnknown)
 	if err == nil && result.committed {
 		holdPastLateSnapshot(ctx, out.stamped, appendClock())
 	}
