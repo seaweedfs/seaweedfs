@@ -1,0 +1,5 @@
+boto3[crt]>=1.44.21
+botocore[crt]>=1.44.21
+pytest>=8
+pyiceberg[pyarrow]==0.12.0
+duckdb==2.0.1
