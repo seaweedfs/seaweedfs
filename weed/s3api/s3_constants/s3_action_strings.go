@@ -160,6 +160,8 @@ const (
 	S3TABLES_ACTION_DELETE_TABLE   = "s3tables:DeleteTable"
 	S3TABLES_ACTION_RENAME_TABLE   = "s3tables:RenameTable"
 
+	S3TABLES_ACTION_GET_TABLE_METADATA_LOCATION = "s3tables:GetTableMetadataLocation"
+
 	// View operations
 	S3TABLES_ACTION_CREATE_VIEW = "s3tables:CreateView"
 	S3TABLES_ACTION_GET_VIEW    = "s3tables:GetView"

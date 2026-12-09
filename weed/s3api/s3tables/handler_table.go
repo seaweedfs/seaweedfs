@@ -398,11 +398,54 @@ func (h *S3TablesHandler) handleRegisterTable(w http.ResponseWriter, r *http.Req
 
 // handleGetTable gets details of a table
 func (h *S3TablesHandler) handleGetTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+	resp, err := h.getTable(w, r, filerClient, "GetTable")
+	if err != nil {
+		return err
+	}
+	h.writeJSON(w, http.StatusOK, resp)
+	return nil
+}
+
+// handleGetTableMetadataLocation answers where a table's current metadata
+// file and its data are.
+func (h *S3TablesHandler) handleGetTableMetadataLocation(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+	resp, err := h.getTable(w, r, filerClient, "GetTableMetadataLocation")
+	if err != nil {
+		return err
+	}
+	// The table's directory: that of its metadata, else the one assigned at
+	// create, else its name path, as the Iceberg catalog places it.
+	warehouseLocation := strings.TrimSuffix(resp.MetadataLocation, "/")
+	if idx := strings.LastIndex(warehouseLocation, "/metadata/"); idx != -1 {
+		warehouseLocation = warehouseLocation[:idx]
+	}
+	if warehouseLocation == "" {
+		warehouseLocation = strings.TrimSuffix(resp.WarehouseLocation, "/")
+	}
+	if warehouseLocation == "" {
+		bucketName, namespace, tableName, err := parseTableFromARN(resp.TableARN)
+		if err != nil {
+			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+			return err
+		}
+		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s", bucketName, namespace, tableName)
+	}
+	h.writeJSON(w, http.StatusOK, &GetTableMetadataLocationResponse{
+		VersionToken:      resp.VersionToken,
+		MetadataLocation:  resp.MetadataLocation,
+		WarehouseLocation: warehouseLocation,
+	})
+	return nil
+}
+
+// getTable reads the table a GetTableRequest names, answering w itself
+// when the caller may not run operation on it.
+func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, operation string) (*GetTableResponse, error) {
 
 	var req GetTableRequest
 	if err := h.readRequestBody(r, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-		return err
+		return nil, err
 	}
 
 	var bucketName, namespace, tableName string
@@ -413,27 +456,27 @@ func (h *S3TablesHandler) handleGetTable(w http.ResponseWriter, r *http.Request,
 		bucketName, namespace, tableName, err = parseTableFromARN(req.TableARN)
 		if err != nil {
 			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-			return err
+			return nil, err
 		}
 	} else if req.TableBucketARN != "" && len(req.Namespace) > 0 && req.Name != "" {
 		bucketName, err = parseBucketNameFromARN(req.TableBucketARN)
 		if err != nil {
 			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-			return err
+			return nil, err
 		}
 		namespace, err = validateNamespace(req.Namespace)
 		if err != nil {
 			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-			return err
+			return nil, err
 		}
 		tableName, err = validateTableName(req.Name)
 		if err != nil {
 			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-			return err
+			return nil, err
 		}
 	} else {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "either tableARN or (tableBucketARN, namespace, name) is required")
-		return fmt.Errorf("missing required parameters")
+		return nil, fmt.Errorf("missing required parameters")
 	}
 
 	tablePath := GetTablePath(bucketName, namespace, tableName)
@@ -462,7 +505,7 @@ func (h *S3TablesHandler) handleGetTable(w http.ResponseWriter, r *http.Request,
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to get table: %v", err))
 		}
-		return err
+		return nil, err
 	}
 
 	// Authorize access to the table using policy framework
@@ -507,13 +550,13 @@ func (h *S3TablesHandler) handleGetTable(w http.ResponseWriter, r *http.Request,
 
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to fetch policies: %v", err))
-		return err
+		return nil, err
 	}
 
 	tableARN := h.generateTableARN(metadata.OwnerAccountID, bucketName, namespace+"/"+tableName)
 	bucketARN := h.generateTableBucketARN(bucketMetadata.OwnerAccountID, bucketName)
 	identityActions := getIdentityActions(r)
-	allowed := CheckTableOrBucketPermission("GetTable", accountID,
+	allowed := CheckTableOrBucketPermission(operation, accountID,
 		metadata.OwnerAccountID, tablePolicy, tableARN,
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
@@ -530,7 +573,7 @@ func (h *S3TablesHandler) handleGetTable(w http.ResponseWriter, r *http.Request,
 
 	if !allowed {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
-		return ErrAccessDenied
+		return nil, ErrAccessDenied
 	}
 
 	resp := &GetTableResponse{
@@ -548,8 +591,7 @@ func (h *S3TablesHandler) handleGetTable(w http.ResponseWriter, r *http.Request,
 		WarehouseLocation: metadata.WarehouseLocation,
 	}
 
-	h.writeJSON(w, http.StatusOK, resp)
-	return nil
+	return resp, nil
 }
 
 // handleListTables lists all tables in a namespace or bucket
