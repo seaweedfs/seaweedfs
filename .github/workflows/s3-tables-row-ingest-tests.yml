@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'weed/s3api/**'
+      - 'weed/admin/plugin/**'
+      - 'weed/pb/**'
       - 'weed/filer/**'
       - 'weed/server/**'
       - 'weed/shell/**'
@@ -19,6 +21,8 @@ on:
     branches: [ master ]
     paths:
       - 'weed/s3api/**'
+      - 'weed/admin/plugin/**'
+      - 'weed/pb/**'
       - 'weed/filer/**'
       - 'weed/server/**'
       - 'weed/shell/**'
@@ -103,12 +107,10 @@ jobs:
           cases = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "row-ingest.xml").findall(".//testcase")
           volume = os.environ["VOLUME_SERVER_IMPL"]
           assert all(f"[{volume}" in case.get("name", "") for case in cases), volume
-          skipped = [case.find("skipped") for case in cases if case.find("skipped") is not None]
-          # Only the cases a later phase of the row-ingestion plan fills in may skip.
-          assert all("phase " in s.get("message", "") for s in skipped), [s.get("message") for s in skipped]
-          passed = len(cases) - len(skipped)
-          assert passed >= 27, f"expected at least 27 passing cases, got {passed}"
-          print(f"{passed} passed, {len(skipped)} skipped for later phases")
+          skipped = [case.find("skipped").get("message") for case in cases if case.find("skipped") is not None]
+          assert not skipped, skipped
+          assert len(cases) >= 46, f"expected at least 46 cases, got {len(cases)}"
+          print(f"{len(cases)} passed")
           PYTHON
       - name: Upload integration diagnostics
         if: always()
