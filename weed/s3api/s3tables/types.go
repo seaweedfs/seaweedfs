@@ -596,6 +596,19 @@ type UntagResourceRequest struct {
 	TagKeys     []string `json:"tagKeys"`
 }
 
+// Row ingestion types
+
+type PutRowsResponse struct {
+	AcceptedRows int64 `json:"acceptedRows"`
+}
+
+type GetChannelResponse struct {
+	State                           string `json:"state"`
+	ApproximateNumberOfBufferedRows int64  `json:"approximateNumberOfBufferedRows"`
+	ErrorCode                       string `json:"errorCode,omitempty"`
+	ErrorMessage                    string `json:"errorMessage,omitempty"`
+}
+
 // Error types
 
 type S3TablesError struct {
