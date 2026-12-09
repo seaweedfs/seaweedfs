@@ -1274,7 +1274,7 @@ func TestTopicTableUnknownOutcomeSkipsTheCleanup(t *testing.T) {
 			deletes++
 		}
 	}
-	if _, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); !errors.Is(err, errCommitOutcomeUnknown) {
+	if _, err := f.h.copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); !errors.Is(err, errCommitOutcomeUnknown) {
 		t.Fatalf("got %v, want an unknown outcome", err)
 	}
 	if deletes != 0 {
