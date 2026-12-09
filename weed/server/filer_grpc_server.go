@@ -282,6 +282,12 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		}
 		return nil, err
 	}
+	if req.RequireNoTtl && newEntry.TtlSec != 0 {
+		return &filer_pb.CreateEntryResponse{
+			Error:     fmt.Sprintf("%v: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, newEntry.FullPath, newEntry.TtlSec),
+			ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED,
+		}, nil
+	}
 
 	// Serialize concurrent mutations to the same path on this filer so the
 	// read (existence/condition) and the write are atomic. Callers route a
@@ -1692,6 +1698,8 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 			// Still a successful RPC: clients treat gRPC errors as transport
 			// failures and retry or fail over, but read-only is a verdict.
 			resp.ErrorCode = filer_pb.FilerError_READ_ONLY
+		} else if errors.Is(err, filer_pb.ErrTtlNotAllowed) {
+			resp.ErrorCode = filer_pb.FilerError_TTL_NOT_ALLOWED
 		}
 		return resp, nil
 	}
@@ -1748,6 +1756,9 @@ func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *file
 	}
 	if collection != req.Collection && req.Collection != so.Collection {
 		return nil, status.Errorf(codes.PermissionDenied, "filer: scoped assign: collection %q is not %q of %s", req.Collection, so.Collection, req.Path)
+	}
+	if req.RequireNoTtl && so.TtlSeconds != 0 {
+		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, so.TtlSeconds)
 	}
 
 	// Mirror the HTTP write path: only apply the filer's default disk when the

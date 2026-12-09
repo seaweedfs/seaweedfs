@@ -363,6 +363,7 @@ var (
 	ErrEntryAlreadyExists  = errors.New("entry already exists")
 	ErrReadOnly            = errors.New("read only")
 	ErrPreconditionFailed  = errors.New("precondition failed")
+	ErrTtlNotAllowed       = errors.New("ttl not allowed")
 )
 
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
@@ -383,6 +384,8 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrReadOnly
 	case FilerError_PRECONDITION_FAILED:
 		return ErrPreconditionFailed
+	case FilerError_TTL_NOT_ALLOWED:
+		return ErrTtlNotAllowed
 	default:
 		return nil
 	}
