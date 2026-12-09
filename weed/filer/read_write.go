@@ -3,6 +3,7 @@ package filer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -29,6 +30,14 @@ func ReadEntry(masterClient *wdclient.MasterClient, filerClient filer_pb.Seaweed
 
 }
 
+// ErrDataInChunks is returned for a file whose data is held in chunks rather
+// than inside the filer, as a mount, WebDAV or SFTP write leaves it.
+var ErrDataInChunks = errors.New("file data is held in chunks, not inside the filer")
+
+// ReadInsideFiler returns the content the filer holds inline for an entry.
+// It refuses an entry whose data is only in chunks: read as empty, such a file
+// would be dropped whole by a caller that changes what it read and saves it
+// back with SaveInsideFiler.
 func ReadInsideFiler(ctx context.Context, filerClient filer_pb.SeaweedFilerClient, dir, name string) (content []byte, err error) {
 	request := &filer_pb.LookupDirectoryEntryRequest{
 		Directory: dir,
@@ -38,8 +47,20 @@ func ReadInsideFiler(ctx context.Context, filerClient filer_pb.SeaweedFilerClien
 	if err != nil {
 		return
 	}
+	if err = checkDataInsideFiler(respLookupEntry.Entry); err != nil {
+		return nil, err
+	}
 	content = respLookupEntry.Entry.Content
 	return
+}
+
+// checkDataInsideFiler refuses an entry that has chunks but no inline content.
+// An entry with both is read by its content, which is what the filer loads.
+func checkDataInsideFiler(entry *filer_pb.Entry) error {
+	if len(entry.Content) == 0 && len(entry.GetChunks()) > 0 {
+		return ErrDataInChunks
+	}
+	return nil
 }
 
 // SaveInsideFiler writes content into the entry's inline Content. The content
@@ -48,7 +69,8 @@ func ReadInsideFiler(ctx context.Context, filerClient filer_pb.SeaweedFilerClien
 // left behind by an earlier write would make that condition pass against
 // content that has since changed. The content replaces the file's data whole:
 // chunks the entry holds are dropped and freed, so content built from a read
-// must have read them (ReadEntry does, ReadInsideFiler does not).
+// must have read them: ReadEntry does, and ReadInsideFiler refuses a file
+// held only in chunks.
 func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, name string, content []byte) error {
 
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{

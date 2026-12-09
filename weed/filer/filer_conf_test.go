@@ -716,3 +716,22 @@ func TestSaveFilerConfConditionally_DefaultsMissingAttributes(t *testing.T) {
 
 	assert.Equal(t, uint32(0644), client.entries[key].GetAttributes().GetFileMode())
 }
+
+// The snapshot read takes a filer.conf held only in chunks as empty. Clearing
+// a bucket's day TTLs from an empty conf changes nothing, so it must not save:
+// the conditional save drops chunks, and with them every rule the filer
+// enforces from them.
+func TestClearBucketLifecycleDayTTLs_LeavesChunkOnlyFilerConf(t *testing.T) {
+	client := newFakeFilerConfClient()
+	key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+	chunk := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 2 << 20}
+	client.entries[key] = &filer_pb.Entry{
+		Name:       FilerConfName,
+		Chunks:     []*filer_pb.FileChunk{chunk},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20},
+	}
+
+	require.NoError(t, ClearBucketLifecycleDayTTLs(context.Background(), client, "/buckets", "a", "a"))
+	assert.Equal(t, 0, client.updateCalls)
+	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())
+}

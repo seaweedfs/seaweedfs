@@ -80,6 +80,12 @@ func (wfs *WFS) loadFilerConf() error {
 			wfs.FilerConf = nil
 			return nil
 		}
+		if errors.Is(err, filer.ErrDataInChunks) {
+			// as before the read refused it: the mount runs without the rules
+			glog.Warningf("fuse filer conf %s: %v", confFullName, err)
+			wfs.FilerConf = nil
+			return nil
+		}
 		return err
 	}
 	return nil

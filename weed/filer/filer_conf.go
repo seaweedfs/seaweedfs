@@ -73,7 +73,7 @@ func ReadFilerConfFromFilers(filerGrpcAddresses []pb.ServerAddress, grpcDialOpti
 		data = content
 		return nil
 	}); err != nil && err != filer_pb.ErrNotFound {
-		return nil, fmt.Errorf("read %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
+		return nil, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
 	}
 
 	fc := NewFilerConf()
@@ -374,7 +374,7 @@ func ClearBucketReadOnly(ctx context.Context, client filer_pb.SeaweedFilerClient
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
+		return false, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
 	}
 	fc := NewFilerConf()
 	if err = fc.LoadFromBytes(data); err != nil {
@@ -404,6 +404,9 @@ type filerConfSnapshot struct {
 	entry *filer_pb.Entry // nil if filer.conf did not exist at read time
 }
 
+// A filer.conf held only in chunks reads as empty here. Callers only remove
+// rules, which an empty conf has none of, so they never save over it; a
+// caller that adds rules must refuse that case first.
 func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClient) (*filerConfSnapshot, error) {
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 		Directory: DirectoryEtcSeaweedFS,
