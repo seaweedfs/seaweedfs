@@ -7108,19 +7108,23 @@ fn rename_or_copy(src: &str, dst: &str) -> io::Result<()> {
         Err(e) if e.raw_os_error() != Some(libc::EXDEV) => return Err(e),
         Err(_) => {}
     }
-    fs::copy(src, dst)?;
-    // fsync the destination before dropping the source, matching Go's out.Sync().
-    if let Err(e) = OpenOptions::new()
-        .write(true)
-        .open(dst)
+    // Copy under a temp name so a crash never leaves a partial dst. Any
+    // failure also drops an older dst, so only src remains.
+    let tmp = format!("{}.tmp", dst);
+    let moved = fs::copy(src, &tmp)
+        .and_then(|_| OpenOptions::new().write(true).open(&tmp))
         .and_then(|f| f.sync_all())
-    {
-        let _ = fs::remove_file(dst);
-        return Err(e);
-    }
-    if let Err(e) = fs::remove_file(src) {
-        let _ = fs::remove_file(dst);
-        return Err(e);
+        .and_then(|()| fs::rename(&tmp, dst))
+        .and_then(|()| fsync_dir(dst))
+        .and_then(|()| fs::remove_file(src));
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&tmp);
+        return match fs::remove_file(dst) {
+            Err(rm) if rm.kind() != io::ErrorKind::NotFound => {
+                Err(io::Error::new(e.kind(), format!("{e}; remove {dst}: {rm}")))
+            }
+            _ => Err(e),
+        };
     }
     Ok(())
 }
@@ -10745,6 +10749,94 @@ mod tests {
             v.live_meta_idx_size_for_test(),
             Some(1001 * NEEDLE_MAP_ENTRY_SIZE as u64)
         );
+    }
+
+    /// A temp dir and a /dev/shm dir on another filesystem, if the host has one.
+    #[cfg(unix)]
+    fn cross_device_dirs() -> Option<(TempDir, TempDir)> {
+        let shm = tempfile::Builder::new()
+            .prefix("rename-or-copy-")
+            .tempdir_in("/dev/shm")
+            .ok()?;
+        let dir = TempDir::new().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, b"").unwrap();
+        if fs::rename(&probe, shm.path().join("probe")).is_ok() {
+            return None;
+        }
+        Some((dir, shm))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_failure_drops_dst() {
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::create_dir(shm.path().join("a.idx.tmp")).unwrap();
+
+        assert!(rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).is_err());
+
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+        assert!(!dst.exists(), "stale dst survived a failed move");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_reports_unremovable_dst() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst_dir = shm.path().join("ro");
+        let dst = dst_dir.join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap_err();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            err.to_string()
+                .contains(&format!("remove {}", dst.display())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_replaces_dst() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        let before = fs::metadata(&dst).unwrap().ino();
+
+        rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"index-bytes");
+        assert_ne!(
+            fs::metadata(&dst).unwrap().ino(),
+            before,
+            "dst rewritten in place"
+        );
+        assert!(!shm.path().join("a.idx.tmp").exists());
     }
 
     #[test]

@@ -1653,13 +1653,6 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		return nil, fmt.Errorf("WriteIdxFileFromEcIndex %s: %v", v.IndexBaseFileName(), err)
 	}
 
-	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
-	// re-encode cannot mistake a stale .ecsum for protection.
-	removeBitrotSidecars(dataBaseFileName)
-	if indexBaseFileName != dataBaseFileName {
-		removeBitrotSidecars(indexBaseFileName)
-	}
-
 	if err := vs.store.CompactVolumeFiles(
 		needle.VolumeId(req.VolumeId),
 		v.Collection,
@@ -1685,15 +1678,23 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	// index directory it would find the volume's leftover EC .vif instead and
 	// skip it as EC metadata. Moving the .idx next to the .dat lets the mount
 	// find the volume; VolumeConsolidateIndex returns it to the index directory
-	// once the EC shards are deleted.
+	// once the EC shards are deleted. A failed move fails the decode so the
+	// caller keeps the shards instead of mounting an older data-dir .idx.
 	if volumeLocation.IdxDirectory != volumeLocation.Directory {
 		idxSrc := storage.VolumeFileName(volumeLocation.IdxDirectory, v.Collection, int(req.VolumeId)) + ".idx"
 		idxDst := storage.VolumeFileName(volumeLocation.Directory, v.Collection, int(req.VolumeId)) + ".idx"
 		if util.FileExists(idxSrc) {
 			if moveErr := storage.RenameOrCopyFile(idxSrc, idxDst); moveErr != nil {
-				glog.Warningf("co-locate rebuilt index %s -> %s: %v", idxSrc, idxDst, moveErr)
+				return nil, fmt.Errorf("co-locate rebuilt index %s -> %s: %w", idxSrc, idxDst, moveErr)
 			}
 		}
+	}
+
+	// The EC generation is gone; drop its bitrot sidecar(s) so a later EC
+	// re-encode cannot mistake a stale .ecsum for protection.
+	removeBitrotSidecars(dataBaseFileName)
+	if indexBaseFileName != dataBaseFileName {
+		removeBitrotSidecars(indexBaseFileName)
 	}
 
 	return &volume_server_pb.VolumeEcShardsToVolumeResponse{}, nil
