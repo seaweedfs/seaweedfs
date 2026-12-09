@@ -46,6 +46,11 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrSignatureDoesNotMatch,
 		},
 		{
+			name: "oversized trailer maps to InvalidRequest",
+			err:  fmt.Errorf("read chunk at offset %d (got %d bytes): %w", 0, 0, errTrailerTooLong),
+			want: s3err.ErrInvalidRequest,
+		},
+		{
 			name: "other errors map to InternalError",
 			err:  errors.New("assign volume: no free volumes"),
 			want: s3err.ErrInternalError,

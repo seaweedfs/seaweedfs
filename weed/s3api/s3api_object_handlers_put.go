@@ -2074,7 +2074,7 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrSignatureDoesNotMatch
 	case errors.Is(err, operation.ErrTruncatedBody):
 		return s3err.ErrIncompleteBody
-	case errors.Is(err, errDecodedLengthExceeded):
+	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
 	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled):
 		// The volumes are short of upload budget, or a stalled write used up
