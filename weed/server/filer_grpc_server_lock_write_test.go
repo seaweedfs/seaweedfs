@@ -205,6 +205,7 @@ func TestCreateEntryUnderLockPrimaryUnreachable(t *testing.T) {
 		}
 	}
 	name := lockNameServedBy(t, fs.filer.Dlm.LockRing, peer)
+	aloneAggregator(t, fs).NotePeerStoreForTesting(peer, true)
 	p := util.FullPath("/test/unreachable")
 	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, "id/secret"))
 	if err == nil {
@@ -373,4 +374,66 @@ func TestCheckLockPeersShareStoreDuringRingChange(t *testing.T) {
 		}
 	})
 	ring.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+}
+
+// A ring update installs its snapshot holding the ring's lock, and its
+// callback waits for each held lock's gate. A lock-named write holding that
+// gate must not then wait for the ring's lock.
+func TestCreateEntryUnderLockDuringRingUpdates(t *testing.T) {
+	c := newTwoFilers(t)
+	fs := c.fsA
+	ring := fs.filer.Dlm.LockRing
+	ring.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 1)
+	name := lockNameServedBy(t, ring, c.addrA)
+	ring.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+	if ring.GetPrimary(name) != c.addrA {
+		t.Fatalf("lock %s moved", name)
+	}
+	token := c.lock(t, fs, name, "", 60)
+	aloneAggregator(t, fs).NotePeerStoreForTesting(c.addrB, true)
+	ring.SetTakeSnapshotCallback(func([]pb.ServerAddress) {
+		_ = fs.filer.Dlm.TransferLockToOwner(name)
+	})
+
+	stop := make(chan struct{})
+	updated := make(chan struct{})
+	go func() {
+		defer close(updated)
+		for v := int64(3); ; v++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			members := []pb.ServerAddress{c.addrA}
+			if v%2 == 0 {
+				members = append(members, c.addrB)
+			}
+			ring.SetSnapshot(members, v)
+		}
+	}()
+	written := make(chan error, 1)
+	go func() {
+		for i := 0; i < 300; i++ {
+			resp, err := fs.CreateEntry(context.Background(), lockedCreate(util.FullPath(fmt.Sprintf("/during-%d", i)), name, token))
+			if err == nil && resp.ErrorCode != filer_pb.FilerError_OK {
+				err = errors.New(resp.Error)
+			}
+			if err != nil {
+				written <- err
+				return
+			}
+		}
+		written <- nil
+	}()
+	select {
+	case err := <-written:
+		close(stop)
+		<-updated
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("lock-named writes stopped while the ring was updated")
+	}
 }
