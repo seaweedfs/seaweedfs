@@ -52,7 +52,8 @@ func TestDescribeFillsTableLocation(t *testing.T) {
 	if engine.puts[0].Table.SseS3 {
 		t.Fatal("a bucket without encryption was sent as SSE-S3")
 	}
-	if len(described) != 2 || strings.Join(described[1], "/") != "vec-bucket/vector/idx" {
+	// CreateIndex, its text-search field check, and PutVectors.
+	if len(described) != 3 || strings.Join(described[2], "/") != "vec-bucket/vector/idx" {
 		t.Fatalf("described ids = %v", described)
 	}
 }

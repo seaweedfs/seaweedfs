@@ -277,3 +277,32 @@ func TestQueryDigestTellsTextOnlyFromVectorOnly(t *testing.T) {
 		t.Fatal("a vector-only query whose vector spells a text query shares its digest")
 	}
 }
+
+func TestQueryTextsIssueTheFirstPageToken(t *testing.T) {
+	engine := newHybridFake()
+	engine.resp = &vector_pb.QueryTextVectorsResponse{Version: 7, PageLease: "weed-vector-page-1-ab-c", TotalHits: 250}
+	for i := 0; i < queryPageSize; i++ {
+		engine.resp.Vectors = append(engine.resp.Vectors, &vector_pb.TextQueryResult{Key: "k"})
+	}
+	s := hybridServer(t, engine, allowAllAuth{}, "cosine", true)
+	q := textQuery(QueryText{"title", "reset"})
+	q["topK"] = 250
+	w := postJSON(t, s.handleQueryVectors, q)
+	var out QueryVectorsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	sent := engine.seen[0].Query
+	if sent.PageLeaseSeconds == 0 || sent.PageSize != queryPageSize || len(sent.RequestDigest) != 32 || sent.PageLease != "" {
+		t.Fatalf("engine first-page request %v", sent)
+	}
+	page, err := parseQueryPage(out.NextToken)
+	if err != nil || page.Lease != "weed-vector-page-1-ab-c" || page.Version != 7 || page.Offset != queryPageSize {
+		t.Fatalf("token %q: %+v %v", out.NextToken, page, err)
+	}
+
+	engine.resp.PageLease = ""
+	if w := postJSON(t, s.handleQueryVectors, q); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a short answer without a lease: %d %s", w.Code, w.Body.String())
+	}
+}

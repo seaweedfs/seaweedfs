@@ -116,15 +116,16 @@ pub fn language_of(dataset: &Dataset, column: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Segments under `segment_rows` a field may hold before the next pass
-/// builds them again as fewer, larger ones.
+/// Segments under half of `segment_rows` a field may hold before the next
+/// pass builds them again as fewer, larger ones.
 pub const MAX_SMALL_SEGMENTS: usize = 8;
 
 /// Indexes the fragments of `column` no segment covers, once they hold at
 /// least `min_unindexed_rows` (any number on the first build): each run of
 /// up to `segment_rows` rows becomes a new segment, leaving the segments
-/// already built as they are, until [`MAX_SMALL_SEGMENTS`] are under
-/// `segment_rows`; then they are built again with the new fragments.
+/// already built as they are, until [`MAX_SMALL_SEGMENTS`] are under half of
+/// `segment_rows`; then they are built again with the new fragments, when
+/// that at least halves them.
 pub async fn index_fragments(
     dataset: &mut Dataset,
     column: &str,
@@ -132,35 +133,52 @@ pub async fn index_fragments(
     min_unindexed_rows: u64,
 ) -> Result<Folded> {
     let existing = metadata_index::segments(dataset, column).await?;
-    let mut pending = metadata_index::unindexed(dataset, &existing);
+    let pending = metadata_index::unindexed(dataset, &existing);
     let rows: u64 = pending.iter().map(|(_, r)| r).sum();
     if pending.is_empty() || (!existing.is_empty() && rows < min_unindexed_rows) {
         return Ok(Folded::Deferred);
     }
-    let small: Vec<_> = existing.iter().filter(|s| s.rows < segment_rows).collect();
-    let replacing: Vec<uuid::Uuid> = if small.len() >= MAX_SMALL_SEGMENTS {
+    let backlog = metadata_index::chunks(pending, segment_rows);
+    // Rebuilt together, segments under half full come out over half full
+    // but the last, so a row is rebuilt a bounded number of times.
+    let small: Vec<_> = existing
+        .iter()
+        .filter(|s| s.rows * 2 < segment_rows)
+        .collect();
+    let mut rebuilt = Vec::new();
+    let mut replacing: Vec<uuid::Uuid> = Vec::new();
+    if small.len() >= MAX_SMALL_SEGMENTS {
         let live: HashMap<u32, u64> = dataset
             .fragments()
             .iter()
             .map(|f| (f.id as u32, f.num_rows().unwrap_or(0) as u64))
             .collect();
-        for segment in &small {
-            pending.extend(segment.fragments.iter().map(|f| (f, live[&f])));
+        let own: Vec<(u32, u64)> = small
+            .iter()
+            .flat_map(|segment| segment.fragments.iter().map(|f| (f, live[&f])))
+            .collect();
+        // Rebuild the small segments only when that at least halves them.
+        let merged = metadata_index::chunks(own, segment_rows);
+        if merged.len() * 2 <= small.len() {
+            rebuilt = merged;
+            replacing = small.iter().map(|s| s.uuid).collect();
         }
-        small.iter().map(|s| s.uuid).collect()
-    } else {
-        Vec::new()
-    };
+    }
     let params = index_params(&language_of(dataset, column))?;
-    let count = metadata_index::build_segments(
-        dataset,
-        column,
-        IndexType::Inverted,
-        &params,
-        metadata_index::chunks(pending, segment_rows),
-        &replacing,
-    )
-    .await?;
+    let mut count =
+        metadata_index::build_segments(dataset, column, IndexType::Inverted, &params, backlog, &[])
+            .await?;
+    if !replacing.is_empty() {
+        count += metadata_index::build_segments(
+            dataset,
+            column,
+            IndexType::Inverted,
+            &params,
+            rebuilt,
+            &replacing,
+        )
+        .await?;
+    }
     Ok(if existing.is_empty() {
         Folded::Built(count)
     } else if !replacing.is_empty() {
@@ -303,6 +321,18 @@ pub fn check_update(
 /// once. A concurrent schema metadata commit makes it check again on the
 /// latest version.
 pub async fn update(
+    dataset: &mut Dataset,
+    add: &[(String, String)],
+    delete: &[String],
+) -> Result<()> {
+    // Fields a sort's overwrite dropped take their slots back first, so a
+    // change cannot claim them.
+    crate::jobs::sort::recover_text_fields(dataset).await?;
+    apply(dataset, add, delete).await
+}
+
+/// [`update`] without first applying a sort's pending record.
+pub(crate) async fn apply(
     dataset: &mut Dataset,
     add: &[(String, String)],
     delete: &[String],

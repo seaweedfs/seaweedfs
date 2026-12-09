@@ -166,6 +166,9 @@ pub struct TextIndexHandler {
     /// When each table column was first seen with uncovered rows, and its
     /// segment count then.
     waiting: Mutex<HashMap<String, (usize, Instant)>>,
+    /// The table and field a capped detection pass stopped at, where the
+    /// next starts, so work proposed on every pass cannot keep the rest out.
+    resume: Mutex<Option<(String, String)>>,
 }
 
 impl TextIndexHandler {
@@ -174,6 +177,7 @@ impl TextIndexHandler {
             cluster,
             metrics: None,
             waiting: Mutex::default(),
+            resume: Mutex::default(),
         }
     }
 
@@ -198,6 +202,16 @@ impl TextIndexHandler {
             *since = (segments, Instant::now());
         }
         since.1.elapsed()
+    }
+
+    /// Forgets the waits of columns a full pass did not see, keeping those
+    /// of the tables in `unread` (each `table/`), which it could not read.
+    fn forget_unseen(&self, seen: &std::collections::HashSet<String>, unread: &[String]) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.retain(|key, _| {
+                seen.contains(key) || unread.iter().any(|table| key.starts_with(table))
+            });
+        }
     }
 }
 
@@ -333,18 +347,24 @@ impl JobHandler for TextIndexHandler {
         let mut proposals = Vec::new();
         let mut has_more = false;
         let seen = Mutex::new(std::collections::HashSet::new());
-        'tables: for encoded in &client.list_all_tables().await? {
+        let mut unread = Vec::new();
+        let tables = client.list_all_tables().await?;
+        let resume = self.resume.lock().ok().and_then(|r| r.clone());
+        let mut stopped = None;
+        let resume_table = resume.as_ref().map(|(table, _)| table.as_str());
+        'tables: for encoded in scan_order(&tables, resume_table) {
             let id = parse_id(encoded);
             if !is_vector_table(&id) {
                 continue;
             }
-            let table = match dataset::open(&client, &id, &storage).await {
+            let mut table = match dataset::open(&client, &id, &storage).await {
                 Ok(table) => table,
                 Err(err) => {
                     if let Some(counters) = &self.metrics {
                         counters.worker.object_skipped(JOB_TYPE, "open");
                     }
                     warn!("skipping {encoded}: {err:#}");
+                    unread.push(format!("{encoded}/"));
                     continue;
                 }
             };
@@ -357,25 +377,39 @@ impl JobHandler for TextIndexHandler {
                 }
                 self.waited(encoded, column, segments)
             };
+            // A sort that stopped after its overwrite left its text-search
+            // fields to request again.
+            if let Err(err) = super::sort::recover_text_fields(&mut table.dataset).await {
+                warn!("{encoded}: requesting again the fields a sort dropped failed: {err:#}");
+            }
             let work = match pending(&table.dataset, &thresholds, &waited).await {
                 Ok(work) => work,
                 Err(err) => {
                     warn!("skipping {encoded}: reading its text-search fields failed: {err:#}");
+                    unread.push(format!("{encoded}/"));
                     continue;
                 }
             };
-            for (key, action, note) in work {
+            let from = resume
+                .as_ref()
+                .filter(|(table, _)| table == encoded)
+                .map(|(_, key)| key.as_str());
+            for (key, action, note) in resume_work(work, from) {
                 if max_results > 0 && proposals.len() >= max_results {
                     has_more = true;
+                    stopped = Some((encoded.clone(), key));
                     break 'tables;
                 }
                 proposals.push(proposal(&id, encoded, &key, action, &note));
             }
         }
+        if let Ok(mut resume) = self.resume.lock() {
+            *resume = stopped;
+        }
         // A pass that saw every table forgets the columns it did not see:
         // tables and fields removed since.
-        if !has_more && let (Ok(seen), Ok(mut waiting)) = (seen.lock(), self.waiting.lock()) {
-            waiting.retain(|key, _| seen.contains(key));
+        if !has_more && let Ok(seen) = seen.lock() {
+            self.forget_unseen(&seen, &unread);
         }
         let total = proposals.len() as i32;
         sender.send_proposals(DetectionProposals {
@@ -444,6 +478,31 @@ impl JobHandler for TextIndexHandler {
     }
 }
 
+/// A table's `work` from the field `key` names, round to the one before it.
+fn resume_work(
+    mut work: Vec<(String, Action, String)>,
+    key: Option<&str>,
+) -> Vec<(String, Action, String)> {
+    if let Some(start) = key.and_then(|key| work.iter().position(|(k, _, _)| k == key)) {
+        work.rotate_left(start);
+    }
+    work
+}
+
+/// `tables` from `resume`, or from the first table after it, round to the
+/// one before.
+fn scan_order<'a>(tables: &'a [String], resume: Option<&str>) -> Vec<&'a String> {
+    let start = resume
+        .and_then(|r| {
+            tables
+                .iter()
+                .position(|t| t == r)
+                .or_else(|| tables.iter().position(|t| t.as_str() > r))
+        })
+        .unwrap_or(0);
+    tables[start..].iter().chain(&tables[..start]).collect()
+}
+
 fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str) -> JobProposal {
     let mut parameters: HashMap<String, ConfigValue> = HashMap::new();
     parameters.insert("table_id".to_string(), string_list(id));
@@ -467,6 +526,39 @@ fn proposal(id: &[String], encoded: &str, key: &str, action: Action, note: &str)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capped_passes_take_turns_among_a_tables_fields() {
+        let work = || {
+            ["a", "b", "c"]
+                .iter()
+                .map(|k| (k.to_string(), super::Action::Add, String::new()))
+                .collect::<Vec<_>>()
+        };
+        let mut from: Option<String> = None;
+        let mut proposed = Vec::new();
+        for _ in 0..4 {
+            let mut order = super::resume_work(work(), from.as_deref()).into_iter();
+            proposed.push(order.next().unwrap().0);
+            from = order.next().map(|(key, _, _)| key);
+        }
+        assert_eq!(proposed, ["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_capped_pass_resumes_at_the_table_it_stopped_at() {
+        let tables: Vec<String> = ["a", "b", "c", "d"].iter().map(|t| t.to_string()).collect();
+        let order = |resume| {
+            super::scan_order(&tables, resume)
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(None), ["a", "b", "c", "d"]);
+        assert_eq!(order(Some("c")), ["c", "d", "a", "b"]);
+        assert_eq!(order(Some("bb")), ["c", "d", "a", "b"]);
+        assert_eq!(order(Some("z")), ["a", "b", "c", "d"]);
+    }
+
     use super::*;
     use crate::metadata_index::tests::lifecycle::{table, upsert};
     use crate::text_index;
@@ -693,6 +785,142 @@ mod tests {
         assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
     }
 
+    #[tokio::test]
+    async fn a_build_stopped_partway_keeps_the_segments_it_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        dataset = upsert(dataset, 1000..1010).await;
+        dataset = upsert(dataset, 1010..1020).await;
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        let pending: Vec<u32> = metadata_index::unindexed(&dataset, &segments)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(pending.len(), 2);
+        let params = text_index::index_params("").unwrap();
+        let stopped = metadata_index::build_segments(
+            &mut dataset,
+            &column,
+            lance_index::IndexType::Inverted,
+            &params,
+            vec![vec![pending[0]], vec![u32::MAX]],
+            &[],
+        )
+        .await;
+        assert!(stopped.is_err());
+        dataset.checkout_latest().await.unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        let left: Vec<u32> = metadata_index::unindexed(&dataset, &segments)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(left, [pending[1]]);
+        run(
+            &mut dataset,
+            "author",
+            Action::Maintain,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        assert!(metadata_index::unindexed(&dataset, &segments).is_empty());
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1020));
+    }
+
+    #[tokio::test]
+    async fn small_segments_that_cannot_be_combined_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let mut end = 1000;
+        let mut built = Vec::new();
+        for _ in 0..text_index::MAX_SMALL_SEGMENTS + 2 {
+            dataset = upsert(dataset, end..end + 10).await;
+            end += 10;
+            run(&mut dataset, "author", Action::Maintain, 15, Duration::ZERO)
+                .await
+                .unwrap();
+            let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+            let uuids: Vec<_> = segments.iter().map(|s| s.uuid).collect();
+            assert_eq!(uuids[..built.len()], built[..]);
+            built = uuids;
+        }
+        assert_eq!(built.len(), text_index::MAX_SMALL_SEGMENTS + 3);
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
+    }
+
+    #[tokio::test]
+    async fn segments_over_half_full_are_never_built_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        let mut end = 1000;
+        // Rows `i % 10 == 2` lack the field: skip them.
+        let mut pass = |dataset: Dataset, rows: usize| {
+            if rows == 1 && end % 10 == 2 {
+                end += 1;
+            }
+            let range = end..end + rows;
+            end += rows;
+            async move {
+                let mut dataset = upsert(dataset, range).await;
+                run(&mut dataset, "author", Action::Maintain, 15, Duration::ZERO)
+                    .await
+                    .unwrap();
+                dataset
+            }
+        };
+        for _ in 0..text_index::MAX_SMALL_SEGMENTS {
+            dataset = pass(dataset, 10).await;
+        }
+        let kept: Vec<_> = metadata_index::segments(&dataset, &column)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.uuid)
+            .collect();
+        for _ in 0..3 * text_index::MAX_SMALL_SEGMENTS {
+            dataset = pass(dataset, 1).await;
+            let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+            assert_eq!(
+                segments[..kept.len()]
+                    .iter()
+                    .map(|s| s.uuid)
+                    .collect::<Vec<_>>(),
+                kept
+            );
+            assert!(segments.len() <= kept.len() + 2 * text_index::MAX_SMALL_SEGMENTS);
+        }
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..end));
+    }
+
+    #[tokio::test]
+    async fn rows_without_the_field_are_covered_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let column = add_author(&mut dataset, "").await;
+        dataset = upsert(dataset, 1002..1003).await;
+        run(
+            &mut dataset,
+            "author",
+            Action::Maintain,
+            1_000_000,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let segments = metadata_index::segments(&dataset, &column).await.unwrap();
+        assert!(metadata_index::unindexed(&dataset, &segments).is_empty());
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1000));
+        compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(search(&dataset, &column, "rare").await, rare(0..1000));
+    }
+
     /// The files of index segment `uuid`, with their sizes.
     fn index_files(dir: &tempfile::TempDir, uuid: uuid::Uuid) -> Vec<(String, u64)> {
         let mut files: Vec<(String, u64)> =
@@ -726,6 +954,23 @@ mod tests {
         assert!(handler.waited("t", "c", Some(2)) < Duration::from_secs(700));
         assert_eq!(handler.waited("t", "c", None), Duration::ZERO);
         assert!(handler.waiting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_table_keeps_its_waits() {
+        let handler = TextIndexHandler::new(Arc::new(AdminCluster::default()));
+        for key in ["t/a#1", "t/b#2", "u/c#3", "v/d#4"] {
+            handler
+                .waiting
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), (1, Instant::now()));
+        }
+        let seen = ["t/a#1".to_string()].into_iter().collect();
+        handler.forget_unseen(&seen, &["u/".to_string()]);
+        let mut kept: Vec<String> = handler.waiting.lock().unwrap().keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["t/a#1", "u/c#3"]);
     }
 
     #[tokio::test]

@@ -57,6 +57,12 @@ const DEFAULT_CHUNK_SIZE: usize = 4 << 20;
 
 /// Chunks a copy reads and writes at a time.
 const COPY_PART_CHUNKS: usize = 4;
+
+/// The bytes a copy reads at once: a few chunks, within what one read may
+/// span.
+fn copy_part(chunk_size: usize) -> u64 {
+    ((chunk_size.max(1) * COPY_PART_CHUNKS) as u64).min(sw_client::MAX_READ_BYTES)
+}
 /// The S3 Tables record of a table bucket, on the bucket's entry.
 const TABLE_BUCKET_METADATA: &str = "s3tables.metadata";
 
@@ -1258,7 +1264,7 @@ impl ObjectStore for DirectStore {
             attributes.insert(Attribute::ContentType, mime.into());
         }
         let upload = Upload::start(self.clone(), to.clone(), &attributes)?;
-        let part = (self.reads.chunk_size.max(1) * COPY_PART_CHUNKS) as u64;
+        let part = copy_part(self.reads.chunk_size);
         let mut offset = 0;
         while offset < object.size {
             let end = object.size.min(offset + part);
@@ -1720,6 +1726,13 @@ impl VolumeTransport for JwtTransport {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
+    #[test]
+    fn a_copy_part_stays_within_one_read() {
+        assert_eq!(super::copy_part(16 << 20), 64 << 20);
+        assert_eq!(super::copy_part(512 << 20), sw_client::MAX_READ_BYTES);
+        assert_eq!(super::copy_part(0), COPY_PART_CHUNKS as u64);
+    }
+
     use super::*;
     use futures::TryStreamExt;
     use md5::{Digest, Md5};

@@ -96,3 +96,25 @@ func TestByteParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBytesExactInteger(t *testing.T) {
+	tests := []struct {
+		input string
+		want  uint64
+	}{
+		{"9007199254740993 B", 9007199254740993},
+		{"18446744073709551615", ^uint64(0)},
+		{"1.25 KiB", 1280},
+		{"2.01 GB", 2010000000},
+		{"0.5 B", 0},
+	}
+	for _, tt := range tests {
+		got, err := ParseBytes(tt.input)
+		if err != nil || got != tt.want {
+			t.Errorf("ParseBytes(%q) = %d, %v; want %d", tt.input, got, err, tt.want)
+		}
+	}
+	if _, err := ParseBytes("18446744073709551616"); err == nil {
+		t.Error("expected overflow error")
+	}
+}

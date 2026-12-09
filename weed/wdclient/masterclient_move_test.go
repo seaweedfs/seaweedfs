@@ -178,3 +178,35 @@ func TestResetVidMapNotifiesListener(t *testing.T) {
 		t.Errorf("reset listener heard %d resets, want 1", resets)
 	}
 }
+
+// A push that only says which volumes the master stopped or resumed writing
+// to reaches the writable listener and leaves the vid map alone.
+func TestWritableChangeListenerHearsWritableChanges(t *testing.T) {
+	mc := moveClient()
+	pushVolumeLocation(mc, "server:8080", []uint32{1, 2}, nil, nil, nil)
+	adds, dels := listenForChanges(mc)
+	var unwritable, writable []uint32
+	mc.SetOnVolumeWritableChangeFn(func(loc Location, unwritableVids, writableVids []uint32) {
+		if loc.Url != "server:8080" {
+			t.Errorf("listener heard server %q, want server:8080", loc.Url)
+		}
+		unwritable = append(unwritable, unwritableVids...)
+		writable = append(writable, writableVids...)
+	})
+
+	mc.updateVidMap(&master_pb.KeepConnectedResponse{VolumeLocation: &master_pb.VolumeLocation{
+		Url: "server:8080", PublicUrl: "server:8080", UnwritableVids: []uint32{1}, WritableVids: []uint32{2},
+	}})
+
+	if len(unwritable) != 1 || unwritable[0] != 1 || len(writable) != 1 || writable[0] != 2 {
+		t.Errorf("listener heard unwritable %v writable %v, want [1] and [2]", unwritable, writable)
+	}
+	if len(*adds) != 0 || len(*dels) != 0 {
+		t.Errorf("a writable change was heard as a location change: adds %v removals %v", *adds, *dels)
+	}
+	for _, vid := range []uint32{1, 2} {
+		if locations, found := mc.GetLocations(vid); !found || len(locations) != 1 || locations[0].ReadOnly {
+			t.Errorf("volume %d locations changed to %v", vid, locations)
+		}
+	}
+}

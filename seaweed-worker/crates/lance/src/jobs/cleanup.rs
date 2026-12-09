@@ -68,7 +68,11 @@ async fn version_floor(dataset: &Dataset, min_versions: usize) -> Result<Option<
         return Ok(None);
     }
     versions.sort_unstable();
-    Ok(Some(versions[versions.len() - min_versions]))
+    let floor = versions[versions.len() - min_versions];
+    // A column add not yet reconciled needs the version it read and its own.
+    Ok(Some(
+        crate::metadata_index::recovery_floor(dataset).map_or(floor, |needed| floor.min(needed)),
+    ))
 }
 
 /// The cleanup that keeps `min_versions` and every version younger than
@@ -306,6 +310,9 @@ impl JobHandler for CleanupVersionsHandler {
         let client = self.cluster.client()?;
         let storage = self.cluster.storage()?;
         let mut table = dataset::open(&client, &id, &storage).await?;
+        // A sort that stopped after its overwrite holds versions back until
+        // its text-search fields are requested again.
+        crate::jobs::sort::recover_text_fields(&mut table.dataset).await?;
         let before = table.stats().await?;
 
         if let Some(token) = purge::pending(table.dataset.config()) {
@@ -459,6 +466,26 @@ impl CleanupVersionsHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cleanup_keeps_what_an_unreconciled_add_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = crate::metadata_index::tests::lifecycle::table(&dir, 1).await;
+        let read = dataset.version().version;
+        crate::metadata_index::commit_column(&mut dataset, "author")
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            dataset
+                .update_config([(
+                    "weed:test",
+                    Some(dataset.version().version.to_string().as_str()),
+                )])
+                .await
+                .unwrap();
+        }
+        assert_eq!(version_floor(&dataset, 1).await.unwrap(), Some(read));
+    }
 
     #[test]
     fn a_purge_gets_a_builds_execution_timeout() {

@@ -1311,6 +1311,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
+	if len(textFields) == 0 {
+		s.markRacedTextSearch(r.Context(), arns)
+	}
 	writeJSON(w, http.StatusOK, &CreateIndexResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
 
@@ -2229,13 +2232,15 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if err := checkQueryMode(req.QueryMode); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
 	}
-	// A later page is checked the way a phase 3 gateway checks every page,
-	// so a permission revoked between pages holds on gateways of both.
-	if len(req.QueryTexts) > 0 || (page != nil && (len(req.Filter) > 0 || req.ReturnMetadata)) {
+	if len(req.QueryTexts) > 0 || len(req.Filter) > 0 || req.ReturnMetadata {
 		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
 			catalogErr(w, err)
 			return
@@ -2271,11 +2276,16 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		ReturnMetadata: req.ReturnMetadata,
 		ReturnDistance: req.ReturnDistance,
 	}
+	digest := queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
 	if page != nil {
 		query.Table.Version = page.Version
 		query.PageLease = page.Lease
-		query.RequestDigest = queryDigest(identityOf(r), arns.bucket+"/"+arns.index, idx.CreationTime, &req, indexedOnly)
+		query.RequestDigest = digest
 		query.PageOffset = uint32(page.Offset)
+		query.PageSize = queryPageSize
+	} else if req.TopK > queryPageSize {
+		query.PageLeaseSeconds = uint32(queryPageLease / time.Second)
+		query.RequestDigest = digest
 		query.PageSize = queryPageSize
 	}
 	if len(req.QueryTexts) > 0 {
@@ -2293,6 +2303,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}
 		}
+	} else if err == nil && query.PageLeaseSeconds > 0 {
+		page, err = firstPage(resp.Version, resp.PageLease, len(resp.Vectors), resp.TotalHits)
 	}
 	if err != nil {
 		vectorErr(w, r, arns, err)
