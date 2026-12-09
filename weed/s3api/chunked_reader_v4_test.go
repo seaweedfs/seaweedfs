@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -367,25 +368,60 @@ func TestSignedStreamingUploadWithTrailer(t *testing.T) {
 // signature doesn't break content reading, and is prepared for when validation is implemented.
 func TestSignedStreamingUploadWithTrailerInvalidSignature(t *testing.T) {
 	iam := setupIam()
-	req, expectedData := createTrailerStreamingRequest(t, false)
+	req, _ := createTrailerStreamingRequest(t, false)
 
 	// Test the chunked reader - it should be created successfully
 	reader, errCode := iam.newChunkedReader(req)
 	assert.Equal(t, s3err.ErrNone, errCode)
 	assert.NotNil(t, reader)
 
-	// Read the payload - currently trailer signature validation may not be implemented,
-	// but this test documents the expected behavior and will catch regressions
-	// if trailer signature validation is added in the future
-	data, err := io.ReadAll(reader)
-	// Note: If trailer signature validation is implemented, this should fail with an error
-	// For now, we just verify the content is correctly extracted
-	if err != nil {
-		assert.Contains(t, err.Error(), "signature", "Error should indicate signature mismatch")
-	} else {
-		// If no error, content should still be correct (trailer sig validation not yet implemented)
-		assert.Equal(t, expectedData, string(data))
+	_, err := io.ReadAll(reader)
+	assert.EqualError(t, err, s3err.ErrMsgChunkSignatureMismatch)
+}
+
+// A signed stream read for a PutObject must carry every signature it signs:
+// without them the body, or the trailer checksum, is not authenticated.
+func TestSignedStreamingUploadRequiresSignatures(t *testing.T) {
+	s3a := &S3ApiServer{iam: setupIam()}
+	chunkSignature := regexp.MustCompile(`;chunk-signature=[0-9a-f]+`)
+	trailerSignature := regexp.MustCompile(`x-amz-trailer-signature:[0-9a-f]+\r\n`)
+	read := func(rewrite func(string) string) error {
+		req, _ := createTrailerStreamingRequest(t, true)
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(t, err)
+		rewritten := rewrite(string(body))
+		req.Body = io.NopCloser(strings.NewReader(rewritten))
+		req.ContentLength = int64(len(rewritten))
+		reader, errCode := getRequestDataReader(s3a, req)
+		assert.Equal(t, s3err.ErrNone, errCode)
+		_, err = io.ReadAll(reader)
+		return err
 	}
+
+	assert.NoError(t, read(func(body string) string { return body }))
+	assert.NoError(t, read(func(body string) string {
+		return strings.Replace(body, "\r\nx-amz-trailer-signature:", "\n\r\nx-amz-trailer-signature:", 1)
+	}), "minio-go ends the checksum line with \\n\\r\\n")
+	assert.EqualError(t, read(func(body string) string {
+		return chunkSignature.ReplaceAllString(body, "")
+	}), s3err.ErrMsgChunkSignatureMismatch, "chunk signatures stripped")
+	assert.EqualError(t, read(func(body string) string {
+		return trailerSignature.ReplaceAllString(body, "")
+	}), s3err.ErrMsgChunkSignatureMismatch, "trailer signature stripped")
+	assert.EqualError(t, read(func(body string) string {
+		final := chunkSignature.FindAllString(body, -1)[1]
+		return strings.Replace(body, final, ";chunk-signature="+strings.Repeat("0", 64), 1)
+	}), s3err.ErrMsgChunkSignatureMismatch, "final chunk signature wrong")
+
+	// Substituted bytes with a recomputed checksum trailer and no signatures.
+	forged := "HELLO WORLD\n"
+	sum := crc32.ChecksumIEEE([]byte(forged))
+	forgedChecksum := base64.StdEncoding.EncodeToString([]byte{byte(sum >> 24), byte(sum >> 16), byte(sum >> 8), byte(sum)})
+	assert.EqualError(t, read(func(body string) string {
+		body = trailerSignature.ReplaceAllString(chunkSignature.ReplaceAllString(body, ""), "")
+		body = strings.Replace(body, "hello world\n", forged, 1)
+		return regexp.MustCompile(`x-amz-checksum-crc32:[^\r]+`).ReplaceAllString(body, "x-amz-checksum-crc32:"+forgedChecksum)
+	}), s3err.ErrMsgChunkSignatureMismatch, "forged body")
 }
 
 // TestSignedStreamingUploadInvalidSignature tests that invalid chunk signatures are rejected

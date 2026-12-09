@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -539,19 +540,28 @@ func TestRowsPutValidatesBeforeNotEnabled(t *testing.T) {
 
 // newSignedChunkedPutRows signs a put whose body is aws-chunked with signed
 // chunks, chaining each chunk signature from the request signature.
-func newSignedChunkedPutRows(t *testing.T, identity, query string, chunks [][]byte, tamper bool) *http.Request {
+// newSignedChunkedPutRows signs chunks as a STREAMING-AWS4-HMAC-SHA256-PAYLOAD
+// body, or with trailer as the -TRAILER form carrying a signed CRC64NVME
+// trailer. rewrite, if given, alters the wire body after signing.
+func newSignedChunkedPutRows(t *testing.T, identity, query string, chunks [][]byte, trailer bool, rewrite func(string) string) *http.Request {
 	t.Helper()
 	var decoded int
 	for _, c := range chunks {
 		decoded += len(c)
 	}
 	payload := bytes.Join(chunks, nil)
+	checksum := rowsChecksum(ChecksumAlgorithmCRC64NVMe, payload)
 	r := httptest.NewRequest(http.MethodPost, "http://localhost:8333/tables/rows?"+query, nil)
 	r.Header.Set(rowsPayloadFormatHeader, rowsPayloadFormatJSON)
 	r.Header.Set("Content-Encoding", "aws-chunked")
-	r.Header.Set("X-Amz-Content-Sha256", streamingContentSHA256)
 	r.Header.Set("X-Amz-Decoded-Content-Length", strconv.Itoa(decoded))
-	r.Header.Set(s3_constants.AmzChecksumCRC64NVME, rowsChecksum(ChecksumAlgorithmCRC64NVMe, payload))
+	if trailer {
+		r.Header.Set("X-Amz-Content-Sha256", streamingContentSHA256Trailer)
+		r.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc64nvme")
+	} else {
+		r.Header.Set("X-Amz-Content-Sha256", streamingContentSHA256)
+		r.Header.Set(s3_constants.AmzChecksumCRC64NVME, checksum)
+	}
 	now := time.Now().UTC()
 	signer := v4.NewSigner(credentials.NewStaticCredentials(identity, identity+"-secret", ""))
 	if _, err := signer.Sign(r, nil, "s3tables", rowsTestRegion, now); err != nil {
@@ -562,32 +572,52 @@ func newSignedChunkedPutRows(t *testing.T, identity, query string, chunks [][]by
 	amzDate := now.Format(iso8601Format)
 	scope := getScope(now, rowsTestRegion, "s3tables")
 	key := getSigningKey(identity+"-secret", now.Format(yyyymmdd), rowsTestRegion, "s3tables")
-	var wire bytes.Buffer
+	var wire strings.Builder
 	previous := seed
 	for _, chunk := range append(chunks, nil) {
 		sig := getSignature(key, "AWS4-HMAC-SHA256-PAYLOAD\n"+amzDate+"\n"+scope+"\n"+previous+"\n"+emptySHA256+"\n"+getSHA256Hash(chunk))
 		previous = sig
-		sent := chunk
-		if tamper && len(chunk) > 0 {
-			sent = append([]byte{'X'}, chunk[1:]...)
+		fmt.Fprintf(&wire, "%x;chunk-signature=%s\r\n", len(chunk), sig)
+		if len(chunk) > 0 {
+			fmt.Fprintf(&wire, "%s\r\n", chunk)
 		}
-		fmt.Fprintf(&wire, "%x;chunk-signature=%s\r\n%s\r\n", len(chunk), sig, sent)
 	}
-	r.Body = io.NopCloser(&wire)
-	r.ContentLength = int64(wire.Len())
+	if trailer {
+		line := "x-amz-checksum-crc64nvme:" + checksum
+		sig := getSignature(key, "AWS4-HMAC-SHA256-TRAILER\n"+amzDate+"\n"+scope+"\n"+previous+"\n"+getSHA256Hash([]byte(line+"\n")))
+		fmt.Fprintf(&wire, "%s\r\nx-amz-trailer-signature:%s\r\n", line, sig)
+	}
+	wire.WriteString("\r\n")
+	body := wire.String()
+	if rewrite != nil {
+		body = rewrite(body)
+	}
+	r.Body = io.NopCloser(strings.NewReader(body))
+	r.ContentLength = int64(len(body))
 	return r
 }
+
+var rowsChunkSignature = regexp.MustCompile(`;chunk-signature=[0-9a-f]+`)
 
 func TestRowsSignedAwsChunked(t *testing.T) {
 	s3a, router := newRowsTestServer(t)
 	addRowsIdentity(s3a, "full", rowsTestPutActions...)
 	query := rowsQuery(rowsTestTableARN)
 	chunks := [][]byte{[]byte("{\"id\":1}\n"), []byte("{\"id\":2}\n")}
+	stripSignatures := func(body string) string { return rowsChunkSignature.ReplaceAllString(body, "") }
 
-	requireRowsResponse(t, serveRows(router, newSignedChunkedPutRows(t, "full", query, chunks, false)),
-		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
-	requireRowsResponse(t, serveRows(router, newSignedChunkedPutRows(t, "full", query, chunks, true)),
-		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "chunk signature does not match")
+	for _, trailer := range []bool{false, true} {
+		requireRowsResponse(t, serveRows(router, newSignedChunkedPutRows(t, "full", query, chunks, trailer, nil)),
+			http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+		requireRowsResponse(t, serveRows(router, newSignedChunkedPutRows(t, "full", query, chunks, trailer, func(body string) string {
+			return strings.Replace(body, `{"id":1}`, `{"id":9}`, 1)
+		})), http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "chunk signature does not match")
+		requireRowsResponse(t, serveRows(router, newSignedChunkedPutRows(t, "full", query, chunks, trailer, stripSignatures)),
+			http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "chunk signature does not match")
+	}
+	requireRowsResponse(t, serveRows(router, newSignedChunkedPutRows(t, "full", query, chunks, true, func(body string) string {
+		return regexp.MustCompile(`x-amz-trailer-signature:[0-9a-f]+`).ReplaceAllString(body, "x-amz-trailer-signature:"+strings.Repeat("0", 64))
+	})), http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "chunk signature does not match")
 }
 
 // The request botocore 1.44.21 sends for put_rows against an endpoint
