@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -95,12 +96,16 @@ type unionBuilder struct {
 	writer         io.Writer
 	vid            needle.VolumeId
 	collection     string
+	apply          bool // false: compare and report only, copy nothing
 }
 
 // buildUnionReplica finds the largest replica and copies missing entries from other
 // replicas into it. If excludeFromSelection is non-empty, that server won't be
 // selected as the target but will still be used as a source for missing entries.
 // Returns the location of the union replica (the one that now has all entries).
+// The caller may delete the other replicas once it has used the union replica, so
+// a replica that cannot be compared, or a needle that cannot be copied, fails the
+// build instead of being skipped.
 func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, statuses []ReplicaStatus, excludeFromSelection string) (wdclient.Location, int, error) {
 	if len(locations) == 0 {
 		return wdclient.Location{}, 0, fmt.Errorf("no replicas available")
@@ -140,51 +145,75 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 	}
 	defer bestDB.Close()
 
-	if err := rub.readIndexDatabase(bestDB, bestLocation.ServerAddress()); err != nil {
+	// Taken before the best replica's index, so a needle another replica took
+	// while that index was read counts as written during the sync.
+	cutoffFromAtNs := uint64(time.Now().UnixNano())
+
+	// Every row counts as the best replica having the needle, a zero-offset
+	// tombstone (an EC decode writes those) included.
+	bestIndex, err := copyReplicaIndex(rub.grpcDialOption, rub.vid, rub.collection, bestLocation.ServerAddress())
+	if err == nil {
+		err = bestDB.LoadFilterFromReaderAt(bytes.NewReader(bestIndex), false, false)
+	}
+	if err != nil {
 		return wdclient.Location{}, 0, fmt.Errorf("read index from best replica %s: %w", bestLocation.Url, err)
+	}
+
+	// Read after the index, so a vacuum that ran since then shows. A needle the
+	// best replica has no row for is provably a write it missed only where no
+	// vacuum could have erased the row of its delete: the best replica was never
+	// vacuumed, or the needle is newer than the largest id its vacuums recorded.
+	// volume.check.disk -resurrectMissingNeedles follows the same rule.
+	bestRevision, bestVacuumedMaxKey, err := VacuumRecord(rub.grpcDialOption, rub.vid, bestLocation.ServerAddress())
+	if err != nil {
+		return wdclient.Location{}, 0, fmt.Errorf("read vacuum record of best replica %s: %w", bestLocation.Url, err)
+	}
+	missedWrite := func(key types.NeedleId) bool {
+		return bestRevision == 0 || (bestVacuumedMaxKey > 0 && uint64(key) > bestVacuumedMaxKey)
 	}
 
 	// Step 3: For each other replica (including excluded), find entries missing from best and copy them
 	totalSynced := 0
-	cutoffFromAtNs := uint64(time.Now().UnixNano())
 
 	for i, loc := range locations {
 		if i == bestIdx {
 			continue
 		}
 		if statuses[i].Error != nil {
-			fmt.Fprintf(rub.writer, "  skipping %s: %v\n", loc.Url, statuses[i].Error)
-			continue
+			return wdclient.Location{}, totalSynced, fmt.Errorf("status of replica %s: %w", loc.Url, statuses[i].Error)
 		}
 
 		otherDB := needle_map.NewMemDb()
 		if otherDB == nil {
-			fmt.Fprintf(rub.writer, "  skipping %s: failed to allocate DB\n", loc.Url)
-			continue
+			return wdclient.Location{}, totalSynced, fmt.Errorf("failed to allocate in-memory needle DB for replica %s", loc.Url)
 		}
 
 		if err := rub.readIndexDatabase(otherDB, loc.ServerAddress()); err != nil {
 			otherDB.Close()
-			fmt.Fprintf(rub.writer, "  skipping %s: %v\n", loc.Url, err)
-			continue
+			return wdclient.Location{}, totalSynced, fmt.Errorf("read index from replica %s: %w", loc.Url, err)
 		}
 
 		var missingNeedles []needle_map.NeedleValue
+		writtenDuringSync, maybeVacuumedDeletes := 0, 0
 		otherDB.AscendingVisit(func(nv needle_map.NeedleValue) error {
 			if nv.Size.IsDeleted() {
 				return nil
 			}
 			if _, found := bestDB.Get(nv.Key); !found {
-				// Skip entries written after sync started to avoid copying in-flight
-				// writes. A read-only replica accepts no new writes, so the per-needle
-				// metadata RPC is unnecessary then (ec.encode/tier.move mark readonly
-				// before syncing).
+				// An entry written after the sync started may be a write still in
+				// flight. A read-only replica accepts no new writes, so the per-needle
+				// metadata RPC is unnecessary then.
 				if !statuses[i].IsReadOnly {
 					if needleMeta, err := ReadNeedleMeta(rub.grpcDialOption, loc.ServerAddress(), uint32(rub.vid), nv); err == nil {
 						if needleMeta.AppendAtNs > cutoffFromAtNs {
+							writtenDuringSync++
 							return nil
 						}
 					}
+				}
+				if !missedWrite(nv.Key) {
+					maybeVacuumedDeletes++
+					return nil
 				}
 				missingNeedles = append(missingNeedles, nv)
 			}
@@ -192,7 +221,32 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 		})
 		otherDB.Close()
 
+		// Leaving either kind out would drop it with the replica. The stamps come
+		// from the volume server's clock, not ours, and copying a needle the best
+		// replica deleted before a vacuum would bring the deleted data back.
+		if writtenDuringSync > 0 {
+			return wdclient.Location{}, totalSynced, fmt.Errorf("replica %s holds %d needles missing from %s that were written after the sync started; retry once the volume is quiet",
+				loc.Url, writtenDuringSync, bestLocation.Url)
+		}
+		if maybeVacuumedDeletes > 0 {
+			return wdclient.Location{}, totalSynced, fmt.Errorf("replica %s holds %d needles missing from %s that %s may have deleted before a vacuum, so they are neither copied nor dropped",
+				loc.Url, maybeVacuumedDeletes, bestLocation.Url, bestLocation.Url)
+		}
+
 		if len(missingNeedles) == 0 {
+			continue
+		}
+
+		if !rub.apply {
+			if statuses[bestIdx].IsReadOnly {
+				return wdclient.Location{}, totalSynced, fmt.Errorf("replica %s holds %d needles missing from %s, which is read-only and would refuse them",
+					loc.Url, len(missingNeedles), bestLocation.Url)
+			}
+			fmt.Fprintf(rub.writer, "  would copy %d entries from %s to %s\n", len(missingNeedles), loc.Url, bestLocation.Url)
+			for _, nv := range missingNeedles {
+				bestDB.Set(nv.Key, nv.Offset, nv.Size)
+			}
+			totalSynced += len(missingNeedles)
 			continue
 		}
 
@@ -200,13 +254,13 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 		for _, nv := range missingNeedles {
 			needleBlob, err := rub.readNeedleBlob(loc.ServerAddress(), nv)
 			if err != nil {
-				fmt.Fprintf(rub.writer, "  warning: read needle %d from %s: %v\n", nv.Key, loc.Url, err)
-				continue
+				return wdclient.Location{}, totalSynced + syncedFromThis, fmt.Errorf("read needle %d from %s (%d of %d missing needles copied): %w",
+					nv.Key, loc.Url, syncedFromThis, len(missingNeedles), err)
 			}
 
 			if err := rub.writeNeedleBlob(bestLocation.ServerAddress(), nv, needleBlob); err != nil {
-				fmt.Fprintf(rub.writer, "  warning: write needle %d to %s: %v\n", nv.Key, bestLocation.Url, err)
-				continue
+				return wdclient.Location{}, totalSynced + syncedFromThis, fmt.Errorf("copy needle %d from %s to %s (%d of %d missing needles copied): %w",
+					nv.Key, loc.Url, bestLocation.Url, syncedFromThis, len(missingNeedles), err)
 			}
 
 			bestDB.Set(nv.Key, nv.Offset, nv.Size)
@@ -225,6 +279,26 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 
 func (rub *unionBuilder) readIndexDatabase(db *needle_map.MemDb, server pb.ServerAddress) error {
 	return loadReplicaIndex(db, rub.grpcDialOption, rub.vid, rub.collection, server)
+}
+
+// VacuumRecord reads what a volume replica's vacuums could have erased: its
+// compaction revision, zero when it was never vacuumed, and the largest needle
+// id it held at its last vacuum, zero unless that was recorded through every
+// vacuum up to the live revision.
+func VacuumRecord(grpcDialOption grpc.DialOption, vid needle.VolumeId, server pb.ServerAddress) (revision uint32, vacuumedMaxKey uint64, err error) {
+	err = operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		resp, reqErr := client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{
+			VolumeId: uint32(vid),
+		})
+		if resp != nil {
+			revision = resp.CompactionRevision
+			if vi := resp.GetVolumeInfo(); revision > 0 && vi.GetVacuumedCompactionRevision() == revision {
+				vacuumedMaxKey = vi.GetVacuumedMaxFileKey()
+			}
+		}
+		return reqErr
+	})
+	return
 }
 
 func loadReplicaIndex(db *needle_map.MemDb, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) error {
@@ -302,8 +376,15 @@ func (rub *unionBuilder) writeNeedleBlob(server pb.ServerAddress, nv needle_map.
 // SyncAndSelectBestReplica finds the largest replica, copies missing entries from
 // other replicas into it to create a union, then returns this union replica for the
 // operation. If excludeFromSelection is non-empty, that server won't be selected
-// but will still contribute entries. Already-consistent replica sets skip the sync.
-func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, excludeFromSelection string, writer io.Writer) (wdclient.Location, error) {
+// but will still contribute entries. The caller may delete the other replicas
+// afterwards, so it fails when a replica cannot be compared or a needle cannot be
+// copied, and it compares the indexes even when the file counts match: two
+// replicas can each lack a needle the other holds. With apply false it copies
+// nothing: it reports what it would copy, and fails where the indexes and
+// statuses already show that copying would; it reads no needle data. Like
+// volume.check.disk, it does not freeze the replicas, so a needle the chosen
+// replica writes, deletes and vacuums away while the sync runs can come back.
+func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, excludeFromSelection string, apply bool, writer io.Writer) (wdclient.Location, error) {
 	if len(locations) == 0 {
 		return wdclient.Location{}, fmt.Errorf("no replicas available for volume %d", vid)
 	}
@@ -323,41 +404,14 @@ func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeI
 		return checkLocations[0], nil
 	}
 
-	// Check if replicas are already consistent (skip sync if so).
 	statuses := GetReplicaStatuses(grpcDialOption, vid, locations)
-	var validStatuses []ReplicaStatus
-	for _, s := range statuses {
-		if s.Error == nil {
-			validStatuses = append(validStatuses, s)
-		}
-	}
-
-	if len(validStatuses) > 1 {
-		allSame := true
-		for _, s := range validStatuses[1:] {
-			if s.FileCount != validStatuses[0].FileCount {
-				allSame = false
-				break
-			}
-		}
-		if allSame {
-			for _, s := range validStatuses {
-				if s.Location.Url != excludeFromSelection {
-					fmt.Fprintf(writer, "volume %d: all %d replicas are consistent (file count: %d)\n",
-						vid, len(validStatuses), s.FileCount)
-					return s.Location, nil
-				}
-			}
-		}
-	}
-
-	fmt.Fprintf(writer, "volume %d: replicas are inconsistent, building union...\n", vid)
 
 	builder := &unionBuilder{
 		grpcDialOption: grpcDialOption,
 		writer:         writer,
 		vid:            vid,
 		collection:     collection,
+		apply:          apply,
 	}
 
 	unionLocation, totalSynced, err := builder.buildUnionReplica(locations, statuses, excludeFromSelection)
@@ -365,8 +419,12 @@ func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeI
 		return wdclient.Location{}, fmt.Errorf("failed to build union replica: %w", err)
 	}
 
-	if totalSynced > 0 {
+	if totalSynced > 0 && !apply {
+		fmt.Fprintf(writer, "volume %d: would add %d entries to union replica %s\n", vid, totalSynced, unionLocation.Url)
+	} else if totalSynced > 0 {
 		fmt.Fprintf(writer, "volume %d: added %d entries to union replica %s\n", vid, totalSynced, unionLocation.Url)
+	} else {
+		fmt.Fprintf(writer, "volume %d: %s already holds every needle of the other replicas\n", vid, unionLocation.Url)
 	}
 
 	return unionLocation, nil
