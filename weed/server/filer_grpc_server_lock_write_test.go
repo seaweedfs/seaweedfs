@@ -12,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func lockNameServedBy(t *testing.T, ring *lock_manager.LockRing, primary pb.ServerAddress) string {
@@ -435,5 +437,34 @@ func TestCreateEntryUnderLockDuringRingUpdates(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("lock-named writes stopped while the ring was updated")
+	}
+}
+
+// A lease whose move to the new primary has not completed is not a refusal
+// of the token: the write fails with a retryable status.
+func TestCreateEntryUnderLockDuringHandoff(t *testing.T) {
+	fs, store := createRouteServer(t)
+	members := fs.filer.Dlm.LockRing.GetSnapshot()
+	var peer pb.ServerAddress
+	for _, member := range members {
+		if member != fs.option.Host {
+			peer = member
+		}
+	}
+	name := lockNameServedBy(t, fs.filer.Dlm.LockRing, fs.option.Host)
+	locked, err := fs.DistributedLock(context.Background(), &filer_pb.LockRequest{Name: name, SecondsToLock: 60, Owner: "writer"})
+	if err != nil || locked.Error != "" {
+		t.Fatalf("lock: %v %v", locked, err)
+	}
+	fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{peer}, 2)
+	aloneAggregator(t, fs).NotePeerStoreForTesting(peer, true)
+
+	p := util.FullPath("/test/handoff")
+	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, locked.RenewToken))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("create during a handoff: resp=%v err=%v, want Unavailable", resp, err)
+	}
+	if _, found := store.entries[string(p)]; found {
+		t.Fatal("the create reached the local store")
 	}
 }

@@ -46,6 +46,10 @@ func (fs *FilerServer) underNamedLock(ctx context.Context, op, lockName, lockTok
 		}
 		applyErr = apply(filer.WithHeldLock(ctx, lockName))
 	})
+	if errors.Is(lockErr, lock_manager.LockHandoffPending) {
+		// the lease is moving between primaries: not a verdict on the token
+		return status.Errorf(codes.Unavailable, "lock %s: %v", lockName, lockErr)
+	}
 	if lockErr != nil {
 		return lockNotHeld(lockName, lockErr)
 	}
