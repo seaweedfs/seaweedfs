@@ -36,3 +36,18 @@ func TestMetadataVersionFromLocationUniqueSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestTableLocation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		resp GetTableResponse
+		want string
+	}{
+		"metadata":  {GetTableResponse{MetadataLocation: "s3://b/ns/t-1/metadata/v2.metadata.json", WarehouseLocation: "s3://b/ns/t-0"}, "s3://b/ns/t-1"},
+		"warehouse": {GetTableResponse{WarehouseLocation: "s3://b/ns/t-0/"}, "s3://b/ns/t-0"},
+		"legacy":    {GetTableResponse{}, "s3://b/ns/t"},
+	} {
+		if got := TableLocation(tc.resp, "b", []string{"ns"}, "t"); got != tc.want {
+			t.Errorf("%s: TableLocation = %q, want %q", name, got, tc.want)
+		}
+	}
+}

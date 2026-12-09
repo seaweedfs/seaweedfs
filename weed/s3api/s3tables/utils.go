@@ -128,6 +128,23 @@ func TableDataDirFromMetadataLocation(metadataLocation string) string {
 	return path.Join(TablesPath, loc)
 }
 
+// TableLocation is where the table GetTable answered for keeps its files: the
+// directory of its metadata, else the one assigned when it was created
+// without a location, else its name path.
+func TableLocation(getResp GetTableResponse, bucketName string, namespace []string, tableName string) string {
+	location := strings.TrimSuffix(getResp.MetadataLocation, "/")
+	if idx := strings.LastIndex(location, "/metadata/"); idx != -1 {
+		location = location[:idx]
+	}
+	if location == "" {
+		location = strings.TrimSuffix(getResp.WarehouseLocation, "/")
+	}
+	if location == "" {
+		location = fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespace(namespace), tableName))
+	}
+	return location
+}
+
 // ValidateMetadataLocation checks that an s3:// metadata location stays within
 // the authorized table bucket and inside the caller's own namespace subtree,
 // the boundary per-tenant policies are delegated on. Without the namespace

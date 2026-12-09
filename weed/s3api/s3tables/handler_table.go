@@ -413,27 +413,15 @@ func (h *S3TablesHandler) handleGetTableMetadataLocation(w http.ResponseWriter, 
 	if err != nil {
 		return err
 	}
-	// The table's directory: that of its metadata, else the one assigned at
-	// create, else its name path, as the Iceberg catalog places it.
-	warehouseLocation := strings.TrimSuffix(resp.MetadataLocation, "/")
-	if idx := strings.LastIndex(warehouseLocation, "/metadata/"); idx != -1 {
-		warehouseLocation = warehouseLocation[:idx]
-	}
-	if warehouseLocation == "" {
-		warehouseLocation = strings.TrimSuffix(resp.WarehouseLocation, "/")
-	}
-	if warehouseLocation == "" {
-		bucketName, namespace, tableName, err := parseTableFromARN(resp.TableARN)
-		if err != nil {
-			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
-			return err
-		}
-		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s", bucketName, namespace, tableName)
+	bucketName, namespace, tableName, err := parseTableFromARN(resp.TableARN)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+		return err
 	}
 	h.writeJSON(w, http.StatusOK, &GetTableMetadataLocationResponse{
 		VersionToken:      resp.VersionToken,
 		MetadataLocation:  resp.MetadataLocation,
-		WarehouseLocation: warehouseLocation,
+		WarehouseLocation: TableLocation(*resp, bucketName, []string{namespace}, tableName),
 	})
 	return nil
 }
