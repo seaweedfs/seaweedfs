@@ -34,8 +34,7 @@ func (fs *FilerServer) underNamedLock(ctx context.Context, op, lockName, lockTok
 	movedTo, lockErr := fs.filer.Dlm.WithLock(lockName, lockToken, func() {
 		// A handoff moves only lock state, so the write must read the store
 		// every other primary of this lock would read.
-		if peer := fs.lockPeerOnOtherStore(); peer != "" {
-			applyErr = fmt.Errorf("%w: lock ring peer %s is not known to share this filer's store", filer_pb.ErrStoreNotShared, peer)
+		if applyErr = fs.checkLockPeersShareStore(); applyErr != nil {
 			return
 		}
 		// Peers compare the default store's signature only.
@@ -67,20 +66,29 @@ func lockNotHeld(lockName string, reason error) error {
 	return fmt.Errorf("%w: %s: %v", filer_pb.ErrLockNotHeld, lockName, reason)
 }
 
-// lockPeerOnOtherStore returns a lock ring member or followed peer that the
-// metadata aggregator has not seen running on this filer's store, or "" when
-// every one shares it. A peer not yet connected counts as another store.
-func (fs *FilerServer) lockPeerOnOtherStore() pb.ServerAddress {
+// checkLockPeersShareStore refuses with ErrStoreNotShared unless the master
+// has sent this filer its lock ring and its filer group's members, and the
+// metadata aggregator has seen every ring member and every listed filer run
+// on this filer's store. A peer not yet connected counts as another store; a
+// filer is alone only once the master has said so.
+func (fs *FilerServer) checkLockPeersShareStore() error {
+	ring := fs.filer.Dlm.LockRing
+	if ring.Version() == 0 {
+		return fmt.Errorf("%w: no lock ring from the master yet", filer_pb.ErrStoreNotShared)
+	}
 	ma := fs.filer.MetaAggregator
-	for _, member := range fs.filer.Dlm.LockRing.GetSnapshot() {
-		if !member.Equals(fs.option.Host) && (ma == nil || !ma.SharesStore(member)) {
-			return member
+	if ma == nil {
+		return fmt.Errorf("%w: no filer list from the master yet", filer_pb.ErrStoreNotShared)
+	}
+	for _, member := range ring.GetSnapshot() {
+		if !member.Equals(fs.option.Host) && !ma.SharesStore(member) {
+			return fmt.Errorf("%w: lock ring peer %s is not known to share this filer's store", filer_pb.ErrStoreNotShared, member)
 		}
 	}
-	if ma == nil {
-		return ""
+	if peer := ma.PeerOnOtherStore(); peer != "" {
+		return fmt.Errorf("%w: peer filer %s is not known to share this filer's store", filer_pb.ErrStoreNotShared, peer)
 	}
-	return ma.PeerOnOtherStore()
+	return nil
 }
 
 // isLockRefusal reports whether err refuses a write for its lock, and with
