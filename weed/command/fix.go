@@ -242,16 +242,21 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 	return true
 }
 
+// SaveToIdx writes the index under a temp name and renames it over idxName
+// once it is synced, so a failed or interrupted run keeps the previous index.
 func SaveToIdx(scaner *VolumeFileScanner4Fix, idxName string) (ret error) {
-	idxFile, err := os.OpenFile(idxName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	tmpName := idxName + ".tmp"
+	idxFile, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		idxFile.Close()
-		if ret != nil && !*fixIgnoreError {
-			if err := os.Remove(idxName); err != nil {
-				glog.Errorf("failed to cleanup file %s:%v", idxName, err)
+		if idxFile != nil {
+			idxFile.Close()
+		}
+		if ret != nil {
+			if err := os.Remove(tmpName); err != nil && !os.IsNotExist(err) {
+				glog.Errorf("failed to cleanup file %s:%v", tmpName, err)
 			}
 		}
 	}()
@@ -283,7 +288,18 @@ func SaveToIdx(scaner *VolumeFileScanner4Fix, idxName string) (ret error) {
 			return err
 		}
 	}
-	return nil
+	if err = idxFile.Sync(); err != nil {
+		return err
+	}
+	err = idxFile.Close()
+	idxFile = nil
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(tmpName, idxName); err != nil {
+		return err
+	}
+	return util.FsyncDir(path.Dir(idxName))
 }
 
 // localDatSize is the length of the .dat the scan reads, or 0 when the volume

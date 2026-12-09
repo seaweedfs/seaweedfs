@@ -449,4 +449,41 @@ func TestSaveToIdxReportsOpenError(t *testing.T) {
 	if _, err := os.Stat(idxPath); err != nil {
 		t.Errorf("a failed open must leave the existing .idx path alone: %v", err)
 	}
+	if _, err := os.Stat(idxPath + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("a failed save must remove its temp index: %v", err)
+	}
+}
+
+// The rebuilt index replaces the old one by rename, never by rewriting it in
+// place, so an interrupted run keeps the previous index whole.
+func TestSaveToIdxReplacesIndexByRename(t *testing.T) {
+	nm := needle_map.NewMemDb()
+	defer nm.Close()
+	if err := nm.Set(types.Uint64ToNeedleId(1), types.ToOffset(8), types.Size(100)); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(t.TempDir(), "fix_8.idx")
+	if err := os.WriteFile(idxPath, []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveToIdx(&VolumeFileScanner4Fix{nm: nm}, idxPath); err != nil {
+		t.Fatalf("SaveToIdx: %v", err)
+	}
+	after, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Error("the .idx was rewritten in place")
+	}
+	if after.Size() != int64(types.NeedleMapEntrySize) {
+		t.Errorf(".idx size %d, want %d", after.Size(), types.NeedleMapEntrySize)
+	}
+	if _, err := os.Stat(idxPath + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("temp index left behind: %v", err)
+	}
 }
