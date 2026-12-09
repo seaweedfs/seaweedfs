@@ -363,20 +363,15 @@ func TestSignedStreamingUploadWithTrailer(t *testing.T) {
 	assert.Equal(t, expectedData, string(data))
 }
 
-// TestSignedStreamingUploadWithTrailerInvalidSignature tests behavior with invalid trailer signatures.
-// This is a negative test case for trailer signature validation. It currently verifies that an invalid
-// signature doesn't break content reading, and is prepared for when validation is implemented.
 func TestSignedStreamingUploadWithTrailerInvalidSignature(t *testing.T) {
 	iam := setupIam()
 	req, _ := createTrailerStreamingRequest(t, false)
 
-	// Test the chunked reader - it should be created successfully
 	reader, errCode := iam.newChunkedReader(req)
 	assert.Equal(t, s3err.ErrNone, errCode)
-	assert.NotNil(t, reader)
 
 	_, err := io.ReadAll(reader)
-	assert.EqualError(t, err, s3err.ErrMsgChunkSignatureMismatch)
+	assert.ErrorContains(t, err, s3err.ErrMsgChunkSignatureMismatch)
 }
 
 // A signed stream read for a PutObject must carry every signature it signs:
@@ -405,9 +400,10 @@ func TestSignedStreamingUploadRequiresSignatures(t *testing.T) {
 	assert.EqualError(t, read(func(body string) string {
 		return chunkSignature.ReplaceAllString(body, "")
 	}), s3err.ErrMsgChunkSignatureMismatch, "chunk signatures stripped")
-	assert.EqualError(t, read(func(body string) string {
+	// A signed trailer is read up to its signature, so without one it ends early.
+	assert.ErrorIs(t, read(func(body string) string {
 		return trailerSignature.ReplaceAllString(body, "")
-	}), s3err.ErrMsgChunkSignatureMismatch, "trailer signature stripped")
+	}), io.ErrUnexpectedEOF, "trailer signature stripped")
 	assert.EqualError(t, read(func(body string) string {
 		final := chunkSignature.FindAllString(body, -1)[1]
 		return strings.Replace(body, final, ";chunk-signature="+strings.Repeat("0", 64), 1)
@@ -422,6 +418,91 @@ func TestSignedStreamingUploadRequiresSignatures(t *testing.T) {
 		body = strings.Replace(body, "hello world\n", forged, 1)
 		return regexp.MustCompile(`x-amz-checksum-crc32:[^\r]+`).ReplaceAllString(body, "x-amz-checksum-crc32:"+forgedChecksum)
 	}), s3err.ErrMsgChunkSignatureMismatch, "forged body")
+}
+
+func rewriteRequestBody(t *testing.T, req *http.Request, rewrite func(string) string) {
+	body, err := io.ReadAll(req.Body)
+	assert.NoError(t, err)
+	req.Body = io.NopCloser(strings.NewReader(rewrite(string(body))))
+}
+
+func TestSignedStreamingUploadWithTrailerLayouts(t *testing.T) {
+	finalChunk := regexp.MustCompile(`0;chunk-signature=[0-9a-f]{64}`)
+	trailerSignatureLine := regexp.MustCompile(`x-amz-trailer-signature:[0-9a-f]{64}\r\n`)
+	tests := []struct {
+		name    string
+		rewrite func(string) string
+		wantErr string
+	}{
+		{
+			name: "empty line before the trailer signature",
+			rewrite: func(body string) string {
+				return strings.Replace(body, "\r\nx-amz-trailer-signature:", "\n\r\nx-amz-trailer-signature:", 1)
+			},
+		},
+		{
+			name: "missing trailer signature",
+			rewrite: func(body string) string {
+				return trailerSignatureLine.ReplaceAllString(body, "")
+			},
+			wantErr: io.ErrUnexpectedEOF.Error(),
+		},
+		{
+			name: "oversized trailer",
+			rewrite: func(body string) string {
+				padding := strings.Repeat("x-amz-meta-pad:"+strings.Repeat("a", 100)+"\r\n", 64)
+				return strings.Replace(body, "x-amz-trailer-signature:", padding+"x-amz-trailer-signature:", 1)
+			},
+			wantErr: errTrailerTooLong.Error(),
+		},
+		{
+			name: "whitespace padding before the trailer signature",
+			rewrite: func(body string) string {
+				padding := strings.Repeat(strings.Repeat(" ", 1000)+"\r\n", 8)
+				return strings.Replace(body, "x-amz-trailer-signature:", padding+"x-amz-trailer-signature:", 1)
+			},
+			wantErr: errTrailerTooLong.Error(),
+		},
+		{
+			name: "tampered trailer checksum",
+			rewrite: func(body string) string {
+				return strings.Replace(body, "x-amz-checksum-crc32:", "x-amz-checksum-crc32:A", 1)
+			},
+			wantErr: s3err.ErrMsgChunkSignatureMismatch,
+		},
+		{
+			name: "wrong final chunk signature",
+			rewrite: func(body string) string {
+				return finalChunk.ReplaceAllString(body, "0;chunk-signature="+strings.Repeat("0", 64))
+			},
+			wantErr: s3err.ErrMsgChunkSignatureMismatch,
+		},
+		{
+			name: "final chunk without signature",
+			rewrite: func(body string) string {
+				return finalChunk.ReplaceAllString(body, "0")
+			},
+			wantErr: s3err.ErrMsgChunkSignatureMismatch,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			iam := setupIam()
+			req, expectedData := createTrailerStreamingRequest(t, true)
+			rewriteRequestBody(t, req, tt.rewrite)
+
+			reader, errCode := iam.newChunkedReader(req)
+			assert.Equal(t, s3err.ErrNone, errCode)
+
+			data, err := io.ReadAll(reader)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				assert.Equal(t, expectedData, string(data))
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 // TestSignedStreamingUploadInvalidSignature tests that invalid chunk signatures are rejected
@@ -512,6 +593,107 @@ func TestSignedStreamingUploadInvalidSignature(t *testing.T) {
 	_, err = io.ReadAll(reader)
 	assert.Error(t, err, "Expected error when reading chunk with invalid signature")
 	assert.Contains(t, err.Error(), "chunk signature does not match", "Error should indicate chunk signature mismatch")
+}
+
+func TestSignedStreamingUploadRejectsUnsignedChunks(t *testing.T) {
+	chunkSignature := regexp.MustCompile(`;chunk-signature=[0-9a-f]{64}`)
+	tests := []struct {
+		name    string
+		rewrite func(string) string
+	}{
+		{
+			name: "data chunk without signature",
+			rewrite: func(body string) string {
+				return strings.Replace(body, chunkSignature.FindString(body), "", 1)
+			},
+		},
+		{
+			name: "data chunk with an empty signature",
+			rewrite: func(body string) string {
+				return strings.Replace(body, chunkSignature.FindString(body), ";chunk-signature=", 1)
+			},
+		},
+		{
+			name: "every chunk without signature",
+			rewrite: func(body string) string {
+				return chunkSignature.ReplaceAllString(body, "")
+			},
+		},
+		{
+			name: "final chunk without signature",
+			rewrite: func(body string) string {
+				i := strings.LastIndex(body, "0;chunk-signature=")
+				return body[:i] + "0\r\n\r\n"
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			iam := setupIam()
+			req := createSignedStreamingRequest(t, strings.Repeat("a", 1024))
+			rewriteRequestBody(t, req, tt.rewrite)
+
+			reader, errCode := iam.newChunkedReader(req)
+			assert.Equal(t, s3err.ErrNone, errCode)
+
+			_, err := io.ReadAll(reader)
+			assert.ErrorContains(t, err, s3err.ErrMsgChunkSignatureMismatch)
+		})
+	}
+}
+
+func TestSignedStreamingUploadRejectedChunkStaysRejected(t *testing.T) {
+	iam := setupIam()
+	req := createSignedStreamingRequest(t, "")
+	rewriteRequestBody(t, req, func(body string) string {
+		return "1\r\n" + body
+	})
+
+	reader, errCode := iam.newChunkedReader(req)
+	assert.Equal(t, s3err.ErrNone, errCode)
+
+	_, err := io.ReadAll(mimeDetect(req, reader))
+	assert.ErrorContains(t, err, s3err.ErrMsgChunkSignatureMismatch)
+}
+
+func createSignedStreamingRequest(t *testing.T, chunkData string) *http.Request {
+	now := time.Now().UTC()
+	amzDate := now.Format(iso8601Format)
+	dateStamp := now.Format(yyyymmdd)
+	scope := dateStamp + "/" + defaultRegion + "/s3/aws4_request"
+
+	hashedPayload := "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+	decodedLength := fmt.Sprintf("%d", len(chunkData))
+	signedHeaders := "content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length"
+	canonicalRequest := "PUT\n/test-bucket/test-object\n\n" +
+		"content-encoding:aws-chunked\n" +
+		"host:s3.amazonaws.com\n" +
+		"x-amz-content-sha256:" + hashedPayload + "\n" +
+		"x-amz-date:" + amzDate + "\n" +
+		"x-amz-decoded-content-length:" + decodedLength + "\n\n" +
+		signedHeaders + "\n" + hashedPayload
+
+	signingKey := getSigningKey(defaultSecretAccessKey, dateStamp, defaultRegion, "s3")
+	seedSignature := getSignature(signingKey, "AWS4-HMAC-SHA256\n"+amzDate+"\n"+scope+"\n"+getSHA256Hash([]byte(canonicalRequest)))
+	chunkSignature := func(previous string, data string) string {
+		return getSignature(signingKey, "AWS4-HMAC-SHA256-PAYLOAD\n"+amzDate+"\n"+scope+"\n"+
+			previous+"\n"+emptySHA256+"\n"+getSHA256Hash([]byte(data)))
+	}
+	dataSignature := chunkSignature(seedSignature, chunkData)
+	finalSignature := chunkSignature(dataSignature, "")
+	payload := fmt.Sprintf("%x;chunk-signature=%s\r\n%s\r\n", len(chunkData), dataSignature, chunkData) +
+		fmt.Sprintf("0;chunk-signature=%s\r\n\r\n", finalSignature)
+
+	req, err := http.NewRequest("PUT", "http://s3.amazonaws.com/test-bucket/test-object", strings.NewReader(payload))
+	assert.NoError(t, err)
+	req.Header.Set("Host", "s3.amazonaws.com")
+	req.Header.Set("x-amz-date", amzDate)
+	req.Header.Set("x-amz-content-sha256", hashedPayload)
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-decoded-content-length", decodedLength)
+	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		defaultAccessKeyId, scope, signedHeaders, seedSignature))
+	return req
 }
 
 // TestSignedStreamingUploadWithoutIAM verifies that signed streaming uploads

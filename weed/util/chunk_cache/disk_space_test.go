@@ -205,10 +205,7 @@ func TestDiskCacheRemovesTheFilesNumberedPastItsLayers(t *testing.T) {
 	for _, floor := range []*util.MinFreeSpace{nil, minFreeSpace(t, "10")} {
 		dir := t.TempDir()
 		before := NewTieredChunkCache(2, dir, 64, 1024, floor)
-		// The second chunk: the first, at offset 0, can drop out of the map
-		// rebuilt from the .idx on reopening.
-		before.SetChunk(testChunk(1))
-		fid, data := testChunk(2)
+		fid, data := testChunk(1)
 		before.SetChunk(fid, data)
 		before.Shutdown()
 		// A larger cache, before one cut to fit above the floor, had a
