@@ -196,8 +196,8 @@ func TestCreateEntryUnderLockPrimaryUnreachable(t *testing.T) {
 	name := lockNameServedBy(t, fs.filer.Dlm.LockRing, peer)
 	p := util.FullPath("/test/unreachable")
 	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, "id/secret"))
-	if err == nil && resp.ErrorCode == filer_pb.FilerError_OK {
-		t.Fatal("a create naming a lock whose primary is unreachable was applied")
+	if err == nil {
+		t.Fatalf("a create naming a lock whose primary is unreachable answered %v, want the transport error", resp)
 	}
 	if _, found := store.entries[string(p)]; found {
 		t.Fatal("the create reached the local store")
