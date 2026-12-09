@@ -1133,6 +1133,9 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 	var fileInfo *volume_server_pb.ReceiveFileInfo
 	var targetFile *os.File
 	var filePath string
+	// A received EC file other than .ecj is written to filePath, <finalPath>.copying,
+	// and renamed to finalPath only once it is complete and synced.
+	var finalPath string
 	var bytesWritten uint64
 	// Set while an EC .ecj is being received; released only after the file is
 	// closed and any partial copy removed.
@@ -1141,6 +1144,9 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 	defer func() {
 		if targetFile != nil {
 			targetFile.Close()
+			if finalPath != "" {
+				os.Remove(filePath)
+			}
 		}
 		if ecjWriteDone != nil {
 			ecjWriteDone()
@@ -1152,7 +1158,26 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 		if err == io.EOF {
 			// Stream completed successfully
 			if targetFile != nil {
-				targetFile.Sync()
+				if err := targetFile.Sync(); err != nil {
+					targetFile.Close()
+					targetFile = nil
+					os.Remove(filePath)
+					glog.Errorf("ReceiveFile: failed to sync file %s: %v", filePath, err)
+					return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+						Error: fmt.Sprintf("failed to sync file: %v", err),
+					})
+				}
+				if finalPath != "" {
+					if err := commitReceivedFile(targetFile, filePath, finalPath); err != nil {
+						targetFile = nil
+						glog.Errorf("ReceiveFile: %v", err)
+						return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+							Error: err.Error(),
+						})
+					}
+					targetFile = nil
+					filePath = finalPath
+				}
 				glog.V(1).Infof("Successfully received file %s (%d bytes)", filePath, bytesWritten)
 			}
 			return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
@@ -1163,6 +1188,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			// Clean up on error
 			if targetFile != nil {
 				targetFile.Close()
+				targetFile = nil
 				os.Remove(filePath)
 			}
 			glog.Errorf("Failed to receive stream: %v", err)
@@ -1240,6 +1266,10 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 				if fileInfo.Ext == ".ecj" && ecjWriteDone == nil {
 					ecjWriteDone = erasure_coding.BeginEcjWrite(filePath)
 				}
+				if fileInfo.Ext != ".ecj" {
+					finalPath = filePath
+					filePath += ".copying"
+				}
 			} else {
 				// Regular volume file
 				v := vs.store.GetVolume(needle.VolumeId(fileInfo.VolumeId))
@@ -1304,6 +1334,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			n, err := targetFile.Write(data.FileContent)
 			if err != nil {
 				targetFile.Close()
+				targetFile = nil
 				os.Remove(filePath)
 				glog.Errorf("ReceiveFile: failed to write to file %s: %v", filePath, err)
 				return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
@@ -1320,4 +1351,20 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			})
 		}
 	}
+}
+
+// commitReceivedFile closes a synced staged file and renames it into place.
+func commitReceivedFile(f *os.File, stagedPath, finalPath string) error {
+	if err := f.Close(); err != nil {
+		os.Remove(stagedPath)
+		return fmt.Errorf("close %s: %v", stagedPath, err)
+	}
+	if err := os.Rename(stagedPath, finalPath); err != nil {
+		os.Remove(stagedPath)
+		return fmt.Errorf("rename %s to %s: %v", stagedPath, finalPath, err)
+	}
+	if err := util.FsyncDir(filepath.Dir(finalPath)); err != nil {
+		return fmt.Errorf("fsync dir of %s: %v", finalPath, err)
+	}
+	return nil
 }
