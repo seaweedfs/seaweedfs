@@ -305,18 +305,18 @@ def catalog(cluster):
 
 def duckdb_connection(cluster):
     """A DuckDB connection with the iceberg extension and the gateway's S3 credentials.
-    DUCKDB_EXTENSION_DIRECTORY points at extensions installed ahead (make duckdb-extensions),
-    so the read needs no network."""
+    With DUCKDB_EXTENSION_DIRECTORY the extensions must be installed there already
+    (make duckdb-extensions), so the read needs no network; otherwise DuckDB installs them."""
     import duckdb
     con = duckdb.connect()
-    if directory := os.environ.get("DUCKDB_EXTENSION_DIRECTORY"):
+    directory = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
+    if directory:
         con.execute(f"SET extension_directory = '{directory}'")
+        con.execute("SET autoinstall_known_extensions = false")
     for extension in ("httpfs", "avro", "iceberg"):
-        try:
-            con.execute(f"LOAD {extension}")
-        except duckdb.Error:
+        if not directory:
             con.execute(f"INSTALL {extension}")
-            con.execute(f"LOAD {extension}")
+        con.execute(f"LOAD {extension}")
     host = cluster.endpoint.removeprefix("http://")
     con.execute(f"""CREATE SECRET gateway (TYPE S3, KEY_ID 'admin', SECRET '{CREDENTIALS["admin"]}',
                     ENDPOINT '{host}', URL_STYLE 'path', USE_SSL false, REGION '{REGION}')""")
