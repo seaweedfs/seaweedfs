@@ -3,6 +3,7 @@ package s3tables
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -49,6 +50,36 @@ func TestGetTableMetadataLocation(t *testing.T) {
 		VersionToken:      fresh.VersionToken,
 		WarehouseLocation: fresh.WarehouseLocation,
 	}, got)
+
+	// A Lance table's location is its dataset root, with no metadata file
+	// under a /metadata/ segment; the root is where its files are, as the
+	// catalog's claims and purges also take it.
+	require.NoError(t, m.Execute(assignedCtx(), client, "CreateTable", &CreateTableRequest{
+		TableBucketARN:   mustBucketARN(t),
+		Namespace:        []string{"ns"},
+		Name:             "vectors",
+		Format:           FormatLance,
+		MetadataLocation: "s3://" + renameTestBucket + "/ns/vectors",
+	}, nil, ""))
+	got, err = get("vectors", "")
+	require.NoError(t, err)
+	assert.Equal(t, "s3://"+renameTestBucket+"/ns/vectors", got.MetadataLocation)
+	assert.Equal(t, "s3://"+renameTestBucket+"/ns/vectors", got.WarehouseLocation)
+	assert.Equal(t, GetTablePath(renameTestBucket, "ns", "vectors"), CatalogRecordRoot(renameTestBucket, "", got.MetadataLocation, ""))
+
+	// A registered file outside a /metadata/ directory: the answer is the
+	// directory the catalog itself keeps the table's files under.
+	location := "s3://" + renameTestBucket + "/ns/reg/custom.json"
+	require.NoError(t, m.Execute(assignedCtx(), client, "RegisterTable", &RegisterTableRequest{
+		TableBucketARN:   mustBucketARN(t),
+		Namespace:        []string{"ns"},
+		Name:             "reg",
+		MetadataLocation: location,
+	}, nil, ""))
+	got, err = get("reg", "")
+	require.NoError(t, err)
+	assert.Equal(t, location, got.MetadataLocation)
+	assert.Equal(t, CatalogRecordRoot(renameTestBucket, "", location, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
 
 	_, err = get("missing", "")
 	var tableErr *S3TablesError
