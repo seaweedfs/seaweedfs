@@ -53,6 +53,17 @@ func TestCacheKeepsTablesApart(t *testing.T) {
 	}
 }
 
+func TestCacheSizeNotPositive(t *testing.T) {
+	table := Table{Tenant: "acct", UUID: "uuid", Schema: partitionSchema(), Spec: *iceberg.UnpartitionedSpec}
+	for _, size := range []int{0, -1} {
+		batch, err := NewCache(size).Decode(table, FormatJSON, []byte(`{"id":1}`))
+		if err != nil {
+			t.Fatalf("size %d: %v", size, err)
+		}
+		batch.Release()
+	}
+}
+
 func TestCacheReusesEntries(t *testing.T) {
 	schema := partitionSchema()
 	table := Table{Tenant: "acct", UUID: "uuid", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
