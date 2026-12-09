@@ -535,6 +535,10 @@ message UpdateEntryRequest {
     WriteCondition condition = 6;
     bool is_moved = 7;             // set on a forwarded request so the owner applies it locally
     map<string, string> chunk_auth = 8; // see CreateEntryRequest.chunk_auth
+    // Apply under this lock, as CreateEntryRequest.lock_name; a write to an
+    // entry marked lock-required must name its lock.
+    string lock_name = 9;
+    string lock_token = 10;
 }
 message UpdateEntryResponse {
     SubscribeMetadataResponse metadata_event = 1;
@@ -580,6 +584,8 @@ message DeleteEntryRequest {
     // entry's owner filer for the check to be authoritative.
     map<string, bytes> expected_extended = 12;
     bool is_moved = 13;             // set on a forwarded request so the owner applies it locally
+    string lock_name = 14; // see UpdateEntryRequest.lock_name
+    string lock_token = 15;
 }
 
 message DeleteEntryResponse {
@@ -600,6 +606,8 @@ message AtomicRenameEntryRequest {
     // Set on a rename forwarded to the source's write owner, so it is not
     // forwarded again.
     bool is_moved = 7;
+    string lock_name = 8; // see UpdateEntryRequest.lock_name
+    string lock_token = 9;
 }
 
 message AtomicRenameEntryResponse {
@@ -617,6 +625,8 @@ message StreamRenameEntryRequest {
     // Set on a rename forwarded to the source's write owner, so it is not
     // forwarded again.
     bool is_moved = 6;
+    string lock_name = 7; // see UpdateEntryRequest.lock_name
+    string lock_token = 8;
 }
 message StreamRenameEntryResponse {
     string directory = 1;

@@ -2649,9 +2649,13 @@ type UpdateEntryRequest struct {
 	// Optional precondition evaluated against the current entry atomically with
 	// the write, under the filer's per-path lock. The caller must route the
 	// key's writes to this entry's owner filer for the check to be authoritative.
-	Condition     *WriteCondition   `protobuf:"bytes,6,opt,name=condition,proto3" json:"condition,omitempty"`
-	IsMoved       bool              `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`                                                                                // set on a forwarded request so the owner applies it locally
-	ChunkAuth     map[string]string `protobuf:"bytes,8,rep,name=chunk_auth,json=chunkAuth,proto3" json:"chunk_auth,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // see CreateEntryRequest.chunk_auth
+	Condition *WriteCondition   `protobuf:"bytes,6,opt,name=condition,proto3" json:"condition,omitempty"`
+	IsMoved   bool              `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`                                                                                // set on a forwarded request so the owner applies it locally
+	ChunkAuth map[string]string `protobuf:"bytes,8,rep,name=chunk_auth,json=chunkAuth,proto3" json:"chunk_auth,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // see CreateEntryRequest.chunk_auth
+	// Apply under this lock, as CreateEntryRequest.lock_name; a write to an
+	// entry marked lock-required must name its lock.
+	LockName      string `protobuf:"bytes,9,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"`
+	LockToken     string `protobuf:"bytes,10,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2740,6 +2744,20 @@ func (x *UpdateEntryRequest) GetChunkAuth() map[string]string {
 		return x.ChunkAuth
 	}
 	return nil
+}
+
+func (x *UpdateEntryRequest) GetLockName() string {
+	if x != nil {
+		return x.LockName
+	}
+	return ""
+}
+
+func (x *UpdateEntryRequest) GetLockToken() string {
+	if x != nil {
+		return x.LockToken
+	}
+	return ""
 }
 
 type UpdateEntryResponse struct {
@@ -3037,7 +3055,9 @@ type DeleteEntryRequest struct {
 	// delete, under the filer's per-path lock. The request is routed to the
 	// entry's owner filer for the check to be authoritative.
 	ExpectedExtended map[string][]byte `protobuf:"bytes,12,rep,name=expected_extended,json=expectedExtended,proto3" json:"expected_extended,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	IsMoved          bool              `protobuf:"varint,13,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
+	IsMoved          bool              `protobuf:"varint,13,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`   // set on a forwarded request so the owner applies it locally
+	LockName         string            `protobuf:"bytes,14,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
+	LockToken        string            `protobuf:"bytes,15,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -3156,6 +3176,20 @@ func (x *DeleteEntryRequest) GetIsMoved() bool {
 	return false
 }
 
+func (x *DeleteEntryRequest) GetLockName() string {
+	if x != nil {
+		return x.LockName
+	}
+	return ""
+}
+
+func (x *DeleteEntryRequest) GetLockToken() string {
+	if x != nil {
+		return x.LockToken
+	}
+	return ""
+}
+
 type DeleteEntryResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Error         string                     `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"`
@@ -3221,7 +3255,9 @@ type AtomicRenameEntryRequest struct {
 	FailIfTargetExists bool `protobuf:"varint,6,opt,name=fail_if_target_exists,json=failIfTargetExists,proto3" json:"fail_if_target_exists,omitempty"`
 	// Set on a rename forwarded to the source's write owner, so it is not
 	// forwarded again.
-	IsMoved       bool `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	IsMoved       bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	LockName      string `protobuf:"bytes,8,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
+	LockToken     string `protobuf:"bytes,9,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3305,6 +3341,20 @@ func (x *AtomicRenameEntryRequest) GetIsMoved() bool {
 	return false
 }
 
+func (x *AtomicRenameEntryRequest) GetLockName() string {
+	if x != nil {
+		return x.LockName
+	}
+	return ""
+}
+
+func (x *AtomicRenameEntryRequest) GetLockToken() string {
+	if x != nil {
+		return x.LockToken
+	}
+	return ""
+}
+
 type AtomicRenameEntryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Set for a forwarded rename: the owner's metadata log position of
@@ -3360,7 +3410,9 @@ type StreamRenameEntryRequest struct {
 	Signatures   []int32                `protobuf:"varint,5,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
 	// Set on a rename forwarded to the source's write owner, so it is not
 	// forwarded again.
-	IsMoved       bool `protobuf:"varint,6,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	IsMoved       bool   `protobuf:"varint,6,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	LockName      string `protobuf:"bytes,7,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
+	LockToken     string `protobuf:"bytes,8,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3435,6 +3487,20 @@ func (x *StreamRenameEntryRequest) GetIsMoved() bool {
 		return x.IsMoved
 	}
 	return false
+}
+
+func (x *StreamRenameEntryRequest) GetLockName() string {
+	if x != nil {
+		return x.LockName
+	}
+	return ""
+}
+
+func (x *StreamRenameEntryRequest) GetLockToken() string {
+	if x != nil {
+		return x.LockToken
+	}
+	return ""
 }
 
 type StreamRenameEntryResponse struct {
@@ -7921,7 +7987,7 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"error_code\x18\x03 \x01(\x0e2\x14.filer_pb.FilerErrorR\terrorCode\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x04 \x01(\x03R\alogTsNs\x12#\n" +
-	"\rlog_signature\x18\x05 \x01(\x05R\flogSignature\"\xaf\x04\n" +
+	"\rlog_signature\x18\x05 \x01(\x05R\flogSignature\"\xeb\x04\n" +
 	"\x12UpdateEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x121\n" +
@@ -7933,7 +7999,11 @@ const file_filer_proto_rawDesc = "" +
 	"\tcondition\x18\x06 \x01(\v2\x18.filer_pb.WriteConditionR\tcondition\x12\x19\n" +
 	"\bis_moved\x18\a \x01(\bR\aisMoved\x12J\n" +
 	"\n" +
-	"chunk_auth\x18\b \x03(\v2+.filer_pb.UpdateEntryRequest.ChunkAuthEntryR\tchunkAuth\x1aC\n" +
+	"chunk_auth\x18\b \x03(\v2+.filer_pb.UpdateEntryRequest.ChunkAuthEntryR\tchunkAuth\x12\x1b\n" +
+	"\tlock_name\x18\t \x01(\tR\blockName\x12\x1d\n" +
+	"\n" +
+	"lock_token\x18\n" +
+	" \x01(\tR\tlockToken\x1aC\n" +
 	"\x15ExpectedExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\x1a<\n" +
@@ -7961,7 +8031,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x17\n" +
-	"\x15AppendToEntryResponse\"\xf2\x04\n" +
+	"\x15AppendToEntryResponse\"\xae\x05\n" +
 	"\x12DeleteEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
@@ -7977,13 +8047,16 @@ const file_filer_proto_rawDesc = "" +
 	" \x01(\bR\x10keepRemoteObject\x126\n" +
 	"\x18if_not_modified_after_ns\x18\v \x01(\x03R\x14ifNotModifiedAfterNs\x12_\n" +
 	"\x11expected_extended\x18\f \x03(\v22.filer_pb.DeleteEntryRequest.ExpectedExtendedEntryR\x10expectedExtended\x12\x19\n" +
-	"\bis_moved\x18\r \x01(\bR\aisMoved\x1aC\n" +
+	"\bis_moved\x18\r \x01(\bR\aisMoved\x12\x1b\n" +
+	"\tlock_name\x18\x0e \x01(\tR\blockName\x12\x1d\n" +
+	"\n" +
+	"lock_token\x18\x0f \x01(\tR\tlockToken\x1aC\n" +
 	"\x15ExpectedExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"w\n" +
 	"\x13DeleteEntryResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x12J\n" +
-	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\x88\x02\n" +
+	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\"\xc4\x02\n" +
 	"\x18AtomicRenameEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12#\n" +
@@ -7993,9 +8066,12 @@ const file_filer_proto_rawDesc = "" +
 	"signatures\x18\x05 \x03(\x05R\n" +
 	"signatures\x121\n" +
 	"\x15fail_if_target_exists\x18\x06 \x01(\bR\x12failIfTargetExists\x12\x19\n" +
-	"\bis_moved\x18\a \x01(\bR\aisMoved\"0\n" +
+	"\bis_moved\x18\a \x01(\bR\aisMoved\x12\x1b\n" +
+	"\tlock_name\x18\b \x01(\tR\blockName\x12\x1d\n" +
+	"\n" +
+	"lock_token\x18\t \x01(\tR\tlockToken\"0\n" +
 	"\x19AtomicRenameEntryResponse\x12\x13\n" +
-	"\x05ts_ns\x18\x01 \x01(\x03R\x04tsNs\"\xd5\x01\n" +
+	"\x05ts_ns\x18\x01 \x01(\x03R\x04tsNs\"\x91\x02\n" +
 	"\x18StreamRenameEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12#\n" +
@@ -8004,7 +8080,10 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"signatures\x18\x05 \x03(\x05R\n" +
 	"signatures\x12\x19\n" +
-	"\bis_moved\x18\x06 \x01(\bR\aisMoved\"\x9a\x01\n" +
+	"\bis_moved\x18\x06 \x01(\bR\aisMoved\x12\x1b\n" +
+	"\tlock_name\x18\a \x01(\tR\blockName\x12\x1d\n" +
+	"\n" +
+	"lock_token\x18\b \x01(\tR\tlockToken\"\x9a\x01\n" +
 	"\x19StreamRenameEntryResponse\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12J\n" +
 	"\x12event_notification\x18\x02 \x01(\v2\x1b.filer_pb.EventNotificationR\x11eventNotification\x12\x13\n" +
