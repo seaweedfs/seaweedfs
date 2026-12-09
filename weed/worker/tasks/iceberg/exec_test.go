@@ -2573,7 +2573,7 @@ func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
 		t.Fatal("refused update changed the table entry")
 	}
 
-	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, meta.TableUUID().String()))
+	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, strings.ToUpper(meta.TableUUID().String())))
 	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json"); err != nil {
 		t.Fatalf("update with the table's own metadata: %v", err)
 	}
