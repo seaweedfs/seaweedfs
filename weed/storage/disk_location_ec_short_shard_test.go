@@ -4,12 +4,15 @@ import (
 	"errors"
 	"os"
 	"path"
+	"path/filepath"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -124,6 +127,51 @@ func TestLoadEcShardsWithIdxDirUsesOwnerVifSize(t *testing.T) {
 	writeSizedFile(t, base+erasure_coding.ToExt(2), 2*shardSize)
 
 	if err := l.loadEcShardsWithIdxDir([]string{path.Base(base + erasure_coding.ToExt(0))}, "", vid, ownerDir, nil); err != nil {
+		t.Fatalf("loadEcShardsWithIdxDir: %v", err)
+	}
+	assertEcShardsMounted(t, l, vid, base, []int{0}, nil)
+}
+
+func TestLoadEcShardsWithIdxDirKeepsShardsWhenSiblingVifAmbiguous(t *testing.T) {
+	const vid = needle.VolumeId(86)
+	datFileSize := int64(25*1024*1024 + 100)
+	shardSize := calculateLegacyShardSize(datFileSize)
+
+	root := t.TempDir()
+	dir, siblingA, siblingB, idx := filepath.Join(root, "d"), filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "idx")
+	for _, d := range []string{dir, siblingA, siblingB, idx} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, d := range []string{siblingA, siblingB} {
+		if err := volume_info.SaveVolumeInfo(erasure_coding.EcShardFileName("", d, int(vid))+".vif", &volume_server_pb.VolumeInfo{
+			EcShardConfig: &volume_server_pb.EcShardConfig{
+				DataShards:   uint32(erasure_coding.DataShardsCount),
+				ParityShards: uint32(erasure_coding.ParityShardsCount),
+				EncodeTsNs:   int64(i + 1),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSizedFile(t, erasure_coding.EcShardFileName("", idx, int(vid))+".ecx", 0)
+
+	l := NewDiskLocation(dir, 10, util.MinFreeSpace{}, idx, types.HardDriveType, nil, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(l.Close)
+	l.storeDirs = []string{dir, siblingA, siblingB}
+	base := erasure_coding.EcShardFileName("", dir, int(vid))
+	if err := volume_info.SaveVolumeInfo(base+".vif", &volume_server_pb.VolumeInfo{
+		Version:     uint32(needle.GetCurrentVersion()),
+		DatFileSize: datFileSize,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeSizedFile(t, base+erasure_coding.ToExt(0), shardSize)
+	writeSizedFile(t, base+erasure_coding.ToExt(1), 2*shardSize)
+	writeSizedFile(t, base+erasure_coding.ToExt(2), 2*shardSize)
+
+	if err := l.loadEcShardsWithIdxDir([]string{path.Base(base + erasure_coding.ToExt(0))}, "", vid, idx, nil); err != nil {
 		t.Fatalf("loadEcShardsWithIdxDir: %v", err)
 	}
 	assertEcShardsMounted(t, l, vid, base, []int{0}, nil)

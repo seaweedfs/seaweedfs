@@ -606,9 +606,10 @@ func (l *DiskLocation) handleFoundEcxFile(shards []string, collection string, vo
 // against (AddEcVolumeShard does that otherwise).
 // The majority counts every non-empty local shard file, mounted or not, so a
 // shard left out at startup stays out when a later pass retries it alone. Without a
-// strict majority it keeps them all. The skipped files stay on disk.
+// strict majority, or when the sibling .vif lookup is ambiguous, it keeps them
+// all. The skipped files stay on disk.
 func (l *DiskLocation) skipShortEcShards(shards []string, collection string, vid needle.VolumeId, idxDir string) []string {
-	if info, _ := l.ecEncodeVolumeInfo(collection, vid, idxDir); info.GetDatFileSize() > 0 {
+	if info, ambiguous := l.ecEncodeVolumeInfo(collection, vid, idxDir); ambiguous || info.GetDatFileSize() > 0 {
 		return shards
 	}
 	base := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
