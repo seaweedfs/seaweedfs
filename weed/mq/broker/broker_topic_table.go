@@ -21,7 +21,6 @@ import (
 	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/security"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -326,7 +325,7 @@ func (b *MessageQueueBroker) markTopicTableLeft(ctx context.Context, t topic.Top
 		entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(t.String())
 		return true, nil
 	})
-	if errors.Is(err, errTopicTableMoved) || errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.FailedPrecondition {
+	if errors.Is(err, errTopicTableMoved) || errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, s3tables.ErrConcurrentUpdate) {
 		return status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s changed while topic %s was leaving it, try again", tt.Namespace, tt.Name, bucket, t)
 	}
 	if err != nil {
@@ -371,26 +370,26 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 }
 
 // withTopicTableEntry reads tt's catalog record and, when change reports
-// one, writes it back conditioned on the attributes read.
+// one, writes it back through s3tables.MutateCatalogEntry, which runs change
+// again on the record as it is then whenever the write finds it changed.
 func (b *MessageQueueBroker) withTopicTableEntry(ctx context.Context, bucket string, tt *mq_pb.TopicTable, change func(*filer_pb.Entry) (bool, error)) error {
-	dir, name := util.FullPath(s3tables.GetTablePath(bucket, tt.Namespace, tt.Name)).DirAndName()
+	tablePath := s3tables.GetTablePath(bucket, tt.Namespace, tt.Name)
 	return b.tableFilers.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-		if err != nil {
+		err := s3tables.MutateCatalogEntry(ctx, client, tablePath, nil, func(entry *filer_pb.Entry) error {
+			changed, err := change(entry)
+			if err == nil && !changed {
+				return errTopicTableUnchanged
+			}
 			return err
+		})
+		if errors.Is(err, errTopicTableUnchanged) {
+			return nil
 		}
-		entry := resp.Entry
-		expected := s3tables.SnapshotExtended(entry.Extended)
-		if entry.Extended == nil {
-			entry.Extended = map[string][]byte{}
-		}
-		if changed, err := change(entry); err != nil || !changed {
-			return err
-		}
-		_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry, ExpectedExtended: expected})
 		return err
 	})
 }
+
+var errTopicTableUnchanged = errors.New("table record needs no write")
 
 func isNoSuchTable(err error) bool {
 	var tableErr *s3tables.S3TablesError
