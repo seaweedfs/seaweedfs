@@ -310,3 +310,52 @@ func TestRestageAfterManyRevocations(t *testing.T) {
 		t.Fatalf("published %+v", ref)
 	}
 }
+
+// A slow upload's revocation is not evicted by later ones: reservations
+// that would overflow the record are throttled, so the upload restages
+// past an unrelated trimmed page.
+func TestRevocationRecordFullThrottles(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Limits{RingCapacity: 4096, MaxReservations: 4096, ReservationTimeout: 10})
+	var started bool
+	throttled := 0
+	h.blobs.setOnPut(func(fullPath string) error {
+		if started || !strings.HasPrefix(fullPath, h.table.batchesDir()+"/") {
+			return nil
+		}
+		started = true
+		h.admit(t, 2)
+		h.admit(t, 3)
+		state := h.state(t)
+		if err := h.in.pagePrefix(ctx, h.table, state, 1); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(11 * time.Second)
+		if n, err := h.in.RevokeExpired(ctx, h.table); err != nil || n != 1 {
+			t.Fatalf("revoke the slow upload: %d %v", n, err)
+		}
+		for i := 0; i < maxRevokedKept+10; i++ {
+			_, _, err := h.in.reserve(ctx, h.table, 1, fmt.Sprintf("other-%d", i), 1)
+			if errors.Is(err, ErrThrottled) {
+				throttled++
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.advance(11 * time.Second)
+		if _, err := h.in.RevokeExpired(ctx, h.table); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.in.Trim(ctx, h.table, 1); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	ref, err := h.in.Admit(ctx, h.table, 1, h.batch(t, 1))
+	if err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	if ref.Sequence != 3 || throttled == 0 {
+		t.Fatalf("published %+v, %d reservations throttled", ref, throttled)
+	}
+}

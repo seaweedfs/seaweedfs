@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -17,22 +18,31 @@ import (
 func (in *Ingester) Admit(ctx context.Context, t Table, generation uint64, b Batch) (BatchRef, error) {
 	// One restage: a reservation revoked during a slow upload is reserved
 	// again under a fresh ID, still in the validated generation.
+	// The restage's reservation drops the revoked one's record: its
+	// publication has ended.
+	var revokedID string
 	for attempt := 0; ; attempt++ {
-		ref, err := in.admitOnce(ctx, t, generation, b)
+		ref, batchID, err := in.admitOnce(ctx, t, generation, b, revokedID)
 		if errors.Is(err, ErrRevoked) && attempt == 0 {
+			revokedID = batchID
 			continue
 		}
 		return ref, err
 	}
 }
 
-func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b Batch) (BatchRef, error) {
+func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b Batch, replaces string) (BatchRef, string, error) {
 	batchID := randomID()
+	ref, err := in.admitAs(ctx, t, generation, b, batchID, replaces)
+	return ref, batchID, err
+}
+
+func (in *Ingester) admitAs(ctx context.Context, t Table, generation uint64, b Batch, batchID, replaces string) (BatchRef, error) {
 	data, header, err := encodeBatch(t, batchID, b)
 	if err != nil {
 		return BatchRef{}, err
 	}
-	res, state, err := in.reserve(ctx, t, generation, batchID, header.Bytes)
+	res, state, err := in.reserveReplacing(ctx, t, generation, batchID, header.Bytes, replaces)
 	if errors.Is(err, ErrThrottled) {
 		// A full ring is paged by the request it turns away, so admission
 		// resumes even when nothing else pages it.
@@ -87,6 +97,12 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 // reserve records a fresh reservation of batchID, revoking any reservation
 // past its deadline in the same write.
 func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, batchID string, size uint64) (Reservation, *State, error) {
+	return in.reserveReplacing(ctx, t, generation, batchID, size, "")
+}
+
+// reserveReplacing is reserve dropping the revocation record of replaces,
+// a revoked batch whose publication has ended.
+func (in *Ingester) reserveReplacing(ctx context.Context, t Table, generation uint64, batchID string, size uint64, replaces string) (Reservation, *State, error) {
 	token := randomID()
 	var res Reservation
 	var revoked, earlier []Reservation
@@ -101,8 +117,12 @@ func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, bat
 			return false, ErrClosed
 		}
 		revoked = s.revokeExpired(in.now())
+		if replaces != "" {
+			s.Revoked = slices.DeleteFunc(s.Revoked, func(r Revocation) bool { return r.BatchID == replaces })
+		}
 		limits := s.Limits.withDefaults()
 		if len(s.Ring)+len(s.Reservations) >= limits.RingCapacity ||
+			len(s.Revoked)+len(s.Reservations) >= maxRevokedKept ||
 			len(s.Reservations) >= limits.MaxReservations ||
 			len(s.Reservations) > 0 && s.reservedBytes()+size > limits.MaxReservedBytes {
 			if len(revoked) > 0 {
@@ -134,12 +154,13 @@ func (in *Ingester) reserve(ctx context.Context, t Table, generation uint64, bat
 // revokeExpired drops the reservations past their deadline, records them as
 // revoked, and returns them.
 func (s *State) revokeExpired(now time.Time) []Reservation {
+	s.pruneRevoked(now)
 	var revoked []Reservation
 	kept := s.Reservations[:0]
 	for _, r := range s.Reservations {
 		if r.DeadlineNs < now.UnixNano() {
 			revoked = append(revoked, r)
-			s.recordRevoked(r, now)
+			s.Revoked = append(s.Revoked, Revocation{BatchID: r.BatchID, DeadlineNs: r.DeadlineNs})
 		} else {
 			kept = append(kept, r)
 		}

@@ -668,8 +668,7 @@ func TestEnableRefusesReplacedLegacyTable(t *testing.T) {
 	}
 }
 
-// The channel keeps a revocation for its retention past the deadline, and
-// at most maxRevokedKept of them.
+// The channel keeps a revocation for its retention past the deadline.
 func TestRevokedRecordRetention(t *testing.T) {
 	s := &State{}
 	revoke := func(id string, deadline time.Time, now time.Time) {
@@ -691,11 +690,8 @@ func TestRevokedRecordRetention(t *testing.T) {
 	if s.revoked("old") || s.revoked("b99") || !s.revoked("new") || len(s.Revoked) != 1 {
 		t.Fatalf("past the retention: %v", s.Revoked)
 	}
-	for i := 0; i < maxRevokedKept+1; i++ {
-		revoke(fmt.Sprintf("c%d", i), late, late.Add(time.Second))
-	}
-	if s.revoked("new") || len(s.Revoked) != maxRevokedKept {
-		t.Fatalf("past the bound: %d recorded", len(s.Revoked))
+	if s.pruneRevoked(late.Add(revokedRetention + time.Minute)); len(s.Revoked) != 0 {
+		t.Fatalf("pruned to %v", s.Revoked)
 	}
 }
 
