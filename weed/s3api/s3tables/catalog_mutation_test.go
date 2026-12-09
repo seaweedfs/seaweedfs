@@ -283,3 +283,18 @@ func TestSettleIngestStateDropsItWithTheRecord(t *testing.T) {
 	err := settleIngestState(nil, map[string][]byte{ExtendedKeyMetadata: []byte(`{}`), ExtendedKeyIngest: []byte(`not json`)})
 	assert.True(t, errors.Is(err, ErrInvalidIngestState))
 }
+
+// A delete by an older release leaves the ingest attribute behind on the
+// directory; a create takes the name over with a new incarnation.
+func TestCreateTakesOverAnOrphanIngestAttribute(t *testing.T) {
+	fs, m := startRenameManager(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	orphan, err := newIngestState(nil).Encode()
+	require.NoError(t, err)
+	fs.Put(nsPath, "left", map[string][]byte{ExtendedKeyIngest: orphan})
+
+	requireOK(t, m, fs, "CreateTable", createTableRequest(t, "ns", "left"))
+	created := fs.Get(nsPath, "left").Extended[ExtendedKeyIngest]
+	require.NotNil(t, created)
+	assert.NotEqual(t, orphan, created)
+}

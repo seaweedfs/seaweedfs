@@ -257,10 +257,13 @@ func claimExtended(extended map[string][]byte, path string, attrs map[string][]b
 		}
 	} else {
 		for _, key := range s3tablesExtendedKeys {
-			if _, ok := extended[key]; ok {
+			if _, ok := extended[key]; ok && key != ExtendedKeyIngest {
 				return fmt.Errorf("%w: %s set on %s", ErrNameTaken, key, path)
 			}
 		}
+		// An ingest attribute without a record is what a delete by an
+		// older release leaves; the incarnation it names is over.
+		delete(extended, ExtendedKeyIngest)
 	}
 	for key, data := range attrs {
 		extended[key] = data
