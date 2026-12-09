@@ -258,3 +258,39 @@ func TestChunksSurviveAMapRebuiltFromTheIndex(t *testing.T) {
 		t.Errorf("the first chunk of a cache file is gone after its map was rebuilt")
 	}
 }
+
+func TestChunkAfterATornWriteReadsBack(t *testing.T) {
+	fileName := filepath.Join(t.TempDir(), "c0_2_0")
+	v, err := LoadOrCreateChunkCacheVolume(fileName, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.WriteNeedle(1, bytes.Repeat([]byte{1}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	v.Shutdown()
+
+	// An unclean exit in the middle of a chunk leaves the file ending off a
+	// padding boundary.
+	f, err := os.OpenFile(fileName+".dat", os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte{9, 9, 9}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	v, err = LoadOrCreateChunkCacheVolume(fileName, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Shutdown()
+	data := bytes.Repeat([]byte{2}, 100)
+	if err := v.WriteNeedle(2, data); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v.GetNeedle(2); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("chunk written after a torn write reads back as %v, %v", got, err)
+	}
+}
