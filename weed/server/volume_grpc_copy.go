@@ -1197,7 +1197,17 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 
 		switch data := req.Data.(type) {
 		case *volume_server_pb.ReceiveFileRequest_Info:
-			// First message contains file info
+			if fileInfo != nil {
+				if targetFile != nil {
+					targetFile.Close()
+					targetFile = nil
+					os.Remove(filePath)
+				}
+				glog.Errorf("ReceiveFile: file info sent more than once")
+				return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+					Error: "file info must be sent only once",
+				})
+			}
 			fileInfo = data.Info
 			glog.V(1).Infof("ReceiveFile: volume %d, ext %s, collection %s, shard %d, size %d",
 				fileInfo.VolumeId, fileInfo.Ext, fileInfo.Collection, fileInfo.ShardId, fileInfo.FileSize)

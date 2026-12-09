@@ -75,3 +75,28 @@ func TestReceiveFile_EcShardStagedUntilComplete(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiveFile_RejectsSecondInfo(t *testing.T) {
+	storeDir := t.TempDir()
+	vs := &VolumeServer{store: newTraversalTestStore(storeDir)}
+	shard := filepath.Join(storeDir, "6.ec03")
+	stream := &fakeReceiveFileStream{
+		reqs: []*volume_server_pb.ReceiveFileRequest{
+			infoReq(&volume_server_pb.ReceiveFileInfo{VolumeId: 6, Ext: ".ec03", IsEcVolume: true, ShardId: 3}),
+			contentReq([]byte("shard")),
+			infoReq(&volume_server_pb.ReceiveFileInfo{VolumeId: 6, Ext: ".ecj", IsEcVolume: true}),
+			contentReq([]byte("journal")),
+		},
+	}
+	if err := vs.ReceiveFile(stream); err != nil {
+		t.Fatalf("ReceiveFile: %v", err)
+	}
+	if stream.resp == nil || stream.resp.Error == "" {
+		t.Fatalf("second info accepted: %+v", stream.resp)
+	}
+	for _, p := range []string{shard, shard + ".copying", filepath.Join(storeDir, "6.ecj")} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s left behind: %v", p, err)
+		}
+	}
+}
