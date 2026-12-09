@@ -113,31 +113,36 @@ func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryR
 	ctx := stream.Context()
 	return fs.forwardToWriteOwner(ctx, entryRouteKey(oldPath), func(owner pb.ServerAddress) error {
 		glog.V(2).InfofCtx(ctx, "StreamRenameEntry %s: forwarding to owner %s", oldPath, owner)
-		req.IsMoved = true
-		return pb.WithFilerClient(true, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
-			if err != nil {
-				return err
+		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
+	})
+}
+
+// relayStreamRenameEntry has target apply the rename and relays its responses.
+func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress) error {
+	req.IsMoved = true
+	return pb.WithFilerClient(true, 0, target, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
+		if err != nil {
+			return err
+		}
+		var lastEventTsNs int64
+		for {
+			resp, recvErr := forwarded.Recv()
+			if recvErr == io.EOF {
+				fs.awaitOwnerEvents(ctx, target, lastEventTsNs)
+				return nil
 			}
-			var lastEventTsNs int64
-			for {
-				resp, recvErr := forwarded.Recv()
-				if recvErr == io.EOF {
-					fs.awaitOwnerEvents(ctx, owner, lastEventTsNs)
-					return nil
-				}
-				if recvErr != nil {
-					return recvErr
-				}
-				if resp.EventNotification == nil {
-					lastEventTsNs = resp.TsNs
-					continue
-				}
-				if sendErr := stream.Send(resp); sendErr != nil {
-					return sendErr
-				}
+			if recvErr != nil {
+				return recvErr
 			}
-		})
+			if resp.EventNotification == nil {
+				lastEventTsNs = resp.TsNs
+				continue
+			}
+			if sendErr := stream.Send(resp); sendErr != nil {
+				return sendErr
+			}
+		}
 	})
 }
 

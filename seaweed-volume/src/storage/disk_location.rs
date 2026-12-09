@@ -16,7 +16,7 @@ use crate::config::MinFreeSpace;
 use crate::storage::erasure_coding::ec_bitrot::remove_bitrot_sidecars;
 use crate::storage::erasure_coding::ec_shard::{
     DATA_SHARDS_COUNT, ERASURE_CODING_LARGE_BLOCK_SIZE, ERASURE_CODING_SMALL_BLOCK_SIZE,
-    EcVolumeShard, ShardId,
+    EcVolumeShard, MAX_SHARD_COUNT, ShardId,
 };
 use crate::storage::erasure_coding::ec_volume::{
     ECJ_COMPACT_TMP_EXT, EcVolume, is_usable_ecx_file,
@@ -1351,7 +1351,8 @@ impl DiskLocation {
         }
 
         let shard_ids: Vec<ShardId> = shards.iter().map(|(_, sid)| *sid).collect();
-        if let Err(e) = self.mount_ec_shards(vid, collection, &shard_ids, "") {
+        let idx_dir = self.idx_directory.clone();
+        if let Err(e) = self.load_ec_shards_with_idx_dir(vid, collection, shards, &idx_dir) {
             // A mount failure (corrupt/locked .ecx, EMFILE, transient I/O) is
             // not proof the shards are disposable -- validate_ec_volume already
             // decided they may be the only copy. Release partially-mounted
@@ -1363,6 +1364,94 @@ impl DiskLocation {
             );
             self.unmount_ec_shards(vid, &shard_ids);
         }
+    }
+
+    /// Mounts `shards` one at a time against the index files in `idx_dir`,
+    /// leaving out the ones shorter than their encode, and stops on any other
+    /// error. Mirrors Go's loadEcShardsWithIdxDir.
+    pub(crate) fn load_ec_shards_with_idx_dir(
+        &mut self,
+        vid: VolumeId,
+        collection: &str,
+        shards: &[(String, ShardId)],
+        idx_dir: &str,
+    ) -> Result<(), VolumeError> {
+        for (name, shard_id) in self.skip_short_ec_shards(shards, collection, vid, idx_dir) {
+            match self.mount_ec_shards_with_idx_dir(vid, collection, &[shard_id], idx_dir, "") {
+                Ok(()) => {}
+                Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    warn!(
+                        volume_id = vid.0,
+                        "leaving ec shard {} unmounted: {}", name, e
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Leaves out the shards shorter than the size most of the volume's shard
+    /// files on this disk share, for an encode whose `.vif`, found through
+    /// `idx_dir` as the mount finds it, records no source size to check them
+    /// against (`EcVolume::add_shard` does that otherwise).
+    /// The majority counts every non-empty local shard file, mounted or not,
+    /// so a shard left out at startup stays out when a later pass retries it
+    /// alone.
+    /// Without a strict majority, or when the sibling `.vif` lookup is
+    /// ambiguous, it keeps them all. The skipped files stay on disk. Mirrors
+    /// Go's skipShortEcShards.
+    fn skip_short_ec_shards(
+        &self,
+        shards: &[(String, ShardId)],
+        collection: &str,
+        vid: VolumeId,
+        idx_dir: &str,
+    ) -> Vec<(String, ShardId)> {
+        match ec_encode_vif(&self.directory, idx_dir, &self.store_dirs, collection, vid) {
+            Ok(Some(vi)) if vi.dat_file_size > 0 => return shards.to_vec(),
+            Err(()) => return shards.to_vec(),
+            _ => {}
+        }
+        let file_name = |p: &str| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let base = volume_file_name(&self.directory, collection, vid);
+        let mut sizes: HashMap<String, u64> = HashMap::new();
+        for sid in 0..MAX_SHARD_COUNT {
+            let path = format!("{}.ec{:02}", base, sid);
+            if let Ok(m) = fs::metadata(&path)
+                && m.len() > 0
+            {
+                sizes.insert(file_name(&path), m.len());
+            }
+        }
+        let majority = sizes
+            .values()
+            .copied()
+            .find(|s| sizes.values().filter(|x| *x == s).count() * 2 > sizes.len())
+            .unwrap_or(0);
+        if majority == 0 {
+            return shards.to_vec();
+        }
+        shards
+            .iter()
+            .filter(|shard| match sizes.get(&file_name(&shard.0)) {
+                Some(&size) if size < majority => {
+                    warn!(
+                        volume_id = vid.0,
+                        "{}/{} is {} bytes, short of the {} bytes the other local shards have; leaving it unmounted",
+                        self.directory, shard.0, size, majority,
+                    );
+                    false
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect()
     }
 
     /// Mirrors `checkOrphanedShards`: if shards exist on disk without a
@@ -3045,6 +3134,240 @@ mod tests {
 
         let ec_vol = loc.find_ec_volume(vid).expect("EcVolume should be mounted");
         assert_eq!(ec_vol.shard_count(), 2, "both shards should be loaded");
+    }
+
+    fn load_short_shard_fixture(
+        tmp: &TempDir,
+        vid: VolumeId,
+        dat_file_size: i64,
+        shards: &[(ShardId, i64)],
+    ) -> (DiskLocation, String) {
+        let dir = tmp.path().to_str().unwrap();
+        let base = volume_file_name(dir, "", vid);
+        write_ec_vif(&base, dat_file_size);
+        write_sized(&format!("{}.ecx", base), 0);
+        for &(sid, size) in shards {
+            write_sized(&format!("{}.ec{:02}", base, sid), size);
+        }
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.load_existing_volumes(NeedleMapKind::InMemory).unwrap();
+        (loc, base)
+    }
+
+    fn assert_ec_shards_mounted(
+        loc: &DiskLocation,
+        vid: VolumeId,
+        base: &str,
+        mounted: &[ShardId],
+        unmounted: &[ShardId],
+    ) {
+        let ec_vol = loc.find_ec_volume(vid).expect("EcVolume should be mounted");
+        for &sid in mounted {
+            assert!(
+                ec_vol.has_shard(sid),
+                "shard {} of a consistent encode was not mounted",
+                sid
+            );
+        }
+        for &sid in unmounted {
+            assert!(!ec_vol.has_shard(sid), "short shard {} was mounted", sid);
+            assert!(
+                std::path::Path::new(&format!("{}.ec{:02}", base, sid)).exists(),
+                "short shard {} must stay on disk",
+                sid
+            );
+        }
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_skips_shard_short_of_vif_size() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(81);
+        let dat_file_size = 25 * 1024 * 1024 + 100;
+        let shard_size = 3 * 1024 * 1024;
+        let (mut loc, base) = load_short_shard_fixture(
+            &tmp,
+            vid,
+            dat_file_size,
+            &[
+                (0, shard_size),
+                (1, shard_size),
+                (2, shard_size / 2),
+                (3, shard_size),
+            ],
+        );
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 1, 3], &[2]);
+
+        let err = loc
+            .mount_ec_shards(vid, "", &[2], "")
+            .expect_err("mounting the short shard directly must fail");
+        assert!(
+            matches!(&err, VolumeError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "got {:?}",
+            err
+        );
+        assert!(!loc.find_ec_volume(vid).unwrap().has_shard(2));
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_skips_short_shard_by_majority_without_vif_size() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(82);
+        let shard_size = 3 * 1024 * 1024;
+        let (mut loc, base) = load_short_shard_fixture(
+            &tmp,
+            vid,
+            0,
+            &[
+                (0, shard_size),
+                (4, shard_size / 3),
+                (7, shard_size),
+                (11, shard_size),
+            ],
+        );
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 7, 11], &[4]);
+
+        let short = format!(
+            "{}.ec04",
+            std::path::Path::new(&base)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let idx_dir = loc.idx_directory.clone();
+        loc.load_ec_shards_with_idx_dir(vid, "", &[(short, 4)], &idx_dir)
+            .unwrap();
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 7, 11], &[4]);
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_majority_ignores_empty_shard_files() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(84);
+        let shard_size = 3 * 1024 * 1024;
+        let (loc, base) = load_short_shard_fixture(
+            &tmp,
+            vid,
+            0,
+            &[
+                (0, shard_size),
+                (1, shard_size),
+                (2, shard_size / 3),
+                (3, 0),
+            ],
+        );
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 1], &[2]);
+    }
+
+    #[test]
+    fn test_load_ec_shards_with_idx_dir_uses_owner_vif_size() {
+        let owner = TempDir::new().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(85);
+        let shard_size = 3 * 1024 * 1024;
+        let owner_dir = owner.path().to_str().unwrap();
+        let owner_base = volume_file_name(owner_dir, "", vid);
+        write_ec_vif(&owner_base, 25 * 1024 * 1024 + 100);
+        write_sized(&format!("{}.ecx", owner_base), 0);
+
+        let dir = tmp.path().to_str().unwrap();
+        let base = volume_file_name(dir, "", vid);
+        write_sized(&format!("{}.ec00", base), shard_size);
+        write_sized(&format!("{}.ec01", base), 2 * shard_size);
+        write_sized(&format!("{}.ec02", base), 2 * shard_size);
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let name = format!("{}.ec00", vid.0);
+        loc.load_ec_shards_with_idx_dir(vid, "", &[(name, 0)], owner_dir)
+            .unwrap();
+        assert_ec_shards_mounted(&loc, vid, &base, &[0], &[]);
+    }
+
+    #[test]
+    fn test_load_ec_shards_with_idx_dir_keeps_shards_when_sibling_vif_ambiguous() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(86);
+        let shard_size = 3 * 1024 * 1024;
+        let path = |name: &str| {
+            let p = tmp.path().join(name);
+            fs::create_dir_all(&p).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let (dir, sibling_a, sibling_b, idx) = (path("d"), path("a"), path("b"), path("idx"));
+        for (sibling, encode_ts_ns) in [(&sibling_a, 1), (&sibling_b, 2)] {
+            let vif = VifVolumeInfo {
+                ec_shard_config: Some(crate::storage::volume::VifEcShardConfig {
+                    data_shards: 10,
+                    parity_shards: 4,
+                    encode_ts_ns,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            fs::write(
+                format!("{}.vif", volume_file_name(sibling, "", vid)),
+                serde_json::to_string(&vif).unwrap(),
+            )
+            .unwrap();
+        }
+        write_sized(&format!("{}.ecx", volume_file_name(&idx, "", vid)), 0);
+
+        let base = volume_file_name(&dir, "", vid);
+        let local = VifVolumeInfo {
+            version: 3,
+            dat_file_size: 25 * 1024 * 1024 + 100,
+            ..Default::default()
+        };
+        fs::write(
+            format!("{}.vif", base),
+            serde_json::to_string(&local).unwrap(),
+        )
+        .unwrap();
+        write_sized(&format!("{}.ec00", base), shard_size);
+        write_sized(&format!("{}.ec01", base), 2 * shard_size);
+        write_sized(&format!("{}.ec02", base), 2 * shard_size);
+        let mut loc = DiskLocation::new(
+            &dir,
+            &idx,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.store_dirs = vec![dir.clone(), sibling_a, sibling_b];
+
+        let name = format!("{}.ec00", vid.0);
+        loc.load_ec_shards_with_idx_dir(vid, "", &[(name, 0)], &idx)
+            .unwrap();
+        assert_ec_shards_mounted(&loc, vid, &base, &[0], &[]);
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_keeps_shards_without_vif_size_or_majority() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(83);
+        let shard_size = 3 * 1024 * 1024;
+        let (loc, base) =
+            load_short_shard_fixture(&tmp, vid, 0, &[(0, shard_size), (1, shard_size / 3)]);
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 1], &[]);
     }
 
     /// Orphan shards with no `.ecx` and no `.dat` must stay on disk
