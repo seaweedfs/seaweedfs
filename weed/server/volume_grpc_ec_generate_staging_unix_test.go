@@ -45,9 +45,22 @@ func TestVolumeEcShardsGenerate_EcxUnpublishedWhileShardsEncode(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 	require.NoFileExists(t, v.IndexFileName()+".ecx")
 
-	w, err := os.OpenFile(datPath, os.O_WRONLY, 0)
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		w, err := os.OpenFile(datPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			require.NoError(t, w.Close())
+			break
+		}
+		require.ErrorIs(t, err, syscall.ENXIO)
+		select {
+		case err := <-done:
+			t.Fatalf("encode returned before opening the .dat: %v", err)
+		default:
+		}
+		require.True(t, time.Now().Before(deadline), "encode never opened the .dat")
+		time.Sleep(10 * time.Millisecond)
+	}
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
