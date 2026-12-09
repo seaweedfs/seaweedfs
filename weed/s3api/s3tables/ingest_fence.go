@@ -18,9 +18,9 @@ type IngestChannels interface {
 	// Close stops admission on the table's channel at epoch and returns the
 	// channel's head sequence. It closes from an older epoch, or again at
 	// epoch while still closed; a channel already reopened at epoch or later
-	// refuses with ErrFenceLost. deleting marks a channel whose table is
-	// being deleted.
-	Close(ctx context.Context, client filer_pb.SeaweedFilerClient, table *filer_pb.Entry, epoch uint64, deleting bool) (head uint64, err error)
+	// refuses with ErrFenceLost. deleting marks a channel whose table, at
+	// tablePath, is being deleted.
+	Close(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, table *filer_pb.Entry, epoch uint64, deleting bool) (head uint64, err error)
 	// Open reopens admission at epoch, against the schema and spec the
 	// catalog holds now. A channel at a later epoch is left alone.
 	Open(ctx context.Context, client filer_pb.SeaweedFilerClient, table *filer_pb.Entry, epoch uint64) error
@@ -219,7 +219,7 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 		return nil, releaseAfter(ctx, client, hold, err)
 	}
 	hold.Entry = entry
-	head, err := channels.Close(ctx, client, entry, hold.State.Fence.Epoch, deleting)
+	head, err := channels.Close(ctx, client, tablePath, entry, hold.State.Fence.Epoch, deleting)
 	if err != nil {
 		return nil, releaseAfter(ctx, client, hold, fmt.Errorf("close the channel: %w", err))
 	}

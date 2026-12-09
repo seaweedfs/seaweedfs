@@ -50,7 +50,7 @@ func (f *fakeChannels) channel(table *filer_pb.Entry) (*fakeChannel, string, err
 	return ch, state.LockName(), nil
 }
 
-func (f *fakeChannels) Close(_ context.Context, _ filer_pb.SeaweedFilerClient, table *filer_pb.Entry, epoch uint64, deleting bool) (uint64, error) {
+func (f *fakeChannels) Close(_ context.Context, _ filer_pb.SeaweedFilerClient, _ string, table *filer_pb.Entry, epoch uint64, deleting bool) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ch, _, err := f.channel(table)
@@ -265,7 +265,7 @@ func TestFenceExpiryRecovery(t *testing.T) {
 	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, a.State))
 	assert.Equal(t, FenceClosing, ingestOf(t, fs, "t").Fence.State, "A's late release leaves B's fence")
 	assert.False(t, testChannels.get(lockName).open)
-	_, err = testChannels.Close(ctx, fs.Client, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"), 1, false)
+	_, err = testChannels.Close(ctx, fs.Client, "", fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"), 1, false)
 	assert.ErrorIs(t, err, ErrFenceLost, "A's delayed close cannot act on epoch 2")
 
 	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, b.State))

@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
@@ -369,4 +370,43 @@ func TestRowIngestionDisable(t *testing.T) {
 	mini.drain(t, client, tbl)
 	requireRows(t, scanRows(t, f, mini.ports.filer, tbl), 1, 2, 3, 4)
 	assert.Equal(t, uint64(3), ingestState(t, f, tbl).Watermark.Sequence)
+}
+
+// A delete that removed the catalog record and stopped before discarding
+// the channel left it deleting: the sweep lists and discards it, and never
+// lists the channel of a live table, even while its delete runs.
+func TestRowIngestionSweepsADeleteCutShort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+	ctx := context.Background()
+	client := NewS3TablesClient(sharedCluster.s3Endpoint, testRegion, testAccessKey, testSecretKey)
+	f := dialFiler(t, sharedCluster.filerGrpcPort)
+	tbl := createIcebergRowsTable(t, client, "rows-sweep")
+	ch := enableRows(t, f, tbl, rowchannel.Limits{})
+	result, err := client.PutRows(tbl.arn, "", "JSON", jsonRows(1, 2))
+	requireAccepted(t, result, err, 2)
+
+	_, err = s3tables.CloseFence(ctx, f, tbl.path, "test", true, 0)
+	require.NoError(t, err)
+	found, err := rowchannel.DeletedChannels(ctx, f)
+	require.NoError(t, err)
+	assert.NotContains(t, found, ch, "the channel of a table being deleted")
+
+	// the delete removes the record under the table lock, then stops
+	lock, err := cluster.NewLockClientVia(f).NewBlockingLongLivedLockContext(ctx, ch.LockName(), "test", 0, time.Minute)
+	require.NoError(t, err)
+	resp, err := f.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: path.Dir(tbl.path), Name: path.Base(tbl.path), LockName: ch.LockName(), LockToken: lock.Token()})
+	lock.Stop()
+	require.NoError(t, err)
+	require.Empty(t, resp.GetError())
+
+	found, err = rowchannel.DeletedChannels(ctx, f)
+	require.NoError(t, err)
+	assert.Contains(t, found, ch)
+	discarded, err := rowchannel.SweepDeleted(ctx, f, ch)
+	require.NoError(t, err)
+	assert.True(t, discarded)
+	_, err = filer_pb.LookupEntry(ctx, f, &filer_pb.LookupDirectoryEntryRequest{Directory: path.Dir(ch.Root()), Name: path.Base(ch.Root())})
+	assert.True(t, errors.Is(err, filer_pb.ErrNotFound), "ingest root after the sweep: %v", err)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path"
+	"slices"
 	"testing"
 	"time"
 
@@ -93,7 +94,7 @@ func TestFenceClosesAndReopensTheChannel(t *testing.T) {
 	}
 
 	// a delayed close of epoch 1 cannot close the channel reopened at it
-	if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, h.tableEntry(t), 1, false); !errors.Is(err, s3tables.ErrFenceLost) {
+	if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, h.tableEntry(t), 1, false); !errors.Is(err, s3tables.ErrFenceLost) {
 		t.Fatalf("delayed close: %v", err)
 	}
 	if h.state(t).State != StateOpen {
@@ -209,7 +210,7 @@ func TestDiscardRemovesTheIngestRoot(t *testing.T) {
 	ctx := context.Background()
 	h.admit(t, 1)
 	entry := h.tableEntry(t)
-	if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, entry, 1, true); err != nil {
+	if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
 		t.Fatal(err)
 	}
 	if s := h.state(t); s.State != StateDeleting {
@@ -227,4 +228,153 @@ func TestDiscardRemovesTheIngestRoot(t *testing.T) {
 	if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
 		t.Fatalf("ingest root left: %+v", e)
 	}
+}
+
+// sweepFinds reports whether DeletedChannels lists the harness's channel.
+func (h *harness) sweepFinds(t *testing.T) bool {
+	t.Helper()
+	// the filer makes the parents of the channel entry; MemFiler does not
+	for dir := h.table.Root(); dir != IngestRoot; dir = path.Dir(dir) {
+		if h.fs.Get(path.Dir(dir), path.Base(dir)) == nil {
+			h.fs.Put(path.Dir(dir), path.Base(dir), nil)
+		}
+	}
+	found, err := DeletedChannels(context.Background(), h.fs.Client)
+	if err != nil {
+		t.Fatalf("deleted channels: %v", err)
+	}
+	return slices.Contains(found, h.table)
+}
+
+// A delete that removed the catalog record and stopped before its discard
+// left the channel deleting; the sweep finishes the discard.
+func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		delete func(t *testing.T, h *harness)
+	}{
+		{"record gone", func(t *testing.T, h *harness) {
+			h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
+			if err := filer_pb.DoRemove(context.Background(), h.fs.Client, path.Dir(testTablePath), path.Base(testTablePath), true, true, true, false, nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"table created again", func(t *testing.T, h *harness) {
+			putTable(t, h.fs)
+		}},
+		{"table created again and enabled", func(t *testing.T, h *harness) {
+			putTable(t, h.fs)
+			fresh, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"})
+			if err != nil || fresh == h.table {
+				t.Fatalf("enable the new table: %+v %v", fresh, err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, Limits{})
+			ctx := context.Background()
+			h.admit(t, 1)
+			h.admit(t, 2)
+			if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+				t.Fatal(err)
+			}
+			// the delete runs: the record is still there
+			if h.sweepFinds(t) {
+				t.Fatal("the sweep found the channel of a table being deleted")
+			}
+			if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); discarded || err != nil {
+				t.Fatalf("sweep while the record is there: %v %v", discarded, err)
+			}
+			// it removes the record and stops
+			tc.delete(t, h)
+			if !h.sweepFinds(t) {
+				t.Fatal("the sweep did not find the channel of a deleted table")
+			}
+			if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); !discarded || err != nil {
+				t.Fatalf("sweep: %v %v", discarded, err)
+			}
+			if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
+				t.Fatalf("ingest root left: %+v", e)
+			}
+			if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); discarded || err != nil {
+				t.Fatalf("sweep again: %v %v", discarded, err)
+			}
+		})
+	}
+}
+
+// A discard cut short after it removed the batches left the channel; the
+// sweep finishes it.
+func TestSweepFinishesADiscardCutShort(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
+	if err := filer_pb.DoRemove(ctx, h.fs.Client, path.Dir(testTablePath), path.Base(testTablePath), true, true, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeAll(ctx, h.fs.Client, h.table.Root(), batchesDir); err != nil {
+		t.Fatal(err)
+	}
+	if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); !discarded || err != nil {
+		t.Fatalf("sweep: %v %v", discarded, err)
+	}
+	if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
+		t.Fatalf("ingest root left: %+v", e)
+	}
+}
+
+// The sweep never discards a live table's channel: open, closed by a fence
+// or a disable, or left deleting by a delete that failed and was released.
+func TestSweepLeavesALiveChannel(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	live := func(when string) {
+		t.Helper()
+		if h.sweepFinds(t) {
+			t.Fatalf("%s: the sweep found a live channel", when)
+		}
+		if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); discarded || err != nil {
+			t.Fatalf("%s: sweep: %v %v", when, discarded, err)
+		}
+		if _, _, err := h.in.Read(ctx, h.table); err != nil {
+			t.Fatalf("%s: read the channel: %v", when, err)
+		}
+	}
+	live("open")
+
+	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+	if !errors.Is(err, s3tables.ErrRowsPending) || hold != nil {
+		t.Fatalf("close with a row pending: %+v %v", hold, err)
+	}
+	h.commit(t)
+	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	live("closed by a fence")
+	if err := s3tables.ReleaseFence(ctx, h.fs.Client, testTablePath, hold.State); err != nil {
+		t.Fatal(err)
+	}
+
+	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	live("deleting")
+	// the delete fails and releases its fence
+	if err := s3tables.ReleaseFence(ctx, h.fs.Client, testTablePath, hold.State); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.state(t); s.State != StateOpen || s.DeletedFrom != "" {
+		t.Fatalf("channel after a failed delete: %+v", s)
+	}
+	live("after a failed delete")
+
+	if err := Disable(ctx, h.fs.Client, testTablePath, "alice", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	live("disabled")
 }
