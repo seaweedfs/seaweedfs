@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -54,7 +55,10 @@ func TestVolumeEcShardsToVolume_FailsWhenIndexCannotBeCoLocated(t *testing.T) {
 
 	collection := "col"
 	vid := needle.VolumeId(43)
-	require.NoError(t, store.AddVolume(vid, collection, storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 3))
+	v, err := storage.NewVolume(dataDir, idxDir, collection, vid, storage.NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	v.Close()
+	require.NoError(t, store.MountVolume(vid, &collection))
 	n := &needle.Needle{Id: types.Uint64ToNeedleId(7), Cookie: 0x1234, Data: []byte("decoded needle body")}
 	n.Checksum = needle.NewCRC(n.Data)
 	_, err = store.WriteVolumeNeedle(vid, n, false, true)
