@@ -24,6 +24,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
@@ -469,12 +471,16 @@ func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
 type stampedEntryFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	storedTsNs int64
+	created    bool
 	deleted    bool
 }
 
 func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if req.Name == "" {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}, nil
+	}
+	if !f.created {
+		return nil, filer_pb.ErrNotFound
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
 		Name:       req.Name,
@@ -484,6 +490,7 @@ func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_p
 }
 
 func (f *stampedEntryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.created = true
 	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: req.Entry.Name, CommitTsNs: 100}},
 	}}, nil
@@ -1181,14 +1188,16 @@ func TestCopyMoveGuardHandler_PutStatus(t *testing.T) {
 	assert.Empty(t, w.Body.String(), "a 204 carries no body")
 }
 
-// The 204 comes from OpenFile's own bookkeeping: creating over an existing
-// entry flags the request context, a fresh create does not.
+// The 204 comes from the filer's create: replacing an existing entry (at
+// Close for a file the open found) flags the request context, a fresh create
+// does not.
 func TestWebDavFileSystem_OpenFile_PutOutcomeFlag(t *testing.T) {
 	filer := &createRecordingFiler{files: map[string]bool{"/old.txt": true}}
 	filerAddr := startFakeWebDavFiler(t, filer)
 	fs := &WebDavFileSystem{option: &WebDavOption{
 		Filer:          filerAddr,
 		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		MaxMB:          1,
 	}}
 
 	open := func(name string) bool {
@@ -1307,6 +1316,386 @@ func TestWebDavBasicAuth(t *testing.T) {
 	if _, ok := open.Handler.(basicAuthHandler); ok {
 		t.Fatalf("Basic Auth is on without a password")
 	}
+}
+
+// cutBody is a PUT body that runs atStart before its first byte, sends data,
+// then runs atEnd while the upload is still open and ends with err: io.EOF
+// for a whole body, another error for a client that went away
+type cutBody struct {
+	data    string
+	atStart func()
+	atEnd   func()
+	err     error
+}
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	if b.atStart != nil {
+		b.atStart()
+		b.atStart = nil
+	}
+	if b.data != "" {
+		n := copy(p, b.data)
+		b.data = b.data[n:]
+		return n, nil
+	}
+	if b.atEnd != nil {
+		b.atEnd()
+		b.atEnd = nil
+	}
+	return 0, b.err
+}
+
+// A PUT cut short replaces nothing: a replaced file stays as it was, a new
+// one keeps the bytes that arrived, without the client's mtime, unless
+// another writer stored over it meanwhile. The old file stays in place until
+// a replacing PUT completes.
+func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
+	const ocMtime = 1577836800
+	big := strings.Repeat("x", 1<<20+10) // crosses a buffer flush
+	cut := io.ErrUnexpectedEOF
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		body     string
+		err      error
+		storeAt  func(*cutBody) *func() // another writer stores the path at that moment
+		wantCode int
+		wantSize int64 // size of the entry committed; -1 for none
+		// chunks the PUT saved but did not store, which it deletes
+		wantDeleted []string
+	}{
+		{name: "replace cut short", existing: true, body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
+		{name: "replace cut short after a flush", existing: true, body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid(1)}},
+		{name: "replace completes", existing: true, body: "new-file", err: io.EOF, wantCode: http.StatusNoContent, wantSize: 8},
+		{name: "new file cut short", body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 8},
+		{name: "new file cut short after a flush", body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: int64(len(big))},
+		{name: "new file cut before any byte", body: "", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 0},
+		{name: "new file stored over meanwhile", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atEnd }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid(1)}},
+		{name: "new file stored over before its first byte", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atStart }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := newUploadFiler(t)
+			filer.existing = map[string]*filer_pb.Entry{}
+			if tc.existing {
+				filer.files = map[string]bool{"/f.txt": true}
+				filer.existing["/f.txt"] = &filer_pb.Entry{
+					Name:       "f.txt",
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3, Mtime: 1000},
+					Chunks:     []*filer_pb.FileChunk{{FileId: "1,01", Size: 3}},
+				}
+			}
+			body := &cutBody{data: tc.body, err: tc.err, atEnd: func() {
+				if tc.existing && filer.req != nil {
+					t.Error("the old file was replaced before the body arrived")
+				}
+			}}
+			if tc.storeAt != nil {
+				*tc.storeAt(body) = func() {
+					filer.existing["/f.txt"] = &filer_pb.Entry{
+						Name:       "f.txt",
+						CommitTsNs: 7,
+						Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+						Chunks:     []*filer_pb.FileChunk{{FileId: "9,09", Size: 3}},
+					}
+				}
+			}
+			volume := startDeleteRecordingVolume(t, filer)
+			fs := newTestDavFS(t, filer)
+			fs.option.MaxMB = 1
+			start := time.Now().Unix()
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			req.Header.Set("X-OC-Mtime", fmt.Sprint(ocMtime))
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds())
+			committed := filer.updated
+			if tc.existing && filer.req != nil {
+				committed = filer.req.Entry
+			}
+			if tc.wantSize < 0 {
+				assert.Nil(t, committed, "committed an entry")
+				return
+			}
+			if !assert.NotNil(t, committed, "committed no entry") {
+				return
+			}
+			assert.EqualValues(t, tc.wantSize, committed.Attributes.FileSize)
+			if tc.wantSize > 0 {
+				assert.Equal(t, util.Md5([]byte(tc.body[:tc.wantSize])), committed.Attributes.Md5)
+			}
+			if tc.err == io.EOF {
+				assert.EqualValues(t, ocMtime, committed.Attributes.Mtime)
+			} else {
+				assert.GreaterOrEqual(t, committed.Attributes.Mtime, start, "kept the client's mtime")
+			}
+		})
+	}
+}
+
+// a file stored over an interrupted new file's placeholder while its tail
+// uploads is not overwritten by the bytes that arrived
+func TestPutCutShortNewFileStoredOverDuringTheCommit(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.existing = map[string]*filer_pb.Entry{}
+	filer.beforeUpdate = func() {
+		filer.existing["/f.txt"] = &filer_pb.Entry{Name: "f.txt", CommitTsNs: 7, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	}
+	volume := startDeleteRecordingVolume(t, filer)
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	body := &cutBody{data: strings.Repeat("x", 1<<20+10), err: io.ErrUnexpectedEOF}
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	assert.Nil(t, filer.updated, "stored the bytes that arrived over the other writer's file")
+	assert.ElementsMatch(t, []string{uploadFid(1), uploadFid(2)}, volume.fileIds())
+}
+
+// appearingFiler stores /f.txt as another writer just before the first create
+type appearingFiler struct {
+	*uploadFiler
+	stored bool
+}
+
+func (f *appearingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if !f.stored {
+		f.stored = true
+		f.files["/f.txt"] = true
+		f.existing["/f.txt"] = &filer_pb.Entry{Name: "f.txt", CommitTsNs: 7, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	}
+	return f.uploadFiler.CreateEntry(ctx, req)
+}
+
+// a file stored between the PUT's lookup and its create is replaced only
+// when the body arrives in full
+func TestPutNewFileStoredBeforeTheCreate(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		wantCode int
+	}{
+		{err: io.ErrUnexpectedEOF, wantCode: http.StatusMethodNotAllowed},
+		{err: io.EOF, wantCode: http.StatusNoContent},
+	} {
+		t.Run(fmt.Sprint(tc.err), func(t *testing.T) {
+			filer := &appearingFiler{uploadFiler: newUploadFiler(t)}
+			filer.files = map[string]bool{}
+			filer.existing = map[string]*filer_pb.Entry{}
+			rec := httptest.NewRecorder()
+			davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", &cutBody{data: "new", err: tc.err}))
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			if tc.err == io.EOF {
+				assert.False(t, filer.req.OExcl, "the replace was not stored")
+				assert.EqualValues(t, 3, filer.req.Entry.Attributes.FileSize)
+			} else {
+				assert.True(t, filer.req.OExcl, "the other writer's file was replaced")
+				assert.Nil(t, filer.updated, "stored the bytes that arrived over the other writer's file")
+			}
+		})
+	}
+}
+
+// a file deleted while its replacement arrives is stored again, and the PUT
+// answers for what it stored
+func TestPutReplaceOfAFileDeletedMeanwhile(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.files = map[string]bool{"/f.txt": true}
+	filer.existing = map[string]*filer_pb.Entry{"/f.txt": {Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}}
+	body := &cutBody{data: "new", err: io.EOF, atEnd: func() {
+		delete(filer.files, "/f.txt")
+		delete(filer.existing, "/f.txt")
+	}}
+	rec := httptest.NewRecorder()
+	davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+	assert.Equal(t, http.StatusCreated, rec.Code)
+	if assert.NotNil(t, filer.req) {
+		assert.EqualValues(t, 3, filer.req.Entry.Attributes.FileSize)
+	}
+}
+
+// a replace whose last flush fails stores nothing and deletes the chunk
+// flushed before it
+func TestPutReplaceLastFlushFails(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.files = map[string]bool{"/f.txt": true}
+	filer.existing = map[string]*filer_pb.Entry{"/f.txt": {Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}}
+	uploads := 0
+	volumeHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		if uploads++; uploads > 1 {
+			http.Error(w, "refused", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"size":%d}`, n)
+	}))
+	t.Cleanup(volumeHTTP.Close)
+	filer.volume = strings.TrimPrefix(volumeHTTP.URL, "http://")
+	volume := startDeleteRecordingVolume(t, filer)
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	body := strings.NewReader(strings.Repeat("x", 1<<20+10)) // crosses a buffer flush
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	assert.Nil(t, filer.req, "replaced the file")
+	assert.Equal(t, []string{uploadFid(1)}, volume.fileIds())
+}
+
+// a replacing PUT that Close refuses to store stores nothing and deletes the
+// chunks it saved; a folder deleted while the body arrived is not brought
+// back by the create at Close
+func TestPutReplaceRefusedAtClose(t *testing.T) {
+	big := strings.Repeat("x", 1<<20+10) // crosses a buffer flush
+	for _, tc := range []struct {
+		name    string
+		change  func(*uploadFiler)
+		refused bool // the filer refuses the create at Close
+	}{
+		{name: "folder deleted", change: func(f *uploadFiler) { delete(f.dirs, "/d") }},
+		{name: "file replaced by a folder", refused: true, change: func(f *uploadFiler) {
+			delete(f.existing, "/d/f.txt")
+			delete(f.files, "/d/f.txt")
+			f.dirs["/d/f.txt"] = true
+		}},
+		{name: "file locked", change: func(f *uploadFiler) {
+			f.existing["/d/f.txt"].Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filer := newUploadFiler(t)
+			filer.dirs["/d"] = true
+			filer.files = map[string]bool{"/d/f.txt": true}
+			filer.existing = map[string]*filer_pb.Entry{"/d/f.txt": {
+				Name:       "f.txt",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+			}}
+			volume := startDeleteRecordingVolume(t, filer)
+			fs := newTestDavFS(t, filer)
+			fs.option.MaxMB = 1
+			body := &cutBody{data: big, err: io.EOF, atEnd: func() { tc.change(filer) }}
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/d/f.txt", body))
+
+			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+			if tc.refused {
+				assert.True(t, filer.dirs["/d/f.txt"], "the create at Close stored the file")
+			} else {
+				assert.Nil(t, filer.req, "the create at Close stored the file")
+			}
+			assert.ElementsMatch(t, []string{uploadFid(1), uploadFid(2)}, volume.fileIds())
+		})
+	}
+}
+
+// A lock taken while Close uploads a manifest still refuses the commit, and
+// the manifest goes with the chunk the open flushed
+func TestCloseRefusesALockTakenDuringTheManifestUpload(t *testing.T) {
+	stub := newUploadFiler(t)
+	existing := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}
+	for i := 1; i <= filer.SmallChunkManifestBatch; i++ {
+		existing.Chunks = append(existing.Chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%x", i), Offset: int64(i), Size: 1})
+	}
+	existing.Attributes.FileSize = uint64(len(existing.Chunks) + 1)
+	stub.existing = map[string]*filer_pb.Entry{"/f.txt": existing}
+	uploads := 0
+	volumeHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		if uploads++; uploads == 2 { // the manifest, after the flushed chunk
+			existing.Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
+		}
+		fmt.Fprintf(w, `{"size":%d}`, n)
+	}))
+	t.Cleanup(volumeHTTP.Close)
+	stub.volume = strings.TrimPrefix(volumeHTTP.URL, "http://")
+	volume := startDeleteRecordingVolume(t, stub)
+	fs := newTestDavFS(t, stub)
+	fs.option.MaxMB = 1
+
+	f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	assert.Error(t, f.Close())
+	assert.Equal(t, 2, uploads)
+	assert.Nil(t, stub.updated, "Close stored the file under a legal hold")
+	assert.ElementsMatch(t, []string{uploadFid(1), uploadFid(2)}, volume.fileIds())
+}
+
+// deleteRecordingVolume is a volume server's gRPC side that records the
+// chunks deleted from it
+type deleteRecordingVolume struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	mu      sync.Mutex
+	deleted []string
+}
+
+func (v *deleteRecordingVolume) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.deleted = append(v.deleted, req.FileIds...)
+	resp := &volume_server_pb.BatchDeleteResponse{}
+	for _, id := range req.FileIds {
+		resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{FileId: id, Status: http.StatusAccepted})
+	}
+	return resp, nil
+}
+
+func (v *deleteRecordingVolume) fileIds() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.deleted...)
+}
+
+// startDeleteRecordingVolume serves the gRPC side of filer's stand-in volume
+// server, which its volume lookups then report
+func startDeleteRecordingVolume(t *testing.T, filer *uploadFiler) *deleteRecordingVolume {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := &deleteRecordingVolume{}
+	srv := grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(srv, volume)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	filer.volumeGrpcPort = uint32(lis.Addr().(*net.TCPAddr).Port)
+	return volume
+}
+
+// x/net closes the file after a failed write too; what the buffer still
+// holds must not replace the old file
+func TestPutWriteFailureKeepsOldFile(t *testing.T) {
+	committed := false
+	f := &WebDavFile{
+		replacing: true,
+		bufWriter: buffered_writer.NewBufferedWriteCloser(4),
+		entry:     &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}},
+	}
+	flushes := 0
+	f.bufWriter.FlushFunc = func([]byte, int64) error {
+		if flushes++; flushes == 1 {
+			return fmt.Errorf("volume unavailable")
+		}
+		return nil
+	}
+	f.bufWriter.CloseFunc = func() error {
+		committed = true
+		return nil
+	}
+	if _, err := f.Write([]byte("abcd")); err == nil {
+		t.Fatal("the write did not fail")
+	}
+	assert.Error(t, f.Close())
+	assert.False(t, committed, "a failed upload replaced the old file")
 }
 
 // readRecordingFS records which paths webdav reads content from.
