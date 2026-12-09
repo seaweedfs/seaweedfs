@@ -812,8 +812,17 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 // contentETag is the filer ETag when it tells contents apart: one built from
 // chunks stored without a digest is shared by every file with as many chunks,
 // and one for inline content by every inline file, so those are tagged by the
-// inline bytes or by where the chunks are stored.
+// inline bytes or by where the chunks are stored. Inline content of another
+// size than the file (an SFTP setstat changes only the size) is tagged with
+// the size as well, which changes what is read; an MD5 stored with it may be
+// of the content alone.
 func contentETag(entry *filer_pb.Entry) string {
+	if inlineContentResized(entry) {
+		h := util.NewMd5()
+		fmt.Fprintf(h, "%d;", filer.FileSize(entry))
+		h.Write(entry.Content)
+		return fmt.Sprintf("resized-%x", h.Sum(nil))
+	}
 	if entry.Attributes == nil || entry.Attributes.Md5 == nil {
 		if len(entry.Content) > 0 {
 			return util.Md5String(entry.Content)
@@ -825,6 +834,12 @@ func contentETag(entry *filer_pb.Entry) string {
 		}
 	}
 	return filer.ETag(entry)
+}
+
+// inlineContentResized reports whether entry is a file stored inline whose
+// size is not its content's: it reads cut, or followed by zeros.
+func inlineContentResized(entry *filer_pb.Entry) bool {
+	return len(entry.Content) > 0 && len(entry.GetChunks()) == 0 && filer.FileSize(entry) != uint64(len(entry.Content))
 }
 
 // chunkLayoutETag tags chunks by their file ids and placement: rewritten
@@ -1019,16 +1034,22 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 		return 0, errEncryptedContent
 	}
 	fileSize := int64(filer.FileSize(f.entry))
-	if fileSize == 0 {
+	if f.off >= fileSize {
 		return 0, io.EOF
 	}
-	if len(f.entry.Content) > 0 {
-		if f.off >= int64(len(f.entry.Content)) {
-			return 0, io.EOF
-		}
-		readSize = copy(p, f.entry.Content[f.off:])
+	// Inline content is the file's first bytes, up to its size (a size-only
+	// shrink leaves the content); a larger size reads as zeros after it, from
+	// the chunk reader below.
+	if content := f.entry.Content; f.off < int64(len(content)) {
+		readSize = copy(p, content[f.off:min(int64(len(content)), fileSize)])
 		f.off += int64(readSize)
 		return readSize, nil
+	} else if len(content) > 0 && len(f.entry.GetChunks()) > 0 {
+		// Content next to chunks means different things to different
+		// writers: the chunks after it (a mount), or stale chunks a rewrite
+		// of the content left behind (filer.SaveInsideFiler). Serve the
+		// content alone, as before.
+		return 0, io.EOF
 	}
 	if f.visibleIntervals == nil {
 		f.visibleIntervals, err = filer.NonOverlappingVisibleIntervals(f.ctx, f.fs.filerClient.GetLookupFileIdFunction(), f.entry.GetChunks(), 0, fileSize)
@@ -1105,19 +1126,25 @@ func (f *WebDavFile) Seek(offset int64, whence int) (int64, error) {
 
 	ctx := f.requestContext()
 
-	var err error
+	base := f.off
 	switch whence {
 	case io.SeekStart:
-		f.off = 0
+		base = 0
+	case io.SeekCurrent:
 	case io.SeekEnd:
-		if fi, err := f.fs.stat(ctx, f.name); err != nil {
-			return 0, err
-		} else {
-			f.off = fi.Size()
+		fi, err := f.fs.stat(ctx, f.name)
+		if err != nil {
+			return f.off, err
 		}
+		base = fi.Size()
+	default:
+		return f.off, fmt.Errorf("seek %s: invalid whence %d", f.name, whence)
 	}
-	f.off += offset
-	return f.off, err
+	if base < 0 || offset < -base || offset > math.MaxInt64-base {
+		return f.off, fmt.Errorf("seek %s: position %d%+d is out of range", f.name, base, offset)
+	}
+	f.off = base + offset
+	return f.off, nil
 }
 
 func (f *WebDavFile) Stat() (os.FileInfo, error) {

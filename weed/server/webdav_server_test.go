@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"golang.org/x/net/webdav"
@@ -84,6 +86,29 @@ func TestToFileInfoETag(t *testing.T) {
 	}
 	if hello, world := inline("hello"), inline("world"); hello == "" || hello == world {
 		t.Errorf("inline contents of one size and mtime got etags %q and %q; a replace would answer 304", hello, world)
+	}
+	// what inline content reads as changes with the file's size
+	sized := func(size uint64) string {
+		entry := file()
+		entry.Content = []byte("hello")
+		entry.Attributes.FileSize = size
+		return toFileInfo("/f", entry).etag
+	}
+	if whole, grown := sized(5), sized(9); whole == grown {
+		t.Errorf("inline content grown by a size change kept etag %q", whole)
+	}
+	stored := file()
+	stored.Content, stored.Attributes.FileSize, stored.Attributes.Md5 = []byte("hello world"), 5, util.Md5([]byte("hello world"))
+	if etag := toFileInfo("/f", stored).etag; etag == util.Md5String(stored.Content) {
+		t.Errorf("inline content cut by a size change kept the stored md5 %q", etag)
+	}
+	// whole inline content never gets a resized file's tag, whatever it spells
+	for _, content := range []string{"resized;9;hello", "9;hello"} {
+		whole := file()
+		whole.Content, whole.Attributes.FileSize = []byte(content), uint64(len(content))
+		if etag := toFileInfo("/f", whole).etag; etag == sized(9) {
+			t.Errorf("inline content %q got the etag of hello resized to 9: %q", content, etag)
+		}
 	}
 	withMd5 := file("")
 	withMd5.Attributes.Md5 = []byte{0xab}
@@ -298,6 +323,91 @@ func TestWebDavFile_Read_InlineContent(t *testing.T) {
 	n, err := f.Read(buf)
 	assert.NoError(t, err)
 	assert.Equal(t, "inl", string(buf[:n]))
+}
+
+// A file's size can differ from its inline content: an SFTP setstat changes
+// only the size. The file is its size, with the content as its first bytes
+// and zeros after.
+func TestWebDavGetInlineContentReadsFileSize(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		size    uint64
+		want    string
+	}{
+		{"content shorter than the size", "hello", 9, "hello\x00\x00\x00\x00"},
+		{"content longer than the size", "hello world", 5, "hello"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{Name: "f", Content: []byte(tt.content), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: tt.size}}
+			fake, _ := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/buckets/b/f": entry})
+			davFs, err := NewWebDavFileSystem(&WebDavOption{Filer: fake.option.Filer, GrpcDialOption: fake.option.GrpcDialOption, CacheDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(davFs.(*WebDavFileSystem).filerClient.Close)
+			h := davHandler(davFs)
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/buckets/b/f", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, fmt.Sprint(len(tt.want)), rec.Header().Get("Content-Length"))
+			assert.Equal(t, tt.want, rec.Body.String())
+			// a client that cached the content as it was before the size
+			// changed must not get a 304
+			assert.NotEqual(t, `"`+util.Md5String([]byte(tt.content))+`"`, rec.Header().Get("ETag"))
+
+			// every range, so reads start inside the content and after it
+			for start := 0; start < len(tt.want); start++ {
+				req := httptest.NewRequest(http.MethodGet, "/buckets/b/f", nil)
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusPartialContent, rec.Code, "range from %d", start)
+				assert.Equal(t, tt.want[start:], rec.Body.String(), "range from %d", start)
+			}
+
+			// one byte at a time through the file, then EOF at the size
+			f, err := davFs.OpenFile(context.Background(), "/buckets/b/f", os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			got, err := io.ReadAll(iotest.OneByteReader(f))
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, string(got))
+
+			// a seek before the start is refused and leaves the position
+			pos, err := f.Seek(-1, io.SeekStart)
+			assert.Error(t, err)
+			assert.Equal(t, int64(len(tt.want)), pos)
+			// as are a seek past the largest offset and an unknown whence
+			_, err = f.Seek(math.MaxInt64, io.SeekCurrent)
+			assert.Error(t, err)
+			_, err = f.Seek(0, 7)
+			assert.Error(t, err)
+		})
+	}
+}
+
+// Content next to chunks may be a rewrite that left the old chunks behind
+// (filer.SaveInsideFiler), so it is read alone, without fetching the chunks.
+func TestWebDavFile_Read_InlineContentNextToChunks(t *testing.T) {
+	entry := &filer_pb.Entry{
+		Name:       "f",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 3},
+		Content:    []byte("new"),
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,1679011dc64abd40", Offset: 0, Size: 1 << 20}},
+	}
+	filerAddr := startFakeWebDavFiler(t, &noVolumeFiler{})
+	fc := wdclient.NewFilerClient([]pb.ServerAddress{filerAddr}, grpc.WithTransportCredentials(insecure.NewCredentials()), "")
+	t.Cleanup(fc.Close)
+	f := &WebDavFile{fs: &WebDavFileSystem{filerClient: fc}, name: "/f", entry: entry, ctx: context.Background()}
+
+	got, err := io.ReadAll(f)
+	assert.NoError(t, err)
+	assert.Equal(t, "new", string(got))
 }
 
 // MKCOL paths end in "/"; the entry must be created under its own name, not as "" inside itself.
