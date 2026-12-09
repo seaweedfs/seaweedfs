@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -843,5 +844,118 @@ func TestLiveLockOwnerReadDuringRenewal(t *testing.T) {
 		default:
 			_ = lock.LockOwner()
 		}
+	}
+}
+
+// A holder reads the token for its lock-checked writes while the renewal
+// goroutine rotates it.
+func TestLiveLockTokenReadDuringRenewal(t *testing.T) {
+	lock := newGrantingLockClient(t).NewShortLivedLock("test-key", "test-owner")
+	if lock == nil {
+		t.Fatal("lock not granted")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			lock.AttemptToLock(5 * time.Second)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if got := lock.Token(); got != "tok" {
+				t.Fatalf("token = %q, want tok", got)
+			}
+			return
+		default:
+			_ = lock.Token()
+		}
+	}
+}
+
+type countingLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	locks, unlocks atomic.Int32
+}
+
+func (s *countingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	s.locks.Add(1)
+	return &filer_pb.LockResponse{RenewToken: fmt.Sprintf("tok-%d", s.locks.Load()), LockOwner: req.Owner, LockHostMovedTo: "127.0.0.1:1.1"}, nil
+}
+
+func (s *countingLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	s.unlocks.Add(1)
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+// A lock taken through a filer client acquires, renews and releases through
+// that client, even when the filer names another primary: it forwards.
+func TestLockClientViaFilerClient(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &countingLockFiler{}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	lock, err := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn)).NewBlockingLongLivedLockWithin("test-key", "test-owner", 2*time.Second, time.Second)
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	if lock.Key() != "test-key" || lock.Token() != "tok-1" {
+		t.Fatalf("key %q token %q", lock.Key(), lock.Token())
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if err := lock.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if server.locks.Load() < 2 || server.unlocks.Load() != 1 {
+		t.Fatalf("locks %d unlocks %d, want a renewal and one release", server.locks.Load(), server.unlocks.Load())
+	}
+}
+
+type ownedLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (ownedLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{Error: "lock already owned by other"}, nil
+}
+
+// A blocking acquisition stops waiting for another owner when its context
+// ends.
+func TestBlockingLockStopsWithItsContext(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, ownedLockFiler{})
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	lock, err := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn)).NewBlockingLongLivedLockContext(ctx, "test-key", "test-owner", 0, 0)
+	if lock != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock %v err %v, want the context's error", lock, err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("returned %s after the context ended", elapsed)
 	}
 }
