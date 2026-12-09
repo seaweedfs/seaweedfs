@@ -31,7 +31,10 @@ func TestStagingFileTarget(t *testing.T) {
 		"7.copying":              "",
 		"c_x.dat.tmp":            "",
 		"vol_dir.uuid":           "",
-		"c_7.dat.tmp.notdigits1": "c_7.dat",
+		"c_7.dat.tmp.notdigits1": "",
+		"7.vif.tmp.12.3":         "7.vif",
+		"7.dat.tmp.photos_9.dat": "",
+		"7.dat.tmp.":             "",
 	}
 	for name, want := range cases {
 		if got := stagingFileTarget(name); got != want {

@@ -35,6 +35,11 @@ func stagingFileTarget(name string) string {
 		if i <= 0 {
 			return ""
 		}
+		for _, part := range strings.Split(name[i+len(".tmp."):], ".") {
+			if !isAllDigits(part) {
+				return ""
+			}
+		}
 		target = name[:i]
 	}
 	target = strings.TrimSuffix(target, ".mirror")

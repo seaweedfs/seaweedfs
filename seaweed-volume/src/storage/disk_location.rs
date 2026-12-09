@@ -1765,7 +1765,13 @@ fn staging_file_target(name: &str) -> Option<&str> {
     let mut target = [".copying", ".rebuilding", ".tmp"]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
-        .or_else(|| name.rfind(".tmp.").map(|i| &name[..i]))?;
+        .or_else(|| {
+            let i = name.rfind(".tmp.")?;
+            name[i + ".tmp.".len()..]
+                .split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| &name[..i])
+        })?;
     target = target.strip_suffix(".mirror").unwrap_or(target);
     if let Some(i) = target.rfind('.') {
         let ext = &target[i + 1..];
@@ -1805,6 +1811,10 @@ mod tests {
             ("c_7.ec03.mirror.tmp", Some("c_7.ec03")),
             ("c_7.ec03.12.copying", Some("c_7.ec03")),
             ("7.vif.tmp.123456", Some("7.vif")),
+            ("7.vif.tmp.12.3", Some("7.vif")),
+            ("7.dat.tmp.photos_9.dat", None),
+            ("c_7.dat.tmp.notdigits1", None),
+            ("7.dat.tmp.", None),
             ("7.ec01.rebuilding", Some("7.ec01")),
             ("7.dat.copying", Some("7.dat")),
             ("7.ecj.compact.tmp", None),
