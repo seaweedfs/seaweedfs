@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -87,6 +88,13 @@ func tableLocation(getResp s3tables.GetTableResponse, bucketName string, namespa
 		return location
 	}
 	return fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+}
+
+// legacyTableUUID stands in for the UUID of a table whose record carries
+// neither one nor metadata. It is derived from the table's location, so every
+// load and commit sees the same table until a commit stores it.
+func legacyTableUUID(location string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(location))
 }
 
 // accessDelegationHeader is how a client asks the catalog to hand back storage

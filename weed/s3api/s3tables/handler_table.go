@@ -147,17 +147,27 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	if metadataLocation == "" && req.Format == FormatIceberg {
 		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, tableName, uuid.NewString())
 	}
+	// An Iceberg table the catalog did not create keeps a UUID from here on, so
+	// every load and commit sees the same table, and gets its first metadata
+	// when it declares a schema.
 	tableMetadata := req.Metadata
-	if schema != nil && warehouseLocation != "" {
-		tableUUID := uuid.New()
-		fullMetadata, err := newIcebergMetadata(schema, warehouseLocation, tableUUID)
-		if err != nil {
-			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, fmt.Sprintf("invalid schema: %v", err))
-			return err
+	if warehouseLocation != "" && (req.Metadata == nil || len(req.Metadata.FullMetadata) == 0) {
+		var icebergMetadata IcebergMetadata
+		if req.Metadata != nil && req.Metadata.Iceberg != nil {
+			icebergMetadata = *req.Metadata.Iceberg
 		}
-		icebergMetadata := *req.Metadata.Iceberg
+		tableUUID, parseErr := uuid.Parse(icebergMetadata.TableUUID)
+		if parseErr != nil {
+			tableUUID = uuid.New()
+		}
 		icebergMetadata.TableUUID = tableUUID.String()
-		tableMetadata = &TableMetadata{Iceberg: &icebergMetadata, FullMetadata: fullMetadata}
+		tableMetadata = &TableMetadata{Iceberg: &icebergMetadata}
+		if schema != nil {
+			if tableMetadata.FullMetadata, err = newIcebergMetadata(schema, warehouseLocation, tableUUID); err != nil {
+				h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, fmt.Sprintf("invalid schema: %v", err))
+				return err
+			}
+		}
 	}
 	root := CatalogRecordRoot(bucketName, tablePath, metadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {

@@ -303,7 +303,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if tableUUID == uuid.Nil {
-			tableUUID = generatedLegacyUUID
+			tableUUID = legacyTableUUID(location)
 		}
 		if currentMetadata == nil {
 			currentMetadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)

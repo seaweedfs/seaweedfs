@@ -190,7 +190,7 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		}
 	}
 	if tableUUID == uuid.Nil {
-		tableUUID = uuid.New()
+		tableUUID = legacyTableUUID(location)
 	}
 	if currentMetadata == nil {
 		currentMetadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
