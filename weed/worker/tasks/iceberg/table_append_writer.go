@@ -21,6 +21,7 @@ import (
 type tableRows interface {
 	Len() int
 	Size() int64
+	// WriteParquet writes the rows held and, on success, holds none after.
 	WriteParquet() ([]byte, error)
 }
 
