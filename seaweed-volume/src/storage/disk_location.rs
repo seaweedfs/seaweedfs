@@ -1376,7 +1376,7 @@ impl DiskLocation {
         shards: &[(String, ShardId)],
         idx_dir: &str,
     ) -> Result<(), VolumeError> {
-        for (name, shard_id) in self.skip_short_ec_shards(shards, collection, vid) {
+        for (name, shard_id) in self.skip_short_ec_shards(shards, collection, vid, idx_dir) {
             match self.mount_ec_shards_with_idx_dir(vid, collection, &[shard_id], idx_dir, "") {
                 Ok(()) => {}
                 Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -1392,8 +1392,9 @@ impl DiskLocation {
     }
 
     /// Leaves out the shards shorter than the size most of the volume's shard
-    /// files on this disk share, for an encode whose `.vif` records no source
-    /// size to check them against (`EcVolume::add_shard` does that otherwise).
+    /// files on this disk share, for an encode whose `.vif`, found through
+    /// `idx_dir` as the mount finds it, records no source size to check them
+    /// against (`EcVolume::add_shard` does that otherwise).
     /// The majority counts every non-empty local shard file, mounted or not,
     /// so a shard left out at startup stays out when a later pass retries it
     /// alone.
@@ -1404,17 +1405,12 @@ impl DiskLocation {
         shards: &[(String, ShardId)],
         collection: &str,
         vid: VolumeId,
+        idx_dir: &str,
     ) -> Vec<(String, ShardId)> {
-        let recorded = ec_encode_vif(
-            &self.directory,
-            &self.idx_directory,
-            &self.store_dirs,
-            collection,
-            vid,
-        )
-        .ok()
-        .flatten()
-        .map_or(0, |vi| vi.dat_file_size);
+        let recorded = ec_encode_vif(&self.directory, idx_dir, &self.store_dirs, collection, vid)
+            .ok()
+            .flatten()
+            .map_or(0, |vi| vi.dat_file_size);
         if recorded > 0 {
             return shards.to_vec();
         }
@@ -3271,6 +3267,38 @@ mod tests {
             ],
         );
         assert_ec_shards_mounted(&loc, vid, &base, &[0, 1], &[2]);
+    }
+
+    #[test]
+    fn test_load_ec_shards_with_idx_dir_uses_owner_vif_size() {
+        let owner = TempDir::new().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(85);
+        let shard_size = 3 * 1024 * 1024;
+        let owner_dir = owner.path().to_str().unwrap();
+        let owner_base = volume_file_name(owner_dir, "", vid);
+        write_ec_vif(&owner_base, 25 * 1024 * 1024 + 100);
+        write_sized(&format!("{}.ecx", owner_base), 0);
+
+        let dir = tmp.path().to_str().unwrap();
+        let base = volume_file_name(dir, "", vid);
+        write_sized(&format!("{}.ec00", base), shard_size);
+        write_sized(&format!("{}.ec01", base), 2 * shard_size);
+        write_sized(&format!("{}.ec02", base), 2 * shard_size);
+        let mut loc = DiskLocation::new(
+            dir,
+            dir,
+            10,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let name = format!("{}.ec00", vid.0);
+        loc.load_ec_shards_with_idx_dir(vid, "", &[(name, 0)], owner_dir)
+            .unwrap();
+        assert_ec_shards_mounted(&loc, vid, &base, &[0], &[]);
     }
 
     #[test]
