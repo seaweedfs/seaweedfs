@@ -212,6 +212,10 @@ func (cr *s3ChunkedReader) readS3ChunkHeader() {
 
 	// Save the incoming chunk signature.
 	if hexChunkSignature == nil {
+		if cr.cred != nil {
+			cr.err = errors.New(s3err.ErrMsgChunkSignatureMismatch)
+			return
+		}
 		// We are using unsigned streaming upload.
 		cr.chunkSignature = ""
 	} else {
@@ -299,10 +303,10 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 			}
 
 			// If we're using unsigned streaming upload, there is no signature to verify at each chunk.
-			if cr.lastChunk && cr.hasTrailer {
-				cr.state = readTrailerChunk
-			} else if cr.chunkSignature != "" {
+			if cr.chunkSignature != "" {
 				cr.state = verifyChunk
+			} else if cr.lastChunk && cr.hasTrailer {
+				cr.state = readTrailerChunk
 			} else {
 				cr.state = readChunkHeader
 			}
@@ -419,7 +423,9 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 
 			// Common cleanup and state transition for both signed and unsigned streaming
 			cr.chunkSHA256Writer.Reset()
-			if cr.lastChunk {
+			if cr.lastChunk && cr.hasTrailer {
+				cr.state = readTrailerChunk
+			} else if cr.lastChunk {
 				cr.state = eofChunk
 			} else {
 				cr.state = readChunkHeader
