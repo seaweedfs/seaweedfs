@@ -552,7 +552,7 @@ func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 // sentinel of its code.
 func filerResponseError(code filer_pb.FilerError, msg string) error {
 	if sentinel := filer_pb.FilerErrorToSentinel(code); sentinel != nil {
-		return fmt.Errorf("%w: %s", sentinel, msg)
+		return fmt.Errorf("%w%s", sentinel, strings.TrimPrefix(": "+msg, ": "+sentinel.Error()))
 	}
 	return errors.New(msg)
 }
