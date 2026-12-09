@@ -163,7 +163,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 
 		locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(job.vid))
 		if !found {
-			fmt.Printf("volume %d not found", job.vid)
+			fmt.Fprintf(writer, "volume %d not found\n", job.vid)
 			return
 		}
 
