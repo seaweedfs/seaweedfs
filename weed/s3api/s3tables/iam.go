@@ -262,6 +262,14 @@ func getIdentityClaims(r *http.Request) map[string]interface{} {
 	return claims
 }
 
+// tagConditionKey reports a condition key only the request's or the
+// catalog's tags may set.
+func tagConditionKey(key string) bool {
+	return key == "aws:TagKeys" || strings.HasPrefix(key, "aws:RequestTag/") ||
+		strings.HasPrefix(key, "aws:ResourceTag/") || strings.HasPrefix(key, "s3tables:TableBucketTag/") ||
+		strings.HasPrefix(key, "s3vectors:VectorBucketTag/")
+}
+
 func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requestTags map[string]string) map[string]interface{} {
 	ctx := make(map[string]interface{})
 	for key, value := range requestTags {
@@ -287,7 +295,8 @@ func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requ
 		if strings.HasPrefix(k, "jwt:") {
 			continue
 		}
-		if _, exists := ctx[k]; !exists {
+		// A claim may not stand in for a tag the request or catalog lacks.
+		if _, exists := ctx[k]; !exists && !tagConditionKey(k) {
 			ctx[k] = v
 		}
 		jwtKey := "jwt:" + k

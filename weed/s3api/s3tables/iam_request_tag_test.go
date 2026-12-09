@@ -63,3 +63,40 @@ func TestAuthorizeIAMActionSeesRequestTags(t *testing.T) {
 	allowed, _ = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "ops"}, bucketARN)
 	require.False(t, allowed)
 }
+
+// A claim named like a tag condition key is not a tag: the grant sees only the
+// tags the catalog holds, and the claim stays under its jwt: name.
+func TestIAMGrantIgnoresClaimedTags(t *testing.T) {
+	engine := policy.NewPolicyEngine()
+	require.NoError(t, engine.Initialize(&policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+	for name, key := range map[string]string{"tableProd": "aws:ResourceTag/env", "bucketProd": "s3tables:TableBucketTag/env"} {
+		var doc policy.PolicyDocument
+		require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Action":"s3tables:GetChannel","Resource":"*","Condition":{"StringEquals":{"`+key+`":"prod"}}}]}`), &doc))
+		require.NoError(t, engine.AddPolicy("", name, &doc))
+	}
+
+	h := &S3TablesHandler{}
+	h.SetIAMAuthorizer(policyEngineAuthorizer{engine: engine})
+	claims := map[string]interface{}{"aws:ResourceTag/env": "prod", "s3tables:TableBucketTag/env": "prod"}
+	for _, policyName := range []string{"tableProd", "bucketProd"} {
+		identity := &struct {
+			Name        string
+			PolicyNames []string
+			Claims      map[string]interface{}
+		}{Name: "oidc-user", PolicyNames: []string{policyName}, Claims: claims}
+		r := httptest.NewRequest("GET", "/tables/channel", nil).WithContext(s3_constants.SetIdentityInContext(context.Background(), identity))
+		r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:sts::000000000000:assumed-role/oidc/s")
+		grant := h.iamGrantFor(r)
+		require.NotNil(t, grant)
+		tableARN := h.generateTableARN(DefaultAccountID, "b", "ns/t")
+
+		require.False(t, grant("GetChannel", tableARN, &PolicyContext{}), "%s: claimed tag on an untagged table", policyName)
+		prod := map[string]string{"env": "prod"}
+		require.True(t, grant("GetChannel", tableARN, &PolicyContext{ResourceTags: prod, TableBucketTags: prod}), "%s: catalog tag", policyName)
+	}
+
+	ctx := buildIAMRequestContext(httptest.NewRequest("GET", "/", nil), claims, nil)
+	require.NotContains(t, ctx, "aws:ResourceTag/env")
+	require.Equal(t, "prod", ctx["jwt:aws:ResourceTag/env"])
+}
