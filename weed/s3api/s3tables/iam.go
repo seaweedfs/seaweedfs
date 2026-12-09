@@ -255,7 +255,8 @@ func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requ
 		if strings.HasPrefix(k, "jwt:") {
 			continue
 		}
-		if _, exists := ctx[k]; !exists {
+		// A claim may not stand in for a key the request or catalog lacks.
+		if _, exists := ctx[k]; !exists && !tableConditionKey(k) {
 			ctx[k] = v
 		}
 		jwtKey := "jwt:" + k
