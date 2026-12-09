@@ -2988,7 +2988,7 @@ impl VolumeServer for VolumeGrpcService {
                             r.committed = true;
                         }
                         tokio::task::spawn_blocking(move || {
-                            crate::storage::erasure_coding::ec_volume::fsync_ecj_dir(&synced)
+                            crate::storage::volume::fsync_dir(&synced)
                         })
                         .await
                         .unwrap_or_else(|e| Err(std::io::Error::other(e)))

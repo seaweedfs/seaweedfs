@@ -7134,13 +7134,10 @@ fn get_append_at_ns(last: u64) -> u64 {
     if now <= last { last + 1 } else { now }
 }
 
-/// Remove all files associated with a volume.
-/// .dat/.idx removals log at info level so destructive calls are traceable.
-/// fsync the parent directory of `path` so a rename/create/unlink inside it is
-/// durable, propagating a sync failure so the commit path can abort rather than
-/// proceed with an undurable rename or marker. A path with no openable parent is
-/// tolerated; directory fsync is unsupported on Windows, so it is a no-op there
-/// (matching the Go fsyncDir helper, which skips it too).
+/// fsync the directory holding `path` so a rename, create or unlink in it is
+/// durable. A directory that cannot be opened is an error: a rename needs only
+/// write and search permission, so it can succeed where the open fails. A
+/// no-op on Windows, like Go's `util.FsyncDir`.
 pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -7149,15 +7146,16 @@ pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        if let Some(parent) = Path::new(path).parent()
-            && let Ok(d) = File::open(parent)
-        {
-            return d.sync_all();
-        }
-        Ok(())
+        let dir = match Path::new(path).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        File::open(dir)?.sync_all()
     }
 }
 
+/// Remove all files associated with a volume.
+/// .dat/.idx removals log at info level so destructive calls are traceable.
 pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
     for ext in &[
         ".dat",
@@ -11375,6 +11373,16 @@ mod tests {
             .filter(|n| n.contains(".vif.tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{:?}", leftovers);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_fsync_dir_fails_when_directory_cannot_be_opened() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("1.vif");
+        assert!(fsync_dir(file.to_str().unwrap()).is_ok());
+        let missing = tmp.path().join("gone").join("1.vif");
+        assert!(fsync_dir(missing.to_str().unwrap()).is_err());
     }
 
     #[test]
