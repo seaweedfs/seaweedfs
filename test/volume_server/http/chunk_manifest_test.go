@@ -146,7 +146,7 @@ func TestChunkManifestDeleteRemovesChildChunks(t *testing.T) {
 	deleteResp := framework.DoRequest(t, client, mustNewRequest(t, http.MethodDelete, clusterHarness.VolumeAdminURL()+"/"+manifestFID))
 	deleteBody := framework.ReadAllAndClose(t, deleteResp)
 	if deleteResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("manifest delete expected 202, got %d", deleteResp.StatusCode)
+		t.Fatalf("manifest delete expected 202, got %d: %s", deleteResp.StatusCode, deleteBody)
 	}
 	var deleteResult map[string]int64
 	if err = json.Unmarshal(deleteBody, &deleteResult); err != nil {
