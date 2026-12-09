@@ -315,3 +315,37 @@ func TestCatalogMutationStopsWaitingWithItsContext(t *testing.T) {
 	assert.Less(t, time.Since(started), 3*time.Second)
 	assert.Equal(t, 0, counterOf(fs))
 }
+
+// A marked table renamed keeps its mark with its lock: writes at the new
+// name still name the lock, and a writer that names none is refused there.
+func TestRenameKeepsTheLockRequiredMark(t *testing.T) {
+	fs, m := startRenameManager(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	state := newIngestState(nil)
+	data, err := state.Encode()
+	require.NoError(t, err)
+	extended := fs.Get(nsPath, "t").Extended
+	extended[ExtendedKeyIngest] = data
+	extended[filer_pb.ExtLockRequiredKey] = []byte(state.LockName())
+	fs.Put(nsPath, "t", extended)
+
+	require.NoError(t, runRename(t, m, fs, &RenameTableRequest{
+		TableBucketARN:  mustBucketARN(t),
+		SourceNamespace: []string{"ns"}, SourceName: "t",
+		DestNamespace: []string{"ns"}, DestName: "t2",
+	}))
+	renamed := fs.Get(nsPath, "t2")
+	assert.Equal(t, data, renamed.Extended[ExtendedKeyIngest])
+	assert.Equal(t, state.LockName(), TableLockName(renamed))
+	assert.Empty(t, TableLockName(fs.Get(nsPath, "t")), "the old name keeps no mark")
+
+	_, err = fs.Client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: nsPath, Entry: renamed})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err), "a write naming no lock is refused at the new name")
+	held, err := cluster.NewLockClientVia(fs.Client).NewBlockingLongLivedLockWithin(state.LockName(), "worker", 0, time.Second)
+	require.NoError(t, err)
+	defer held.Stop()
+	require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, GetTablePath(renameTestBucket, "ns", "t2"), held, func(entry *filer_pb.Entry) error {
+		entry.Extended[ExtendedKeyPolicy] = []byte(`{}`)
+		return nil
+	}))
+}
