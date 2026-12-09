@@ -268,15 +268,14 @@ var errHeldByPeerWatermark = fmt.Errorf("held by aggregated peer watermark: %w",
 // ring reads gapResumeCursorOffset cursors inclusively (ts >= cursor), so a
 // rewind to the last delivered entry sends it again: on a cluster that keeps
 // writing, an aggregated subscriber holds on almost every event and so gets
-// almost every event twice. Ring timestamps are unique and increasing, so
-// nothing lies between the last delivered entry and the held one: resume at
-// the held entry, never below deliveredUpToTsNs (the gap machinery's
+// almost every event twice. A cursor equal to a sealed window's last entry
+// skips that window, though, so resuming at the held entry loses it when its
+// window seals during the hold. Ring timestamps are unique and increasing:
+// resume one before the held entry, which re-sends a delivered entry only when
+// the two are adjacent, and never below deliveredUpToTsNs (the gap machinery's
 // intentional skips raise it to the cursor).
 func aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs int64) int64 {
-	if heldAtTsNs > deliveredUpToTsNs {
-		return heldAtTsNs
-	}
-	return deliveredUpToTsNs
+	return max(deliveredUpToTsNs, heldAtTsNs-1)
 }
 
 // resolveAggReadHoldTsNs bounds how far an aggregated subscriber may read: a
@@ -880,9 +879,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 				if preMemDeliveryLowTsNs > diskAnchorTsNs {
 					diskAnchorTsNs = preMemDeliveryLowTsNs
 				}
-				// The cursor already advanced onto the held entry; resume AT
-				// it, so nothing in between is skipped and nothing delivered
-				// before it is sent again (see aggMemoryHoldResumeTsNs).
+				// The cursor already advanced onto the held entry; resume just
+				// before it (see aggMemoryHoldResumeTsNs).
 				lastReadTime = log_buffer.NewMessagePosition(aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs), gapResumeCursorOffset)
 				readInMemoryLogErr = nil
 				if !waitHeld("memory", deliveryChan) {
