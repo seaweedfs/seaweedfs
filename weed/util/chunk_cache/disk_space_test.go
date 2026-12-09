@@ -204,9 +204,9 @@ func TestDiskCacheRemovesTheFilesNumberedPastItsLayers(t *testing.T) {
 	kept := []string{"c2_2_x.dat", "c2_2_0.tmp", "unrelated.dat"}
 	for _, floor := range []*util.MinFreeSpace{nil, minFreeSpace(t, "10")} {
 		dir := t.TempDir()
-		before := NewTieredChunkCache(2, dir, 64, 1024, floor)
-		// The second chunk: the first, at offset 0, can drop out of the map
-		// rebuilt from the .idx on reopening.
+		before := NewTieredChunkCache(2, dir, 128, 1024, floor)
+		// The second chunk of a file: the first, at offset 0, can drop out of
+		// the map rebuilt from the .idx on reopening.
 		before.SetChunk(testChunk(1))
 		fid, data := testChunk(2)
 		before.SetChunk(fid, data)
@@ -216,7 +216,7 @@ func TestDiskCacheRemovesTheFilesNumberedPastItsLayers(t *testing.T) {
 		writeFiles(t, dir, 4096, past...)
 		writeFiles(t, dir, 4096, kept...)
 
-		cache := NewTieredChunkCache(2, dir, 64, 1024, floor)
+		cache := NewTieredChunkCache(2, dir, 128, 1024, floor)
 		got := remainingFiles(t, dir, past...)
 		if floor == nil && len(got) != len(past) {
 			t.Errorf("without a floor, files no layer opens were removed: %v left", got)
