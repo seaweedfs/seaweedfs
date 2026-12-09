@@ -464,3 +464,23 @@ func TestParentOfAMarkedTableIsNotDeleted(t *testing.T) {
 
 	assert.True(t, proto.Equal(table, fs.Get(nsPath, "t")), "the table is untouched")
 }
+
+// A rename of a marked table puts its destination up marked, under the
+// rename's claim. A namespace delete takes an unfinished record with the
+// namespace, which would remove this one without naming its lock, so it
+// refuses instead.
+func TestNamespaceWithAMarkedUnfinishedRecordIsNotDeleted(t *testing.T) {
+	fs, m := startRenameManager(t)
+	lockName := markTable(t, fs, true)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	fs.Put(nsPath, "t", map[string][]byte{ExtendedKeyDeleting: []byte(renameDestClaim)})
+	extended := fs.Get(nsPath, "t").Extended
+	extended[ExtendedKeyMetadata] = []byte(`{"name":"t","namespace":["ns"]}`)
+	extended[filer_pb.ExtLockRequiredKey] = []byte(lockName)
+	fs.Put(nsPath, "t", extended)
+
+	code, resp := runHandler(t, m, fs.Client, "DeleteNamespace", deleteNamespaceRequest(t))
+	assert.Equal(t, http.StatusConflict, code)
+	assert.Equal(t, ErrCodeNamespaceNotEmpty, resp.Type)
+	assert.NotNil(t, fs.Get(nsPath, "t"))
+}
