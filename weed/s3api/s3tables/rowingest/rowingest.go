@@ -58,6 +58,10 @@ type Batch struct {
 	Rows   int
 	// Bytes is the decoded payload size.
 	Bytes int64
+	// Partitions are the distinct partition tuples, in order of first
+	// appearance, and RowPartition indexes each row's tuple in them.
+	Partitions   []Partition
+	RowPartition []int
 }
 
 // Release frees the record batch.
