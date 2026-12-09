@@ -185,6 +185,16 @@ func (f *Filer) DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	return nil
 }
 
+// AnnounceDeletedEntry finishes a delete that ran inside a store transaction
+// with its event suppressed and its chunks kept: once the commit is through, it
+// announces entry and deletes its chunks unless another hard link reads them.
+func (f *Filer) AnnounceDeletedEntry(ctx context.Context, entry *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32) {
+	f.NotifyUpdateEvent(ctx, deleteEventEntry(ctx, entry), nil, shouldDeleteChunks, isFromOtherCluster, signatures)
+	if shouldDeleteChunks && (len(entry.HardLinkId) == 0 || f.lastLinkDropped(ctx, entry)) {
+		f.DeleteChunks(ctx, entry.FullPath, entry.GetChunks())
+	}
+}
+
 func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isDeletingBucket, isFromOtherCluster bool, signatures []int32) (err error) {
 
 	var dirTombstoneTs int64

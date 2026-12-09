@@ -1306,9 +1306,9 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	return resp, nil
 }
 
-// entryUpdateAttempts bounds how often an entry update, or a routed create,
-// runs its transaction while the store refuses the commit for a concurrent
-// write to the entry.
+// entryUpdateAttempts bounds how often an entry update, a routed create or a
+// conditional delete runs its transaction while the store refuses the commit
+// for a concurrent write to the entry.
 const entryUpdateAttempts = 5
 
 // runEntryTransaction retries known conflicts on capable stores and calls
@@ -1641,7 +1641,9 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 
 	// Extended-attribute preconditions run here, under the lock the delete
 	// runs under: an attribute write that keeps Mtime can no longer slip
-	// between the check and the delete.
+	// between the check and the delete. The lookup also removes an expired
+	// entry, which only a lookup outside a transaction does.
+	var checked *filer.Entry
 	if len(req.ExpectedExtended) > 0 {
 		entry, err := fs.filer.FindEntry(ctx, fullpath)
 		if err != nil {
@@ -1650,13 +1652,27 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		if err := validateUpdateEntryPreconditions(entry, req.ExpectedExtended); err != nil {
 			return &filer_pb.DeleteEntryResponse{}, err
 		}
+		checked = entry
 	}
 
 	if req.KeepRemoteObject {
 		ctx = filer.WithKeepRemoteObject(ctx)
 	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
-	err = fs.filer.DeleteEntryMetaAndData(ctx, fullpath, req.IsRecursive, req.IgnoreRecursiveError, req.IsDeleteData, req.IsFromOtherCluster, req.Signatures, deleteCutoff(req.IfNotModifiedAfter, req.IfNotModifiedAfterNs))
+	cutoff := deleteCutoff(req.IfNotModifiedAfter, req.IfNotModifiedAfterNs)
+	// The path lock is per filer, so two filers that both own the path while
+	// their rings disagree can both pass the check; a store that refuses
+	// conflicting commits decides between them in one transaction. A
+	// directory's delete lists or deletes its children, and one under a remote
+	// mount deletes the remote object, so those keep their path.
+	if checked != nil && !checked.IsDirectory() && fs.filer.RefusesConflictingCommits(fullpath) && !fs.filer.IsUnderRemoteMount(fullpath) {
+		var refusal error
+		if refusal, err = fs.deleteEntryInTransaction(ctx, req, fullpath, cutoff); refusal != nil {
+			return &filer_pb.DeleteEntryResponse{}, refusal
+		}
+	} else {
+		err = fs.filer.DeleteEntryMetaAndData(ctx, fullpath, req.IsRecursive, req.IgnoreRecursiveError, req.IsDeleteData, req.IsFromOtherCluster, req.Signatures, cutoff)
+	}
 	// Exclusive and conditional creates land on the write owner, and a store of
 	// its own reaches this one only through replication: a miss here is not
 	// authoritative until the owner misses too. A scoped delete stays local,
@@ -1674,6 +1690,58 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		resp.MetadataEvent = eventSink.Last()
 	}
 	return resp, nil
+}
+
+// deleteEntryInTransaction checks and deletes a conditional delete of a file in
+// one store transaction, retried while the store refuses the commit for a
+// concurrent write, so a file another filer changed or replaced after the check
+// is not deleted. The event and the chunk deletion wait for the commit.
+func (fs *FilerServer) deleteEntryInTransaction(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath, cutoff time.Time) (refusal, err error) {
+	var deleted *filer.Entry
+	gone := func(err error) error {
+		refusal = status.Errorf(codes.FailedPrecondition, "extended attribute precondition %s: %v", fullpath, err)
+		return refusal
+	}
+	_, err = fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
+		refusal, deleted = nil, nil
+		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return gone(err)
+		}
+		if err != nil {
+			return err
+		}
+		// what the scope's WORM check read may have been replaced since
+		if refusal = fs.checkScopeWorm(ctx, string(fullpath)); refusal != nil {
+			return refusal
+		}
+		if refusal = validateUpdateEntryPreconditions(entry, req.ExpectedExtended); refusal != nil {
+			return refusal
+		}
+		if entry.IsDirectory() {
+			refusal = status.Errorf(codes.FailedPrecondition, "%s became a directory after it was checked", fullpath)
+			return refusal
+		}
+		if !cutoff.IsZero() && entry.Attr.Mtime.After(cutoff) {
+			return nil
+		}
+		// Its own lookup misses the entry only if it expired since the one above.
+		if err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(ctx), fullpath, false, req.IgnoreRecursiveError, false, req.IsFromOtherCluster, req.Signatures, time.Time{}); err != nil {
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				return gone(err)
+			}
+			return err
+		}
+		deleted = entry
+		return nil
+	})
+	if refusal != nil || err != nil {
+		return refusal, err
+	}
+	if deleted != nil {
+		fs.filer.AnnounceDeletedEntry(ctx, deleted, req.IsDeleteData, req.IsFromOtherCluster, req.Signatures)
+	}
+	return nil, nil
 }
 
 func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (resp *filer_pb.AssignVolumeResponse, err error) {
