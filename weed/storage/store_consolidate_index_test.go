@@ -30,6 +30,43 @@ func TestRenameOrCopyFile(t *testing.T) {
 	require.Equal(t, content, got, "content must survive the move")
 }
 
+// Across filesystems the copy lands under a temp name and replaces dst by
+// rename, so an existing dst is never truncated and rewritten in place.
+func TestRenameOrCopyFileAcrossFilesystems(t *testing.T) {
+	shm, err := os.MkdirTemp("/dev/shm", "rename-or-copy-")
+	if err != nil {
+		t.Skipf("no /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shm) })
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe")
+	require.NoError(t, os.WriteFile(probe, nil, 0o644))
+	if os.Rename(probe, filepath.Join(shm, "probe")) == nil {
+		t.Skip("/dev/shm and the temp dir share a filesystem")
+	}
+
+	src := filepath.Join(dir, "a.idx")
+	dst := filepath.Join(shm, "a.idx")
+	content := []byte("index-bytes")
+	require.NoError(t, os.WriteFile(src, content, 0o644))
+	require.NoError(t, os.WriteFile(dst, []byte("stale"), 0o644))
+	before, err := os.Stat(dst)
+	require.NoError(t, err)
+
+	require.NoError(t, RenameOrCopyFile(src, dst))
+
+	_, err = os.Stat(src)
+	require.True(t, os.IsNotExist(err), "source should be gone after the move")
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, content, got)
+	after, err := os.Stat(dst)
+	require.NoError(t, err)
+	require.False(t, os.SameFile(before, after), "dst was rewritten in place")
+	_, err = os.Stat(dst + ".tmp")
+	require.True(t, os.IsNotExist(err), "temp copy left behind")
+}
+
 // newIdxSplitStore builds a single-disk store whose index directory differs
 // from its data directory (-dir.idx), draining every notify channel so mount
 // and unmount never block.
