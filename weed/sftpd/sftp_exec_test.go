@@ -202,15 +202,17 @@ func TestFileHashOutOfRangeSize(t *testing.T) {
 	}
 }
 
-// A size change through SFTP drops the stored MD5, which md5sum would report;
-// other attribute changes keep it.
+// A size change through SFTP drops the stored MD5, which md5sum would report,
+// and the S3 ETag S3 reports ahead of it; other attribute changes keep them.
 func TestSetstatSizeClearsMd5(t *testing.T) {
 	sum := []byte{0xab, 0xcd}
 	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
-		"/buckets/b":   {Name: "b", IsDirectory: true},
-		"/buckets/b/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 1, Md5: sum}},
+		"/buckets/b": {Name: "b", IsDirectory: true},
+		"/buckets/b/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 1, Md5: sum},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("abcd")}},
 	})
-	for size, keep := range map[uint64]bool{2: false, 1: true} {
+	for _, size := range []uint64{1, 2} {
+		keep := size == 1
 		req := sftp.NewRequest("Setstat", "/b/f")
 		req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
 		req.Attrs = binary.BigEndian.AppendUint64(nil, size)
@@ -218,8 +220,9 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 			t.Fatalf("setstat size %d: %v", size, err)
 		}
 		got := fake.lastUpdate.Entry.Attributes
-		if got.FileSize != size || (len(got.Md5) > 0) != keep {
-			t.Errorf("setstat size %d: FileSize=%d Md5=%x, want Md5 kept=%v", size, got.FileSize, got.Md5, keep)
+		_, etag := fake.lastUpdate.Entry.Extended[s3_constants.ExtETagKey]
+		if got.FileSize != size || (len(got.Md5) > 0) != keep || etag != keep {
+			t.Errorf("setstat size %d: FileSize=%d Md5=%x S3 ETag kept=%v, want both kept=%v", size, got.FileSize, got.Md5, etag, keep)
 		}
 	}
 }

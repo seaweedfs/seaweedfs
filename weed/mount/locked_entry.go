@@ -51,6 +51,14 @@ func (le *LockedEntry) UpdateEntry(fn func(entry *filer_pb.Entry)) *filer_pb.Ent
 	return le.Entry
 }
 
+// ClearContentDigest takes the entry lock: getxattr and listxattr read the
+// Extended map under it while a write drops the S3 digests from it.
+func (le *LockedEntry) ClearContentDigest() {
+	le.Lock()
+	defer le.Unlock()
+	le.Entry.ClearContentDigest()
+}
+
 func (le *LockedEntry) GetChunks() []*filer_pb.FileChunk {
 	le.RLock()
 	defer le.RUnlock()

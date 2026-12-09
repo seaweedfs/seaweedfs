@@ -193,7 +193,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		entry.Attributes.Mtime = truncNow.Unix()
 		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
 		if size != oldFileSize {
-			entry.Attributes.Md5 = nil
+			entry.ClearContentDigest()
 		}
 		entry.Attributes.FileSize = size
 		if size == 0 {
