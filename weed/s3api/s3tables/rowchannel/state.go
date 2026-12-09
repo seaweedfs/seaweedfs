@@ -23,6 +23,9 @@ const (
 	channelName = "channel"
 	batchesDir  = "batches"
 	pagesDir    = "pages"
+	// trimmedDir keeps the pages a trim removed for revokedRetention, so a
+	// publication rerun after a lost reply still finds its reference.
+	trimmedDir = "trimmed"
 
 	stateVersion = 1
 )
@@ -84,6 +87,7 @@ func (t Table) LockName() string {
 
 func (t Table) batchesDir() string { return path.Join(t.Root(), batchesDir) }
 func (t Table) pagesDir() string   { return path.Join(t.Root(), pagesDir) }
+func (t Table) trimmedDir() string { return path.Join(t.Root(), trimmedDir) }
 
 func (t Table) validate() error {
 	for _, part := range []string{t.Owner, t.TableUUID, t.Incarnation} {

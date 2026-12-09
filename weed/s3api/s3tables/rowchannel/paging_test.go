@@ -173,8 +173,9 @@ func TestPageVerification(t *testing.T) {
 
 // A reservation revoked during its upload restages although a committed
 // page after the head it reserved at was trimmed meanwhile: the channel
-// records the revocation. A batch the channel does not record as revoked is
-// not taken as unpublished across a trimmed page.
+// records the revocation. A trimmed page answers for its batches for the
+// retention; past it, a batch the channel does not record as revoked is not
+// taken as unpublished.
 func TestRestageAfterTrim(t *testing.T) {
 	ctx := context.Background()
 	t.Run("restage", func(t *testing.T) {
@@ -223,22 +224,34 @@ func TestRestageAfterTrim(t *testing.T) {
 		if err := h.in.Trim(ctx, h.table, 1); err != nil {
 			t.Fatal(err)
 		}
-		if _, found, err := h.in.findPaged(ctx, h.table, 0, first.BatchID); err == nil {
-			t.Fatalf("a batch in a trimmed page reported found %v", found)
+		// within the retention the trimmed page answers for its batches
+		if ref, found, err := h.in.findPaged(ctx, h.table, 0, first.BatchID); err != nil || !found || ref != first {
+			t.Fatalf("a batch in a trimmed page: %+v %v %v", ref, found, err)
 		}
-		// nor is a batch whose file is there: a delayed create can restore it
+		if _, found, err := h.in.findPaged(ctx, h.table, 0, "unpublished"); err != nil || found {
+			t.Fatalf("an unpublished batch: found %v %v", found, err)
+		}
+		// past it, neither is told, though a batch file is there: a delayed
+		// create can restore one
+		h.advance(revokedRetention + time.Minute)
+		if err := h.in.Trim(ctx, h.table, 1); err != nil {
+			t.Fatal(err)
+		}
 		if err := h.in.writeFile(ctx, h.table.batchesDir(), "unpublished", placement{}, []byte("x"), nil, batchMime); err != nil {
 			t.Fatal(err)
 		}
-		if _, found, err := h.in.findPaged(ctx, h.table, 0, "unpublished"); err == nil {
-			t.Fatalf("a batch with its file reported found %v across a trimmed page", found)
+		for _, id := range []string{first.BatchID, "unpublished"} {
+			if _, found, err := h.in.findPaged(ctx, h.table, 0, id); err == nil {
+				t.Fatalf("batch %s reported found %v across a pruned page", id, found)
+			}
 		}
 	})
 }
 
 // A published batch paged and trimmed, whose file a delayed create then
 // restored, is not taken as unpublished when its publication reruns after a
-// lost reply: the put fails instead of restaging the rows again.
+// lost reply: the rerun answers the reference it published, and the
+// restored file is swept as an orphan.
 func TestRestoredFileOfTrimmedBatchIsNotRestaged(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, Limits{RingCapacity: 4})
@@ -264,8 +277,21 @@ func TestRestoredFileOfTrimmedBatchIsNotRestaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	restore()
+	ref, _, err := h.in.publish(ctx, h.table, res, BatchRef{BatchID: "a", Rows: 1, Bytes: 1})
+	if err != nil || ref.Sequence != 1 || ref.BatchID != "a" {
+		t.Fatalf("publication rerun after its page was trimmed: %+v %v", ref, err)
+	}
+	if n, err := h.in.SweepOrphans(ctx, h.table); err != nil || n != 1 || h.fs.Get(h.table.batchesDir(), "a") != nil {
+		t.Fatalf("sweep of the restored file: %d %v", n, err)
+	}
+	// past the retention the trimmed page goes, and the rerun fails rather
+	// than restage
+	h.advance(revokedRetention + time.Minute)
+	if err := h.in.Trim(ctx, h.table, 1); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := h.in.publish(ctx, h.table, res, BatchRef{BatchID: "a", Rows: 1, Bytes: 1}); err == nil || errors.Is(err, ErrRevoked) {
-		t.Fatalf("publication rerun after its page was trimmed: %v", err)
+		t.Fatalf("publication rerun past the retention: %v", err)
 	}
 }
 
