@@ -349,3 +349,47 @@ func TestRenameKeepsTheLockRequiredMark(t *testing.T) {
 		return nil
 	}))
 }
+
+// A rename of a marked table that clears the source but cannot publish the
+// destination puts the source back, mark included.
+func TestFailedRenameRestoresAMarkedSource(t *testing.T) {
+	fs, m := startRenameManager(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	state := newIngestState(nil)
+	data, err := state.Encode()
+	require.NoError(t, err)
+	extended := fs.Get(nsPath, "t").Extended
+	extended[ExtendedKeyIngest] = data
+	extended[filer_pb.ExtLockRequiredKey] = []byte(state.LockName())
+	fs.Put(nsPath, "t", extended)
+	before := fs.Get(nsPath, "t").Extended
+
+	// Once the source is cleared, every write of the destination loses its
+	// compare, so the publish fails.
+	bumps := 0
+	fs.OnUpdate = func(dir, name string) {
+		if dir != nsPath || name != "t2" {
+			return
+		}
+		if _, cleared := fs.Get(nsPath, "t").Extended[ExtendedKeyMetadata]; cleared {
+			return
+		}
+		dest := fs.Get(nsPath, "t2").Extended
+		bumps++
+		dest[ExtendedKeyMaintenanceStatus] = []byte(strconv.Itoa(bumps))
+		fs.Put(nsPath, "t2", dest)
+	}
+	err = runRename(t, m, fs, &RenameTableRequest{
+		TableBucketARN:  mustBucketARN(t),
+		SourceNamespace: []string{"ns"}, SourceName: "t",
+		DestNamespace: []string{"ns"}, DestName: "t2",
+	})
+	require.Error(t, err)
+	require.Positive(t, bumps)
+
+	restored := fs.Get(nsPath, "t").Extended
+	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyIngest, filer_pb.ExtLockRequiredKey} {
+		assert.Equal(t, before[key], restored[key], key)
+	}
+	assert.NotContains(t, restored, ExtendedKeyDeleting)
+}
