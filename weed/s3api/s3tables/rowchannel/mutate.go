@@ -25,13 +25,18 @@ const (
 	// lockContendedPause is the first pause after another holder answers
 	// for the table lock; it doubles up to the lock client's fixed pause.
 	lockContendedPause = 20 * time.Millisecond
+	// lockReleaseWait is how long the lock server holds an attempt on a
+	// held table lock for its release.
+	lockReleaseWait = time.Second
 )
 
 // NewLockClient takes row ingestion's table and worker locks through
-// client, retrying soon after another holder lets go.
+// client, at the holder's release: a gateway writing back to back lets go
+// only between two of its writes, which polls alone rarely land in.
 func NewLockClient(client filer_pb.SeaweedFilerClient) *cluster.LockClient {
 	lc := cluster.NewLockClientVia(client)
 	lc.ContendedPause = lockContendedPause
+	lc.ReleaseWait = lockReleaseWait
 	return lc
 }
 
