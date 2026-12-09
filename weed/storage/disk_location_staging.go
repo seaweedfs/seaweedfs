@@ -1,0 +1,95 @@
+package storage
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+)
+
+// staleStagingFileAge spares the staging file of an in-flight copy, rebuild
+// or rewrite: the sweep also runs from LoadNewVolumes while the server serves,
+// and such a file is written until it is renamed into place.
+const staleStagingFileAge = time.Hour
+
+var stagingFileSuffixes = []string{".copying", ".rebuilding", ".tmp"}
+
+// stagingFileTarget returns the volume file a staging file was written for,
+// or "" when name is not a staging file the sweep may remove.
+func stagingFileTarget(name string) string {
+	// .ecj.compact.tmp is replayed when its EC volume loads.
+	if strings.HasSuffix(name, ".compact.tmp") {
+		return ""
+	}
+	target := ""
+	for _, suffix := range stagingFileSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			target = strings.TrimSuffix(name, suffix)
+			break
+		}
+	}
+	if target == "" {
+		i := strings.LastIndex(name, ".tmp.")
+		if i <= 0 {
+			return ""
+		}
+		target = name[:i]
+	}
+	target = strings.TrimSuffix(target, ".mirror")
+	if ext := filepath.Ext(target); len(ext) > 1 && isAllDigits(ext[1:]) {
+		target = strings.TrimSuffix(target, ext)
+	}
+	ext := filepath.Ext(target)
+	if len(ext) <= 1 {
+		return ""
+	}
+	if _, _, err := parseCollectionVolumeId(strings.TrimSuffix(target, ext)); err != nil {
+		return ""
+	}
+	return target
+}
+
+func isAllDigits(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// removeStaleStagingFiles deletes the staging files that a crash or a failed
+// write left beside the volume files. The loader never opens them, so nothing
+// else would. The copying/ directory is left alone: it can hold the only copy
+// of a file a crashed VolumeCopy moved aside.
+func (l *DiskLocation) removeStaleStagingFiles() {
+	dirs := []string{l.Directory}
+	if l.IdxDirectory != l.Directory {
+		dirs = append(dirs, l.IdxDirectory)
+	}
+	for _, dir := range dirs {
+		var stale []string
+		if err := eachDirEntry(dir, func(entry os.DirEntry) bool {
+			if entry.IsDir() || stagingFileTarget(entry.Name()) == "" {
+				return true
+			}
+			info, err := entry.Info()
+			if err != nil || time.Since(info.ModTime()) <= staleStagingFileAge {
+				return true
+			}
+			stale = append(stale, filepath.Join(dir, entry.Name()))
+			return true
+		}); err != nil {
+			glog.Warningf("scan %s for stale staging files: %v", dir, err)
+		}
+		for _, p := range stale {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				glog.Warningf("remove stale staging file %s: %v", p, err)
+			} else if err == nil {
+				glog.Warningf("removed stale staging file %s", p)
+			}
+		}
+	}
+}
