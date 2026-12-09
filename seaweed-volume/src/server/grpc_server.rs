@@ -8372,19 +8372,6 @@ impl EcDecodeJob {
             .map_err(|e| Status::internal(format!("WriteIdxFileFromEcIndex: {}", e)))?;
         }
 
-        // The EC generation is gone; a stale .ecsum must not pass for the
-        // protection of a later re-encode.
-        let mut sidecar_dirs = vec![&dat_dir];
-        if ecx_dir != dat_dir {
-            sidecar_dirs.push(&ecx_dir);
-        }
-        for dir in sidecar_dirs {
-            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
-            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
-                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
-            }
-        }
-
         // Drop the deleted needles — without the store lock, which must not
         // be held through this rewrite: on a slow or large volume it would
         // stall every store writer (journal appends, mounts) for unrelated
@@ -8415,6 +8402,20 @@ impl EcDecodeJob {
             }
             tracing::error!(volume_id = vid.0, error = %e, "compact decoded volume");
         }
+
+        // The EC generation is gone; a stale .ecsum must not pass for the
+        // protection of a later re-encode.
+        let mut sidecar_dirs = vec![&dat_dir];
+        if ecx_dir != dat_dir {
+            sidecar_dirs.push(&ecx_dir);
+        }
+        for dir in sidecar_dirs {
+            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
+            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
+                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
+            }
+        }
+
         Ok(())
     }
 }
