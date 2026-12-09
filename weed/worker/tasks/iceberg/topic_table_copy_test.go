@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1052,6 +1053,47 @@ func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
 		t.Fatalf("logs %v a grace after the commit, want only %s", got, newest)
 	}
 	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
+}
+
+// The log-deletion grace runs from a snapshot's timestamp, so a save that
+// stalls past it before the table update must not leave the published
+// snapshot looking older than its readers' view of the table.
+func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+
+	// the first metadata save takes two graces
+	var slept atomic.Int64
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	appendClock = func() time.Time { return time.Now().Add(time.Duration(slept.Load())) }
+	f.fs.beforeCreate = func(_ *fakeFilerServer, req *filer_pb.CreateEntryRequest) {
+		if strings.HasSuffix(req.Entry.Name, ".metadata.json") {
+			slept.CompareAndSwap(0, int64(2*topictable.LogDeleteGrace))
+		}
+	}
+
+	// the run's own cleanup follows its commit
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	var logs []string
+	for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+		if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+			logs = append(logs, entry.Name)
+		}
+	}
+	if len(logs) != 3 {
+		t.Fatalf("logs %v right after the commit, want all 3", logs)
+	}
+	if age := appendClock().Sub(time.UnixMilli(f.metadata(t).CurrentSnapshot().TimestampMs)); age > topictable.LogDeleteGrace/2 {
+		t.Fatalf("the published snapshot is %v old", age)
+	}
 }
 
 // A run whose topic leaves the table, or whose table is dropped or replaced,

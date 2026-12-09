@@ -104,7 +104,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return nil, fmt.Errorf("list partitions of %s: %w", t, err)
 	}
 	// what an earlier run committed goes whether or not this one commits
-	defer func() { deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, time.Now()) }()
+	defer func() { deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock()) }()
 
 	w := &topicTableWriter{
 		h: h, client: client, t: t, bucket: bucket, dataPath: state.DataPath,
@@ -219,6 +219,8 @@ func (w *topicTableWriter) appender() *tableAppendWriter {
 			h: w.h, client: w.client, bucket: w.bucket, dataPath: w.dataPath,
 			schema: w.schema, spec: w.spec, sortOrderID: w.sortOrderID,
 			runBytes: topicTableRunBytes, manifestPrefix: "mq",
+			// a reader's view of the table is ViewRefresh old, so the snapshot must be visible well within LogDeleteGrace of its timestamp
+			publishWithin: topictable.LogDeleteGrace / 2,
 		}
 	}
 	return w.tableAppendWriter

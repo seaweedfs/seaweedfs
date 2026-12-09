@@ -44,6 +44,9 @@ type tableAppend struct {
 // after the commit cannot lose one the snapshot references.
 var tableAppendSave = saveOptions{durable: true}
 
+// appendClock stamps an append's snapshot.
+var appendClock = time.Now
+
 // tableAppendWriter writes a source's rows as data files of a table and
 // appends them to it in one snapshot.
 type tableAppendWriter struct {
@@ -55,7 +58,10 @@ type tableAppendWriter struct {
 	spec        iceberg.PartitionSpec
 	sortOrderID int
 	// runBytes, when positive, bounds what one run writes
-	runBytes       int64
+	runBytes int64
+	// publishWithin, when positive, bounds how old the snapshot's timestamp
+	// is at its table update; an older attempt starts over
+	publishWithin  time.Duration
 	manifestPrefix string
 	files          []tableAppendFile
 	written        int64
@@ -169,10 +175,14 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 	var kept, dropped []tableAppendFile
 	var attemptSnapshotID int64
 	var attemptBase table.Metadata
+	var stamped time.Time
 	opts := commitOptions{save: tableAppendSave, beforeUpdate: func() error {
 		// saving the manifests and metadata took time a lease can lapse in; this is the last look before the table update
 		if err := check(attemptBase); err != nil {
 			return err
+		}
+		if age := appendClock().Sub(stamped); w.publishWithin > 0 && age > w.publishWithin {
+			return fmt.Errorf("snapshot %d is %v old before its table update: %w", attemptSnapshotID, age, errCommitStale)
 		}
 		committed = true
 		return nil
@@ -251,11 +261,12 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 		attemptArtifacts = append(attemptArtifacts, listName)
 
 		schemaID := w.schema.ID
+		stamped = appendClock()
 		snapshot := &table.Snapshot{
 			SnapshotID:       snapshotID,
 			ParentSnapshotID: parentID,
 			SequenceNumber:   sequenceNumber,
-			TimestampMs:      time.Now().UnixMilli(),
+			TimestampMs:      stamped.UnixMilli(),
 			ManifestList:     absoluteIcebergPath(w.bucket, w.dataPath, "metadata", listName),
 			Summary:          summary.build(table.OpAppend, parent, appended.properties),
 			SchemaID:         &schemaID,
