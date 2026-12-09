@@ -23,6 +23,9 @@ const (
 	channelName = "channel"
 	batchesDir  = "batches"
 	pagesDir    = "pages"
+	// trimmedDir keeps the pages a trim removed for revokedRetention, so a
+	// publication rerun after a lost reply still finds its reference.
+	trimmedDir = "trimmed"
 
 	stateVersion = 1
 )
@@ -86,6 +89,7 @@ func (t Table) LockName() string {
 
 func (t Table) batchesDir() string { return path.Join(t.Root(), batchesDir) }
 func (t Table) pagesDir() string   { return path.Join(t.Root(), pagesDir) }
+func (t Table) trimmedDir() string { return path.Join(t.Root(), trimmedDir) }
 
 func (t Table) validate() error {
 	for _, part := range []string{t.Owner, t.TableUUID, t.Incarnation} {
@@ -225,8 +229,9 @@ const (
 	// longer than an upload outlives its reservation. A publication after
 	// that is answered from complete pages, or fails.
 	revokedRetention = time.Hour
-	// maxRevokedKept bounds State.Revoked; past it the oldest go first,
-	// which only turns their late publications into errors.
+	// maxRevokedKept bounds State.Revoked together with the reservations,
+	// any of which may be revoked: a reservation that would pass it is
+	// throttled, so no revocation is dropped before its retention.
 	maxRevokedKept = 1024
 )
 
@@ -234,15 +239,11 @@ func (s *State) revoked(batchID string) bool {
 	return slices.ContainsFunc(s.Revoked, func(r Revocation) bool { return r.BatchID == batchID })
 }
 
-// recordRevoked records r and drops the revocations past their retention.
-func (s *State) recordRevoked(r Reservation, now time.Time) {
+// pruneRevoked drops the revocations past their retention.
+func (s *State) pruneRevoked(now time.Time) {
 	s.Revoked = slices.DeleteFunc(s.Revoked, func(old Revocation) bool {
 		return now.UnixNano()-old.DeadlineNs > int64(revokedRetention)
 	})
-	s.Revoked = append(s.Revoked, Revocation{BatchID: r.BatchID, DeadlineNs: r.DeadlineNs})
-	if n := len(s.Revoked) - maxRevokedKept; n > 0 {
-		s.Revoked = append([]Revocation(nil), s.Revoked[n:]...)
-	}
 }
 
 func (s *State) ringRef(batchID string) (BatchRef, bool) {

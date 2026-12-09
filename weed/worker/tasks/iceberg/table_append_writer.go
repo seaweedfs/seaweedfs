@@ -61,9 +61,8 @@ type tableAppendWriter struct {
 	sortOrderID int
 	// runBytes, when positive, bounds what one run writes
 	runBytes int64
-	// publishWithin, when positive, bounds how old the snapshot's timestamp
-	// is at its table update; an older attempt starts over
-	publishWithin time.Duration
+	// fence is an attribute of the table entry that refuses the commit
+	fence string
 	// stamped is the timestamp of the snapshot a commit published
 	stamped time.Time
 	// held is the table lock the commit is written under, when the caller
@@ -170,8 +169,7 @@ func (f *tableFileRows[R]) flush(ctx context.Context) error {
 // commit appends the written files to the table in one snapshot. Every
 // attempt runs check and then plan against the table as it is then, and
 // check again once the metadata file is saved, right before the table
-// update; an error from either stops the commit, and a snapshot older than
-// publishWithin by then starts the attempt over. A nil plan commits nothing.
+// update; an error from either stops the commit. A nil plan commits nothing.
 // The files a committed plan leaves out are removed, and every file when the
 // commit fails.
 func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileName string, check func(table.Metadata) error, plan func(table.Metadata) (*tableAppend, error)) (bool, []tableAppendFile, error) {
@@ -194,7 +192,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 	var attemptBase table.Metadata
 	var stamped time.Time
 	var catalog func(*filer_pb.Entry) error
-	opts := commitOptions{save: w.save(), held: w.held, catalog: func(entry *filer_pb.Entry) error {
+	opts := commitOptions{save: w.save(), fence: w.fence, held: w.held, catalog: func(entry *filer_pb.Entry) error {
 		if catalog == nil {
 			return nil
 		}
@@ -203,9 +201,6 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 		// saving the manifests and metadata took time a lease can lapse in; this is the last look before the table update
 		if err := check(attemptBase); err != nil {
 			return err
-		}
-		if age := appendClock().Sub(stamped); w.publishWithin > 0 && age > w.publishWithin {
-			return fmt.Errorf("snapshot %d is %v old before its table update: %w", attemptSnapshotID, age, errCommitStale)
 		}
 		committed = true
 		return nil
