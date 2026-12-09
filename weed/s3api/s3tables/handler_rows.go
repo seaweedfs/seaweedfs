@@ -35,7 +35,7 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 	grant := h.iamGrantFor(r)
 	absent := func() error {
 		for _, action := range actions {
-			if !h.authorizeAbsentTargetOr(r, filerClient, action, bucketName, namespace, tableName, tableARN, grant) {
+			if !h.authorizeAbsentTarget(r, filerClient, action, bucketName, namespace, tableName, tableARN, grant) {
 				return NewAuthError(action, principal, "not authorized to "+action)
 			}
 		}

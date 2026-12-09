@@ -567,15 +567,9 @@ func isAuthError(err error) bool {
 // denied existing target would give. The bucket named by the target still
 // applies whatever metadata and policy load; with nothing readable to
 // evaluate, only an identity-level grant on the operation, the admin, or a
-// default-allow deployment passes.
-func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string) bool {
-	return h.authorizeAbsentTargetOr(r, filerClient, operation, bucketName, namespace, name, resourceARN, nil)
-}
-
-// authorizeAbsentTargetOr is authorizeAbsentTarget that also accepts a caller
-// grant allows on the target's canonical ARN, unless a bucket policy Deny
-// vetoes it.
-func (h *S3TablesHandler) authorizeAbsentTargetOr(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string, grant iamGrant) bool {
+// default-allow deployment passes. A non-nil grant also passes an action it
+// allows on the target's canonical ARN, unless a bucket policy Deny vetoes it.
+func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string, grant iamGrant) bool {
 	principal := h.getAccountID(r)
 	if principal == "" {
 		return false

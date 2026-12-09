@@ -1245,7 +1245,7 @@ func (h *S3TablesHandler) absentTagTargetError(r *http.Request, client filer_pb.
 	} else {
 		bucketName, _ = parseBucketNameFromARN(resourceARN)
 	}
-	if !h.authorizeAbsentTarget(r, &singleClient{client}, operation, bucketName, namespace, name, resourceARN) {
+	if !h.authorizeAbsentTarget(r, &singleClient{client}, operation, bucketName, namespace, name, resourceARN, nil) {
 		return NewAuthError(operation, h.getAccountID(r), deniedMessage)
 	}
 	return filer_pb.ErrNotFound
