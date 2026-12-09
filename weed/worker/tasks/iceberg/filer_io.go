@@ -617,7 +617,7 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 	var mutateErr error
 	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
 		if _, fenced := entry.Extended[fence]; fence != "" && fenced {
-			mutateErr = fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableDetached)
+			mutateErr = fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableMarkedLeft)
 			return mutateErr
 		}
 		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)

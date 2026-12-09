@@ -33,6 +33,10 @@ var (
 // errTopicTableDetached stops a copy whose topic no longer names its table.
 var errTopicTableDetached = errors.New("topic no longer names the table")
 
+// errTopicTableMarkedLeft is a table carrying the mark a broker puts on a
+// table its topic leaves.
+var errTopicTableMarkedLeft = fmt.Errorf("table is marked left: %w", errTopicTableDetached)
+
 // topicTableOf reads t's topic.conf, whose table must be want by name when
 // want is set.
 func topicTableOf(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb.TopicTable) (*mq_pb.ConfigureTopicResponse, error) {
@@ -159,10 +163,28 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	})
 	done = true
 	outcomeUnknown = errors.Is(err, errCommitOutcomeUnknown)
+	if errors.Is(err, errTopicTableMarkedLeft) {
+		err = checkTopicTableMark(ctx, client, t, tt, err)
+	}
 	if err == nil && result.committed {
 		holdPastLateSnapshot(out.stamped, appendClock())
 	}
 	return result, err
+}
+
+// checkTopicTableMark is markErr, the run refused by its table's left mark,
+// as a failure rather than a stop while topic.conf still names the table:
+// the configure that marked it has not saved topic.conf, or failed before
+// it did and left the mark behind.
+func checkTopicTableMark(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, markErr error) error {
+	conf, err := topicTableOf(ctx, client, t, tt)
+	if errors.Is(err, errTopicTableDetached) || (err == nil && conf.Table.TableUuid != tt.TableUuid) {
+		return markErr
+	}
+	if err != nil {
+		return fmt.Errorf("%v, and topic.conf could not be read again: %v", markErr, err)
+	}
+	return fmt.Errorf("table %s.%s is marked left, yet topic %s still names it: a configure leaving it is under way or failed before saving topic.conf; if this persists, configure the topic off the table and back onto it", tt.Namespace, tt.Name, t)
 }
 
 // holdPastLateSnapshot keeps the topic's lock, which every log delete takes,

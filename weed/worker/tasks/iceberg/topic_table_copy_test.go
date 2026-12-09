@@ -1023,6 +1023,7 @@ func TestTopicTableRefusesATableItsTopicLeft(t *testing.T) {
 				entry := proto.Clone(f.fs.getEntry(tableDir, f.setup.TableName)).(*filer_pb.Entry)
 				entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(f.topic.String())
 				f.fs.putEntry(tableDir, f.setup.TableName, entry)
+				f.writeConf(t, nil, nil)
 			})
 
 			_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
@@ -1041,6 +1042,29 @@ func TestTopicTableRefusesATableItsTopicLeft(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A mark on a table topic.conf still names is a detach that has not saved
+// topic.conf yet, or never will: its broker failed between the two. The run
+// fails rather than stopping as if the topic had left.
+func TestTopicTableFailsOnAMarkTopicConfDoesNotAgreeWith(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, p, ts, entries(0, 4, ts)...)
+	f.writeLog(t, p, ts, entries(4, 6, ts)...)
+	tableDir := path.Join(s3tables.TablesPath, f.setup.BucketName, f.setup.Namespace)
+	entry := proto.Clone(f.fs.getEntry(tableDir, f.setup.TableName)).(*filer_pb.Entry)
+	entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(f.topic.String())
+	f.fs.putEntry(tableDir, f.setup.TableName, entry)
+
+	_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	if err == nil || errors.Is(err, errTopicTableDetached) {
+		t.Fatalf("got %v, want a failure that is not a detach", err)
+	}
+	if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+		t.Fatalf("snapshot %d published onto a marked table", snapshot.SnapshotID)
 	}
 }
 
