@@ -58,6 +58,12 @@ func (wfs *WFS) loadFilerConf() error {
 
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		content, err := filer.ReadInsideFiler(ctx, client, confDir, confName)
+		if errors.Is(err, filer.ErrDataInChunks) {
+			// Answered here: failover would replace it with another filer's error.
+			glog.Warningf("fuse filer conf %s: %v", confFullName, err)
+			wfs.FilerConf = nil
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -77,12 +83,6 @@ func (wfs *WFS) loadFilerConf() error {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			glog.V(0).Infof("fuse filer conf %s not found", confFullName)
 			// One read earlier, before a takeover, may have found one.
-			wfs.FilerConf = nil
-			return nil
-		}
-		if errors.Is(err, filer.ErrDataInChunks) {
-			// as before the read refused it: the mount runs without the rules
-			glog.Warningf("fuse filer conf %s: %v", confFullName, err)
 			wfs.FilerConf = nil
 			return nil
 		}

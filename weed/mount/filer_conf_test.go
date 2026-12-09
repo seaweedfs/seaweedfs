@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"testing"
@@ -78,16 +79,35 @@ func newFilerConfMount(t *testing.T) (*WFS, *eventFilerServer, *meta_cache.Metad
 
 // The read refuses a filer.conf held only in chunks; the mount starts without
 // rules instead of failing.
+// A filer that is down after it must not turn that answer into a failure.
 func TestFilerConfHeldOnlyInChunksLeavesTheMountRunning(t *testing.T) {
-	wfs, events := newMetaSubscriberMount(t)
-	wfs.FilerConf = filer.NewFilerConf()
-	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, &confFiler{eventFilerServer: events, chunkOnly: true})}
-	if _, err := wfs.subscribeFilerConfEvents(); err != nil {
-		t.Fatalf("a filer.conf held only in chunks failed the mount: %v", err)
+	for name, down := range map[string]bool{"one filer": false, "next filer down": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs, events := newMetaSubscriberMount(t)
+			wfs.FilerConf = filer.NewFilerConf()
+			wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, &confFiler{eventFilerServer: events, chunkOnly: true})}
+			if down {
+				wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, closedFilerAddress(t))
+			}
+			if _, err := wfs.subscribeFilerConfEvents(); err != nil {
+				t.Fatalf("a filer.conf held only in chunks failed the mount: %v", err)
+			}
+			if wfs.FilerConf != nil {
+				t.Error("the mount kept rules for a filer.conf it could not read")
+			}
+		})
 	}
-	if wfs.FilerConf != nil {
-		t.Error("the mount kept rules for a filer.conf it could not read")
+}
+
+func closedFilerAddress(t *testing.T) pb.ServerAddress {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", port)
 }
 
 // A filer.conf change the mount cannot parse, such as one carrying a field from
