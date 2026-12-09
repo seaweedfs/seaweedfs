@@ -185,9 +185,9 @@ func TestRowIngestionPermissions(t *testing.T) {
 
 	for _, arn := range []string{tableARN, missingARN} {
 		result, err = partial.PutRows(arn, "", "JSON", payload)
-		requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "s3tables:UpdateTableMetadataLocation")
+		requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
 		result, err = partial.GetChannel(arn, "")
-		requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "s3tables:GetChannel")
+		requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
 	}
 
 	wrongSecret := NewS3TablesClient(cluster.s3Endpoint, testRegion, "writer", "not-the-secret")

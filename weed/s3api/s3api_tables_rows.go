@@ -115,7 +115,7 @@ func (st *S3TablesApiServer) handlePutRows(w http.ResponseWriter, r *http.Reques
 		writeRowsError(w, "PutRows", err)
 		return
 	}
-	table, err := st.authorizeRowsTable(r, target, s3tables.PutRowsActions)
+	table, err := st.authorizeRowsTable(r, "PutRows", target, s3tables.PutRowsActions)
 	if err != nil {
 		writeRowsError(w, "PutRows", err)
 		return
@@ -134,7 +134,7 @@ func (st *S3TablesApiServer) handlePutRows(w http.ResponseWriter, r *http.Reques
 }
 
 func (st *S3TablesApiServer) handleGetChannel(w http.ResponseWriter, r *http.Request, target rowsTarget) {
-	table, err := st.authorizeRowsTable(r, target, s3tables.GetChannelActions)
+	table, err := st.authorizeRowsTable(r, "GetChannel", target, s3tables.GetChannelActions)
 	if err != nil {
 		writeRowsError(w, "GetChannel", err)
 		return
@@ -147,7 +147,10 @@ func (st *S3TablesApiServer) handleGetChannel(w http.ResponseWriter, r *http.Req
 	writeRowsJSON(w, channel)
 }
 
-func (st *S3TablesApiServer) authorizeRowsTable(r *http.Request, target rowsTarget, actions []string) (*s3tables.IngestTable, error) {
+// authorizeRowsTable refuses with one message per operation: naming the action
+// that failed would tell an existing table from a missing one, whose checks
+// can fail on different actions.
+func (st *S3TablesApiServer) authorizeRowsTable(r *http.Request, operation string, target rowsTarget, actions []string) (*s3tables.IngestTable, error) {
 	table, err := st.handler.AuthorizeTableActions(r, st, target.tableARN, actions)
 	var authErr *s3tables.AuthError
 	switch {
@@ -155,7 +158,7 @@ func (st *S3TablesApiServer) authorizeRowsTable(r *http.Request, target rowsTarg
 		return table, nil
 	case errors.As(err, &authErr):
 		return nil, &rowsError{status: http.StatusForbidden, code: s3tables.ErrCodeAccessDeniedException,
-			message: "not authorized to perform s3tables:" + authErr.Operation + " on this table"}
+			message: "not authorized to perform " + operation + " on this table"}
 	case errors.Is(err, filer_pb.ErrNotFound):
 		return nil, &rowsError{status: http.StatusNotFound, code: s3tables.ErrCodeNotFoundException, message: "table not found"}
 	}

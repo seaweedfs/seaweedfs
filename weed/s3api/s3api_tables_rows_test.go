@@ -248,7 +248,7 @@ func TestRowsPermissions(t *testing.T) {
 		addRowsIdentity(s3a, name, append(actions, s3_constants.S3TABLES_ACTION_GET_CHANNEL)...)
 		t.Run(name, func(t *testing.T) {
 			requireRowsResponse(t, serveRows(router, newSignedPutRows(t, name, query, body)),
-				http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, string(missing))
+				http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
 			requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, name, query)),
 				http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
 		})
@@ -257,9 +257,9 @@ func TestRowsPermissions(t *testing.T) {
 	t.Run("GetChannel needs its own grant", func(t *testing.T) {
 		addRowsIdentity(s3a, "put-only", rowsTestPutActions...)
 		requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "put-only", query)),
-			http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, s3_constants.S3TABLES_ACTION_GET_CHANNEL)
+			http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
 		requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "get-table-only", query)),
-			http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, s3_constants.S3TABLES_ACTION_GET_CHANNEL)
+			http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
 	})
 
 	t.Run("service wildcard", func(t *testing.T) {
@@ -297,6 +297,46 @@ func TestRowsPermissions(t *testing.T) {
 		r.Header.Set("Authorization", strings.Replace(r.Header.Get("Authorization"), "Signature=", "Signature=00", 1))
 		requireRowsResponse(t, serveRows(router, r), http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "")
 	})
+}
+
+// putRowsTablePolicy stores policy on rows-bucket/ns/events through the REST
+// route, as the admin routing-test identity.
+func putRowsTablePolicy(t *testing.T, router http.Handler, policy string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"resourcePolicy": policy})
+	bucketARN := url.PathEscape("arn:aws:s3tables:us-east-1:000000000000:bucket/" + rowsTestBucket)
+	r := httptest.NewRequest(http.MethodPut, "http://localhost:8333/tables/"+bucketARN+"/ns/events/policy", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	signRoutingTestRequest(t, r, string(body), "s3tables")
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, r)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PutTablePolicy: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// A caller whose table policy grants one of the put's actions fails on another
+// action for the table than for a missing table; the refusal must not say which.
+func TestRowsRefusalHidesWhichActionFailed(t *testing.T) {
+	s3a, router := newRowsTestServer(t)
+	addRowsIdentity(s3a, "policy-reader", s3_constants.S3TABLES_ACTION_GET_TABLE)
+	putRowsTablePolicy(t, router, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"policy-reader",`+
+		`"Action":["s3tables:GetTableData","s3tables:GetTableMetadataLocation"],"Resource":"*"}]}`)
+	body := []byte("{\"id\":1}\n")
+
+	existing := serveRows(router, newSignedPutRows(t, "policy-reader", rowsQuery(rowsTestTableARN), body))
+	absent := serveRows(router, newSignedPutRows(t, "policy-reader", rowsQuery(rowsTestMissingARN), body))
+	requireRowsResponse(t, existing, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+	if existing.status != absent.status || !bytes.Equal(existing.body, absent.body) {
+		t.Fatalf("existing table answered %d %s, missing table %d %s", existing.status, existing.body, absent.status, absent.body)
+	}
+
+	existing = serveRows(router, newSignedGetChannel(t, "policy-reader", rowsQuery(rowsTestTableARN)))
+	absent = serveRows(router, newSignedGetChannel(t, "policy-reader", rowsQuery(rowsTestMissingARN)))
+	requireRowsResponse(t, existing, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
+	if !bytes.Equal(existing.body, absent.body) {
+		t.Fatalf("GetChannel: existing table answered %s, missing table %s", existing.body, absent.body)
+	}
 }
 
 func TestRowsTarget(t *testing.T) {
