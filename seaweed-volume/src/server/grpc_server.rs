@@ -12362,11 +12362,16 @@ mod tests {
         );
         let call = tokio::spawn(async move { service.receive_file(Request::new(stream)).await });
 
+        // The chunk lands only once the handler holds the staging guard; the
+        // copy alone can exist while the blocking task still owns it.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while staged_receives(&final_path).is_empty() {
+        while !staged_receives(&final_path)
+            .iter()
+            .any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == 64 * 1024))
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "receive never staged the shard"
+                "receive never wrote the chunk to its staged copy"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
