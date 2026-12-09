@@ -49,7 +49,7 @@ func (fs *FilerServer) underNamedLock(ctx context.Context, op, lockName, lockTok
 	if errors.Is(lockErr, lock_manager.LockHandoffPending) || errors.Is(lockErr, lock_manager.NoLockServerError) {
 		// the lease is moving between primaries, or the ring is empty: not a
 		// verdict on the token
-		return status.Errorf(codes.Unavailable, "lock %s: %v", lockName, lockErr)
+		return filer_pb.LockUnsettledError("lock %s: %v", lockName, lockErr)
 	}
 	if lockErr != nil {
 		return lockNotHeld(lockName, lockErr)
@@ -59,7 +59,7 @@ func (fs *FilerServer) underNamedLock(ctx context.Context, op, lockName, lockTok
 	}
 	if isMoved {
 		// the two filers' rings disagree; the sender retries once they agree
-		return status.Errorf(codes.Unavailable, "lock %s: not the lock's primary, %s is", lockName, movedTo)
+		return filer_pb.LockUnsettledError("lock %s: not the lock's primary, %s is", lockName, movedTo)
 	}
 	if scopeKeepOnly(ctx) {
 		return status.Errorf(codes.PermissionDenied, "filer: scoped %s cannot be forwarded to the lock's primary", op)
