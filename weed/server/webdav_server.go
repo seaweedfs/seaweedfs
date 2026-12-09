@@ -1287,10 +1287,13 @@ func (fs *WebDavFileSystem) deleteChunks(chunks []*filer_pb.FileChunk) {
 	if len(fileIds) == 0 {
 		return
 	}
+	// the request may be gone, but Close holds the path's lock meanwhile
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	lookup := func(vids []string) (map[string]*operation.LookupResult, error) {
 		results := make(map[string]*operation.LookupResult)
 		err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.LookupVolume(context.Background(), &filer_pb.LookupVolumeRequest{VolumeIds: vids})
+			resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{VolumeIds: vids})
 			if err != nil {
 				return err
 			}
@@ -1310,7 +1313,7 @@ func (fs *WebDavFileSystem) deleteChunks(chunks []*filer_pb.FileChunk) {
 		})
 		return results, err
 	}
-	for _, result := range operation.DeleteFileIdsWithLookupVolumeId(context.Background(), fs.option.GrpcDialOption, fileIds, false, lookup) {
+	for _, result := range operation.DeleteFileIdsWithLookupVolumeId(ctx, fs.option.GrpcDialOption, fileIds, false, lookup) {
 		if result.Error != "" {
 			glog.Warningf("webdav: delete unstored chunk %s: %s", result.FileId, result.Error)
 		}
