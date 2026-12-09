@@ -64,11 +64,13 @@ func (r *LockRing) SetSnapshot(servers []pb.ServerAddress, version int64) bool {
 		r.Unlock()
 		return true
 	}
-	r.version.Store(version)
 	// Update the ring while holding the lock so version and ring state
 	// are always consistent — prevents a concurrent SetSnapshot from
 	// seeing the new version but applying its servers to the old ring.
 	r.Ring.SetServers(servers)
+	// Version is read without the lock: publish it after the members, so a
+	// reader that sees it finds them installed.
+	r.version.Store(version)
 	// Append the snapshot under the same lock as the ring update so a concurrent
 	// PriorOwner always sees snapshots[0] matching r.Ring (and snapshots[1] as the
 	// true prior); otherwise it could pair a new ring with a stale prior snapshot.
