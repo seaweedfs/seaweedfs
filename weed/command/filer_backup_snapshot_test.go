@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -66,7 +67,7 @@ func TestInitialSnapshotSkipsSyncCursors(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink := &recordSink{created: map[string]*filer_pb.Entry{}}
-	if _, err := runInitialSnapshot(lis.Addr().String(), filerSource, "/", "/", nil, nil, nil, nil, sink, false, nil); err != nil {
+	if _, err := runInitialSnapshot(lis.Addr().String(), filerSource, "/", "/", nil, nil, nil, nil, sink, false, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -81,14 +82,14 @@ func TestInitialSnapshotSkipsSyncCursors(t *testing.T) {
 	}
 }
 
-func seedLiveTree(t *testing.T, dirs map[string][]*filer_pb.Entry, dataSink sink.ReplicationSink) error {
+func seedLiveTree(t *testing.T, dirs map[string][]*filer_pb.Entry, dataSink sink.ReplicationSink, disableErrorRetry bool) error {
 	t.Helper()
 	filerAddr, _ := startFiler(t, &snapshotListFiler{dirs: dirs})
 	filerSource := &source.FilerSource{}
 	if err := filerSource.DoInitialize("localhost:1", filerAddr.ToGrpcAddress(), "/", false); err != nil {
 		t.Fatal(err)
 	}
-	_, err := runInitialSnapshot(filerAddr.ToGrpcAddress(), filerSource, "/", "/", nil, nil, nil, nil, dataSink, false, nil)
+	_, err := runInitialSnapshot(filerAddr.ToGrpcAddress(), filerSource, "/", "/", nil, nil, nil, nil, dataSink, false, disableErrorRetry, nil)
 	return err
 }
 
@@ -110,11 +111,42 @@ func TestInitialSnapshotSkipsMultipartUploadParts(t *testing.T) {
 		"/buckets/bkt/.uploads/u1": {{Name: "0001_x.part", Attributes: &filer_pb.FuseAttributes{}}},
 	}
 	sink := &recordSink{created: map[string]*filer_pb.Entry{}}
-	if err := seedLiveTree(t, dirs, sink); err != nil {
+	if err := seedLiveTree(t, dirs, sink, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := seededKeys(sink), "/buckets,/buckets/bkt,/buckets/bkt/.uploads,/buckets/bkt/obj"; got != want {
 		t.Fatalf("seeded %s, want %s", got, want)
+	}
+}
+
+type failKeySink struct {
+	*recordSink
+	failKey string
+}
+
+func (s *failKeySink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	if key == s.failKey {
+		return errors.New("customer key unavailable")
+	}
+	return s.recordSink.CreateEntry(key, entry, signatures)
+}
+
+func TestInitialSnapshotDisableErrorRetrySkipsFailedEntries(t *testing.T) {
+	dirs := map[string][]*filer_pb.Entry{
+		"/": {{Name: "a.txt", Attributes: &filer_pb.FuseAttributes{}}, {Name: "b.txt", Attributes: &filer_pb.FuseAttributes{}}},
+	}
+
+	failing := &failKeySink{recordSink: &recordSink{created: map[string]*filer_pb.Entry{}}, failKey: "/a.txt"}
+	if err := seedLiveTree(t, dirs, failing, false); err == nil || !strings.Contains(err.Error(), "customer key unavailable") {
+		t.Fatalf("walk error = %v, want the seed failure", err)
+	}
+
+	skipping := &failKeySink{recordSink: &recordSink{created: map[string]*filer_pb.Entry{}}, failKey: "/a.txt"}
+	if err := seedLiveTree(t, dirs, skipping, true); err != nil {
+		t.Fatalf("walk with -disableErrorRetry: %v", err)
+	}
+	if got := seededKeys(skipping.recordSink); got != "/b.txt" {
+		t.Fatalf("seeded %s, want /b.txt", got)
 	}
 }
 

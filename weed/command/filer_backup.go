@@ -221,7 +221,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	// the walk. The watermark overwrites any stale checkpoint, re-seeding a wiped
 	// destination.
 	if runSnapshot {
-		snapshotTsNs, err := runInitialSnapshot(sourceFiler.ToGrpcAddress(), filerSource, sourcePath, targetPath, excludePaths, reExcludeFileName, excludeFileNames, excludePathPatterns, dataSink, *backupOption.ignore404Error, flattener)
+		snapshotTsNs, err := runInitialSnapshot(sourceFiler.ToGrpcAddress(), filerSource, sourcePath, targetPath, excludePaths, reExcludeFileName, excludeFileNames, excludePathPatterns, dataSink, *backupOption.ignore404Error, *backupOption.disableErrorRetry, flattener)
 		if err != nil {
 			return 0, fmt.Errorf("initial snapshot: %w", err)
 		}
@@ -545,6 +545,7 @@ func runInitialSnapshot(
 	excludePathPatterns []*wildcard.WildcardMatcher,
 	dataSink sink.ReplicationSink,
 	ignore404Error bool,
+	disableErrorRetry bool,
 	flattener *s3VersionFlattener,
 ) (int64, error) {
 	// Metadata events are stamped server-side, so the backup host clock may be
@@ -607,6 +608,10 @@ func runInitialSnapshot(
 						return nil
 					}
 				}
+				if err != nil && disableErrorRetry {
+					glog.Errorf("initialSnapshot: seed %s: %v", sourceKey, err)
+					return nil
+				}
 				return err
 			}
 		}
@@ -629,6 +634,10 @@ func runInitialSnapshot(
 					glog.V(0).Infof("initialSnapshot: source superseded %s mid-walk, skip it: %s", sourceKey, err.Error())
 					return nil
 				}
+			}
+			if disableErrorRetry {
+				glog.Errorf("initialSnapshot: seed %s: %v", targetKey, err)
+				return nil
 			}
 			return fmt.Errorf("seed %s: %w", targetKey, err)
 		}
