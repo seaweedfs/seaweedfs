@@ -426,10 +426,13 @@ func TestReadPartPreservesReplicaFailure(t *testing.T) {
 				w.WriteHeader(tc.status)
 			}))
 			defer failed.Close()
+			failedAddress := strings.TrimPrefix(failed.URL, "http://")
 			if tc.unreachable {
-				failed.Close()
+				// Port 1 is never handed out to a listener on port 0, unlike a
+				// closed server's port, which the next server may take.
+				failedAddress = "127.0.0.1:1"
 			}
-			locations := []string{strings.TrimPrefix(failed.URL, "http://"), strings.TrimPrefix(gone.URL, "http://")}
+			locations := []string{failedAddress, strings.TrimPrefix(gone.URL, "http://")}
 			for _, reverse := range []bool{false, true} {
 				if reverse {
 					locations[0], locations[1] = locations[1], locations[0]
