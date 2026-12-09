@@ -288,6 +288,14 @@ message CreateEntryRequest {
     map<string, string> chunk_auth = 10;
     // The store write must be durable before the reply, as for ?fsync=true.
     bool fsync = 9;
+    // Refuse with TTL_NOT_ALLOWED when the entry's TTL, after path rules
+    // resolve, is not zero.
+    bool require_no_ttl = 11;
+    // Apply only while lock_token's acquisition holds the distributed lock
+    // lock_name. The write goes to the lock's primary, which applies it
+    // inside that lock's critical section; LOCK_NOT_HELD otherwise.
+    string lock_name = 12;
+    string lock_token = 13;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -357,6 +365,8 @@ enum FilerError {
     ENTRY_ALREADY_EXISTS  = 5; // O_EXCL and entry already exists
     PRECONDITION_FAILED   = 6; // WriteCondition not satisfied
     READ_ONLY             = 7; // path matches a read-only storage rule (e.g. bucket over quota)
+    TTL_NOT_ALLOWED       = 8; // require_no_ttl and the path resolves to a TTL
+    LOCK_NOT_HELD         = 9; // lock_token does not hold lock_name
 }
 
 // ObjectMutation is one entry-level change applied by ObjectTransaction. All
@@ -623,6 +633,9 @@ message AssignVolumeRequest {
     string data_node = 9;
     string disk_type = 8;
     uint64 expected_data_size = 10; // hint for size-aware volume selection
+    // Refuse with TTL_NOT_ALLOWED when the TTL, after path rules resolve, is
+    // not zero.
+    bool require_no_ttl = 11;
 }
 
 message AssignVolumeResponse {

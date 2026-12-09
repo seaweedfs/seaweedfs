@@ -86,6 +86,8 @@ const (
 	FilerError_ENTRY_ALREADY_EXISTS  FilerError = 5 // O_EXCL and entry already exists
 	FilerError_PRECONDITION_FAILED   FilerError = 6 // WriteCondition not satisfied
 	FilerError_READ_ONLY             FilerError = 7 // path matches a read-only storage rule (e.g. bucket over quota)
+	FilerError_TTL_NOT_ALLOWED       FilerError = 8 // require_no_ttl and the path resolves to a TTL
+	FilerError_LOCK_NOT_HELD         FilerError = 9 // lock_token does not hold lock_name
 )
 
 // Enum value maps for FilerError.
@@ -99,6 +101,8 @@ var (
 		5: "ENTRY_ALREADY_EXISTS",
 		6: "PRECONDITION_FAILED",
 		7: "READ_ONLY",
+		8: "TTL_NOT_ALLOWED",
+		9: "LOCK_NOT_HELD",
 	}
 	FilerError_value = map[string]int32{
 		"OK":                    0,
@@ -109,6 +113,8 @@ var (
 		"ENTRY_ALREADY_EXISTS":  5,
 		"PRECONDITION_FAILED":   6,
 		"READ_ONLY":             7,
+		"TTL_NOT_ALLOWED":       8,
+		"LOCK_NOT_HELD":         9,
 	}
 )
 
@@ -1527,7 +1533,15 @@ type CreateEntryRequest struct {
 	// the target path. Unscoped clients leave it empty.
 	ChunkAuth map[string]string `protobuf:"bytes,10,rep,name=chunk_auth,json=chunkAuth,proto3" json:"chunk_auth,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// The store write must be durable before the reply, as for ?fsync=true.
-	Fsync         bool `protobuf:"varint,9,opt,name=fsync,proto3" json:"fsync,omitempty"`
+	Fsync bool `protobuf:"varint,9,opt,name=fsync,proto3" json:"fsync,omitempty"`
+	// Refuse with TTL_NOT_ALLOWED when the entry's TTL, after path rules
+	// resolve, is not zero.
+	RequireNoTtl bool `protobuf:"varint,11,opt,name=require_no_ttl,json=requireNoTtl,proto3" json:"require_no_ttl,omitempty"`
+	// Apply only while lock_token's acquisition holds the distributed lock
+	// lock_name. The write goes to the lock's primary, which applies it
+	// inside that lock's critical section; LOCK_NOT_HELD otherwise.
+	LockName      string `protobuf:"bytes,12,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"`
+	LockToken     string `protobuf:"bytes,13,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1630,6 +1644,27 @@ func (x *CreateEntryRequest) GetFsync() bool {
 		return x.Fsync
 	}
 	return false
+}
+
+func (x *CreateEntryRequest) GetRequireNoTtl() bool {
+	if x != nil {
+		return x.RequireNoTtl
+	}
+	return false
+}
+
+func (x *CreateEntryRequest) GetLockName() string {
+	if x != nil {
+		return x.LockName
+	}
+	return ""
+}
+
+func (x *CreateEntryRequest) GetLockToken() string {
+	if x != nil {
+		return x.LockToken
+	}
+	return ""
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -3471,8 +3506,11 @@ type AssignVolumeRequest struct {
 	DataNode         string                 `protobuf:"bytes,9,opt,name=data_node,json=dataNode,proto3" json:"data_node,omitempty"`
 	DiskType         string                 `protobuf:"bytes,8,opt,name=disk_type,json=diskType,proto3" json:"disk_type,omitempty"`
 	ExpectedDataSize uint64                 `protobuf:"varint,10,opt,name=expected_data_size,json=expectedDataSize,proto3" json:"expected_data_size,omitempty"` // hint for size-aware volume selection
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Refuse with TTL_NOT_ALLOWED when the TTL, after path rules resolve, is
+	// not zero.
+	RequireNoTtl  bool `protobuf:"varint,11,opt,name=require_no_ttl,json=requireNoTtl,proto3" json:"require_no_ttl,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AssignVolumeRequest) Reset() {
@@ -3573,6 +3611,13 @@ func (x *AssignVolumeRequest) GetExpectedDataSize() uint64 {
 		return x.ExpectedDataSize
 	}
 	return 0
+}
+
+func (x *AssignVolumeRequest) GetRequireNoTtl() bool {
+	if x != nil {
+		return x.RequireNoTtl
+	}
+	return false
 }
 
 type AssignVolumeResponse struct {
@@ -7720,7 +7765,7 @@ const file_filer_proto_rawDesc = "" +
 	"\bctime_ns\x18\x14 \x01(\x05R\actimeNs\x12\x1b\n" +
 	"\tcrtime_ns\x18\x15 \x01(\x05R\bcrtimeNs\x12\x14\n" +
 	"\x05atime\x18\x16 \x01(\x03R\x05atime\x12\x19\n" +
-	"\batime_ns\x18\x17 \x01(\x05R\aatimeNs\"\xf5\x03\n" +
+	"\batime_ns\x18\x17 \x01(\x05R\aatimeNs\"\xd7\x04\n" +
 	"\x12CreateEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x15\n" +
@@ -7735,7 +7780,11 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"chunk_auth\x18\n" +
 	" \x03(\v2+.filer_pb.CreateEntryRequest.ChunkAuthEntryR\tchunkAuth\x12\x14\n" +
-	"\x05fsync\x18\t \x01(\bR\x05fsync\x1a<\n" +
+	"\x05fsync\x18\t \x01(\bR\x05fsync\x12$\n" +
+	"\x0erequire_no_ttl\x18\v \x01(\bR\frequireNoTtl\x12\x1b\n" +
+	"\tlock_name\x18\f \x01(\tR\blockName\x12\x1d\n" +
+	"\n" +
+	"lock_token\x18\r \x01(\tR\tlockToken\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9e\x05\n" +
@@ -7956,7 +8005,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x19StreamRenameEntryResponse\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12J\n" +
 	"\x12event_notification\x18\x02 \x01(\v2\x1b.filer_pb.EventNotificationR\x11eventNotification\x12\x13\n" +
-	"\x05ts_ns\x18\x03 \x01(\x03R\x04tsNs\"\xb7\x02\n" +
+	"\x05ts_ns\x18\x03 \x01(\x03R\x04tsNs\"\xdd\x02\n" +
 	"\x13AssignVolumeRequest\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\x05R\x05count\x12\x1e\n" +
 	"\n" +
@@ -7971,7 +8020,8 @@ const file_filer_proto_rawDesc = "" +
 	"\tdata_node\x18\t \x01(\tR\bdataNode\x12\x1b\n" +
 	"\tdisk_type\x18\b \x01(\tR\bdiskType\x12,\n" +
 	"\x12expected_data_size\x18\n" +
-	" \x01(\x04R\x10expectedDataSize\"\xfd\x02\n" +
+	" \x01(\x04R\x10expectedDataSize\x12$\n" +
+	"\x0erequire_no_ttl\x18\v \x01(\bR\frequireNoTtl\"\xfd\x02\n" +
 	"\x14AssignVolumeResponse\x12\x17\n" +
 	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x14\n" +
 	"\x05count\x18\x04 \x01(\x05R\x05count\x12\x12\n" +
@@ -8305,7 +8355,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
 	"\aSSE_KMS\x10\x02\x12\n" +
 	"\n" +
-	"\x06SSE_S3\x10\x03*\xb4\x01\n" +
+	"\x06SSE_S3\x10\x03*\xdc\x01\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +
@@ -8315,7 +8365,9 @@ const file_filer_proto_rawDesc = "" +
 	"\x10EXISTING_IS_FILE\x10\x04\x12\x18\n" +
 	"\x14ENTRY_ALREADY_EXISTS\x10\x05\x12\x17\n" +
 	"\x13PRECONDITION_FAILED\x10\x06\x12\r\n" +
-	"\tREAD_ONLY\x10\a*u\n" +
+	"\tREAD_ONLY\x10\a\x12\x13\n" +
+	"\x0fTTL_NOT_ALLOWED\x10\b\x12\x11\n" +
+	"\rLOCK_NOT_HELD\x10\t*u\n" +
 	"\vPosixLockOp\x12\f\n" +
 	"\bTRY_LOCK\x10\x00\x12\n" +
 	"\n" +
