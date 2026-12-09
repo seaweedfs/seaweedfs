@@ -264,6 +264,9 @@ func (cr *s3ChunkedReader) Close() (err error) {
 // Read - implements `io.Reader`, which transparently decodes
 // the incoming AWS Signature V4 streaming signature.
 func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
+	if cr.err != nil && cr.err != io.EOF {
+		return 0, cr.err
+	}
 	for {
 		switch cr.state {
 		case readChunkHeader:

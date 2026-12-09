@@ -588,6 +588,20 @@ func TestSignedStreamingUploadRejectsUnsignedChunks(t *testing.T) {
 	}
 }
 
+func TestSignedStreamingUploadRejectedChunkStaysRejected(t *testing.T) {
+	iam := setupIam()
+	req := createSignedStreamingRequest(t, "")
+	rewriteRequestBody(t, req, func(body string) string {
+		return "1\r\n" + body
+	})
+
+	reader, errCode := iam.newChunkedReader(req)
+	assert.Equal(t, s3err.ErrNone, errCode)
+
+	_, err := io.ReadAll(mimeDetect(req, reader))
+	assert.ErrorContains(t, err, s3err.ErrMsgChunkSignatureMismatch)
+}
+
 func createSignedStreamingRequest(t *testing.T, chunkData string) *http.Request {
 	now := time.Now().UTC()
 	amzDate := now.Format(iso8601Format)
