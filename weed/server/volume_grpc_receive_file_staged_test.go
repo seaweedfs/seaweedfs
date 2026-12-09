@@ -3,6 +3,7 @@ package weed_server
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -117,7 +118,7 @@ func TestReceiveFile_ReclaimsOnlyAbandonedStagedCopies(t *testing.T) {
 	storeDir := t.TempDir()
 	vs := &VolumeServer{store: newTraversalTestStore(storeDir)}
 	final := filepath.Join(storeDir, "6.ec03")
-	abandoned := final + ".99.copying"
+	abandoned := fmt.Sprintf("%s.%d.copying", final, receiveFileSeq.Add(1))
 	if err := os.WriteFile(abandoned, []byte("interrupted receive"), 0644); err != nil {
 		t.Fatal(err)
 	}
