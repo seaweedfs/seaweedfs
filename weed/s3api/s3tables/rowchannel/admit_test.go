@@ -238,21 +238,24 @@ func TestLostReplies(t *testing.T) {
 		t.Run(lose, func(t *testing.T) {
 			h := newHarness(t, Limits{})
 			h.admit(t, 1)
-			var lost sync.Once
-			h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, _ *filer_pb.CreateEntryResponse) error {
-				if req.Entry.GetName() != channelName {
+			var lost bool
+			h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, resp *filer_pb.CreateEntryResponse) error {
+				if req.Entry.GetName() != channelName || resp.GetErrorCode() != filer_pb.FilerError_OK || lost {
 					return nil
 				}
 				s := decodeWritten(t, h, req)
 				reserving := len(s.Reservations) == 1 && s.Head.Sequence == 1
 				publishing := len(s.Reservations) == 0 && s.Head.Sequence == 2
-				var err error
 				if lose == "reservation" && reserving || lose == "publication" && publishing {
-					lost.Do(func() { err = status.Error(codes.Unavailable, "connection reset") })
+					lost = true
+					return status.Error(codes.Unavailable, "connection reset")
 				}
-				return err
+				return nil
 			})
 			ref := h.admit(t, 2, 3)
+			if !lost {
+				t.Fatalf("no %s reply was lost", lose)
+			}
 			s := h.state(t)
 			if ref.Sequence != 2 || s.Head.Sequence != 2 || s.Head.Rows != 3 || len(s.Ring) != 2 || len(s.Reservations) != 0 {
 				t.Fatalf("after a lost %s reply: ref %+v state %+v", lose, ref, s)
