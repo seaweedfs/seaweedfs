@@ -39,6 +39,11 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrInvalidDigest,
 		},
 		{
+			name: "chunk signature mismatch maps to SignatureDoesNotMatch",
+			err:  fmt.Errorf("upload chunk: %w", errors.New(s3err.ErrMsgChunkSignatureMismatch)),
+			want: s3err.ErrSignatureDoesNotMatch,
+		},
+		{
 			name: "other errors map to InternalError",
 			err:  errors.New("assign volume: no free volumes"),
 			want: s3err.ErrInternalError,
