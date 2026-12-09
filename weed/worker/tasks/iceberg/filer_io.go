@@ -666,7 +666,7 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadat
 		metadataObj = make(map[string]json.RawMessage)
 	}
 	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !sameTableUUID(stored, staged) {
-		return fmt.Errorf("table %s is now table %s, not %s", tableDir, stored, staged)
+		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
 	metadataJSON, err := json.Marshal(metadataObj)
