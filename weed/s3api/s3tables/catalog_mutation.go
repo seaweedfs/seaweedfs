@@ -284,6 +284,10 @@ func settleIngestState(before, after map[string][]byte) error {
 		return nil
 	}
 	prev, hadPrev := before[ExtendedKeyIngest]
+	if _, wasRecord := before[ExtendedKeyMetadata]; !wasRecord || string(before[ExtendedKeyDeleting]) == createClaim {
+		// What a removed record or an abandoned create left is over.
+		prev, hadPrev = nil, false
+	}
 	next, hasNext := after[ExtendedKeyIngest]
 	if !hasNext {
 		if EntryType(after) != EntryTypeTable {
