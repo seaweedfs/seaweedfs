@@ -63,6 +63,24 @@ func TestLoadAllEcShardsSkipsShardShortOfVifSize(t *testing.T) {
 	}
 }
 
+func TestLoadAllEcShardsSkipsShortShardByMajorityWithoutVifSize(t *testing.T) {
+	const vid = needle.VolumeId(82)
+	const shardSize = int64(3 * 1024 * 1024)
+	l, base := loadShortShardFixture(t, vid, 0, map[int]int64{
+		0: shardSize, 4: shardSize / 3, 7: shardSize, 11: shardSize,
+	})
+	assertEcShardsMounted(t, l, vid, base, []int{0, 7, 11}, []int{4})
+}
+
+func TestLoadAllEcShardsKeepsShardsWithoutVifSizeOrMajority(t *testing.T) {
+	const vid = needle.VolumeId(83)
+	const shardSize = int64(3 * 1024 * 1024)
+	l, base := loadShortShardFixture(t, vid, 0, map[int]int64{
+		0: shardSize, 1: shardSize / 3,
+	})
+	assertEcShardsMounted(t, l, vid, base, []int{0, 1}, nil)
+}
+
 func calculateLegacyShardSize(datFileSize int64) int64 {
 	row := int64(erasure_coding.DataShardsCount) * erasure_coding.ErasureCodingSmallBlockSize
 	return (datFileSize + row - 1) / row * erasure_coding.ErasureCodingSmallBlockSize

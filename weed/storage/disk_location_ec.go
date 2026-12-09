@@ -593,11 +593,48 @@ func (l *DiskLocation) handleFoundEcxFile(shards []string, collection string, vo
 	// A load failure (corrupt/locked .ecx, EMFILE, transient I/O) is not proof
 	// the shards are disposable -- validateEcVolume already decided they may be
 	// the only copy. Release FDs but keep the files for retry; never delete here.
+	shards = l.skipShortEcShards(shards, collection, volumeId)
 	if err := l.loadEcShards(shards, collection, volumeId, onShardLoad); err != nil {
 		glog.Warningf("Failed to load EC shards for volume %d: %v; keeping files for retry", volumeId, err)
 		l.unloadEcVolume(volumeId)
 		return
 	}
+}
+
+// skipShortEcShards leaves out the shards shorter than the size most local
+// shards share, for an encode whose .vif records no source size to check them
+// against (AddEcVolumeShard does that otherwise). Without a strict majority it
+// keeps them all. The skipped files stay on disk.
+func (l *DiskLocation) skipShortEcShards(shards []string, collection string, vid needle.VolumeId) []string {
+	if info, _ := l.ecEncodeVolumeInfo(collection, vid); info.GetDatFileSize() > 0 {
+		return shards
+	}
+	sizes := make([]int64, len(shards))
+	counts := make(map[int64]int)
+	for i, shard := range shards {
+		fi, err := os.Stat(path.Join(l.Directory, shard))
+		if err != nil {
+			return shards
+		}
+		sizes[i] = fi.Size()
+		counts[sizes[i]]++
+	}
+	var majority int64
+	for size, n := range counts {
+		if n*2 > len(shards) {
+			majority = size
+		}
+	}
+	var kept []string
+	for i, shard := range shards {
+		if sizes[i] < majority {
+			glog.Warningf("ec volume %d: %s is %d bytes, short of the %d bytes the other local shards have; leaving it unmounted",
+				vid, path.Join(l.Directory, shard), sizes[i], majority)
+			continue
+		}
+		kept = append(kept, shard)
+	}
+	return kept
 }
 
 // checkDatFileExists checks if a .dat file with actual data exists with robust
