@@ -2070,6 +2070,8 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrContentSHA256Mismatch
 	case strings.Contains(err.Error(), s3err.ErrMsgPayloadChecksumMismatch):
 		return s3err.ErrInvalidDigest
+	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
+		return s3err.ErrSignatureDoesNotMatch
 	case errors.Is(err, operation.ErrTruncatedBody):
 		return s3err.ErrIncompleteBody
 	case errors.Is(err, errDecodedLengthExceeded):

@@ -403,6 +403,24 @@ func (lm *LockManager) RemoveBackupLockIfSeq(path string, generation, seq int64,
 	return true
 }
 
+// checkHeld returns nil when token's acquisition holds the live lease at path.
+// Renewals keep the acquisition, so a token they superseded still holds it.
+func (lm *LockManager) checkHeld(path, token string) error {
+	lm.accessLock.RLock()
+	defer lm.accessLock.RUnlock()
+	lock, found := lm.locks[path]
+	if !found || lock.ExpiredAtNs <= time.Now().UnixNano() {
+		return LockNotFound
+	}
+	if lock.handoff {
+		return LockHandoffPending
+	}
+	if token == "" || leaseID(lock.Token) != leaseID(token) {
+		return LockErrorTokenMismatch
+	}
+	return nil
+}
+
 // GetLock returns a copy of the lock for a key, if it exists and is not expired
 func (lm *LockManager) GetLock(key string) (*Lock, bool) {
 	lm.accessLock.RLock()

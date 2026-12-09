@@ -131,7 +131,7 @@ impl EcjFsOps {
 /// power loss. A rename needs only write and search permission on the
 /// directory, so it can succeed where opening the directory fails. Matches
 /// Go's `util.FsyncDir`, which also skips the sync on Windows.
-fn fsync_ecj_dir(path: &str) -> io::Result<()> {
+pub(crate) fn fsync_ecj_dir(path: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         let _ = path;
@@ -1632,6 +1632,23 @@ impl EcVolume {
                 ),
             ));
         }
+        // A shard shorter than the encode the .vif records is a partial write;
+        // serving it would fail reads and poison rebuilds that read it as
+        // input. The file stays on disk for an operator or a rebuild to
+        // replace. Mirrors AddEcVolumeShard's ErrShortShard.
+        let want = self.encoded_shard_size();
+        let size = shard.file_size();
+        if want > 0 && size > 0 && size < want {
+            let path = shard.file_name();
+            shard.close();
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "ec volume shard {} is {} bytes, short of the {}-byte shards its encode made: partial write, not a mountable shard",
+                    path, size, want
+                ),
+            ));
+        }
         self.shards[id] = Some(shard);
         Ok(())
     }
@@ -1958,6 +1975,24 @@ impl EcVolume {
 
         self.check_read_write_error(None);
         Ok(None)
+    }
+
+    /// Length every shard of this encode has, from the source size and block
+    /// layout the `.vif` records; 0 when it records no size. Mirrors Go's
+    /// EcVolume.encodedShardSize.
+    pub fn encoded_shard_size(&self) -> i64 {
+        if self.dat_file_size <= 0 || self.data_shards == 0 {
+            return 0;
+        }
+        let data_shards = self.data_shards as i64;
+        let (large, small) = (self.large_block_size(), self.small_block_size());
+        let large_rows = self.dat_file_size / (large * data_shards);
+        let mut size = large_rows * large;
+        let remaining = self.dat_file_size - large_rows * large * data_shards;
+        if remaining > 0 {
+            size += (remaining + small * data_shards - 1) / (small * data_shards) * small;
+        }
+        size
     }
 
     /// Large-block length of this volume's shard layout (the uniform block
@@ -4249,6 +4284,12 @@ mod tests {
         shard9.create().unwrap();
         shard9.write_all(&[0xAAu8; 2048]).unwrap();
         shard9.close();
+        std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec09", base))
+            .unwrap()
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), 9))
@@ -4329,18 +4370,29 @@ mod tests {
         shard.create().unwrap();
         shard.write_all(&[0x00u8; 2]).unwrap();
         shard.close();
+        // Mount it at the encode's length, then cut it under the open handle.
+        let shard_file = std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec{:02}", base, located))
+            .unwrap();
+        shard_file
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), located))
             .unwrap();
+        shard_file.set_len(2).unwrap();
 
-        let shard_ref = vol.shards[located as usize]
-            .as_ref()
-            .expect("located shard must be mounted");
         assert!(
-            (shard_ref.file_size()) < located_offset + 4,
+            vol.shards[located as usize].is_some(),
+            "located shard must be mounted"
+        );
+        let on_disk = shard_file.metadata().unwrap().len() as i64;
+        assert!(
+            on_disk < located_offset + 4,
             "fixture must truncate the header read (file {} bytes, offset {})",
-            shard_ref.file_size(),
+            on_disk,
             located_offset
         );
 
@@ -4751,6 +4803,12 @@ mod tests {
         shard0.create().unwrap();
         shard0.write_all(&[0u8; 256]).unwrap();
         shard0.close();
+        std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec00", base))
+            .unwrap()
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), 0))
@@ -4792,6 +4850,12 @@ mod tests {
         shard0.create().unwrap();
         shard0.write_all(&bytes).unwrap();
         shard0.close();
+        std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec00", base))
+            .unwrap()
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), 0))

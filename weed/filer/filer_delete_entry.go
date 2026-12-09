@@ -127,6 +127,11 @@ func (f *Filer) DeleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 	if findErr != nil {
 		return findErr
 	}
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, entry, nil); err != nil {
+			return err
+		}
+	}
 	if !notModifiedAfter.IsZero() && entry.Attr.Mtime.After(notModifiedAfter) {
 		return nil
 	}
