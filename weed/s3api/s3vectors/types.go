@@ -338,12 +338,18 @@ type QueryVectorsRequest struct {
 	NextToken        string                 `json:"nextToken"`
 	QueryMode        string                 `json:"queryMode"`
 	QueryVector      *QueryVector           `json:"queryVector"`
-	QueryTexts       []json.RawMessage      `json:"queryTexts"`
+	QueryTexts       []QueryText            `json:"queryTexts"`
 	ReturnDistance   bool                   `json:"returnDistance"`
 	ReturnMetadata   bool                   `json:"returnMetadata"`
+	ReturnScores     bool                   `json:"returnScores"`
 	TopK             int32                  `json:"topK"`
 	VectorBucketName string                 `json:"vectorBucketName"`
 	VectorBucketArn  string                 `json:"vectorBucketArn"`
+}
+
+type QueryText struct {
+	MetadataKey string `json:"metadataKey"`
+	Text        string `json:"text"`
 }
 
 type QueryOutputVector struct {
@@ -351,6 +357,18 @@ type QueryOutputVector struct {
 	Distance *float32               `json:"distance,omitempty"`
 	Key      string                 `json:"key"`
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
+	Scores   *QueryScores           `json:"scores,omitempty"`
+}
+
+type QueryScores struct {
+	Bm25Scores     []Bm25Score `json:"bm25Scores,omitempty"`
+	Fused          *float32    `json:"fused,omitempty"`
+	VectorDistance *float32    `json:"vectorDistance,omitempty"`
+}
+
+type Bm25Score struct {
+	MetadataKey string  `json:"metadataKey"`
+	Score       float32 `json:"score"`
 }
 
 type QueryVectorsResponse struct {

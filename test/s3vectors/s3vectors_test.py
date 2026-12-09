@@ -361,8 +361,8 @@ def test_text_search_configuration(vectors, vector_clients):
         row = {"key": "a", "data": {"float32": [1, 0]}, "metadata": {"title": "Controller reset", "body": ["x", "y"]}}
         vectors.put_vectors(**index, vectors=[row])
         assert vectors.get_vectors(**index, keys=["a"], returnData=True, returnMetadata=True)["vectors"] == [row]
-        expect_error("ValidationException", vectors.query_vectors, **index, topK=1,
-                     queryTexts=[{"metadataKey": "title", "text": "reset"}])
+        hits = vectors.query_vectors(**index, topK=1, queryTexts=[{"metadataKey": "title", "text": "reset"}])
+        assert [v["key"] for v in hits["vectors"]] == ["a"]
 
         expect_error("AccessDeniedException", vector_clients["reader"].update_metadata_configuration, **index,
                      add={"textSearchConfigurations": [{"metadataKey": "code"}]})
@@ -379,8 +379,68 @@ def test_text_search_configuration(vectors, vector_clients):
             ("body", "", "ACTIVE"), ("code", "de", "BUILDING"), ("title", "en", "ACTIVE")]
         expect_error("ConflictException", vectors.update_metadata_configuration, **index,
                      delete={"textSearchConfigurations": [{"metadataKey": "title"}]})
+        expect_error("ValidationException", vectors.query_vectors, **index, topK=1,
+                     queryTexts=[{"metadataKey": "code", "text": "reset"}])
         vectors.put_vectors(**index, vectors=[dict(row, key="b")])
     finally:
+        try:
+            vectors.delete_index(**index)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NotFoundException":
+                raise
+        finally:
+            vectors.delete_vector_bucket(vectorBucketName=bucket)
+
+
+def test_text_and_hybrid_queries(vectors, vector_clients):
+    bucket = "hybrid-" + uuid.uuid4().hex[:16]
+    vectors.create_vector_bucket(vectorBucketName=bucket)
+    index = {"vectorBucketName": bucket, "indexName": "passages"}
+    rows = [("near", [1, 0], "battery care", "charge it", "north"),
+            ("both", [0.9, 0.1], "controller reset", "press reset", "north"),
+            ("code", [-1, 0], "fault codes", "E1234 means overheating", "north"),
+            ("south", [1, 0], "controller reset reset", "E1234", "south")]
+    north = {"tenant": {"$eq": "north"}}
+    try:
+        vectors.create_index(**index, dataType="float32", dimension=2, distanceMetric="euclidean",
+                             metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "title"},
+                                                                                  {"metadataKey": "body"}]})
+        vectors.put_vectors(**index, vectors=[
+            {"key": key, "data": {"float32": data}, "metadata": {"title": title, "body": body, "tenant": tenant}}
+            for key, data, title, body, tenant in rows])
+        text = vectors.query_vectors(**index, topK=5, filter=north, returnScores=True, returnDistance=True,
+                                     queryTexts=[{"metadataKey": "title", "text": "controller reset"},
+                                                 {"metadataKey": "body", "text": "E1234"}])
+        assert text["distanceMetric"] == "euclidean"
+        assert [v["key"] for v in text["vectors"]] == ["both", "code"]
+        assert all("distance" not in v and "fused" not in v["scores"] for v in text["vectors"])
+        assert [s["metadataKey"] for s in text["vectors"][1]["scores"]["bm25Scores"]] == ["body"]
+
+        hybrid = vectors.query_vectors(**index, topK=3, filter=north, returnScores=True, returnDistance=True,
+                                       queryVector={"float32": [1, 0]},
+                                       queryTexts=[{"metadataKey": "title", "text": "controller reset"}])
+        hits = {v["key"]: v for v in hybrid["vectors"]}
+        assert hybrid["vectors"][0]["key"] == "both" and set(hits) == {"both", "near", "code"}
+        assert hits["near"]["distance"] == pytest.approx(0.0, abs=1e-6)
+        assert "bm25Scores" not in hits["near"]["scores"] and "fused" in hits["near"]["scores"]
+        assert hits["both"]["scores"]["vectorDistance"] == pytest.approx(hits["both"]["distance"])
+
+        plain = vectors.query_vectors(**index, topK=1, queryVector={"float32": [1, 0]}, returnScores=True)
+        assert "scores" not in plain["vectors"][0]
+        expect_error("ValidationException", vectors.query_vectors, **index, topK=1,
+                     queryTexts=[{"metadataKey": "missing", "text": "x"}])
+        expect_error("ValidationException", vectors.query_vectors, **index, topK=1)
+        policy = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Principal": {"AWS": "reader"}, "Action": "s3vectors:QueryVectors",
+             "Resource": vectors.get_index(**index)["index"]["indexArn"]}]}
+        vectors.put_vector_bucket_policy(vectorBucketName=bucket, policy=json.dumps(policy))
+        reader = vector_clients["reader"]
+        assert reader.query_vectors(**index, topK=1, queryVector={"float32": [1, 0]})["vectors"]
+        expect_error("AccessDeniedException", reader.query_vectors, **index, topK=1,
+                     queryTexts=[{"metadataKey": "title", "text": "reset"}])
+    finally:
+        with contextlib.suppress(ClientError):
+            vectors.delete_vector_bucket_policy(vectorBucketName=bucket)
         try:
             vectors.delete_index(**index)
         except ClientError as exc:

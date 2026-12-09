@@ -130,6 +130,16 @@ func (c *describedClient) QueryIndexedVectors(ctx context.Context, in *vector_pb
 	return c.VectorServiceClient.QueryIndexedVectors(ctx, in, opts...)
 }
 
+func (c *describedClient) QueryTextVectors(ctx context.Context, in *vector_pb.QueryTextVectorsRequest, opts ...grpc.CallOption) (*vector_pb.QueryTextVectorsResponse, error) {
+	if in.Query == nil {
+		return nil, status.Error(codes.InvalidArgument, "missing query")
+	}
+	if err := c.resolve(ctx, in.Query.Table); err != nil {
+		return nil, err
+	}
+	return c.VectorServiceClient.QueryTextVectors(ctx, in, opts...)
+}
+
 func (c *describedClient) MetadataKeys(ctx context.Context, in *vector_pb.MetadataKeysRequest, opts ...grpc.CallOption) (*vector_pb.MetadataKeysResponse, error) {
 	if err := c.resolve(ctx, in.Table); err != nil {
 		return nil, err

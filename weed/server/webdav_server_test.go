@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"math"
@@ -1573,6 +1574,232 @@ func TestPutWriteFailureKeepsOldFile(t *testing.T) {
 	}
 	assert.Error(t, f.Close())
 	assert.False(t, committed, "a failed upload replaced the old file")
+}
+
+// readRecordingFS records which paths webdav reads content from.
+type readRecordingFS struct {
+	webdav.FileSystem
+	mu   sync.Mutex
+	read []string
+}
+
+func (f *readRecordingFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return readRecordingFile{File: file, fs: f, name: name}, nil
+}
+
+type readRecordingFile struct {
+	webdav.File
+	fs   *readRecordingFS
+	name string
+}
+
+func (f readRecordingFile) Read(p []byte) (int, error) {
+	f.fs.mu.Lock()
+	f.fs.read = append(f.fs.read, f.name)
+	f.fs.mu.Unlock()
+	return f.File.Read(p)
+}
+
+// PROPFIND answers DAV:getcontenttype from the entry: the stored MIME type,
+// else the extension, else application/octet-stream. Reading each listed file
+// to sniff its type costs a filer lookup and a volume read per file.
+func TestPropfindContentTypeWithoutReadingFiles(t *testing.T) {
+	inline := func(name, mimeType string) *filer_pb.Entry {
+		content := []byte("plain text, which sniffing would call text/plain")
+		return &filer_pb.Entry{Name: name, Content: content, Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	dir := &filer_pb.Entry{Name: "b", IsDirectory: true}
+	fs, _ := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b":           dir,
+		"/buckets/b/":          dir, // the fake filer has no trailing-slash lookup
+		"/buckets/b/stored":    inline("stored", "image/png"),
+		"/buckets/b/data.txt":  inline("data.txt", "application/json"),
+		"/buckets/b/notes.txt": inline("notes.txt", ""),
+		"/buckets/b/blob":      inline("blob", ""),
+		"/buckets/b/odd":       inline("odd", "a&b</D:getcontenttype><x>"),
+		"/buckets/b/sub":       {Name: "sub", IsDirectory: true},
+	})
+	rec := &readRecordingFS{FileSystem: fs}
+	h := listedEntriesHandler{next: &webdav.Handler{FileSystem: rec, LockSystem: webdav.NewMemLS()}}
+
+	req := httptest.NewRequest("PROPFIND", "/buckets/b/", nil)
+	req.Header.Set("Depth", "1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPFIND status %d: %s", w.Code, w.Body)
+	}
+
+	var ms struct {
+		Responses []struct {
+			Href        string `xml:"href"`
+			ContentType string `xml:"propstat>prop>getcontenttype"`
+		} `xml:"response"`
+	}
+	if err := xml.Unmarshal(w.Body.Bytes(), &ms); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range ms.Responses {
+		if r.ContentType != "" {
+			got[r.Href] = r.ContentType
+		}
+	}
+	want := map[string]string{
+		"/buckets/b/stored":    "image/png",
+		"/buckets/b/data.txt":  "application/json", // the stored type wins over the extension
+		"/buckets/b/notes.txt": "text/plain; charset=utf-8",
+		"/buckets/b/blob":      "application/octet-stream",
+		"/buckets/b/odd":       "a&b</D:getcontenttype><x>", // escaped on the wire
+	}
+	assert.Equal(t, want, got, "folders carry no getcontenttype")
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	assert.Empty(t, rec.read, "PROPFIND read file content")
+}
+
+// GET answers the Content-Type PROPFIND reports as DAV:getcontenttype
+// (RFC 4918 15.5) instead of http.ServeContent's guess from the extension
+// or the first bytes.
+func TestGetContentTypeMatchesPropfind(t *testing.T) {
+	inline := func(name, mimeType string) *filer_pb.Entry {
+		content := []byte("plain text, which sniffing would call text/plain")
+		return &filer_pb.Entry{Name: name, Content: content, Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	fs, _ := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b/stored":    inline("stored", "image/png"),
+		"/buckets/b/data.txt":  inline("data.txt", "application/json"),
+		"/buckets/b/notes.txt": inline("notes.txt", ""),
+		"/buckets/b/blob":      inline("blob", ""),
+		"/buckets/b/odd":       inline("odd", "a&b<x>"),
+	})
+	h := listedEntriesHandler{next: copyMoveGuardHandler{
+		fs:   fs,
+		next: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()},
+	}}
+
+	for name, want := range map[string]string{
+		"/buckets/b/stored":    "image/png",
+		"/buckets/b/data.txt":  "application/json",
+		"/buckets/b/notes.txt": "text/plain; charset=utf-8",
+		"/buckets/b/blob":      "application/octet-stream",
+		"/buckets/b/odd":       "a&b<x>",
+	} {
+		req := httptest.NewRequest("PROPFIND", name, nil)
+		req.Header.Set("Depth", "0")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var ms struct {
+			ContentType string `xml:"response>propstat>prop>getcontenttype"`
+		}
+		if err := xml.Unmarshal(w.Body.Bytes(), &ms); err != nil {
+			t.Fatalf("PROPFIND %s: %v: %s", name, err, w.Body)
+		}
+		assert.Equal(t, want, ms.ContentType, "PROPFIND %s", name)
+
+		for _, method := range []string{"GET", "HEAD"} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(method, name, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s %s status %d: %s", method, name, w.Code, w.Body)
+			}
+			assert.Equal(t, want, w.Header().Get("Content-Type"), "%s %s", method, name)
+		}
+	}
+}
+
+type afterOpenFS struct {
+	webdav.FileSystem
+	afterOpen func()
+}
+
+func (f afterOpenFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	f.afterOpen()
+	return file, err
+}
+
+// A file replaced after OpenFile looked it up is served with the type of the
+// bytes GET sends, not the one OpenFile saw.
+func TestGetContentTypeFromServedEntry(t *testing.T) {
+	entry := func(content, mimeType string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "blob", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	fs, fake := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/buckets/b/blob": entry(`{"old":1}`, "application/json")})
+	replacing := afterOpenFS{FileSystem: fs, afterOpen: func() {
+		fake.mu.Lock()
+		fake.entries["/buckets/b/blob"] = entry("<p>new</p>", "text/html")
+		fake.mu.Unlock()
+	}}
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: replacing, LockSystem: webdav.NewMemLS()}}
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/buckets/b/blob", nil))
+	assert.Equal(t, "<p>new</p>", w.Body.String())
+	assert.Equal(t, "text/html", w.Header().Get("Content-Type"))
+}
+
+// A GET takes its size, ETag and type from the entry whose bytes it sends,
+// even when the file is replaced after it was opened.
+func TestGetServesOneVersion(t *testing.T) {
+	entry := func(content, mimeType string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "blob", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0644, FileSize: uint64(len(content)), Mime: mimeType,
+		}}
+	}
+	const old = `{"old":1}`
+	fs, fake := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/buckets/b/blob": entry(old, "application/json")})
+	header := http.Header{}
+	f, err := contentTypeFS{FileSystem: fs, header: header}.OpenFile(context.Background(), "/buckets/b/blob", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fake.mu.Lock()
+	fake.entries["/buckets/b/blob"] = entry("<p>a longer replacement</p>", "text/html")
+	fake.mu.Unlock()
+
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag, _ := fi.(webdav.ETager).ETag(context.Background())
+	size, _ := f.Seek(0, io.SeekEnd)
+	f.Seek(0, io.SeekStart)
+	body, _ := io.ReadAll(f)
+
+	assert.Equal(t, "application/json", header.Get("Content-Type"))
+	assert.Equal(t, int64(len(old)), fi.Size())
+	assert.Equal(t, int64(len(old)), size)
+	assert.Equal(t, `"`+util.Md5String([]byte(old))+`"`, etag)
+	assert.Equal(t, old, string(body))
+}
+
+// A file gone by the time GET loads the entry it serves answers 404.
+func TestGetFileRemovedAfterOpen(t *testing.T) {
+	fs, fake := newWebDavLockFS(t, map[string]*filer_pb.Entry{
+		"/buckets/b/blob": {Name: "blob", Content: []byte("x"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 1}},
+	})
+	removing := afterOpenFS{FileSystem: fs, afterOpen: func() {
+		fake.mu.Lock()
+		delete(fake.entries, "/buckets/b/blob")
+		fake.mu.Unlock()
+	}}
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: removing, LockSystem: webdav.NewMemLS()}}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/buckets/b/blob", nil))
+	assert.Equal(t, http.StatusNotFound, w.Code)
 }
 
 // one PROPFIND must not walk the whole tree: Depth infinity on a
