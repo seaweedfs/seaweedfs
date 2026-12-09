@@ -491,6 +491,13 @@ func checkCRLF(buf []byte) error {
 }
 
 func readChunkLine(b *bufio.Reader) ([]byte, error) {
+	line, _, err := readChunkLineCounted(b)
+	return line, err
+}
+
+// readChunkLineCounted is readChunkLine that also returns the bytes it read,
+// trailing whitespace included.
+func readChunkLineCounted(b *bufio.Reader) ([]byte, int, error) {
 	buf, err := b.ReadSlice('\n')
 	if err != nil {
 		// We always know when EOF is coming.
@@ -501,12 +508,12 @@ func readChunkLine(b *bufio.Reader) ([]byte, error) {
 		case bufio.ErrBufferFull:
 			err = errLineTooLong
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	if len(buf) >= maxLineLength {
-		return nil, errLineTooLong
+		return nil, 0, errLineTooLong
 	}
-	return trimTrailingWhitespace(buf), nil
+	return trimTrailingWhitespace(buf), len(buf), nil
 }
 
 // trimTrailingWhitespace - trim trailing white space.
@@ -554,11 +561,11 @@ var errTrailerTooLong = errors.New("trailer too long")
 func parseChunkChecksum(b *bufio.Reader) (checksumAlgorithm ChecksumAlgorithm, checksum, trailer, signature []byte, err error) {
 	consumed := 0
 	for {
-		bytesRead, err := readChunkLine(b)
+		bytesRead, n, err := readChunkLineCounted(b)
 		if err != nil {
 			return ChecksumAlgorithmNone, nil, nil, nil, err
 		}
-		if consumed += len(bytesRead) + 1; consumed > maxTrailerLength {
+		if consumed += n; consumed > maxTrailerLength {
 			return ChecksumAlgorithmNone, nil, nil, nil, errTrailerTooLong
 		}
 

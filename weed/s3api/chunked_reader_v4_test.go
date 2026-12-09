@@ -597,6 +597,16 @@ func TestTrailerLengthIsBounded(t *testing.T) {
 		return strings.Replace(body, "x-amz-checksum-crc32:", padding+"x-amz-checksum-crc32:", 1)
 	}), errTrailerTooLong)
 
+	// Trailing whitespace is read too: 100 lines of "a" padded to 1 KiB.
+	signed, _ = createTrailerStreamingRequest(t, true)
+	assert.ErrorIs(t, read(signed, func(body string) string {
+		return strings.Replace(body, "x-amz-checksum-crc32:", strings.Repeat("a"+strings.Repeat(" ", 1021)+"\r\n", 100)+"x-amz-checksum-crc32:", 1)
+	}), errTrailerTooLong)
+
 	signed, _ = createTrailerStreamingRequest(t, true)
 	assert.NoError(t, read(signed, func(body string) string { return body }))
+	signed, _ = createTrailerStreamingRequest(t, true)
+	assert.NoError(t, read(signed, func(body string) string {
+		return strings.Replace(body, "\r\nx-amz-trailer-signature:", "\n\r\nx-amz-trailer-signature:", 1)
+	}), "the minio-go separator still passes")
 }
