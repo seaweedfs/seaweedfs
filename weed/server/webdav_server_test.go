@@ -1365,13 +1365,13 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 		wantDeleted []string
 	}{
 		{name: "replace cut short", existing: true, body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1},
-		{name: "replace cut short after a flush", existing: true, body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid}},
+		{name: "replace cut short after a flush", existing: true, body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid(1)}},
 		{name: "replace completes", existing: true, body: "new-file", err: io.EOF, wantCode: http.StatusNoContent, wantSize: 8},
 		{name: "new file cut short", body: "new-part", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 8},
 		{name: "new file cut short after a flush", body: big, err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: int64(len(big))},
 		{name: "new file cut before any byte", body: "", err: cut, wantCode: http.StatusMethodNotAllowed, wantSize: 0},
-		{name: "new file stored over meanwhile", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atEnd }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid}},
-		{name: "new file stored over before its first byte", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atStart }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid}},
+		{name: "new file stored over meanwhile", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atEnd }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid(1)}},
+		{name: "new file stored over before its first byte", body: big, err: cut, storeAt: func(b *cutBody) *func() { return &b.atStart }, wantCode: http.StatusMethodNotAllowed, wantSize: -1, wantDeleted: []string{uploadFid(1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			filer := newUploadFiler(t)
@@ -1523,7 +1523,7 @@ func TestPutReplaceLastFlushFails(t *testing.T) {
 
 	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 	assert.Nil(t, filer.req, "replaced the file")
-	assert.Equal(t, []string{uploadFid}, volume.fileIds())
+	assert.Equal(t, []string{uploadFid(1)}, volume.fileIds())
 }
 
 // a replacing PUT that Close refuses to store stores nothing and deletes the
@@ -1567,7 +1567,7 @@ func TestPutReplaceRefusedAtClose(t *testing.T) {
 			} else {
 				assert.Nil(t, filer.req, "the create at Close stored the file")
 			}
-			assert.ElementsMatch(t, []string{uploadFid, uploadFid}, volume.fileIds())
+			assert.ElementsMatch(t, []string{uploadFid(1), uploadFid(2)}, volume.fileIds())
 		})
 	}
 }
@@ -1606,7 +1606,7 @@ func TestCloseRefusesALockTakenDuringTheManifestUpload(t *testing.T) {
 	assert.Error(t, f.Close())
 	assert.Equal(t, 2, uploads)
 	assert.Nil(t, stub.updated, "Close stored the file under a legal hold")
-	assert.ElementsMatch(t, []string{uploadFid, uploadFid}, volume.fileIds())
+	assert.ElementsMatch(t, []string{uploadFid(1), uploadFid(2)}, volume.fileIds())
 }
 
 // deleteRecordingVolume is a volume server's gRPC side that records the

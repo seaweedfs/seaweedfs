@@ -203,6 +203,7 @@ type uploadFiler struct {
 	existing       map[string]*filer_pb.Entry
 	mu             sync.Mutex
 	updated        *filer_pb.Entry
+	assigned       int
 }
 
 func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -212,11 +213,17 @@ func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 	return f.createRecordingFiler.LookupDirectoryEntry(ctx, req)
 }
 
-// uploadFid is the file id every chunk an uploadFiler assigns gets
-const uploadFid = "1,0000000100001234"
+// uploadFid is the file id of the nth chunk an uploadFiler assigns
+func uploadFid(n int) string {
+	return fmt.Sprintf("1,%08x00001234", n)
+}
 
 func (f *uploadFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
-	return &filer_pb.AssignVolumeResponse{FileId: uploadFid, Location: &filer_pb.Location{Url: f.volume}}, nil
+	f.mu.Lock()
+	f.assigned++
+	fid := uploadFid(f.assigned)
+	f.mu.Unlock()
+	return &filer_pb.AssignVolumeResponse{FileId: fid, Location: &filer_pb.Location{Url: f.volume}}, nil
 }
 
 func (f *uploadFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
