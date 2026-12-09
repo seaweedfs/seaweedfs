@@ -7133,8 +7133,12 @@ fn rename_or_copy(src: &str, dst: &str) -> io::Result<()> {
         .and_then(|()| fs::remove_file(src));
     if let Err(e) = moved {
         let _ = fs::remove_file(&tmp);
-        let _ = fs::remove_file(dst);
-        return Err(e);
+        return match fs::remove_file(dst) {
+            Err(rm) if rm.kind() != io::ErrorKind::NotFound => {
+                Err(io::Error::new(e.kind(), format!("{e}; remove {dst}: {rm}")))
+            }
+            _ => Err(e),
+        };
     }
     Ok(())
 }
@@ -10775,6 +10779,35 @@ mod tests {
 
         assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
         assert!(!dst.exists(), "stale dst survived a failed move");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_reports_unremovable_dst() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst_dir = shm.path().join("ro");
+        let dst = dst_dir.join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap_err();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            err.to_string()
+                .contains(&format!("remove {}", dst.display())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
     }
 
     #[cfg(unix)]
