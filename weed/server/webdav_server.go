@@ -725,6 +725,11 @@ func (fs *WebDavFileSystem) checkParentDir(ctx context.Context, dir string) erro
 	return nil
 }
 
+// createRetriedKey marks an OpenFile that already found its create's name
+// taken after a lookup saw it missing, so lookups and creates that keep
+// disagreeing end in os.ErrExist instead of another retry
+type createRetriedKey struct{}
+
 func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, flag int, perm os.FileMode) (webdav.File, error) {
 	glog.V(2).Infof("WebDavFileSystem.OpenFile %v %x", fullFilePath, flag)
 
@@ -788,8 +793,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			})
 			return err
 		})
-		if old == nil && flag&os.O_EXCL == 0 && errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
-			return fs.OpenFile(ctx, fullFilePath, flag, perm)
+		if old == nil && flag&os.O_EXCL == 0 && errors.Is(err, filer_pb.ErrEntryAlreadyExists) && ctx.Value(createRetriedKey{}) == nil {
+			return fs.OpenFile(context.WithValue(ctx, createRetriedKey{}, true), fullFilePath, flag, perm)
 		}
 		if err != nil {
 			// a taken name — an exclusive create, or a file landing on a

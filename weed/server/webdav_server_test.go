@@ -1469,6 +1469,37 @@ func (f *appearingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEn
 	return f.uploadFiler.CreateEntry(ctx, req)
 }
 
+// unseenFiler's lookups miss /f.txt while its creates find the name taken
+type unseenFiler struct {
+	createRecordingFiler
+	creates int
+}
+
+func (f *unseenFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == "f.txt" {
+		return nil, filer_pb.ErrNotFound
+	}
+	return f.createRecordingFiler.LookupDirectoryEntry(ctx, req)
+}
+
+func (f *unseenFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.creates++
+	return f.createRecordingFiler.CreateEntry(ctx, req)
+}
+
+// a create that keeps finding the name its lookup missed retries once
+func TestOpenFileCreateRetriesATakenNameOnce(t *testing.T) {
+	filer := &unseenFiler{createRecordingFiler: createRecordingFiler{dirs: map[string]bool{"/": true}, files: map[string]bool{"/f.txt": true}}}
+	fs := &WebDavFileSystem{option: &WebDavOption{
+		Filer:          startFakeWebDavFiler(t, filer),
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+
+	_, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	assert.ErrorIs(t, err, os.ErrExist)
+	assert.Equal(t, 2, filer.creates)
+}
+
 // a file stored between the PUT's lookup and its create is replaced only
 // when the body arrives in full
 func TestPutNewFileStoredBeforeTheCreate(t *testing.T) {
