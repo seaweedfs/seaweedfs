@@ -47,7 +47,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	var schema *iceberg.Schema
 	if req.Format == FormatIceberg {
 		var err error
-		if schema, err = req.Metadata.icebergSchema(); err != nil {
+		if schema, err = req.Metadata.IcebergSchema(); err != nil {
 			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 			return err
 		}

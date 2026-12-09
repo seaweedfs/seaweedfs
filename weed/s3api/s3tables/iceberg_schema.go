@@ -9,11 +9,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// icebergSchema is the Iceberg schema a CreateTable request declares, or nil
+// IcebergSchema is the Iceberg schema a CreateTable request declares, or nil
 // when it declares none or brings its own full metadata. As in AWS S3 Tables,
 // a field keeps the id it was given, the rest are numbered after the highest
 // id, and a field is optional unless marked required.
-func (m *TableMetadata) icebergSchema() (*iceberg.Schema, error) {
+func (m *TableMetadata) IcebergSchema() (*iceberg.Schema, error) {
 	if m == nil || m.Iceberg == nil || len(m.FullMetadata) > 0 || len(m.Iceberg.Schema.Fields) == 0 {
 		return nil, nil
 	}

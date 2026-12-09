@@ -193,7 +193,7 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		tableUUID = legacyTableUUID(location)
 	}
 	if currentMetadata == nil {
-		currentMetadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
+		currentMetadata, err = newTableMetadata(tableUUID, location, legacyTableSchema(getResp), nil, nil, nil)
 		if err != nil {
 			glog.Errorf("Iceberg: CommitTransaction placeholder metadata for %s: %v", tableName, err)
 			return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to build current metadata"}

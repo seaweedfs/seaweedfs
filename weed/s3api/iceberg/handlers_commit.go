@@ -306,7 +306,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			tableUUID = legacyTableUUID(location)
 		}
 		if currentMetadata == nil {
-			currentMetadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
+			currentMetadata, err = newTableMetadata(tableUUID, location, legacyTableSchema(getResp), nil, nil, nil)
 			if err != nil {
 				glog.Errorf("Iceberg: CommitTable placeholder metadata for %s: %v", tableName, err)
 				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to build current metadata")

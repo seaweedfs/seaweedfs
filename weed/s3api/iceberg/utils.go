@@ -97,6 +97,17 @@ func legacyTableUUID(location string) uuid.UUID {
 	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(location))
 }
 
+// legacyTableSchema is the schema a record without metadata declares, kept by
+// CreateTable before it built metadata from it; nil when it declares none or
+// one that does not parse.
+func legacyTableSchema(getResp s3tables.GetTableResponse) *iceberg.Schema {
+	schema, err := getResp.Metadata.IcebergSchema()
+	if err != nil {
+		return nil
+	}
+	return schema
+}
+
 // accessDelegationHeader is how a client asks the catalog to hand back storage
 // credentials along with the table metadata.
 const accessDelegationHeader = "X-Iceberg-Access-Delegation"

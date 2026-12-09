@@ -55,7 +55,7 @@ func TestCreateTableSchemaFieldIDs(t *testing.T) {
 		{Name: "a", Type: "int"},
 		{ID: 7, Name: "b", Type: "int"},
 		{Name: "c", Type: "boolean", Required: true},
-	}}}}).icebergSchema()
+	}}}}).IcebergSchema()
 	require.NoError(t, err)
 	var ids []int
 	for _, f := range schema.Fields() {
@@ -65,7 +65,7 @@ func TestCreateTableSchemaFieldIDs(t *testing.T) {
 
 	schema, err = (&TableMetadata{Iceberg: &IcebergMetadata{Schema: IcebergSchema{Fields: []IcebergSchemaField{
 		{ID: iceberg.MaxStructFieldID, Name: "a", Type: "int"},
-	}}}}).icebergSchema()
+	}}}}).IcebergSchema()
 	require.NoError(t, err, "the largest user field id is allowed")
 	assert.Equal(t, iceberg.MaxStructFieldID, schema.Fields()[0].ID)
 
@@ -80,7 +80,7 @@ func TestCreateTableSchemaFieldIDs(t *testing.T) {
 		"reserved id":               {{ID: iceberg.MaxStructFieldID + 1, Name: "a", Type: "int"}},
 		"assigned past the last id": {{ID: iceberg.MaxStructFieldID, Name: "a", Type: "int"}, {Name: "b", Type: "int"}},
 	} {
-		_, err := (&TableMetadata{Iceberg: &IcebergMetadata{Schema: IcebergSchema{Fields: fields}}}).icebergSchema()
+		_, err := (&TableMetadata{Iceberg: &IcebergMetadata{Schema: IcebergSchema{Fields: fields}}}).IcebergSchema()
 		assert.Error(t, err, name)
 	}
 }

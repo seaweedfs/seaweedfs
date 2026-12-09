@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/apache/iceberg-go"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -115,5 +117,44 @@ func TestRecordWithoutUUIDKeepsOneUUID(t *testing.T) {
 	}
 	if got.Metadata == nil || got.Metadata.Iceberg == nil || got.Metadata.Iceberg.TableUUID != loaded {
 		t.Fatalf("record after commit holds %+v, want uuid %s", got.Metadata, loaded)
+	}
+}
+
+// A record written before CreateTable built metadata kept the schema it was
+// given and nothing else; it loads, and commits, with that schema.
+func TestRecordWithoutMetadataKeepsItsSchema(t *testing.T) {
+	filer, server, _, _ := startUUIDTestCatalog(t)
+	record, _ := json.Marshal(map[string]any{
+		"name": "declared", "namespace": "ns", "format": "ICEBERG",
+		"ownerAccountId": s3tables.DefaultAccountID, "versionToken": "v1", "metadataVersion": 1,
+		"warehouseLocation": "s3://whouse/ns/declared-0001",
+		"metadata": map[string]any{"iceberg": map[string]any{"schema": map[string]any{"fields": []map[string]any{
+			{"name": "id", "type": "long", "required": true},
+			{"name": "name", "type": "string"},
+		}}}},
+	})
+	filer.Put(s3tables.GetNamespacePath("whouse", "ns"), "declared", map[string][]byte{
+		s3tables.ExtendedKeyMetadata: record,
+	})
+
+	want := []iceberg.NestedField{
+		{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	}
+	_, loaded, err := server.LoadTable(t.Context(), "whouse", []string{"ns"}, "declared", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.CurrentSchema().Fields(); !reflect.DeepEqual(got, want) || loaded.LastColumnID() != 2 {
+		t.Fatalf("loaded fields %v last-column-id %d, want %v and 2", got, loaded.LastColumnID(), want)
+	}
+
+	assertStableUUIDAndCommit(t, server, "declared")
+	_, committed, err := server.LoadTable(t.Context(), "whouse", []string{"ns"}, "declared", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := committed.CurrentSchema().Fields(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("committed fields %v, want %v", got, want)
 	}
 }

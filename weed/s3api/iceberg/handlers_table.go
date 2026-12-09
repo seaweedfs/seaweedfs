@@ -697,7 +697,7 @@ func (s *Server) loadTableMetadata(ctx context.Context, getResp s3tables.GetTabl
 		if tableUUID == uuid.Nil {
 			tableUUID = legacyTableUUID(location)
 		}
-		metadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
+		metadata, err = newTableMetadata(tableUUID, location, legacyTableSchema(getResp), nil, nil, nil)
 	}
 	// A nil metadata would serialize as "metadata":null under HTTP 200, which no
 	// Iceberg client can parse. Fail the request instead.
