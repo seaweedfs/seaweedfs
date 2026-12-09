@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -45,11 +47,24 @@ type Ingester struct {
 }
 
 // gate serializes one process's mutations of a table's channel, so its
-// requests queue here instead of polling the filer for the table lock.
+// requests queue here instead of polling the filer for the table lock. The
+// mutations that queued while one was written are applied in one write.
 type gate struct {
 	mutate sync.Mutex
 	paging sync.Mutex
 	users  int
+
+	queueMu sync.Mutex
+	queue   []*queued
+}
+
+// queued is a mutation waiting at a gate, and once applied, its outcome.
+type queued struct {
+	ctx   context.Context
+	m     mutation
+	done  bool
+	state *State
+	err   error
 }
 
 // NewIngester is an Ingester writing through filer.
@@ -112,18 +127,98 @@ func readChannel(ctx context.Context, client filer_pb.SeaweedFilerClient, t Tabl
 // mutation changes a channel's state in place and reports whether it
 // changed it. It runs again on the state as stored on every retry, including
 // one after a reply was lost, so it must recognize its own change as done.
+// Grouped, it runs on the state the mutations before it in its write left.
 type mutation func(s *State) (changed bool, err error)
 
 // mutate applies m to the channel under the table lock by a durable
 // compare-and-swap of the whole entry, and returns the state as stored.
+// The mutations of the table queued behind the one being written go
+// together in the next write, each as if alone on the state the ones before
+// it left.
 func (in *Ingester) mutate(ctx context.Context, t Table, m mutation) (*State, error) {
 	if err := t.validate(); err != nil {
 		return nil, err
 	}
 	g, done := in.gate(t)
 	defer done()
+	q := &queued{ctx: ctx, m: m}
+	g.queueMu.Lock()
+	g.queue = append(g.queue, q)
+	g.queueMu.Unlock()
 	g.mutate.Lock()
 	defer g.mutate.Unlock()
+	if !q.done {
+		g.queueMu.Lock()
+		group := g.queue
+		g.queue = nil
+		g.queueMu.Unlock()
+		in.mutateGroup(t, group)
+	}
+	return q.state, q.err
+}
+
+// mutateGroup applies the mutations of group in one write. When that write
+// fails, each is applied again alone, so it fails or succeeds on its own.
+func (in *Ingester) mutateGroup(t Table, group []*queued) {
+	defer func() {
+		for _, q := range group {
+			q.done = true
+		}
+	}()
+	var live []*queued
+	for _, q := range group {
+		if err := q.ctx.Err(); err != nil {
+			q.err = fmt.Errorf("mutate channel %s: %w", t.Root(), err)
+		} else {
+			live = append(live, q)
+		}
+	}
+	switch len(live) {
+	case 0:
+		return
+	case 1:
+		live[0].state, live[0].err = in.mutateAlone(live[0].ctx, t, live[0].m)
+		return
+	}
+	// The write stops only once every member's context has ended.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(live[0].ctx))
+	defer cancel()
+	waiting := int32(len(live))
+	for _, q := range live {
+		stop := context.AfterFunc(q.ctx, func() {
+			if atomic.AddInt32(&waiting, -1) == 0 {
+				cancel()
+			}
+		})
+		defer stop()
+	}
+	errs := make([]error, len(live))
+	state, err := in.mutateAlone(ctx, t, func(s *State) (bool, error) {
+		changed := false
+		for i, q := range live {
+			next := s.clone()
+			var c bool
+			c, errs[i] = q.m(next)
+			if c && errs[i] == nil {
+				*s = *next
+				changed = true
+			}
+		}
+		return changed, nil
+	})
+	if err == nil {
+		for i, q := range live {
+			q.state, q.err = state, errs[i]
+		}
+		return
+	}
+	glog.V(1).Infof("row ingest %s: write of %d mutations: %v; applying each alone", t.Root(), len(live), err)
+	for _, q := range live {
+		q.state, q.err = in.mutateAlone(q.ctx, t, q.m)
+	}
+}
+
+func (in *Ingester) mutateAlone(ctx context.Context, t Table, m mutation) (*State, error) {
 	var state *State
 	err := in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var err error

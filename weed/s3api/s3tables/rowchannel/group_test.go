@@ -1,0 +1,321 @@
+package rowchannel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// queued is how many mutations of the table wait at its gate.
+func (h *harness) queued() int {
+	h.in.mu.Lock()
+	g := h.in.gates[h.table.LockName()]
+	h.in.mu.Unlock()
+	if g == nil {
+		return 0
+	}
+	g.queueMu.Lock()
+	defer g.queueMu.Unlock()
+	return len(g.queue)
+}
+
+// holdFirst holds the first channel write until n mutations queue behind
+// it, so they go in the next write together, which grouped answers when it
+// is set.
+func (h *harness) holdFirst(t *testing.T, n int, grouped func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)) {
+	t.Helper()
+	var writes atomic.Int32
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		h.creates.record(req)
+		if req.Directory != h.table.Root() || req.Entry.GetName() != channelName {
+			return nil, nil
+		}
+		switch writes.Add(1) {
+		case 1:
+			deadline := time.Now().Add(10 * time.Second)
+			for h.queued() < n && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+		case 2:
+			if grouped != nil {
+				return grouped(req)
+			}
+		}
+		return nil, nil
+	})
+}
+
+// group runs n calls of fn at once behind a held reservation and returns
+// their errors in call order.
+func (h *harness) group(t *testing.T, n int, grouped func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error), fn func(i int) error) []error {
+	t.Helper()
+	ctx := context.Background()
+	generation := h.state(t).Generation
+	h.holdFirst(t, n, grouped)
+	defer h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		h.creates.record(req)
+		return nil, nil
+	})
+	blocker := make(chan error, 1)
+	writes := len(h.channelWrites())
+	go func() {
+		_, _, err := h.in.reserve(ctx, h.table, generation, "blocker", 1)
+		blocker <- err
+	}()
+	for len(h.channelWrites()) == writes {
+		time.Sleep(time.Millisecond)
+	}
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = fn(i)
+		}(i)
+	}
+	wg.Wait()
+	if err := <-blocker; err != nil {
+		t.Fatalf("blocking reservation: %v", err)
+	}
+	return errs
+}
+
+// Admissions waiting at the gate share channel writes, and still publish
+// each batch once at distinct consecutive sequences.
+func TestGroupedAdmissions(t *testing.T) {
+	h := newHarness(t, Limits{})
+	const n = 16
+	before := len(h.channelWrites())
+	refs := make([]BatchRef, n)
+	errs := h.group(t, n, nil, func(i int) error {
+		var err error
+		refs[i], err = h.in.Admit(context.Background(), h.table, h.state(t).Generation, h.batch(t, i))
+		return err
+	})
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("admit %d: %v", i, err)
+		}
+	}
+	s := h.state(t)
+	if s.Head.Sequence != n || s.Head.Rows != n || len(s.Ring) != n || len(s.Reservations) != 1 {
+		t.Fatalf("head %+v ring %d reservations %d", s.Head, len(s.Ring), len(s.Reservations))
+	}
+	seen := map[uint64]bool{}
+	for i, ref := range refs {
+		if seen[ref.Sequence] || s.Ring[ref.Sequence-1] != ref {
+			t.Fatalf("ref %d %+v, ring %+v", i, ref, s.Ring[ref.Sequence-1])
+		}
+		seen[ref.Sequence] = true
+		if got := h.ids(t, ref); len(got) != 1 || got[0] != int64(i) {
+			t.Fatalf("batch of admit %d holds %v", i, got)
+		}
+	}
+	// the blocker, one write for every reservation, and the publications
+	if writes := len(h.channelWrites()) - before; writes > n+2 {
+		t.Fatalf("%d channel writes for %d puts", writes, n)
+	}
+	for _, req := range h.channelWrites() {
+		if req.LockToken == "" || !req.Fsync || !req.RequireNoTtl {
+			t.Fatalf("channel write token %q fsync %v require_no_ttl %v", req.LockToken, req.Fsync, req.RequireNoTtl)
+		}
+	}
+}
+
+// A member refused on its own leaves the others of its write untouched.
+func TestGroupMemberRefused(t *testing.T) {
+	h := newHarness(t, Limits{})
+	generation := h.state(t).Generation
+	before := len(h.channelWrites())
+	errs := h.group(t, 5, nil, func(i int) error {
+		g := generation
+		if i == 2 {
+			g = generation + 1
+		}
+		_, _, err := h.in.reserve(context.Background(), h.table, g, fmt.Sprintf("b%d", i), 1)
+		return err
+	})
+	for i, err := range errs {
+		if i == 2 && !errors.Is(err, ErrClosed) || i != 2 && err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	s := h.state(t)
+	if len(s.Reservations) != 5 || s.reservation("b2") >= 0 {
+		t.Fatalf("reservations %+v", s.Reservations)
+	}
+	if writes := len(h.channelWrites()) - before; writes != 2 {
+		t.Fatalf("%d channel writes, want the blocker's and one for the group", writes)
+	}
+}
+
+// A ring that fills within a write turns away the members past its
+// capacity.
+func TestGroupFillsTheRing(t *testing.T) {
+	h := newHarness(t, Limits{RingCapacity: 4})
+	generation := h.state(t).Generation
+	before := len(h.channelWrites())
+	errs := h.group(t, 6, nil, func(i int) error {
+		_, _, err := h.in.reserve(context.Background(), h.table, generation, fmt.Sprintf("b%d", i), 1)
+		return err
+	})
+	var throttled int
+	for i, err := range errs {
+		switch {
+		case errors.Is(err, ErrThrottled):
+			throttled++
+		case err != nil:
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	if s := h.state(t); throttled != 3 || len(s.Reservations) != 4 {
+		t.Fatalf("%d throttled, reservations %+v", throttled, s.Reservations)
+	}
+	if writes := len(h.channelWrites()) - before; writes != 2 {
+		t.Fatalf("%d channel writes, want the blocker's and one for the group", writes)
+	}
+}
+
+// closeUnder closes the channel at the next epoch, in a new generation, by
+// a write under the lock token of req.
+func (h *harness) closeUnder(t *testing.T, req *filer_pb.CreateEntryRequest) {
+	t.Helper()
+	stored := h.fs.Get(h.table.Root(), channelName)
+	s, err := decodeState(h.table, stored.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.State, s.Epoch, s.Generation = StateClosed, s.Epoch+1, s.Generation+1
+	content, err := s.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := h.fs.Client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: h.table.Root(),
+		Entry:     channelEntry(stored, h.table, content),
+		LockName:  req.LockName,
+		LockToken: req.LockToken,
+	})
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_OK {
+		t.Fatalf("close: %v %v", resp, err)
+	}
+}
+
+// A close that lands between a group's read and its write fails the
+// compare; read again, every member finds the channel closed.
+func TestFenceClosesMidGroup(t *testing.T) {
+	ctx := context.Background()
+	for _, what := range []string{"reservations", "publications"} {
+		t.Run(what, func(t *testing.T) {
+			h := newHarness(t, Limits{})
+			generation := h.state(t).Generation
+			const n = 4
+			res := make([]Reservation, n)
+			if what == "publications" {
+				for i := range res {
+					var err error
+					if res[i], _, err = h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := len(h.channelWrites())
+			errs := h.group(t, n, func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+				h.closeUnder(t, req)
+				return nil, nil
+			}, func(i int) error {
+				var err error
+				if what == "publications" {
+					_, _, err = h.in.publish(ctx, h.table, res[i], BatchRef{BatchID: res[i].BatchID, Rows: 1, Bytes: 1})
+				} else {
+					_, _, err = h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1)
+				}
+				return err
+			})
+			for i, err := range errs {
+				if !errors.Is(err, ErrClosed) {
+					t.Fatalf("%s %d: %v", what, i, err)
+				}
+			}
+			s := h.state(t)
+			if s.State != StateClosed || s.Admitted() || len(s.Reservations) != 1 || s.Reservations[0].BatchID != "blocker" {
+				t.Fatalf("state %+v", s)
+			}
+			// the blocker's, the group's that lost to the close, the close,
+			// and for publications one dropping their reservations
+			want := 3
+			if what == "publications" {
+				want = 4
+			}
+			if writes := len(h.channelWrites()) - before; writes != want {
+				t.Fatalf("%d channel writes, want %d", writes, want)
+			}
+		})
+	}
+}
+
+// A group whose write fails applies each member alone, so each gets the
+// outcome it would have had by itself.
+func TestFailedGroupWriteAppliesEachAlone(t *testing.T) {
+	h := newHarness(t, Limits{})
+	generation := h.state(t).Generation
+	before := len(h.channelWrites())
+	errs := h.group(t, 4, func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		return &filer_pb.CreateEntryResponse{Error: "over quota", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+	}, func(i int) error {
+		g := generation
+		if i == 1 {
+			g++
+		}
+		_, _, err := h.in.reserve(context.Background(), h.table, g, fmt.Sprintf("b%d", i), 1)
+		return err
+	})
+	for i, err := range errs {
+		if i == 1 && !errors.Is(err, ErrClosed) || i != 1 && err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	if s := h.state(t); len(s.Reservations) != 4 || s.reservation("b1") >= 0 {
+		t.Fatalf("reservations %+v", s.Reservations)
+	}
+	// the blocker's, the failed group's, then three alone
+	if writes := len(h.channelWrites()) - before; writes != 5 {
+		t.Fatalf("%d channel writes", writes)
+	}
+}
+
+// A member whose request ended while it waited is not applied.
+func TestGroupSkipsAnEndedMember(t *testing.T) {
+	h := newHarness(t, Limits{})
+	generation := h.state(t).Generation
+	ended, cancel := context.WithCancel(context.Background())
+	errs := h.group(t, 3, nil, func(i int) error {
+		ctx := context.Background()
+		if i == 0 {
+			ctx = ended
+			go func() {
+				for h.queued() < 3 {
+					time.Sleep(time.Millisecond)
+				}
+				cancel()
+			}()
+		}
+		_, _, err := h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1)
+		return err
+	})
+	for i, err := range errs {
+		if i == 0 && !errors.Is(err, context.Canceled) || i != 0 && err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	if s := h.state(t); len(s.Reservations) != 3 || s.reservation("b0") >= 0 {
+		t.Fatalf("reservations %+v", s.Reservations)
+	}
+}
