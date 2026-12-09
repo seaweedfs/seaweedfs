@@ -37,6 +37,8 @@ type memBlobs struct {
 	mu    sync.Mutex
 	files map[string][]byte
 	puts  []blobPut
+	// uploadBudgets holds the time each put's context had left.
+	uploadBudgets []time.Duration
 	// onPut runs before each upload; an error fails it.
 	onPut func(fullPath string) error
 	// onGet may change the bytes a read returns.
@@ -62,9 +64,12 @@ func (m *memBlobs) setOnGet(hook func(string, []byte) []byte) {
 	m.onGet = hook
 }
 
-func (m *memBlobs) put(_ context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
+func (m *memBlobs) put(ctx context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
 	m.mu.Lock()
 	hook := m.onPut
+	if deadline, ok := ctx.Deadline(); ok {
+		m.uploadBudgets = append(m.uploadBudgets, time.Until(deadline))
+	}
 	m.mu.Unlock()
 	if hook != nil {
 		if err := hook(fullPath); err != nil {
