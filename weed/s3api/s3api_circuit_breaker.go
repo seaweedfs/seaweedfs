@@ -248,7 +248,33 @@ func (cb *CircuitBreaker) limit(r *http.Request, bucket string, action string) (
 	if cb.s3a != nil {
 		requestBytes = util.CountedUploadSize(declaredUploadSize(r), int64(cb.s3a.uploadChunkSize()))
 	}
+	return cb.limitBytes(bucket, action, requestBytes)
+}
 
+// limitBucket is limit for a route without a {bucket} variable: the caller
+// resolves the bucket and the bytes to charge. Like Limit it checks nothing
+// unless the breaker is enabled globally. The caller runs release once the
+// request ends.
+func (cb *CircuitBreaker) limitBucket(bucket, action string, requestBytes int64) (release func(), errCode s3err.ErrorCode) {
+	release = func() {}
+	if cb == nil {
+		return release, s3err.ErrNone
+	}
+	cb.RLock()
+	enabled := cb.Enabled
+	cb.RUnlock()
+	if !enabled {
+		return release, s3err.ErrNone
+	}
+	rollback, errCode := cb.limitBytes(bucket, action, requestBytes)
+	return func() {
+		for _, rf := range rollback {
+			rf()
+		}
+	}, errCode
+}
+
+func (cb *CircuitBreaker) limitBytes(bucket string, action string, requestBytes int64) (rollback []func(), errCode s3err.ErrorCode) {
 	//bucket simultaneous request count
 	bucketCountRollBack, errCode := cb.loadCounterAndCompare(s3_constants.Concat(bucket, action, s3_constants.LimitTypeCount), 1, s3err.ErrTooManyRequest)
 	if bucketCountRollBack != nil {
