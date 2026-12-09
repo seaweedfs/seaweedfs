@@ -12,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func lockNameServedBy(t *testing.T, ring *lock_manager.LockRing, primary pb.ServerAddress) string {
@@ -205,6 +207,7 @@ func TestCreateEntryUnderLockPrimaryUnreachable(t *testing.T) {
 		}
 	}
 	name := lockNameServedBy(t, fs.filer.Dlm.LockRing, peer)
+	aloneAggregator(t, fs).NotePeerStoreForTesting(peer, true)
 	p := util.FullPath("/test/unreachable")
 	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, "id/secret"))
 	if err == nil {
@@ -350,4 +353,118 @@ func TestCreateEntryUnderLockNeedsMasterMembership(t *testing.T) {
 	expect("once it is confirmed on this store", "/confirmed", filer_pb.FilerError_OK)
 	fs.filer.Dlm.LockRing.Reset()
 	expect("after a master change, before the new master's ring", "/reset", filer_pb.FilerError_STORE_NOT_SHARED)
+}
+
+// The ring-change callback runs under the LockRing lock and waits for each
+// moved key's lock gate, which a lock-named write holds while it checks the
+// ring's members; that check must not wait for the callback.
+func TestCheckLockPeersShareStoreDuringRingChange(t *testing.T) {
+	c := newTwoFilers(t)
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB})
+	c.noteStores(t, true)
+	ring := c.fsA.filer.Dlm.LockRing
+	checked := make(chan error, 1)
+	ring.SetTakeSnapshotCallback(func([]pb.ServerAddress) {
+		go func() { checked <- c.fsA.checkLockPeersShareStore() }()
+		select {
+		case err := <-checked:
+			if err != nil {
+				t.Errorf("check during a ring change: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("checkLockPeersShareStore waited for the ring change in progress")
+		}
+	})
+	ring.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+}
+
+// A ring update installs its snapshot holding the ring's lock, and its
+// callback waits for each held lock's gate. A lock-named write holding that
+// gate must not then wait for the ring's lock.
+func TestCreateEntryUnderLockDuringRingUpdates(t *testing.T) {
+	c := newTwoFilers(t)
+	fs := c.fsA
+	ring := fs.filer.Dlm.LockRing
+	ring.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 1)
+	name := lockNameServedBy(t, ring, c.addrA)
+	ring.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+	if ring.GetPrimary(name) != c.addrA {
+		t.Fatalf("lock %s moved", name)
+	}
+	token := c.lock(t, fs, name, "", 60)
+	aloneAggregator(t, fs).NotePeerStoreForTesting(c.addrB, true)
+	ring.SetTakeSnapshotCallback(func([]pb.ServerAddress) {
+		_ = fs.filer.Dlm.TransferLockToOwner(name)
+	})
+
+	stop := make(chan struct{})
+	updated := make(chan struct{})
+	go func() {
+		defer close(updated)
+		for v := int64(3); ; v++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			members := []pb.ServerAddress{c.addrA}
+			if v%2 == 0 {
+				members = append(members, c.addrB)
+			}
+			ring.SetSnapshot(members, v)
+		}
+	}()
+	written := make(chan error, 1)
+	go func() {
+		for i := 0; i < 300; i++ {
+			resp, err := fs.CreateEntry(context.Background(), lockedCreate(util.FullPath(fmt.Sprintf("/during-%d", i)), name, token))
+			if err == nil && resp.ErrorCode != filer_pb.FilerError_OK {
+				err = errors.New(resp.Error)
+			}
+			if err != nil {
+				written <- err
+				return
+			}
+		}
+		written <- nil
+	}()
+	select {
+	case err := <-written:
+		close(stop)
+		<-updated
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("lock-named writes stopped while the ring was updated")
+	}
+}
+
+// A lease whose move to the new primary has not completed is not a refusal
+// of the token: the write fails with a retryable status.
+func TestCreateEntryUnderLockDuringHandoff(t *testing.T) {
+	fs, store := createRouteServer(t)
+	members := fs.filer.Dlm.LockRing.GetSnapshot()
+	var peer pb.ServerAddress
+	for _, member := range members {
+		if member != fs.option.Host {
+			peer = member
+		}
+	}
+	name := lockNameServedBy(t, fs.filer.Dlm.LockRing, fs.option.Host)
+	locked, err := fs.DistributedLock(context.Background(), &filer_pb.LockRequest{Name: name, SecondsToLock: 60, Owner: "writer"})
+	if err != nil || locked.Error != "" {
+		t.Fatalf("lock: %v %v", locked, err)
+	}
+	fs.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{peer}, 2)
+	aloneAggregator(t, fs).NotePeerStoreForTesting(peer, true)
+
+	p := util.FullPath("/test/handoff")
+	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, locked.RenewToken))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("create during a handoff: resp=%v err=%v, want Unavailable", resp, err)
+	}
+	if _, found := store.entries[string(p)]; found {
+		t.Fatal("the create reached the local store")
+	}
 }

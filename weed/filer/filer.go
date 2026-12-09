@@ -565,11 +565,11 @@ func (f *Filer) RefusesConflictingCommits(path util.FullPath) bool {
 	return ok && fsw.refusesConflictingCommits(path)
 }
 
-// DefaultStoreHolds reports whether the entry at path is kept in the default
-// store, the one whose signature peers compare.
+// DefaultStoreHolds reports whether the entry at path, and everything under
+// it, is kept in the default store, the one whose signature peers compare.
 func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
-	return !ok || fsw.getActualStore(path) == fsw.defaultStore
+	return !ok || fsw.defaultStoreHoldsTree(path)
 }
 
 // OverwritesAtOnce reports whether an entry inserted at path replaces what is

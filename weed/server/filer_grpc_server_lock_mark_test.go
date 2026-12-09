@@ -248,4 +248,22 @@ func TestLockMarkAppliesLockedWrites(t *testing.T) {
 		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/elsewhere", Entry: markedEntry("x", name), LockName: name, LockToken: token})
 		return err
 	}), filer_pb.ErrStoreNotShared)
+
+	// A directory whose contents, or a subtree, a path-specific store serves.
+	c.fsA.filer.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/t/dir/special/", "special", newRenameTestStore())
+	for _, dir := range []string{"special", ""} {
+		parent := "/t/dir"
+		if dir == "" {
+			parent = "/t"
+			dir = "dir"
+		}
+		requireRefusal(t, "recursive delete of "+parent+"/"+dir, c.callAt(t, c.addrB, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			_, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: parent, Name: dir, IsRecursive: true, LockName: name, LockToken: token})
+			return err
+		}), filer_pb.ErrStoreNotShared)
+		requireRefusal(t, "rename of "+parent+"/"+dir, c.callAt(t, c.addrB, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: parent, OldName: dir, NewDirectory: "/t", NewName: "moved-dir", LockName: name, LockToken: token})
+			return err
+		}), filer_pb.ErrStoreNotShared)
+	}
 }

@@ -46,6 +46,10 @@ func (fs *FilerServer) underNamedLock(ctx context.Context, op, lockName, lockTok
 		}
 		applyErr = apply(filer.WithHeldLock(ctx, lockName))
 	})
+	if errors.Is(lockErr, lock_manager.LockHandoffPending) {
+		// the lease is moving between primaries: not a verdict on the token
+		return status.Errorf(codes.Unavailable, "lock %s: %v", lockName, lockErr)
+	}
 	if lockErr != nil {
 		return lockNotHeld(lockName, lockErr)
 	}
@@ -80,7 +84,9 @@ func (fs *FilerServer) checkLockPeersShareStore() error {
 	if ma == nil {
 		return fmt.Errorf("%w: no filer list from the master yet", filer_pb.ErrStoreNotShared)
 	}
-	for _, member := range ring.GetSnapshot() {
+	// A ring change holds the LockRing lock while it waits for this key's
+	// gate, so the members come from the hash ring, which has its own lock.
+	for _, member := range ring.Ring.GetServers() {
 		if !member.Equals(fs.option.Host) && !ma.SharesStore(member) {
 			return fmt.Errorf("%w: lock ring peer %s is not known to share this filer's store", filer_pb.ErrStoreNotShared, member)
 		}
