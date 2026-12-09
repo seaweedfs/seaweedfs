@@ -20,6 +20,11 @@ func TestReceiveFile_EcShardStagedUntilComplete(t *testing.T) {
 			vs := &VolumeServer{store: newTraversalTestStore(storeDir)}
 			final := filepath.Join(storeDir, "6.ec03")
 			first, second := bytes.Repeat([]byte{1}, 4096), bytes.Repeat([]byte{2}, 100)
+			// VolumeEcShardsCopy stages the same shard at <final>.copying.
+			otherStaging := []byte("another writer's staging")
+			if err := os.WriteFile(final+".copying", otherStaging, 0644); err != nil {
+				t.Fatal(err)
+			}
 
 			stream := &fakeReceiveFileStream{
 				reqs: []*volume_server_pb.ReceiveFileRequest{
@@ -40,7 +45,11 @@ func TestReceiveFile_EcShardStagedUntilComplete(t *testing.T) {
 					if _, err := os.Stat(final); !os.IsNotExist(err) {
 						t.Errorf("shard exists at its final name mid-stream: %v", err)
 					}
-					if fi, err := os.Stat(final + ".copying"); err != nil || fi.Size() != int64(len(first)) {
+					staged := stagedReceives(t, final)
+					if len(staged) != 1 {
+						t.Fatalf("staged files mid-stream: %v", staged)
+					}
+					if fi, err := os.Stat(staged[0]); err != nil || fi.Size() != int64(len(first)) {
 						t.Errorf("staged shard mid-stream: %v %v", fi, err)
 					}
 				},
@@ -50,8 +59,11 @@ func TestReceiveFile_EcShardStagedUntilComplete(t *testing.T) {
 			}
 
 			err := vs.ReceiveFile(stream)
-			if _, statErr := os.Stat(final + ".copying"); !os.IsNotExist(statErr) {
-				t.Errorf("staged file left behind: %v", statErr)
+			if staged := stagedReceives(t, final); len(staged) != 0 {
+				t.Errorf("staged file left behind: %v", staged)
+			}
+			if got, _ := os.ReadFile(final + ".copying"); !bytes.Equal(got, otherStaging) {
+				t.Errorf("another writer's staging file changed to %q", got)
 			}
 			if tc.cut {
 				if err == nil {
@@ -94,9 +106,18 @@ func TestReceiveFile_RejectsSecondInfo(t *testing.T) {
 	if stream.resp == nil || stream.resp.Error == "" {
 		t.Fatalf("second info accepted: %+v", stream.resp)
 	}
-	for _, p := range []string{shard, shard + ".copying", filepath.Join(storeDir, "6.ecj")} {
+	for _, p := range append(stagedReceives(t, shard), shard, filepath.Join(storeDir, "6.ecj")) {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("%s left behind: %v", p, err)
 		}
 	}
+}
+
+func stagedReceives(t *testing.T, final string) []string {
+	t.Helper()
+	staged, err := filepath.Glob(final + ".*.copying")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return staged
 }

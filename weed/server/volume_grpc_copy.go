@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -1124,6 +1125,10 @@ func diskHoldsEcShardFile(dir, collection string, vid needle.VolumeId) bool {
 	return false
 }
 
+// receiveFileSeq names each received EC file's staging copy, so concurrent
+// writers of one shard never share it.
+var receiveFileSeq atomic.Uint64
+
 // ReceiveFile receives a file stream from client and writes it to storage
 func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_ReceiveFileServer) error {
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -1133,8 +1138,9 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 	var fileInfo *volume_server_pb.ReceiveFileInfo
 	var targetFile *os.File
 	var filePath string
-	// A received EC file other than .ecj is written to filePath, <finalPath>.copying,
-	// and renamed to finalPath only once it is complete and synced.
+	// A received EC file other than .ecj is written to filePath,
+	// <finalPath>.<seq>.copying, and renamed to finalPath only once it is
+	// complete and synced.
 	var finalPath string
 	var bytesWritten uint64
 	// Set while an EC .ecj is being received; released only after the file is
@@ -1278,7 +1284,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 				}
 				if fileInfo.Ext != ".ecj" {
 					finalPath = filePath
-					filePath += ".copying"
+					filePath = fmt.Sprintf("%s.%d.copying", finalPath, receiveFileSeq.Add(1))
 				}
 			} else {
 				// Regular volume file
