@@ -922,6 +922,12 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 				lastFileName = entry.Entry.Name
 				// Hidden entries are never children.
 				if !strings.HasPrefix(entry.Entry.Name, ".") {
+					// The recursive delete names no table lock, so a record
+					// that requires one is a child even while unfinished.
+					if _, marked := entry.Entry.Extended[filer_pb.ExtLockRequiredKey]; marked {
+						hasChildren = true
+						break
+					}
 					// A record still marked by its create is absent to readers and
 					// cannot confirm under the claim this delete holds, so it is no
 					// child — the delete removes it with the namespace.
