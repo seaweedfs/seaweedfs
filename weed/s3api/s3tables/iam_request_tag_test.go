@@ -74,10 +74,14 @@ func TestAuthorizeIAMActionIgnoresClaimedTags(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
 		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}}]}`), &doc))
 	require.NoError(t, engine.AddPolicy("", "prodOnly", &doc))
+	var kmsDoc policy.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"s3tables:SSEAlgorithm":"aws:kms"}}}]}`), &kmsDoc))
+	require.NoError(t, engine.AddPolicy("", "kmsOnly", &kmsDoc))
 
 	h := &S3TablesHandler{}
 	h.SetIAMAuthorizer(policyEngineAuthorizer{engine: engine})
-	claims := map[string]interface{}{"aws:RequestTag/env": "prod"}
+	claims := map[string]interface{}{"aws:RequestTag/env": "prod", "s3tables:SSEAlgorithm": "aws:kms"}
 	identity := &struct {
 		Name   string
 		Claims map[string]interface{}
@@ -91,8 +95,11 @@ func TestAuthorizeIAMActionIgnoresClaimedTags(t *testing.T) {
 	allowed, err := h.authorizeIAMAction(r, []string{"prodOnly"}, "CreateTableBucket", map[string]string{"env": "prod"}, bucketARN)
 	require.NoError(t, err)
 	require.True(t, allowed)
+	allowed, _ = h.authorizeIAMAction(r, []string{"kmsOnly"}, "CreateTableBucket", nil, bucketARN)
+	require.False(t, allowed, "a claimed s3tables:SSEAlgorithm stood in for the request's")
 
 	ctx := buildIAMRequestContext(r, claims, nil)
 	require.NotContains(t, ctx, "aws:RequestTag/env")
+	require.NotContains(t, ctx, "s3tables:SSEAlgorithm")
 	require.Equal(t, "prod", ctx["jwt:aws:RequestTag/env"])
 }
