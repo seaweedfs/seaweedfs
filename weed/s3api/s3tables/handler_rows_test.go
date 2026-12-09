@@ -11,7 +11,7 @@ import (
 )
 
 // A bucket policy Deny that names the table ARN refuses the action on an
-// existing table, as it does on a missing one.
+// existing table, as it does on a missing one, except to the admin.
 func TestAuthorizeTableActionsBucketDenyOnTable(t *testing.T) {
 	fs, manager := startRenameManager(t)
 	manager.SetTrusted(false)
@@ -44,4 +44,7 @@ func TestAuthorizeTableActionsBucketDenyOnTable(t *testing.T) {
 	require.ErrorAs(t, authorize("ghost", PutRowsActions), &authErr)
 	assert.Equal(t, "PutTableData", authErr.Operation)
 	assert.NoError(t, authorize("t", []string{"GetTableData"}))
+
+	identity = &testIdentity{Name: "admin", Account: &testIdentityAccount{Id: s3_constants.AccountAdminId}, Actions: []string{"s3tables:*"}}
+	assert.NoError(t, authorize("t", PutRowsActions), "the admin bypass outranks the bucket policy Deny")
 }

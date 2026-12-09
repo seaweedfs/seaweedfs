@@ -86,7 +86,7 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	for _, action := range actions {
-		if matchesDenyStatement(action, principal, auth.bucketPolicy, arn, ctx) ||
+		if deniedByPolicy(action, principal, auth.bucketPolicy, arn, ctx) ||
 			!CheckTableOrBucketPermission(action, principal,
 				metadata.OwnerAccountID, auth.resourcePolicy, arn,
 				auth.bucketMetadata.OwnerAccountID, auth.bucketPolicy, bucketARN, ctx) {
