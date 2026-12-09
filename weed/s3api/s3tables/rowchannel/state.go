@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -178,6 +179,10 @@ type State struct {
 	Limits       Limits        `json:"limits"`
 	Reservations []Reservation `json:"reservations,omitempty"`
 	Ring         []BatchRef    `json:"ring,omitempty"`
+	// Revoked holds the batch IDs of the latest revoked reservations, the
+	// evidence that a batch missing from the ring and its pages was never
+	// published.
+	Revoked []string `json:"revoked,omitempty"`
 }
 
 // Admitted reports whether a batch was ever published, which is when the
@@ -203,6 +208,13 @@ func (s *State) reservation(batchID string) int {
 	return -1
 }
 
+// maxRevokedKept bounds State.Revoked.
+const maxRevokedKept = 64
+
+func (s *State) revoked(batchID string) bool {
+	return slices.Contains(s.Revoked, batchID)
+}
+
 func (s *State) ringRef(batchID string) (BatchRef, bool) {
 	for _, ref := range s.Ring {
 		if ref.BatchID == batchID {
@@ -216,6 +228,7 @@ func (s *State) clone() *State {
 	c := *s
 	c.Reservations = append([]Reservation(nil), s.Reservations...)
 	c.Ring = append([]BatchRef(nil), s.Ring...)
+	c.Revoked = append([]string(nil), s.Revoked...)
 	return &c
 }
 

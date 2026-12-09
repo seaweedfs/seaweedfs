@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -653,5 +654,19 @@ func TestEnableRefusesReplacedLegacyTable(t *testing.T) {
 	}
 	if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
 		t.Fatalf("replacement marked %s", mark)
+	}
+}
+
+// The channel records the latest revocations, bounded.
+func TestRevokedRecordIsBounded(t *testing.T) {
+	s := &State{}
+	for i := 0; i < maxRevokedKept+3; i++ {
+		s.Reservations = append(s.Reservations, Reservation{BatchID: fmt.Sprintf("b%d", i), DeadlineNs: 1})
+	}
+	if n := len(s.revokeExpired(time.Unix(1, 0))); n != maxRevokedKept+3 {
+		t.Fatalf("revoked %d", n)
+	}
+	if len(s.Revoked) != maxRevokedKept || s.revoked("b2") || !s.revoked("b3") || !s.revoked(fmt.Sprintf("b%d", maxRevokedKept+2)) {
+		t.Fatalf("recorded %d: %v", len(s.Revoked), s.Revoked)
 	}
 }
