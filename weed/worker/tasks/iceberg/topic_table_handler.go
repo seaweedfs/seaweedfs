@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -209,9 +210,12 @@ func scanTopicTables(ctx context.Context, client filer_pb.SeaweedFilerClient, no
 	return due, scanErrors
 }
 
-// topicTableDueReason says why t is due for a copy, or "" when no partition
-// has topicTableDueBytes sealed past the table's offsets or a sealed file
-// older than topicTableDueAge.
+// topicTableDueReason says why t is due for a run, or "" when no partition
+// has topicTableDueBytes sealed past the table's offsets, a sealed file older
+// than topicTableDueAge, or a log file a snapshot LogDeleteGrace old holds.
+// A run deletes those only a grace after its worker first loaded the
+// snapshot, so the run that copied a retired partition's last file may leave
+// them, and nothing else would propose the topic again.
 func topicTableDueReason(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, now time.Time) (string, error) {
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err != nil {
@@ -225,6 +229,11 @@ func topicTableDueReason(ctx context.Context, client filer_pb.SeaweedFilerClient
 		return "", err
 	}
 	committed, err := topictable.CommittedOffsets(state.Metadata)
+	if err != nil {
+		return "", err
+	}
+	// detection has no sightings of its own: by their timestamps alone, every snapshot loaded long ago
+	deletable, err := topictable.DeletableOffsets(state.Metadata, topictable.Sightings{}.Sight(state.Metadata, time.Time{}), now)
 	if err != nil {
 		return "", err
 	}
@@ -244,8 +253,28 @@ func topicTableDueReason(ctx context.Context, client filer_pb.SeaweedFilerClient
 		if !oldest.IsZero() && now.Sub(oldest) >= topicTableDueAge {
 			return fmt.Sprintf("%s has a sealed file from %s", sealed.Name, oldest.UTC().Format(time.RFC3339)), nil
 		}
+		if n := coveredSealedFiles(sealed, deletable[sealed.Name]); n > 0 {
+			return fmt.Sprintf("%s has %d log files its table holds", sealed.Name, n), nil
+		}
 	}
 	return "", nil
+}
+
+// coveredSealedFiles counts the sealed files holding only offsets below
+// mark, less the one holding the highest offsets, which a delete keeps.
+func coveredSealedFiles(sealed *topictable.Sealed, mark int64) int {
+	n, newest := 0, int64(math.MinInt64)
+	for _, file := range sealed.Files {
+		_, maxOffset, _ := logstore.LogFileOffsets(file)
+		newest = max(newest, maxOffset)
+		if maxOffset < mark {
+			n++
+		}
+	}
+	if newest < mark && n > 0 {
+		n--
+	}
+	return n
 }
 
 func listDirNames(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string) ([]string, error) {

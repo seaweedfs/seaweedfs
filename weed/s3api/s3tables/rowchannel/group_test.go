@@ -450,3 +450,43 @@ func TestGroupRecordsARevocation(t *testing.T) {
 		}
 	}
 }
+
+// A grouped restage drops the revocation record of the batch it replaces in
+// the write that reserves it.
+func TestGroupedRestageDropsTheReplacedRevocation(t *testing.T) {
+	h := newHarness(t, Limits{ReservationTimeout: 10})
+	ctx := context.Background()
+	generation := h.state(t).Generation
+	if _, _, err := h.in.reserve(ctx, h.table, generation, "gone", 1); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(time.Minute)
+	if n, err := h.in.RevokeExpired(ctx, h.table); err != nil || n != 1 {
+		t.Fatalf("revoke: %d %v", n, err)
+	}
+	if !h.state(t).revoked("gone") {
+		t.Fatal("no revocation record")
+	}
+	errs := h.group(t, 3, nil, func(i int) error {
+		replaces := ""
+		if i == 1 {
+			replaces = "gone"
+		}
+		_, _, err := h.in.reserveReplacing(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1, replaces)
+		return err
+	})
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	s := h.state(t)
+	if s.revoked("gone") {
+		t.Fatalf("revocation of the replaced batch kept: %+v", s.Revoked)
+	}
+	for i := range 3 {
+		if s.reservation(fmt.Sprintf("b%d", i)) < 0 {
+			t.Fatalf("b%d not reserved: %+v", i, s.Reservations)
+		}
+	}
+}
