@@ -1,12 +1,15 @@
 """End-to-end checks of PutRows and GetChannel against a real cluster.
 
-Ingestion is not enabled on any table yet, so a put stops after its checks with
-BadRequestException and a table has no channel. The skipped cases name the phase of
-the row-ingestion plan that makes them observable."""
+The first cases hold on a table without ingestion enabled; the rest enable it from weed
+shell, admit rows, run the row-ingest job on the worker and read the committed table with
+DuckDB."""
 
 import base64
 import gzip
 import hashlib
+import io
+import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,10 +20,11 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
+import fastavro
 import pyarrow as pa
 import pytest
 
-from conftest import CREDENTIALS, REGION, drop_bucket, unique
+from conftest import CREDENTIALS, REGION, create_events_table, drop_bucket, unique
 
 NOT_ENABLED = "row ingestion is not enabled for this table"
 NO_CHANNEL = "channel does not exist"
@@ -295,7 +299,7 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
         eventually(lambda: cluster.collection_volumes(collection).get(vid) == [target], f"volume {vid} on {target} only")
     assert read_table(table) == expected
 
-    cluster.shell(f"volume.balance -collection={collection} -apply")
+    cluster.shell(f"volume.balance -collection={collection} -volumeBy=ALL -apply")
     assert read_table(table) == expected
 
     encoded = sorted(data)
@@ -326,64 +330,358 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
             400, "BadRequestException", NOT_ENABLED)
 
 
-@pytest.mark.skip(reason="phase 6: durable admission")
-@pytest.mark.parametrize("payload_format", ["JSON", "AVRO"])
-def test_put_rows_admits_batch(tables, table, payload_format):
-    pass
+# Ingestion enabled: admission (phase 6), the row-ingest worker (phase 7) and the fence (phase 8).
 
 
-@pytest.mark.skip(reason="phase 6: durable admission")
-@pytest.mark.parametrize("algorithm", ALGORITHMS)
-def test_put_rows_admits_with_every_checksum(tables, table, algorithm):
-    pass
+def json_rows(ids, extra=False):
+    return b"".join(json.dumps({"id": i, "label": label(i), **({"extra": f"x{i}"} if extra else {})},
+                               separators=(",", ":")).encode() + b"\n" for i in ids)
 
 
-@pytest.mark.skip(reason="phase 6: durable admission")
-def test_get_channel_reports_buffered_rows(tables, table):
-    pass
+def avro_rows(ids, codec="null", by_field_id=False):
+    """An Avro object container; with by_field_id the label field is renamed and mapped to the
+    table's column by its Iceberg field id."""
+    name = "renamed" if by_field_id else "label"
+    label_field = {"name": name, "type": ["null", "string"], **({"field-id": 2} if by_field_id else {})}
+    schema = fastavro.parse_schema({"type": "record", "name": "r", "fields": [
+        {"name": "id", "type": "long", **({"field-id": 1} if by_field_id else {})}, label_field]})
+    out = io.BytesIO()
+    fastavro.writer(out, schema, [{"id": i, name: label(i)} for i in ids], codec=codec)
+    return out.getvalue()
 
 
-@pytest.mark.skip(reason="phase 6: durable admission")
-def test_gateway_restart_keeps_acknowledged_batch(cluster, tables, table):
-    pass
+def label(i):
+    """Hash digests, so batches stay large after compression and fill the small test volumes."""
+    return f"row-{i}-" + "".join(base64.b64encode(hashlib.sha256(f"{i}/{k}".encode()).digest()).decode()
+                                 for k in range(5))
 
 
-@pytest.mark.skip(reason="phase 6: durable admission")
-def test_volume_replica_loss_around_publication(cluster, tables, table):
-    pass
+def put(tables, table, ids, payload_format="JSON", payload=None, **extra):
+    payload = payload if payload is not None else json_rows(ids) if payload_format == "JSON" else avro_rows(ids)
+    accepted = tables.put_rows(tableARN=table["arn"], payload=payload, payloadFormat=payload_format, **extra)
+    assert accepted["acceptedRows"] == len(ids), accepted
+    return list(ids)
 
 
-@pytest.mark.skip(reason="phase 6: durable admission")
-def test_full_ring_pages_and_keeps_admission_open(cluster, tables, table):
-    pass
+def buffered(tables, table):
+    channel = tables.get_channel(tableARN=table["arn"])
+    assert channel["state"] == "active", channel
+    return channel["approximateNumberOfBufferedRows"]
 
 
-@pytest.mark.skip(reason="phase 7: row-ingest worker")
-def test_worker_commit_is_readable_by_duckdb(tables, table, read_table):
-    pass
+def commit(cluster, table):
+    completion = cluster.commit(table)
+    assert completion.get("success"), completion
+    return int(completion["result"]["output_values"]["rows_committed"]["int64_value"])
 
 
-@pytest.mark.skip(reason="phase 7: row-ingest worker")
-def test_worker_replay_appends_each_batch_once(cluster, tables, table, read_table):
-    pass
+def drain(cluster, tables, table):
+    deadline = time.monotonic() + 120
+    while buffered(tables, table):
+        assert time.monotonic() < deadline, "the worker did not drain the channel"
+        commit(cluster, table)
 
 
-@pytest.mark.skip(reason="phase 7: row-ingest worker")
+def committed_ids(read_table, table):
+    """Every id of the table's current snapshot, duplicates included."""
+    return [row[0] for row in read_table(table, columns="id, label")]
+
+
+def assert_exactly_once(read_table, table, acked):
+    rows = read_table(table, columns="id, label")
+    assert [r[0] for r in rows] == sorted(acked), "committed rows differ from the acknowledged ones"
+    assert all(r[1] == label(r[0]) for r in rows)
+
+
+@pytest.fixture
+def ingesting(cluster, table):
+    """The table with row ingestion enabled from weed shell."""
+    return {**table, "root": cluster.enable(table)}
+
+
+def test_enable_from_shell(cluster, tables, table):
+    root = cluster.enable(table)
+    status = cluster.shell(f"s3tables.ingest.status -table {table['arn']}")
+    assert "enabled: true" in status and f"root {root}" in status, status
+    # The channel appears with the first admitted batch.
+    refused(lambda: tables.get_channel(tableARN=table["arn"]), 404, "NotFoundException", NO_CHANNEL)
+    put(tables, table, [1, 2])
+    assert buffered(tables, table) == 2
+
+
+@pytest.mark.parametrize("payload_format, payload", [
+    ("JSON", None), ("AVRO", "null"), ("AVRO", "deflate"), ("AVRO", "field-id")])
+def test_put_rows_admits_batch(cluster, tables, ingesting, read_table, payload_format, payload):
+    ids = list(range(1, 101))
+    if payload_format == "AVRO":
+        payload = avro_rows(ids, codec="null" if payload == "field-id" else payload, by_field_id=payload == "field-id")
+    acked = put(tables, ingesting, ids, payload_format, payload)
+    assert buffered(tables, ingesting) == len(ids)
+    assert commit(cluster, ingesting) == len(ids)
+    assert_exactly_once(read_table, ingesting, acked)
+
+
+def test_put_rows_admits_with_every_checksum(cluster, tables, ingesting, read_table):
+    acked, first = [], 1
+    for algorithm in ALGORITHMS:
+        acked += put(tables, ingesting, range(first, first + 3), checksumAlgorithm=algorithm)
+        first += 3
+    gzipped = list(range(first, first + 3))
+    def compress(request):
+        body = gzip.compress(json_rows(gzipped))
+        request.data = body
+        request.headers["Content-Encoding"] = "gzip"
+        request.headers.replace_header("x-amz-checksum-crc32", checksum("CRC32", body))
+        if "Content-Length" in request.headers:
+            request.headers.replace_header("Content-Length", str(len(body)))
+    acked += put(rewrite_put(cluster.client("s3tables"), compress), ingesting, gzipped, checksumAlgorithm="CRC32")
+    trailed = list(range(first + 3, first + 6))
+    status, body = trailer_put(cluster, ingesting["arn"], json_rows(trailed), checksum("CRC32C", json_rows(trailed)))
+    assert status == 200 and json.loads(body)["acceptedRows"] == 3, body
+    acked += trailed
+    assert buffered(tables, ingesting) == len(acked)
+    drain(cluster, tables, ingesting)
+    assert_exactly_once(read_table, ingesting, acked)
+
+
+def test_bad_rows_are_refused_whole(tables, ingesting):
+    refused(lambda: tables.put_rows(tableARN=ingesting["arn"], payloadFormat="JSON",
+                                    payload=json_rows([1, 2]) + b'{"id":"three"}\n'), 400, "BadRequestException")
+    refused(lambda: tables.put_rows(tableARN=ingesting["arn"], payloadFormat="JSON", payload=b'{"label":"no id"}\n'),
+            400, "BadRequestException")
+    refused(lambda: tables.get_channel(tableARN=ingesting["arn"]), 404, "NotFoundException", NO_CHANNEL)
+
+
+def test_get_channel_counts_buffered_rows(cluster, tables, ingesting):
+    put(tables, ingesting, range(1, 4))
+    put(tables, ingesting, range(4, 8), "AVRO")
+    assert buffered(tables, ingesting) == 7
+    assert commit(cluster, ingesting) == 7
+    assert buffered(tables, ingesting) == 0
+    put(tables, ingesting, range(8, 10))
+    assert buffered(tables, ingesting) == 2
+
+
+def test_permissions_with_ingestion_enabled(cluster, ingesting):
+    writer, partial, putonly = (cluster.client("s3tables", user) for user in ("writer", "partial", "putonly"))
+    put(writer, ingesting, [1])
+    assert buffered(writer, ingesting) == 1
+    refused(lambda: partial.put_rows(tableARN=ingesting["arn"], payload=json_rows([2]), payloadFormat="JSON"),
+            403, "AccessDeniedException", "not authorized to perform PutRows on this table")
+    put(putonly, ingesting, [2])
+    refused(lambda: putonly.get_channel(tableARN=ingesting["arn"]),
+            403, "AccessDeniedException", "not authorized to perform GetChannel on this table")
+
+
+def test_worker_commits_every_row_once(cluster, tables, ingesting, read_table):
+    acked = []
+    for start in range(0, 2000, 250):
+        acked += put(tables, ingesting, range(start, start + 250), "AVRO" if start % 500 else "JSON")
+    assert commit(cluster, ingesting) == len(acked)
+    assert commit(cluster, ingesting) == 0, "a second run must not append the batches again"
+    assert_exactly_once(read_table, ingesting, acked)
+    status = cluster.shell(f"s3tables.ingest.status -table {ingesting['arn']}")
+    assert f"committed: sequence 8, {len(acked)} rows" in status, status
+
+
+def test_client_resubmission_appends_twice(cluster, tables, ingesting, read_table):
+    """A client that retries a put whose response it lost submits its rows again; both
+    copies are committed, as on AWS."""
+    put(tables, ingesting, [1, 2])
+    put(tables, ingesting, [1, 2])
+    drain(cluster, tables, ingesting)
+    assert committed_ids(read_table, ingesting) == [1, 1, 2, 2]
+
+
+def admit_batches(tables, table, batches, rows=2000, first=0):
+    acked = []
+    for b in range(batches):
+        acked += put(tables, table, range(first + b * rows, first + (b + 1) * rows), "AVRO" if b % 2 else "JSON")
+    return acked
+
+
+def batch_volumes(cluster, ingesting):
+    vids = cluster.chunk_volumes(ingesting["root"])
+    volumes = cluster.collection_volumes(ingesting["bucket"])
+    assert vids and vids <= set(volumes), (vids, volumes)
+    return {vid: volumes[vid] for vid in sorted(vids)}
+
+
 @pytest.mark.parametrize("operation", ["volume.move", "volume.balance", "ec.encode"])
-def test_pending_rows_survive_volume_maintenance(cluster, tables, table, read_table, operation):
-    pass
+def test_pending_rows_survive_volume_maintenance(cluster, tables, ingesting, read_table, operation):
+    """Admitted, not yet committed batches in the table bucket's collection survive moving,
+    balancing and erasure coding their volumes, and commit exactly once afterwards."""
+    collection = ingesting["bucket"]
+    acked = admit_batches(tables, ingesting, 12 if operation == "volume.balance" else 8, rows=4000)
+    held = batch_volumes(cluster, ingesting)
+
+    if operation in ("volume.move", "volume.balance"):
+        # balance needs an imbalance to act on: gather the whole collection on one server first
+        gather = next(iter(cluster.volumes)) if operation == "volume.balance" else None
+        for vid, servers in (cluster.collection_volumes(collection) if gather else held).items():
+            target = gather or next(s for s in cluster.volumes if s not in servers)
+            if servers == [target]:
+                continue
+            cluster.shell(f"volume.move -volumeId={vid} -source={cluster.volumes[servers[0]]} "
+                          f"-target={cluster.volumes[target]}")
+            eventually(lambda: cluster.collection_volumes(collection).get(vid) == [target], f"volume {vid} on {target}")
+        if operation == "volume.balance":
+            before = cluster.collection_volumes(collection)
+            cluster.shell(f"volume.balance -collection={collection} -volumeBy=ALL -apply")
+            eventually(lambda: cluster.collection_volumes(collection) != before, "volume.balance moving a volume")
+    else:
+        encoded = sorted(held)
+        cluster.shell(f"ec.encode -collection={collection} -volumeIds={','.join(map(str, encoded))} -force")
+        def shard_ids():
+            shards = cluster.collection_ec_shards(collection)
+            return {vid: sorted(s for h in shards.get(vid, {}).values() for s in h) for vid in encoded}
+        eventually(lambda: not set(encoded) & set(cluster.collection_volumes(collection)) and
+                   all(ids == list(range(14)) for ids in shard_ids().values()), f"volumes {encoded} EC encoded")
+        lost = [0, 13]
+        for vid in encoded:
+            cluster.shell(f"ec.shard.unmount -volumeId={vid} -shardId={','.join(map(str, lost))} -delete -apply")
+        eventually(lambda: all(ids == [s for s in range(14) if s not in lost] for ids in shard_ids().values()),
+                   f"shards {lost} of volumes {encoded} deleted")
+        cluster.shell(f"ec.rebuild -collection={collection} -apply")
+        eventually(lambda: all(ids == list(range(14)) for ids in shard_ids().values()), "shards rebuilt")
+
+    assert buffered(tables, ingesting) == len(acked)
+    acked += admit_batches(tables, ingesting, 2, rows=4000, first=len(acked))
+    drain(cluster, tables, ingesting)
+    assert_exactly_once(read_table, ingesting, acked)
 
 
-@pytest.mark.skip(reason="phase 8: fence handshake and enable")
-def test_enable_and_disable_ingestion_from_shell(cluster, tables, table):
-    pass
+def test_volume_server_restart_with_pending_batches(cluster, tables, table, read_table):
+    """With batches replicated on two racks, restarting a server holding a replica before the
+    commit, or committing while one is down, loses and duplicates nothing."""
+    ingesting = {**table, "root": cluster.enable(table, "-replication=010")}
+    acked = admit_batches(tables, ingesting, 3)
+    held = batch_volumes(cluster, ingesting)
+    assert all(len(servers) == 2 for servers in held.values()), held
+    cluster.restart_volume(next(iter(held.values()))[0])
+    assert buffered(tables, ingesting) == len(acked)
+    assert commit(cluster, ingesting) == len(acked)
+    assert_exactly_once(read_table, ingesting, acked)
+
+    more = admit_batches(tables, ingesting, 3, first=len(acked))
+    new = {vid: servers for vid, servers in batch_volumes(cluster, ingesting).items()}
+    down = next(iter(new.values()))[0]
+    name = f"volume{list(cluster.volumes).index(down)}"
+    cluster.stop(name)
+    try:
+        assert commit(cluster, ingesting) == len(more)
+    finally:
+        cluster.restart_volume(down)
+    acked += more
+    assert buffered(tables, ingesting) == 0
+    assert_exactly_once(read_table, ingesting, acked)
 
 
-@pytest.mark.skip(reason="phase 8: fence handshake and enable")
-def test_rest_commit_racing_admission(cluster, tables, table, catalog, read_table):
-    pass
+def test_rest_schema_change_racing_admission(cluster, tables, ingesting, catalog, read_table):
+    """An Iceberg REST commit closes the channel, waits for the rows admitted before it and
+    commits; producers see 503 meanwhile and every acknowledged row lands exactly once."""
+    from pyiceberg.exceptions import CommitFailedException
+    from pyiceberg.types import StringType
+
+    stop, acked, refusals = threading.Event(), [], []
+
+    def produce():
+        producer = cluster.client("s3tables")
+        for first in range(1, 301, 5):
+            ids = list(range(first, first + 5))
+            while not stop.is_set():
+                try:
+                    put(producer, ingesting, ids)
+                    acked.extend(ids)
+                    break
+                except ClientError as e:
+                    assert e.response["Error"]["Code"] == "ServiceUnavailableException", e.response
+                    refusals.append(first)
+                    time.sleep(0.02)
+
+    def work():
+        while not stop.is_set():
+            cluster.commit(ingesting)
+            time.sleep(0.1)
+
+    threads = [threading.Thread(target=produce), threading.Thread(target=work)]
+    for t in threads:
+        t.start()
+    try:
+        eventually(lambda: len(acked) >= 50, "producer admitting rows", timeout=60)
+        conflicts = 0
+        while True:
+            try:
+                with catalog(ingesting["bucket"]).load_table(("ns", "events")).update_schema() as update:
+                    update.add_column("extra", StringType())
+                break
+            except CommitFailedException:
+                conflicts += 1
+                assert conflicts < 60, "the schema change never committed"
+                time.sleep(0.2)
+        threads[0].join(timeout=120)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=120)
+    accepted = tables.put_rows(tableARN=ingesting["arn"], payload=json_rows([100000], extra=True), payloadFormat="JSON")
+    assert accepted["acceptedRows"] == 1
+    drain(cluster, tables, ingesting)
+    rows = read_table(ingesting, columns="id, label, extra")
+    assert [r[0] for r in rows] == sorted(acked + [100000])
+    assert rows[-1] == (100000, label(100000), "x100000")
+    print(f"{len(acked)} rows acknowledged, {len(refusals)} puts turned away, {conflicts} commits refused")
 
 
-@pytest.mark.skip(reason="phase 8: fence handshake and enable")
-def test_delete_and_recreate_table_starts_a_new_channel(tables, table):
-    pass
+def test_rename_keeps_the_channel(cluster, tables, ingesting, read_table):
+    put(tables, ingesting, [1, 2])
+    worker = threading.Timer(0.3, cluster.commit, args=(ingesting,))
+    worker.start()
+    try:
+        # rows pending: the rename waits for the worker to commit them
+        tables.rename_table(tableBucketARN=ingesting["bucket_arn"], namespace="ns", name="events", newName="renamed")
+    finally:
+        worker.join()
+    renamed = {**ingesting, "name": "renamed",
+               "arn": tables.get_table(tableBucketARN=ingesting["bucket_arn"], namespace="ns", name="renamed")["tableARN"]}
+    assert f"root {ingesting['root']}" in cluster.shell(f"s3tables.ingest.status -table {renamed['arn']}")
+    put(tables, renamed, [3])
+    assert commit(cluster, renamed) == 1
+    assert buffered(tables, renamed) == 0
+    assert_exactly_once(read_table, renamed, [1, 2, 3])
+
+
+def test_delete_and_recreate_starts_a_new_channel(cluster, tables, ingesting, catalog, read_table):
+    put(tables, ingesting, [1, 2, 3])
+    tables.delete_table(tableBucketARN=ingesting["bucket_arn"], namespace="ns", name="events")
+    with pytest.raises(urllib.error.HTTPError) as gone:
+        urllib.request.urlopen(f"{cluster.filer_http}{ingesting['root']}/", timeout=10)
+    assert gone.value.code == 404
+
+    create_events_table(catalog, ingesting["bucket"])
+    refused(lambda: tables.get_channel(tableARN=ingesting["arn"]), 404, "NotFoundException", NO_CHANNEL)
+    refused(lambda: tables.put_rows(tableARN=ingesting["arn"], payload=json_rows([4]), payloadFormat="JSON"),
+            400, "BadRequestException", NOT_ENABLED)
+    fresh = {**ingesting, "root": cluster.enable(ingesting)}
+    assert fresh["root"] != ingesting["root"]
+    put(tables, fresh, [4, 5])
+    assert commit(cluster, fresh) == 2
+    assert_exactly_once(read_table, fresh, [4, 5])
+
+
+def test_disable_drains_then_reenable_continues(cluster, tables, ingesting, read_table):
+    put(tables, ingesting, [1, 2])
+    ok, output = cluster.shell(f"s3tables.ingest.disable -table {ingesting['arn']} -timeout 1s", check=False)
+    assert not ok and "not committed" in output, output
+    put(tables, ingesting, [3])
+
+    drain(cluster, tables, ingesting)
+    assert "row ingestion disabled" in cluster.shell(f"s3tables.ingest.disable -table {ingesting['arn']}")
+    assert "enabled: false" in cluster.shell(f"s3tables.ingest.status -table {ingesting['arn']}")
+    refused(lambda: tables.put_rows(tableARN=ingesting["arn"], payload=json_rows([4]), payloadFormat="JSON"),
+            400, "BadRequestException", NOT_ENABLED)
+
+    assert cluster.enable(ingesting) == ingesting["root"]
+    put(tables, ingesting, [4])
+    drain(cluster, tables, ingesting)
+    assert_exactly_once(read_table, ingesting, [1, 2, 3, 4])
