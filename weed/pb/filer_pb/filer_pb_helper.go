@@ -25,6 +25,12 @@ func (entry *Entry) IsInRemoteOnly() bool {
 		!IsRemoteCut(entry.Extended, entry.RemoteEntry)
 }
 
+// IsInlineFile reports whether all of the file's data is its content: a size
+// past the content reads as zeros, as no chunk or remote object follows it.
+func (entry *Entry) IsInlineFile() bool {
+	return len(entry.GetContent()) > 0 && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
+}
+
 // ExtRemoteCutKey names the remote stamp a truncate to zero cut: while the
 // entry still carries that stamp, its content is local and empty or zeros,
 // not the remote object.
