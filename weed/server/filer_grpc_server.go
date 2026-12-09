@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -25,7 +24,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -275,91 +273,6 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		}
 	}
 	return fs.applyCreateEntry(ctx, req, routed)
-}
-
-// createEntryUnderLock applies a create that names a lock on the lock's
-// primary, inside the lock's critical section, so the holder cannot change
-// between the check and the store write. Another filer forwards it there
-// once; a forwarded create reaching a filer that is not the primary, or one
-// whose token does not hold the lock, is refused with LOCK_NOT_HELD.
-func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
-	if req.LockName == "" {
-		return lockNotHeldResponse(req, errors.New("lock_token without lock_name")), nil
-	}
-	if fs.filer.Dlm == nil {
-		return lockNotHeldResponse(req, lock_manager.NoLockServerError), nil
-	}
-	var resp *filer_pb.CreateEntryResponse
-	var applyErr error
-	movedTo, lockErr := fs.filer.Dlm.WithLock(req.LockName, req.LockToken, func() {
-		// A handoff moves only lock state, so the compare must read the store
-		// every other primary of this lock would read.
-		if peer := fs.lockPeerOnOtherStore(); peer != "" {
-			resp = &filer_pb.CreateEntryResponse{
-				Error:     fmt.Sprintf("%v: lock ring peer %s is not known to share this filer's store", filer_pb.ErrStoreNotShared, peer),
-				ErrorCode: filer_pb.FilerError_STORE_NOT_SHARED,
-			}
-			return
-		}
-		if path := util.NewFullPath(req.Directory, req.Entry.Name); !fs.filer.DefaultStoreHolds(path) {
-			resp = &filer_pb.CreateEntryResponse{
-				Error:     fmt.Sprintf("%v: %s is kept in a path-specific store", filer_pb.ErrStoreNotShared, path),
-				ErrorCode: filer_pb.FilerError_STORE_NOT_SHARED,
-			}
-			return
-		}
-		resp, applyErr = fs.applyCreateEntry(filer.WithHeldLock(ctx, req.LockName), req, req.OExcl || conditionIsSet(req.Condition))
-	})
-	if lockErr != nil {
-		return lockNotHeldResponse(req, lockErr), nil
-	}
-	if movedTo == "" {
-		return resp, applyErr
-	}
-	if req.IsMoved {
-		return lockNotHeldResponse(req, fmt.Errorf("not the lock's primary, %s is", movedTo)), nil
-	}
-	if scopeKeepOnly(ctx) {
-		return nil, status.Error(codes.PermissionDenied, "filer: scoped CreateEntry cannot be forwarded to the lock's primary")
-	}
-	glog.V(2).InfofCtx(ctx, "CreateEntry %s/%s: forwarding to lock %s primary %s", req.Directory, req.Entry.Name, req.LockName, movedTo)
-	req.IsMoved = true
-	err := pb.WithFilerClient(false, 0, movedTo, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-		forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
-		if e != nil {
-			return e
-		}
-		fs.awaitOwnerEvents(ctx, movedTo, forwardedWriteTsNs(forwarded.GetMetadataEvent(), forwarded.GetLogTsNs()))
-		resp = forwarded
-		return nil
-	})
-	if err != nil {
-		return &filer_pb.CreateEntryResponse{}, err
-	}
-	return resp, nil
-}
-
-// lockPeerOnOtherStore returns a lock ring member or followed peer that the
-// metadata aggregator has not seen running on this filer's store, or "" when
-// every one shares it. A peer not yet connected counts as another store.
-func (fs *FilerServer) lockPeerOnOtherStore() pb.ServerAddress {
-	ma := fs.filer.MetaAggregator
-	for _, member := range fs.filer.Dlm.LockRing.GetSnapshot() {
-		if !member.Equals(fs.option.Host) && (ma == nil || !ma.SharesStore(member)) {
-			return member
-		}
-	}
-	if ma == nil {
-		return ""
-	}
-	return ma.PeerOnOtherStore()
-}
-
-func lockNotHeldResponse(req *filer_pb.CreateEntryRequest, reason error) *filer_pb.CreateEntryResponse {
-	return &filer_pb.CreateEntryResponse{
-		Error:     fmt.Sprintf("%v: %s: %v", filer_pb.ErrLockNotHeld, req.LockName, reason),
-		ErrorCode: filer_pb.FilerError_LOCK_NOT_HELD,
-	}
 }
 
 func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, routed bool) (resp *filer_pb.CreateEntryResponse, err error) {
@@ -617,21 +530,6 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_STORE_NOT_SHARED
 	}
 	return filer_pb.FilerError_OK
-}
-
-// lockRefusalStatus turns a write refused for its lock into a FailedPrecondition
-// status naming the FilerError as its reason, for RPCs whose responses carry no
-// error code (see filer_pb.FilerErrorFromStatus). Other errors pass through.
-func lockRefusalStatus(err error) error {
-	code := filerErrorCode(err)
-	if code != filer_pb.FilerError_LOCK_NOT_HELD && code != filer_pb.FilerError_STORE_NOT_SHARED {
-		return err
-	}
-	st := status.New(codes.FailedPrecondition, err.Error())
-	if withReason, detailErr := st.WithDetails(&errdetails.ErrorInfo{Reason: code.String(), Domain: "seaweedfs"}); detailErr == nil {
-		return withReason.Err()
-	}
-	return st.Err()
 }
 
 // ObjectTransaction applies an ordered list of entry mutations atomically with
@@ -1235,6 +1133,9 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	}
 
 	fullpath := util.Join(req.Directory, req.Entry.Name)
+	if req.LockName != "" || req.LockToken != "" {
+		return fs.updateEntryUnderLock(ctx, req, fullpath)
+	}
 
 	// A conditional or preconditioned update is a read-then-write that the
 	// per-path lock below only makes atomic on this filer. Route it to the
@@ -1721,6 +1622,9 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 	glog.V(4).InfofCtx(ctx, "DeleteEntry %v", req)
 
 	fullpath := util.JoinPath(req.Directory, req.Name)
+	if req.LockName != "" || req.LockToken != "" {
+		return fs.deleteEntryUnderLock(ctx, req, fullpath)
+	}
 
 	// A delete carrying extended-attribute preconditions is a read-then-delete
 	// that the per-path lock below only makes atomic on this filer. Route it
@@ -1735,7 +1639,10 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 			return ownerResp, forwardErr
 		}
 	}
+	return fs.applyDeleteEntry(ctx, req, fullpath)
+}
 
+func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (resp *filer_pb.DeleteEntryResponse, err error) {
 	// A delete queues the entry's chunks for deletion, so it must not
 	// interleave with a conditional update's check-then-write on the same
 	// path: the update would pass its precondition and then resurrect fids
@@ -1780,7 +1687,7 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 	// its own reaches this one only through replication: a miss here is not
 	// authoritative until the owner misses too. A scoped delete stays local,
 	// since the owner would apply it without the scope's checks.
-	if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
+	if err == filer_pb.ErrNotFound && !req.IsMoved && filer.HeldLock(ctx) == "" && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
 		unlockPath()
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
