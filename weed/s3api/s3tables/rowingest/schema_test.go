@@ -86,6 +86,13 @@ func TestUnsupportedSchemas(t *testing.T) {
 	}
 }
 
+// A batch of a schema with no columns would hold no rows, so the schema is
+// refused rather than dropping the rows it accepts.
+func TestNoColumns(t *testing.T) {
+	_, err := NewValidator(iceberg.NewSchema(0))
+	wantError(t, err, 0, "", "no columns")
+}
+
 // deepSchema nests structs so that its leaf is depth fields deep.
 func deepSchema(depth int) (*iceberg.Schema, string) {
 	var typ iceberg.Type = iceberg.PrimitiveTypes.Int32

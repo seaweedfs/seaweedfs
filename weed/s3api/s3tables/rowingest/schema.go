@@ -41,6 +41,9 @@ type field struct {
 // NewValidator compiles schema, rejecting types an Iceberg v2 table cannot
 // hold and nesting deeper than MaxDepth.
 func NewValidator(schema *iceberg.Schema) (*Validator, error) {
+	if schema.NumFields() == 0 {
+		return nil, &Error{Reason: "schema has no columns"}
+	}
 	st := schema.AsStruct()
 	root, err := compileStruct(&field{typ: &st}, schema.Fields(), 0)
 	if err != nil {
