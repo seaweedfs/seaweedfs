@@ -2,6 +2,7 @@ package rowchannel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path"
 	"strings"
@@ -469,5 +470,31 @@ func TestVolumeUploadsAreDurable(t *testing.T) {
 		if a.Collection != testBucket || a.Replication != "001" || !a.RequireNoTtl || !strings.HasPrefix(a.Path, h.table.Root()+"/") {
 			t.Fatalf("assign %+v", a)
 		}
+	}
+}
+
+// A batch whose stored header names another schema or partition spec than
+// its reference is refused, though its bytes match their checksum.
+func TestReadBatchChecksSchemaAndSpec(t *testing.T) {
+	for _, field := range []string{"schemaId", "specId"} {
+		t.Run(field, func(t *testing.T) {
+			h := newHarness(t, Limits{})
+			ref := h.admit(t, 1)
+			entry := h.fs.Get(h.table.batchesDir(), ref.BatchID)
+			var header map[string]any
+			if err := json.Unmarshal(entry.Extended[BatchHeaderKey], &header); err != nil {
+				t.Fatal(err)
+			}
+			header[field] = 7
+			data, err := json.Marshal(header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry.Extended[BatchHeaderKey] = data
+			if _, rec, err := h.in.ReadBatch(context.Background(), h.table, ref); err == nil {
+				rec.Release()
+				t.Fatalf("read a batch whose header has %s 7", field)
+			}
+		})
 	}
 }
