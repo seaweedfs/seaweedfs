@@ -948,7 +948,6 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 	return tables, "", nil
 }
 
-// handleDeleteTable deletes a table from a namespace
 // handleDeleteTable deletes a table. A table with row ingestion enabled has
 // its channel closed first, without waiting for pending rows, and discarded
 // once the record is gone.
@@ -1102,7 +1101,8 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
 		return ErrVersionTokenMismatch
 	}
-	if _, err := ingestGate(r.Context(), tablePath, tableEntry.Extended); err != nil {
+	hold, err := ingestGate(r.Context(), tablePath, tableEntry.Extended)
+	if err != nil {
 		if !isNeedsFence(err) {
 			h.writeFenceError(w, err)
 		}
@@ -1210,6 +1210,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			if err := ensureAuthorizedTable(entry, metadata); err != nil {
 				return err
 			}
+			if _, err := ingestGate(r.Context(), tablePath, entry.Extended); err != nil {
+				return err
+			}
 			// dataPath was resolved on the earlier read, but the claim and the
 			// purge run on this one: an update that moved the location in
 			// between must send the delete back instead of purging a stale dir.
@@ -1272,6 +1275,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		if err := ensureAuthorizedTable(entry, metadata); err != nil {
 			return err
 		}
+		if _, err := ingestGate(r.Context(), tablePath, entry.Extended); err != nil {
+			return err
+		}
 		// Same staleness check as the decoupled path: a location update that
 		// landed since the authorized read turns this delete away, or it would
 		// remove the name path the record no longer stores its data under.
@@ -1298,6 +1304,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 	})
 
 	if err != nil {
+		if isNeedsFence(err) {
+			return err
+		}
 		if errors.Is(err, ErrVersionTokenMismatch) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
 			return err
@@ -1316,6 +1325,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		}
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to delete table")
 		return err
+	}
+	if hold == nil {
+		discardDisabledChannel(r.Context(), filerClient, tableEntry)
 	}
 
 	h.writeJSON(w, http.StatusOK, nil)

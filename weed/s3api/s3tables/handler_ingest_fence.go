@@ -111,6 +111,25 @@ func (h *S3TablesHandler) withIngestFence(w http.ResponseWriter, r *http.Request
 	return err
 }
 
+// discardDisabledChannel discards the channel a deleted table kept closed
+// after its row ingestion was disabled. A table whose fence never moved
+// was never enabled and has none.
+func discardDisabledChannel(ctx context.Context, filerClient FilerClient, table *filer_pb.Entry) {
+	state, err := ingestStateOf(table)
+	if err != nil || state.Fence.Epoch == 0 {
+		return
+	}
+	channels, err := registeredIngestChannels()
+	if err == nil {
+		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			return channels.Discard(context.WithoutCancel(ctx), client, table)
+		})
+	}
+	if err != nil {
+		glog.Warningf("discard the channel of deleted table %s: %v", state.LockName(), err)
+	}
+}
+
 func (h *S3TablesHandler) writeFenceError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrConcurrentUpdate):
