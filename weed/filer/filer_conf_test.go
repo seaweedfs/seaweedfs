@@ -703,3 +703,16 @@ func TestSaveFilerConfConditionally_DropsChunks(t *testing.T) {
 	assert.Empty(t, stored.GetChunks())
 	assert.Equal(t, uint64(len(stored.Content)), FileSize(stored))
 }
+
+func TestSaveFilerConfConditionally_DefaultsMissingAttributes(t *testing.T) {
+	client := newFakeFilerConfClient()
+	putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Collection: "a"})
+	key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+	client.entries[key].Attributes = nil
+
+	snap, err := readFilerConfSnapshot(context.Background(), client)
+	require.NoError(t, err)
+	require.NoError(t, saveFilerConfConditionally(context.Background(), client, snap))
+
+	assert.Equal(t, uint32(0644), client.entries[key].GetAttributes().GetFileMode())
+}

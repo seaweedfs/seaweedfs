@@ -474,14 +474,8 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 			{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{fmt.Sprintf("%x", entry.Attributes.Md5)}},
 		}}
 	} else {
-		var unmodifiedSince int64
-		if entry.Attributes != nil {
-			unmodifiedSince = entry.Attributes.Mtime
-		} else {
-			entry.Attributes = &filer_pb.FuseAttributes{}
-		}
 		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: unmodifiedSince},
+			{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: entry.GetAttributes().GetMtime()},
 		}}
 	}
 
