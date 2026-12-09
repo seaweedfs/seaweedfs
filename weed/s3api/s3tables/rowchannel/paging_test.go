@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"strings"
 	"testing"
+	"time"
 )
 
 func refIDs(refs []BatchRef) []string {
@@ -164,6 +166,69 @@ func TestPageVerification(t *testing.T) {
 		}
 		if s := h.state(t); s.PagedThrough != 0 || len(s.Ring) != len(before.Ring) {
 			t.Fatalf("a mismatched page trimmed the ring: %+v", s)
+		}
+	})
+}
+
+// A reservation revoked during its upload restages although a committed
+// page after the head it reserved at was trimmed meanwhile; a batch
+// published into a page since trimmed is not taken as unpublished.
+func TestRestageAfterTrim(t *testing.T) {
+	ctx := context.Background()
+	t.Run("restage", func(t *testing.T) {
+		h := newHarness(t, Limits{RingCapacity: 4, ReservationTimeout: 10})
+		var started bool
+		var revokedPath string
+		h.blobs.setOnPut(func(fullPath string) error {
+			if started || !strings.HasPrefix(fullPath, h.table.batchesDir()+"/") {
+				return nil
+			}
+			started, revokedPath = true, fullPath
+			for i := 2; i <= 4; i++ {
+				h.admit(t, i)
+			}
+			if s := h.state(t); s.PagedThrough != 1 {
+				t.Fatalf("paged through %d", s.PagedThrough)
+			}
+			h.advance(time.Minute)
+			if n, err := h.in.RevokeExpired(ctx, h.table); err != nil || n != 1 {
+				t.Fatalf("revoke: %d %v", n, err)
+			}
+			if err := h.in.Trim(ctx, h.table, 1); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		})
+		ref, err := h.in.Admit(ctx, h.table, 1, h.batch(t, 1))
+		if err != nil {
+			t.Fatalf("admit: %v", err)
+		}
+		if ref.Sequence != 4 || path.Join(h.table.batchesDir(), ref.BatchID) == revokedPath {
+			t.Fatalf("published %+v, revoked %s", ref, revokedPath)
+		}
+		if h.fs.Get(path.Dir(revokedPath), path.Base(revokedPath)) != nil {
+			t.Fatalf("revoked batch %s kept", revokedPath)
+		}
+	})
+	t.Run("published and trimmed", func(t *testing.T) {
+		h := newHarness(t, Limits{RingCapacity: 4})
+		first := h.admit(t, 1)
+		h.admit(t, 2)
+		h.admit(t, 3)
+		if s := h.state(t); s.PagedThrough != 1 {
+			t.Fatalf("paged through %d", s.PagedThrough)
+		}
+		if err := h.in.Trim(ctx, h.table, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := h.in.findPaged(ctx, h.table, 0, first.BatchID); err == nil {
+			t.Fatalf("a batch in a trimmed page reported found %v", found)
+		}
+		if err := h.in.writeFile(ctx, h.table.batchesDir(), "unpublished", placement{}, []byte("x"), nil, batchMime); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := h.in.findPaged(ctx, h.table, 0, "unpublished"); err != nil || found {
+			t.Fatalf("an unpublished batch: found %v %v", found, err)
 		}
 	})
 }

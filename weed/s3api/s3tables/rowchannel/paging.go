@@ -217,18 +217,54 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 	return refs, nil
 }
 
+// findPaged searches the pages after the sequence after for batchID. A
+// range whose page a trim deleted holds it only if its batch file is gone
+// too: a trim deletes a page's batches before the page.
 func (in *Ingester) findPaged(ctx context.Context, t Table, after uint64, batchID string) (BatchRef, bool, error) {
 	state, _, err := in.Read(ctx, t)
 	if err != nil {
 		return BatchRef{}, false, err
 	}
-	refs, err := in.readPaged(ctx, t, after, state.PagedThrough)
+	pages, err := in.listPages(ctx, t)
 	if err != nil {
 		return BatchRef{}, false, err
 	}
-	for _, ref := range refs {
-		if ref.BatchID == batchID {
-			return ref, true, nil
+	next, trimmed := after+1, false
+	for _, pf := range pages {
+		if pf.last < next || pf.first > state.PagedThrough {
+			continue
+		}
+		if pf.first > next {
+			trimmed = true
+		}
+		p, err := in.readPage(ctx, t, pf.first, pf.last)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			trimmed = true
+			continue
+		}
+		if err != nil {
+			return BatchRef{}, false, err
+		}
+		for _, ref := range p.Refs {
+			if ref.BatchID == batchID && ref.Sequence > after {
+				return ref, true, nil
+			}
+		}
+		next = max(next, p.Last+1)
+	}
+	if !trimmed && next <= state.PagedThrough {
+		trimmed = true
+	}
+	if trimmed {
+		err := in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: t.batchesDir(), Name: batchID})
+			return err
+		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return BatchRef{}, false, fmt.Errorf("%w: batch %s is in no page left after sequence %d, and its file is gone", ErrPageMismatch, batchID, after)
+		}
+		if err != nil {
+			return BatchRef{}, false, err
 		}
 	}
 	return BatchRef{}, false, nil
