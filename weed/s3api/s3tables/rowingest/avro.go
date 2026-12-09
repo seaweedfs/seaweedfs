@@ -45,6 +45,9 @@ type avroValue func(d *avroData) (any, error)
 type avroPlan struct {
 	read  avroRecord
 	empty bool
+	// symbolBytes is what the plan's enum readers keep. The rest of a plan
+	// is one reader per table field the writer schema maps.
+	symbolBytes int64
 }
 
 // decodeAvro reads one object container file: its header with the writer
@@ -299,7 +302,7 @@ func (d *avroData) readBlocks(empty bool, item func() error) error {
 
 // compileAvroPlan maps a writer schema onto the table's columns.
 func (v *Validator) compileAvroPlan(schemaText []byte) (*avroPlan, error) {
-	w, err := parseAvroSchema(schemaText)
+	w, symbolBytes, err := parseAvroSchema(schemaText)
 	if err != nil {
 		return nil, &Error{Reason: err.Error()}
 	}
@@ -310,7 +313,7 @@ func (v *Validator) compileAvroPlan(schemaText []byte) (*avroPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &avroPlan{read: read, empty: empty}, nil
+	return &avroPlan{read: read, empty: empty, symbolBytes: symbolBytes}, nil
 }
 
 func schemaError(f *field, format string, args ...any) error {

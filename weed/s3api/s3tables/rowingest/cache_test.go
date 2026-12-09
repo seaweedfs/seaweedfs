@@ -1,8 +1,10 @@
 package rowingest
 
 import (
+	"encoding/binary"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -119,4 +121,33 @@ func TestCacheWriterSchemas(t *testing.T) {
 	}
 	_, err = cache.Decode(tableA, FormatAvro, writeOCF(t, `{"type":"record","name":"Row","fields":[{"name":"y","type":"long"}]}`, nil, map[string]any{"y": int64(1)}))
 	wantError(t, err, 0, "y", "not a column")
+}
+
+func TestCacheSkipsLargeEnumSchemas(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.PrimitiveTypes.String})
+	table := Table{Tenant: "acct", UUID: "uuid", Schema: schema, Spec: *iceberg.UnpartitionedSpec}
+	enumSchema := func(symbols int) string {
+		names := make([]string, symbols)
+		for i := range names {
+			names[i] = fmt.Sprintf(`"S%07d"`, i)
+		}
+		return `{"type":"record","name":"Row","fields":[{"name":"s","type":{"type":"enum","name":"E","symbols":[` + strings.Join(names, ",") + `]}}]}`
+	}
+	cache := NewCache(DefaultCacheSize)
+	for _, c := range []struct {
+		symbols int
+		cached  int
+	}{{2000, 1}, {5000, 1}} {
+		batch, err := cache.Decode(table, FormatAvro, cat(ocfHeader(enumSchema(c.symbols), "null"), ocfBlock(1, binary.AppendVarint(nil, 1))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(column(batch.Record, "s")); got != `["S0000001"]` {
+			t.Errorf("s = %s", got)
+		}
+		batch.Release()
+		if cache.writerSchemas.Len() != c.cached {
+			t.Errorf("%d symbols: %d writer schemas cached, want %d", c.symbols, cache.writerSchemas.Len(), c.cached)
+		}
+	}
 }

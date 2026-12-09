@@ -10,6 +10,12 @@ import (
 // DefaultCacheSize bounds each of a Cache's LRUs.
 const DefaultCacheSize = 1024
 
+// maxCachedSymbolBytes is the most enum symbol text a cached writer schema
+// may keep, so the writer schema LRU holds at most its size times this
+// (64 MiB at DefaultCacheSize) beyond plans sized by the table. A larger
+// schema is compiled for its request only.
+const maxCachedSymbolBytes = 64 << 10
+
 // Table is the table a payload is validated against: its current schema and
 // default partition spec. Schema and spec IDs are only unique within one
 // table, so the tenant and table UUID scope them.
@@ -109,7 +115,9 @@ func (c *Cache) Decode(t Table, format Format, payload []byte) (*Batch, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.writerSchemas.Add(key, plan)
+		if plan.symbolBytes <= maxCachedSymbolBytes {
+			c.writerSchemas.Add(key, plan)
+		}
 		return plan, nil
 	})
 	if err != nil {

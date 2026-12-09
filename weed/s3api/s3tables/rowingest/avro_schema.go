@@ -46,20 +46,24 @@ const maxAvroSchemaDepth = 4*MaxDepth + 8
 
 type avroSchemaParser struct {
 	named map[string]*avroType
+	// symbolBytes is what the enum symbols take, which a compiled plan
+	// keeps whether or not a row uses them.
+	symbolBytes int64
 }
 
-func parseAvroSchema(text []byte) (*avroType, error) {
+func parseAvroSchema(text []byte) (*avroType, int64, error) {
 	dec := json.NewDecoder(bytes.NewReader(text))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
-		return nil, errors.New("writer schema is not JSON")
+		return nil, 0, errors.New("writer schema is not JSON")
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("writer schema has text after its JSON value")
+		return nil, 0, errors.New("writer schema has text after its JSON value")
 	}
 	p := &avroSchemaParser{named: map[string]*avroType{}}
-	return p.parse(root, "", 0)
+	t, err := p.parse(root, "", 0)
+	return t, p.symbolBytes, err
 }
 
 func (p *avroSchemaParser) parse(v any, namespace string, depth int) (*avroType, error) {
@@ -196,6 +200,7 @@ func (p *avroSchemaParser) parseNamed(t *avroType, m map[string]any, namespace s
 				return nil, errors.New("writer schema has an enum symbol that is not a string")
 			}
 			t.symbols = append(t.symbols, symbol)
+			p.symbolBytes += int64(len(symbol)) + 16
 		}
 		if len(t.symbols) == 0 {
 			return nil, errors.New("writer schema has an enum without symbols")
