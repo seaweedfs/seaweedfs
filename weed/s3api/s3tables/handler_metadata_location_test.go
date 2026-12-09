@@ -13,14 +13,17 @@ import (
 func TestGetTableMetadataLocation(t *testing.T) {
 	fs, m := startRenameManager(t)
 	client := NewManagerClient(fs.Client)
-	get := func(name, identity string) (*GetTableMetadataLocationResponse, error) {
+	getIn := func(namespace, name string) (*GetTableMetadataLocationResponse, error) {
 		resp := &GetTableMetadataLocationResponse{}
 		err := m.Execute(assignedCtx(), client, "GetTableMetadataLocation", &GetTableRequest{
 			TableBucketARN: mustBucketARN(t),
-			Namespace:      []string{"ns"},
+			Namespace:      []string{namespace},
 			Name:           name,
-		}, resp, identity)
+		}, resp, "")
 		return resp, err
+	}
+	get := func(name, _ string) (*GetTableMetadataLocationResponse, error) {
+		return getIn("ns", name)
 	}
 
 	table, err := runGetTable(t, m, fs, "ns", "t")
@@ -80,6 +83,24 @@ func TestGetTableMetadataLocation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, location, got.MetadataLocation)
 	assert.Equal(t, CatalogRecordRoot(renameTestBucket, "", location, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
+
+	// A file at metadata/ directly under the bucket reduces to the bucket
+	// root, which holds every table's files; the catalog keeps such a
+	// table's files under its name path instead.
+	nsMeta, _ := json.Marshal(namespaceMetadata{Namespace: []string{"metadata"}, OwnerAccountID: DefaultAccountID})
+	fs.Put(GetTableBucketPath(renameTestBucket), "metadata", map[string][]byte{ExtendedKeyMetadata: nsMeta})
+	rootLocation := "s3://" + renameTestBucket + "/metadata/custom.json"
+	require.NoError(t, m.Execute(assignedCtx(), client, "RegisterTable", &RegisterTableRequest{
+		TableBucketARN:   mustBucketARN(t),
+		Namespace:        []string{"metadata"},
+		Name:             "rooted",
+		MetadataLocation: rootLocation,
+	}, nil, ""))
+	got, err = getIn("metadata", "rooted")
+	require.NoError(t, err)
+	assert.Equal(t, rootLocation, got.MetadataLocation)
+	recordPath := GetTablePath(renameTestBucket, "metadata", "rooted")
+	assert.Equal(t, CatalogRecordRoot(renameTestBucket, recordPath, rootLocation, ""), TablesPath+"/"+strings.TrimPrefix(got.WarehouseLocation, "s3://"))
 
 	_, err = get("missing", "")
 	var tableErr *S3TablesError

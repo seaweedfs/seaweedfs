@@ -135,19 +135,26 @@ func TableDataDirFromMetadataLocation(metadataLocation string) string {
 
 // TableLocation is where the table GetTable answered for keeps its files: the
 // directory of its metadata, else the one assigned when it was created
-// without a location, else its name path.
+// without a location, else its name path. A bucket root holds every table's
+// files, so like CatalogRecordRoot it is never taken as one table's.
 func TableLocation(getResp GetTableResponse, bucketName string, namespace []string, tableName string) string {
 	location := strings.TrimSuffix(getResp.MetadataLocation, "/")
 	if idx := strings.LastIndex(location, "/metadata/"); idx != -1 {
 		location = location[:idx]
 	}
-	if location == "" {
+	if isBucketRoot(location) {
 		location = strings.TrimSuffix(getResp.WarehouseLocation, "/")
 	}
-	if location == "" {
+	if isBucketRoot(location) {
 		location = fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespace(namespace), tableName))
 	}
 	return location
+}
+
+// isBucketRoot reports whether an s3:// location names no path below its
+// bucket, including an empty location.
+func isBucketRoot(location string) bool {
+	return !strings.Contains(strings.TrimPrefix(location, "s3://"), "/")
 }
 
 // ValidateMetadataLocation checks that an s3:// metadata location stays within

@@ -45,6 +45,10 @@ func TestTableLocation(t *testing.T) {
 		"metadata":  {GetTableResponse{MetadataLocation: "s3://b/ns/t-1/metadata/v2.metadata.json", WarehouseLocation: "s3://b/ns/t-0"}, "s3://b/ns/t-1"},
 		"warehouse": {GetTableResponse{WarehouseLocation: "s3://b/ns/t-0/"}, "s3://b/ns/t-0"},
 		"legacy":    {GetTableResponse{}, "s3://b/ns/t"},
+		// A metadata file at metadata/ under the bucket names no table
+		// directory; the bucket root holds every table's files.
+		"bucket root": {GetTableResponse{MetadataLocation: "s3://b/metadata/custom.json"}, "s3://b/ns/t"},
+		"dataset":     {GetTableResponse{MetadataLocation: "s3://b/ns/vectors"}, "s3://b/ns/vectors"},
 	} {
 		if got := TableLocation(tc.resp, "b", []string{"ns"}, "t"); got != tc.want {
 			t.Errorf("%s: TableLocation = %q, want %q", name, got, tc.want)
