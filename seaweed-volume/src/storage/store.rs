@@ -2108,6 +2108,11 @@ pub(crate) fn save_vif_volume_info(path: &str, info: &VifVolumeInfo) -> Result<(
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    // The rename already committed the new content; a failed dir fsync only
+    // risks the rename across a crash, so callers keep the new state.
+    if let Err(e) = crate::storage::volume::fsync_dir(path) {
+        tracing::warn!(path, error = %e, "volume info saved but not crash-durable");
+    }
     Ok(())
 }
 
