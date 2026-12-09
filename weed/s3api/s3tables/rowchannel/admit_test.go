@@ -576,3 +576,46 @@ func TestGateWaitEndsWithRequest(t *testing.T) {
 		t.Fatalf("waiter: %v", err)
 	}
 }
+
+// A revocation whose reply is lost after the filer applied it still deletes
+// the revoked batches, whether a reservation or the periodic pass revoked
+// them, and the pass counts them.
+func TestLostRevocationReplyDeletesStaged(t *testing.T) {
+	for _, by := range []string{"reservation", "pass"} {
+		t.Run(by, func(t *testing.T) {
+			h := newHarness(t, Limits{ReservationTimeout: 10})
+			ctx := context.Background()
+			if _, _, err := h.in.reserve(ctx, h.table, 1, "stale", 10); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.in.writeFile(ctx, h.table.batchesDir(), "stale", placement{}, []byte("staged"), nil, batchMime); err != nil {
+				t.Fatal(err)
+			}
+			h.advance(time.Minute)
+			var lost bool
+			h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, resp *filer_pb.CreateEntryResponse) error {
+				if req.Entry.GetName() != channelName || resp.GetErrorCode() != filer_pb.FilerError_OK || lost {
+					return nil
+				}
+				if s := decodeWritten(t, h, req); s.reservation("stale") < 0 {
+					lost = true
+					return status.Error(codes.Unavailable, "connection reset")
+				}
+				return nil
+			})
+			if by == "pass" {
+				if n, err := h.in.RevokeExpired(ctx, h.table); err != nil || n != 1 {
+					t.Fatalf("revoke: %d %v", n, err)
+				}
+			} else if _, _, err := h.in.reserve(ctx, h.table, 1, "fresh", 10); err != nil {
+				t.Fatal(err)
+			}
+			if !lost {
+				t.Fatal("no revocation reply was lost")
+			}
+			if h.fs.Get(h.table.batchesDir(), "stale") != nil {
+				t.Fatal("revoked batch kept")
+			}
+		})
+	}
+}
