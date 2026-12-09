@@ -300,15 +300,24 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
 
     encoded = sorted(data)
     cluster.shell(f"ec.encode -collection={collection} -volumeIds={','.join(map(str, encoded))} -force")
-    def encoded_fully():
+    def shard_ids():
         shards = cluster.collection_ec_shards(collection)
+        return {vid: sorted(s for held in shards.get(vid, {}).values() for s in held) for vid in encoded}
+    def encoded_fully():
         return (not set(encoded) & set(cluster.collection_volumes(collection)) and
-                all(sorted(s for held in shards.get(vid, {}).values() for s in held) == list(range(14))
-                    for vid in encoded))
+                all(ids == list(range(14)) for ids in shard_ids().values()))
     eventually(encoded_fully, f"volumes {encoded} replaced by all 14 EC shards")
     assert read_table(table) == expected
 
+    lost = [0, 13]
+    for vid in encoded:
+        cluster.shell(f"ec.shard.unmount -volumeId={vid} -shardId={','.join(map(str, lost))} -delete -apply")
+    eventually(lambda: all(ids == [s for s in range(14) if s not in lost] for ids in shard_ids().values()),
+               f"shards {lost} of volumes {encoded} deleted")
+    assert read_table(table) == expected
+
     cluster.shell(f"ec.rebuild -collection={collection} -apply")
+    eventually(encoded_fully, f"shards {lost} of volumes {encoded} rebuilt")
     assert read_table(table) == expected
 
     expected += append_rows(catalog, table, 60000, 5000)
