@@ -109,7 +109,7 @@ func TestJSONRejects(t *testing.T) {
 		{"not an object", "[1]", 1, "", "one JSON object"},
 		{"two objects on a line", "{\"id\":1}{\"id\":2}", 1, "", "more than one JSON value"},
 		{"duplicate key", `{"id":1,"id":1}`, 1, "", "duplicate key"},
-		{"duplicate key by escape", `{"id":1,"id":1}`, 1, "", "duplicate key"},
+		{"duplicate key by escape", `{"id":1,"\u0069d":1}`, 1, "", "duplicate key"},
 		{"duplicate nested key", `{"id":1,"st":{"a":1,"a":2}}`, 1, "st", "duplicate key"},
 		{"unknown field", `{"id":1,"zzz":1}`, 1, "", "not in the table schema"},
 		{"unknown nested field", `{"id":1,"st":{"a":1,"c":1}}`, 1, "st", "not in the table schema"},
