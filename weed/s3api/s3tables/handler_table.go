@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/google/uuid"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -42,6 +43,14 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	if req.MetadataLocation != "" && !catalogAssignedLocation(r.Context()) {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrClientTableLocation.Error())
 		return ErrClientTableLocation
+	}
+	var schema *iceberg.Schema
+	if req.Format == FormatIceberg {
+		var err error
+		if schema, err = req.Metadata.icebergSchema(); err != nil {
+			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+			return err
+		}
 	}
 
 	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
@@ -138,6 +147,18 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	if metadataLocation == "" && req.Format == FormatIceberg {
 		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, tableName, uuid.NewString())
 	}
+	tableMetadata := req.Metadata
+	if schema != nil && warehouseLocation != "" {
+		tableUUID := uuid.New()
+		fullMetadata, err := newIcebergMetadata(schema, warehouseLocation, tableUUID)
+		if err != nil {
+			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, fmt.Sprintf("invalid schema: %v", err))
+			return err
+		}
+		icebergMetadata := *req.Metadata.Iceberg
+		icebergMetadata.TableUUID = tableUUID.String()
+		tableMetadata = &TableMetadata{Iceberg: &icebergMetadata, FullMetadata: fullMetadata}
+	}
 	root := CatalogRecordRoot(bucketName, tablePath, metadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
@@ -161,7 +182,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		VersionToken:      versionToken,
 		MetadataVersion:   max(req.MetadataVersion, 1),
 		MetadataLocation:  metadataLocation,
-		Metadata:          req.Metadata,
+		Metadata:          tableMetadata,
 		WarehouseLocation: warehouseLocation,
 	}
 
