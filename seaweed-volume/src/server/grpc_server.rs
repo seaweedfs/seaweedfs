@@ -2739,6 +2739,10 @@ impl VolumeServer for VolumeGrpcService {
             while let Some(req) = stream.message().await? {
                 match req.data {
                     Some(volume_server_pb::receive_file_request::Data::Info(info)) => {
+                        if file_path.is_some() {
+                            resp_error = Some("file info must be sent only once".to_string());
+                            break;
+                        }
                         if let Err(e) = check_volume_file_extension(&info.ext) {
                             resp_error = Some(e);
                             break;
@@ -12081,6 +12085,52 @@ mod tests {
                 want.extend_from_slice(&second);
                 assert_eq!(std::fs::read(&final_path).unwrap(), want);
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_rejects_a_second_info() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let (port, _shutdown) = serve_source(service).await;
+        let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+            format!("http://127.0.0.1:{}", port),
+        )
+        .await
+        .unwrap();
+        let info = |ext: &str| volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::Info(
+                volume_server_pb::ReceiveFileInfo {
+                    volume_id: 6,
+                    ext: ext.to_string(),
+                    is_ec_volume: true,
+                    ..Default::default()
+                },
+            )),
+        };
+        let content = |b: &[u8]| volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::FileContent(
+                b.to_vec(),
+            )),
+        };
+        let reqs = vec![
+            info(".ec03"),
+            content(b"shard"),
+            info(".ecj"),
+            content(b"journal"),
+        ];
+        let response = client
+            .receive_file(tokio_stream::iter(reqs))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(response.error, "", "a second info was accepted");
+        for p in ["6.ec03", "6.ec03.copying", "6.ecj"] {
+            assert!(
+                !std::path::Path::new(&format!("{}/{}", dir, p)).exists(),
+                "{} left behind",
+                p
+            );
         }
     }
 
