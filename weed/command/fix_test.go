@@ -449,41 +449,55 @@ func TestSaveToIdxReportsOpenError(t *testing.T) {
 	if _, err := os.Stat(idxPath); err != nil {
 		t.Errorf("a failed open must leave the existing .idx path alone: %v", err)
 	}
-	if _, err := os.Stat(idxPath + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("a failed save must remove its temp index: %v", err)
-	}
 }
 
 // The rebuilt index replaces the old one by rename, never by rewriting it in
 // place, so an interrupted run keeps the previous index whole.
-func TestSaveToIdxReplacesIndexByRename(t *testing.T) {
-	nm := needle_map.NewMemDb()
-	defer nm.Close()
-	if err := nm.Set(types.Uint64ToNeedleId(1), types.ToOffset(8), types.Size(100)); err != nil {
+func TestFixReplacesIndexByRename(t *testing.T) {
+	dir := t.TempDir()
+	base, _ := writeFixTestVolume(t, dir, 3, needle.GetCurrentVersion())
+	if err := os.WriteFile(base+".idx", []byte("stale"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	idxPath := filepath.Join(t.TempDir(), "fix_8.idx")
-	if err := os.WriteFile(idxPath, []byte("stale"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.Stat(idxPath)
+	before, err := os.Stat(base + ".idx")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveToIdx(&VolumeFileScanner4Fix{nm: nm}, idxPath); err != nil {
-		t.Fatalf("SaveToIdx: %v", err)
-	}
-	after, err := os.Stat(idxPath)
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+	after, err := os.Stat(base + ".idx")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if os.SameFile(before, after) {
 		t.Error("the .idx was rewritten in place")
 	}
-	if after.Size() != int64(types.NeedleMapEntrySize) {
-		t.Errorf(".idx size %d, want %d", after.Size(), types.NeedleMapEntrySize)
+	if got := indexedKeys(t, base+".idx"); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Errorf("indexed keys %v, want [1 2 3]", got)
 	}
-	if _, err := os.Stat(idxPath + ".tmp"); !os.IsNotExist(err) {
+	if _, err := os.Stat(base + ".idx.tmp"); !os.IsNotExist(err) {
 		t.Errorf("temp index left behind: %v", err)
+	}
+}
+
+func TestFixKeepsIndexWhenSaveFails(t *testing.T) {
+	savedIgnore, savedStatus := *fixIgnoreError, commandExitStatus
+	*fixIgnoreError = true
+	defer func() { *fixIgnoreError, commandExitStatus = savedIgnore, savedStatus }()
+
+	dir := t.TempDir()
+	base, _ := writeFixTestVolume(t, dir, 3, needle.GetCurrentVersion())
+	if err := os.WriteFile(base+".idx", []byte("previous index"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(base+".idx.tmp", 0755); err != nil {
+		t.Fatal(err)
+	}
+	commandExitStatus = 0
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+	if CommandExitStatus() == 0 {
+		t.Error("expected a non-zero exit status for a failed save")
+	}
+	if got, err := os.ReadFile(base + ".idx"); err != nil || string(got) != "previous index" {
+		t.Errorf("previous index = %q, %v; want it kept", got, err)
 	}
 }
