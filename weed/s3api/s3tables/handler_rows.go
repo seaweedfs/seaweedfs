@@ -86,9 +86,10 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	for _, action := range actions {
-		if !CheckTableOrBucketPermission(action, principal,
-			metadata.OwnerAccountID, auth.resourcePolicy, arn,
-			auth.bucketMetadata.OwnerAccountID, auth.bucketPolicy, bucketARN, ctx) {
+		if matchesDenyStatement(action, principal, auth.bucketPolicy, arn, ctx) ||
+			!CheckTableOrBucketPermission(action, principal,
+				metadata.OwnerAccountID, auth.resourcePolicy, arn,
+				auth.bucketMetadata.OwnerAccountID, auth.bucketPolicy, bucketARN, ctx) {
 			return nil, NewAuthError(action, principal, "not authorized to "+action)
 		}
 	}
