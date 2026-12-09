@@ -109,12 +109,12 @@ func TestJSONRejects(t *testing.T) {
 		{"not an object", "[1]", 1, "", "one JSON object"},
 		{"two objects on a line", "{\"id\":1}{\"id\":2}", 1, "", "more than one JSON value"},
 		{"duplicate key", `{"id":1,"id":1}`, 1, "", "duplicate key"},
-		{"duplicate key by escape", `{"id":1,"id":1}`, 1, "", "duplicate key"},
+		{"duplicate key by escape", `{"id":1,"\u0069d":1}`, 1, "", "duplicate key"},
 		{"duplicate nested key", `{"id":1,"st":{"a":1,"a":2}}`, 1, "st", "duplicate key"},
-		{"unknown field", `{"id":1,"zzz":1}`, 1, "zzz", "not a column"},
-		{"unknown nested field", `{"id":1,"st":{"a":1,"c":1}}`, 1, "st.c", "not a column"},
+		{"unknown field", `{"id":1,"zzz":1}`, 1, "", "not in the table schema"},
+		{"unknown nested field", `{"id":1,"st":{"a":1,"c":1}}`, 1, "st", "not in the table schema"},
 		{"case mismatch", `{"ID":1}`, 1, "id", "differs in case"},
-		{"dotted key is a name", `{"id":1,"st.a":1}`, 1, "st.a", "not a column"},
+		{"dotted key is a name", `{"id":1,"st.a":1}`, 1, "", "not in the table schema"},
 		{"missing required", `{"b":true}`, 1, "id", "required field is missing"},
 		{"missing required nested", `{"id":1,"st":{}}`, 1, "st.a", "required field is missing"},
 		{"null required", `{"id":null}`, 1, "id", "null for a required field"},
@@ -281,6 +281,8 @@ func TestJSONErrorsHideValues(t *testing.T) {
 		`{"id":1,"dt":"secret-value"}`,
 		`{"id":1,"m":{"secret-key":1,"secret-key":2}}`,
 		`{"id":1,"s":secret-value}`,
+		`{"id":1,"secret-key":1}`,
+		`{"id":1,"st":{"a":1,"secret-key":1}}`,
 	} {
 		_, err := v.Decode(FormatJSON, []byte(payload))
 		if err == nil || strings.Contains(err.Error(), "secret") {

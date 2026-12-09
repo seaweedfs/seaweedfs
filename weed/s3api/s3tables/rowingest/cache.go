@@ -50,8 +50,12 @@ type Cache struct {
 	writerSchemas *lru.Cache[writerKey, *avroPlan]
 }
 
-// NewCache returns a cache holding up to size entries of each kind.
+// NewCache returns a cache holding up to size entries of each kind, or
+// DefaultCacheSize when size is not positive.
 func NewCache(size int) *Cache {
+	if size <= 0 {
+		size = DefaultCacheSize
+	}
 	validators, _ := lru.New[schemaKey, *Validator](size)
 	partitioners, _ := lru.New[specKey, *Partitioner](size)
 	writerSchemas, _ := lru.New[writerKey, *avroPlan](size)

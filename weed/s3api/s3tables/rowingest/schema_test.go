@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 )
 
@@ -76,6 +77,9 @@ func TestUnsupportedSchemas(t *testing.T) {
 		{"unknown", iceberg.UnknownType{}, "c", "needs an Iceberg v3 table"},
 		{"timestamp_ns", iceberg.TimestampNsType{}, "c", "needs an Iceberg v3 table"},
 		{"nested timestamptz_ns", nested(iceberg.TimestampTzNsType{}), "c.x", "needs an Iceberg v3 table"},
+		{"fixed[0]", iceberg.FixedTypeOf(0), "c", "has no bytes"},
+		{"empty struct", &iceberg.StructType{}, "c", "struct has no fields"},
+		{"empty struct in a list", &iceberg.ListType{ElementID: 102, Element: &iceberg.StructType{}}, "c.element", "struct has no fields"},
 		{"struct map key", &iceberg.MapType{KeyID: 102, KeyType: nested(iceberg.PrimitiveTypes.Int32), ValueID: 103, ValueType: iceberg.PrimitiveTypes.Int32}, "c", "map key must be a primitive"},
 	}
 	for _, c := range cases {
@@ -84,6 +88,13 @@ func TestUnsupportedSchemas(t *testing.T) {
 			wantError(t, err, 0, c.path, c.reason)
 		})
 	}
+}
+
+// A batch of a schema with no columns would hold no rows, so the schema is
+// refused rather than dropping the rows it accepts.
+func TestNoColumns(t *testing.T) {
+	_, err := NewValidator(iceberg.NewSchema(0))
+	wantError(t, err, 0, "", "no columns")
 }
 
 // deepSchema nests structs so that its leaf is depth fields deep.
@@ -105,4 +116,31 @@ func TestDepthLimit(t *testing.T) {
 	schema, _ = deepSchema(MaxDepth + 1)
 	_, err := NewValidator(schema)
 	wantError(t, err, 0, strings.TrimSuffix(strings.Repeat("f.", MaxDepth+1), "."), "deeper than 32")
+}
+
+func TestTypedDecimalDefault(t *testing.T) {
+	typ := iceberg.DecimalTypeOf(5, 2)
+	v, err := defaultValue(typ, iceberg.Decimal{Val: decimal128.FromI64(-1500), Scale: 3})
+	if err != nil || v.(decimal128.Num).ToString(2) != "-1.50" {
+		t.Errorf("1.500 at scale 2 = %v, %v", v, err)
+	}
+	if _, err := defaultValue(typ, iceberg.Decimal{Val: decimal128.FromI64(1505), Scale: 3}); err == nil || !strings.Contains(err.Error(), "beyond scale 2") {
+		t.Errorf("1.505 at scale 2: %v", err)
+	}
+}
+
+// Metadata JSON decodes a long write-default as a float64, which rounds
+// values beyond 2^53-1.
+func TestLongDefaultBeyondFloatPrecision(t *testing.T) {
+	schemaWithDefault := func(def string) *iceberg.Schema {
+		var schema iceberg.Schema
+		if err := json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[
+			{"id":1,"name":"big","required":true,"type":"long","write-default":`+def+`}]}`), &schema); err != nil {
+			t.Fatal(err)
+		}
+		return &schema
+	}
+	mustValidator(t, schemaWithDefault("-9007199254740991"))
+	_, err := NewValidator(schemaWithDefault("9007199254740993"))
+	wantError(t, err, 0, "big", "beyond 2^53-1")
 }

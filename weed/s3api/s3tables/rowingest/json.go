@@ -24,8 +24,12 @@ func (v *Validator) decodeJSON(payload []byte, builder *array.RecordBuilder) (in
 		return 0, &Error{Reason: "payload holds no rows"}
 	}
 	body := bytes.TrimSuffix(payload, []byte{'\n'})
-	if rows := bytes.Count(body, []byte{'\n'}) + 1; rows > MaxRows {
+	rows := bytes.Count(body, []byte{'\n'}) + 1
+	if rows > MaxRows {
 		return 0, rowError(MaxRows+1, "", "payload holds more than %d rows", MaxRows)
+	}
+	if limit := maxOutputBytes / v.root.slot; int64(rows) > limit {
+		return 0, rowError(int(limit)+1, "", "decoded rows exceed %d bytes; send fewer rows", maxOutputBytes)
 	}
 	r := &jsonRow{reader: bytes.NewReader(nil)}
 	r.dec = jsontext.NewDecoder(r.reader)
@@ -50,6 +54,7 @@ type jsonRow struct {
 	reader *bytes.Reader
 	dec    *jsontext.Decoder
 	row    int
+	out    output
 }
 
 func (r *jsonRow) readLine(root *field, builder *array.RecordBuilder, line []byte) error {
@@ -61,6 +66,9 @@ func (r *jsonRow) readLine(root *field, builder *array.RecordBuilder, line []byt
 		return rowError(r.row, "", "row ends with a carriage return; separate rows with a line feed only")
 	case line[0] != '{' || line[len(line)-1] != '}':
 		return rowError(r.row, "", "row must be one JSON object with no whitespace before or after it")
+	}
+	if err := r.out.charge(root.slot, r.row, ""); err != nil {
+		return err
 	}
 	r.reader.Reset(line)
 	r.dec.Reset(r.reader)
@@ -103,7 +111,7 @@ func (r *jsonRow) readFields(f *field, builderOf func(int) array.Builder) error 
 	}
 	for i, child := range f.children {
 		if !seen[i] {
-			if err := appendAbsent(child, builderOf(i), r.row); err != nil {
+			if err := appendAbsent(child, builderOf(i), r.row, &r.out); err != nil {
 				return err
 			}
 		}
@@ -117,7 +125,7 @@ func (r *jsonRow) unknownField(f *field, name string) error {
 			return rowError(r.row, child.path, "key differs in case from the column name")
 		}
 	}
-	return rowError(r.row, joinPath(f.path, name), "not a column of the table")
+	return rowError(r.row, f.path, "holds a key that is not in the table schema")
 }
 
 func (r *jsonRow) readValue(f *field, b array.Builder) error {
@@ -146,6 +154,9 @@ func (r *jsonRow) readValue(f *field, b array.Builder) error {
 		lb := b.(*array.ListBuilder)
 		lb.Append(true)
 		for r.dec.PeekKind() != ']' {
+			if err := r.out.charge(f.elem.slot, r.row, f.path); err != nil {
+				return err
+			}
 			if err := r.readValue(f.elem, lb.ValueBuilder()); err != nil {
 				return err
 			}
@@ -166,6 +177,9 @@ func (r *jsonRow) readValue(f *field, b array.Builder) error {
 	value, err := parseText(f.typ, kind, tok.String())
 	if err != nil {
 		return rowError(r.row, f.path, "%s", err.Error())
+	}
+	if err := r.out.charge(valueBytes(f, value), r.row, f.path); err != nil {
+		return err
 	}
 	appendValue(b, value)
 	return nil
@@ -196,6 +210,9 @@ func (r *jsonRow) readMap(f *field, mb *array.MapBuilder) error {
 			return rowError(r.row, f.key.path, "duplicate map key")
 		}
 		seen[id] = struct{}{}
+		if err := r.out.charge(f.key.slot+f.value.slot+valueBytes(f.key, key), r.row, f.path); err != nil {
+			return err
+		}
 		appendValue(mb.KeyBuilder(), key)
 		if err := r.readValue(f.value, mb.ItemBuilder()); err != nil {
 			return err

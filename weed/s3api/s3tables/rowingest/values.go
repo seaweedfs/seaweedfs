@@ -297,7 +297,11 @@ func parseDecimal(text string, precision, scale int) (decimal128.Num, error) {
 // and precision without losing a digit.
 func rescaleDecimal(n *big.Int, from, precision, scale int) (decimal128.Num, error) {
 	if from > scale {
-		return decimal128.Num{}, fmt.Errorf("scale %d is larger than the column's %d", from, scale)
+		var rem big.Int
+		n, _ = new(big.Int).QuoRem(n, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(from-scale)), nil), &rem)
+		if rem.Sign() != 0 {
+			return decimal128.Num{}, fmt.Errorf("has nonzero digits beyond scale %d", scale)
+		}
 	}
 	if from < scale {
 		n = new(big.Int).Mul(n, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale-from)), nil))
@@ -507,15 +511,15 @@ func keyIdentity(v any) any {
 
 // defaultAppender compiles a field's write-default, as metadata JSON or as
 // an iceberg-go value, into what appends it.
-func defaultAppender(f *field, def any) (func(array.Builder), error) {
+func defaultAppender(f *field, def any) (func(array.Builder), int64, error) {
 	if !isPrimitive(f.typ) {
-		return nil, fmt.Errorf("a default for %s is not supported", f.typ)
+		return nil, 0, fmt.Errorf("a default for %s is not supported", f.typ)
 	}
 	v, err := defaultValue(f.typ, def)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return func(b array.Builder) { appendValue(b, v) }, nil
+	return func(b array.Builder) { appendValue(b, v) }, valueBytes(f, v), nil
 }
 
 func defaultValue(t iceberg.Type, def any) (any, error) {
@@ -526,6 +530,9 @@ func defaultValue(t iceberg.Type, def any) (any, error) {
 		}
 		return parseText(t, textFalse, "false")
 	case float64:
+		if _, ok := t.(iceberg.Int64Type); ok && math.Abs(d) > maxSafeJSONInteger {
+			return nil, errors.New("is beyond 2^53-1, where decoding the table metadata may have rounded it")
+		}
 		return parseText(t, textNumber, strconv.FormatFloat(d, 'f', -1, 64))
 	case float32:
 		return parseText(t, textNumber, strconv.FormatFloat(float64(d), 'f', -1, 32))

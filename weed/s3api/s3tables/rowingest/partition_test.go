@@ -161,3 +161,18 @@ func TestPartitionSpecRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestVoidTransformPointer(t *testing.T) {
+	schema := partitionSchema()
+	p, err := NewPartitioner(schema, iceberg.NewPartitionSpec(pf(1, 1000, "gone", &iceberg.VoidTransform{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := mustDecode(t, mustValidator(t, schema), FormatJSON, []byte(`{"id":1}`))
+	if err := p.Assign(batch); err != nil {
+		t.Fatal(err)
+	}
+	if got := batch.Partitions[0]; got.Values[1000] != nil || got.Path != "gone=null" {
+		t.Errorf("partition %v", got)
+	}
+}

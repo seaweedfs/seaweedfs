@@ -26,6 +26,7 @@ type avroData struct {
 	// emptyItems counts items that took no bytes, which a declared count
 	// could otherwise repeat without limit.
 	emptyItems int
+	out        *output
 }
 
 const maxEmptyItems = 1 << 20
@@ -82,6 +83,7 @@ func (v *Validator) decodeAvro(payload []byte, builder *array.RecordBuilder, pla
 
 	columns := func(i int) array.Builder { return builder.Field(i) }
 	rows, decoded := 0, 0
+	out := &output{}
 	for d.pos < len(payload) {
 		if bytes.HasPrefix(payload[d.pos:], avroMagic) {
 			return 0, &Error{Reason: "payload holds more than one Avro object container file"}
@@ -112,7 +114,7 @@ func (v *Validator) decodeAvro(payload []byte, builder *array.RecordBuilder, pla
 		if count > int64(len(data)) && !plan.empty {
 			return 0, rowError(rows+1, "", "Avro block declares more rows than it holds")
 		}
-		block := &avroData{buf: data, emptyItems: d.emptyItems}
+		block := &avroData{buf: data, emptyItems: d.emptyItems, out: out}
 		for i := 0; i < int(count); i++ {
 			block.row = rows + 1
 			start := block.pos
@@ -358,7 +360,7 @@ func compileAvroRecord(w *avroType, f *field) (avroRecord, bool, error) {
 			}
 		}
 		for _, child := range absent {
-			if err := appendAbsent(child, builderOf(child.index), d.row); err != nil {
+			if err := appendAbsent(child, builderOf(child.index), d.row, d.out); err != nil {
 				return err
 			}
 		}
