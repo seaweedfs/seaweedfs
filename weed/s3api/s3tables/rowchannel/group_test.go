@@ -195,12 +195,21 @@ func TestGroupFillsTheRing(t *testing.T) {
 // a write under the lock token of req.
 func (h *harness) closeUnder(t *testing.T, req *filer_pb.CreateEntryRequest) {
 	t.Helper()
+	h.writeUnder(t, req, func(s *State) {
+		s.State, s.Epoch, s.Generation = StateClosed, s.Epoch+1, s.Generation+1
+	})
+}
+
+// writeUnder stores the channel as change leaves it, by a write under the
+// lock token of req.
+func (h *harness) writeUnder(t *testing.T, req *filer_pb.CreateEntryRequest, change func(s *State)) {
+	t.Helper()
 	stored := h.fs.Get(h.table.Root(), channelName)
 	s, err := decodeState(h.table, stored.Content)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.State, s.Epoch, s.Generation = StateClosed, s.Epoch+1, s.Generation+1
+	change(s)
 	content, err := s.encode()
 	if err != nil {
 		t.Fatal(err)
@@ -318,6 +327,36 @@ func TestGroupSkipsAnEndedMember(t *testing.T) {
 		}
 	}
 	if s := h.state(t); len(s.Reservations) != 3 || s.reservation("b0") >= 0 {
+		t.Fatalf("reservations %+v", s.Reservations)
+	}
+}
+
+// A member whose request ends while its group waits to write, here behind
+// another write to the channel, is left out when the group reads again.
+func TestGroupDropsAMemberEndedBeforeARetry(t *testing.T) {
+	h := newHarness(t, Limits{})
+	generation := h.state(t).Generation
+	ended, cancel := context.WithCancel(context.Background())
+	errs := h.group(t, 3, func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		cancel()
+		h.writeUnder(t, req, func(s *State) {
+			s.Reservations = append(s.Reservations, Reservation{BatchID: "other", Token: "other", Generation: s.Generation, DeadlineNs: h.now().Add(time.Hour).UnixNano(), Bytes: 1, After: s.Head.Sequence})
+		})
+		return nil, nil
+	}, func(i int) error {
+		ctx := context.Background()
+		if i == 0 {
+			ctx = ended
+		}
+		_, _, err := h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1)
+		return err
+	})
+	for i, err := range errs {
+		if i == 0 && !errors.Is(err, context.Canceled) || i != 0 && err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	if s := h.state(t); len(s.Reservations) != 4 || s.reservation("b0") >= 0 || s.reservation("other") < 0 {
 		t.Fatalf("reservations %+v", s.Reservations)
 	}
 }

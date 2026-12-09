@@ -167,9 +167,7 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 	}()
 	var live []*queued
 	for _, q := range group {
-		if err := q.ctx.Err(); err != nil {
-			q.err = fmt.Errorf("mutate channel %s: %w", t.Root(), err)
-		} else {
+		if q.err = q.ended(t); q.err == nil {
 			live = append(live, q)
 		}
 	}
@@ -196,6 +194,9 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 	state, err := in.mutateAlone(ctx, t, func(s *State) (bool, error) {
 		changed := false
 		for i, q := range live {
+			if errs[i] = q.ended(t); errs[i] != nil {
+				continue
+			}
 			next := s.clone()
 			var c bool
 			c, errs[i] = q.m(next)
@@ -216,6 +217,14 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 	for _, q := range live {
 		q.state, q.err = in.mutateAlone(q.ctx, t, q.m)
 	}
+}
+
+// ended is the error of a member whose request has ended, or nil.
+func (q *queued) ended(t Table) error {
+	if err := q.ctx.Err(); err != nil {
+		return fmt.Errorf("mutate channel %s: %w", t.Root(), err)
+	}
+	return nil
 }
 
 func (in *Ingester) mutateAlone(ctx context.Context, t Table, m mutation) (*State, error) {
