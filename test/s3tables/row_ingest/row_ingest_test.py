@@ -292,7 +292,7 @@ def test_volume_moves_and_ec_keep_iceberg_readable(cluster, tables, table, catal
         target = next(s for s in cluster.volumes if s not in volumes[vid])
         source = cluster.volumes[volumes[vid][0]]
         cluster.shell(f"volume.move -volumeId={vid} -source={source} -target={cluster.volumes[target]}")
-        eventually(lambda: cluster.collection_volumes(collection)[vid] == [target], f"volume {vid} on {target} only")
+        eventually(lambda: cluster.collection_volumes(collection).get(vid) == [target], f"volume {vid} on {target} only")
     assert read_table(table) == expected
 
     cluster.shell(f"volume.balance -collection={collection} -apply")
