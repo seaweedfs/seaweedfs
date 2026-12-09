@@ -515,17 +515,18 @@ func TestRenameTakesOverAnOrphanIngestAttribute(t *testing.T) {
 	}
 }
 
-// handoffClient answers lock-named creates with Unavailable, without
-// applying them, as a filer does while the lock moves between primaries.
+// handoffClient fails lock-named creates with refusal, without applying
+// them, as a filer does while the lock moves between primaries.
 type handoffClient struct {
 	filer_pb.SeaweedFilerClient
 	refusals int
+	refusal  error
 }
 
 func (c *handoffClient) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
 	if in.LockName != "" && c.refusals > 0 {
 		c.refusals--
-		return nil, status.Error(codes.Unavailable, "lock moving to a new primary")
+		return nil, c.refusal
 	}
 	return c.SeaweedFilerClient.CreateEntry(ctx, in, opts...)
 }
@@ -534,7 +535,7 @@ func (c *handoffClient) CreateEntry(ctx context.Context, in *filer_pb.CreateEntr
 // tried again; one that keeps being refused reports Unavailable.
 func TestCatalogMutationRetriesALockHandoff(t *testing.T) {
 	fs, tablePath, _ := startMarkedTable(t, true)
-	client := &handoffClient{SeaweedFilerClient: fs.Client, refusals: 2}
+	client := &handoffClient{SeaweedFilerClient: fs.Client, refusals: 2, refusal: filer_pb.LockUnsettledError("lock moving to a new primary")}
 	calls := 0
 	err := MutateCatalogEntry(context.Background(), client, tablePath, nil, func(entry *filer_pb.Entry) error {
 		calls++
@@ -548,5 +549,16 @@ func TestCatalogMutationRetriesALockHandoff(t *testing.T) {
 	err = MutateCatalogEntry(context.Background(), client, tablePath, nil, increment)
 	assert.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
 	assert.NotErrorIs(t, err, ErrConcurrentUpdate)
+	assert.Equal(t, 1, counterOf(fs))
+
+	// gRPC's own Unavailable may follow a write that landed, so it is not
+	// applied again.
+	client.refusals, client.refusal, calls = 1, status.Error(codes.Unavailable, "transport is closing"), 0
+	err = MutateCatalogEntry(context.Background(), client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		calls++
+		return increment(entry)
+	})
+	assert.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	assert.Equal(t, 1, calls)
 	assert.Equal(t, 1, counterOf(fs))
 }

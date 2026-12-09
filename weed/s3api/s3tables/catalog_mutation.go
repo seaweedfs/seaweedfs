@@ -254,8 +254,8 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 		if writeLanded(ctx, l.client, dir, name, entry) {
 			return false, nil
 		}
-		if status.Code(err) == codes.Unavailable {
-			// The lock is moving between primaries: try again once it lands.
+		if filer_pb.IsLockUnsettled(err) {
+			// Turned down unapplied while the lock had no settled primary.
 			return true, pauseForRetry(ctx, fmt.Errorf("write %s: %w", p, err))
 		}
 		return false, fmt.Errorf("write %s: %w", p, err)
