@@ -2963,9 +2963,15 @@ impl VolumeServer for VolumeGrpcService {
                     && let (Some(staged), Some(fin)) = (&file_path, &final_path)
                 {
                     drop(target_file.take());
+                    let synced = fin.clone();
                     if let Err(e) = tokio::fs::rename(staged, fin).await {
                         resp_error = Some(format!("rename {} to {}: {}", staged, fin, e));
-                    } else if let Err(e) = crate::storage::volume::fsync_dir(fin) {
+                    } else if let Err(e) = tokio::task::spawn_blocking(move || {
+                        crate::storage::erasure_coding::ec_volume::fsync_ecj_dir(&synced)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                    {
                         resp_error = Some(format!("fsync dir of {}: {}", fin, e));
                     }
                 }

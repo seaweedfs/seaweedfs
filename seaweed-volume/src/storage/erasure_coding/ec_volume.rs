@@ -131,7 +131,7 @@ impl EcjFsOps {
 /// power loss. A rename needs only write and search permission on the
 /// directory, so it can succeed where opening the directory fails. Matches
 /// Go's `util.FsyncDir`, which also skips the sync on Windows.
-fn fsync_ecj_dir(path: &str) -> io::Result<()> {
+pub(crate) fn fsync_ecj_dir(path: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         let _ = path;
