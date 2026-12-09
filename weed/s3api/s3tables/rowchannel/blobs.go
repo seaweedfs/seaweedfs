@@ -19,7 +19,12 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-const uploadChunkSize = 8 << 20
+const (
+	uploadChunkSize = 8 << 20
+	// chunkCleanupWait bounds the deletion of the chunks no file came to
+	// hold, even for a cancelled request.
+	chunkCleanupWait = 30 * time.Second
+)
 
 // placement is where a channel's files are stored: always durable and
 // never expiring, in the table bucket's collection with explicit replication.
@@ -34,8 +39,10 @@ func (s *State) placement() placement {
 
 // blobStore holds the bytes of batch and page files.
 type blobStore interface {
-	// put uploads content for the file at fullPath, fsynced on every replica.
-	put(ctx context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, error)
+	// put uploads content for the file at fullPath, fsynced on every
+	// replica. A failed put deletes the chunks it uploaded; discard deletes
+	// those of a put no file came to hold.
+	put(ctx context.Context, fullPath string, at placement, content []byte) (chunks []*filer_pb.FileChunk, discard func(), err error)
 	get(ctx context.Context, entry *filer_pb.Entry) ([]byte, error)
 }
 
@@ -45,18 +52,21 @@ type volumeBlobs struct {
 	filer filer_pb.FilerClient
 }
 
-func (v volumeBlobs) put(ctx context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, error) {
+func (v volumeBlobs) put(ctx context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
 	var digest string
 	if err := v.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var err error
 		digest, err = filer_pb.ReadFilerDigest(ctx, client)
 		return err
 	}); err != nil {
-		return nil, fmt.Errorf("read filer digest: %w", err)
+		return nil, nil, fmt.Errorf("read filer digest: %w", err)
 	}
 	if err := util.CheckDigest(digest); err != nil {
-		return nil, fmt.Errorf("filer digest: %w", err)
+		return nil, nil, fmt.Errorf("filer digest: %w", err)
 	}
+	// the volume and write token of each assigned file ID, to delete it
+	var assignedMu sync.Mutex
+	assigned := make(map[string]*operation.AssignResult)
 	assign := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
 		var result *operation.AssignResult
 		err := v.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -81,6 +91,9 @@ func (v volumeBlobs) put(ctx context.Context, fullPath string, at placement, con
 				Auth:      security.EncodedJwt(resp.Auth),
 				Fsync:     true,
 			}
+			assignedMu.Lock()
+			assigned[result.Fid] = result
+			assignedMu.Unlock()
 			return nil
 		})
 		return nil, result, err
@@ -94,15 +107,40 @@ func (v volumeBlobs) put(ctx context.Context, fullPath string, at placement, con
 		Digest:      digest,
 		SkipMd5Hash: true,
 	})
-	if err != nil {
-		if result != nil {
-			for _, chunk := range result.FileChunks {
-				glog.Warningf("row ingest: orphan chunk %s from failed upload of %s", chunk.GetFileIdString(), fullPath)
-			}
-		}
-		return nil, err
+	var chunks []*filer_pb.FileChunk
+	if result != nil {
+		chunks = result.FileChunks
 	}
-	return result.FileChunks, nil
+	discard := func() {
+		assignedMu.Lock()
+		defer assignedMu.Unlock()
+		deleteChunks(ctx, fullPath, chunks, assigned)
+	}
+	if err != nil {
+		discard()
+		return nil, nil, err
+	}
+	return chunks, discard, nil
+}
+
+// deleteChunks deletes chunks from the volumes assigned them, each with its
+// write token. One it cannot delete is left to volume.fsck.
+func deleteChunks(ctx context.Context, fullPath string, chunks []*filer_pb.FileChunk, assigned map[string]*operation.AssignResult) {
+	if len(chunks) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), chunkCleanupWait)
+	defer cancel()
+	for _, chunk := range chunks {
+		fid := chunk.GetFileIdString()
+		err := errors.New("no assignment recorded")
+		if a := assigned[fid]; a != nil {
+			err = util_http.Delete(ctx, fmt.Sprintf("http://%s/%s", a.Url, fid), string(a.Auth))
+		}
+		if err != nil {
+			glog.Warningf("row ingest: orphan chunk %s of %s: %v", fid, fullPath, err)
+		}
+	}
 }
 
 func assignRequest(fullPath string, at placement, count int, expectedDataSize uint64) *filer_pb.AssignVolumeRequest {
@@ -121,10 +159,8 @@ func (v volumeBlobs) get(ctx context.Context, entry *filer_pb.Entry) ([]byte, er
 		return entry.Content, nil
 	}
 	initHTTPClientOnce.Do(util_http.InitGlobalHttpClient)
-	reader := filer.NewFileReader(v.filer, entry)
-	if closer, ok := reader.(io.Closer); ok {
-		defer closer.Close()
-	}
+	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(v.filer), entry.GetChunks())
+	defer reader.Close()
 	return io.ReadAll(reader)
 }
 
@@ -132,7 +168,7 @@ func (v volumeBlobs) get(ctx context.Context, entry *filer_pb.Entry) ([]byte, er
 // non-expiring file.
 func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placement, content []byte, extended map[string][]byte, mime string) error {
 	fullPath := path.Join(dir, name)
-	chunks, err := in.blobs.put(ctx, fullPath, at, content)
+	chunks, discard, err := in.blobs.put(ctx, fullPath, at, content)
 	if err != nil {
 		return fmt.Errorf("upload %s: %w", fullPath, err)
 	}
@@ -149,7 +185,8 @@ func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placemen
 		Chunks:   chunks,
 		Extended: extended,
 	}
-	return in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	var refused bool
+	err = in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
 			Directory:    dir,
 			Entry:        entry,
@@ -160,6 +197,7 @@ func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placemen
 			return fmt.Errorf("create %s: %w", fullPath, err)
 		}
 		if resp.ErrorCode != filer_pb.FilerError_OK || resp.Error != "" {
+			refused = true
 			if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
 				return fmt.Errorf("create %s: %w: %s", fullPath, sentinel, resp.Error)
 			}
@@ -167,6 +205,40 @@ func (in *Ingester) writeFile(ctx context.Context, dir, name string, at placemen
 		}
 		return nil
 	})
+	// Only a filer that answered can have refused the create; after a lost
+	// reply the entry may hold the chunks, and its deletion frees them.
+	if refused && !in.holdsChunks(ctx, dir, name, chunks) {
+		discard()
+	}
+	return err
+}
+
+// holdsChunks reports whether the file at dir/name holds any of chunks, or
+// whether that cannot be told.
+func (in *Ingester) holdsChunks(ctx context.Context, dir, name string, chunks []*filer_pb.FileChunk) bool {
+	var entry *filer_pb.Entry
+	err := in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if err != nil {
+			return err
+		}
+		entry = resp.Entry
+		return nil
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	for _, held := range entry.GetChunks() {
+		for _, chunk := range chunks {
+			if held.GetFileIdString() == chunk.GetFileIdString() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // readFile returns the file at dir/name, or filer_pb.ErrNotFound.

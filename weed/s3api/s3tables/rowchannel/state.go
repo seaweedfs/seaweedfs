@@ -37,6 +37,7 @@ const (
 	DefaultMaxReservations    = 64
 	DefaultMaxReservedBytes   = 4 << 30
 	DefaultReservationTimeout = 5 * 60 // seconds
+	MaxReservationTimeout     = 24 * 60 * 60
 )
 
 var (

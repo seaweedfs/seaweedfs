@@ -1,0 +1,85 @@
+package rowchannel
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"sync"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+)
+
+// volumeHarness admits through real volume uploads to an in-memory volume
+// server.
+func volumeHarness(t *testing.T) (*harness, *s3tablestest.Volume) {
+	h := newHarness(t, Limits{})
+	volume := h.fs.ServeVolumes(t)
+	h.in.blobs = volumeBlobs{filer: testFiler{h.fs.Client}}
+	return h, volume
+}
+
+// storedChunks returns the uploaded file IDs the volume server still serves.
+func storedChunks(t *testing.T, h *harness, volume *s3tablestest.Volume) []string {
+	t.Helper()
+	var stored []string
+	for _, u := range volume.Uploads() {
+		resp, err := http.Get(fmt.Sprintf("http://%s/%s", h.fs.VolumeURL, u.FileID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			stored = append(stored, u.FileID)
+		}
+	}
+	return stored
+}
+
+// The chunks a multi-chunk upload wrote before a later chunk failed are
+// deleted from their volume.
+func TestFailedUploadDeletesItsChunks(t *testing.T) {
+	h, volume := volumeHarness(t)
+	var mu sync.Mutex
+	assigns := 0
+	h.fs.OnAssignVolume(func(req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if assigns++; assigns > 1 {
+			return &filer_pb.AssignVolumeResponse{Error: "no writable volumes"}, nil
+		}
+		return &filer_pb.AssignVolumeResponse{FileId: "7,01234567", Count: req.Count, Location: &filer_pb.Location{Url: h.fs.VolumeURL, PublicUrl: h.fs.VolumeURL}}, nil
+	})
+	content := bytes.Repeat([]byte("x"), uploadChunkSize+1)
+	if err := h.in.writeFile(context.Background(), h.table.batchesDir(), "b", placement{collection: testBucket, replication: "000"}, content, nil, batchMime); err == nil {
+		t.Fatal("upload succeeded without its second chunk")
+	}
+	if len(volume.Uploads()) != 1 {
+		t.Fatalf("%d chunks uploaded, want the first", len(volume.Uploads()))
+	}
+	if stored := storedChunks(t, h, volume); len(stored) != 0 {
+		t.Fatalf("chunks %v kept after the upload failed", stored)
+	}
+}
+
+// The chunks of a batch the filer refused to create, as under a read-only
+// path, are deleted; those of a batch it created stay.
+func TestRefusedCreateDeletesItsChunks(t *testing.T) {
+	h, volume := volumeHarness(t)
+	h.admit(t, 1)
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		if req.Directory == h.table.batchesDir() {
+			return &filer_pb.CreateEntryResponse{Error: "read only", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+		}
+		return nil, nil
+	})
+	if _, err := h.in.Admit(context.Background(), h.table, 1, h.batch(t, 2)); err == nil {
+		t.Fatal("admitted a batch the filer refused")
+	}
+	uploads := volume.Uploads()
+	if stored := storedChunks(t, h, volume); len(stored) != 1 || stored[0] != uploads[0].FileID {
+		t.Fatalf("chunks %v stored of uploads %v", stored, uploads)
+	}
+}
