@@ -76,6 +76,28 @@ func TestRenameOrCopyFileAcrossFilesystemsFailureDropsDst(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "stale dst survived a failed move")
 }
 
+// When the older dst cannot be removed either, the error says so.
+func TestRenameOrCopyFileAcrossFilesystemsReportsUnremovableDst(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir, shm := crossDeviceDirs(t)
+	src := filepath.Join(dir, "a.idx")
+	dstDir := filepath.Join(shm, "ro")
+	dst := filepath.Join(dstDir, "a.idx")
+	require.NoError(t, os.WriteFile(src, []byte("index-bytes"), 0o644))
+	require.NoError(t, os.Mkdir(dstDir, 0o755))
+	require.NoError(t, os.WriteFile(dst, []byte("stale"), 0o644))
+	require.NoError(t, os.Chmod(dstDir, 0o555))
+	t.Cleanup(func() { os.Chmod(dstDir, 0o755) })
+
+	err := RenameOrCopyFile(src, dst)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "remove "+dst)
+	_, statErr := os.Stat(src)
+	require.NoError(t, statErr, "source must survive a failed move")
+}
+
 // crossDeviceDirs returns a temp dir and a /dev/shm dir on another filesystem,
 // skipping the test when no such pair exists.
 func crossDeviceDirs(t *testing.T) (string, string) {

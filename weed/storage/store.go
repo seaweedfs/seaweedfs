@@ -1288,7 +1288,9 @@ func RenameOrCopyFile(src, dst string) error {
 	tmp := dst + ".tmp"
 	fail := func(err error) error {
 		os.Remove(tmp)
-		os.Remove(dst)
+		if rmErr := os.Remove(dst); rmErr != nil && !os.IsNotExist(rmErr) {
+			return errors.Join(err, rmErr)
+		}
 		return err
 	}
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
