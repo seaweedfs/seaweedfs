@@ -1532,10 +1532,16 @@ func TestPutReplaceLastFlushFails(t *testing.T) {
 func TestPutReplaceRefusedAtClose(t *testing.T) {
 	big := strings.Repeat("x", 1<<20+10) // crosses a buffer flush
 	for _, tc := range []struct {
-		name   string
-		change func(*uploadFiler)
+		name    string
+		change  func(*uploadFiler)
+		refused bool // the filer refuses the create at Close
 	}{
 		{name: "folder deleted", change: func(f *uploadFiler) { delete(f.dirs, "/d") }},
+		{name: "file replaced by a folder", refused: true, change: func(f *uploadFiler) {
+			delete(f.existing, "/d/f.txt")
+			delete(f.files, "/d/f.txt")
+			f.dirs["/d/f.txt"] = true
+		}},
 		{name: "file locked", change: func(f *uploadFiler) {
 			f.existing["/d/f.txt"].Extended = map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}
 		}},
@@ -1556,7 +1562,11 @@ func TestPutReplaceRefusedAtClose(t *testing.T) {
 			davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/d/f.txt", body))
 
 			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
-			assert.Nil(t, filer.req, "the create at Close stored the file")
+			if tc.refused {
+				assert.True(t, filer.dirs["/d/f.txt"], "the create at Close stored the file")
+			} else {
+				assert.Nil(t, filer.req, "the create at Close stored the file")
+			}
 			assert.ElementsMatch(t, []string{uploadFid, uploadFid}, volume.fileIds())
 		})
 	}

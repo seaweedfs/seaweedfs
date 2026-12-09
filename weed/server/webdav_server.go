@@ -1157,6 +1157,10 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						Signatures: []int32{f.fs.signature},
 					})
 					if err != nil {
+						if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+							// refused before anything was stored
+							f.fs.deleteChunks(append(f.saved, manifests...))
+						}
 						return fmt.Errorf("create %s: %w", f.name, err)
 					}
 					if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok {
