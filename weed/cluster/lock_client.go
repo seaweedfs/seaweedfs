@@ -194,7 +194,8 @@ type LiveLock struct {
 	lc                  *LockClient
 	owner               atomic.Pointer[string] // read by other goroutines through LockOwner
 	lockTTL             time.Duration
-	consecutiveFailures int // Track connection failures to trigger fallback
+	consecutiveFailures int             // Track connection failures to trigger fallback
+	acquireDone         <-chan struct{} // ends the waits of a blocking acquisition; nil after it
 }
 
 // NewShortLivedLock creates a lock with a 5-second duration.
@@ -210,7 +211,7 @@ func (lc *LockClient) NewShortLivedLock(key string, owner string) (lock *LiveLoc
 		self:           owner,
 		lc:             lc,
 	}
-	if err := lock.retryUntilLocked(5*time.Second, 0); err != nil {
+	if err := lock.retryUntilLocked(context.Background(), 5*time.Second, 0); err != nil {
 		glog.Warningf("create lock %s: %v", key, err)
 		return nil
 	}
@@ -233,6 +234,12 @@ func (lc *LockClient) NewBlockingLongLivedLock(key, owner string, lockTTL time.D
 // NewBlockingLongLivedLockWithin is NewBlockingLongLivedLock that gives up once
 // another owner has held the lock for maxWait. Zero waits without bound.
 func (lc *LockClient) NewBlockingLongLivedLockWithin(key, owner string, lockTTL, maxWait time.Duration) (*LiveLock, error) {
+	return lc.NewBlockingLongLivedLockContext(context.Background(), key, owner, lockTTL, maxWait)
+}
+
+// NewBlockingLongLivedLockContext is NewBlockingLongLivedLockWithin that also
+// stops waiting when ctx ends. Renewal and Stop do not use ctx.
+func (lc *LockClient) NewBlockingLongLivedLockContext(ctx context.Context, key, owner string, lockTTL, maxWait time.Duration) (*LiveLock, error) {
 	if lockTTL == 0 {
 		lockTTL = lock_manager.LiveLockTTL
 	}
@@ -246,7 +253,7 @@ func (lc *LockClient) NewBlockingLongLivedLockWithin(key, owner string, lockTTL,
 		lc:             lc,
 		lockTTL:        lockTTL,
 	}
-	if err := lock.retryUntilLocked(lockTTL, maxWait); err != nil {
+	if err := lock.retryUntilLocked(ctx, lockTTL, maxWait); err != nil {
 		return nil, err
 	}
 	// Start renewal goroutine using a ticker for interruptible sleep
@@ -347,7 +354,9 @@ func (lc *LockClient) StartLongLivedLock(key string, owner string, onLockOwnerCh
 // several seconds): when a holder on another mount releases the lock, the
 // waiter must pick it up promptly, otherwise cross-mount write handoff stalls
 // long enough to time out clients.
-func (lock *LiveLock) retryUntilLocked(lockDuration, maxWait time.Duration) error {
+func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWait time.Duration) error {
+	lock.acquireDone = ctx.Done()
+	defer func() { lock.acquireDone = nil }()
 	started := time.Now()
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
@@ -361,6 +370,9 @@ func (lock *LiveLock) retryUntilLocked(lockDuration, maxWait time.Duration) erro
 	seedRetried := false
 	var err error
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("lock %s: %w", lock.key, ctxErr)
+		}
 		attemptTimeout := lock.lc.lockRpcTimeout
 		if remaining := lock.lc.noLockServerRetryPeriod - time.Since(unavailableSince); remaining < attemptTimeout {
 			if remaining <= 0 {
@@ -417,13 +429,24 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 	return err
 }
 
+// pause spaces lock attempts, ending early when a blocking acquisition's
+// context does.
+func (lock *LiveLock) pause() {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-lock.acquireDone:
+	}
+}
+
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
 	sentAt := time.Now()
 	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
-		time.Sleep(time.Second)
+		lock.pause()
 		return false, err
 	}
 	if errorMessage != "" {
@@ -432,14 +455,14 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
 		}
-		time.Sleep(time.Second)
+		lock.pause()
 		return false, fmt.Errorf("%v", errorMessage)
 	}
 	if !granted {
 		// A bare LockHostMovedTo redirect carries no verdict: nothing was
 		// acquired, so leave isLocked as it is and keep the same ~1s cadence
 		// as other retries.
-		time.Sleep(time.Second)
+		lock.pause()
 		return false, nil
 	}
 	if atomic.LoadInt32(&lock.isLocked) == 0 {

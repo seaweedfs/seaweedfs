@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -919,5 +920,42 @@ func TestLockClientViaFilerClient(t *testing.T) {
 	}
 	if server.locks.Load() < 2 || server.unlocks.Load() != 1 {
 		t.Fatalf("locks %d unlocks %d, want a renewal and one release", server.locks.Load(), server.unlocks.Load())
+	}
+}
+
+type ownedLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (ownedLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{Error: "lock already owned by other"}, nil
+}
+
+// A blocking acquisition stops waiting for another owner when its context
+// ends.
+func TestBlockingLockStopsWithItsContext(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, ownedLockFiler{})
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	lock, err := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn)).NewBlockingLongLivedLockContext(ctx, "test-key", "test-owner", 0, 0)
+	if lock != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock %v err %v, want the context's error", lock, err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("returned %s after the context ended", elapsed)
 	}
 }
