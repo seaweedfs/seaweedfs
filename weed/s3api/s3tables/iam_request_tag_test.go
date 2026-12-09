@@ -63,3 +63,36 @@ func TestAuthorizeIAMActionSeesRequestTags(t *testing.T) {
 	allowed, _ = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "ops"}, bucketARN)
 	require.False(t, allowed)
 }
+
+// A claim named like a tag condition key is not a tag: a claimed
+// aws:RequestTag/env does not satisfy a condition on a request that sends no
+// tags, and the claim stays under its jwt: name.
+func TestAuthorizeIAMActionIgnoresClaimedTags(t *testing.T) {
+	engine := policy.NewPolicyEngine()
+	require.NoError(t, engine.Initialize(&policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+	var doc policy.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}}]}`), &doc))
+	require.NoError(t, engine.AddPolicy("", "prodOnly", &doc))
+
+	h := &S3TablesHandler{}
+	h.SetIAMAuthorizer(policyEngineAuthorizer{engine: engine})
+	claims := map[string]interface{}{"aws:RequestTag/env": "prod"}
+	identity := &struct {
+		Name   string
+		Claims map[string]interface{}
+	}{Name: "oidc-user", Claims: claims}
+	r := httptest.NewRequest("PUT", "/buckets", nil).WithContext(s3_constants.SetIdentityInContext(context.Background(), identity))
+	r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:sts::000000000000:assumed-role/oidc/s")
+	bucketARN := h.generateTableBucketARN(DefaultAccountID, "claimed")
+
+	allowed, _ := h.authorizeIAMAction(r, []string{"prodOnly"}, "CreateTableBucket", nil, bucketARN)
+	require.False(t, allowed, "a claimed tag stood in for a tag the request did not send")
+	allowed, err := h.authorizeIAMAction(r, []string{"prodOnly"}, "CreateTableBucket", map[string]string{"env": "prod"}, bucketARN)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	ctx := buildIAMRequestContext(r, claims, nil)
+	require.NotContains(t, ctx, "aws:RequestTag/env")
+	require.Equal(t, "prod", ctx["jwt:aws:RequestTag/env"])
+}
