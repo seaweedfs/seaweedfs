@@ -2239,6 +2239,56 @@ func TestPersistPlanningIndexUsesMetadataXattrCASGuard(t *testing.T) {
 	}
 }
 
+// A plan that retries after losing a race merges the sections stored then,
+// not ones it copied from the entry that lost.
+func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: "metadata/snap-1.avro", SequenceNumber: 1},
+		},
+	}
+	populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	plan := func(compaction string) *planningIndex {
+		index := &planningIndex{SnapshotID: 1, ManifestList: "metadata/snap-1.avro", UpdatedAtMs: time.Now().UnixMilli()}
+		if compaction != "" {
+			index.Compaction = &planningIndexCompaction{ConfigHash: compaction}
+		} else {
+			index.RewriteManifests = &planningIndexRewriteManifests{Threshold: 2}
+		}
+		return index
+	}
+	stored := func() *planningIndex {
+		entry := fs.getEntry(path.Dir(tableDir), path.Base(tableDir))
+		state, err := parseTableMetadataEnvelope(entry.Extended[s3tables.ExtendedKeyMetadata], setup.BucketName, setup.tablePath())
+		if err != nil {
+			t.Fatalf("parse stored metadata: %v", err)
+		}
+		return state.PlanningIndex
+	}
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("older")); err != nil {
+		t.Fatalf("seed planning index: %v", err)
+	}
+
+	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
+		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("newer"))
+	}
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("")); err != nil {
+		t.Fatalf("persistPlanningIndex: %v", err)
+	}
+	got := stored()
+	if got.Compaction == nil || got.Compaction.ConfigHash != "newer" {
+		t.Fatalf("compaction section %+v, want the racing writer's", got.Compaction)
+	}
+	if got.RewriteManifests == nil {
+		t.Fatal("the retried plan's own section was not written")
+	}
+}
+
 func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.T) {
 	fs, client := startFakeFiler(t)
 

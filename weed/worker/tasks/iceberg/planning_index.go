@@ -279,9 +279,12 @@ func persistPlanningIndex(
 		if err := json.Unmarshal(existingXattr, &internalMeta); err != nil {
 			return fmt.Errorf("unmarshal metadata xattr: %w", err)
 		}
-		merged := index
+		// Each attempt merges into a fresh copy, so a section copied from an
+		// entry that lost the race is not written over a newer one.
+		plan := *index
+		merged := &plan
 		if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
-			merged = mergePlanningIndexSections(index, existingState.PlanningIndex)
+			merged = mergePlanningIndexSections(merged, existingState.PlanningIndex)
 		}
 
 		indexJSON, err := json.Marshal(merged)
