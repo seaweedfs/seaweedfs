@@ -677,6 +677,8 @@ func startMiniClusterInDir(testDir string, extraArgs []string) (*TestCluster, er
 		filerPort:  filerPort,
 		s3Port:     s3Port,
 		s3Endpoint: s3Endpoint,
+
+		icebergEndpoint: fmt.Sprintf("http://127.0.0.1:%d", icebergPort),
 	}
 
 	// Create empty security.toml to disable JWT authentication in tests
