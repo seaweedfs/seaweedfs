@@ -13,8 +13,8 @@ a larger profile:
     PERF_RECALL       queries checked against an exact search (20)
     PERF_REPORT       JSON report path (perf-results.json in the cluster dir)
     PERF_INDEX        1 builds the vector index after ingest with weed-vector-cli,
-                      so the queries run through it (PERF_PARTITIONS overrides
-                      the partition count)
+                      on the hybrid table too, so the queries run through it
+                      (PERF_PARTITIONS overrides the partition count)
     PERF_CLUSTERS     draw vectors around this many shared centres instead of
                       independently (0); PERF_NOISE is the spread around a
                       centre (0.3). Independent Gaussian vectors have no
@@ -47,6 +47,32 @@ storage_read_seconds count and storage_read_bytes_total (immutable files
 only) and the volume server's request_total (every request,
 manifests included). The engine does not expose the partitions a query
 probed.
+
+The hybrid workload (test_hybrid_workload) writes passages to one more index
+with text-search fields `title` and `body` and compares vector-only, text-only
+and hybrid queries on them:
+
+    PERF_TEXT_ROWS     passages (3000); each belongs to one of PERF_TEXT_TOPICS
+                       topics (20), its vector drawn around the topic's centre
+                       (PERF_NOISE), its title and body from the topic's words,
+                       shared common words and, in some passages, one of the
+                       topic's rare codes
+    PERF_TEXT_QUERIES  queries per scenario (20); each targets a topic and one
+                       of its codes. A passage holding the code is graded 2,
+                       another passage of the topic 1, every other passage 0
+    PERF_TEXT_TOPK     topK values ("10,100,1000")
+    PERF_TEXT_TENANTS  planted tenants filtered on, as PERF_FILTER_AUTHORS
+                       ("t10=0.1,t1=0.01,t001=0.0001"); every scenario also
+                       runs unfiltered
+
+Each scenario reports NDCG@k against the grades, recall@k of vector-only
+queries against an exact search over the eligible passages, and latencies of
+whole queries, every page included. With VECTOR_WORKER=1 the text queries run
+once while no index segment covers the passages, then the lance_text_index job
+publishes segments and every scenario runs over them; without the worker
+every scenario runs on unindexed passages. Hybrid queries take each ranking's
+candidates from a window of clamp(4 x topK, 100, 10000), which the engine
+fixes.
 
 Each timed scenario starts with one untimed call. Timings only report; the
 assertions check correctness (recall against an exact client-side search,
@@ -90,6 +116,13 @@ FILTER_AUTHORS = os.environ.get("PERF_FILTER_AUTHORS", "alice=0.1,bob=0.01,carol
 FILTER_LOCALITY = os.environ.get("PERF_FILTER_LOCALITY", "scattered").split(",")
 FILTER_ROUNDS = int(os.environ.get("PERF_FILTER_ROUNDS", "1"))
 FILTER_SEED = 5
+TEXT_ROWS = int(os.environ.get("PERF_TEXT_ROWS", "3000"))
+TEXT_TOPICS = int(os.environ.get("PERF_TEXT_TOPICS", "20"))
+TEXT_QUERIES = int(os.environ.get("PERF_TEXT_QUERIES", "20"))
+TEXT_TOPK = [int(k) for k in os.environ.get("PERF_TEXT_TOPK", "10,100,1000").split(",")]
+TEXT_TENANTS = os.environ.get("PERF_TEXT_TENANTS", "t10=0.1,t1=0.01,t001=0.0001")
+COMMON_WORDS = ("the and for with from this that unit system device power mode setting value check "
+                "reset level status panel cable switch sensor manual guide step note").split()
 
 REPORT = {}
 
@@ -102,6 +135,10 @@ def summarize(seconds):
 
     return {"n": len(ms), "mean_ms": statistics.fmean(ms), "p50_ms": pct(0.50),
             "p95_ms": pct(0.95), "p99_ms": pct(0.99), "max_ms": ms[-1]}
+
+
+def around(rng, centre):
+    return [round(c + NOISE * rng.gauss(0, 1), 5) for c in centre]
 
 
 def timed(call):
@@ -163,8 +200,7 @@ def perf(cluster):
     def vector():
         if not centres:
             return [round(rng.gauss(0, 1), 5) for _ in range(DIM)]
-        centre = rng.choice(centres)
-        return [round(c + NOISE * rng.gauss(0, 1), 5) for c in centre]
+        return around(rng, rng.choice(centres))
 
     data = []
     for _ in range(VECTORS):
@@ -224,8 +260,9 @@ def test_upsert_existing(perf):
 def build_index(perf, index):
     cli = Path(os.environ.get("VECTOR_CLI_BINARY", HERE / "weed-vector-cli")).resolve()
     assert cli.is_file(), f"missing {cli}; run make ./weed-vector-cli"
-    command = [str(cli), "--namespace", perf["cluster"]["catalog"], "--masters", perf["cluster"]["masters"],
+    command = [str(cli), "--masters", perf["cluster"]["masters"],
                "--filer-signing-key", perf["cluster"]["filer_signing_key"],
+               "--filer-group", os.environ.get("VECTOR_FILER_GROUP", ""),
                "index", "build", f"{perf['bucket']}$vector${index}"]
     if os.environ.get("PERF_PARTITIONS"):
         command += ["--partitions", os.environ["PERF_PARTITIONS"]]
@@ -275,22 +312,22 @@ def test_query_filtered(perf):
     run_queries(perf, "query_filtered_10pct", filter={"category": {"$eq": "c3"}})
 
 
-def plant_authors(locality):
+def plant_authors(locality, rows=VECTORS, specs=FILTER_AUTHORS):
     """Each row's author: the planted authors take their share of the rows,
     at random positions or as consecutive keys, and every other row one of
     u0..u999."""
     rng = random.Random(FILTER_SEED)
-    authors = [f"u{rng.randrange(1000)}" for _ in range(VECTORS)]
-    order = list(range(VECTORS))
+    authors = [f"u{rng.randrange(1000)}" for _ in range(rows)]
+    order = list(range(rows))
     if locality == "scattered":
         rng.shuffle(order)
     else:
         assert locality == "clustered", locality
     planted, cut = {}, 0
-    for spec in FILTER_AUTHORS.split(","):
+    for spec in specs.split(","):
         name, size = spec.split("=")
-        count = int(size[1:]) if size.startswith("#") else max(1, round(VECTORS * float(size)))
-        assert not name.startswith("u") and cut + count <= VECTORS, spec
+        count = int(size[1:]) if size.startswith("#") else max(1, round(rows * float(size)))
+        assert not name.startswith("u") and cut + count <= rows, spec
         for i in order[cut:cut + count]:
             authors[i] = name
         planted[name] = count
@@ -417,6 +454,193 @@ def test_query_filter_workload(perf):
     assert not empty, f"responses without a vectors field: {empty}"
 
 
+def passages():
+    """The hybrid corpus: passages, their topics and codes, and the queries
+    with their grades. Topic t has words t{t}w0..t{t}w9 and codes e{t}c0..e{t}c2;
+    about one passage in 25 holds one of its topic's codes."""
+    rng = random.Random(7)
+    centres = [[rng.gauss(0, 1) for _ in range(DIM)] for _ in range(TEXT_TOPICS)]
+    words = [[f"t{t}w{j}" for j in range(10)] for t in range(TEXT_TOPICS)]
+    rows = []
+    for _ in range(TEXT_ROWS):
+        topic = rng.randrange(TEXT_TOPICS)
+        code = f"e{topic}c{rng.randrange(3)}" if rng.random() < 0.04 else None
+        title = " ".join(rng.sample(words[topic], 2) + rng.sample(COMMON_WORDS, 2))
+        body = [rng.choice(words[topic]) if rng.random() < 0.35 else rng.choice(COMMON_WORDS)
+                for _ in range(rng.randint(40, 120))]
+        if code:
+            body.insert(rng.randrange(len(body) + 1), code)
+        rows.append({"topic": topic, "code": code, "title": title, "body": " ".join(body),
+                     "vector": around(rng, centres[topic])})
+    codes = sorted({r["code"] for r in rows if r["code"]})
+    queries = []
+    for n in range(TEXT_QUERIES):
+        code = codes[n * len(codes) // TEXT_QUERIES]
+        topic = int(code[1:code.index("c")])
+        queries.append({"vector": around(rng, centres[topic]), "code": code, "topic": topic,
+                        "title": " ".join(rng.sample(words[topic], 2))})
+    return rows, queries
+
+
+def grade(row, query):
+    return 2 if row["code"] == query["code"] else 1 if row["topic"] == query["topic"] else 0
+
+
+def ndcg(rows, eligible, query, k, hits):
+    gains = sorted((grade(rows[i], query) for i in eligible), reverse=True)[:k]
+    ideal = sum((2 ** g - 1) / math.log2(n + 2) for n, g in enumerate(gains))
+    got = sum((2 ** grade(rows[int(h["key"][1:])], query) - 1) / math.log2(n + 2)
+              for n, h in enumerate(hits))
+    return got / ideal if ideal else None
+
+
+def query_pages(s3v, args, **request):
+    """Every page of one query: its hits and the latency of all its pages."""
+    hits, token, start = [], None, time.perf_counter()
+    while True:
+        page = s3v.query_vectors(**args, **request, **({"nextToken": token} if token else {}))
+        hits.extend(page["vectors"])
+        token = page.get("nextToken")
+        if not token:
+            return time.perf_counter() - start, hits
+
+
+def query_latencies(s3v, args, queries, mode, k):
+    """One latency per complete query, every page of it included."""
+    return [query_pages(s3v, args, **hybrid_request(q, mode, k, None))[0] for q in queries]
+
+
+def hybrid_request(query, mode, k, tenant):
+    request = {"topK": k, "returnDistance": True}
+    if mode != "text":
+        request["queryVector"] = {"float32": query["vector"]}
+    if mode != "vector":
+        request["queryTexts"] = [{"metadataKey": "title", "text": query["title"]},
+                                 {"metadataKey": "body", "text": query["code"]}]
+    if tenant:
+        request["filter"] = {"tenant": tenant}
+    return request
+
+
+def hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants):
+    eligible = [i for i in range(len(rows)) if tenant is None or tenants[i] == tenant]
+    keep = set(eligible)
+    latencies, ndcgs, recalls = [], [], []
+    query_pages(s3v, args, **hybrid_request(queries[0], mode, k, tenant))
+    for query in queries:
+        seconds, hits = query_pages(s3v, args, **hybrid_request(query, mode, k, tenant))
+        keys = [int(h["key"][1:]) for h in hits]
+        assert len(set(keys)) == len(keys) and set(keys) <= keep and len(keys) <= k, hits
+        latencies.append(seconds)
+        score = ndcg(rows, eligible, query, k, hits)
+        if score is not None:
+            ndcgs.append(score)
+        if mode == "vector":
+            recalls.append(filtered_recall(unit, np.array(eligible, dtype=np.int64), query["vector"], k, hits))
+    recalls = [r for r in recalls if r is not None]
+    return {"mode": mode, "top_k": k, "tenant": tenant, "eligible": len(eligible), **summarize(latencies),
+            "ndcg_at_k": statistics.fmean(ndcgs) if ndcgs else None,
+            "recall_at_k": statistics.fmean(recalls) if recalls else None}
+
+
+def run_text_job(cluster):
+    """Has the lance_text_index job build segments over every uncovered row of
+    both text-search fields, one job each, and checks that none is left."""
+    def call(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(f"{cluster['admin']}/api/plugin/job-types/lance_text_index{path}",
+                                         data=data, method=method,
+                                         headers={"Content-Type": "application/json"} if data else {})
+        with urllib.request.urlopen(request, timeout=1800) as response:
+            return json.load(response)
+
+    call("/config", "PUT", {"admin_runtime": {"enabled": False},
+                            "worker_config_values": {"min_unindexed_rows": {"int64_value": "1"}}})
+    seconds, run = timed(lambda: call("/run", "POST", {"timeout_seconds": 1790}))
+    assert run["success_count"] == 2 and run["error_count"] == 0, run
+    again = call("/run", "POST", {"timeout_seconds": 60})
+    assert again["detected_count"] == 0, again
+    return {"seconds": seconds, "jobs": run["success_count"]}
+
+
+def test_hybrid_workload(perf):
+    s3v, cluster = perf["client"], perf["cluster"]
+    rows, queries = passages()
+    unit = np.array([r["vector"] for r in rows], dtype=np.float64)
+    unit /= np.linalg.norm(unit, axis=1, keepdims=True)
+    tenants, planted = plant_authors("scattered", TEXT_ROWS, TEXT_TENANTS)
+    args = {"vectorBucketName": perf["bucket"], "indexName": "hybrid"}
+    s3v.create_index(**args, dataType="float32", dimension=DIM, distanceMetric="cosine",
+                     metadataConfiguration={"textSearchConfigurations": [{"metadataKey": "title"},
+                                                                          {"metadataKey": "body"}]})
+    try:
+        start = time.perf_counter()
+        for offset in range(0, TEXT_ROWS, BATCH):
+            s3v.put_vectors(**args, vectors=[
+                {"key": f"h{i}", "data": {"float32": rows[i]["vector"]},
+                 "metadata": {"title": rows[i]["title"], "body": rows[i]["body"], "tenant": tenants[i]}}
+                for i in range(offset, min(offset + BATCH, TEXT_ROWS))])
+        report = perf["report"]["hybrid"] = {
+            "rows": TEXT_ROWS, "topics": TEXT_TOPICS, "queries": TEXT_QUERIES, "tenants": planted,
+            "window": "clamp(4 x topK, 100, 10000), fixed by the engine",
+            "ingest_seconds": time.perf_counter() - start, "runs": [],
+            "vector_index": build_index(perf, args["indexName"]) if INDEXED else None}
+        vectors = "indexed" if INDEXED else "flat"
+
+        def scenarios(state, modes, ks, filters):
+            for k in ks:
+                for tenant in filters:
+                    for mode in modes:
+                        run = hybrid_scenario(s3v, args, rows, unit, queries, mode, k, tenant, tenants)
+                        row = {"state": state, "vectors": vectors, **run}
+                        report["runs"].append(row)
+                        print(json.dumps(row))
+
+        tenant_names = [None, *planted]
+        if cluster.get("admin"):
+            scenarios("unindexed", ("text", "hybrid"), TEXT_TOPK[:1], [None])
+            report["text_index_job"] = run_text_job(cluster)
+            state = "indexed"
+        else:
+            state = "unindexed"
+        scenarios(state, ("vector", "text", "hybrid"), TEXT_TOPK, tenant_names)
+        throughput = {}
+        for threads in CONCURRENCY:
+            clients = [client(perf["endpoint"]) for _ in range(threads)]
+            for c in clients:
+                query_latencies(c, args, queries[:1], "hybrid", TEXT_TOPK[0])
+
+            def run(worker):
+                return query_latencies(clients[worker], args, (queries * threads)[worker::threads], "hybrid",
+                                       TEXT_TOPK[0])
+
+            begin = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(threads) as pool:
+                latencies = [s for chunk in pool.map(run, range(threads)) for s in chunk]
+            throughput[str(threads)] = {"qps": len(latencies) / (time.perf_counter() - begin),
+                                        **summarize(latencies)}
+        report["hybrid_throughput"] = throughput
+    finally:
+        s3v.delete_index(**args)
+
+
+def test_query_latencies_count_every_page_once():
+    class TwoPages:
+        def __init__(self):
+            self.tokens = []
+
+        def query_vectors(self, **request):
+            self.tokens.append(request.get("nextToken"))
+            if "nextToken" in request:
+                return {"vectors": [{"key": "h1"}]}
+            return {"vectors": [{"key": "h0"}], "nextToken": "t"}
+
+    pages = TwoPages()
+    query = {"vector": [1.0], "title": "t", "code": "c"}
+    assert len(query_latencies(pages, {}, [query], "hybrid", 150)) == 1
+    assert pages.tokens == [None, "t"]
+
+
 def test_query_throughput(perf):
     args, queries = perf["args"], perf["queries"]
     results = {}
@@ -514,6 +738,20 @@ def print_report(combo, report, path):
                      f"recall@k {recall_text}  results {r['results_mean']:.1f} (min {r['results_min']})  "
                      f"empty {r['responses_without_vectors']}  "
                      f"volume requests {r['volume_requests_per_query']:.0f}")
+    hybrid = report.get("hybrid")
+    if hybrid:
+        job = hybrid.get("text_index_job")
+        lines.append(f"hybrid: {hybrid['rows']} passages, {hybrid['topics']} topics, ingest "
+                     f"{hybrid['ingest_seconds']:.1f} s" + (f", text index job {job['seconds']:.1f} s" if job else ""))
+        for r in hybrid["runs"]:
+            ndcg_text = "n/a" if r["ndcg_at_k"] is None else f"{r['ndcg_at_k']:.3f}"
+            recall_text = "" if r["recall_at_k"] is None else f"  recall@k {r['recall_at_k']:.3f}"
+            lines.append(f"{r['state']:<9} {r['mode']:<6} k={r['top_k']:<5} {str(r['tenant']):<5} "
+                         f"{r['eligible']:>7} rows  p50 {r['p50_ms']:7.1f} ms  p95 {r['p95_ms']:7.1f} ms  "
+                         f"p99 {r['p99_ms']:7.1f} ms  ndcg@k {ndcg_text}{recall_text}")
+        for threads, r in hybrid.get("hybrid_throughput", {}).items():
+            lines.append(f"hybrid x{threads:<3} threads   {r['qps']:7.1f} qps   p50 {r['p50_ms']:7.1f} ms  "
+                         f"p95 {r['p95_ms']:7.1f} ms")
     for segments, r in report.get("list_vectors_segments", {}).items():
         lines.append(f"list {segments:>2} segments     {r['vectors_per_s']:9.0f} vectors/s  "
                      f"({r['seconds']:.2f} s)")
