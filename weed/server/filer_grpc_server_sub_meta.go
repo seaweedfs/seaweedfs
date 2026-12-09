@@ -264,6 +264,21 @@ func memoryHoldsGap(currentTsNs, lastEvictedTsNs int64) bool {
 // state on a cluster that keeps writing, hence the quiet stop.
 var errHeldByPeerWatermark = fmt.Errorf("held by aggregated peer watermark: %w", log_buffer.StopReadingError)
 
+// aggMemoryHoldResumeTsNs is where a ring read held at heldAtTsNs resumes. The
+// ring reads gapResumeCursorOffset cursors inclusively (ts >= cursor), so a
+// rewind to the last delivered entry sends it again: on a cluster that keeps
+// writing, an aggregated subscriber holds on almost every event and so gets
+// almost every event twice. Ring timestamps are unique and increasing, so
+// nothing lies between the last delivered entry and the held one: resume at
+// the held entry, never below deliveredUpToTsNs (the gap machinery's
+// intentional skips raise it to the cursor).
+func aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs int64) int64 {
+	if heldAtTsNs > deliveredUpToTsNs {
+		return heldAtTsNs
+	}
+	return deliveredUpToTsNs
+}
+
 // resolveAggReadHoldTsNs bounds how far an aggregated subscriber may read: a
 // cursor that passes T before every source has provably made T visible loses
 // whatever arrives late. The hold is the peers' low-watermark (delivery for
@@ -865,9 +880,10 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 				if preMemDeliveryLowTsNs > diskAnchorTsNs {
 					diskAnchorTsNs = preMemDeliveryLowTsNs
 				}
-				// The cursor already advanced onto the held entry; rewind to
-				// the last delivered entry so nothing in between is skipped.
-				lastReadTime = log_buffer.NewMessagePosition(deliveredUpToTsNs, gapResumeCursorOffset)
+				// The cursor already advanced onto the held entry; resume AT
+				// it, so nothing in between is skipped and nothing delivered
+				// before it is sent again (see aggMemoryHoldResumeTsNs).
+				lastReadTime = log_buffer.NewMessagePosition(aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs), gapResumeCursorOffset)
 				readInMemoryLogErr = nil
 				if !waitHeld("memory", deliveryChan) {
 					return nil
