@@ -32,7 +32,7 @@ func NewS3TablesApiServer(s3a *S3ApiServer) *S3TablesApiServer {
 	return &S3TablesApiServer{
 		s3a:     s3a,
 		handler: s3tables.NewS3TablesHandler(),
-		rows:    rowIngestionNotEnabled{},
+		rows:    newTableRowIngester(s3a),
 	}
 }
 

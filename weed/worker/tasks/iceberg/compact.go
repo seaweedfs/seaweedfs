@@ -867,7 +867,12 @@ func partitionKey(partition map[int]any) string {
 
 	var parts []string
 	for _, id := range ids {
-		v, err := json.Marshal(partition[id])
+		value := partition[id]
+		if d, ok := value.(iceberg.Decimal); ok {
+			// its unscaled value has no exported fields, so every decimal encodes alike
+			value = d.String()
+		}
+		v, err := json.Marshal(value)
 		if err != nil {
 			v = []byte(fmt.Sprintf("%x", fmt.Sprintf("%v", partition[id])))
 		}

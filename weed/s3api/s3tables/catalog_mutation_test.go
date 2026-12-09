@@ -340,7 +340,10 @@ func TestRenameKeepsTheLockRequiredMark(t *testing.T) {
 		DestNamespace: []string{"ns"}, DestName: "t2",
 	}))
 	renamed := fs.Get(nsPath, "t2")
-	assert.Equal(t, data, renamed.Extended[ExtendedKeyIngest])
+	moved, err := ingestStateOf(renamed)
+	require.NoError(t, err)
+	assert.Equal(t, state.LockName(), moved.LockName())
+	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, moved.Fence, "the rename ran the handshake")
 	assert.Equal(t, state.LockName(), TableLockName(renamed))
 	assert.Empty(t, TableLockName(fs.Get(nsPath, "t")), "the old name keeps no mark")
 
@@ -393,9 +396,13 @@ func TestFailedRenameRestoresAMarkedSource(t *testing.T) {
 	require.Positive(t, bumps)
 
 	restored := fs.Get(nsPath, "t").Extended
-	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyIngest, filer_pb.ExtLockRequiredKey} {
+	for _, key := range []string{ExtendedKeyMetadata, filer_pb.ExtLockRequiredKey} {
 		assert.Equal(t, before[key], restored[key], key)
 	}
+	kept, err := ingestStateOf(fs.Get(nsPath, "t"))
+	require.NoError(t, err)
+	assert.Equal(t, state.LockName(), kept.LockName())
+	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, kept.Fence, "the failed rename released its fence")
 	assert.NotContains(t, restored, ExtendedKeyDeleting)
 }
 

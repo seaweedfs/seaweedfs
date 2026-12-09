@@ -59,6 +59,53 @@ type MemFiler struct {
 	// StoreNotShared refuses every lock-named write, as a filer does while a
 	// lock ring peer may run on another store.
 	StoreNotShared bool
+	// OlderRelease reports no capabilities, as a filer of a release that
+	// does not enforce the lock-required mark.
+	OlderRelease bool
+
+	hooksMu     sync.Mutex
+	onCreate    func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)
+	afterCreate func(req *filer_pb.CreateEntryRequest, resp *filer_pb.CreateEntryResponse) error
+	onAssign    func(req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error)
+}
+
+// OnCreate runs hook before every CreateEntry; a response or error it
+// returns answers the call unapplied. nil removes it.
+func (f *MemFiler) OnCreate(hook func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)) {
+	f.hooksMu.Lock()
+	defer f.hooksMu.Unlock()
+	f.onCreate = hook
+}
+
+// AfterCreate runs hook after every CreateEntry; an error it returns
+// replaces the reply, as a reply lost after the write landed. nil removes it.
+func (f *MemFiler) AfterCreate(hook func(req *filer_pb.CreateEntryRequest, resp *filer_pb.CreateEntryResponse) error) {
+	f.hooksMu.Lock()
+	defer f.hooksMu.Unlock()
+	f.afterCreate = hook
+}
+
+// OnAssignVolume answers AssignVolume with hook.
+func (f *MemFiler) OnAssignVolume(hook func(req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error)) {
+	f.hooksMu.Lock()
+	defer f.hooksMu.Unlock()
+	f.onAssign = hook
+}
+
+func (f *MemFiler) createHooks() (func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error), func(*filer_pb.CreateEntryRequest, *filer_pb.CreateEntryResponse) error) {
+	f.hooksMu.Lock()
+	defer f.hooksMu.Unlock()
+	return f.onCreate, f.afterCreate
+}
+
+func (f *MemFiler) AssignVolume(_ context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.hooksMu.Lock()
+	hook := f.onAssign
+	f.hooksMu.Unlock()
+	if hook == nil {
+		return nil, status.Error(codes.Unimplemented, "AssignVolume")
+	}
+	return hook(req)
 }
 
 // lockRefusal is the FilerError a write is refused with under the filer's
@@ -234,7 +281,23 @@ func (f *MemFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.Ser
 	return nil
 }
 
-func (f *MemFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+func (f *MemFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	before, after := f.createHooks()
+	if before != nil {
+		if resp, err := before(req); resp != nil || err != nil {
+			return resp, err
+		}
+	}
+	resp, err := f.createEntry(ctx, req)
+	if after != nil && err == nil {
+		if lost := after(req, resp); lost != nil {
+			return nil, lost
+		}
+	}
+	return resp, err
+}
+
+func (f *MemFiler) createEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	// A conditional create is how the catalog updates an entry, so it runs
 	// the update hooks too.
 	if req.Condition != nil {
@@ -388,7 +451,11 @@ func (f *MemFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeReq
 }
 
 func (f *MemFiler) GetFilerConfiguration(_ context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath}, nil
+	resp := &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath, Version: "test"}
+	if !f.OlderRelease {
+		resp.Capabilities = []string{filer_pb.CapabilityLockRequiredMark}
+	}
+	return resp, nil
 }
 
 func (f *MemFiler) Ping(_ context.Context, _ *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {

@@ -25,8 +25,10 @@ type TestCluster struct {
 	masterPort int
 	volumePort int
 	filerPort  int
-	s3Port     int
-	s3Endpoint string
+	// filerGrpcPort serves the filer's gRPC API.
+	filerGrpcPort int
+	s3Port        int
+	s3Endpoint    string
 }
 
 // S3TablesClient is a simple client for S3 Tables API

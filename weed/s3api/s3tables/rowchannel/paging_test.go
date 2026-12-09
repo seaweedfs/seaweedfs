@@ -1,0 +1,169 @@
+package rowchannel
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func refIDs(refs []BatchRef) []string {
+	var ids []string
+	for _, r := range refs {
+		ids = append(ids, r.BatchID)
+	}
+	return ids
+}
+
+// With no worker draining it, a small ring keeps admitting: puts page its
+// oldest references, and readers find every sequence once, through the
+// pages and then the ring.
+func TestPagingKeepsAdmissionOpen(t *testing.T) {
+	h := newHarness(t, Limits{RingCapacity: 4})
+	var published []BatchRef
+	for i := 1; i <= 20; i++ {
+		published = append(published, h.admit(t, i))
+	}
+	s := h.state(t)
+	if s.Head.Sequence != 20 || len(s.Ring) > 2 || s.PagedThrough != 20-uint64(len(s.Ring)) {
+		t.Fatalf("head %+v paged through %d ring %d", s.Head, s.PagedThrough, len(s.Ring))
+	}
+	if len(h.files(t, h.table.pagesDir())) != int(s.PagedThrough) {
+		t.Fatalf("pages %v", h.files(t, h.table.pagesDir()))
+	}
+	for _, after := range []uint64{0, 5, 17, 20} {
+		refs, _, err := h.in.Refs(context.Background(), h.table, after)
+		if err != nil {
+			t.Fatalf("refs after %d: %v", after, err)
+		}
+		if want := refIDs(published[after:]); strings.Join(refIDs(refs), ",") != strings.Join(want, ",") {
+			t.Fatalf("refs after %d: %v, want %v", after, refIDs(refs), want)
+		}
+	}
+	if got := h.ids(t, published[0]); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("paged batch 1 ids %v", got)
+	}
+	for _, put := range h.blobs.putPaths() {
+		if put.at != (placement{collection: testBucket, replication: "001"}) {
+			t.Fatalf("upload of %s placed %+v", put.path, put.at)
+		}
+	}
+	for _, req := range h.creates.all() {
+		if req.Directory == h.table.pagesDir() && (!req.Fsync || !req.RequireNoTtl) {
+			t.Fatalf("page write fsync %v require_no_ttl %v", req.Fsync, req.RequireNoTtl)
+		}
+	}
+}
+
+// A request turned away by a full ring pages it before it answers, so the
+// next request is admitted.
+func TestThrottledRequestPages(t *testing.T) {
+	h := newHarness(t, Limits{RingCapacity: 2, MaxReservations: 4})
+	h.admit(t, 1)
+	// Fill the ring past its paging mark without letting the puts page it.
+	ctx := context.Background()
+	res, _, err := h.in.reserve(ctx, h.table, 1, "b2", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.in.publish(ctx, h.table, res, BatchRef{BatchID: "b2", Rows: 1, Bytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.in.Admit(ctx, h.table, 1, h.batch(t, 3)); !errors.Is(err, ErrThrottled) {
+		t.Fatalf("admit into a full ring: %v", err)
+	}
+	if s := h.state(t); s.PagedThrough == 0 {
+		t.Fatalf("the throttled request did not page: %+v", s)
+	}
+	h.admit(t, 3)
+}
+
+// A page left by a crash before its trim is verified and the trim applied;
+// a corrupt one is rewritten; one that does not read back whole cannot
+// authorize a trim, and the ring stays authoritative.
+func TestPageVerification(t *testing.T) {
+	ctx := context.Background()
+	fill := func(t *testing.T) *harness {
+		h := newHarness(t, Limits{RingCapacity: 8})
+		for i := 1; i <= 4; i++ {
+			h.admit(t, i)
+		}
+		if s := h.state(t); s.PagedThrough != 0 || len(s.Ring) != 4 {
+			t.Fatalf("state %+v", s)
+		}
+		// Push the ring past its paging mark without paging.
+		res, _, err := h.in.reserve(ctx, h.table, 1, "b5", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := h.in.publish(ctx, h.table, res, BatchRef{BatchID: "b5", Rows: 1, Bytes: 1}); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	pageOf := func(t *testing.T, h *harness) (string, *page) {
+		s := h.state(t)
+		pg := newPage(h.table, s.Ring[:s.Limits.pageSize()])
+		return pageName(pg.First, pg.Last), pg
+	}
+
+	t.Run("crash before trim", func(t *testing.T) {
+		h := fill(t)
+		name, pg := pageOf(t, h)
+		data, _ := json.Marshal(pg)
+		if err := h.in.writeFile(ctx, h.table.pagesDir(), name, h.state(t).placement(), data, nil, "application/json"); err != nil {
+			t.Fatal(err)
+		}
+		puts := len(h.blobs.putPaths())
+		if err := h.in.Page(ctx, h.table); err != nil {
+			t.Fatal(err)
+		}
+		if s := h.state(t); s.PagedThrough != pg.Last {
+			t.Fatalf("paged through %d, want %d", s.PagedThrough, pg.Last)
+		}
+		if len(h.blobs.putPaths()) != puts {
+			t.Fatal("a verified page was written again")
+		}
+	})
+
+	t.Run("corrupt page", func(t *testing.T) {
+		h := fill(t)
+		name, pg := pageOf(t, h)
+		bad := *pg
+		bad.Refs = append([]BatchRef(nil), pg.Refs...)
+		bad.Refs[0].Rows++
+		data, _ := json.Marshal(&bad)
+		if err := h.in.writeFile(ctx, h.table.pagesDir(), name, h.state(t).placement(), data, nil, "application/json"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.in.Page(ctx, h.table); err != nil {
+			t.Fatal(err)
+		}
+		if s := h.state(t); s.PagedThrough != pg.Last {
+			t.Fatalf("paged through %d, want %d", s.PagedThrough, pg.Last)
+		}
+		stored, err := h.in.readPage(ctx, h.table, pg.First, pg.Last)
+		if err != nil || stored.SHA256 != pg.SHA256 {
+			t.Fatalf("rewritten page %v %v", stored, err)
+		}
+	})
+
+	t.Run("page does not read back", func(t *testing.T) {
+		h := fill(t)
+		before := h.state(t)
+		h.blobs.setOnGet(func(_ string, data []byte) []byte {
+			if bytes.Contains(data, []byte(`"first"`)) {
+				return bytes.Replace(data, []byte(`"rows":1`), []byte(`"rows":9`), 1)
+			}
+			return data
+		})
+		if err := h.in.Page(ctx, h.table); !errors.Is(err, ErrPageMismatch) {
+			t.Fatalf("page: %v", err)
+		}
+		if s := h.state(t); s.PagedThrough != 0 || len(s.Ring) != len(before.Ring) {
+			t.Fatalf("a mismatched page trimmed the ring: %+v", s)
+		}
+	})
+}

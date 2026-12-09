@@ -21,18 +21,6 @@ type rowIngester interface {
 	GetChannel(r *http.Request, table *s3tables.IngestTable, channelID string) (*s3tables.GetChannelResponse, error)
 }
 
-// rowIngestionNotEnabled is the ingester of a gateway on which no table has
-// ingestion enabled: a put is refused and no channel exists.
-type rowIngestionNotEnabled struct{}
-
-func (rowIngestionNotEnabled) PutRows(*http.Request, *s3tables.IngestTable, string, string, []byte) (int64, error) {
-	return 0, badRowsRequest("row ingestion is not enabled for this table")
-}
-
-func (rowIngestionNotEnabled) GetChannel(*http.Request, *s3tables.IngestTable, string) (*s3tables.GetChannelResponse, error) {
-	return nil, &rowsError{status: http.StatusNotFound, code: s3tables.ErrCodeNotFoundException, message: "channel does not exist"}
-}
-
 // rowsTarget is the table and channel a row ingestion request names.
 type rowsTarget struct {
 	tableARN  string

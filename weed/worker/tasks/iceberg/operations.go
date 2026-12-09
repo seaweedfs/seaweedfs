@@ -680,10 +680,20 @@ type commitOptions struct {
 	// table update; its error stops the commit, or retries it when it is
 	// errCommitStale
 	beforeUpdate func() error
+	// held is the table lock the caller holds for the whole commit
+	held s3tables.TableLock
+	// catalog changes the catalog entry in the same write as the metadata
+	// pointer; its error stops the commit
+	catalog func(entry *filer_pb.Entry) error
 }
 
-// errCommitStale is an attempt that took too long to reach its table update.
-var errCommitStale = errors.New("commit attempt is stale")
+var (
+	// errCommitStale is an attempt that took too long to reach its table update.
+	errCommitStale = errors.New("commit attempt is stale")
+	// errTableLockLost is a table update the filer refused because the
+	// caller's table lock is no longer held; nothing was written.
+	errTableLockLost = errors.New("table lock lost")
+)
 
 func (h *Handler) commitWithOptions(
 	ctx context.Context,
@@ -777,7 +787,7 @@ func (h *Handler) commitWithOptions(
 		// Update the table entry's xattr with new metadata (CAS on version)
 		tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 		newMetadataLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", newMetadataFileName)
-		err = updateTableMetadataXattr(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation)
+		err = updateTableMetadataXattrWith(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation, opts)
 		if err != nil {
 			// Use a detached context for cleanup so staged files are removed
 			// even if the original context was canceled.
