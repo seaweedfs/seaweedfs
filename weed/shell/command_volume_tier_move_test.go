@@ -113,22 +113,32 @@ func TestStartTierMoveWorkersCapsConcurrencyNotDestinations(t *testing.T) {
 func TestStartTierMoveWorkersDoNotHoldASlotWhileWaitingForTheSource(t *testing.T) {
 	busySource := pb.ServerAddress("10.1.0.1:8080")
 	idleSource := pb.ServerAddress("10.1.0.2:8080")
-	// destinations 0 and 1 read from the busy source, destination 2 from an idle one
-	destinations, queues := tierMoveQueues(3, 1, func(i int) pb.ServerAddress {
-		if i < 2 {
-			return busySource
-		}
-		return idleSource
-	})
+	// destination 0 reads from the busy source; the job of the second destination,
+	// from an idle source, is queued only once the busy move waits for its source
+	destinations, queues := tierMoveQueues(1, 1, func(int) pb.ServerAddress { return busySource })
+	idleDst := &master_pb.DataNodeInfo{Id: "10.0.0.9:8080"}
+	destinations = append(destinations, newLocation("dc1", "r1", idleDst))
+	idleQueue := make(chan volumeTierMoveJob, 1)
+	queues[pb.NewServerAddressFromDataNode(idleDst)] = idleQueue
+
 	c := &commandVolumeTierMove{}
 	release := c.Lock(busySource) // another move holds the busy source
-
+	waiting := make(chan struct{})
+	lockSource := func(src pb.ServerAddress) func() {
+		if src == busySource {
+			close(waiting)
+		}
+		return c.Lock(src)
+	}
 	idleDone := make(chan struct{})
-	wait := startTierMoveWorkers(destinations, queues, 1, c.Lock, func(dst location, job volumeTierMoveJob) {
+	wait := startTierMoveWorkers(destinations, queues, 1, lockSource, func(dst location, job volumeTierMoveJob) {
 		if job.src == idleSource {
 			close(idleDone)
 		}
 	})
+	<-waiting
+	idleQueue <- volumeTierMoveJob{vid: 99, src: idleSource}
+	close(idleQueue)
 	select {
 	case <-idleDone:
 	case <-time.After(5 * time.Second):
