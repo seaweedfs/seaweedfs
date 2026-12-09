@@ -84,6 +84,9 @@ func compileField(nf iceberg.NestedField, index int, path string, depth int) (*f
 	f := &field{id: nf.ID, index: index, name: nf.Name, path: path, required: nf.Required, typ: nf.Type}
 	switch t := nf.Type.(type) {
 	case *iceberg.StructType:
+		if len(t.FieldList) == 0 {
+			return nil, &Error{Path: path, Reason: "struct has no fields, which Parquet cannot store"}
+		}
 		if _, err := compileStruct(f, t.FieldList, depth); err != nil {
 			return nil, err
 		}
