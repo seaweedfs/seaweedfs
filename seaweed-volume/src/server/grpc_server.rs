@@ -10501,6 +10501,49 @@ mod tests {
         let _ = s3.shutdown.send(());
     }
 
+    // A directory it may write and search but not read: the .vif rename
+    // succeeds and the directory sync cannot open the directory.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_to_remote_keeps_local_dat_when_vif_rename_is_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let set_mode = |mode| {
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o300);
+        let readable = std::fs::File::open(tmp.path()).is_ok();
+        set_mode(0o755);
+        if readable {
+            // Root opens it regardless; nothing to test.
+            return;
+        }
+        let mut s3 = spawn_multipart_s3_server();
+        register_tier_backend("s3.tier_up_unsynced", s3.endpoint.clone());
+
+        let stream = start_parked_tier_move(&service, &mut s3, "s3.tier_up_unsynced", false).await;
+        set_mode(0o300);
+        s3.release.add_permits(1);
+        let terminal = tier_move_error(stream).await;
+        set_mode(0o755);
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_up_unsynced");
+
+        let err = terminal.expect("the tier move must fail when the .vif is not durable");
+        assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+        assert!(tmp.path().join("1.dat").exists());
+        assert_eq!(
+            s3.delete_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the .vif names the remote object, so it must stay"
+        );
+        let vif = std::fs::read_to_string(tmp.path().join("1.vif")).unwrap();
+        assert!(vif.contains("tier_up_unsynced"), "{vif}");
+        let _ = s3.shutdown.send(());
+    }
+
     // A tier move that lands while the copy runs leaves a compaction that
     // must not be committed: the reload would read the remote object, which
     // keeps the pre-compaction layout, through the compacted .idx.
