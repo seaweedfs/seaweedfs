@@ -118,11 +118,6 @@ func (in *Ingester) Page(ctx context.Context, t Table) error {
 	return nil
 }
 
-// pageWhileFull pages a ring the request found full.
-func (in *Ingester) pageWhileFull(ctx context.Context, t Table) error {
-	return in.Page(ctx, t)
-}
-
 func (in *Ingester) pagePrefix(ctx context.Context, t Table, state *State, n int) error {
 	pg := newPage(t, append([]BatchRef(nil), state.Ring[:n]...))
 	name := pageName(pg.First, pg.Last)

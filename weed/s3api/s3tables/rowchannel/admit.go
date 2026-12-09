@@ -36,7 +36,7 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 	if errors.Is(err, ErrThrottled) {
 		// A full ring is paged by the request it turns away, so admission
 		// resumes even when nothing else pages it.
-		if pageErr := in.pageWhileFull(ctx, t); pageErr != nil {
+		if pageErr := in.Page(ctx, t); pageErr != nil {
 			glog.V(1).Infof("row ingest %s: page a full ring: %v", t.Root(), pageErr)
 		}
 	}
@@ -67,11 +67,11 @@ func (in *Ingester) admitOnce(ctx context.Context, t Table, generation uint64, b
 		}
 		return BatchRef{}, err
 	case err != nil:
-		// The outcome is unknown: the reservation stays until it is
-		// published by a retry or revoked, and its batch with it.
+		// The outcome is unknown: the reservation stays until a
+		// revocation removes it with its batch.
 		return BatchRef{}, err
 	}
-	if state.Limits.abovePagingMark(len(state.Ring)) {
+	if state.Limits.withDefaults().abovePagingMark(len(state.Ring)) {
 		if err := in.Page(ctx, t); err != nil {
 			glog.V(1).Infof("row ingest %s: page the ring: %v", t.Root(), err)
 		}
