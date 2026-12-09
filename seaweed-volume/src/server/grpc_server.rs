@@ -2723,6 +2723,7 @@ impl VolumeServer for VolumeGrpcService {
         // Held while an EC .ecj is received, through the cleanup of a partial
         // file below. Declared before the file so it is dropped after it.
         let mut ecj_write: Option<crate::storage::erasure_coding::ecj_registry::EcjWrite> = None;
+        let mut receiving_ec_file: Option<ReceivingEcFile> = None;
         // tokio::fs + BufWriter, as `drain_copy_stream_to_file` below already
         // does: the chunk writes and the final fsync are disk I/O and must not
         // run on the runtime worker that is also driving this stream.
@@ -2814,19 +2815,7 @@ impl VolumeServer for VolumeGrpcService {
                             } else {
                                 format!("{}_{}", info.collection, info.volume_id)
                             };
-                            let path = format!("{}/{}{}", dir, ec_base, info.ext);
-                            if info.ext != ".ecj" {
-                                // volume_ec_shards_copy stages the same shard at
-                                // <path>.copying; never share it.
-                                static RECEIVE_FILE_SEQ: std::sync::atomic::AtomicU64 =
-                                    std::sync::atomic::AtomicU64::new(0);
-                                let seq = RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-                                let staged = format!("{}.{}.copying", path, seq);
-                                final_path = Some(path);
-                                staged
-                            } else {
-                                path
-                            }
+                            format!("{}/{}{}", dir, ec_base, info.ext)
                         } else {
                             let store = self.state.store.read().unwrap();
                             let existing = store
@@ -2893,6 +2882,22 @@ impl VolumeServer for VolumeGrpcService {
                                     info.volume_id
                                 )));
                             }
+                        };
+
+                        let path = if info.is_ec_volume && info.ext != ".ecj" {
+                            let staging = {
+                                let path = path.clone();
+                                tokio::task::spawn_blocking(move || ReceivingEcFile::begin(&path))
+                            };
+                            let staging = staging.await.map_err(|e| {
+                                Status::internal(format!("stage {}: {}", path, e))
+                            })?;
+                            let staged = staging.0.clone();
+                            receiving_ec_file = Some(staging);
+                            final_path = Some(path);
+                            staged
+                        } else {
+                            path
                         };
 
                         // The mounted check above runs once; a volume can still
@@ -7388,6 +7393,64 @@ use super::grpc_client::parse_grpc_address;
 
 /// Records a file volume_ec_shards_copy is about to add, so a failed copy
 /// removes it; a file already on the disk is left out.
+/// Staging copies of EC files that receive_file is writing.
+static RECEIVING_EC_FILES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A staging path for a received EC file that no other writer shares,
+/// released when dropped.
+struct ReceivingEcFile(String);
+
+impl ReceivingEcFile {
+    /// Copies of `final_path` that interrupted receives left behind are
+    /// removed, as Go's stageReceivedEcFile does.
+    fn begin(final_path: &str) -> Self {
+        static RECEIVE_FILE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let staged = format!("{}.{}.copying", final_path, seq);
+        receiving_ec_files().insert(staged.clone());
+
+        let path = std::path::Path::new(final_path);
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
+            let prefix = format!("{}.", name);
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let Ok(entry_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Some(seq) = entry_name
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".copying"))
+                else {
+                    continue;
+                };
+                if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let leftover = format!("{}.{}.copying", final_path, seq);
+                let live = receiving_ec_files();
+                if !live.contains(&leftover) {
+                    let _ = std::fs::remove_file(&leftover);
+                }
+            }
+        }
+        Self(staged)
+    }
+}
+
+impl Drop for ReceivingEcFile {
+    fn drop(&mut self) {
+        receiving_ec_files().remove(&self.0);
+    }
+}
+
+fn receiving_ec_files() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    RECEIVING_EC_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn track_ec_copy_created(created: &mut Vec<crate::server::store_ec::RemoveIncomplete>, path: &str) {
     if matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         created.push(crate::server::store_ec::RemoveIncomplete::new(path));
@@ -12161,6 +12224,79 @@ mod tests {
                 p
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_reclaims_only_abandoned_staged_copies() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let (port, _shutdown) = serve_source(service).await;
+        let final_path = format!("{}/6.ec03", dir);
+        let abandoned = format!("{}.99.copying", final_path);
+        std::fs::write(&abandoned, b"interrupted receive").unwrap();
+        let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+            format!("http://127.0.0.1:{}", port),
+        )
+        .await
+        .unwrap();
+        let info = || volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::Info(
+                volume_server_pb::ReceiveFileInfo {
+                    volume_id: 6,
+                    ext: ".ec03".to_string(),
+                    is_ec_volume: true,
+                    shard_id: 3,
+                    ..Default::default()
+                },
+            )),
+        };
+        let content = |b: &[u8]| volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::FileContent(
+                b.to_vec(),
+            )),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let outer = tokio::spawn({
+            let mut client = client.clone();
+            async move {
+                client
+                    .receive_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    .await
+            }
+        });
+        tx.send(info()).await.unwrap();
+        tx.send(content(b"outer")).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let live = loop {
+            let staged = staged_receives(&final_path);
+            if staged.len() == 1 && staged[0] != abandoned {
+                break staged[0].clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "staged files after the first info: {:?}",
+                staged
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+
+        let inner = client
+            .receive_file(tokio_stream::iter(vec![info(), content(b"inner")]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(inner.error, "", "second receive failed");
+        assert!(
+            std::path::Path::new(&live).exists(),
+            "a concurrent receive removed a live staged copy"
+        );
+
+        drop(tx);
+        let response = outer.await.unwrap().unwrap().into_inner();
+        assert_eq!(response.error, "", "receive failed");
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"outer");
+        assert_eq!(staged_receives(&final_path), Vec::<String>::new());
     }
 
     /// The `<final>.<seq>.copying` files receive_file staged for `final`.
