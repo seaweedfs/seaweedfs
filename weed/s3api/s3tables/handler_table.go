@@ -426,10 +426,9 @@ func (h *S3TablesHandler) handleGetTableMetadataLocation(w http.ResponseWriter, 
 	return nil
 }
 
-// getTable reads the table a GetTableRequest names, answering w itself
-// when the caller may not run operation on it.
+// getTable reads the table a GetTableRequest names for operation. On error it
+// has already written the error answer to w.
 func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, operation string) (*GetTableResponse, error) {
-
 	var req GetTableRequest
 	if err := h.readRequestBody(r, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
