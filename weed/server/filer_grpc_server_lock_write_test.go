@@ -351,3 +351,26 @@ func TestCreateEntryUnderLockNeedsMasterMembership(t *testing.T) {
 	fs.filer.Dlm.LockRing.Reset()
 	expect("after a master change, before the new master's ring", "/reset", filer_pb.FilerError_STORE_NOT_SHARED)
 }
+
+// The ring-change callback runs under the LockRing lock and waits for each
+// moved key's lock gate, which a lock-named write holds while it checks the
+// ring's members; that check must not wait for the callback.
+func TestCheckLockPeersShareStoreDuringRingChange(t *testing.T) {
+	c := newTwoFilers(t)
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB})
+	c.noteStores(t, true)
+	ring := c.fsA.filer.Dlm.LockRing
+	checked := make(chan error, 1)
+	ring.SetTakeSnapshotCallback(func([]pb.ServerAddress) {
+		go func() { checked <- c.fsA.checkLockPeersShareStore() }()
+		select {
+		case err := <-checked:
+			if err != nil {
+				t.Errorf("check during a ring change: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("checkLockPeersShareStore waited for the ring change in progress")
+		}
+	})
+	ring.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+}

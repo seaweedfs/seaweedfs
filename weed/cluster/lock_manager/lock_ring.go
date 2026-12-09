@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -23,8 +24,8 @@ type LockRing struct {
 	snapshotInterval time.Duration
 	onTakeSnapshot   func(snapshot []pb.ServerAddress)
 	cleanupWg        sync.WaitGroup
-	Ring             *HashRing // consistent hash ring
-	version          int64     // monotonic version from master, rejects stale updates
+	Ring             *HashRing    // consistent hash ring
+	version          atomic.Int64 // monotonic version from master, rejects stale updates; written under the lock
 }
 
 func NewLockRing(snapshotInterval time.Duration) *LockRing {
@@ -50,8 +51,8 @@ func (r *LockRing) SetSnapshot(servers []pb.ServerAddress, version int64) bool {
 	})
 
 	r.Lock()
-	if version > 0 && version < r.version {
-		glog.V(0).Infof("LockRing: rejecting stale update v%d (current v%d)", version, r.version)
+	if version > 0 && version < r.version.Load() {
+		glog.V(0).Infof("LockRing: rejecting stale update v%d (current v%d)", version, r.version.Load())
 		r.Unlock()
 		return false
 	}
@@ -59,11 +60,11 @@ func (r *LockRing) SetSnapshot(servers []pb.ServerAddress, version int64) bool {
 	// new snapshot would run the topology-change callback and restart the
 	// prior-owner window on every periodic rebroadcast.
 	if len(r.snapshots) > 0 && slices.Equal(servers, r.snapshots[0].servers) {
-		r.version = version
+		r.version.Store(version)
 		r.Unlock()
 		return true
 	}
-	r.version = version
+	r.version.Store(version)
 	// Update the ring while holding the lock so version and ring state
 	// are always consistent — prevents a concurrent SetSnapshot from
 	// seeing the new version but applying its servers to the old ring.
@@ -93,14 +94,13 @@ func (r *LockRing) SetSnapshot(servers []pb.ServerAddress, version int64) bool {
 func (r *LockRing) Reset() {
 	r.Lock()
 	defer r.Unlock()
-	r.version = 0
+	r.version.Store(0)
 }
 
-// Version returns the current ring version.
+// Version returns the current ring version. It takes no lock, so a caller
+// holding a key's lock gate can read it while a ring change waits for that gate.
 func (r *LockRing) Version() int64 {
-	r.RLock()
-	defer r.RUnlock()
-	return r.version
+	return r.version.Load()
 }
 
 // addOneSnapshotLocked appends a new snapshot (newest at index 0). The caller
