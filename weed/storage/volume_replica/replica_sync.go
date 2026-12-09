@@ -195,7 +195,7 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 
 		var missingNeedles []needle_map.NeedleValue
 		writtenDuringSync, maybeVacuumedDeletes := 0, 0
-		otherDB.AscendingVisit(func(nv needle_map.NeedleValue) error {
+		visitErr := otherDB.AscendingVisit(func(nv needle_map.NeedleValue) error {
 			if nv.Size.IsDeleted() {
 				return nil
 			}
@@ -204,11 +204,13 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 				// flight. A read-only replica accepts no new writes, so the per-needle
 				// metadata RPC is unnecessary then.
 				if !statuses[i].IsReadOnly {
-					if needleMeta, err := ReadNeedleMeta(rub.grpcDialOption, loc.ServerAddress(), uint32(rub.vid), nv); err == nil {
-						if needleMeta.AppendAtNs > cutoffFromAtNs {
-							writtenDuringSync++
-							return nil
-						}
+					needleMeta, err := ReadNeedleMeta(rub.grpcDialOption, loc.ServerAddress(), uint32(rub.vid), nv)
+					if err != nil {
+						return fmt.Errorf("read meta of needle %d from %s: %w", nv.Key, loc.Url, err)
+					}
+					if needleMeta.AppendAtNs > cutoffFromAtNs {
+						writtenDuringSync++
+						return nil
 					}
 				}
 				if !missedWrite(nv.Key) {
@@ -220,6 +222,9 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 			return nil
 		})
 		otherDB.Close()
+		if visitErr != nil {
+			return wdclient.Location{}, totalSynced, visitErr
+		}
 
 		// Leaving either kind out would drop it with the replica. The stamps come
 		// from the volume server's clock, not ours, and copying a needle the best
