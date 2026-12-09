@@ -12376,6 +12376,86 @@ mod tests {
         assert!(!std::path::Path::new(&final_path).exists());
     }
 
+    // A cancel can also land while the staged copy is still being created on
+    // the blocking pool. With one blocking thread, a held task queues that
+    // work behind it: first before the receive starts staging, then right
+    // after its staging guard exists.
+    #[test]
+    fn receive_file_cancelled_while_staging_removes_staged_copy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for hold_before_receive in [true, false] {
+                let (service, tmp) = make_local_service_with_volume("", None);
+                let final_path = format!("{}/6.ec03", tmp.path().to_str().unwrap());
+                let staging_registered = || {
+                    receiving_ec_files()
+                        .iter()
+                        .any(|s| s.starts_with(&format!("{}.", final_path)))
+                };
+                let message =
+                    prost::Message::encode_to_vec(&volume_server_pb::ReceiveFileRequest {
+                        data: Some(volume_server_pb::receive_file_request::Data::Info(
+                            volume_server_pb::ReceiveFileInfo {
+                                volume_id: 6,
+                                ext: ".ec03".to_string(),
+                                is_ec_volume: true,
+                                shard_id: 3,
+                                ..Default::default()
+                            },
+                        )),
+                    });
+                let mut body = vec![0u8];
+                body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+                body.extend_from_slice(&message);
+                let stream = tonic::Streaming::new_request(
+                    tonic_prost::ProstDecoder::<volume_server_pb::ReceiveFileRequest>::default(),
+                    FailAfterFrame(Some(body.into()), true),
+                    None,
+                    None,
+                );
+
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let (started, holding) = tokio::sync::oneshot::channel::<()>();
+                let hold = move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                };
+                let receive = move || {
+                    tokio::spawn(async move { service.receive_file(Request::new(stream)).await })
+                };
+                let (holder, call) = if hold_before_receive {
+                    let holder = tokio::task::spawn_blocking(hold);
+                    holding.await.unwrap();
+                    (holder, receive())
+                } else {
+                    let call = receive();
+                    while !staging_registered() {
+                        tokio::task::yield_now().await;
+                    }
+                    let holder = tokio::task::spawn_blocking(hold);
+                    holding.await.unwrap();
+                    (holder, call)
+                };
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                call.abort();
+                assert!(call.await.unwrap_err().is_cancelled());
+
+                release.send(()).unwrap();
+                holder.await.unwrap();
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                assert_eq!(staged_receives(&final_path), Vec::<String>::new());
+                assert!(!staging_registered());
+                assert!(!std::path::Path::new(&final_path).exists());
+            }
+        });
+    }
+
     /// The `<final>.<seq>.copying` files receive_file staged for `final`.
     fn staged_receives(final_path: &str) -> Vec<String> {
         let path = std::path::Path::new(final_path);
