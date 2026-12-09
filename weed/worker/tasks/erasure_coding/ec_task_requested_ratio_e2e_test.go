@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -76,8 +77,21 @@ func TestEcEncodeRequestedRatioBelowEncodedKeepsSource(t *testing.T) {
 	defer cancel()
 
 	err := task.Execute(ctx, params)
-	if task.encodedDataShards == 6 && task.encodedParityShards == 3 {
-		t.Skipf("this build encodes the requested 6+3, so the nine planned shards are the full set (err=%v)", err)
+	if err == nil {
+		// A build that hands the job's ratio to the encoder encodes 6+3, so the
+		// nine planned shards are the whole set and deleting the source was right.
+		// Read that ratio off the layout the holder serves, which the encoder
+		// wrote into the .vif and the bitrot sidecar. The task's own recorded
+		// counts are what a regression in the gate would rewrite, so they cannot
+		// be the evidence for skipping the assertions below.
+		info, infoErr := client.VolumeEcShardsInfo(ctx, &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: volumeID})
+		require.NoError(t, infoErr)
+		require.NotNil(t, info.EcShardConfig)
+		require.Equal(t, uint32(6), info.EcShardConfig.DataShards,
+			"the source was deleted, so the holders must serve the requested 6+3")
+		require.Equal(t, uint32(3), info.EcShardConfig.ParityShards,
+			"the source was deleted, so the holders must serve the requested 6+3")
+		t.Skipf("this build encodes the requested 6+3, so the nine planned shards are the full set")
 	}
 	require.ErrorContains(t, err, "9/14 shards present, need 10",
 		"the gate must judge the 10+4 encode, not the 6+3 request")
