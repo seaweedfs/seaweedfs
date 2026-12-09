@@ -448,7 +448,7 @@ func TestLockClientTokenSourceErrorDoesNotDispatch(t *testing.T) {
 		grpcDialOption: lc.grpcDialOption,
 		lc:             lc,
 	}
-	if _, _, err := lock.doLock(time.Second, time.Second); err == nil {
+	if _, _, err := lock.doLock(time.Second, time.Second, 0); err == nil {
 		t.Fatal("expected token-source error")
 	}
 	select {
@@ -696,7 +696,7 @@ func TestDoLockKeepsRenewTokenOnError(t *testing.T) {
 		grpcDialOption: dialOption,
 		lc:             lc,
 	}
-	if _, _, err := lock.doLock(time.Second, 50*time.Millisecond); err == nil {
+	if _, _, err := lock.doLock(time.Second, 50*time.Millisecond, 0); err == nil {
 		t.Fatal("expected the attempt to fail against a dead member")
 	}
 	if lock.renewToken != "tok" {
@@ -715,7 +715,7 @@ func TestDoLockClearsRenewTokenOnRejection(t *testing.T) {
 		grpcDialOption: lc.grpcDialOption,
 		lc:             lc,
 	}
-	errorMessage, _, err := lock.doLock(time.Second, time.Second)
+	errorMessage, _, err := lock.doLock(time.Second, time.Second, 0)
 	if err != nil || errorMessage == "" {
 		t.Fatalf("expected a contended attempt to report an error message, got errorMessage=%q err=%v", errorMessage, err)
 	}
@@ -751,7 +751,7 @@ func TestDoLockKeepsRenewTokenOnCleanRedirect(t *testing.T) {
 		grpcDialOption: dialOption,
 		lc:             lc,
 	}
-	errorMessage, _, err := lock.doLock(time.Second, time.Second)
+	errorMessage, _, err := lock.doLock(time.Second, time.Second, 0)
 	if err != nil || errorMessage != "" {
 		t.Fatalf("expected a clean redirect, got errorMessage=%q err=%v", errorMessage, err)
 	}
@@ -1049,5 +1049,100 @@ func TestContendedLockBacksOffFromContendedPause(t *testing.T) {
 	// pauses of at most 10+20+40+80+160 ms
 	if elapsed := takeHandedOffLock(t, 5, 10*time.Millisecond); elapsed > lockRetryPause {
 		t.Fatalf("took the lock after %s, want under %s", elapsed, lockRetryPause)
+	}
+}
+
+// dlmLockFiler serves locks from a DistributedLockManager, as a filer does.
+type dlmLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	dlm *lock_manager.DistributedLockManager
+}
+
+func (s *dlmLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	resp := &filer_pb.LockResponse{}
+	var err error
+	resp.LockOwner, resp.RenewToken, resp.Generation, _, err = s.dlm.LockWaiting(ctx, req.Name,
+		time.Duration(req.SecondsToLock)*time.Second, req.RenewToken, req.Owner, time.Duration(req.WaitMs)*time.Millisecond)
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
+}
+
+func (s *dlmLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	resp := &filer_pb.UnlockResponse{}
+	if _, err := s.dlm.Unlock(req.Name, req.RenewToken); err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
+}
+
+// takeLockFromBusyHolder has a holder take the lock for 20ms at a time,
+// asking again as soon as it lets go, and returns how long another client
+// waits for it.
+func takeLockFromBusyHolder(t *testing.T, releaseWait time.Duration) time.Duration {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	dlm := lock_manager.NewDistributedLockManager("filer1:8888")
+	dlm.LockRing.SetSnapshot([]pb.ServerAddress{"filer1:8888"}, 0)
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, &dlmLockFiler{dlm: dlm})
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	newClient := func() *LockClient {
+		lc := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn))
+		lc.ContendedPause = 20 * time.Millisecond
+		lc.ReleaseWait = releaseWait
+		return lc
+	}
+
+	ctx, stopHolder := context.WithCancel(context.Background())
+	holderDone := make(chan struct{})
+	holding := make(chan struct{}, 1)
+	go func() {
+		defer close(holderDone)
+		lc := newClient()
+		for ctx.Err() == nil {
+			lock, err := lc.NewBlockingLongLivedLockContext(ctx, "test-key", "holder", 0, 0)
+			if err != nil {
+				return
+			}
+			select {
+			case holding <- struct{}{}:
+			default:
+			}
+			time.Sleep(20 * time.Millisecond)
+			lock.Stop()
+		}
+	}()
+	defer func() { stopHolder(); <-holderDone }()
+	<-holding
+
+	started := time.Now()
+	lock, err := newClient().NewBlockingLongLivedLockContext(context.Background(), "test-key", "waiter", 0, 10*time.Second)
+	waited := time.Since(started)
+	if err != nil {
+		return waited
+	}
+	lock.Stop()
+	return waited
+}
+
+// A client waiting for a lock whose holder keeps coming back for it takes it
+// at a release when the server holds its attempts for one, instead of only
+// when a poll lands between two holds.
+func TestBlockingLockTakenFromBusyHolder(t *testing.T) {
+	for i := 0; i < 3; i++ {
+		if waited := takeLockFromBusyHolder(t, time.Second); waited > 500*time.Millisecond {
+			t.Fatalf("took the lock after %s, want at the holder's next release", waited)
+		}
 	}
 }
