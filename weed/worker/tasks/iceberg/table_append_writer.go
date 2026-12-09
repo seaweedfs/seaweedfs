@@ -148,8 +148,8 @@ func (f *tableFileRows[R]) flush(ctx context.Context) error {
 
 // commit appends the written files to the table in one snapshot. Every
 // attempt runs check and then plan against the table as it is then, and
-// check again right before the table update; an error from either stops
-// the commit. A nil plan commits nothing. The files a committed plan leaves
+// check again once the metadata file is saved, right before the table
+// update; an error from either stops the commit. A nil plan commits nothing. The files a committed plan leaves
 // out are removed, and every file when the commit fails.
 func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileName string, check func(table.Metadata) error, plan func(table.Metadata) (*tableAppend, error)) (bool, []tableAppendFile, error) {
 	metaDir := path.Join(s3tables.TablesPath, w.bucket, w.dataPath, "metadata")
@@ -168,9 +168,18 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 	var committed bool
 	var kept, dropped []tableAppendFile
 	var attemptSnapshotID int64
-	err := w.h.commitWithSaveOptions(ctx, w.client, w.bucket, tablePath, metadataFileName, Config{}, tableAppendSave, func(current table.Metadata, builder *table.MetadataBuilder) error {
+	var attemptBase table.Metadata
+	opts := commitOptions{save: tableAppendSave, beforeUpdate: func() error {
+		// saving the manifests and metadata took time a lease can lapse in; this is the last look before the table update
+		if err := check(attemptBase); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}}
+	err := w.h.commitWithOptions(ctx, w.client, w.bucket, tablePath, metadataFileName, Config{}, opts, func(current table.Metadata, builder *table.MetadataBuilder) error {
 		removeAttempt()
-		committed, kept, dropped, attemptSnapshotID = false, nil, nil, 0
+		committed, kept, dropped, attemptSnapshotID, attemptBase = false, nil, nil, 0, current
 		if err := check(current); err != nil {
 			return err
 		}
@@ -255,15 +264,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 		if err := builder.AddSnapshot(snapshot); err != nil {
 			return err
 		}
-		if err := builder.SetSnapshotRef(table.MainBranch, snapshotID, table.BranchRef); err != nil {
-			return err
-		}
-		// writing the manifests took time a lease can lapse in; this is the last look before the table update
-		if err := check(current); err != nil {
-			return err
-		}
-		committed = true
-		return nil
+		return builder.SetSnapshotRef(table.MainBranch, snapshotID, table.BranchRef)
 	})
 	if errors.Is(err, errCommitOutcomeUnknown) && committed {
 		// the update may have landed with its reply lost, and then the table references these files

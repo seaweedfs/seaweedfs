@@ -953,6 +953,39 @@ func TestTopicTableChecksAgainBeforeTheTableUpdate(t *testing.T) {
 	})
 }
 
+// The durable metadata save sits before the last look, so a detach landing
+// during it stops the run instead of the table taking the topic's history.
+func TestTopicTableChecksAfterTheMetadataSave(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, p, ts, entries(0, 4, ts)...)
+	f.writeLog(t, p, ts, entries(4, 6, ts)...)
+	metaDir := path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "metadata")
+	detached := false
+	f.fs.beforeCreate = func(_ *fakeFilerServer, req *filer_pb.CreateEntryRequest) {
+		if strings.HasSuffix(req.Entry.Name, ".metadata.json") && !detached {
+			detached = true
+			f.writeConf(t, nil, nil)
+		}
+	}
+	_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	if !errors.Is(err, errTopicTableDetached) {
+		t.Fatalf("got %v, want the detach", err)
+	}
+	if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+		t.Fatalf("snapshot %d committed", snapshot.SnapshotID)
+	}
+	if got := len(f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", topictable.PartitionName(f.topic, p)))); got != 0 {
+		t.Fatalf("%d data files left behind", got)
+	}
+	for _, entry := range f.fs.listDir(metaDir) {
+		if strings.HasSuffix(entry.Name, ".metadata.json") || strings.HasPrefix(entry.Name, "snap-") || strings.HasPrefix(entry.Name, "mq-") {
+			t.Fatalf("staged %s left behind", entry.Name)
+		}
+	}
+}
+
 func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)

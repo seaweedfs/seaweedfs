@@ -669,16 +669,24 @@ func (h *Handler) commitWithRetry(
 	config Config,
 	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
 ) error {
-	return h.commitWithSaveOptions(ctx, filerClient, bucketName, tablePath, currentMetadataFileName, config, saveOptions{}, mutate)
+	return h.commitWithOptions(ctx, filerClient, bucketName, tablePath, currentMetadataFileName, config, commitOptions{}, mutate)
 }
 
-// commitWithSaveOptions is commitWithRetry writing the metadata file with save.
-func (h *Handler) commitWithSaveOptions(
+// commitOptions adjust commitWithRetry for one caller.
+type commitOptions struct {
+	// save is how the metadata file is written
+	save saveOptions
+	// beforeUpdate runs once the metadata file is saved, right before the
+	// table update; its error stops the commit
+	beforeUpdate func() error
+}
+
+func (h *Handler) commitWithOptions(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, tablePath, currentMetadataFileName string,
 	config Config,
-	save saveOptions,
+	opts commitOptions,
 	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
 ) error {
 	maxRetries := config.MaxCommitRetries
@@ -746,8 +754,16 @@ func (h *Handler) commitWithSaveOptions(
 
 		// Save new metadata file
 		metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
-		if err := saveFilerFileWith(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes, save); err != nil {
+		if err := saveFilerFileWith(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes, opts.save); err != nil {
 			return fmt.Errorf("save metadata file (attempt %d): %w", attempt, err)
+		}
+		if opts.beforeUpdate != nil {
+			if err := opts.beforeUpdate(); err != nil {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				cleanupCancel()
+				return fmt.Errorf("before table update (attempt %d): %w", attempt, err)
+			}
 		}
 
 		// Update the table entry's xattr with new metadata (CAS on version)
