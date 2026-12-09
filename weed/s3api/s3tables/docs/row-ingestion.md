@@ -179,11 +179,11 @@ Checked against master `e7431c03e5`.
 
 Close the open decision with the store's own transaction. Admission, revocation, paging trims and the catalog commit are conditional `CreateEntry` writes. The filer applies them only when the condition is decided atomically in the store, or when this filer is the only writer the store can have:
 
-* FoundationDB and TiKV qualify today through `RefusesConflictingCommits`.
+* FoundationDB and TiKV qualify today through `RefusesConflictingCommits`, for paths their default store holds. A path a path-specific store serves does not qualify, since `RefusesConflictingCommits` answers false for any store other than the default.
 * Postgres and MySQL qualify once their stores implement `RefusesConflictingCommits` (phase 3). One transaction alone does not refuse a conflict there: `AbstractSqlStore` begins it at read committed and inserts by upsert, so two filers can both pass the compare and the later write wins. The compare has to lock the row it reads (`SELECT ... FOR UPDATE`), a write whose condition expects no entry has to use a plain `INSERT` so the unique key refuses the second writer, and both refusals have to surface as `ErrTransactionConflict`. The shared KV records that hard-link updates read and write inside the transaction need the same: `KvGet` reads without a lock, and `KvPut` falls back from a duplicate insert to an update. These refusals arrive while a statement runs, before the commit, and `runEntryTransaction` retries only a conflict from `CommitTransaction`, so it has to rerun such an attempt too. The rerun sees the other write, and the losing conditional write answers a precondition failure instead of an internal error.
 * An embedded store (LevelDB) qualifies only on a cluster whose lock ring has one filer, such as `weed mini` and `weed server`. Adding a filer to such a cluster while a channel holds uncommitted rows is unsupported; the table must be drained first.
 
-A new `CreateEntryRequest` flag, `require_fenced_condition`, makes the filer refuse a conditional write it cannot fence this way, so the gateway and worker never depend on filer configuration they cannot see. The per-table enable runs a fenced probe write and refuses when the filer rejects it.
+A new `CreateEntryRequest` flag, `require_fenced_condition`, makes the filer refuse a conditional write it cannot fence this way, so the gateway and worker never depend on filer configuration they cannot see. The per-table enable runs a fenced probe write on both the channel path and the catalog path, and refuses when the filer rejects either.
 
 ### Phases
 
