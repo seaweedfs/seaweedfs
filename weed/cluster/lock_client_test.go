@@ -959,3 +959,95 @@ func TestBlockingLockStopsWithItsContext(t *testing.T) {
 		t.Fatalf("returned %s after the context ended", elapsed)
 	}
 }
+
+// The pause after another owner answers starts at ContendedPause and doubles
+// to lockRetryPause, each less a random part of up to half of it.
+func TestContendedBackoffSchedule(t *testing.T) {
+	first := 20 * time.Millisecond
+	for n := 0; n < 40; n++ {
+		ceiling := lockRetryPause
+		if n < 6 {
+			ceiling = first << n
+		}
+		varied := false
+		previous := time.Duration(-1)
+		for i := 0; i < 50; i++ {
+			d := contendedBackoff(first, n)
+			if d <= ceiling/2 || d > ceiling {
+				t.Fatalf("pause %d is %s, want in (%s, %s]", n, d, ceiling/2, ceiling)
+			}
+			varied = varied || previous >= 0 && d != previous
+			previous = d
+		}
+		if !varied {
+			t.Fatalf("pause %d is always %s, want jitter", n, previous)
+		}
+	}
+}
+
+// handoffLockFiler says another owner holds the lock for its first busy
+// attempts, then grants it.
+type handoffLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	busy  int32
+	locks atomic.Int32
+}
+
+func (s *handoffLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	if s.locks.Add(1) <= s.busy {
+		return &filer_pb.LockResponse{Error: "lock already owned by other"}, nil
+	}
+	return &filer_pb.LockResponse{RenewToken: "tok", LockOwner: req.Owner}, nil
+}
+
+func (s *handoffLockFiler) DistributedUnlock(ctx context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+func takeHandedOffLock(t *testing.T, busy int32, contendedPause time.Duration) time.Duration {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &handoffLockFiler{busy: busy}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
+	go grpcServer.Serve(listener)
+	t.Cleanup(grpcServer.Stop)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	lc := NewLockClientVia(filer_pb.NewSeaweedFilerClient(conn))
+	lc.ContendedPause = contendedPause
+	started := time.Now()
+	lock, err := lc.NewBlockingLongLivedLockContext(context.Background(), "test-key", "test-owner", 0, 0)
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	elapsed := time.Since(started)
+	lock.Stop()
+	if got := server.locks.Load(); got != busy+1 {
+		t.Fatalf("%d attempts, want %d", got, busy+1)
+	}
+	return elapsed
+}
+
+// Without ContendedPause a lock held by another owner is retried every
+// second, as before.
+func TestContendedLockKeepsFixedPauseByDefault(t *testing.T) {
+	if elapsed := takeHandedOffLock(t, 2, 0); elapsed < 2*lockRetryPause {
+		t.Fatalf("took the lock after %s, want at least %s", elapsed, 2*lockRetryPause)
+	}
+}
+
+// With ContendedPause the lock is picked up soon after its owner lets go.
+func TestContendedLockBacksOffFromContendedPause(t *testing.T) {
+	// pauses of at most 10+20+40+80+160 ms
+	if elapsed := takeHandedOffLock(t, 5, 10*time.Millisecond); elapsed > lockRetryPause {
+		t.Fatalf("took the lock after %s, want under %s", elapsed, lockRetryPause)
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"path"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -144,7 +143,7 @@ func discardChannel(ctx context.Context, client filer_pb.SeaweedFilerClient, t T
 // deleteChannelEntry deletes the marked channel entry, naming the table
 // lock, so the rest of the root goes by an ordinary recursive delete.
 func deleteChannelEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table) error {
-	lock, err := cluster.NewLockClientVia(client).NewBlockingLongLivedLockContext(ctx, t.LockName(), lockOwner, 0, lockWait)
+	lock, err := NewLockClient(client).NewBlockingLongLivedLockContext(ctx, t.LockName(), lockOwner, 0, lockWait)
 	if err != nil {
 		return fmt.Errorf("take table lock %s: %w", t.LockName(), err)
 	}

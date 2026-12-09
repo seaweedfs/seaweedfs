@@ -20,7 +20,18 @@ const (
 	// mutationAttempts bounds the rereads of one channel mutation.
 	mutationAttempts = 16
 	retryPause       = 200 * time.Millisecond
+	// lockContendedPause is the first pause after another holder answers
+	// for the table lock; it doubles up to the lock client's fixed pause.
+	lockContendedPause = 20 * time.Millisecond
 )
+
+// NewLockClient takes row ingestion's table and worker locks through
+// client, retrying soon after another holder lets go.
+func NewLockClient(client filer_pb.SeaweedFilerClient) *cluster.LockClient {
+	lc := cluster.NewLockClientVia(client)
+	lc.ContendedPause = lockContendedPause
+	return lc
+}
 
 // Ingester admits batches into channels. One serves every table of a
 // process; it is safe for concurrent use.
@@ -147,7 +158,7 @@ func mutateChannelHeld(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			return state, err
 		}
 		if lock == nil {
-			if lock, err = cluster.NewLockClientVia(client).NewBlockingLongLivedLockContext(ctx, t.LockName(), lockOwner, 0, lockWait); err != nil {
+			if lock, err = NewLockClient(client).NewBlockingLongLivedLockContext(ctx, t.LockName(), lockOwner, 0, lockWait); err != nil {
 				return nil, fmt.Errorf("take table lock %s: %w", t.LockName(), err)
 			}
 			// The entry read before the lock was taken is written as is:

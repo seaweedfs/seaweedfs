@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,12 @@ type LockClient struct {
 	RequestContext func(context.Context) context.Context
 	// TokenSource supplies per-call filer authorization. A nil source preserves
 	// the existing anonymous behavior.
-	TokenSource     security.FilerTokenSource
+	TokenSource security.FilerTokenSource
+	// ContendedPause, when set before using the client, is the first pause
+	// of a blocking acquisition after another owner answers for the lock;
+	// each further such answer doubles it up to lockRetryPause, with jitter.
+	// Zero keeps the fixed lockRetryPause.
+	ContendedPause  time.Duration
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -196,6 +202,8 @@ type LiveLock struct {
 	lockTTL             time.Duration
 	consecutiveFailures int             // Track connection failures to trigger fallback
 	acquireDone         <-chan struct{} // ends the waits of a blocking acquisition; nil after it
+	acquiring           bool            // set during a blocking acquisition
+	contended           int             // "already owned" answers during this acquisition
 }
 
 // NewShortLivedLock creates a lock with a 5-second duration.
@@ -355,8 +363,8 @@ func (lc *LockClient) StartLongLivedLock(key string, owner string, onLockOwnerCh
 // waiter must pick it up promptly, otherwise cross-mount write handoff stalls
 // long enough to time out clients.
 func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWait time.Duration) error {
-	lock.acquireDone = ctx.Done()
-	defer func() { lock.acquireDone = nil }()
+	lock.acquireDone, lock.acquiring, lock.contended = ctx.Done(), true, 0
+	defer func() { lock.acquireDone, lock.acquiring = nil, false }()
 	started := time.Now()
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
@@ -429,15 +437,44 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 	return err
 }
 
-// pause spaces lock attempts, ending early when a blocking acquisition's
-// context does.
+const lockRetryPause = time.Second
+
 func (lock *LiveLock) pause() {
-	timer := time.NewTimer(time.Second)
+	lock.pauseFor(lockRetryPause)
+}
+
+// pauseFor spaces lock attempts, ending early when a blocking acquisition's
+// context does.
+func (lock *LiveLock) pauseFor(d time.Duration) {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 	case <-lock.acquireDone:
 	}
+}
+
+// contendedPause is the pause after another owner answered for the lock.
+func (lock *LiveLock) contendedPause() time.Duration {
+	if lock.lc.ContendedPause <= 0 || !lock.acquiring {
+		return lockRetryPause
+	}
+	d := contendedBackoff(lock.lc.ContendedPause, lock.contended)
+	lock.contended++
+	return d
+}
+
+// contendedBackoff is first doubled n times, capped at lockRetryPause, less
+// a random part of up to half of it.
+func contendedBackoff(first time.Duration, n int) time.Duration {
+	d := lockRetryPause
+	if n < 32 && first < lockRetryPause>>n {
+		d = first << n
+	}
+	if half := d / 2; half > 0 {
+		d -= rand.N(half)
+	}
+	return d
 }
 
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
@@ -452,10 +489,11 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 	if errorMessage != "" {
 		if strings.Contains(errorMessage, "lock already owned") {
 			glog.V(3).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
+			lock.pauseFor(lock.contendedPause())
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
+			lock.pause()
 		}
-		lock.pause()
 		return false, fmt.Errorf("%v", errorMessage)
 	}
 	if !granted {
