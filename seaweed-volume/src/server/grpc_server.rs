@@ -2884,20 +2884,29 @@ impl VolumeServer for VolumeGrpcService {
                             }
                         };
 
-                        let path = if info.is_ec_volume && info.ext != ".ecj" {
+                        // The staged copy is created in the task that owns its
+                        // guard, so a cancelled RPC cannot create it after the
+                        // guard has removed it.
+                        let (path, staged_file) = if info.is_ec_volume && info.ext != ".ecj" {
                             let staging = {
                                 let path = path.clone();
-                                tokio::task::spawn_blocking(move || ReceivingEcFile::begin(&path))
+                                tokio::task::spawn_blocking(move || {
+                                    let staging = ReceivingEcFile::begin(&path);
+                                    std::fs::File::create(&staging.staged).map(|f| (staging, f))
+                                })
                             };
-                            let staging = staging.await.map_err(|e| {
-                                Status::internal(format!("stage {}: {}", path, e))
-                            })?;
+                            let (staging, f) = staging
+                                .await
+                                .map_err(|e| Status::internal(format!("stage {}: {}", path, e)))?
+                                .map_err(|e| {
+                                    Status::internal(format!("failed to create file: {}", e))
+                                })?;
                             let staged = staging.staged.clone();
                             receiving_ec_file = Some(staging);
                             final_path = Some(path);
-                            staged
+                            (staged, Some(tokio::fs::File::from_std(f)))
                         } else {
-                            path
+                            (path, None)
                         };
 
                         // The mounted check above runs once; a volume can still
@@ -2914,9 +2923,12 @@ impl VolumeServer for VolumeGrpcService {
                             );
                         }
 
-                        let f = tokio::fs::File::create(&path).await.map_err(|e| {
-                            Status::internal(format!("failed to create file: {}", e))
-                        })?;
+                        let f = match staged_file {
+                            Some(f) => f,
+                            None => tokio::fs::File::create(&path).await.map_err(|e| {
+                                Status::internal(format!("failed to create file: {}", e))
+                            })?,
+                        };
                         target_file = Some(tokio::io::BufWriter::new(f));
                         file_path = Some(path);
                     }
