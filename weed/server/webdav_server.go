@@ -2,11 +2,13 @@ package weed_server
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -316,6 +318,66 @@ func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	return &inner
 }
 
+// contentTypeHandler answers a GET with the Content-Type PROPFIND reports as
+// DAV:getcontenttype (RFC 4918 15.5); webdav.Handler leaves it to
+// http.ServeContent, which guesses from the extension or the first bytes.
+func (h copyMoveGuardHandler) contentTypeHandler(w http.ResponseWriter) http.Handler {
+	next, ok := h.next.(*webdav.Handler)
+	if !ok {
+		return h.next
+	}
+	inner := *next
+	inner.FileSystem = contentTypeFS{FileSystem: inner.FileSystem, header: w.Header()}
+	return &inner
+}
+
+type contentTypeFS struct {
+	webdav.FileSystem
+	header http.Header
+}
+
+func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	wf, ok := file.(*WebDavFile)
+	if !ok || wf.info == nil || wf.info.IsDir() {
+		return file, err
+	}
+	// the entry Read serves, so the type, size and ETag belong to the bytes sent
+	entry, _, _, err := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name))
+	if err != nil || entry == nil {
+		wf.Close()
+		if err == nil || err == filer_pb.ErrNotFound {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	wf.entry = entry
+	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
+	if !served.fi.IsDir() {
+		f.header.Set("Content-Type", served.fi.contentType())
+	}
+	return served, nil
+}
+
+// servedFile answers Stat and Seek from the entry Read serves; WebDavFile
+// looks the path up again for each.
+type servedFile struct {
+	*WebDavFile
+	fi *FileInfo
+}
+
+func (f servedFile) Stat() (os.FileInfo, error) {
+	return f.fi, nil
+}
+
+func (f servedFile) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekEnd {
+		f.off = f.fi.Size() + offset
+		return f.off, nil
+	}
+	return f.WebDavFile.Seek(offset, whence)
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
 	// always answers 201, so OpenFile reports a replace on the request
@@ -365,6 +427,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	next := h.next
 	if r.Method == "MOVE" {
 		next = h.moveHandler(r)
+	}
+	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "POST" {
+		next = h.contentTypeHandler(w)
 	}
 	if r.Method == "MOVE" || r.Method == "COPY" {
 		// a foreign-host Destination is another server's problem: the webdav
@@ -447,6 +512,7 @@ type FileInfo struct {
 	modifiedTime time.Time
 	etag         string
 	md5          []byte // content MD5 when the filer has it
+	mimeType     string // Content-Type stored by S3 or filer uploads
 	isDirectory  bool
 	encrypted    bool // an S3 server-side encrypted file: the stored bytes are ciphertext
 }
@@ -464,6 +530,29 @@ func (fi *FileInfo) ETag(ctx context.Context) (string, error) {
 		return "", webdav.ErrNotImplemented
 	}
 	return `"` + fi.etag + `"`, nil
+}
+
+// contentType picks Content-Type the way filer GET does.
+func (fi *FileInfo) contentType() string {
+	if fi.mimeType != "" {
+		return fi.mimeType
+	}
+	if ctype := mime.TypeByExtension(path.Ext(fi.name)); ctype != "" {
+		return ctype
+	}
+	return "application/octet-stream"
+}
+
+// ContentType is DAV:getcontenttype. Without it, webdav reads the first 512
+// bytes of every listed file whose extension it does not know, to sniff a
+// type. webdav puts the value into the PROPFIND XML as is, and the stored type
+// is whatever header the uploader sent, so it comes back XML-escaped.
+func (fi *FileInfo) ContentType(ctx context.Context) (string, error) {
+	var escaped strings.Builder
+	if err := xml.EscapeText(&escaped, []byte(fi.contentType())); err != nil {
+		return "", err
+	}
+	return escaped.String(), nil
 }
 
 type WebDavFile struct {
@@ -891,6 +980,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		modifiedTime: time.Unix(entry.Attributes.Mtime, 0),
 		etag:         contentETag(entry),
 		md5:          contentMd5(entry),
+		mimeType:     entry.Attributes.Mime,
 		isDirectory:  entry.IsDirectory,
 		encrypted:    !entry.IsDirectory && entry.SSEType() != filer_pb.SSEType_NONE,
 	}

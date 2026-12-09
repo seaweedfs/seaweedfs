@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"errors"
-	"mime"
 	"net/http"
 	"os"
 	"path"
@@ -108,17 +107,4 @@ func encryptedBelow(ctx context.Context, fs webdav.FileSystem, name string, dept
 		}
 	}
 	return false, nil
-}
-
-// ContentType names an encrypted file's type from its extension; without it
-// webdav.Handler would read the file to sniff the type, and the refused read
-// would fail the whole PROPFIND.
-func (fi *FileInfo) ContentType(ctx context.Context) (string, error) {
-	if !fi.encrypted {
-		return "", webdav.ErrNotImplemented
-	}
-	if ctype := mime.TypeByExtension(path.Ext(fi.name)); ctype != "" {
-		return ctype, nil
-	}
-	return "application/octet-stream", nil
 }
