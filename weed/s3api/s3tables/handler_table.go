@@ -948,7 +948,6 @@ func (h *S3TablesHandler) listTablesInAllNamespaces(r *http.Request, client file
 	return tables, "", nil
 }
 
-// handleDeleteTable deletes a table from a namespace
 // handleDeleteTable deletes a table. A table with row ingestion enabled has
 // its channel closed first, without waiting for pending rows, and discarded
 // once the record is gone.
