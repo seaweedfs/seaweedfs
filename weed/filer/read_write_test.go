@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,4 +50,128 @@ func TestSaveInsideFilerStampsMd5OnLegacyEntry(t *testing.T) {
 
 	require.NoError(t, SaveInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "b.json", []byte("v1")))
 	assert.Equal(t, 1, client.updateCalls)
+}
+
+// An entry a mount, WebDAV or SFTP wrote holds its bytes in chunks. Saving
+// inline content over it must drop them: left beside the new content, they
+// are an older version of the file that the filer's HTTP GET, SFTP and S3
+// serve, while the filer itself loads the new content.
+func TestSaveInsideFilerDropsChunks(t *testing.T) {
+	ctx := context.Background()
+	client := newFakeFilerConfClient()
+	old := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 2 << 20}
+	client.entries[client.key(DirectoryEtcSeaweedFS, "c.json")] = &filer_pb.Entry{
+		Name:       "c.json",
+		Chunks:     []*filer_pb.FileChunk{old},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20},
+	}
+
+	require.NoError(t, SaveInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "c.json", []byte("v2")))
+
+	stored := client.entries[client.key(DirectoryEtcSeaweedFS, "c.json")]
+	assert.Empty(t, stored.GetChunks())
+	assert.Equal(t, []byte("v2"), stored.Content)
+	assert.Equal(t, uint64(2), FileSize(stored))
+}
+
+// The same holds when the content is already the one being saved: an entry
+// left with both by an earlier write is repaired, not skipped.
+func TestSaveInsideFilerDropsChunksBesideIdenticalContent(t *testing.T) {
+	ctx := context.Background()
+	client := newFakeFilerConfClient()
+	client.entries[client.key(DirectoryEtcSeaweedFS, "d.json")] = &filer_pb.Entry{
+		Name:       "d.json",
+		Content:    []byte("v1"),
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20, Md5: util.Md5([]byte("v1"))},
+	}
+
+	require.NoError(t, SaveInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "d.json", []byte("v1")))
+
+	assert.Equal(t, 1, client.updateCalls)
+	stored := client.entries[client.key(DirectoryEtcSeaweedFS, "d.json")]
+	assert.Empty(t, stored.GetChunks())
+	assert.Equal(t, uint64(2), FileSize(stored))
+}
+
+// A file a mount, WebDAV or SFTP wrote holds its bytes only in chunks.
+// ReadInsideFiler must not return it as empty: a caller that changes what it
+// read and saves it back would replace the whole file with its own change.
+func TestReadInsideFilerRefusesChunkOnlyEntry(t *testing.T) {
+	ctx := context.Background()
+	client := newFakeFilerConfClient()
+	client.entries[client.key(DirectoryEtcSeaweedFS, "e.json")] = &filer_pb.Entry{
+		Name:       "e.json",
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20},
+	}
+
+	_, err := ReadInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "e.json")
+	assert.ErrorIs(t, err, ErrDataInChunks)
+}
+
+// An entry an earlier save left with both content and chunks is read by its
+// content, which is what the filer loads, and the next save drops the chunks.
+func TestReadInsideFilerReadsContentBesideChunks(t *testing.T) {
+	ctx := context.Background()
+	client := newFakeFilerConfClient()
+	client.entries[client.key(DirectoryEtcSeaweedFS, "f.json")] = &filer_pb.Entry{
+		Name:       "f.json",
+		Content:    []byte("v1"),
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20},
+	}
+
+	content, err := ReadInsideFiler(ctx, client, DirectoryEtcSeaweedFS, "f.json")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("v1"), content)
+}
+
+// fakeFilerClient serves a fakeFilerConfClient as a filer_pb.FilerClient.
+type fakeFilerClient struct{ *fakeFilerConfClient }
+
+func (c fakeFilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(c.fakeFilerConfClient)
+}
+func (c fakeFilerClient) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
+func (c fakeFilerClient) GetDataCenter() string                          { return "" }
+
+// Adding or removing a mount reads the mapping, changes it and saves it back. A mapping
+// held only in chunks must be refused, not rewritten to hold only the new
+// mount while its existing mounts are freed with the chunks.
+func TestInsertMountMappingRefusesChunkOnlyMapping(t *testing.T) {
+	client := newFakeFilerConfClient()
+	key := client.key(DirectoryEtcRemote, REMOTE_STORAGE_MOUNT_FILE)
+	chunk := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 120}
+	client.entries[key] = &filer_pb.Entry{
+		Name:       REMOTE_STORAGE_MOUNT_FILE,
+		Chunks:     []*filer_pb.FileChunk{chunk},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 120},
+	}
+
+	err := InsertMountMapping(fakeFilerClient{client}, "/buckets/new", &remote_pb.RemoteStorageLocation{Name: "s3", Bucket: "b", Path: "/"})
+	require.ErrorIs(t, err, ErrDataInChunks)
+	err = DeleteMountMapping(fakeFilerClient{client}, "/buckets/old")
+	require.ErrorIs(t, err, ErrDataInChunks)
+	assert.Equal(t, 0, client.updateCalls)
+	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())
+}
+
+// Clearing a bucket's read-only flag reads filer.conf, changes it and saves
+// it back. The filer enforces rules held only in chunks, so the read must
+// refuse them rather than report the flag as not set.
+func TestClearBucketReadOnlyRefusesChunkOnlyFilerConf(t *testing.T) {
+	client := newFakeFilerConfClient()
+	key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+	chunk := &filer_pb.FileChunk{FileId: "3,01637037d6", Size: 2 << 20}
+	client.entries[key] = &filer_pb.Entry{
+		Name:       FilerConfName,
+		Chunks:     []*filer_pb.FileChunk{chunk},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20},
+	}
+
+	_, err := ClearBucketReadOnly(context.Background(), client, "/buckets", "a")
+	require.ErrorIs(t, err, ErrDataInChunks)
+	assert.Equal(t, 0, client.updateCalls)
+	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())
 }

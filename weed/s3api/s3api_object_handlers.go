@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -1259,46 +1258,27 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 	rangeParseTime = time.Since(tRangeParse)
 
 	// For small files stored inline in entry.Content - validate BEFORE setting headers
-	if len(entry.Content) > 0 && totalSize == int64(len(entry.Content)) {
-		if isRangeRequest {
-			// Safely convert int64 to int for slice indexing - validate BEFORE WriteHeader
-			// Use MaxInt32 for portability across 32-bit and 64-bit platforms
-			if offset < 0 || offset > int64(math.MaxInt32) || size < 0 || size > int64(math.MaxInt32) {
-				// Early validation error: write S3-compliant error response
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return newStreamErrorWithResponse(fmt.Errorf("range too large for platform: offset=%d, size=%d", offset, size))
-			}
-			start := int(offset)
-			end := start + int(size)
+	if len(entry.Content) > 0 && (totalSize == int64(len(entry.Content)) || entry.IsInlineFile()) {
+		if !isRangeRequest {
+			offset, size = 0, totalSize
+		} else if offset < 0 || size < 0 || offset > totalSize-size {
 			// Bounds check (should already be validated, but double-check) - BEFORE WriteHeader
-			if start < 0 || start > len(entry.Content) || end > len(entry.Content) || end < start {
-				// Early validation error: write S3-compliant error response
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return newStreamErrorWithResponse(fmt.Errorf("invalid range for inline content: start=%d, end=%d, len=%d", start, end, len(entry.Content)))
-			}
-			// Validation passed - now set headers and write
-			s3a.setResponseHeaders(w, r, entry, totalSize)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+			return newStreamErrorWithResponse(fmt.Errorf("invalid range for inline content: offset=%d, size=%d, total=%d", offset, size, totalSize))
+		}
+		s3a.setResponseHeaders(w, r, entry, totalSize)
+		if isRangeRequest {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+size-1, totalSize))
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 			w.WriteHeader(http.StatusPartialContent)
-			written, err := w.Write(entry.Content[start:end])
-			if written > 0 {
-				BucketTrafficSent(int64(written), r)
-			}
-			if err != nil {
-				BucketReadAborted(err, r)
-				return newStreamErrorWithResponse(err)
-			}
-			return nil
+		} else {
+			w.WriteHeader(http.StatusOK)
 		}
-		// Non-range request for inline content
-		s3a.setResponseHeaders(w, r, entry, totalSize)
-		w.WriteHeader(http.StatusOK)
-		written, err := w.Write(entry.Content)
-		if written > 0 {
-			BucketTrafficSent(int64(written), r)
+		cw := &countingWriter{w: w}
+		err := filer.WriteInlineContent(cw, entry.Content, offset, size)
+		if cw.written > 0 {
+			BucketTrafficSent(cw.written, r)
 		}
 		if err != nil {
 			BucketReadAborted(err, r)

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/google/uuid"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -42,6 +43,14 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	if req.MetadataLocation != "" && !catalogAssignedLocation(r.Context()) {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrClientTableLocation.Error())
 		return ErrClientTableLocation
+	}
+	var schema *iceberg.Schema
+	if req.Format == FormatIceberg {
+		var err error
+		if schema, err = req.Metadata.IcebergSchema(); err != nil {
+			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+			return err
+		}
 	}
 
 	target, err := h.authorizeCreateTable(w, r, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, false)
@@ -138,6 +147,28 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 	if metadataLocation == "" && req.Format == FormatIceberg {
 		warehouseLocation = fmt.Sprintf("s3://%s/%s/%s-%s", bucketName, namespaceName, tableName, uuid.NewString())
 	}
+	// An Iceberg table the catalog did not create keeps a UUID from here on, so
+	// every load and commit sees the same table, and gets its first metadata
+	// when it declares a schema.
+	tableMetadata := req.Metadata
+	if warehouseLocation != "" && (req.Metadata == nil || len(req.Metadata.FullMetadata) == 0) {
+		var icebergMetadata IcebergMetadata
+		if req.Metadata != nil && req.Metadata.Iceberg != nil {
+			icebergMetadata = *req.Metadata.Iceberg
+		}
+		tableUUID, parseErr := uuid.Parse(icebergMetadata.TableUUID)
+		if parseErr != nil {
+			tableUUID = uuid.New()
+		}
+		icebergMetadata.TableUUID = tableUUID.String()
+		tableMetadata = &TableMetadata{Iceberg: &icebergMetadata}
+		if schema != nil {
+			if tableMetadata.FullMetadata, err = newIcebergMetadata(schema, warehouseLocation, tableUUID); err != nil {
+				h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, fmt.Sprintf("invalid schema: %v", err))
+				return err
+			}
+		}
+	}
 	root := CatalogRecordRoot(bucketName, tablePath, metadataLocation, warehouseLocation)
 	if err := h.refuseClaimedLocation(w, r, filerClient, bucketName, tablePath, root); err != nil {
 		return err
@@ -161,7 +192,7 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		VersionToken:      versionToken,
 		MetadataVersion:   max(req.MetadataVersion, 1),
 		MetadataLocation:  metadataLocation,
-		Metadata:          req.Metadata,
+		Metadata:          tableMetadata,
 		WarehouseLocation: warehouseLocation,
 	}
 

@@ -58,6 +58,12 @@ func (wfs *WFS) loadFilerConf() error {
 
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		content, err := filer.ReadInsideFiler(ctx, client, confDir, confName)
+		if errors.Is(err, filer.ErrDataInChunks) {
+			// Answered here: failover would replace it with another filer's error.
+			glog.Warningf("fuse filer conf %s: %v", confFullName, err)
+			wfs.FilerConf = nil
+			return nil
+		}
 		if err != nil {
 			return err
 		}
