@@ -1096,6 +1096,50 @@ func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
 	}
 }
 
+// A table update that lands past the snapshot's grace keeps the topic's lock,
+// which every log delete takes, until readers' cached views hold the
+// snapshot, so its own cleanup deletes nothing before then.
+func TestTopicTableLateTableUpdateKeepsTheGrace(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+
+	var elapsed atomic.Int64
+	clock, sleep := appendClock, appendSleep
+	t.Cleanup(func() { appendClock, appendSleep = clock, sleep })
+	appendClock = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
+	appendSleep = func(_ context.Context, d time.Duration) { elapsed.Add(int64(d)) }
+	var landed time.Time
+	f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+		// the update reaches the filer two graces after the snapshot was stamped
+		elapsed.Add(int64(2 * topictable.LogDeleteGrace))
+		landed = appendClock()
+		return nil
+	}
+	var deletes []time.Time
+	f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+		if req.Directory == topic.PartitionDir(f.topic, p) {
+			deletes = append(deletes, appendClock())
+		}
+	}
+
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	if len(deletes) == 0 {
+		t.Fatal("the cleanup deleted nothing once readers held the snapshot")
+	}
+	for _, at := range deletes {
+		if at.Before(landed.Add(topictable.ViewRefresh)) {
+			t.Fatalf("a log file went %v after the table update, within the %v readers' views lag", at.Sub(landed), topictable.ViewRefresh)
+		}
+	}
+}
+
 // A run whose topic leaves the table, or whose table is dropped or replaced,
 // after its cleanup started deletes no further log file: each delete checks
 // the lock, topic.conf and the table again first.

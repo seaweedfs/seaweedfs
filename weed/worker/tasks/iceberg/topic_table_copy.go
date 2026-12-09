@@ -152,7 +152,20 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return checkTopicTableOwner(current, t, tt)
 	})
 	done = true
+	if err == nil && result.committed {
+		holdPastLateSnapshot(ctx, out.stamped, appendClock())
+	}
 	return result, err
+}
+
+// holdPastLateSnapshot keeps the topic's lock, which every log delete takes,
+// until readers' cached views hold a snapshot stamped at stamped and visible
+// by visible, when its LogDeleteGrace would otherwise end before that.
+func holdPastLateSnapshot(ctx context.Context, stamped, visible time.Time) {
+	seen := visible.Add(topictable.ViewRefresh)
+	if stamped.Add(topictable.LogDeleteGrace).Before(seen) {
+		appendSleep(ctx, seen.Sub(appendClock()))
+	}
 }
 
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot
