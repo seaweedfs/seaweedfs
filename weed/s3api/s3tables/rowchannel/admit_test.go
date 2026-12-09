@@ -403,7 +403,7 @@ func TestVolumeAssignment(t *testing.T) {
 		return &filer_pb.AssignVolumeResponse{Error: "resolves to ttl 60s", ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED}, nil
 	})
 	v := volumeBlobs{filer: testFiler{fs.Client}}
-	_, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "010"}, []byte("data"))
+	_, _, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "010"}, []byte("data"))
 	if !errors.Is(err, filer_pb.ErrTtlNotAllowed) {
 		t.Fatalf("upload under a ttl rule: %v", err)
 	}
@@ -628,7 +628,7 @@ func TestVolumeReadEndsWithRequest(t *testing.T) {
 	fs := s3tablestest.Start(t)
 	fs.ServeVolumes(t)
 	v := volumeBlobs{filer: testFiler{fs.Client}}
-	chunks, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "000"}, []byte("data"))
+	chunks, _, err := v.put(context.Background(), "/etc/s3tables/ingest/o/u/i/batches/b", placement{collection: "tb", replication: "000"}, []byte("data"))
 	if err != nil {
 		t.Fatal(err)
 	}

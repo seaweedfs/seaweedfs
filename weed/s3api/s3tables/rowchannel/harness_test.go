@@ -62,13 +62,13 @@ func (m *memBlobs) setOnGet(hook func(string, []byte) []byte) {
 	m.onGet = hook
 }
 
-func (m *memBlobs) put(_ context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, error) {
+func (m *memBlobs) put(_ context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
 	m.mu.Lock()
 	hook := m.onPut
 	m.mu.Unlock()
 	if hook != nil {
 		if err := hook(fullPath); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	m.mu.Lock()
@@ -76,7 +76,12 @@ func (m *memBlobs) put(_ context.Context, fullPath string, at placement, content
 	m.puts = append(m.puts, blobPut{path: fullPath, at: at})
 	fid := fmt.Sprintf("%d,%08x", len(m.puts), len(m.puts))
 	m.files[fid] = append([]byte(nil), content...)
-	return []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(content))}}, nil
+	discard := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.files, fid)
+	}
+	return []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(content))}}, discard, nil
 }
 
 func (m *memBlobs) get(_ context.Context, entry *filer_pb.Entry) ([]byte, error) {
