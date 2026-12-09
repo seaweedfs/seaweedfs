@@ -101,7 +101,7 @@ wait_for_no_sw_block_k8s() {
     local residue
     residue="$(
       {
-        kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount -A -o name
+        kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount,role,rolebinding -A -o name
         kubectl get storageclass,csidriver,clusterrole,clusterrolebinding -o name
       } 2>/dev/null | grep -E '(sw-block|seaweed-block|block\.csi\.seaweedfs\.com)' || true
     )"
