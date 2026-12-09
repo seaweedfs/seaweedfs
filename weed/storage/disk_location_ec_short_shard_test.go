@@ -82,6 +82,15 @@ func TestLoadAllEcShardsSkipsShortShardByMajorityWithoutVifSize(t *testing.T) {
 	assertEcShardsMounted(t, l, vid, base, []int{0, 7, 11}, []int{4})
 }
 
+func TestLoadAllEcShardsMajorityIgnoresEmptyShardFiles(t *testing.T) {
+	const vid = needle.VolumeId(84)
+	const shardSize = int64(3 * 1024 * 1024)
+	l, base := loadShortShardFixture(t, vid, 0, map[int]int64{
+		0: shardSize, 1: shardSize, 2: shardSize / 3, 3: 0,
+	})
+	assertEcShardsMounted(t, l, vid, base, []int{0, 1}, []int{2})
+}
+
 func TestLoadAllEcShardsKeepsShardsWithoutVifSizeOrMajority(t *testing.T) {
 	const vid = needle.VolumeId(83)
 	const shardSize = int64(3 * 1024 * 1024)
