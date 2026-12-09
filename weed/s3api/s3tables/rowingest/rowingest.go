@@ -85,6 +85,8 @@ func (v *Validator) Decode(format Format, payload []byte) (*Batch, error) {
 	switch format {
 	case FormatJSON:
 		rows, err = v.decodeJSON(payload, builder)
+	case FormatAvro:
+		rows, err = v.decodeAvro(payload, builder, v.compileAvroPlan)
 	default:
 		return nil, &Error{Reason: fmt.Sprintf("payload format %q is not supported", format)}
 	}
