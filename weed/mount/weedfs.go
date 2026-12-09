@@ -261,15 +261,21 @@ type WFS struct {
 	// the shutdown flush has begun.
 	shuttingDown atomic.Bool
 
-	// metaFollowWg tracks the metadata subscription goroutine and
-	// metaFollowCancel ends it. Unmount closes the meta cache the follow writes
-	// into, so it has to be joined first: an event that lands after the cache
-	// is closed is the mount aborting on its own way out.
+	// metaFollowCancel ends the metadata subscription goroutine and
+	// metaFollowDone is closed once it has returned. Unmount closes the meta
+	// cache the follow writes into, so it has to be joined first: an event that
+	// lands after the cache is closed is the mount aborting on its own way out.
+	// Each subscription has a done channel of its own, so the next one, started
+	// after a rolled back handover, never shares a join with a stop that gave
+	// up waiting on the last one.
 	metaFollowMu     sync.Mutex
 	metaFollowCancel context.CancelFunc
-	metaFollowWg     sync.WaitGroup
-	// metaFollowers counts the subscription goroutines metaFollowWg tracks,
-	// for a caller that must not wait: a handover exports only at zero.
+	metaFollowDone   chan struct{}
+	// metaFollowClosed is set by the unmount's stopMetadataFollow: no
+	// subscription starts after it, a rolled back handover's included.
+	metaFollowClosed bool
+	// metaFollowers counts the running subscription goroutines, for a caller
+	// that must not wait: a handover exports only at zero.
 	metaFollowers atomic.Int32
 	// metaFollowResuming is set while a rolled back handover waits to start
 	// the subscription again (see resumeMetadataFollowLater).
@@ -279,6 +285,9 @@ type WFS struct {
 	metaFollower *meta_cache.MetadataFollower
 	// resumeFollowHook replaces the subscription start in tests.
 	resumeFollowHook func(start time.Time, follower *meta_cache.MetadataFollower)
+	// subscribeHook replaces the subscription's body in tests, run by the
+	// same start and stop as the filer subscription.
+	subscribeHook func(ctx context.Context)
 	// background is the gate of the writers that start flushes on their own,
 	// see handover_quiesce.go.
 	background backgroundGate
@@ -679,19 +688,31 @@ func (wfs *WFS) metadataFollowStart() time.Time {
 // current, tracked so unmount can end it. See stopMetadataFollow.
 func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.MetadataFollower) {
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 
-	// Publish the handle and bump the counter under one lock: stopMetadataFollow
-	// waits only on the counter it read, so an Add that lands after its Wait
-	// would let the join report success with the follow still running.
+	// Publish the handle with its done channel and bump the counter under one
+	// lock, so stopMetadataFollow waits for the subscription it cancels. One
+	// subscription starts at a time: the mount's, and ResumeMetadataFollow's
+	// once the one it waited on has ended. None starts after the unmount
+	// stopped the follow.
 	wfs.metaFollowMu.Lock()
+	if wfs.metaFollowClosed {
+		wfs.metaFollowMu.Unlock()
+		cancel()
+		return
+	}
 	wfs.metaFollowCancel = cancel
-	wfs.metaFollowWg.Add(1)
+	wfs.metaFollowDone = done
 	wfs.metaFollowers.Add(1)
 	wfs.metaFollowMu.Unlock()
 
 	go func() {
-		defer wfs.metaFollowWg.Done()
+		defer close(done)
 		defer wfs.metaFollowers.Add(-1)
+		if wfs.subscribeHook != nil {
+			wfs.subscribeHook(ctx)
+			return
+		}
 		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, wfs.subscriptionCredentials(), func(lastTsNs int64, err error) {
 			glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
 			// A subscription gap may have dropped events.
@@ -716,35 +737,41 @@ func (wfs *WFS) distrustCachedListings() {
 
 // metadataFollowStopWait bounds the unmount wait for the metadata follow to
 // unwind. A subscriber stuck in a read against an unreachable filer must not
-// hold up an unmount; the closed-cache path covers the event it misses.
-const metadataFollowStopWait = 5 * time.Second
+// hold up an unmount; the closed-cache path covers the event it misses. A test
+// may shorten it.
+var metadataFollowStopWait = 5 * time.Second
 
-// stopMetadataFollow ends the metadata subscription and waits for its
-// goroutine, so nothing is left writing into the meta cache when it closes.
-// Safe to call more than once and before the follow ever started.
+// stopMetadataFollow ends the metadata subscription for good and waits for
+// its goroutine, so nothing is left writing into the meta cache when it
+// closes. Safe to call more than once and before the follow ever started.
 func (wfs *WFS) stopMetadataFollow() {
+	wfs.metaFollowMu.Lock()
+	wfs.metaFollowClosed = true
+	wfs.metaFollowMu.Unlock()
 	wfs.stopMetadataFollowWait()
 }
 
-// stopMetadataFollowWait is stopMetadataFollow that tells whether the
-// goroutine ended within metadataFollowStopWait.
+// stopMetadataFollowWait cancels the metadata subscription and tells whether
+// its goroutine ended within metadataFollowStopWait. It waits for the last
+// subscription started even when an earlier stop already cancelled it, as a
+// handover that gave up on it did: that one may still be running.
 func (wfs *WFS) stopMetadataFollowWait() bool {
 	wfs.metaFollowMu.Lock()
-	cancel := wfs.metaFollowCancel
+	cancel, done := wfs.metaFollowCancel, wfs.metaFollowDone
 	wfs.metaFollowCancel = nil
 	wfs.metaFollowMu.Unlock()
-	if cancel == nil {
+	if cancel != nil {
+		cancel()
+	}
+	if done == nil {
+		// Never started, or a cancel installed without its goroutine.
 		return true
 	}
-	cancel()
 
-	stopped := make(chan struct{})
-	go func() {
-		wfs.metaFollowWg.Wait()
-		close(stopped)
-	}()
+	// Wait here, not in a goroutine of its own: one that gave up would still
+	// be waiting when the next subscription starts.
 	select {
-	case <-stopped:
+	case <-done:
 		return true
 	case <-time.After(metadataFollowStopWait):
 		glog.Warningf("metadata subscriber did not stop within %v", metadataFollowStopWait)

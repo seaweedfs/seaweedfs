@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -557,11 +558,12 @@ func TestHandoverFilerInCommonAccepted(t *testing.T) {
 // pauses.
 func TestHandoverRollbackDoesNotWaitForAStuckSubscription(t *testing.T) {
 	r := newHandoverRig(t, HandoverOptions{})
-	r.src.metaFollowWg.Add(1) // a subscription that does not end
+	stuck := make(chan struct{}) // a subscription that does not end
+	r.src.metaFollowDone = stuck
 	released := false
 	defer func() {
 		if !released {
-			r.src.metaFollowWg.Done()
+			close(stuck)
 		}
 	}()
 
@@ -582,8 +584,189 @@ func TestHandoverRollbackDoesNotWaitForAStuckSubscription(t *testing.T) {
 	}
 
 	released = true
-	r.src.metaFollowWg.Done()
+	close(stuck)
 	r.requireRolledBack("Stop", "Start")
+}
+
+// A handover refused because the subscription did not stop in time leaves no
+// goroutine waiting on that subscription: the rollback starts the next one,
+// through the start the mount uses, once the stuck one ends, and every later
+// handover finds a subscription it can stop. A stop that gave up used to leave
+// a goroutine in a WaitGroup Wait, and the next subscription's Add made that
+// Wait panic with "WaitGroup is reused before previous Wait has returned",
+// which took the mount down.
+func TestHandoverRollbackLeavesNothingWaitingOnAStuckSubscription(t *testing.T) {
+	saved := metadataFollowStopWait
+	metadataFollowStopWait = 20 * time.Millisecond
+	t.Cleanup(func() { metadataFollowStopWait = saved })
+
+	r := newHandoverRig(t, HandoverOptions{})
+	// Subscriptions that end only when released, whatever their context says.
+	var mu sync.Mutex
+	var releases []chan struct{}
+	closing := false
+	started := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(releases)
+	}
+	release := func(i int) {
+		mu.Lock()
+		defer mu.Unlock()
+		close(releases[i])
+	}
+	r.src.resumeFollowHook = nil
+	r.src.subscribeHook = func(ctx context.Context) {
+		ch := make(chan struct{})
+		mu.Lock()
+		if closing {
+			mu.Unlock()
+			return
+		}
+		releases = append(releases, ch)
+		mu.Unlock()
+		<-ch
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		closing = true
+		for _, ch := range releases {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	})
+	r.src.followMetadataUpdates(time.Now(), r.src.metaFollower)
+
+	for i := 0; i < 20; i++ {
+		_, _, err := r.takeover(testMountDir)
+		requireRefused(t, err, "did not stop")
+		r.waitIdle()
+		if s := stopMetadataFollowWaiters(); s != "" {
+			t.Fatalf("handover %d: a stop that gave up left a goroutine waiting on the subscription:\n%s", i, s)
+		}
+		release(i)
+		deadline := time.Now().Add(10 * time.Second)
+		for started() != i+2 || r.src.metaFollowResuming.Load() || r.src.metaFollowers.Load() != 1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("handover %d: the subscription did not start again (%d started, resuming %v, %d running)",
+					i, started(), r.src.metaFollowResuming.Load(), r.src.metaFollowers.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	release(started() - 1)
+	if !r.src.stopMetadataFollowWait() {
+		t.Fatal("the last subscription did not stop once released")
+	}
+	if n := r.src.metaFollowers.Load(); n != 0 {
+		t.Fatalf("%d subscriptions still running", n)
+	}
+}
+
+// An unmount while a rolled back handover waits for the stuck subscription to
+// end joins that subscription before the meta cache closes, and no
+// subscription starts after it: the resume finds the follow stopped for good.
+func TestUnmountDuringAHandoverRollbackJoinsTheStuckSubscription(t *testing.T) {
+	saved := metadataFollowStopWait
+	metadataFollowStopWait = 20 * time.Millisecond
+	t.Cleanup(func() { metadataFollowStopWait = saved })
+
+	r := newHandoverRig(t, HandoverOptions{})
+	var mu sync.Mutex
+	var releases []chan struct{}
+	closing := false
+	r.src.resumeFollowHook = nil
+	r.src.subscribeHook = func(ctx context.Context) {
+		ch := make(chan struct{})
+		mu.Lock()
+		if closing {
+			mu.Unlock()
+			return
+		}
+		releases = append(releases, ch)
+		mu.Unlock()
+		<-ch
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		closing = true
+		for _, ch := range releases {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	})
+	started := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(releases)
+	}
+	r.src.followMetadataUpdates(time.Now(), r.src.metaFollower)
+
+	_, _, err := r.takeover(testMountDir)
+	requireRefused(t, err, "did not stop")
+	r.waitIdle()
+	if !r.src.metaFollowResuming.Load() {
+		t.Fatal("the rollback is not waiting to start the subscription again")
+	}
+
+	metadataFollowStopWait = 10 * time.Second
+	unmounted := make(chan struct{})
+	go func() {
+		r.src.stopMetadataFollow()
+		close(unmounted)
+	}()
+	select {
+	case <-unmounted:
+		t.Fatal("the unmount did not wait for the subscription the handover gave up on")
+	case <-time.After(100 * time.Millisecond):
+	}
+	mu.Lock()
+	close(releases[0])
+	mu.Unlock()
+	select {
+	case <-unmounted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unmount did not return once the subscription ended")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for r.src.metaFollowResuming.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the rollback's resume did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n, running := started(), r.src.metaFollowers.Load(); n != 1 || running != 0 {
+		t.Fatalf("after the unmount: %d subscriptions started, %d running; want 1 and 0", n, running)
+	}
+}
+
+// stopMetadataFollowWaiters returns the stacks of the goroutines that are in
+// stopMetadataFollowWait, or "".
+func stopMetadataFollowWaiters() string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	var waiting []string
+	for _, block := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(block, "(*WFS).stopMetadataFollowWait") {
+			waiting = append(waiting, block)
+		}
+	}
+	return strings.Join(waiting, "\n\n")
 }
 
 // A successor that cannot import the state makes the old side roll back, the
