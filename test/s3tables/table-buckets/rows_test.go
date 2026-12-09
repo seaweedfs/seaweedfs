@@ -194,3 +194,57 @@ func TestRowIngestionPermissions(t *testing.T) {
 	result, err = wrongSecret.PutRows(tableARN, "", "JSON", payload)
 	requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "")
 }
+
+// An identity granted the row actions only by attached IAM policies is
+// authorized by them, and a table policy Deny still refuses it.
+func TestRowIngestionAttachedPolicies(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+	configPath := filepath.Join(t.TempDir(), "iam.json")
+	allow := func(name, actions string) string {
+		return fmt.Sprintf(`{"name": %q, "document": {"Version": "2012-10-17", "Statement": [
+      {"Effect": "Allow", "Action": [%s], "Resource": ["arn:aws:s3tables:*:*:bucket/*/table/*"]}]}}`, name, actions)
+	}
+	putActions := `"s3tables:GetTableData", "s3tables:PutTableData", "s3tables:GetTableMetadataLocation", "s3tables:UpdateTableMetadataLocation"`
+	config := fmt.Sprintf(`{
+  "sts": {"tokenDuration": "1h", "maxSessionLength": "12h", "issuer": "seaweedfs-sts", "signingKey": %q},
+  "identities": [
+    {"name": "admin", "credentials": [{"accessKey": %q, "secretKey": %q}], "actions": ["Admin", "Read", "Write", "List", "Tagging"]},
+    {"name": "attached", "credentials": [{"accessKey": "attached", "secretKey": "attached-secret"}], "policyNames": ["RowsWriter"]},
+    {"name": "attached-partial", "credentials": [{"accessKey": "attached-partial", "secretKey": "attached-partial-secret"}], "policyNames": ["RowsPartial"]}
+  ],
+  "policy": {"defaultEffect": "Deny", "storeType": "memory"},
+  "policies": [%s, %s]
+}`, testIAMSigningKey, testAccessKey, testSecretKey,
+		allow("RowsWriter", putActions+`, "s3tables:GetChannel"`),
+		allow("RowsPartial", `"s3tables:GetTableData", "s3tables:PutTableData", "s3tables:GetTableMetadataLocation"`))
+	require.NoError(t, os.WriteFile(configPath, []byte(config), 0644))
+
+	cluster, err := startMiniClusterWithExtraArgs(t, []string{"-s3.config=" + configPath, "-s3.iam.config=" + configPath})
+	require.NoError(t, err)
+	defer cluster.Stop()
+
+	admin := NewS3TablesClient(cluster.s3Endpoint, testRegion, testAccessKey, testSecretKey)
+	attached := NewS3TablesClient(cluster.s3Endpoint, testRegion, "attached", "attached-secret")
+	partial := NewS3TablesClient(cluster.s3Endpoint, testRegion, "attached-partial", "attached-partial-secret")
+	bucketARN, tableARN := createRowsTable(t, admin, "rows-iam")
+	missingARN := strings.TrimSuffix(tableARN, "/events") + "/missing"
+	payload := []byte("{\"id\":1}\n")
+
+	result, err := attached.PutRows(tableARN, "", "JSON", payload)
+	requireRowsError(t, result, err, http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+	result, err = attached.PutRows(missingARN, "", "JSON", payload)
+	requireRowsError(t, result, err, http.StatusNotFound, s3tables.ErrCodeNotFoundException, "table not found")
+	result, err = attached.GetChannel(tableARN, "")
+	requireRowsError(t, result, err, http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+	for _, arn := range []string{tableARN, missingARN} {
+		result, err = partial.PutRows(arn, "", "JSON", payload)
+		requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+	}
+
+	require.NoError(t, admin.PutTablePolicy(bucketARN, []string{"ns"}, "events",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3tables:PutTableData","Resource":"*"}]}`))
+	result, err = attached.PutRows(tableARN, "", "JSON", payload)
+	requireRowsError(t, result, err, http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+}

@@ -48,6 +48,22 @@ func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identit
 	return len(identityPolicyNames) > 0
 }
 
+// iamGrant reports whether the caller's IAM policies allow action on resource.
+type iamGrant func(action, resource string) bool
+
+// iamGrantFor is the caller's IAM grant, or nil for a caller shouldUseIAM keeps
+// on inline actions.
+func (h *S3TablesHandler) iamGrantFor(r *http.Request) iamGrant {
+	policyNames := getIdentityPolicyNames(r)
+	if !h.shouldUseIAM(r, getIdentityActions(r), policyNames) {
+		return nil
+	}
+	return func(action, resource string) bool {
+		allowed, err := h.authorizeIAMAction(r, policyNames, action, nil, resource)
+		return err == nil && allowed
+	}
+}
+
 // defaultAllowFor reports whether the open-by-default fallback applies: only for
 // trusted tooling or when no principal was resolved at all. A resolved identity
 // — the configured anonymous identity included — is scoped by its grant and

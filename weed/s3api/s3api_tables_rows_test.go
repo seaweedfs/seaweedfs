@@ -18,13 +18,18 @@ import (
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -299,19 +304,24 @@ func TestRowsPermissions(t *testing.T) {
 	})
 }
 
+var rowsTestBucketPath = url.PathEscape("arn:aws:s3tables:us-east-1:000000000000:bucket/" + rowsTestBucket)
+
 // putRowsTablePolicy stores policy on rows-bucket/ns/events through the REST
 // route, as the admin routing-test identity.
 func putRowsTablePolicy(t *testing.T, router http.Handler, policy string) {
+	putRowsPolicy(t, router, "/tables/"+rowsTestBucketPath+"/ns/events/policy", policy)
+}
+
+func putRowsPolicy(t *testing.T, router http.Handler, path, policy string) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"resourcePolicy": policy})
-	bucketARN := url.PathEscape("arn:aws:s3tables:us-east-1:000000000000:bucket/" + rowsTestBucket)
-	r := httptest.NewRequest(http.MethodPut, "http://localhost:8333/tables/"+bucketARN+"/ns/events/policy", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPut, "http://localhost:8333"+path, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	signRoutingTestRequest(t, r, string(body), "s3tables")
 	rr := httptest.NewRecorder()
 	router.ServeHTTP(rr, r)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("PutTablePolicy: %d %s", rr.Code, rr.Body.String())
+		t.Fatalf("PUT %s: %d %s", path, rr.Code, rr.Body.String())
 	}
 }
 
@@ -337,6 +347,86 @@ func TestRowsRefusalHidesWhichActionFailed(t *testing.T) {
 	if !bytes.Equal(existing.body, absent.body) {
 		t.Fatalf("GetChannel: existing table answered %s, missing table %s", existing.body, absent.body)
 	}
+}
+
+// withRowsIAMPolicies routes policy-attached identities through an IAM
+// manager holding policies, and returns the router rebuilt to use it.
+func withRowsIAMPolicies(t *testing.T, s3a *S3ApiServer, policies map[string]string, identities ...*iam_pb.Identity) *mux.Router {
+	t.Helper()
+	mgr := integration.NewIAMManager()
+	require.NoError(t, mgr.Initialize(&integration.IAMConfig{
+		STS: &sts.STSConfig{
+			TokenDuration:    sts.FlexibleDuration{Duration: time.Hour},
+			MaxSessionLength: sts.FlexibleDuration{Duration: 12 * time.Hour},
+			Issuer:           "test",
+			SigningKey:       []byte("test-signing-key-32-characters!!"),
+			AccountId:        "111122223333",
+		},
+		Policy: &policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"},
+		Roles:  &integration.RoleStoreConfig{StoreType: "memory"},
+	}, func() string { return "localhost:8888" }))
+	s3a.iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+	for name, doc := range policies {
+		require.NoError(t, s3a.iam.PutPolicy(name, doc))
+	}
+	for _, ident := range identities {
+		require.NoError(t, s3a.iam.UpsertIdentity(ident))
+	}
+	router := mux.NewRouter().SkipClean(true)
+	s3a.registerRouter(router)
+	return router
+}
+
+// An identity whose grants come only from attached IAM policies is authorized
+// by them, and a table or bucket policy Deny still refuses it.
+func TestRowsAttachedPolicies(t *testing.T) {
+	s3a, _ := newRowsTestServer(t)
+	allow := func(actions ...string) string {
+		doc, _ := json.Marshal(map[string]interface{}{"Version": "2012-10-17", "Statement": []map[string]interface{}{{
+			"Effect": "Allow", "Action": actions, "Resource": "arn:aws:s3tables:*:*:bucket/" + rowsTestBucket + "/table/ns/*"}}})
+		return string(doc)
+	}
+	putActions := make([]string, 0, len(s3tables.PutRowsActions))
+	for _, action := range s3tables.PutRowsActions {
+		putActions = append(putActions, "s3tables:"+action)
+	}
+	attached := func(name string, policies ...string) *iam_pb.Identity {
+		return &iam_pb.Identity{Name: name, PolicyNames: policies,
+			Credentials: []*iam_pb.Credential{{AccessKey: name, SecretKey: name + "-secret"}}}
+	}
+	router := withRowsIAMPolicies(t, s3a, map[string]string{
+		"RowsWriter":  allow(append(putActions, "s3tables:GetChannel")...),
+		"RowsPartial": allow(putActions[:3]...),
+	}, attached("attached", "RowsWriter"), attached("attached-partial", "RowsPartial"))
+	body := []byte("{\"id\":1}\n")
+	existing, missing := rowsQuery(rowsTestTableARN), rowsQuery(rowsTestMissingARN)
+
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "attached", existing, body)),
+		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not enabled")
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "attached", missing, body)),
+		http.StatusNotFound, s3tables.ErrCodeNotFoundException, "table not found")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "attached", existing)),
+		http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "attached-partial", existing, body)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "attached-partial", missing, body)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "attached-partial", existing)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
+
+	putRowsTablePolicy(t, router, `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",`+
+		`"Action":"s3tables:PutTableData","Resource":"*"}]}`)
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "attached", existing, body)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform PutRows on this table")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "attached", existing)),
+		http.StatusNotFound, s3tables.ErrCodeNotFoundException, "channel does not exist")
+
+	putRowsPolicy(t, router, "/buckets/"+rowsTestBucketPath+"/policy", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",`+
+		`"Action":"s3tables:GetChannel","Resource":"arn:aws:s3tables:*:*:bucket/`+rowsTestBucket+`/table/*"}]}`)
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "attached", existing)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
+	requireRowsResponse(t, serveRows(router, newSignedGetChannel(t, "attached", missing)),
+		http.StatusForbidden, s3tables.ErrCodeAccessDeniedException, "not authorized to perform GetChannel on this table")
 }
 
 func TestRowsTarget(t *testing.T) {

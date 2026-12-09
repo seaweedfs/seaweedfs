@@ -21,7 +21,8 @@ type IngestTable struct {
 }
 
 // AuthorizeTableActions returns the table tableARN names once the caller holds
-// every one of actions on it, under the table's and its bucket's policies. A
+// every one of actions on it, by its own grants or IAM policies or by the
+// table's and its bucket's policies, and no policy Deny vetoes it. A
 // refusal is an *AuthError. A missing table is filer_pb.ErrNotFound only for a
 // caller that would hold the actions on it, so everyone else gets the same
 // refusal whether or not the table exists.
@@ -31,9 +32,10 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 		return nil, err
 	}
 	principal := h.getAccountID(r)
+	grant := h.iamGrantFor(r)
 	absent := func() error {
 		for _, action := range actions {
-			if !h.authorizeAbsentTarget(r, filerClient, action, bucketName, namespace, tableName, tableARN) {
+			if !h.authorizeAbsentTargetOr(r, filerClient, action, bucketName, namespace, tableName, tableARN, grant) {
 				return NewAuthError(action, principal, "not authorized to "+action)
 			}
 		}
@@ -86,10 +88,18 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	for _, action := range actions {
-		if deniedByPolicy(action, principal, auth.bucketPolicy, arn, ctx) ||
-			!CheckTableOrBucketPermission(action, principal,
-				metadata.OwnerAccountID, auth.resourcePolicy, arn,
-				auth.bucketMetadata.OwnerAccountID, auth.bucketPolicy, bucketARN, ctx) {
+		if deniedByPolicy(action, principal, auth.bucketPolicy, arn, ctx) {
+			return nil, NewAuthError(action, principal, "not authorized to "+action)
+		}
+		if CheckTableOrBucketPermission(action, principal,
+			metadata.OwnerAccountID, auth.resourcePolicy, arn,
+			auth.bucketMetadata.OwnerAccountID, auth.bucketPolicy, bucketARN, ctx) {
+			continue
+		}
+		if grant == nil ||
+			matchesDenyStatement(action, principal, auth.resourcePolicy, arn, ctx) ||
+			matchesDenyStatement(action, principal, auth.bucketPolicy, bucketARN, ctx) ||
+			!grant(action, arn) {
 			return nil, NewAuthError(action, principal, "not authorized to "+action)
 		}
 	}

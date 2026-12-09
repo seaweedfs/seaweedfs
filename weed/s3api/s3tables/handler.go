@@ -569,6 +569,13 @@ func isAuthError(err error) bool {
 // evaluate, only an identity-level grant on the operation, the admin, or a
 // default-allow deployment passes.
 func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string) bool {
+	return h.authorizeAbsentTargetOr(r, filerClient, operation, bucketName, namespace, name, resourceARN, nil)
+}
+
+// authorizeAbsentTargetOr is authorizeAbsentTarget that also accepts a caller
+// grant allows on the target's canonical ARN, unless a bucket policy Deny
+// vetoes it.
+func (h *S3TablesHandler) authorizeAbsentTargetOr(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string, grant iamGrant) bool {
 	principal := h.getAccountID(r)
 	if principal == "" {
 		return false
@@ -627,7 +634,11 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		bucketOwner, bucketPolicy, bucketARN, ctx) {
 		return true
 	}
-	return bucketOwner == "" && checkPermission(operation, principal, "", "", resourceARN, ctx)
+	if bucketOwner == "" && checkPermission(operation, principal, "", "", resourceARN, ctx) {
+		return true
+	}
+	return grant != nil && !matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) &&
+		grant(operation, canonicalARN)
 }
 
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {
