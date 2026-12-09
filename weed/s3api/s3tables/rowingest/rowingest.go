@@ -75,6 +75,10 @@ func (b *Batch) Release() {
 // Decode validates payload, already checksum-verified and decompressed, as
 // rows of the validator's schema. One invalid row rejects the whole payload.
 func (v *Validator) Decode(format Format, payload []byte) (*Batch, error) {
+	return v.decode(format, payload, v.compileAvroPlan)
+}
+
+func (v *Validator) decode(format Format, payload []byte, avroPlanFor func([]byte) (*avroPlan, error)) (*Batch, error) {
 	if len(payload) > MaxDecodedBytes {
 		return nil, &Error{Reason: fmt.Sprintf("decoded payload exceeds %d bytes", MaxDecodedBytes)}
 	}
@@ -86,7 +90,7 @@ func (v *Validator) Decode(format Format, payload []byte) (*Batch, error) {
 	case FormatJSON:
 		rows, err = v.decodeJSON(payload, builder)
 	case FormatAvro:
-		rows, err = v.decodeAvro(payload, builder, v.compileAvroPlan)
+		rows, err = v.decodeAvro(payload, builder, avroPlanFor)
 	default:
 		return nil, &Error{Reason: fmt.Sprintf("payload format %q is not supported", format)}
 	}

@@ -1,6 +1,8 @@
 package rowingest
 
 import (
+	"crypto/sha256"
+
 	"github.com/apache/iceberg-go"
 	lru "github.com/hashicorp/golang-lru/v2"
 )
@@ -29,21 +31,31 @@ type specKey struct {
 	specID int
 }
 
+// writerKey is an Avro writer schema, by the SHA-256 of its header text,
+// compiled against one table schema.
+type writerKey struct {
+	schemaKey
+	fingerprint [sha256.Size]byte
+}
+
 func (t Table) schemaKey() schemaKey {
 	return schemaKey{tenant: t.Tenant, table: t.UUID, schemaID: t.Schema.ID}
 }
 
-// Cache shares compiled validators and partitioners between requests.
+// Cache shares compiled validators, partitioners and Avro writer schemas
+// between requests.
 type Cache struct {
-	validators   *lru.Cache[schemaKey, *Validator]
-	partitioners *lru.Cache[specKey, *Partitioner]
+	validators    *lru.Cache[schemaKey, *Validator]
+	partitioners  *lru.Cache[specKey, *Partitioner]
+	writerSchemas *lru.Cache[writerKey, *avroPlan]
 }
 
 // NewCache returns a cache holding up to size entries of each kind.
 func NewCache(size int) *Cache {
 	validators, _ := lru.New[schemaKey, *Validator](size)
 	partitioners, _ := lru.New[specKey, *Partitioner](size)
-	return &Cache{validators: validators, partitioners: partitioners}
+	writerSchemas, _ := lru.New[writerKey, *avroPlan](size)
+	return &Cache{validators: validators, partitioners: partitioners, writerSchemas: writerSchemas}
 }
 
 // Validator returns the table's validator for its schema.
@@ -84,7 +96,18 @@ func (c *Cache) Decode(t Table, format Format, payload []byte) (*Batch, error) {
 	if err != nil {
 		return nil, err
 	}
-	batch, err := v.Decode(format, payload)
+	batch, err := v.decode(format, payload, func(text []byte) (*avroPlan, error) {
+		key := writerKey{schemaKey: t.schemaKey(), fingerprint: sha256.Sum256(text)}
+		if plan, ok := c.writerSchemas.Get(key); ok {
+			return plan, nil
+		}
+		plan, err := v.compileAvroPlan(text)
+		if err != nil {
+			return nil, err
+		}
+		c.writerSchemas.Add(key, plan)
+		return plan, nil
+	})
 	if err != nil {
 		return nil, err
 	}
