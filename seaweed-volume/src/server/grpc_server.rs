@@ -12468,12 +12468,13 @@ mod tests {
         let mut staged: Vec<String> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.unwrap().file_name().into_string().ok())
-            .filter(|n| {
-                n.strip_prefix(&prefix)
-                    .and_then(|rest| rest.strip_suffix(".copying"))
-                    .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|n| {
+                let seq = n
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".copying"))?;
+                (!seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| format!("{}.{}.copying", final_path, seq))
             })
-            .map(|n| path.with_file_name(n).to_str().unwrap().to_string())
             .collect();
         staged.sort();
         staged
