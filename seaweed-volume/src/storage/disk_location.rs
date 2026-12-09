@@ -1351,7 +1351,7 @@ impl DiskLocation {
         }
 
         let shard_ids: Vec<ShardId> = shards.iter().map(|(_, sid)| *sid).collect();
-        for (name, shard_id) in shards.iter().cloned() {
+        for (name, shard_id) in self.skip_short_ec_shards(shards, collection, vid) {
             match self.mount_ec_shards(vid, collection, &[shard_id], "") {
                 Ok(()) => {}
                 Err(VolumeError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -1376,6 +1376,60 @@ impl DiskLocation {
                 }
             }
         }
+    }
+
+    /// Leaves out the shards shorter than the size a strict majority of the
+    /// local shards share, for an encode whose `.vif` records no source size
+    /// to check them against (`EcVolume::add_shard` does that otherwise).
+    /// Without such a majority it keeps them all. The skipped files stay on
+    /// disk. Mirrors Go's skipShortEcShards.
+    fn skip_short_ec_shards(
+        &self,
+        shards: &[(String, ShardId)],
+        collection: &str,
+        vid: VolumeId,
+    ) -> Vec<(String, ShardId)> {
+        let recorded = ec_encode_vif(
+            &self.directory,
+            &self.idx_directory,
+            &self.store_dirs,
+            collection,
+            vid,
+        )
+        .ok()
+        .flatten()
+        .map_or(0, |vi| vi.dat_file_size);
+        if recorded > 0 {
+            return shards.to_vec();
+        }
+        let mut sizes = Vec::with_capacity(shards.len());
+        for (name, _) in shards {
+            match fs::metadata(format!("{}/{}", self.directory, name)) {
+                Ok(m) => sizes.push(m.len()),
+                Err(_) => return shards.to_vec(),
+            }
+        }
+        let majority = sizes
+            .iter()
+            .copied()
+            .find(|s| sizes.iter().filter(|x| *x == s).count() * 2 > sizes.len())
+            .unwrap_or(0);
+        shards
+            .iter()
+            .zip(&sizes)
+            .filter_map(|(shard, &size)| {
+                if size < majority {
+                    warn!(
+                        volume_id = vid.0,
+                        "{}/{} is {} bytes, short of the {} bytes the other local shards have; leaving it unmounted",
+                        self.directory, shard.0, size, majority,
+                    );
+                    None
+                } else {
+                    Some(shard.clone())
+                }
+            })
+            .collect()
     }
 
     /// Mirrors `checkOrphanedShards`: if shards exist on disk without a
@@ -3139,6 +3193,35 @@ mod tests {
             err
         );
         assert!(!loc.find_ec_volume(vid).unwrap().has_shard(2));
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_skips_short_shard_by_majority_without_vif_size() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(82);
+        let shard_size = 3 * 1024 * 1024;
+        let (loc, base) = load_short_shard_fixture(
+            &tmp,
+            vid,
+            0,
+            &[
+                (0, shard_size),
+                (4, shard_size / 3),
+                (7, shard_size),
+                (11, shard_size),
+            ],
+        );
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 7, 11], &[4]);
+    }
+
+    #[test]
+    fn test_load_all_ec_shards_keeps_shards_without_vif_size_or_majority() {
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(83);
+        let shard_size = 3 * 1024 * 1024;
+        let (loc, base) =
+            load_short_shard_fixture(&tmp, vid, 0, &[(0, shard_size), (1, shard_size / 3)]);
+        assert_ec_shards_mounted(&loc, vid, &base, &[0, 1], &[]);
     }
 
     /// Orphan shards with no `.ecx` and no `.dat` must stay on disk
