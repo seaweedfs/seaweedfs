@@ -55,6 +55,12 @@ var (
 // holds the table rows-bucket/ns/events, owned by another account.
 func newRowsTestServer(t *testing.T) (*S3ApiServer, *mux.Router) {
 	t.Helper()
+	s3a, router, _ := newRowsTestServerOnFiler(t)
+	return s3a, router
+}
+
+func newRowsTestServerOnFiler(t *testing.T) (*S3ApiServer, *mux.Router, *s3tablestest.MemFiler) {
+	t.Helper()
 	fs := s3tablestest.Start(t)
 	manager := s3tables.NewManager()
 	manager.SetTrusted(true)
@@ -84,7 +90,7 @@ func newRowsTestServer(t *testing.T) (*S3ApiServer, *mux.Router) {
 
 	router := mux.NewRouter().SkipClean(true)
 	s3a.registerRouter(router)
-	return s3a, router
+	return s3a, router, fs
 }
 
 // addRowsIdentity adds a static identity whose access key is its name.
