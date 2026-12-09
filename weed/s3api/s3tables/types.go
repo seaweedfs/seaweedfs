@@ -672,3 +672,13 @@ const (
 	ErrCodeNoSuchPolicy           = "NoSuchPolicy"
 	ErrCodeConflict               = "Conflict"
 )
+
+// Error codes the PutRows and GetChannel models declare.
+const (
+	ErrCodeBadRequestException          = "BadRequestException"
+	ErrCodeAccessDeniedException        = "AccessDeniedException"
+	ErrCodeNotFoundException            = "NotFoundException"
+	ErrCodeTooManyRequestsException     = "TooManyRequestsException"
+	ErrCodeInternalServerErrorException = "InternalServerErrorException"
+	ErrCodeServiceUnavailableException  = "ServiceUnavailableException"
+)
