@@ -55,8 +55,8 @@ func runRowIngestJob(t *testing.T, ctx context.Context, filerPort, filerGrpcPort
 		JobId: fmt.Sprintf("test-%d", time.Now().UnixNano()), JobType: "s3tables_row_ingest",
 		Parameters: map[string]*plugin_pb.ConfigValue{
 			"table_bucket":    {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: tbl.bucket}},
-			"table_namespace": {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: "ns"}},
-			"table_name":      {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: "events"}},
+			"table_namespace": {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: path.Base(path.Dir(tbl.path))}},
+			"table_name":      {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: path.Base(tbl.path)}},
 			"filer_address":   {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: string(address)}},
 		},
 	}}, sender)
