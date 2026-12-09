@@ -221,28 +221,41 @@ func TestConditionalDeleteThatDoesNotCommitAnnouncesAndDeletesNothing(t *testing
 }
 
 // A file that expires after the check is gone for the delete as for any
-// lookup: refused, and left to a lookup outside a transaction to remove.
+// lookup, whether it expires before the transaction reads it or before the
+// delete's own lookup: refused, and left to a lookup outside a transaction to
+// remove.
 func TestConditionalDeleteOfAFileThatExpiredMeanwhileIsRefused(t *testing.T) {
-	a, _, store, queue := twoFilersOnOneStore(t)
-	live := layoutEntry("1", storedChunk)
-	live.Mtime = time.Now()
-	live.TtlSec = 3600
-	live.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
-	store.entries[layoutPath] = live
-	meanwhile(store, layoutPath, 1, func() {
-		expired := live.ShallowClone()
-		expired.Mtime = time.Unix(1700000000, 0)
-		if err := store.InsertEntry(context.Background(), expired); err != nil {
-			t.Errorf("expire the layout: %v", err)
-		}
-	})
+	const expiresIn, wait = 250 * time.Millisecond, 500 * time.Millisecond
+	for _, tc := range []struct {
+		name string
+		s3   bool
+		nth  int32 // the lookup of the layout during which it expires
+	}{
+		{"S3 expiry, by the transaction's read", true, 2},
+		{"S3 expiry, by the delete's own lookup", true, 3},
+		{"TTL, by the transaction's read", false, 2},
+		{"TTL, by the delete's own lookup", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, store, queue := twoFilersOnOneStore(t)
+			entry := layoutEntry("1", storedChunk)
+			entry.TtlSec = 1
+			entry.Crtime = time.Now().Add(expiresIn - time.Second)
+			entry.Mtime = entry.Crtime
+			if tc.s3 {
+				entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
+			}
+			store.entries[layoutPath] = entry
+			meanwhile(store, layoutPath, tc.nth, func() { time.Sleep(wait) })
 
-	resp, err := a.DeleteEntry(context.Background(), deleteOfLayout("1"))
+			resp, err := a.DeleteEntry(context.Background(), deleteOfLayout("1"))
 
-	checkRefused(t, "delete", resp, err)
-	storedEntry(t, store, layoutPath)
-	checkEvents(t, queue)
-	checkDeletions(t, a.filer)
+			checkRefused(t, "delete", resp, err)
+			storedEntry(t, store, layoutPath)
+			checkEvents(t, queue)
+			checkDeletions(t, a.filer)
+		})
+	}
 }
 
 // A delete held to a cutoff keeps an entry modified after it, as before.

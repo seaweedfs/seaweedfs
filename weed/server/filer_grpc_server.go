@@ -1725,12 +1725,16 @@ func (fs *FilerServer) deleteEntryInTransaction(ctx context.Context, req *filer_
 		if !cutoff.IsZero() && entry.Attr.Mtime.After(cutoff) {
 			return nil
 		}
-		// Its own lookup misses the entry only if it expired since the one above.
+		// Its own lookup misses a file that expired since the read above or, for
+		// an S3 expiry, returns and deletes it; refused either way.
 		if err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(ctx), fullpath, false, req.IgnoreRecursiveError, false, req.IsFromOtherCluster, req.Signatures, time.Time{}); err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				return gone(err)
 			}
 			return err
+		}
+		if expiresAt, expires := entry.ExpiresAt(); expires && expiresAt.Before(time.Now()) {
+			return gone(filer_pb.ErrNotFound)
 		}
 		deleted = entry
 		return nil
