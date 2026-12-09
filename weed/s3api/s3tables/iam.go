@@ -61,17 +61,7 @@ func (h *S3TablesHandler) iamGrantFor(r *http.Request) iamGrant {
 		return nil
 	}
 	return func(action, resource string, ctx *PolicyContext) bool {
-		requestContext := buildIAMRequestContext(r, getIdentityClaims(r), nil)
-		if requestContext == nil {
-			requestContext = make(map[string]interface{})
-		}
-		for key, value := range ctx.ResourceTags {
-			requestContext["aws:ResourceTag/"+key] = value
-		}
-		for key, value := range ctx.TableBucketTags {
-			requestContext["s3tables:TableBucketTag/"+key] = value
-		}
-		allowed, err := h.authorizeIAMActionIn(r, policyNames, action, requestContext, resource)
+		allowed, err := h.authorizeIAMAction(r, policyNames, action, nil, ctx, resource)
 		return err == nil && allowed
 	}
 }
@@ -135,12 +125,10 @@ func extractSessionToken(r *http.Request) string {
 	return r.URL.Query().Get("X-Amz-Security-Token")
 }
 
-func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resources ...string) (bool, error) {
-	return h.authorizeIAMActionIn(r, identityPolicyNames, action, buildIAMRequestContext(r, getIdentityClaims(r), requestTags), resources...)
-}
-
-// authorizeIAMActionIn is authorizeIAMAction under a built request context.
-func (h *S3TablesHandler) authorizeIAMActionIn(r *http.Request, identityPolicyNames []string, action string, requestContext map[string]interface{}, resources ...string) (bool, error) {
+// authorizeIAMAction judges action on resources under the caller's IAM
+// policies; resourceCtx, when set, carries the tags aws:ResourceTag and
+// s3tables:TableBucketTag conditions read.
+func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resourceCtx *PolicyContext, resources ...string) (bool, error) {
 	if h.iamAuthorizer == nil {
 		err := fmt.Errorf("nil iamAuthorizer in authorizeIAMAction")
 		glog.V(2).Infof("S3Tables: %v", err)
@@ -160,6 +148,18 @@ func (h *S3TablesHandler) authorizeIAMActionIn(r *http.Request, identityPolicyNa
 
 	sessionToken := extractSessionToken(r)
 
+	requestContext := buildIAMRequestContext(r, getIdentityClaims(r), requestTags)
+	if resourceCtx != nil {
+		if requestContext == nil {
+			requestContext = make(map[string]interface{})
+		}
+		for key, value := range resourceCtx.ResourceTags {
+			requestContext["aws:ResourceTag/"+key] = value
+		}
+		for key, value := range resourceCtx.TableBucketTags {
+			requestContext["s3tables:TableBucketTag/"+key] = value
+		}
+	}
 	policyNames := identityPolicyNames
 	if len(policyNames) == 0 {
 		policyNames = getIdentityPolicyNames(r)

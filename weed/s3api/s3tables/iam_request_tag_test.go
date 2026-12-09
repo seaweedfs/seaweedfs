@@ -46,21 +46,21 @@ func TestAuthorizeIAMActionSeesRequestTags(t *testing.T) {
 	r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:sts::000000000000:assumed-role/creator/s")
 	bucketARN := h.generateTableBucketARN(DefaultAccountID, "tagged")
 
-	allowed, err := h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "dev"}, bucketARN)
+	allowed, err := h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "dev"}, nil, bucketARN)
 	require.NoError(t, err)
 	require.True(t, allowed)
 
-	allowed, _ = h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "prod"}, bucketARN)
+	allowed, _ = h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "prod"}, nil, bucketARN)
 	require.False(t, allowed)
 
 	var paired policy.PolicyDocument
 	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
 		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/owner":"${aws:RequestTag/team}"}}}]}`), &paired))
 	require.NoError(t, engine.AddPolicy("", "paired", &paired))
-	allowed, err = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "data"}, bucketARN)
+	allowed, err = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "data"}, nil, bucketARN)
 	require.NoError(t, err)
 	require.True(t, allowed)
-	allowed, _ = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "ops"}, bucketARN)
+	allowed, _ = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "ops"}, nil, bucketARN)
 	require.False(t, allowed)
 }
 
