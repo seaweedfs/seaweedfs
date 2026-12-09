@@ -93,12 +93,12 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		}
 
 		if moveErr := fs.moveEntry(ctx, nil, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
-			return false, fmt.Errorf("%s/%s move error: %v", req.OldDirectory, req.OldName, moveErr)
+			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
 		}
 		return fs.filer.TransactionCovers(ctx, oldParent.Child(req.OldName), newParent.Child(req.NewName)) && retryableRename(oldEntry, effects), nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, lockRefusalStatus(err)
 	}
 	lastEventTsNs := fs.finishRename(afterCommitCtx, effects, req.Signatures)
 	if req.IsMoved {
@@ -190,12 +190,12 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 			responses = held
 		}
 		if moveErr := fs.moveEntry(ctx, responses, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
-			return false, fmt.Errorf("%s/%s move error: %v", req.OldDirectory, req.OldName, moveErr)
+			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
 		}
 		return held != nil && retryableRename(oldEntry, effects), nil
 	})
 	if err != nil {
-		return err
+		return lockRefusalStatus(err)
 	}
 	if held == nil {
 		return sendForwardedRenameEnd(req, stream, fs.finishRename(afterCommitCtx, effects, req.Signatures))
@@ -457,7 +457,7 @@ func (fs *FilerServer) moveEntry(ctx context.Context, stream filer_pb.SeaweedFil
 		}
 		return nil
 	}, signatures, skipTargetLookup, metadataEvents, pendingChunkDeletes, pendingRemoteCopies); err != nil {
-		return fmt.Errorf("fail to move %s => %s: %v", oldParent.Child(entry.Name()), newParent.Child(newName), err)
+		return fmt.Errorf("fail to move %s => %s: %w", oldParent.Child(entry.Name()), newParent.Child(newName), err)
 	}
 
 	return nil
@@ -527,6 +527,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		case !existingTarget.IsDirectory() && entry.IsDirectory():
 			return fmt.Errorf("%s: %w", existingTarget.FullPath, filer_pb.ErrExistingIsFile)
 		}
+	}
+	if err := filer.CheckLockMark(ctx, sourceEntry, nil); err != nil {
+		return err
+	}
+	if err := filer.CheckLockMark(ctx, existingTarget, entry); err != nil {
+		return err
 	}
 
 	// a remote-only entry is copied on the remote before anything changes:

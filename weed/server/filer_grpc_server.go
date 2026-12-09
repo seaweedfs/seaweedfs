@@ -25,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -307,7 +308,7 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 			}
 			return
 		}
-		resp, applyErr = fs.applyCreateEntry(ctx, req, req.OExcl || conditionIsSet(req.Condition))
+		resp, applyErr = fs.applyCreateEntry(filer.WithHeldLock(ctx, req.LockName), req, req.OExcl || conditionIsSet(req.Condition))
 	})
 	if lockErr != nil {
 		return lockNotHeldResponse(req, lockErr), nil
@@ -610,8 +611,27 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_ENTRY_ALREADY_EXISTS
 	case errors.Is(err, filer_pb.ErrPreconditionFailed):
 		return filer_pb.FilerError_PRECONDITION_FAILED
+	case errors.Is(err, filer_pb.ErrLockNotHeld):
+		return filer_pb.FilerError_LOCK_NOT_HELD
+	case errors.Is(err, filer_pb.ErrStoreNotShared):
+		return filer_pb.FilerError_STORE_NOT_SHARED
 	}
 	return filer_pb.FilerError_OK
+}
+
+// lockRefusalStatus turns a write refused for its lock into a FailedPrecondition
+// status naming the FilerError as its reason, for RPCs whose responses carry no
+// error code (see filer_pb.FilerErrorFromStatus). Other errors pass through.
+func lockRefusalStatus(err error) error {
+	code := filerErrorCode(err)
+	if code != filer_pb.FilerError_LOCK_NOT_HELD && code != filer_pb.FilerError_STORE_NOT_SHARED {
+		return err
+	}
+	st := status.New(codes.FailedPrecondition, err.Error())
+	if withReason, detailErr := st.WithDetails(&errdetails.ErrorInfo{Reason: code.String(), Domain: "seaweedfs"}); detailErr == nil {
+		return withReason.Err()
+	}
+	return st.Err()
 }
 
 // ObjectTransaction applies an ordered list of entry mutations atomically with
@@ -1251,9 +1271,10 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		}
 	}
 
-	return fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+	resp, err := fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
 		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry)
 	})
+	return resp, lockRefusalStatus(err)
 }
 
 func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, fullpath string,
@@ -1766,6 +1787,9 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 		}
 	}
 	resp = &filer_pb.DeleteEntryResponse{}
+	if refusal := lockRefusalStatus(err); refusal != err {
+		return resp, refusal
+	}
 	if err != nil && err != filer_pb.ErrNotFound {
 		resp.Error = err.Error()
 	} else {

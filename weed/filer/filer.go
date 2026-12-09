@@ -669,6 +669,12 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 	}
 
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
+			return err
+		}
+	}
+
 	/*
 		if !hasWritePermission(lastDirectoryEntry, entry) {
 			glog.V(0).Infof("directory %s: %v, entry: uid=%d gid=%d",
@@ -807,6 +813,9 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	}
 	if current != nil && current.IsDirectory() {
 		return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+	}
+	if err := CheckLockMark(ctx, current, entry); err != nil {
+		return err
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
@@ -1078,6 +1087,11 @@ func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool, oldFromStore bool) (err error) {
 	if entry.FullPath.HasDotSegment() {
 		return fmt.Errorf("invalid path %s", entry.FullPath)
+	}
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
+			return err
+		}
 	}
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {

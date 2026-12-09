@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/viant/ptrie"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -439,6 +440,24 @@ func LegacyReadOnlyError(msg string) error {
 
 // codedError is a filer error message paired with the sentinel of the code
 // sent alongside it (nil for OK or an unknown code).
+// FilerErrorFromStatus returns err unwrapping to the sentinel of the FilerError
+// a filer named as the reason of a gRPC status, for RPCs whose responses carry
+// no error code, or err itself otherwise.
+func FilerErrorFromStatus(err error) error {
+	st, ok := util.ServerStatus(err)
+	if !ok {
+		return err
+	}
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetDomain() == "seaweedfs" {
+			if sentinel := FilerErrorToSentinel(FilerError(FilerError_value[info.GetReason()])); sentinel != nil {
+				return &codedError{msg: st.Message(), sentinel: sentinel}
+			}
+		}
+	}
+	return err
+}
+
 type codedError struct {
 	msg      string
 	sentinel error
