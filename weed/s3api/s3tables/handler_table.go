@@ -1322,6 +1322,7 @@ var renamedTableAttributes = []string{
 	ExtendedKeyMoving,
 	ExtendedKeyIngest,
 	filer_pb.ExtLockRequiredKey,
+	ExtendedKeyTopicDetached,
 }
 
 // catalogEntryKind describes the entry a rename operates on, so tables and
@@ -1851,8 +1852,8 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			written[ExtendedKeyMaintenanceStatus] = maintenanceStatusXattr
 		}
 		// The table lock goes with the table, and so does the mark that
-		// makes its writes name it.
-		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey} {
+		// makes its writes name it, and the mark of a topic that left it.
+		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey, ExtendedKeyTopicDetached} {
 			if data, ok := srcExtended[key]; ok {
 				written[key] = data
 			}
