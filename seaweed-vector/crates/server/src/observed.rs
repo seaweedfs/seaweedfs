@@ -64,6 +64,21 @@ impl VectorService for ObservedService {
         in_flight.complete(result.as_ref().err().map(|e| e.code()));
         result
     }
+    async fn query_text_vectors(
+        &self,
+        request: Request<pb::QueryTextVectorsRequest>,
+    ) -> Result<Response<pb::QueryTextVectorsResponse>, Status> {
+        let mut in_flight = self.metrics.start("QueryTextVectors");
+        let result = self.inner.query_text_vectors(request).await;
+        in_flight.complete(result.as_ref().err().map(|e| e.code()));
+        if let Ok(response) = &result {
+            self.metrics
+                .query_results
+                .inc_by(response.get_ref().vectors.len() as u64);
+        }
+        result
+    }
+
     async fn query_vectors(
         &self,
         request: Request<pb::QueryVectorsRequest>,

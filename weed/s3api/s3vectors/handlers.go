@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -2197,8 +2196,13 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if len(req.QueryTexts) > 0 {
-		writeError(w, http.StatusBadRequest, "ValidationException", "full-text search is not available yet")
+	if err := checkQueryTexts(req.QueryTexts); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if indexedOnly && len(req.QueryTexts) > 0 {
+		writeError(w, http.StatusBadRequest, "ValidationException",
+			fmt.Sprintf("%s indexed-only does not apply to queryTexts", searchModeHeader))
 		return
 	}
 	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
@@ -2215,8 +2219,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 	if req.QueryVector != nil {
 		queryVector = req.QueryVector.Float32
 	}
-	if len(queryVector) == 0 {
-		writeError(w, http.StatusBadRequest, "ValidationException", "queryVector is required")
+	if len(queryVector) == 0 && len(req.QueryTexts) == 0 {
+		writeError(w, http.StatusBadRequest, "ValidationException", "a request must include queryVector, queryTexts, or both")
 		return
 	}
 	if req.TopK <= 0 || req.TopK > vectorsMaxTopK {
@@ -2236,7 +2240,7 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	if len(req.Filter) > 0 || req.ReturnMetadata {
+	if len(req.QueryTexts) > 0 || len(req.Filter) > 0 || req.ReturnMetadata {
 		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
 			catalogErr(w, err)
 			return
@@ -2248,7 +2252,7 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idx := indexFromRecord(s, arns.bucket, arns.index, record)
-	if int32(len(queryVector)) != idx.Dimension {
+	if req.QueryVector != nil && int32(len(queryVector)) != idx.Dimension {
 		writeError(w, http.StatusBadRequest, "ValidationException",
 			fmt.Sprintf("queryVector has %d dimensions, the index declares %d", len(queryVector), idx.Dimension))
 		return
@@ -2284,6 +2288,10 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		query.RequestDigest = digest
 		query.PageSize = queryPageSize
 	}
+	if len(req.QueryTexts) > 0 {
+		s.queryTextVectors(w, r, arns, metric, &req, query, page, hasTextSearch(record))
+		return
+	}
 	resp, err := s.queryVectors(w, r, query, indexedOnly)
 	if page != nil {
 		switch {
@@ -2295,13 +2303,8 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 				err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
 			}
 		}
-	} else if err == nil && query.PageLeaseSeconds > 0 && resp.Version > 0 {
-		// An engine older than paging reports no version and answers in
-		// full; its hits go out as they are, without a token.
-		if resp.PageLease == "" && len(resp.Vectors) < int(resp.TotalHits) {
-			err = status.Error(codes.Unavailable, "paged queries require an updated vector engine")
-		}
-		page = &queryPage{Lease: resp.PageLease, Version: resp.Version}
+	} else if err == nil && query.PageLeaseSeconds > 0 {
+		page, err = firstPage(resp.Version, resp.PageLease, len(resp.Vectors), resp.TotalHits)
 	}
 	if err != nil {
 		vectorErr(w, r, arns, err)
@@ -2311,11 +2314,7 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 	for _, v := range resp.Vectors {
 		o := &QueryOutputVector{Key: v.Key}
 		if req.ReturnDistance {
-			d := v.Distance
-			if metric == "euclidean" {
-				// Lance's L2 distance is the square of the Euclidean distance.
-				d = float32(math.Sqrt(math.Max(0, float64(d))))
-			}
+			d := reportedDistance(metric, v.Distance)
 			o.Distance = &d
 		}
 		if req.ReturnMetadata {
