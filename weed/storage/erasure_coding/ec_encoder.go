@@ -55,6 +55,10 @@ func WriteSortedFileFromIdx(baseFileName string, ext string) (e error) {
 		return fmt.Errorf("failed to visit idx file: %w", err)
 	}
 
+	if err = ecxFile.Sync(); err != nil {
+		return fmt.Errorf("failed to sync %s: %w", baseFileName+ext, err)
+	}
+
 	return nil
 }
 
@@ -639,7 +643,12 @@ func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, lar
 		remainingSize -= smallRowSize
 		processedSize += smallRowSize
 	}
-	return nil
+	for i, f := range outputs {
+		if err = f.Sync(); err != nil {
+			return fmt.Errorf("failed to sync %s: %w", baseFileName+ctx.ToExt(i), err)
+		}
+	}
+	return util.FsyncDir(filepath.Dir(baseFileName))
 }
 
 func rebuildEcFiles(shardHasData []bool, inputFiles []*os.File, outputFiles []*os.File, ctx *ECContext) error {
