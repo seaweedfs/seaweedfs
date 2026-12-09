@@ -1210,6 +1210,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			if err := ensureAuthorizedTable(entry, metadata); err != nil {
 				return err
 			}
+			if _, err := ingestGate(r.Context(), tablePath, entry.Extended); err != nil {
+				return err
+			}
 			// dataPath was resolved on the earlier read, but the claim and the
 			// purge run on this one: an update that moved the location in
 			// between must send the delete back instead of purging a stale dir.
@@ -1272,6 +1275,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		if err := ensureAuthorizedTable(entry, metadata); err != nil {
 			return err
 		}
+		if _, err := ingestGate(r.Context(), tablePath, entry.Extended); err != nil {
+			return err
+		}
 		// Same staleness check as the decoupled path: a location update that
 		// landed since the authorized read turns this delete away, or it would
 		// remove the name path the record no longer stores its data under.
@@ -1298,6 +1304,9 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 	})
 
 	if err != nil {
+		if isNeedsFence(err) {
+			return err
+		}
 		if errors.Is(err, ErrVersionTokenMismatch) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, "version token mismatch")
 			return err

@@ -419,3 +419,28 @@ func TestFenceErrorStatus(t *testing.T) {
 		assert.Equal(t, tc.status, rec.Code, "%v", tc.err)
 	}
 }
+
+// Ingestion enabled between the delete's authorized read and the read its
+// claim runs on sends the delete back for the fence, so the channel is
+// discarded with the record instead of left open behind it.
+func TestDeleteFencesATableEnabledDuringIt(t *testing.T) {
+	fs, m := startRenameManager(t)
+	lockName := markTable(t, fs, false)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	lookups := 0
+	fs.OnLookup = func(dir, name string) {
+		if dir != nsPath || name != "t" {
+			return
+		}
+		lookups++
+		if lookups == 2 {
+			extended := fs.Get(nsPath, "t").Extended
+			extended[filer_pb.ExtLockRequiredKey] = []byte(lockName)
+			fs.Put(nsPath, "t", extended)
+		}
+	}
+	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
+	fs.OnLookup = nil
+	assert.Nil(t, fs.Get(nsPath, "t"))
+	assert.True(t, testChannels.wasDiscarded(lockName))
+}
