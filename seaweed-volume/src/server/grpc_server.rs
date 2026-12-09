@@ -2892,7 +2892,7 @@ impl VolumeServer for VolumeGrpcService {
                             let staging = staging.await.map_err(|e| {
                                 Status::internal(format!("stage {}: {}", path, e))
                             })?;
-                            let staged = staging.0.clone();
+                            let staged = staging.staged.clone();
                             receiving_ec_file = Some(staging);
                             final_path = Some(path);
                             staged
@@ -2971,12 +2971,16 @@ impl VolumeServer for VolumeGrpcService {
                     let synced = fin.clone();
                     if let Err(e) = tokio::fs::rename(staged, fin).await {
                         resp_error = Some(format!("rename {} to {}: {}", staged, fin, e));
-                    } else if let Err(e) = tokio::task::spawn_blocking(move || {
-                        crate::storage::erasure_coding::ec_volume::fsync_ecj_dir(&synced)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-                    {
+                    } else if let Err(e) = {
+                        if let Some(r) = receiving_ec_file.as_mut() {
+                            r.committed = true;
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            crate::storage::erasure_coding::ec_volume::fsync_ecj_dir(&synced)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                    } {
                         resp_error = Some(format!("fsync dir of {}: {}", fin, e));
                     }
                 }
@@ -7397,9 +7401,13 @@ use super::grpc_client::parse_grpc_address;
 static RECEIVING_EC_FILES: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// A staging path for a received EC file that no other writer shares,
-/// released when dropped.
-struct ReceivingEcFile(String);
+/// A staging path for a received EC file that no other writer shares. Unless
+/// it was renamed into place, dropping it removes the copy, also when the RPC
+/// is cancelled mid-stream.
+struct ReceivingEcFile {
+    staged: String,
+    committed: bool,
+}
 
 impl ReceivingEcFile {
     /// Copies of `final_path` that interrupted receives left behind are
@@ -7435,13 +7443,19 @@ impl ReceivingEcFile {
                 }
             }
         }
-        Self(staged)
+        Self {
+            staged,
+            committed: false,
+        }
     }
 }
 
 impl Drop for ReceivingEcFile {
     fn drop(&mut self) {
-        receiving_ec_files().remove(&self.0);
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.staged);
+        }
+        receiving_ec_files().remove(&self.staged);
     }
 }
 
@@ -12297,6 +12311,52 @@ mod tests {
         assert_eq!(response.error, "", "receive failed");
         assert_eq!(std::fs::read(&final_path).unwrap(), b"outer");
         assert_eq!(staged_receives(&final_path), Vec::<String>::new());
+    }
+
+    // tonic drops the handler future when the client cancels; the staged copy
+    // must still go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_cancelled_mid_stream_removes_staged_copy() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let final_path = format!("{}/6.ec03", tmp.path().to_str().unwrap());
+        let mut body = Vec::new();
+        for data in [
+            volume_server_pb::receive_file_request::Data::Info(volume_server_pb::ReceiveFileInfo {
+                volume_id: 6,
+                ext: ".ec03".to_string(),
+                is_ec_volume: true,
+                shard_id: 3,
+                ..Default::default()
+            }),
+            volume_server_pb::receive_file_request::Data::FileContent(vec![1u8; 64 * 1024]),
+        ] {
+            let message = prost::Message::encode_to_vec(&volume_server_pb::ReceiveFileRequest {
+                data: Some(data),
+            });
+            body.push(0u8);
+            body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            body.extend_from_slice(&message);
+        }
+        let stream = tonic::Streaming::new_request(
+            tonic_prost::ProstDecoder::<volume_server_pb::ReceiveFileRequest>::default(),
+            FailAfterFrame(Some(body.into()), true),
+            None,
+            None,
+        );
+        let call = tokio::spawn(async move { service.receive_file(Request::new(stream)).await });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while staged_receives(&final_path).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "receive never staged the shard"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert_eq!(staged_receives(&final_path), Vec::<String>::new());
+        assert!(!std::path::Path::new(&final_path).exists());
     }
 
     /// The `<final>.<seq>.copying` files receive_file staged for `final`.
