@@ -159,18 +159,19 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	done = true
 	outcomeUnknown = errors.Is(err, errCommitOutcomeUnknown)
 	if err == nil && result.committed {
-		holdPastLateSnapshot(ctx, out.stamped, appendClock())
+		holdPastLateSnapshot(out.stamped, appendClock())
 	}
 	return result, err
 }
 
 // holdPastLateSnapshot keeps the topic's lock, which every log delete takes,
 // until readers' cached views hold a snapshot stamped at stamped and visible
-// by visible, when its LogDeleteGrace would otherwise end before that.
-func holdPastLateSnapshot(ctx context.Context, stamped, visible time.Time) {
+// by visible, when its LogDeleteGrace would otherwise end before that. A
+// cancelled run holds on too: its lock is released as it returns.
+func holdPastLateSnapshot(stamped, visible time.Time) {
 	seen := visible.Add(topictable.ViewRefresh)
 	if stamped.Add(topictable.LogDeleteGrace).Before(seen) {
-		appendSleep(ctx, seen.Sub(appendClock()))
+		appendSleep(seen.Sub(appendClock()))
 	}
 }
 

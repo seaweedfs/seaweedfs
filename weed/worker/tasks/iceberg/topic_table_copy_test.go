@@ -1112,7 +1112,7 @@ func TestTopicTableLateTableUpdateKeepsTheGrace(t *testing.T) {
 	clock, sleep := appendClock, appendSleep
 	t.Cleanup(func() { appendClock, appendSleep = clock, sleep })
 	appendClock = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
-	appendSleep = func(_ context.Context, d time.Duration) { elapsed.Add(int64(d)) }
+	appendSleep = func(d time.Duration) { elapsed.Add(int64(d)) }
 	var landed time.Time
 	f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
 		// the update reaches the filer two graces after the snapshot was stamped

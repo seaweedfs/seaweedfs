@@ -47,15 +47,8 @@ var tableAppendSave = saveOptions{durable: true}
 // appendClock stamps an append's snapshot.
 var appendClock = time.Now
 
-// appendSleep waits d or until ctx is done.
-var appendSleep = func(ctx context.Context, d time.Duration) {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-	}
-}
+// appendSleep waits d.
+var appendSleep = time.Sleep
 
 // tableAppendWriter writes a source's rows as data files of a table and
 // appends them to it in one snapshot.
