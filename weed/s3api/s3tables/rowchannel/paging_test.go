@@ -173,8 +173,9 @@ func TestPageVerification(t *testing.T) {
 
 // A reservation revoked during its upload restages although a committed
 // page after the head it reserved at was trimmed meanwhile: the channel
-// records the revocation. A batch the channel does not record as revoked is
-// not taken as unpublished across a trimmed page.
+// records the revocation. A trimmed page answers for its batches for the
+// retention; past it, a batch the channel does not record as revoked is not
+// taken as unpublished.
 func TestRestageAfterTrim(t *testing.T) {
 	ctx := context.Background()
 	t.Run("restage", func(t *testing.T) {
@@ -223,22 +224,34 @@ func TestRestageAfterTrim(t *testing.T) {
 		if err := h.in.Trim(ctx, h.table, 1); err != nil {
 			t.Fatal(err)
 		}
-		if _, found, err := h.in.findPaged(ctx, h.table, 0, first.BatchID); err == nil {
-			t.Fatalf("a batch in a trimmed page reported found %v", found)
+		// within the retention the trimmed page answers for its batches
+		if ref, found, err := h.in.findPaged(ctx, h.table, 0, first.BatchID); err != nil || !found || ref != first {
+			t.Fatalf("a batch in a trimmed page: %+v %v %v", ref, found, err)
 		}
-		// nor is a batch whose file is there: a delayed create can restore it
+		if _, found, err := h.in.findPaged(ctx, h.table, 0, "unpublished"); err != nil || found {
+			t.Fatalf("an unpublished batch: found %v %v", found, err)
+		}
+		// past it, neither is told, though a batch file is there: a delayed
+		// create can restore one
+		h.advance(revokedRetention + time.Minute)
+		if err := h.in.Trim(ctx, h.table, 1); err != nil {
+			t.Fatal(err)
+		}
 		if err := h.in.writeFile(ctx, h.table.batchesDir(), "unpublished", placement{}, []byte("x"), nil, batchMime); err != nil {
 			t.Fatal(err)
 		}
-		if _, found, err := h.in.findPaged(ctx, h.table, 0, "unpublished"); err == nil {
-			t.Fatalf("a batch with its file reported found %v across a trimmed page", found)
+		for _, id := range []string{first.BatchID, "unpublished"} {
+			if _, found, err := h.in.findPaged(ctx, h.table, 0, id); err == nil {
+				t.Fatalf("batch %s reported found %v across a pruned page", id, found)
+			}
 		}
 	})
 }
 
 // A published batch paged and trimmed, whose file a delayed create then
 // restored, is not taken as unpublished when its publication reruns after a
-// lost reply: the put fails instead of restaging the rows again.
+// lost reply: the rerun answers the reference it published, and the
+// restored file is swept as an orphan.
 func TestRestoredFileOfTrimmedBatchIsNotRestaged(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, Limits{RingCapacity: 4})
@@ -264,8 +277,21 @@ func TestRestoredFileOfTrimmedBatchIsNotRestaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	restore()
+	ref, _, err := h.in.publish(ctx, h.table, res, BatchRef{BatchID: "a", Rows: 1, Bytes: 1})
+	if err != nil || ref.Sequence != 1 || ref.BatchID != "a" {
+		t.Fatalf("publication rerun after its page was trimmed: %+v %v", ref, err)
+	}
+	if n, err := h.in.SweepOrphans(ctx, h.table); err != nil || n != 1 || h.fs.Get(h.table.batchesDir(), "a") != nil {
+		t.Fatalf("sweep of the restored file: %d %v", n, err)
+	}
+	// past the retention the trimmed page goes, and the rerun fails rather
+	// than restage
+	h.advance(revokedRetention + time.Minute)
+	if err := h.in.Trim(ctx, h.table, 1); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := h.in.publish(ctx, h.table, res, BatchRef{BatchID: "a", Rows: 1, Bytes: 1}); err == nil || errors.Is(err, ErrRevoked) {
-		t.Fatalf("publication rerun after its page was trimmed: %v", err)
+		t.Fatalf("publication rerun past the retention: %v", err)
 	}
 }
 
@@ -308,5 +334,54 @@ func TestRestageAfterManyRevocations(t *testing.T) {
 	}
 	if ref.Sequence != 4 {
 		t.Fatalf("published %+v", ref)
+	}
+}
+
+// A slow upload's revocation is not evicted by later ones: reservations
+// that would overflow the record are throttled, so the upload restages
+// past an unrelated trimmed page.
+func TestRevocationRecordFullThrottles(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Limits{RingCapacity: 4096, MaxReservations: 4096, ReservationTimeout: 10})
+	var started bool
+	throttled := 0
+	h.blobs.setOnPut(func(fullPath string) error {
+		if started || !strings.HasPrefix(fullPath, h.table.batchesDir()+"/") {
+			return nil
+		}
+		started = true
+		h.admit(t, 2)
+		h.admit(t, 3)
+		state := h.state(t)
+		if err := h.in.pagePrefix(ctx, h.table, state, 1); err != nil {
+			t.Fatal(err)
+		}
+		h.advance(11 * time.Second)
+		if n, err := h.in.RevokeExpired(ctx, h.table); err != nil || n != 1 {
+			t.Fatalf("revoke the slow upload: %d %v", n, err)
+		}
+		for i := 0; i < maxRevokedKept+10; i++ {
+			_, _, err := h.in.reserve(ctx, h.table, 1, fmt.Sprintf("other-%d", i), 1)
+			if errors.Is(err, ErrThrottled) {
+				throttled++
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.advance(11 * time.Second)
+		if _, err := h.in.RevokeExpired(ctx, h.table); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.in.Trim(ctx, h.table, 1); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	ref, err := h.in.Admit(ctx, h.table, 1, h.batch(t, 1))
+	if err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	if ref.Sequence != 3 || throttled == 0 {
+		t.Fatalf("published %+v, %d reservations throttled", ref, throttled)
 	}
 }

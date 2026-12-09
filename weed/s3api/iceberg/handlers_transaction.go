@@ -158,7 +158,7 @@ func (s *Server) prepareTableCommit(ctx context.Context, bucketName, bucketARN, 
 		return nil, reqErr
 	}
 
-	location := tableLocation(getResp, bucketName, namespace, tableName)
+	location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 	locBucket, locPath, locErr := parseS3Location(location)
 	if locErr != nil {
 		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Invalid table location: " + locErr.Error()}

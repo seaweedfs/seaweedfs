@@ -25,6 +25,7 @@ type ShardRef struct {
 	ShardID     uint32
 	Collection  string
 	NodeAddress string
+	grpcAddress pb.ServerAddress
 }
 
 func (s *ShardRef) String() string {
@@ -103,6 +104,7 @@ func (c *ecShardUnmounter) liveShardsForVolume() []*ShardRef {
 									ShardID:     uint32(sid),
 									Collection:  eci.GetCollection(),
 									NodeAddress: nodeAddress,
+									grpcAddress: pb.NewServerAddressFromDataNode(dni),
 								})
 							}
 						}
@@ -188,7 +190,7 @@ func (c *ecShardUnmounter) unmountShard(s *ShardRef) error {
 	ctx, cancel := context.WithTimeout(context.Background(), ecShardActionTimeout)
 	defer cancel()
 
-	return operation.WithVolumeServerClient(false, pb.ServerAddress(s.NodeAddress), c.env.GrpcDialOption, func(vsc volume_server_pb.VolumeServerClient) error {
+	return operation.WithVolumeServerClient(false, s.grpcAddress, c.env.GrpcDialOption, func(vsc volume_server_pb.VolumeServerClient) error {
 		c.write("Unmounting shard %v for volume ID %d...\n", s, c.req.VolumeID)
 		if _, err := vsc.VolumeEcShardsUnmount(ctx, &volume_server_pb.VolumeEcShardsUnmountRequest{
 			VolumeId: c.req.VolumeID,

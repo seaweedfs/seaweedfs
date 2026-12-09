@@ -33,6 +33,10 @@ var (
 // errTopicTableDetached stops a copy whose topic no longer names its table.
 var errTopicTableDetached = errors.New("topic no longer names the table")
 
+// errTopicTableMarkedLeft is a table carrying the mark a broker puts on a
+// table its topic leaves.
+var errTopicTableMarkedLeft = fmt.Errorf("table is marked left: %w", errTopicTableDetached)
+
 // topicTableOf reads t's topic.conf, whose table must be want by name when
 // want is set.
 func topicTableOf(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, want *mq_pb.TopicTable) (*mq_pb.ConfigureTopicResponse, error) {
@@ -95,6 +99,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err := checkTopicTableOwner(meta, t, tt); err != nil {
 		return nil, err
 	}
+	h.sight(meta)
 	committed, err := topictable.CommittedOffsets(meta)
 	if err != nil {
 		return nil, err
@@ -107,7 +112,7 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	outcomeUnknown := false
 	defer func() {
 		if !outcomeUnknown {
-			deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock())
+			h.deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock())
 		}
 	}()
 
@@ -158,10 +163,28 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	})
 	done = true
 	outcomeUnknown = errors.Is(err, errCommitOutcomeUnknown)
+	if errors.Is(err, errTopicTableMarkedLeft) {
+		err = checkTopicTableMark(ctx, client, t, tt, err)
+	}
 	if err == nil && result.committed {
 		holdPastLateSnapshot(out.stamped, appendClock())
 	}
 	return result, err
+}
+
+// checkTopicTableMark is markErr, the run refused by its table's left mark,
+// as a failure rather than a stop while topic.conf still names the table:
+// the configure that marked it has not saved topic.conf, or failed before
+// it did and left the mark behind.
+func checkTopicTableMark(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, markErr error) error {
+	conf, err := topicTableOf(ctx, client, t, tt)
+	if errors.Is(err, errTopicTableDetached) || (err == nil && conf.Table.TableUuid != tt.TableUuid) {
+		return markErr
+	}
+	if err != nil {
+		return fmt.Errorf("%v, and topic.conf could not be read again: %v", markErr, err)
+	}
+	return fmt.Errorf("table %s.%s is marked left, yet topic %s still names it: a configure leaving it is under way or failed before saving topic.conf; if this persists, configure the topic off the table and back onto it", tt.Namespace, tt.Name, t)
 }
 
 // holdPastLateSnapshot keeps the topic's lock, which every log delete takes,
@@ -175,13 +198,43 @@ func holdPastLateSnapshot(stamped, visible time.Time) {
 	}
 }
 
+// topicTableSightingsIdle is how long a handler keeps the sightings of a
+// table it does not load again. One loaded after that starts its grace over,
+// which only delays its log deletes.
+var topicTableSightingsIdle = time.Hour
+
+// sight records the snapshots of meta this handler has not loaded before as
+// loaded now, and returns when it first loaded each.
+func (h *Handler) sight(meta table.Metadata) topictable.Sightings {
+	now := appendClock()
+	h.sightingsMu.Lock()
+	defer h.sightingsMu.Unlock()
+	if h.sightings == nil {
+		h.sightings = map[string]tableSightings{}
+	}
+	for key, held := range h.sightings {
+		if now.Sub(held.loaded) > topicTableSightingsIdle {
+			delete(h.sightings, key)
+		}
+	}
+	key := meta.TableUUID().String()
+	seen := h.sightings[key].seen.Sight(meta, now)
+	h.sightings[key] = tableSightings{seen: seen, loaded: now}
+	return seen
+}
+
+type tableSightings struct {
+	seen   topictable.Sightings
+	loaded time.Time
+}
+
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot
-// at least topictable.LogDeleteGrace older than now holds wholly, of the
-// table as it is then, and only while this run still holds the topic's lock
-// and topic.conf still names the table as tt; all three are checked again
-// before each file. A failure is only logged: the next run, or the
-// partition's leader, retries.
-func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
+// committed and first loaded by this handler at least
+// topictable.LogDeleteGrace before now holds wholly, of the table as it is
+// then, and only while this run still holds the topic's lock and topic.conf
+// still names the table as tt; all three are checked again before each file.
+// A failure is only logged: a later run, or the partition's leader, retries.
+func (h *Handler) deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, t topic.Topic, tt *mq_pb.TopicTable, bucket, tablePath string, partitions []topic.Partition, held func() bool, now time.Time) {
 	deletable := func() (map[string]int64, error) {
 		if held != nil && !held() {
 			return nil, fmt.Errorf("lost lock %s", topictable.LockKey(t))
@@ -196,7 +249,7 @@ func deleteCoveredLogs(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		if err := checkTopicTableOwner(state.Metadata, t, tt); err != nil {
 			return nil, err
 		}
-		return topictable.DeletableOffsets(state.Metadata, now)
+		return topictable.DeletableOffsets(state.Metadata, h.sight(state.Metadata), now)
 	}
 	marks, err := deletable()
 	if err != nil {
@@ -239,8 +292,8 @@ func (w *topicTableWriter) appender() *tableAppendWriter {
 			h: w.h, client: w.client, bucket: w.bucket, dataPath: w.dataPath,
 			schema: w.schema, spec: w.spec, sortOrderID: w.sortOrderID,
 			runBytes: topicTableRunBytes, manifestPrefix: "mq",
-			// a reader's view of the table is ViewRefresh old, so the snapshot must be visible well within LogDeleteGrace of its timestamp
-			publishWithin: topictable.LogDeleteGrace / 2,
+			// the broker marks a table its topic leaves, after its check that the table is empty
+			fence: s3tables.ExtendedKeyTopicDetached,
 		}
 	}
 	return w.tableAppendWriter
