@@ -29,6 +29,8 @@ type TestCluster struct {
 	filerGrpcPort int
 	s3Port        int
 	s3Endpoint    string
+
+	icebergEndpoint string
 }
 
 // S3TablesClient is a simple client for S3 Tables API

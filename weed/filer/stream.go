@@ -110,6 +110,19 @@ func isSameChunks(a, b []*filer_pb.FileChunk) bool {
 	return true
 }
 
+// WriteInlineContent writes bytes [offset, offset+size) of a file whose data
+// is content, with zeros past its end.
+func WriteInlineContent(w io.Writer, content []byte, offset, size int64) error {
+	if offset < int64(len(content)) {
+		n := min(int64(len(content))-offset, size)
+		if _, err := w.Write(content[offset : offset+n]); err != nil {
+			return err
+		}
+		size -= n
+	}
+	return writeZero(w, size)
+}
+
 func NewFileReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry) io.Reader {
 	if len(entry.Content) > 0 {
 		return bytes.NewReader(entry.Content)

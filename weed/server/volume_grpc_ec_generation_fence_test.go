@@ -65,7 +65,7 @@ func buildEcStoreWithGeneration(t *testing.T, dir, collection string, vid needle
 	for _, sid := range shardIds {
 		f, err := os.Create(base + erasure_coding.ToExt(int(sid)))
 		require.NoError(t, err)
-		require.NoError(t, f.Truncate(1))
+		require.NoError(t, f.Truncate(erasure_coding.ErasureCodingSmallBlockSize))
 		require.NoError(t, f.Close())
 	}
 	for _, sid := range shardIds {
