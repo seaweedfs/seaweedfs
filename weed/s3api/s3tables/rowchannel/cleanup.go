@@ -2,6 +2,9 @@ package rowchannel
 
 import (
 	"context"
+	"errors"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // Trim deletes the batches through the sequence through and the pages that
@@ -46,6 +49,55 @@ func (in *Ingester) Trim(ctx context.Context, t Table, through uint64) error {
 		}
 	}
 	return nil
+}
+
+// Untrimmed reports whether a Trim through the sequence through has not
+// finished: a page it covers wholly is left, or the batch at through is.
+// Trim deletes the batch at through last and a page after its batches.
+func (in *Ingester) Untrimmed(ctx context.Context, t Table, through uint64) (bool, error) {
+	if through == 0 {
+		return false, nil
+	}
+	state, _, err := in.Read(ctx, t)
+	if err != nil {
+		return false, err
+	}
+	if through > state.Head.Sequence {
+		return false, nil
+	}
+	pages, err := in.listPages(ctx, t)
+	if err != nil {
+		return false, err
+	}
+	var batchID string
+	for _, pf := range pages {
+		if pf.last <= through {
+			return true, nil
+		}
+		if pf.first <= through && batchID == "" {
+			p, err := in.readPage(ctx, t, pf.first, pf.last)
+			if err != nil {
+				return false, err
+			}
+			batchID = p.Refs[through-p.First].BatchID
+		}
+	}
+	for _, ref := range state.Ring {
+		if ref.Sequence == through {
+			batchID = ref.BatchID
+		}
+	}
+	if batchID == "" {
+		return false, nil
+	}
+	err = in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: t.batchesDir(), Name: batchID})
+		return err
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // SweepOrphans deletes the batch files no reservation, ring or page names:

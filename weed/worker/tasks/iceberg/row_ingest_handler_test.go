@@ -144,3 +144,39 @@ func TestRowIngestJob(t *testing.T) {
 	}
 	f.requireCommitted(t, idRange(1, 3))
 }
+
+// A run that died between its commit and its trim leaves the committed
+// batches; detection proposes the table though nothing new is pending, and
+// the run deletes them without committing again.
+func TestRowIngestDetectsUntrimmedBatches(t *testing.T) {
+	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
+	f.admit(t, 1, 2)
+	f.admit(t, 3)
+	batches := f.table.Root() + "/batches"
+	f.onDelete(func(dir, name string) string {
+		if dir == batches {
+			return "worker died"
+		}
+		return ""
+	})
+	result, err := f.run(t)
+	f.onDelete(nil)
+	if err == nil || result == nil || !result.committed || len(f.batchFiles()) != 2 {
+		t.Fatalf("run %+v %v batches %v, want a commit and no trim", result, err, f.batchFiles())
+	}
+
+	due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now())
+	if len(errs) != 0 || len(due) != 1 || !strings.Contains(due[0].reason, "not deleted") {
+		t.Fatalf("due %+v errors %v", due, errs)
+	}
+	if result := f.mustRun(t); result.committed {
+		t.Fatalf("the trimming run committed again: %+v", result)
+	}
+	f.requireCommitted(t, idRange(1, 3))
+	if n := len(f.snapshots(t)); n != 1 {
+		t.Fatalf("%d snapshots", n)
+	}
+	if due, errs := scanRowIngestTables(context.Background(), f.fs.Client, time.Now()); len(due) != 0 || len(errs) != 0 {
+		t.Fatalf("due %+v errors %v after the trim", due, errs)
+	}
+}

@@ -67,7 +67,7 @@ func (h *RowIngestHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 	return &plugin_pb.JobTypeDescriptor{
 		JobType:           rowIngestJobType,
 		DisplayName:       "S3 Tables Row Ingest",
-		Description:       "Appends the batches admitted to each table with row ingestion enabled to the table once 128 MiB is pending or its oldest batch is a minute old, advancing the table's committed watermark in the same catalog write, then deletes the committed batches. Each run also revokes overdue reservations, pages a ring above half its capacity and sweeps orphaned batches.",
+		Description:       "Appends the batches admitted to each table with row ingestion enabled to the table once 128 MiB is pending or its oldest batch is a minute old, advancing the table's committed watermark in the same catalog write, then deletes the committed batches, also for a table a failed run left them in. Each run also revokes overdue reservations, pages a ring above half its capacity and sweeps orphaned batches.",
 		Icon:              "fas fa-file-import",
 		DescriptorVersion: 1,
 		AdminRuntimeDefaults: &plugin_pb.AdminRuntimeDefaults{
@@ -160,8 +160,8 @@ type rowIngestDue struct {
 }
 
 // scanRowIngestTables finds every table with ingestion enabled whose channel
-// needs the worker: rows due for a commit, a ring to page or a reservation
-// to revoke. A table that cannot be read is reported and passed over.
+// needs the worker: rows due for a commit, a ring to page, a reservation to
+// revoke or committed batches to delete. A table that cannot be read is reported and passed over.
 func scanRowIngestTables(ctx context.Context, client filer_pb.SeaweedFilerClient, now time.Time) (due []rowIngestDue, scanErrors []string) {
 	buckets, err := listFilerEntries(ctx, client, s3tables.TablesPath, "")
 	if err != nil {
@@ -242,6 +242,14 @@ func rowIngestDueReason(ctx context.Context, in *rowchannel.Ingester, record *ro
 		if res.DeadlineNs < now.UnixNano() {
 			return fmt.Sprintf("reservation %s is overdue", res.BatchID), nil
 		}
+	}
+	// a run that died between its commit and its trim left these
+	untrimmed, err := in.Untrimmed(ctx, record.Table(), watermark.Sequence)
+	if err != nil {
+		return "", err
+	}
+	if untrimmed {
+		return fmt.Sprintf("batches through %d are committed and not deleted", watermark.Sequence), nil
 	}
 	return "", nil
 }

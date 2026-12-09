@@ -100,3 +100,55 @@ func TestTrimAndSweep(t *testing.T) {
 		t.Fatal("sweep after a trim deleted an uncommitted batch")
 	}
 }
+
+// Untrimmed tells a Trim that has not finished, whether its last batch is
+// paged or in the ring, until a Trim completes.
+func TestUntrimmed(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Limits{RingCapacity: 4})
+	for i := 1; i <= 8; i++ {
+		h.admit(t, i)
+	}
+	s := h.state(t)
+	if s.PagedThrough < 3 || len(s.Ring) == 0 {
+		t.Fatalf("state %+v", s)
+	}
+	for _, through := range []uint64{1, s.PagedThrough, s.PagedThrough + 1, 8} {
+		untrimmed, err := h.in.Untrimmed(ctx, h.table, through)
+		if err != nil || !untrimmed {
+			t.Fatalf("through %d before a trim: %v %v", through, untrimmed, err)
+		}
+	}
+	// a trim that stops after some deletes is not finished
+	deletes := 0
+	h.fs.RejectDelete = func(dir, name string) string {
+		if deletes++; deletes > 3 {
+			return "worker died"
+		}
+		return ""
+	}
+	if err := h.in.Trim(ctx, h.table, 8); err == nil {
+		t.Fatal("the interrupted trim succeeded")
+	}
+	if untrimmed, err := h.in.Untrimmed(ctx, h.table, 8); err != nil || !untrimmed {
+		t.Fatalf("after an interrupted trim: %v %v", untrimmed, err)
+	}
+	h.fs.RejectDelete = nil
+	if err := h.in.Trim(ctx, h.table, s.PagedThrough+1); err != nil {
+		t.Fatal(err)
+	}
+	if untrimmed, err := h.in.Untrimmed(ctx, h.table, s.PagedThrough+1); err != nil || untrimmed {
+		t.Fatalf("after a trim through %d: %v %v", s.PagedThrough+1, untrimmed, err)
+	}
+	if untrimmed, err := h.in.Untrimmed(ctx, h.table, 8); err != nil || !untrimmed {
+		t.Fatalf("through 8 after a trim through %d: %v %v", s.PagedThrough+1, untrimmed, err)
+	}
+	if err := h.in.Trim(ctx, h.table, 8); err != nil {
+		t.Fatal(err)
+	}
+	for _, through := range []uint64{0, 1, 8} {
+		if untrimmed, err := h.in.Untrimmed(ctx, h.table, through); err != nil || untrimmed {
+			t.Fatalf("through %d after the trim: %v %v", through, untrimmed, err)
+		}
+	}
+}

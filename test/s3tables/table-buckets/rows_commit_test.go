@@ -261,7 +261,8 @@ func TestRowIngestionCommitTTLRule(t *testing.T) {
 
 // Killing weed mini while the job commits, once it has written a data file
 // and again once its commit has landed and the trim runs, then starting it
-// again, commits every admitted row exactly once.
+// again, commits every admitted row exactly once. Batches a commit left
+// untrimmed are proposed and deleted with no new put.
 func TestRowIngestionCommitSurvivesRestart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
@@ -326,7 +327,15 @@ func TestRowIngestionCommitSurvivesRestart(t *testing.T) {
 
 			mini.start(t)
 			f = dialFiler(t, mini.ports.filerGrpc)
-			t.Logf("after the restart the watermark is at %d with %d batch files left", ingestStateEventually(t, f, tbl).Watermark.Sequence, len(batchFiles(t, f, ch)))
+			watermark := ingestStateEventually(t, f, tbl).Watermark.Sequence
+			left := len(batchFiles(t, f, ch))
+			t.Logf("after the restart the watermark is at %d with %d batch files left", watermark, left)
+			if watermark == 60 && left > 0 {
+				// nothing new is pending, yet the committed batches are due
+				require.Eventually(t, func() bool {
+					return rowIngestProposed(t, mini.ports.filer, mini.ports.filerGrpc, tbl)
+				}, 30*time.Second, time.Second, "detection did not propose a table with untrimmed batches")
+			}
 			require.Eventually(t, func() bool {
 				completed, err := runRowIngestJob(t, context.Background(), mini.ports.filer, mini.ports.filerGrpc, tbl)
 				return err == nil && completed != nil && completed.Success
@@ -342,6 +351,40 @@ func TestRowIngestionCommitSurvivesRestart(t *testing.T) {
 		})
 	}
 }
+
+// rowIngestProposed runs the job's detection against the filer and reports
+// whether it proposes tbl.
+func rowIngestProposed(t *testing.T, filerPort, filerGrpcPort int, tbl rowsTable) bool {
+	t.Helper()
+	sender := &detectionSender{}
+	address := pb.NewServerAddressWithGrpcPort(fmt.Sprintf("127.0.0.1:%d", filerPort), filerGrpcPort)
+	err := iceberg.NewRowIngestHandler(grpc.WithTransportCredentials(insecure.NewCredentials())).Detect(context.Background(), &plugin_pb.RunDetectionRequest{
+		JobType:        "s3tables_row_ingest",
+		ClusterContext: &plugin_pb.ClusterContext{FilerAddresses: []string{string(address)}},
+	}, sender)
+	if err != nil {
+		t.Logf("detect: %v", err)
+		return false
+	}
+	for _, proposal := range sender.proposals {
+		if proposal.Parameters["table_bucket"].GetStringValue() == tbl.bucket {
+			t.Logf("proposed: %s", proposal.Summary)
+			return true
+		}
+	}
+	return false
+}
+
+type detectionSender struct {
+	proposals []*plugin_pb.JobProposal
+}
+
+func (s *detectionSender) SendProposals(p *plugin_pb.DetectionProposals) error {
+	s.proposals = append(s.proposals, p.Proposals...)
+	return nil
+}
+func (s *detectionSender) SendComplete(*plugin_pb.DetectionComplete) error { return nil }
+func (s *detectionSender) SendActivity(*plugin_pb.ActivityEvent) error     { return nil }
 
 func ingestStateEventually(t *testing.T, f filerAPI, tbl rowsTable) s3tables.IngestState {
 	t.Helper()
