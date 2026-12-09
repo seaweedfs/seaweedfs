@@ -83,6 +83,7 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 		glog.V(0).Infof("Using default EC config for volume %d: %s", req.VolumeId, ecCtx.String())
 	}
 
+	stagedEcxFileName := v.IndexFileName() + ".ecx.tmp"
 	shouldCleanup := true
 	defer func() {
 		if !shouldCleanup {
@@ -92,6 +93,7 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 			os.Remove(baseFileName + ecCtx.ToExt(i))
 		}
 		os.Remove(v.IndexFileName() + ".ecx")
+		os.Remove(stagedEcxFileName)
 		os.Remove(erasure_coding.BitrotSidecarPath(baseFileName, 0))
 	}()
 
@@ -119,9 +121,11 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	// is read for EC encoding. If a write sneaks in after .ecx but before/during
 	// EC encoding, the shards contain MORE data than .ecx references, which is
 	// harmless (the extra data is simply not indexed).
-
-	// write .ecx file from the current .idx
-	if err := erasure_coding.WriteSortedFileFromIdx(v.IndexFileName(), ".ecx"); err != nil {
+	//
+	// The .ecx is staged and renamed into place only after the shards are
+	// synced: the loader drops shards that have no .ecx while the .dat is
+	// still there, so a crash mid-encode never leaves a mountable set.
+	if err := erasure_coding.WriteSortedFileFromIdx(v.IndexFileName(), ".ecx.tmp"); err != nil {
 		return nil, fmt.Errorf("WriteSortedFileFromIdx %s: %v", v.IndexFileName(), err)
 	}
 
@@ -129,6 +133,12 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	ecBitrot, err := erasure_coding.WriteEcFiles(baseFileName, ecCtx)
 	if err != nil {
 		return nil, fmt.Errorf("WriteEcFiles %s: %v", baseFileName, err)
+	}
+	if err := os.Rename(stagedEcxFileName, v.IndexFileName()+".ecx"); err != nil {
+		return nil, fmt.Errorf("publish %s.ecx: %v", v.IndexFileName(), err)
+	}
+	if err := util.FsyncDir(filepath.Dir(v.IndexFileName())); err != nil {
+		return nil, fmt.Errorf("sync dir of %s.ecx: %v", v.IndexFileName(), err)
 	}
 	// Persist the generation-0 bitrot checksum sidecar (<base>.ecsum) alongside
 	// the shards so it travels with them during distribution (copy_ecsum_file).

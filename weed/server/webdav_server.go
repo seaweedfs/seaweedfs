@@ -1080,6 +1080,11 @@ func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64
 func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 	glog.V(2).Infof("WebDavFileSystem.Write %v", f.name)
+	if f.writeErr != nil {
+		// the upload this write belongs to failed: flushing the buffer
+		// again would leave a gap where the failed write's bytes belong
+		return 0, f.writeErr
+	}
 
 	fullPath := util.FullPath(f.name)
 	dir, _ := fullPath.DirAndName()
@@ -1232,7 +1237,7 @@ func (f *WebDavFile) Close() error {
 		return nil
 	}
 	outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
-	if f.replacing && f.writeErr != nil || (f.created || f.replacing) && outcome != nil && outcome.bodyErr != nil {
+	if f.writeErr != nil || (f.created || f.replacing) && outcome != nil && outcome.bodyErr != nil {
 		return f.closeCutShort(outcome)
 	}
 	if f.replacing {
@@ -1257,10 +1262,13 @@ func (f *WebDavFile) Close() error {
 }
 
 // closeCutShort ends a PUT whose body did not arrive or could not be stored
-// in full. A PUT truncates, so a file it replaces is kept as it was; a file it
-// created keeps the bytes that arrived (a body arrives in order, so they have
-// no gap) unless another writer stored over it since, and without the
-// client's X-OC-Mtime, which describes the finished file.
+// in full. A PUT truncates, so a file it replaces is kept as it was. A failed
+// upload keeps nothing: the flush removed the file this open created, and
+// committing would store over whatever another writer put at the path since.
+// A file it created whose body ended early keeps the bytes that arrived (a
+// body arrives in order, so they have no gap) unless another writer stored
+// over it since, and without the client's X-OC-Mtime, which describes the
+// finished file.
 func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	cause := f.writeErr
 	if cause == nil {
@@ -1268,6 +1276,11 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	}
 	if f.replacing {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping the old file", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		return cause
+	}
+	if f.writeErr != nil {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping nothing of it", f.name, f.off, cause)
 		f.fs.deleteChunks(f.saved)
 		return cause
 	}

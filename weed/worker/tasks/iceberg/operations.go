@@ -669,6 +669,30 @@ func (h *Handler) commitWithRetry(
 	config Config,
 	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
 ) error {
+	return h.commitWithOptions(ctx, filerClient, bucketName, tablePath, currentMetadataFileName, config, commitOptions{}, mutate)
+}
+
+// commitOptions adjust commitWithRetry for one caller.
+type commitOptions struct {
+	// save is how the metadata file is written
+	save saveOptions
+	// beforeUpdate runs once the metadata file is saved, right before the
+	// table update; its error stops the commit, or retries it when it is
+	// errCommitStale
+	beforeUpdate func() error
+}
+
+// errCommitStale is an attempt that took too long to reach its table update.
+var errCommitStale = errors.New("commit attempt is stale")
+
+func (h *Handler) commitWithOptions(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, tablePath, currentMetadataFileName string,
+	config Config,
+	opts commitOptions,
+	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
+) error {
 	maxRetries := config.MaxCommitRetries
 	if maxRetries <= 0 || maxRetries > 20 {
 		maxRetries = defaultMaxCommitRetries
@@ -734,8 +758,20 @@ func (h *Handler) commitWithRetry(
 
 		// Save new metadata file
 		metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
-		if err := saveFilerFile(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes); err != nil {
+		if err := saveFilerFileWith(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes, opts.save); err != nil {
 			return fmt.Errorf("save metadata file (attempt %d): %w", attempt, err)
+		}
+		if opts.beforeUpdate != nil {
+			if err := opts.beforeUpdate(); err != nil {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				cleanupCancel()
+				if errors.Is(err, errCommitStale) && attempt < maxRetries-1 {
+					glog.V(1).Infof("iceberg maintenance: %s/%s: %v, retrying (attempt %d)", bucketName, tablePath, err, attempt)
+					continue
+				}
+				return fmt.Errorf("before table update (attempt %d): %w", attempt, err)
+			}
 		}
 
 		// Update the table entry's xattr with new metadata (CAS on version)
