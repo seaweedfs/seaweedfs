@@ -155,8 +155,10 @@ func (f *tableFileRows[R]) flush(ctx context.Context) error {
 // commit appends the written files to the table in one snapshot. Every
 // attempt runs check and then plan against the table as it is then, and
 // check again once the metadata file is saved, right before the table
-// update; an error from either stops the commit. A nil plan commits nothing. The files a committed plan leaves
-// out are removed, and every file when the commit fails.
+// update; an error from either stops the commit, and a snapshot older than
+// publishWithin by then starts the attempt over. A nil plan commits nothing.
+// The files a committed plan leaves out are removed, and every file when the
+// commit fails.
 func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileName string, check func(table.Metadata) error, plan func(table.Metadata) (*tableAppend, error)) (bool, []tableAppendFile, error) {
 	metaDir := path.Join(s3tables.TablesPath, w.bucket, w.dataPath, "metadata")
 	var attemptArtifacts []string
