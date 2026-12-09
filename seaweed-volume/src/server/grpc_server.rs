@@ -2729,8 +2729,8 @@ impl VolumeServer for VolumeGrpcService {
         let mut target_file: Option<tokio::io::BufWriter<tokio::fs::File>> = None;
         let mut file_path: Option<String> = None;
         // A received EC file other than .ecj is written to file_path,
-        // <final_path>.copying, and renamed to final_path only once it is
-        // complete and synced.
+        // <final_path>.<seq>.copying, and renamed to final_path only once it
+        // is complete and synced.
         let mut final_path: Option<String> = None;
         let mut bytes_written: u64 = 0;
         let mut resp_error: Option<String> = None;
@@ -2816,8 +2816,14 @@ impl VolumeServer for VolumeGrpcService {
                             };
                             let path = format!("{}/{}{}", dir, ec_base, info.ext);
                             if info.ext != ".ecj" {
-                                final_path = Some(path.clone());
-                                format!("{}.copying", path)
+                                // volume_ec_shards_copy stages the same shard at
+                                // <path>.copying; never share it.
+                                static RECEIVE_FILE_SEQ: std::sync::atomic::AtomicU64 =
+                                    std::sync::atomic::AtomicU64::new(0);
+                                let seq = RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                                let staged = format!("{}.{}.copying", path, seq);
+                                final_path = Some(path);
+                                staged
                             } else {
                                 path
                             }
@@ -12009,7 +12015,9 @@ mod tests {
             let dir = tmp.path().to_str().unwrap().to_string();
             let (port, _shutdown) = serve_source(service).await;
             let final_path = format!("{}/6.ec03", dir);
-            let staged_path = format!("{}.copying", final_path);
+            // volume_ec_shards_copy stages the same shard at <final>.copying.
+            let other_staging = b"another writer's staging".to_vec();
+            std::fs::write(format!("{}.copying", final_path), &other_staging).unwrap();
             let first = vec![1u8; 64 * 1024];
             let second = vec![2u8; 100];
 
@@ -12044,7 +12052,12 @@ mod tests {
             .unwrap();
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while std::fs::metadata(&staged_path).map_or(0, |m| m.len()) < first.len() as u64 {
+            while staged_receives(&final_path)
+                .first()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |m| m.len())
+                < first.len() as u64
+            {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "first chunk never reached the staged file"
@@ -12069,9 +12082,15 @@ mod tests {
             }
             drop(tx);
             let response = call.await.unwrap().unwrap().into_inner();
-            assert!(
-                !std::path::Path::new(&staged_path).exists(),
+            assert_eq!(
+                staged_receives(&final_path),
+                Vec::<String>::new(),
                 "staged file left behind"
+            );
+            assert_eq!(
+                std::fs::read(format!("{}.copying", final_path)).unwrap(),
+                other_staging,
+                "another writer's staging file changed"
             );
             if cut {
                 assert_ne!(response.error, "", "a broken stream reported success");
@@ -12125,13 +12144,35 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_ne!(response.error, "", "a second info was accepted");
-        for p in ["6.ec03", "6.ec03.copying", "6.ecj"] {
+        assert_eq!(
+            staged_receives(&format!("{}/6.ec03", dir)),
+            Vec::<String>::new()
+        );
+        for p in ["6.ec03", "6.ecj"] {
             assert!(
                 !std::path::Path::new(&format!("{}/{}", dir, p)).exists(),
                 "{} left behind",
                 p
             );
         }
+    }
+
+    /// The `<final>.<seq>.copying` files receive_file staged for `final`.
+    fn staged_receives(final_path: &str) -> Vec<String> {
+        let path = std::path::Path::new(final_path);
+        let prefix = format!("{}.", path.file_name().unwrap().to_str().unwrap());
+        let mut staged: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| {
+                n.strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".copying"))
+                    .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .map(|n| path.with_file_name(n).to_str().unwrap().to_string())
+            .collect();
+        staged.sort();
+        staged
     }
 
     /// A volume that mounts on a journal ReceiveFile is still writing must not
