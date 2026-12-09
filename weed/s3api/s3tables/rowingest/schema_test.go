@@ -1,11 +1,64 @@
 package rowingest
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/iceberg-go"
 )
+
+// defaultsSchema reads write-defaults the way table metadata carries them.
+func defaultsSchema(t *testing.T) *iceberg.Schema {
+	t.Helper()
+	var schema iceberg.Schema
+	err := json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[
+		{"id":1,"name":"id","required":true,"type":"long"},
+		{"id":2,"name":"opt","required":false,"type":"string"},
+		{"id":3,"name":"optDef","required":false,"type":"string","write-default":"dflt"},
+		{"id":4,"name":"reqDef","required":true,"type":"int","write-default":7},
+		{"id":5,"name":"decDef","required":false,"type":"decimal(5, 2)","write-default":"1.50"},
+		{"id":6,"name":"dateDef","required":false,"type":"date","write-default":"2026-01-15"},
+		{"id":7,"name":"fixedDef","required":false,"type":"fixed[2]","write-default":"0aff"},
+		{"id":8,"name":"st","required":false,"type":{"type":"struct","fields":[
+			{"id":9,"name":"inner","required":true,"type":"boolean","write-default":true}]}}
+	]}`), &schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &schema
+}
+
+func TestOmissionVersusNull(t *testing.T) {
+	v := mustValidator(t, defaultsSchema(t))
+	batch := mustDecode(t, v, FormatJSON, []byte(`{"id":1}
+{"id":2,"opt":null,"optDef":null,"decDef":null,"st":{}}
+{"id":3,"opt":"x","optDef":"y","reqDef":8,"st":null}`))
+	want := map[string]string{
+		"opt":      `[(null) (null) "x"]`,
+		"optDef":   `["dflt" (null) "y"]`,
+		"reqDef":   `[7 7 8]`,
+		"dateDef":  `[2026-01-15 2026-01-15 2026-01-15]`,
+		"fixedDef": `["\n\xff" "\n\xff" "\n\xff"]`,
+		"st":       `{[(null) true (null)]}`,
+	}
+	for name, w := range want {
+		if got := fmt.Sprint(column(batch.Record, name)); got != w {
+			t.Errorf("%s = %s, want %s", name, got, w)
+		}
+	}
+	dec := column(batch.Record, "decDef").(*array.Decimal128)
+	if dec.Value(0).ToString(2) != "1.50" || !dec.IsNull(1) {
+		t.Errorf("decDef = %s", dec)
+	}
+
+	_, err := v.Decode(FormatJSON, []byte(`{"id":1,"reqDef":null}`))
+	wantError(t, err, 1, "reqDef", "null for a required field")
+	_, err = v.Decode(FormatJSON, []byte(`{"id":1,"st":{"inner":null}}`))
+	wantError(t, err, 1, "st.inner", "null for a required field")
+}
 
 func TestUnsupportedSchemas(t *testing.T) {
 	nested := func(t iceberg.Type) *iceberg.StructType {
@@ -45,8 +98,9 @@ func deepSchema(depth int) (*iceberg.Schema, string) {
 }
 
 func TestDepthLimit(t *testing.T) {
-	schema, _ := deepSchema(MaxDepth)
-	mustValidator(t, schema)
+	schema, row := deepSchema(MaxDepth)
+	v := mustValidator(t, schema)
+	mustDecode(t, v, FormatJSON, []byte(row))
 
 	schema, _ = deepSchema(MaxDepth + 1)
 	_, err := NewValidator(schema)

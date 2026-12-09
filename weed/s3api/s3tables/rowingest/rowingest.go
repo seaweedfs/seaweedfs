@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
 // Format is a payload format as named by the x-amz-payload-format header.
@@ -23,6 +25,7 @@ const (
 	MaxPartitionTuples      = 1_000
 	MaxPartitionValueLength = 1_024
 	MaxDepth                = 32
+	MaxDecodedBytes         = 50 << 20
 )
 
 // Error is a rejected payload. Row is 1-based and 0 when the problem is not
@@ -63,4 +66,26 @@ func (b *Batch) Release() {
 		b.Record.Release()
 		b.Record = nil
 	}
+}
+
+// Decode validates payload, already checksum-verified and decompressed, as
+// rows of the validator's schema. One invalid row rejects the whole payload.
+func (v *Validator) Decode(format Format, payload []byte) (*Batch, error) {
+	if len(payload) > MaxDecodedBytes {
+		return nil, &Error{Reason: fmt.Sprintf("decoded payload exceeds %d bytes", MaxDecodedBytes)}
+	}
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, v.arrowSchema)
+	defer builder.Release()
+	var rows int
+	var err error
+	switch format {
+	case FormatJSON:
+		rows, err = v.decodeJSON(payload, builder)
+	default:
+		return nil, &Error{Reason: fmt.Sprintf("payload format %q is not supported", format)}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &Batch{Record: builder.NewRecordBatch(), Rows: rows, Bytes: int64(len(payload))}, nil
 }
