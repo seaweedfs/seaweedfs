@@ -67,6 +67,23 @@ func (dlm *DistributedLockManager) LockWithTimeout(key string, expiredAtNs int64
 	return
 }
 
+// WithLock runs fn while token's acquisition holds key on this primary. fn runs
+// under key's mutation gate, so the lease cannot be renewed, released, granted
+// anew or handed off until it returns. When another filer is the primary,
+// movedTo names it and fn does not run.
+func (dlm *DistributedLockManager) WithLock(key, token string, fn func()) (movedTo pb.ServerAddress, err error) {
+	mutation := dlm.acquireMutation(key)
+	defer dlm.mutations.ReleaseLock(key, mutation)
+	if movedTo, err = dlm.serverLocked(key); err != nil || movedTo != "" {
+		return
+	}
+	if err = dlm.lockManager.checkHeld(key, token); err != nil {
+		return
+	}
+	fn()
+	return
+}
+
 // serverLocked runs under key's mutation gate. It returns the primary to
 // forward to, or "" when this node serves key. The new owner must receive any
 // local lease first, since only it can rotate the renewal token; this holds

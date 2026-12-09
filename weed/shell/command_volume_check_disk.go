@@ -21,7 +21,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
 	"google.golang.org/grpc"
 )
 
@@ -348,24 +350,10 @@ func (vcd *volumeCheckDisk) writeVerbose(format string, a ...any) {
 	}
 }
 
-// vacuumRecord reads what a volume replica's vacuums could have erased: its
-// live compaction revision, zero when it was never vacuumed, and the largest
-// needle id it held at its last vacuum, zero unless that was recorded through
-// every vacuum up to the live revision.
+// vacuumRecord reads what a volume replica's vacuums could have erased; see
+// volume_replica.VacuumRecord.
 func (vcd *volumeCheckDisk) vacuumRecord(replica *VolumeReplica) (revision uint32, vacuumedMaxKey uint64, err error) {
-	err = operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(replica.location.dataNode), vcd.grpcDialOption(), func(client volume_server_pb.VolumeServerClient) error {
-		resp, reqErr := client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{
-			VolumeId: replica.info.Id,
-		})
-		if resp != nil {
-			revision = resp.CompactionRevision
-			if vi := resp.GetVolumeInfo(); revision > 0 && vi.GetVacuumedCompactionRevision() == revision {
-				vacuumedMaxKey = vi.GetVacuumedMaxFileKey()
-			}
-		}
-		return reqErr
-	})
-	return
+	return volume_replica.VacuumRecord(vcd.grpcDialOption(), needle.VolumeId(replica.info.Id), pb.NewServerAddressFromDataNode(replica.location.dataNode))
 }
 
 // getVolumeStatusFileCount retrieves the current file count and deleted file count

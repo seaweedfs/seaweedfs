@@ -230,7 +230,9 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		glog.V(4).InfofCtx(ctx, "CreateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}
 
-	resp = &filer_pb.CreateEntryResponse{}
+	if req.LockName != "" || req.LockToken != "" {
+		return fs.createEntryUnderLock(ctx, req)
+	}
 
 	// An exclusive or conditional create is a read-then-write that the per-path
 	// lock below only makes atomic on this filer, while the store's insert is an
@@ -270,7 +272,11 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			return &filer_pb.CreateEntryResponse{}, err
 		}
 	}
+	return fs.applyCreateEntry(ctx, req, routed)
+}
 
+func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, routed bool) (resp *filer_pb.CreateEntryResponse, err error) {
+	resp = &filer_pb.CreateEntryResponse{}
 	newEntry := filer.FromPbEntry(req.Directory, req.Entry)
 	so, err := fs.applyStorageDefaultsToEntry(ctx, newEntry)
 	if err != nil {
@@ -281,6 +287,12 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			return &filer_pb.CreateEntryResponse{Error: err.Error(), ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
 		}
 		return nil, err
+	}
+	if req.RequireNoTtl && newEntry.TtlSec != 0 {
+		return &filer_pb.CreateEntryResponse{
+			Error:     fmt.Sprintf("%v: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, newEntry.FullPath, newEntry.TtlSec),
+			ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED,
+		}, nil
 	}
 
 	// Serialize concurrent mutations to the same path on this filer so the
@@ -512,6 +524,10 @@ func filerErrorCode(err error) filer_pb.FilerError {
 		return filer_pb.FilerError_ENTRY_ALREADY_EXISTS
 	case errors.Is(err, filer_pb.ErrPreconditionFailed):
 		return filer_pb.FilerError_PRECONDITION_FAILED
+	case errors.Is(err, filer_pb.ErrLockNotHeld):
+		return filer_pb.FilerError_LOCK_NOT_HELD
+	case errors.Is(err, filer_pb.ErrStoreNotShared):
+		return filer_pb.FilerError_STORE_NOT_SHARED
 	}
 	return filer_pb.FilerError_OK
 }
@@ -1117,6 +1133,9 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	}
 
 	fullpath := util.Join(req.Directory, req.Entry.Name)
+	if req.LockName != "" || req.LockToken != "" {
+		return fs.updateEntryUnderLock(ctx, req, fullpath)
+	}
 
 	// A conditional or preconditioned update is a read-then-write that the
 	// per-path lock below only makes atomic on this filer. Route it to the
@@ -1153,9 +1172,10 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		}
 	}
 
-	return fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+	resp, err := fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
 		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry)
 	})
+	return resp, lockRefusalStatus(err)
 }
 
 func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, fullpath string,
@@ -1602,6 +1622,9 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 	glog.V(4).InfofCtx(ctx, "DeleteEntry %v", req)
 
 	fullpath := util.JoinPath(req.Directory, req.Name)
+	if req.LockName != "" || req.LockToken != "" {
+		return fs.deleteEntryUnderLock(ctx, req, fullpath)
+	}
 
 	// A delete carrying extended-attribute preconditions is a read-then-delete
 	// that the per-path lock below only makes atomic on this filer. Route it
@@ -1616,7 +1639,10 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 			return ownerResp, forwardErr
 		}
 	}
+	return fs.applyDeleteEntry(ctx, req, fullpath)
+}
 
+func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (resp *filer_pb.DeleteEntryResponse, err error) {
 	// A delete queues the entry's chunks for deletion, so it must not
 	// interleave with a conditional update's check-then-write on the same
 	// path: the update would pass its precondition and then resurrect fids
@@ -1661,13 +1687,16 @@ func (fs *FilerServer) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntr
 	// its own reaches this one only through replication: a miss here is not
 	// authoritative until the owner misses too. A scoped delete stays local,
 	// since the owner would apply it without the scope's checks.
-	if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
+	if err == filer_pb.ErrNotFound && !req.IsMoved && filer.HeldLock(ctx) == "" && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
 		unlockPath()
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
 		}
 	}
 	resp = &filer_pb.DeleteEntryResponse{}
+	if refusal := lockRefusalStatus(err); refusal != err {
+		return resp, refusal
+	}
 	if err != nil && err != filer_pb.ErrNotFound {
 		resp.Error = err.Error()
 	} else {
@@ -1692,6 +1721,8 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 			// Still a successful RPC: clients treat gRPC errors as transport
 			// failures and retry or fail over, but read-only is a verdict.
 			resp.ErrorCode = filer_pb.FilerError_READ_ONLY
+		} else if errors.Is(err, filer_pb.ErrTtlNotAllowed) {
+			resp.ErrorCode = filer_pb.FilerError_TTL_NOT_ALLOWED
 		}
 		return resp, nil
 	}
@@ -1748,6 +1779,9 @@ func (fs *FilerServer) resolveAssignStorageOption(ctx context.Context, req *file
 	}
 	if collection != req.Collection && req.Collection != so.Collection {
 		return nil, status.Errorf(codes.PermissionDenied, "filer: scoped assign: collection %q is not %q of %s", req.Collection, so.Collection, req.Path)
+	}
+	if req.RequireNoTtl && so.TtlSeconds != 0 {
+		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, so.TtlSeconds)
 	}
 
 	// Mirror the HTTP write path: only apply the filer's default disk when the
