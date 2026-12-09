@@ -82,8 +82,8 @@ var cmdFilerBackup = &Command{
 
 	If restarted and "-timeAgo" is not set, the synchronization will resume from the previous checkpoints, persisted every minute.
 	A fresh sync, with no checkpoint and no "-timeAgo", walks the live filer tree first and seeds the destination with
-	the current tree, then subscribes from the walk-start timestamp. Entries deleted before the backup started are
-	therefore not recreated, even though deletes are skipped unless "-doDeleteFiles" is set.
+	the current tree, then subscribes from one minute before the walk started, a margin for clock skew. Entries deleted
+	before that point are therefore not recreated, even though deletes are skipped unless "-doDeleteFiles" is set.
 
 	Pass "-initialSnapshot" to re-seed a reinitialized destination: it overwrites the saved checkpoint and re-walks on
 	every start, so remove it once the backup is caught up.
