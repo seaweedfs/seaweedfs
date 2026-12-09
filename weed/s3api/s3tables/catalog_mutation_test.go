@@ -358,6 +358,32 @@ func TestRenameKeepsTheLockRequiredMark(t *testing.T) {
 	}))
 }
 
+// The mark of a table its MQ topic left belongs to the table: a rename
+// carries it to the new name, so the topic's copier still refuses the table
+// there, and leaves nothing at the old name, which the table can take back.
+func TestRenameCarriesTheTopicDetachedMark(t *testing.T) {
+	fs, m := startRenameManager(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	extended := fs.Get(nsPath, "t").Extended
+	extended[ExtendedKeyTopicDetached] = []byte("mq.events left")
+	fs.Put(nsPath, "t", extended)
+
+	rename := func(from, to string) error {
+		return runRename(t, m, fs, &RenameTableRequest{
+			TableBucketARN:  mustBucketARN(t),
+			SourceNamespace: []string{"ns"}, SourceName: from,
+			DestNamespace: []string{"ns"}, DestName: to,
+		})
+	}
+	require.NoError(t, rename("t", "t2"))
+	assert.NotContains(t, fs.Get(nsPath, "t").Extended, ExtendedKeyTopicDetached, "the old name keeps no mark")
+	assert.Equal(t, []byte("mq.events left"), fs.Get(nsPath, "t2").Extended[ExtendedKeyTopicDetached])
+
+	require.NoError(t, rename("t2", "t"), "renaming the table back to its old name")
+	assert.Equal(t, []byte("mq.events left"), fs.Get(nsPath, "t").Extended[ExtendedKeyTopicDetached])
+	assert.NotContains(t, fs.Get(nsPath, "t2").Extended, ExtendedKeyTopicDetached)
+}
+
 // A rename of a marked table that clears the source but cannot publish the
 // destination puts the source back, mark included.
 func TestFailedRenameRestoresAMarkedSource(t *testing.T) {

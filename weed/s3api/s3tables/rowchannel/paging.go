@@ -77,7 +77,11 @@ func (p *page) verify(t Table, first, last uint64) error {
 }
 
 func (in *Ingester) readPage(ctx context.Context, t Table, first, last uint64) (*page, error) {
-	_, data, err := in.readFile(ctx, t.pagesDir(), pageName(first, last))
+	return in.readPageIn(ctx, t, t.pagesDir(), first, last)
+}
+
+func (in *Ingester) readPageIn(ctx context.Context, t Table, dir string, first, last uint64) (*page, error) {
+	_, data, err := in.readFile(ctx, dir, pageName(first, last))
 	if err != nil {
 		return nil, err
 	}
@@ -162,17 +166,25 @@ func (in *Ingester) pagePrefix(ctx context.Context, t Table, state *State, n int
 
 type pageFile struct {
 	first, last uint64
+	dir         string
 }
 
 func (in *Ingester) listPages(ctx context.Context, t Table) ([]pageFile, error) {
-	entries, err := in.listFiles(ctx, t.pagesDir())
-	if err != nil {
-		return nil, err
-	}
+	return in.listPagesIn(ctx, t.pagesDir())
+}
+
+// listPagesIn lists the pages of each of dirs, sorted by first sequence.
+func (in *Ingester) listPagesIn(ctx context.Context, dirs ...string) ([]pageFile, error) {
 	var pages []pageFile
-	for _, e := range entries {
-		if first, last, ok := parsePageName(e.Name); ok {
-			pages = append(pages, pageFile{first, last})
+	for _, dir := range dirs {
+		entries, err := in.listFiles(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if first, last, ok := parsePageName(e.Name); ok {
+				pages = append(pages, pageFile{first, last, dir})
+			}
 		}
 	}
 	sort.Slice(pages, func(i, j int) bool {
@@ -194,6 +206,11 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 	if err != nil {
 		return nil, err
 	}
+	return in.readPagedFrom(ctx, t, pages, after, through)
+}
+
+// readPagedFrom is readPaged over pages.
+func (in *Ingester) readPagedFrom(ctx context.Context, t Table, pages []pageFile, after, through uint64) ([]BatchRef, error) {
 	var refs []BatchRef
 	next := after + 1
 	// pages is sorted by first, and a page passed over for next cannot hold
@@ -210,7 +227,7 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 		if found == nil {
 			return nil, fmt.Errorf("%w: no page holds sequence %d", ErrPageMismatch, next)
 		}
-		p, err := in.readPage(ctx, t, found.first, found.last)
+		p, err := in.readPageIn(ctx, t, found.dir, found.first, found.last)
 		if err != nil {
 			return nil, err
 		}
@@ -220,15 +237,22 @@ func (in *Ingester) readPaged(ctx context.Context, t Table, after, through uint6
 	return refs, nil
 }
 
-// findPaged searches the pages after the sequence after for batchID. Every
-// sequence through the paged-through one must be in a page: one a trim
-// deleted could have held it.
+// findPaged searches the pages after the sequence after for batchID, the
+// ones a trim kept included. Every sequence through the paged-through one
+// must be in a page: one past its retention could have held it.
 func (in *Ingester) findPaged(ctx context.Context, t Table, after uint64, batchID string) (BatchRef, bool, error) {
 	state, _, err := in.Read(ctx, t)
 	if err != nil {
 		return BatchRef{}, false, err
 	}
-	refs, err := in.readPaged(ctx, t, after, state.PagedThrough)
+	if after >= state.PagedThrough {
+		return BatchRef{}, false, nil
+	}
+	pages, err := in.listPagesIn(ctx, t.pagesDir(), t.trimmedDir())
+	if err != nil {
+		return BatchRef{}, false, err
+	}
+	refs, err := in.readPagedFrom(ctx, t, pages, after, state.PagedThrough)
 	if err != nil {
 		return BatchRef{}, false, err
 	}

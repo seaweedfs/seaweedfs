@@ -1,8 +1,11 @@
 package rowchannel
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -36,10 +39,16 @@ func (in *Ingester) Trim(ctx context.Context, t Table, through uint64) error {
 			}
 		}
 		if pf.last <= through {
+			if err := in.keepTrimmed(ctx, t, state, p); err != nil {
+				return err
+			}
 			if err := in.deleteFile(ctx, t.pagesDir(), pageName(pf.first, pf.last)); err != nil {
 				return err
 			}
 		}
+	}
+	if err := in.pruneTrimmed(ctx, t); err != nil {
+		return err
 	}
 	for _, ref := range state.Ring {
 		if ref.Sequence <= through {
@@ -158,4 +167,37 @@ func (in *Ingester) Reconcile(ctx context.Context, t Table) error {
 	}
 	_, err := in.SweepOrphans(ctx, t)
 	return err
+}
+
+// keepTrimmed copies a page a trim removes into the trimmed pages.
+func (in *Ingester) keepTrimmed(ctx context.Context, t Table, state *State, p *page) error {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return in.writeFile(ctx, t.trimmedDir(), pageName(p.First, p.Last), state.placement(), data, nil, "application/json")
+}
+
+// pruneTrimmed deletes the trimmed pages whose every batch was admitted
+// longer than revokedRetention ago: no publication of theirs reruns.
+func (in *Ingester) pruneTrimmed(ctx context.Context, t Table) error {
+	pages, err := in.listPagesIn(ctx, t.trimmedDir())
+	if err != nil {
+		return err
+	}
+	for _, pf := range pages {
+		p, err := in.readPageIn(ctx, t, pf.dir, pf.first, pf.last)
+		if err == nil {
+			newest := slices.MaxFunc(p.Refs, func(a, b BatchRef) int { return cmp.Compare(a.AdmittedNs, b.AdmittedNs) })
+			if in.now().UnixNano()-newest.AdmittedNs <= int64(revokedRetention) {
+				continue
+			}
+		} else if !errors.Is(err, ErrPageMismatch) {
+			return err
+		}
+		if err := in.deleteFile(ctx, pf.dir, pageName(pf.first, pf.last)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -874,7 +874,7 @@ func TestRowIngestStopsAtASchemaChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := updateTableMetadataXattr(context.Background(), f.fs.Client, riCatalogPath, extractMetadataVersion(state.MetadataFileName), full, absoluteIcebergPath(riBucket, state.DataPath, "metadata", "v3.metadata.json")); err != nil {
+	if err := updateTableMetadataXattr(context.Background(), f.fs.Client, riCatalogPath, extractMetadataVersion(state.MetadataFileName), full, absoluteIcebergPath(riBucket, state.DataPath, "metadata", "v3.metadata.json"), ""); err != nil {
 		t.Fatal(err)
 	}
 	if result := f.mustRun(t); !result.committed || result.last != 2 {

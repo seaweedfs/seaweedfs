@@ -263,6 +263,12 @@ type GetTableResponse struct {
 	WarehouseLocation string `json:"warehouseLocation,omitempty"`
 }
 
+type GetTableMetadataLocationResponse struct {
+	VersionToken      string `json:"versionToken"`
+	MetadataLocation  string `json:"metadataLocation,omitempty"`
+	WarehouseLocation string `json:"warehouseLocation"`
+}
+
 type ListTablesRequest struct {
 	TableBucketARN    string   `json:"tableBucketARN"`
 	Namespace         []string `json:"namespace,omitempty"`

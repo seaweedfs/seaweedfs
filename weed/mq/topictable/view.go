@@ -60,6 +60,7 @@ type View struct {
 	files            map[string][]DataFile
 	manifests        map[string][]partitionFile
 	filers           filer_pb.FilerClient
+	seen             Sightings
 }
 
 // partitionFile is a data file and the partition it holds.
@@ -239,6 +240,7 @@ func (c *Tables) load(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 		return nil, fmt.Errorf("topic %s table: %w", t, err)
 	}
 	location, meta, err := c.catalog.LoadTable(ctx, bucket, []string{tt.Namespace}, tt.Name, "")
+	loadedAt := time.Now()
 	if err != nil {
 		var absent bool
 		if c.filers != nil {
@@ -262,7 +264,16 @@ func (c *Tables) load(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, 
 	if previous != nil && previous.MetadataLocation == location && sameSnapshot(previous.meta, meta) {
 		return previous, nil
 	}
-	return loadView(ctx, c.filers, location, meta, previous)
+	view, err := loadView(ctx, c.filers, location, meta, previous)
+	if err != nil {
+		return nil, err
+	}
+	var seen Sightings
+	if previous != nil {
+		seen = previous.seen
+	}
+	view.seen = seen.Sight(meta, loadedAt)
+	return view, nil
 }
 
 // sameSnapshot reports whether a and b are one table state: a commit that

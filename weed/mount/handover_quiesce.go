@@ -119,12 +119,17 @@ func (wfs *WFS) ResumeMetadataFollow() {
 	wfs.metaFollowMu.Lock()
 	running := wfs.metaFollowCancel != nil
 	follower := wfs.metaFollower
+	done := wfs.metaFollowDone
 	wfs.metaFollowMu.Unlock()
 	if running || wfs.metaCache == nil || follower == nil {
 		return
 	}
-	// A subscription that did not end in time is cancelled and ends on its own.
-	wfs.metaFollowWg.Wait()
+	// A subscription that did not end in time is cancelled and ends on its
+	// own; the next one starts after it, with a done channel of its own, unless
+	// the mount was unmounted meanwhile (followMetadataUpdates checks).
+	if done != nil {
+		<-done
+	}
 	startTsNs := wfs.metaCache.SubscribedTsNs()
 	start := time.Unix(0, startTsNs)
 	if startTsNs <= 0 {
