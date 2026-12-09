@@ -129,6 +129,79 @@ func TestFenceRacingAnAdmission(t *testing.T) {
 	}
 }
 
+// Disable waits for the admitted rows, then unmarks the table with its
+// channel closed; enabling it again reopens the channel where it stopped.
+func TestDisableDrainsAndEnableResumes(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+
+	err := Disable(ctx, h.fs.Client, testTablePath, "operator", 200*time.Millisecond)
+	if !errors.Is(err, s3tables.ErrRowsPending) {
+		t.Fatalf("disable with rows pending: %v", err)
+	}
+	if mark := s3tables.TableLockName(h.tableEntry(t)); mark != h.table.LockName() {
+		t.Fatalf("table mark %q after a refused disable", mark)
+	}
+	if s := h.state(t); s.State != StateOpen || s.Epoch != 1 {
+		t.Fatalf("channel %+v after a refused disable", s)
+	}
+
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		h.commit(t)
+	}()
+	if err := Disable(ctx, h.fs.Client, testTablePath, "operator", 10*time.Second); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if mark := s3tables.TableLockName(h.tableEntry(t)); mark != "" {
+		t.Fatalf("table still marked %s", mark)
+	}
+	if fence := h.ingest(t).Fence; fence.State != s3tables.FenceOpen || fence.Epoch != 2 {
+		t.Fatalf("fence %+v", fence)
+	}
+	closed := h.state(t)
+	if closed.State != StateClosed || closed.Epoch != 2 {
+		t.Fatalf("channel %+v after disable", closed)
+	}
+	status, err := ReadStatus(ctx, h.fs.Client, testTablePath)
+	if err != nil || status.Enabled || status.PendingRows() != 0 || status.Channel == nil {
+		t.Fatalf("status %+v: %v", status, err)
+	}
+	if err := Disable(ctx, h.fs.Client, testTablePath, "operator", time.Second); err != nil {
+		t.Fatalf("disable a disabled table: %v", err)
+	}
+
+	tbl, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{Replication: "001"})
+	if err != nil || tbl != h.table {
+		t.Fatalf("enable again: %v %+v", err, tbl)
+	}
+	open := h.state(t)
+	if open.State != StateOpen || open.Epoch != 2 || open.Generation <= closed.Generation {
+		t.Fatalf("channel %+v after enabling again", open)
+	}
+	if ref := h.admit(t, 2); ref.Sequence != 2 {
+		t.Fatalf("sequence %d after enabling again", ref.Sequence)
+	}
+}
+
+// A filer that does not report enforcing the lock-required mark refuses
+// the enable.
+func TestEnableRefusesAnOlderFiler(t *testing.T) {
+	h := newBareHarness(t)
+	h.fs.OlderRelease = true
+	_, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"})
+	if !errors.Is(err, ErrLocksUnchecked) {
+		t.Fatalf("enable: %v", err)
+	}
+	if mark := s3tables.TableLockName(h.tableEntry(t)); mark != "" {
+		t.Fatalf("table marked %s", mark)
+	}
+	if _, _, err := readChannel(context.Background(), h.fs.Client, Table{Owner: testOwner, TableUUID: "x", Incarnation: "y"}); !errors.Is(err, ErrNotEnabled) {
+		t.Fatalf("read channel: %v", err)
+	}
+}
+
 // Discarding a deleted table's channel closes it as deleting and removes
 // its ingest root with every batch.
 func TestDiscardRemovesTheIngestRoot(t *testing.T) {

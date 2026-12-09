@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -75,13 +76,16 @@ type EnableOptions struct {
 	// Replication places batches and pages; empty takes the filer's default
 	// replication, else the master's.
 	Replication string
-	// GrpcDialOption dials the master for its default replication.
+	// GrpcDialOption dials the master, for its default replication and the
+	// filers it lists, and each of those filers. Without it only the filer
+	// Enable talks to is checked.
 	GrpcDialOption grpc.DialOption
 }
 
 var (
 	// ErrLocksUnchecked is a filer that applied a write naming a lock it
-	// does not hold, so it cannot fence channel writes.
+	// does not hold, or that does not report enforcing the lock-required
+	// mark, so it cannot fence channel and catalog writes.
 	ErrLocksUnchecked = errors.New("the filer does not check table locks")
 )
 
@@ -90,7 +94,10 @@ var (
 // lock-required mark, through the lock's primary, then marks the table
 // entry. A filer that cannot check the lock, or whose lock ring peers may
 // run on another store, refuses the channel write, and the table stays
-// unmarked. Enabling an enabled table changes nothing.
+// unmarked. Every filer the master lists must report enforcing the
+// lock-required mark, or a filer of an older release could overwrite a
+// marked entry. Enabling an enabled table changes nothing; enabling a
+// disabled one reopens its channel where it stopped.
 func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, opts EnableOptions) (Table, error) {
 	tablePath = path.Clean(tablePath)
 	bucket, ok := tableBucket(tablePath)
@@ -137,17 +144,39 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 			return Table{}, err
 		}
 	}
+	if record.Ingest.Fence.State != s3tables.FenceOpen {
+		// a change, or a disable, left its fence behind
+		open, err := s3tables.RecoverFence(ctx, client, tablePath)
+		if err != nil {
+			return Table{}, err
+		}
+		if !open {
+			return Table{}, s3tables.ErrFenceBusy
+		}
+		if entry, record, err = lookup(); err != nil {
+			return Table{}, err
+		}
+	}
 	t := record.Table()
 	if err := t.validate(); err != nil {
 		return Table{}, err
 	}
-	if mark := s3tables.TableLockName(entry); mark != "" && mark != t.LockName() {
+	mark := s3tables.TableLockName(entry)
+	if mark != "" && mark != t.LockName() {
 		return Table{}, fmt.Errorf("table %s is marked for lock %s, not %s", tablePath, mark, t.LockName())
 	}
 
 	config, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
 		return Table{}, fmt.Errorf("read filer configuration: %w", err)
+	}
+	if !enforcesLockMark(config) {
+		return Table{}, fmt.Errorf("%w: the filer runs %s, which does not enforce the lock-required mark", ErrLocksUnchecked, config.Version)
+	}
+	if opts.GrpcDialOption != nil {
+		if err := CheckClusterFilers(ctx, config.Masters, config.FilerGroup, opts.GrpcDialOption); err != nil {
+			return Table{}, err
+		}
 	}
 	collection := bucket
 	if config.FilerGroup != "" {
@@ -183,8 +212,23 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		Replication: replication,
 		Limits:      opts.Limits.withDefaults(),
 	}
-	if _, err := createChannel(ctx, client, t, state, lock); err != nil {
+	existing, err := createChannel(ctx, client, t, state, lock)
+	if err != nil {
 		return Table{}, err
+	}
+	epoch := record.Ingest.Fence.Epoch
+	if mark == "" && (existing.State != StateOpen || existing.Epoch != epoch) {
+		// a disabled table's channel, closed when it was disabled
+		if _, err := mutateChannelHeld(ctx, client, t, lock, func(s *State) (bool, error) {
+			if s.State == StateOpen && s.Epoch == epoch {
+				return false, nil
+			}
+			s.State, s.Epoch = StateOpen, epoch
+			s.Generation++
+			return true, nil
+		}); err != nil {
+			return Table{}, fmt.Errorf("reopen channel %s: %w", t.Root(), err)
+		}
 	}
 	err = s3tables.MutateCatalogEntry(ctx, client, tablePath, lock, func(e *filer_pb.Entry) error {
 		current, err := ReadRecord(e)
@@ -193,6 +237,9 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		}
 		if !current.HasIngest || current.Ingest.TableUUID != t.TableUUID || current.Ingest.Incarnation != t.Incarnation {
 			return fmt.Errorf("table %s changed incarnation while ingestion was being enabled", tablePath)
+		}
+		if current.Ingest.Fence.State != s3tables.FenceOpen || current.Ingest.Fence.Epoch != epoch {
+			return fmt.Errorf("%w: table %s moved to fence %s(%d) while ingestion was being enabled", s3tables.ErrFenceBusy, tablePath, current.Ingest.Fence.State, current.Ingest.Fence.Epoch)
 		}
 		e.Extended[filer_pb.ExtLockRequiredKey] = []byte(t.LockName())
 		return nil
@@ -263,6 +310,56 @@ func probeLockCheck(ctx context.Context, client filer_pb.SeaweedFilerClient, t T
 		_ = filer_pb.DoRemove(ctx, client, t.Root(), lockProbeName, false, false, true, false, nil)
 	}
 	return fmt.Errorf("%w: a write naming lock %s with a foreign token was answered %v %s", ErrLocksUnchecked, t.LockName(), resp.ErrorCode, resp.Error)
+}
+
+func enforcesLockMark(config *filer_pb.GetFilerConfigurationResponse) bool {
+	return slices.Contains(config.GetCapabilities(), filer_pb.CapabilityLockRequiredMark)
+}
+
+// CheckClusterFilers verifies that every filer of filerGroup the masters
+// list reports enforcing the lock-required mark.
+func CheckClusterFilers(ctx context.Context, masters []string, filerGroup string, dialOption grpc.DialOption) error {
+	var nodes []*master_pb.ListClusterNodesResponse_ClusterNode
+	var lastErr error
+	for _, master := range masters {
+		lastErr = pb.WithMasterClient(ctx, false, pb.ServerAddress(master), dialOption, false, func(client master_pb.SeaweedClient) error {
+			resp, err := client.ListClusterNodes(ctx, &master_pb.ListClusterNodesRequest{ClientType: cluster.FilerType, FilerGroup: filerGroup})
+			if err != nil {
+				return err
+			}
+			nodes = resp.ClusterNodes
+			return nil
+		})
+		if lastErr == nil {
+			break
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("list the cluster's filers: %w", lastErr)
+	}
+	if len(nodes) == 0 {
+		return errors.New("the master lists no filers")
+	}
+	var refused []string
+	for _, node := range nodes {
+		err := pb.WithFilerClient(false, 0, pb.ServerAddress(node.Address), dialOption, func(client filer_pb.SeaweedFilerClient) error {
+			config, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err != nil {
+				return err
+			}
+			if !enforcesLockMark(config) {
+				return fmt.Errorf("runs %s", config.Version)
+			}
+			return nil
+		})
+		if err != nil {
+			refused = append(refused, fmt.Sprintf("%s (version %s): %v", node.Address, node.Version, err))
+		}
+	}
+	if len(refused) > 0 {
+		return fmt.Errorf("%w: filers that do not enforce the lock-required mark: %s", ErrLocksUnchecked, strings.Join(refused, "; "))
+	}
+	return nil
 }
 
 func masterReplication(ctx context.Context, masters []string, dialOption grpc.DialOption) (string, error) {
