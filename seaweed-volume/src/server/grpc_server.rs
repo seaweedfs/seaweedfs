@@ -2728,6 +2728,10 @@ impl VolumeServer for VolumeGrpcService {
         // run on the runtime worker that is also driving this stream.
         let mut target_file: Option<tokio::io::BufWriter<tokio::fs::File>> = None;
         let mut file_path: Option<String> = None;
+        // A received EC file other than .ecj is written to file_path,
+        // <final_path>.copying, and renamed to final_path only once it is
+        // complete and synced.
+        let mut final_path: Option<String> = None;
         let mut bytes_written: u64 = 0;
         let mut resp_error: Option<String> = None;
 
@@ -2806,7 +2810,13 @@ impl VolumeServer for VolumeGrpcService {
                             } else {
                                 format!("{}_{}", info.collection, info.volume_id)
                             };
-                            format!("{}/{}{}", dir, ec_base, info.ext)
+                            let path = format!("{}/{}{}", dir, ec_base, info.ext);
+                            if info.ext != ".ecj" {
+                                final_path = Some(path.clone());
+                                format!("{}.copying", path)
+                            } else {
+                                path
+                            }
                         } else {
                             let store = self.state.store.read().unwrap();
                             let existing = store
@@ -2937,6 +2947,16 @@ impl VolumeServer for VolumeGrpcService {
                         resp_error = Some(format!("failed to flush file: {}", e));
                     } else if let Err(e) = f.get_ref().sync_all().await {
                         resp_error = Some(format!("failed to sync file: {}", e));
+                    }
+                }
+                if resp_error.is_none()
+                    && let (Some(staged), Some(fin)) = (&file_path, &final_path)
+                {
+                    drop(target_file.take());
+                    if let Err(e) = tokio::fs::rename(staged, fin).await {
+                        resp_error = Some(format!("rename {} to {}: {}", staged, fin, e));
+                    } else if let Err(e) = crate::storage::volume::fsync_dir(fin) {
+                        resp_error = Some(format!("fsync dir of {}: {}", fin, e));
                     }
                 }
                 // Protocol-level errors are returned in the response body, not
@@ -11976,6 +11996,92 @@ mod tests {
             "file on disk is a different length than the payload"
         );
         assert_eq!(written, payload, "file on disk does not match the payload");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_stages_ec_shard_until_complete() {
+        for cut in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            let dir = tmp.path().to_str().unwrap().to_string();
+            let (port, _shutdown) = serve_source(service).await;
+            let final_path = format!("{}/6.ec03", dir);
+            let staged_path = format!("{}.copying", final_path);
+            let first = vec![1u8; 64 * 1024];
+            let second = vec![2u8; 100];
+
+            let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+                format!("http://127.0.0.1:{}", port),
+            )
+            .await
+            .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let call = tokio::spawn(async move {
+                client
+                    .receive_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    .await
+            });
+            let send = |data| volume_server_pb::ReceiveFileRequest { data: Some(data) };
+            tx.send(send(volume_server_pb::receive_file_request::Data::Info(
+                volume_server_pb::ReceiveFileInfo {
+                    volume_id: 6,
+                    ext: ".ec03".to_string(),
+                    is_ec_volume: true,
+                    shard_id: 3,
+                    file_size: (first.len() + second.len()) as u64,
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+            tx.send(send(
+                volume_server_pb::receive_file_request::Data::FileContent(first.clone()),
+            ))
+            .await
+            .unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::fs::metadata(&staged_path).map_or(0, |m| m.len()) < first.len() as u64 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "first chunk never reached the staged file"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                !std::path::Path::new(&final_path).exists(),
+                "shard exists at its final name mid-stream"
+            );
+
+            if cut {
+                tx.send(volume_server_pb::ReceiveFileRequest { data: None })
+                    .await
+                    .unwrap();
+            } else {
+                tx.send(send(
+                    volume_server_pb::receive_file_request::Data::FileContent(second.clone()),
+                ))
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            let response = call.await.unwrap().unwrap().into_inner();
+            assert!(
+                !std::path::Path::new(&staged_path).exists(),
+                "staged file left behind"
+            );
+            if cut {
+                assert_ne!(response.error, "", "a broken stream reported success");
+                assert!(
+                    !std::path::Path::new(&final_path).exists(),
+                    "a broken stream left a shard at its final name"
+                );
+            } else {
+                assert_eq!(response.error, "", "ReceiveFile reported an error");
+                let mut want = first;
+                want.extend_from_slice(&second);
+                assert_eq!(std::fs::read(&final_path).unwrap(), want);
+            }
+        }
     }
 
     /// A volume that mounts on a journal ReceiveFile is still writing must not
