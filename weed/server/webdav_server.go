@@ -597,6 +597,7 @@ type WebDavFile struct {
 	hashBroken bool
 	writeErr   error                 // a write failed, so the upload is incomplete
 	saved      []*filer_pb.FileChunk // chunks this open uploaded
+	committing bool                  // Close got past its last flush
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -1112,6 +1113,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			return flushErr
 		}
 		f.bufWriter.CloseFunc = func() error {
+			f.committing = true
 
 			var manifests []*filer_pb.FileChunk
 			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
@@ -1215,7 +1217,7 @@ func (f *WebDavFile) Close() error {
 			return err
 		}
 	}
-	err := f.bufWriter.Close()
+	err := f.closeUpload()
 
 	if f.entry != nil {
 		if outcome != nil && err == nil {
@@ -1252,7 +1254,7 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 	outcome.mtime = 0
 	_, err := f.Write(nil) // sets up the upload when nothing arrived
 	if err == nil {
-		err = f.bufWriter.Close()
+		err = f.closeUpload()
 	}
 	if err != nil {
 		glog.Errorf("webdav: PUT %s ended after %d bytes (%v): keeping them failed: %v", f.name, f.off, cause, err)
@@ -1260,6 +1262,16 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping them", f.name, f.off, cause)
 	}
 	return cause
+}
+
+// closeUpload flushes what is buffered and commits the upload; a flush that
+// fails leaves the chunks this open saved to no entry
+func (f *WebDavFile) closeUpload() error {
+	err := f.bufWriter.Close()
+	if err != nil && !f.committing {
+		f.fs.deleteChunks(f.saved)
+	}
+	return err
 }
 
 // deleteChunks removes chunks an upload saved that no entry refers to

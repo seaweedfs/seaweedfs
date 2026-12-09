@@ -1497,6 +1497,35 @@ func TestPutReplaceOfAFileDeletedMeanwhile(t *testing.T) {
 	}
 }
 
+// a replace whose last flush fails stores nothing and deletes the chunk
+// flushed before it
+func TestPutReplaceLastFlushFails(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.files = map[string]bool{"/f.txt": true}
+	filer.existing = map[string]*filer_pb.Entry{"/f.txt": {Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}}
+	uploads := 0
+	volumeHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		if uploads++; uploads > 1 {
+			http.Error(w, "refused", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"size":%d}`, n)
+	}))
+	t.Cleanup(volumeHTTP.Close)
+	filer.volume = strings.TrimPrefix(volumeHTTP.URL, "http://")
+	volume := startDeleteRecordingVolume(t, filer)
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	body := strings.NewReader(strings.Repeat("x", 1<<20+10)) // crosses a buffer flush
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	assert.Nil(t, filer.req, "replaced the file")
+	assert.Equal(t, []string{uploadFid}, volume.fileIds())
+}
+
 // a replacing PUT that Close refuses to store stores nothing and deletes the
 // chunks it saved; a folder deleted while the body arrived is not brought
 // back by the create at Close
