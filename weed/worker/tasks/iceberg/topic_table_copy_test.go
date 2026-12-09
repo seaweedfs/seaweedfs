@@ -1112,10 +1112,10 @@ func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
 	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
 }
 
-// The log-deletion grace runs from a snapshot's timestamp, so a save that
-// stalls past it before the table update must not leave the published
-// snapshot looking older than its readers' view of the table.
-func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
+// A metadata save that always stalls past the grace still commits: the
+// grace runs from a snapshot's first load, which follows its table update,
+// so no log file below it goes until a grace after that.
+func TestTopicTableSlowMetadataSaveCommitsAndKeepsTheGrace(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)
 	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
@@ -1124,14 +1124,21 @@ func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
 	f.writeLog(t, p, ts, entries(5, 9, ts)...)
 	f.writeLog(t, p, ts, entries(9, 12, ts)...)
 
-	// the first metadata save takes two graces
-	var slept atomic.Int64
-	clock := appendClock
-	t.Cleanup(func() { appendClock = clock })
-	appendClock = func() time.Time { return time.Now().Add(time.Duration(slept.Load())) }
+	// every metadata save takes two graces
+	var elapsed atomic.Int64
+	clock, sleep := appendClock, appendSleep
+	t.Cleanup(func() { appendClock, appendSleep = clock, sleep })
+	appendClock = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
+	appendSleep = func(d time.Duration) { elapsed.Add(int64(d)) }
 	f.fs.beforeCreate = func(_ *fakeFilerServer, req *filer_pb.CreateEntryRequest) {
 		if strings.HasSuffix(req.Entry.Name, ".metadata.json") {
-			slept.CompareAndSwap(0, int64(2*topictable.LogDeleteGrace))
+			elapsed.Add(int64(2 * topictable.LogDeleteGrace))
+		}
+	}
+	var deletes int
+	f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+		if req.Directory == topic.PartitionDir(f.topic, p) {
+			deletes++
 		}
 	}
 
@@ -1139,17 +1146,20 @@ func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
 	if result := f.copy(t); !result.committed {
 		t.Fatalf("copy %+v", result)
 	}
-	var logs []string
-	for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
-		if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
-			logs = append(logs, entry.Name)
-		}
+	if deletes != 0 {
+		t.Fatalf("the run deleted %d log files right after its slow commit", deletes)
 	}
-	if len(logs) != 3 {
-		t.Fatalf("logs %v right after the commit, want all 3", logs)
+	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
+
+	elapsed.Add(int64(topictable.LogDeleteGrace))
+	conf, err := topicTableOf(context.Background(), f.client, f.topic, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if age := appendClock().Sub(time.UnixMilli(f.metadata(t).CurrentSnapshot().TimestampMs)); age > topictable.LogDeleteGrace/2 {
-		t.Fatalf("the published snapshot is %v old", age)
+	f.h.deleteCoveredLogs(context.Background(), f.client, f.topic, conf.Table, f.setup.BucketName, path.Join(f.table.Namespace, f.table.Name),
+		[]topic.Partition{p}, nil, appendClock())
+	if deletes == 0 {
+		t.Fatal("nothing deleted a grace after the snapshot was first loaded")
 	}
 }
 

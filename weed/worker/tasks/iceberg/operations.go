@@ -677,15 +677,11 @@ type commitOptions struct {
 	// save is how the metadata file is written
 	save saveOptions
 	// beforeUpdate runs once the metadata file is saved, right before the
-	// table update; its error stops the commit, or retries it when it is
-	// errCommitStale
+	// table update; its error stops the commit
 	beforeUpdate func() error
 	// fence is an attribute of the table entry that refuses the update
 	fence string
 }
-
-// errCommitStale is an attempt that took too long to reach its table update.
-var errCommitStale = errors.New("commit attempt is stale")
 
 func (h *Handler) commitWithOptions(
 	ctx context.Context,
@@ -768,10 +764,6 @@ func (h *Handler) commitWithOptions(
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
 				cleanupCancel()
-				if errors.Is(err, errCommitStale) && attempt < maxRetries-1 {
-					glog.V(1).Infof("iceberg maintenance: %s/%s: %v, retrying (attempt %d)", bucketName, tablePath, err, attempt)
-					continue
-				}
 				return fmt.Errorf("before table update (attempt %d): %w", attempt, err)
 			}
 		}
