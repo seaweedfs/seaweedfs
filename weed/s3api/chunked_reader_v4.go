@@ -542,6 +542,12 @@ func parseS3ChunkExtension(buf []byte) ([]byte, []byte) {
 	return buf[:semi], parseChunkSignature(buf[semi:])
 }
 
+// maxTrailerLength bounds the whole trailer, which the decoded length does not
+// count. A trailer is a checksum and a signature, a little over 150 bytes.
+const maxTrailerLength = 4 * humanize.KiByte
+
+var errTrailerTooLong = errors.New("trailer too long")
+
 // parseChunkChecksum reads the trailer lines up to the closing empty line.
 // When signed, it also returns the trailer headers in their signed form
 // ("name:value\n" each) and the x-amz-trailer-signature value, which comes
@@ -553,9 +559,11 @@ func parseChunkChecksum(b *bufio.Reader, signed bool) (checksumAlgorithm Checksu
 		if err != nil {
 			return ChecksumAlgorithmNone, nil, nil, nil, err
 		}
+		// Every byte read counts, trailing whitespace included, for unsigned
+		// and signed streams alike.
 		trailerLength += len(line)
-		if signed && trailerLength > maxLineLength {
-			return ChecksumAlgorithmNone, nil, nil, nil, errLineTooLong
+		if trailerLength > maxTrailerLength {
+			return ChecksumAlgorithmNone, nil, nil, nil, errTrailerTooLong
 		}
 		bytesRead := trimTrailingWhitespace(line)
 

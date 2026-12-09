@@ -374,6 +374,52 @@ func TestSignedStreamingUploadWithTrailerInvalidSignature(t *testing.T) {
 	assert.ErrorContains(t, err, s3err.ErrMsgChunkSignatureMismatch)
 }
 
+// A signed stream read for a PutObject must carry every signature it signs:
+// without them the body, or the trailer checksum, is not authenticated.
+func TestSignedStreamingUploadRequiresSignatures(t *testing.T) {
+	s3a := &S3ApiServer{iam: setupIam()}
+	chunkSignature := regexp.MustCompile(`;chunk-signature=[0-9a-f]+`)
+	trailerSignature := regexp.MustCompile(`x-amz-trailer-signature:[0-9a-f]+\r\n`)
+	read := func(rewrite func(string) string) error {
+		req, _ := createTrailerStreamingRequest(t, true)
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(t, err)
+		rewritten := rewrite(string(body))
+		req.Body = io.NopCloser(strings.NewReader(rewritten))
+		req.ContentLength = int64(len(rewritten))
+		reader, errCode := getRequestDataReader(s3a, req)
+		assert.Equal(t, s3err.ErrNone, errCode)
+		_, err = io.ReadAll(reader)
+		return err
+	}
+
+	assert.NoError(t, read(func(body string) string { return body }))
+	assert.NoError(t, read(func(body string) string {
+		return strings.Replace(body, "\r\nx-amz-trailer-signature:", "\n\r\nx-amz-trailer-signature:", 1)
+	}), "minio-go ends the checksum line with \\n\\r\\n")
+	assert.EqualError(t, read(func(body string) string {
+		return chunkSignature.ReplaceAllString(body, "")
+	}), s3err.ErrMsgChunkSignatureMismatch, "chunk signatures stripped")
+	// A signed trailer is read up to its signature, so without one it ends early.
+	assert.ErrorIs(t, read(func(body string) string {
+		return trailerSignature.ReplaceAllString(body, "")
+	}), io.ErrUnexpectedEOF, "trailer signature stripped")
+	assert.EqualError(t, read(func(body string) string {
+		final := chunkSignature.FindAllString(body, -1)[1]
+		return strings.Replace(body, final, ";chunk-signature="+strings.Repeat("0", 64), 1)
+	}), s3err.ErrMsgChunkSignatureMismatch, "final chunk signature wrong")
+
+	// Substituted bytes with a recomputed checksum trailer and no signatures.
+	forged := "HELLO WORLD\n"
+	sum := crc32.ChecksumIEEE([]byte(forged))
+	forgedChecksum := base64.StdEncoding.EncodeToString([]byte{byte(sum >> 24), byte(sum >> 16), byte(sum >> 8), byte(sum)})
+	assert.EqualError(t, read(func(body string) string {
+		body = trailerSignature.ReplaceAllString(chunkSignature.ReplaceAllString(body, ""), "")
+		body = strings.Replace(body, "hello world\n", forged, 1)
+		return regexp.MustCompile(`x-amz-checksum-crc32:[^\r]+`).ReplaceAllString(body, "x-amz-checksum-crc32:"+forgedChecksum)
+	}), s3err.ErrMsgChunkSignatureMismatch, "forged body")
+}
+
 func rewriteRequestBody(t *testing.T, req *http.Request, rewrite func(string) string) {
 	body, err := io.ReadAll(req.Body)
 	assert.NoError(t, err)
@@ -407,7 +453,7 @@ func TestSignedStreamingUploadWithTrailerLayouts(t *testing.T) {
 				padding := strings.Repeat("x-amz-meta-pad:"+strings.Repeat("a", 100)+"\r\n", 64)
 				return strings.Replace(body, "x-amz-trailer-signature:", padding+"x-amz-trailer-signature:", 1)
 			},
-			wantErr: errLineTooLong.Error(),
+			wantErr: errTrailerTooLong.Error(),
 		},
 		{
 			name: "whitespace padding before the trailer signature",
@@ -415,7 +461,7 @@ func TestSignedStreamingUploadWithTrailerLayouts(t *testing.T) {
 				padding := strings.Repeat(strings.Repeat(" ", 1000)+"\r\n", 8)
 				return strings.Replace(body, "x-amz-trailer-signature:", padding+"x-amz-trailer-signature:", 1)
 			},
-			wantErr: errLineTooLong.Error(),
+			wantErr: errTrailerTooLong.Error(),
 		},
 		{
 			name: "tampered trailer checksum",
@@ -703,4 +749,46 @@ func TestTrailerStreamingUploadWithoutIAM(t *testing.T) {
 	data, err := io.ReadAll(reader)
 	assert.NoError(t, err)
 	assert.Equal(t, expectedData, string(data))
+}
+
+// The trailer is bounded as a whole, for unsigned and signed streams alike:
+// the decoded length does not count it.
+func TestTrailerLengthIsBounded(t *testing.T) {
+	s3a := &S3ApiServer{iam: setupIam()}
+	padding := strings.Repeat("x-amz-meta-pad:"+strings.Repeat("p", 40)+"\r\n", 100)
+	read := func(req *http.Request, rewrite func(string) string) error {
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(t, err)
+		rewritten := rewrite(string(body))
+		req.Body = io.NopCloser(strings.NewReader(rewritten))
+		req.ContentLength = int64(len(rewritten))
+		reader, errCode := getRequestDataReader(s3a, req)
+		assert.Equal(t, s3err.ErrNone, errCode)
+		_, err = io.ReadAll(reader)
+		return err
+	}
+
+	unsigned, err := NewRequestStreamingUnsignedPayloadTrailer(true)
+	assert.NoError(t, err)
+	assert.ErrorIs(t, read(unsigned, func(body string) string {
+		return strings.Replace(body, "x-amz-checksum-crc32:", padding+"x-amz-checksum-crc32:", 1)
+	}), errTrailerTooLong)
+
+	signed, _ := createTrailerStreamingRequest(t, true)
+	assert.ErrorIs(t, read(signed, func(body string) string {
+		return strings.Replace(body, "x-amz-checksum-crc32:", padding+"x-amz-checksum-crc32:", 1)
+	}), errTrailerTooLong)
+
+	// Trailing whitespace is read too: 100 lines of "a" padded to 1 KiB.
+	signed, _ = createTrailerStreamingRequest(t, true)
+	assert.ErrorIs(t, read(signed, func(body string) string {
+		return strings.Replace(body, "x-amz-checksum-crc32:", strings.Repeat("a"+strings.Repeat(" ", 1021)+"\r\n", 100)+"x-amz-checksum-crc32:", 1)
+	}), errTrailerTooLong)
+
+	signed, _ = createTrailerStreamingRequest(t, true)
+	assert.NoError(t, read(signed, func(body string) string { return body }))
+	signed, _ = createTrailerStreamingRequest(t, true)
+	assert.NoError(t, read(signed, func(body string) string {
+		return strings.Replace(body, "\r\nx-amz-trailer-signature:", "\n\r\nx-amz-trailer-signature:", 1)
+	}), "the minio-go separator still passes")
 }

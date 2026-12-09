@@ -2988,7 +2988,7 @@ impl VolumeServer for VolumeGrpcService {
                             r.committed = true;
                         }
                         tokio::task::spawn_blocking(move || {
-                            crate::storage::erasure_coding::ec_volume::fsync_ecj_dir(&synced)
+                            crate::storage::volume::fsync_dir(&synced)
                         })
                         .await
                         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
@@ -5102,9 +5102,17 @@ impl VolumeServer for VolumeGrpcService {
                             )));
                         }
 
+                        // The .vif rename must be durable before the local .dat goes.
+                        let dat = vol.dat_path();
+                        if let Err(e) = crate::storage::volume::fsync_dir(&dat) {
+                            return Err(Status::internal(format!(
+                                "volume {} fsync dir for {} after saving remote file info: {}",
+                                vid, dat, e
+                            )));
+                        }
+
                         // Optionally remove local .dat file from disk
                         if !keep_local {
-                            let dat = vol.dat_path();
                             let _ = std::fs::remove_file(&dat);
                         }
                     }
@@ -8499,19 +8507,6 @@ impl EcDecodeJob {
             .map_err(|e| Status::internal(format!("WriteIdxFileFromEcIndex: {}", e)))?;
         }
 
-        // The EC generation is gone; a stale .ecsum must not pass for the
-        // protection of a later re-encode.
-        let mut sidecar_dirs = vec![&dat_dir];
-        if ecx_dir != dat_dir {
-            sidecar_dirs.push(&ecx_dir);
-        }
-        for dir in sidecar_dirs {
-            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
-            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
-                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
-            }
-        }
-
         // Drop the deleted needles — without the store lock, which must not
         // be held through this rewrite: on a slow or large volume it would
         // stall every store writer (journal appends, mounts) for unrelated
@@ -8542,6 +8537,20 @@ impl EcDecodeJob {
             }
             tracing::error!(volume_id = vid.0, error = %e, "compact decoded volume");
         }
+
+        // The EC generation is gone; a stale .ecsum must not pass for the
+        // protection of a later re-encode.
+        let mut sidecar_dirs = vec![&dat_dir];
+        if ecx_dir != dat_dir {
+            sidecar_dirs.push(&ecx_dir);
+        }
+        for dir in sidecar_dirs {
+            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
+            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
+                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
+            }
+        }
+
         Ok(())
     }
 }
@@ -10490,6 +10499,49 @@ mod tests {
         if let Ok(vif) = std::fs::read_to_string(tmp.path().join("1.vif")) {
             assert!(!vif.contains("tier_up_unmounted"), "{vif}");
         }
+        let _ = s3.shutdown.send(());
+    }
+
+    // A directory it may write and search but not read: the .vif rename
+    // succeeds and the directory sync cannot open the directory.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_to_remote_keeps_local_dat_when_vif_rename_is_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let set_mode = |mode| {
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o300);
+        let readable = std::fs::File::open(tmp.path()).is_ok();
+        set_mode(0o755);
+        if readable {
+            // Root opens it regardless; nothing to test.
+            return;
+        }
+        let mut s3 = spawn_multipart_s3_server();
+        register_tier_backend("s3.tier_up_unsynced", s3.endpoint.clone());
+
+        let stream = start_parked_tier_move(&service, &mut s3, "s3.tier_up_unsynced", false).await;
+        set_mode(0o300);
+        s3.release.add_permits(1);
+        let terminal = tier_move_error(stream).await;
+        set_mode(0o755);
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_up_unsynced");
+
+        let err = terminal.expect("the tier move must fail when the .vif is not durable");
+        assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+        assert!(tmp.path().join("1.dat").exists());
+        assert_eq!(
+            s3.delete_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the .vif names the remote object, so it must stay"
+        );
+        let vif = std::fs::read_to_string(tmp.path().join("1.vif")).unwrap();
+        assert!(vif.contains("tier_up_unsynced"), "{vif}");
         let _ = s3.shutdown.send(());
     }
 

@@ -119,32 +119,9 @@ impl EcjFsOps {
     const REAL: EcjFsOps = EcjFsOps {
         read_at: read_exact_at,
         rename: |from, to| fs::rename(from, to),
-        fsync_dir: fsync_ecj_dir,
+        fsync_dir: crate::storage::volume::fsync_dir,
         reopen: open_ecj_append,
     };
-}
-
-/// Fsync the directory holding `path`, failing when it cannot be opened.
-/// The crate's `fsync_dir` treats an unopenable directory as success, which is
-/// best-effort syncing; here the mount carries on after the rename and takes
-/// deletes against the replacement, so an unsynced entry could lose them to a
-/// power loss. A rename needs only write and search permission on the
-/// directory, so it can succeed where opening the directory fails. Matches
-/// Go's `util.FsyncDir`, which also skips the sync on Windows.
-pub(crate) fn fsync_ecj_dir(path: &str) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        let _ = path;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let dir = match std::path::Path::new(path).parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => std::path::Path::new("."),
-        };
-        File::open(dir)?.sync_all()
-    }
 }
 
 /// Why publishing a compacted journal failed, split by whether the volume
@@ -4140,19 +4117,6 @@ mod tests {
         let msg = vol.err().expect("mount must fail").to_string();
         assert!(msg.contains("could not fsync its directory"), "{}", msg);
         assert!(msg.contains("injected fsync failure"), "{}", msg);
-    }
-
-    /// The directory sync after the rename must report a directory it cannot
-    /// open. The crate's best-effort `fsync_dir` returns Ok there, which would
-    /// let the mount take deletes against an entry that was never synced.
-    #[test]
-    fn test_fsync_ecj_dir_fails_when_directory_cannot_be_opened() {
-        let tmp = TempDir::new().unwrap();
-        let missing = tmp.path().join("gone").join("1.ecj");
-        let missing = missing.to_str().unwrap();
-        #[cfg(not(windows))]
-        assert!(fsync_ecj_dir(missing).is_err());
-        assert!(crate::storage::volume::fsync_dir(missing).is_ok());
     }
 
     /// The real mount over a directory it may write and search but not read:

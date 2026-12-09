@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tracing::{info, warn};
 
@@ -427,6 +428,45 @@ impl DiskLocation {
             }
         });
         opened.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn remove_stale_staging_files(&self) {
+        let mut dirs = vec![self.directory.as_str()];
+        if self.idx_directory != self.directory {
+            dirs.push(self.idx_directory.as_str());
+        }
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            let mut stale = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().into_string().unwrap_or_default();
+                if staging_file_target(&name).is_none() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    continue;
+                }
+                let old = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > STALE_STAGING_FILE_AGE);
+                if old {
+                    stale.push(entry.path());
+                }
+            }
+            for path in stale {
+                match fs::remove_file(&path) {
+                    Ok(()) => warn!("removed stale staging file {}", path.display()),
+                    Err(e) => warn!("remove stale staging file {}: {}", path.display(), e),
+                }
+            }
+        }
     }
 
     /// Directory pre-pass that recovers interrupted compaction commits. Collects
@@ -1800,6 +1840,42 @@ fn remove_empty_ec_dat_stub(volume_name: &str, idx_name: &str, vid: VolumeId) ->
     true
 }
 
+/// Spares a staging file that another process sharing the directory may still
+/// be writing. The sweep runs only from `Store::add_location` at startup,
+/// before the server takes requests, so none of its own operations is in flight.
+const STALE_STAGING_FILE_AGE: Duration = Duration::from_secs(3600);
+
+/// The volume file a staging file was written for, or `None` when `name` is
+/// not a staging file the sweep may remove. Mirrors Go's `stagingFileTarget`.
+fn staging_file_target(name: &str) -> Option<&str> {
+    if name.ends_with(".compact.tmp") {
+        return None;
+    }
+    let mut target = [".copying", ".rebuilding", ".tmp"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .or_else(|| {
+            let i = name.rfind(".tmp.")?;
+            name[i + ".tmp.".len()..]
+                .split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| &name[..i])
+        })?;
+    target = target.strip_suffix(".mirror").unwrap_or(target);
+    if let Some(i) = target.rfind('.') {
+        let ext = &target[i + 1..];
+        if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit()) {
+            target = &target[..i];
+        }
+    }
+    let i = target.rfind('.')?;
+    if i + 1 == target.len() {
+        return None;
+    }
+    parse_collection_volume_id(&target[..i])?;
+    Some(target)
+}
+
 fn parse_volume_filename(filename: &str) -> Option<(String, VolumeId)> {
     let stem = filename
         .strip_suffix(".dat")
@@ -1816,6 +1892,82 @@ fn parse_volume_filename(filename: &str) -> Option<(String, VolumeId)> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_staging_file_target() {
+        let cases = [
+            ("7.dat.tmp", Some("7.dat")),
+            ("c_7.ec03.mirror.tmp", Some("c_7.ec03")),
+            ("c_7.ec03.12.copying", Some("c_7.ec03")),
+            ("7.vif.tmp.123456", Some("7.vif")),
+            ("7.vif.tmp.12.3", Some("7.vif")),
+            ("7.dat.tmp.photos_9.dat", None),
+            ("c_7.dat.tmp.notdigits1", None),
+            ("7.dat.tmp.", None),
+            ("7.ec01.rebuilding", Some("7.ec01")),
+            ("7.dat.copying", Some("7.dat")),
+            ("7.ecj.compact.tmp", None),
+            (".vid_stamp.tmp", None),
+            ("7.dat", None),
+            ("notes.tmp", None),
+            ("7.tmp", None),
+        ];
+        for (name, want) in cases {
+            assert_eq!(staging_file_target(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_remove_stale_staging_files() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let make = |rel: &str, aged: bool| {
+            let p = dir.join(rel);
+            fs::write(&p, b"x").unwrap();
+            if aged {
+                fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+            p
+        };
+        let removed = [
+            make("7.dat.tmp", true),
+            make("7.ec03.5.copying", true),
+            make("7.vif.tmp.99", true),
+        ];
+        fs::create_dir(dir.join("copying")).unwrap();
+        let kept = [
+            make("8.dat.copying", false),
+            make("7.ecj.compact.tmp", true),
+            make(".vid_stamp.tmp", true),
+            make("copying/7.dat.copying", true),
+        ];
+
+        let d = dir.to_str().unwrap();
+        let loc = DiskLocation::new(
+            d,
+            d,
+            0,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(0.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.remove_stale_staging_files();
+
+        for p in &removed {
+            assert!(!p.exists(), "{} should be removed", p.display());
+        }
+        for p in &kept {
+            assert!(p.exists(), "{} should be kept", p.display());
+        }
+        assert!(dir.join("copying").is_dir());
+    }
 
     /// get_disk_stats must report real capacity for a real path on every
     /// platform (Windows included) — consumers treat total==0 as "unknown"
