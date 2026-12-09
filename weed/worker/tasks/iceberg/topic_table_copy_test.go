@@ -987,6 +987,62 @@ func TestTopicTableChecksAfterTheMetadataSave(t *testing.T) {
 	}
 }
 
+// A broker leaving an empty table marks it in a write conditioned on that
+// emptiness, after its own check. A copier whose lease lapsed past its last
+// look at topic.conf finds the mark, or has its update fail on it, and
+// publishes nothing.
+func TestTopicTableRefusesATableItsTopicLeft(t *testing.T) {
+	for name, markAt := range map[string]func(f *topicTableFixture, mark func()){
+		"marked before the update reads the table": func(f *topicTableFixture, mark func()) {
+			confReads := 0
+			f.fs.beforeLookup = func(_ *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+				// the run's first read, the attempt's first check, then its last
+				if req.Name == filer.TopicConfFile {
+					confReads++
+				} else if req.Name == f.setup.TableName && confReads == 3 {
+					mark()
+				}
+			}
+		},
+		"marked while the update is on its way": func(f *topicTableFixture, mark func()) {
+			f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+				mark()
+				return nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTopicTableFixture(t, nil)
+			p := partitionOf(gen2, 0, 4096)
+			ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			f.writeLog(t, p, ts, entries(0, 4, ts)...)
+			f.writeLog(t, p, ts, entries(4, 6, ts)...)
+			tableDir := path.Join(s3tables.TablesPath, f.setup.BucketName, f.setup.Namespace)
+			markAt(f, func() {
+				entry := proto.Clone(f.fs.getEntry(tableDir, f.setup.TableName)).(*filer_pb.Entry)
+				entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(f.topic.String())
+				f.fs.putEntry(tableDir, f.setup.TableName, entry)
+			})
+
+			_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+			if !errors.Is(err, errTopicTableDetached) {
+				t.Fatalf("got %v, want the detach", err)
+			}
+			if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+				t.Fatalf("snapshot %d published onto a table its topic left", snapshot.SnapshotID)
+			}
+			if got := len(f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", topictable.PartitionName(f.topic, p)))); got != 0 {
+				t.Fatalf("%d data files left behind", got)
+			}
+			for _, entry := range f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "metadata")) {
+				if strings.HasSuffix(entry.Name, ".metadata.json") || strings.HasPrefix(entry.Name, "snap-") || strings.HasPrefix(entry.Name, "mq-") {
+					t.Fatalf("staged %s left behind", entry.Name)
+				}
+			}
+		})
+	}
+}
+
 func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)

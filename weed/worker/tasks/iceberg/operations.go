@@ -680,6 +680,8 @@ type commitOptions struct {
 	// table update; its error stops the commit, or retries it when it is
 	// errCommitStale
 	beforeUpdate func() error
+	// fence is an attribute of the table entry that refuses the update
+	fence string
 }
 
 // errCommitStale is an attempt that took too long to reach its table update.
@@ -777,7 +779,7 @@ func (h *Handler) commitWithOptions(
 		// Update the table entry's xattr with new metadata (CAS on version)
 		tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 		newMetadataLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", newMetadataFileName)
-		err = updateTableMetadataXattr(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation)
+		err = updateTableMetadataXattr(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation, opts.fence)
 		if err != nil {
 			// Use a detached context for cleanup so staged files are removed
 			// even if the original context was canceled.

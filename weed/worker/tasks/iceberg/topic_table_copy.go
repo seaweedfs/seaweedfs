@@ -241,6 +241,8 @@ func (w *topicTableWriter) appender() *tableAppendWriter {
 			runBytes: topicTableRunBytes, manifestPrefix: "mq",
 			// a reader's view of the table is ViewRefresh old, so the snapshot must be visible well within LogDeleteGrace of its timestamp
 			publishWithin: topictable.LogDeleteGrace / 2,
+			// the broker marks a table its topic leaves, after its check that the table is empty
+			fence: s3tables.ExtendedKeyTopicDetached,
 		}
 	}
 	return w.tableAppendWriter

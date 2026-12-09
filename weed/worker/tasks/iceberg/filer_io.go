@@ -612,8 +612,9 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 // metadata version conflict.
 // newMetadataLocation is the absolute location of the new metadata file
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
-// the S3 Tables catalog stores.
-func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
+// the S3 Tables catalog stores. A table entry carrying fence, when set, is
+// refused, and so is one gaining it before the update lands.
+func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation, fence string) error {
 	tableName := path.Base(tableDir)
 	parentDir := path.Dir(tableDir)
 
@@ -628,6 +629,9 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		return fmt.Errorf("table entry not found")
 	}
 
+	if _, fenced := resp.Entry.Extended[fence]; fence != "" && fenced {
+		return fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableDetached)
+	}
 	existingXattr, ok := resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
 	if !ok {
 		return fmt.Errorf("no metadata xattr on table entry")

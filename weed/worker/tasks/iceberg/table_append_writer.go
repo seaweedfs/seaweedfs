@@ -65,6 +65,8 @@ type tableAppendWriter struct {
 	// publishWithin, when positive, bounds how old the snapshot's timestamp
 	// is at its table update; an older attempt starts over
 	publishWithin time.Duration
+	// fence is an attribute of the table entry that refuses the commit
+	fence string
 	// stamped is the timestamp of the snapshot a commit published
 	stamped        time.Time
 	manifestPrefix string
@@ -183,7 +185,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 	var attemptSnapshotID int64
 	var attemptBase table.Metadata
 	var stamped time.Time
-	opts := commitOptions{save: tableAppendSave, beforeUpdate: func() error {
+	opts := commitOptions{save: tableAppendSave, fence: w.fence, beforeUpdate: func() error {
 		// saving the manifests and metadata took time a lease can lapse in; this is the last look before the table update
 		if err := check(attemptBase); err != nil {
 			return err

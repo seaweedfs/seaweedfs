@@ -2479,7 +2479,7 @@ func TestMetadataVersionCAS(t *testing.T) {
 
 	// The table xattr has metadataVersion=1. Try updating with wrong expected version.
 	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 99, []byte(`{}`), "metadata/v100.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 99, []byte(`{}`), "metadata/v100.metadata.json", "")
 	if err == nil {
 		t.Fatal("expected version conflict error")
 	}
@@ -2488,7 +2488,7 @@ func TestMetadataVersionCAS(t *testing.T) {
 	}
 
 	// Correct expected version should succeed
-	err = updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json")
+	err = updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json", "")
 	if err != nil {
 		t.Fatalf("expected success with correct version, got: %v", err)
 	}
@@ -2554,7 +2554,7 @@ func TestMetadataVersionCASDetectsConcurrentUpdate(t *testing.T) {
 		return nil
 	}
 
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json", "")
 	if err == nil {
 		t.Fatal("expected version conflict error")
 	}
@@ -2571,7 +2571,7 @@ func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
 	before := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]
 
 	other := []byte(`{"format-version":2,"table-uuid":"00000000-0000-0000-0000-000000000001"}`)
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, other, "metadata/v2.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, other, "metadata/v2.metadata.json", "")
 	if err == nil || errors.Is(err, errMetadataVersionConflict) || errors.Is(err, errCommitOutcomeUnknown) {
 		t.Fatalf("update with another table's metadata: got %v, want a refusal", err)
 	}
@@ -2580,7 +2580,7 @@ func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
 	}
 
 	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, strings.ToUpper(meta.TableUUID().String())))
-	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json"); err != nil {
+	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json", ""); err != nil {
 		t.Fatalf("update with the table's own metadata: %v", err)
 	}
 }
