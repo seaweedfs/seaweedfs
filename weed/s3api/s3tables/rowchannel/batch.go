@@ -108,6 +108,8 @@ func (in *Ingester) ReadBatch(ctx context.Context, t Table, ref BatchRef) (*Batc
 		return nil, nil, fmt.Errorf("batch %s: content does not match its checksum", ref.BatchID)
 	case header.Rows != ref.Rows:
 		return nil, nil, fmt.Errorf("batch %s: %d rows, its reference says %d", ref.BatchID, header.Rows, ref.Rows)
+	case header.SchemaID != ref.SchemaID || header.SpecID != ref.SpecID:
+		return nil, nil, fmt.Errorf("batch %s: schema %d spec %d, its reference says schema %d spec %d", ref.BatchID, header.SchemaID, header.SpecID, ref.SchemaID, ref.SpecID)
 	}
 	reader, err := ipc.NewReader(bytes.NewReader(data), ipc.WithAllocator(memory.DefaultAllocator))
 	if err != nil {

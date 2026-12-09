@@ -360,3 +360,59 @@ func TestGroupDropsAMemberEndedBeforeARetry(t *testing.T) {
 		t.Fatalf("reservations %+v", s.Reservations)
 	}
 }
+
+// A request that ends while it waits at the gate leaves the queue, so the
+// next write does not carry it.
+func TestGateWaitLeavesTheQueue(t *testing.T) {
+	h := newHarness(t, Limits{})
+	generation := h.state(t).Generation
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		h.creates.record(req)
+		if req.Entry.GetName() == channelName {
+			once.Do(func() {
+				close(held)
+				<-release
+			})
+		}
+		return nil, nil
+	})
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(context.Background(), h.table, generation, "holder", 1)
+		first <- err
+	}()
+	<-held
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(ctx, h.table, generation, "waiter", 1)
+		waited <- err
+	}()
+	for h.queued() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("waiter: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("waiter still blocked at the gate after its request ended")
+	}
+	if n := h.queued(); n != 0 {
+		t.Errorf("%d mutations still queued", n)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.in.reserve(context.Background(), h.table, generation, "after", 1); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.state(t); s.reservation("waiter") >= 0 || s.reservation("holder") < 0 || s.reservation("after") < 0 {
+		t.Fatalf("reservations %+v", s.Reservations)
+	}
+}

@@ -50,7 +50,9 @@ type Ingester struct {
 // requests queue here instead of polling the filer for the table lock. The
 // mutations that queued while one was written are applied in one write.
 type gate struct {
-	mutate sync.Mutex
+	// mutate is held by the one mutation running; a request that ends while
+	// waiting for it stops waiting.
+	mutate chan struct{}
 	paging sync.Mutex
 	users  int
 
@@ -77,7 +79,7 @@ func (in *Ingester) gate(t Table) (*gate, func()) {
 	in.mu.Lock()
 	g := in.gates[key]
 	if g == nil {
-		g = &gate{}
+		g = &gate{mutate: make(chan struct{}, 1)}
 		in.gates[key] = g
 	}
 	g.users++
@@ -145,8 +147,16 @@ func (in *Ingester) mutate(ctx context.Context, t Table, m mutation) (*State, er
 	g.queueMu.Lock()
 	g.queue = append(g.queue, q)
 	g.queueMu.Unlock()
-	g.mutate.Lock()
-	defer g.mutate.Unlock()
+	select {
+	case g.mutate <- struct{}{}:
+	case <-ctx.Done():
+		if g.dequeue(q) {
+			return nil, q.ended(t)
+		}
+		// a running write took q into its group: wait for its outcome
+		g.mutate <- struct{}{}
+	}
+	defer func() { <-g.mutate }()
 	if !q.done {
 		g.queueMu.Lock()
 		group := g.queue
@@ -217,6 +227,20 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 	for _, q := range live {
 		q.state, q.err = in.mutateAlone(q.ctx, t, q.m)
 	}
+}
+
+// dequeue takes q out of the queue, unless a write already took it into its
+// group, and reports whether it did.
+func (g *gate) dequeue(q *queued) bool {
+	g.queueMu.Lock()
+	defer g.queueMu.Unlock()
+	for i, waiting := range g.queue {
+		if waiting == q {
+			g.queue = append(g.queue[:i], g.queue[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 // ended is the error of a member whose request has ended, or nil.

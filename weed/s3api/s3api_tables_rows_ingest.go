@@ -234,5 +234,7 @@ func (ri *tableRowIngester) readMetadataFile(ctx context.Context, bucket, locati
 	if len(entry.Content) > 0 {
 		return entry.Content, nil
 	}
-	return io.ReadAll(filer.NewFileReader(ri.s3a, entry))
+	reader := filer.NewChunkStreamReaderFromLookup(ctx, filer.LookupFn(ri.s3a), entry.GetChunks())
+	defer reader.Close()
+	return io.ReadAll(reader)
 }
