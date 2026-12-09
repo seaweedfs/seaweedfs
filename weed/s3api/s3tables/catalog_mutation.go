@@ -76,6 +76,7 @@ func mutateCatalogEntry(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	dir, name := splitPath(tablePath)
 	locks := &tableLocks{client: client, held: held}
 	defer locks.release()
+	var refused error
 	for attempt := 0; attempt < 2*extendedAttributeUpdateAttempts; attempt++ {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err != nil {
@@ -92,11 +93,24 @@ func mutateCatalogEntry(ctx context.Context, client filer_pb.SeaweedFilerClient,
 		if err := settleIngestState(expected.Extended, entry.Extended); err != nil {
 			return fmt.Errorf("%s: %w", tablePath, err)
 		}
+		// A write that marks the entry names the lock it marks it with.
+		lockName := TableLockName(expected)
+		if lockName == "" {
+			lockName = TableLockName(entry)
+		}
 		var retry bool
-		if lockName := TableLockName(expected); lockName != "" {
+		if lockName != "" {
 			retry, err = locks.write(ctx, tablePath, lockName, expected, entry)
 		} else {
+			if refused != nil {
+				// Refused for a lock, yet read again without a mark.
+				return refused
+			}
 			retry, err = updateEntryIfUnchanged(ctx, client, tablePath, entry, snapshotExtended(expected.Extended, absent...))
+			if retry && err != nil {
+				refused = err
+				continue
+			}
 		}
 		if !retry {
 			return err
@@ -122,8 +136,14 @@ func updateEntryIfUnchanged(ctx context.Context, client filer_pb.SeaweedFilerCli
 		// codes.NotFound; report it as the lookup's own miss.
 		return false, fmt.Errorf("%w: %s", filer_pb.ErrNotFound, p)
 	case codes.FailedPrecondition:
-		// Also how the filer refuses an entry marked since the lookup: the
-		// next read takes the lock route.
+		switch coded := filer_pb.FilerErrorFromStatus(err); {
+		case errors.Is(coded, filer_pb.ErrStoreNotShared):
+			return false, fmt.Errorf("write %s: %w", p, coded)
+		case errors.Is(coded, filer_pb.ErrLockNotHeld):
+			// The entry was marked since the lookup: the next read takes
+			// the lock route.
+			return true, fmt.Errorf("write %s: %w", p, coded)
+		}
 		return true, nil
 	}
 	return false, err
@@ -184,6 +204,9 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 		LockToken: lock.Token(),
 	})
 	if err != nil {
+		if coded := filer_pb.FilerErrorFromStatus(err); errors.Is(coded, filer_pb.ErrStoreNotShared) || errors.Is(coded, filer_pb.ErrLockNotHeld) {
+			return false, fmt.Errorf("write %s: %w", p, coded)
+		}
 		// A lost reply does not say whether the write landed: one that did
 		// is not applied again.
 		if writeLanded(ctx, l.client, dir, name, entry) {
@@ -207,7 +230,7 @@ func (l *tableLocks) write(ctx context.Context, p, lockName string, expected, en
 		return true, nil
 	}
 	if sentinel := filer_pb.FilerErrorToSentinel(created.ErrorCode); sentinel != nil {
-		return false, fmt.Errorf("write %s: %w", p, sentinel)
+		return false, fmt.Errorf("write %s: %w: %s", p, sentinel, created.Error)
 	}
 	return false, fmt.Errorf("write %s: %s", p, created.Error)
 }

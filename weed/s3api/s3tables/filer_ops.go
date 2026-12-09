@@ -162,7 +162,8 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 		if err := mutate(entry); err != nil {
 			return err
 		}
-		if retry, err := updateEntryIfUnchanged(ctx, client, path, entry, expected); !retry {
+		// Only a catalog entry takes a lock, so a lock refusal is final here.
+		if retry, err := updateEntryIfUnchanged(ctx, client, path, entry, expected); !retry || err != nil {
 			return err
 		}
 	}

@@ -29,7 +29,11 @@ const counterKey = ExtendedKeyMaintenanceStatus
 func startMarkedTable(t *testing.T, marked bool) (*s3tablestest.MemFiler, string, string) {
 	t.Helper()
 	fs, _ := startRenameManager(t)
-	tablePath := GetTablePath(renameTestBucket, "ns", "t")
+	return fs, GetTablePath(renameTestBucket, "ns", "t"), markTable(t, fs, marked)
+}
+
+func markTable(t *testing.T, fs *s3tablestest.MemFiler, marked bool) string {
+	t.Helper()
 	state := newIngestState(nil)
 	data, err := state.Encode()
 	require.NoError(t, err)
@@ -39,7 +43,7 @@ func startMarkedTable(t *testing.T, marked bool) (*s3tablestest.MemFiler, string
 		extended[filer_pb.ExtLockRequiredKey] = []byte(state.LockName())
 	}
 	fs.Put(GetNamespacePath(renameTestBucket, "ns"), "t", extended)
-	return fs, tablePath, state.LockName()
+	return state.LockName()
 }
 
 func counterOf(fs *s3tablestest.MemFiler) int {
@@ -392,4 +396,40 @@ func TestFailedRenameRestoresAMarkedSource(t *testing.T) {
 		assert.Equal(t, before[key], restored[key], key)
 	}
 	assert.NotContains(t, restored, ExtendedKeyDeleting)
+}
+
+// An UpdateEntry the filer refuses because the entry was marked since it was
+// read is a lock refusal, not a lost compare: the mutation reads again and
+// writes under the lock.
+func TestCatalogMutationTakesTheLockOnceMarked(t *testing.T) {
+	fs, tablePath, lockName := startMarkedTable(t, false)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	marked := false
+	fs.OnUpdate = func(dir, name string) {
+		if !marked {
+			marked = true
+			extended := fs.Get(nsPath, "t").Extended
+			extended[filer_pb.ExtLockRequiredKey] = []byte(lockName)
+			fs.Put(nsPath, "t", extended)
+		}
+	}
+	require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, increment))
+	assert.True(t, marked)
+	assert.Equal(t, 1, counterOf(fs))
+	assert.False(t, fs.LockHeld(lockName), "the lock is given back")
+}
+
+// A filer that cannot apply lock-named writes, because a lock ring peer may
+// run on another store, fails the mutation at once without writing.
+func TestCatalogMutationStoreNotShared(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	fs.StoreNotShared = true
+	calls := 0
+	err := MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		calls++
+		return increment(entry)
+	})
+	require.ErrorIs(t, err, filer_pb.ErrStoreNotShared)
+	assert.Equal(t, 1, calls, "not retried")
+	assert.Equal(t, 0, counterOf(fs))
 }

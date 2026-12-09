@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -55,6 +56,43 @@ type MemFiler struct {
 	// RejectDelete returns the reason DeleteEntry refuses a path, answered the
 	// way the filer answers one: no transport error, the reason in the response.
 	RejectDelete func(dir, name string) string
+	// StoreNotShared refuses every lock-named write, as a filer does while a
+	// lock ring peer may run on another store.
+	StoreNotShared bool
+}
+
+// lockRefusal is the FilerError a write is refused with under the filer's
+// lock rules, or OK: a lock-named write runs only while its token holds the
+// lock, and a write of an entry marked lock-required, or one that marks it,
+// must name the lock of the mark. Callers hold f.mu.
+func (f *MemFiler) lockRefusal(lockName, lockToken string, existing, next *filer_pb.Entry) (filer_pb.FilerError, string) {
+	if lockName != "" || lockToken != "" {
+		if f.StoreNotShared {
+			return filer_pb.FilerError_STORE_NOT_SHARED, filer_pb.ErrStoreNotShared.Error() + ": " + lockName
+		}
+		lock, ok := f.locks[lockName]
+		if !ok || !time.Now().Before(lock.expiresAt) || lock.token != lockToken {
+			return filer_pb.FilerError_LOCK_NOT_HELD, filer_pb.ErrLockNotHeld.Error() + ": " + lockName
+		}
+	}
+	required := string(existing.GetExtended()[filer_pb.ExtLockRequiredKey])
+	if required == "" {
+		required = string(next.GetExtended()[filer_pb.ExtLockRequiredKey])
+	}
+	if required != "" && required != lockName {
+		return filer_pb.FilerError_LOCK_NOT_HELD, filer_pb.ErrLockNotHeld.Error() + ": requires " + required
+	}
+	return filer_pb.FilerError_OK, ""
+}
+
+// lockRefusalStatus is how the filer refuses an RPC whose response carries
+// no error code under its lock rules.
+func lockRefusalStatus(code filer_pb.FilerError, msg string) error {
+	st := status.New(codes.FailedPrecondition, msg)
+	if detailed, err := st.WithDetails(&errdetails.ErrorInfo{Reason: code.String(), Domain: "seaweedfs"}); err == nil {
+		st = detailed
+	}
+	return st.Err()
 }
 
 // memLock is a distributed lock as the filer grants it: a renewal by the
@@ -210,22 +248,12 @@ func (f *MemFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryReque
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// The filer applies a lock-named write only inside the lock's critical
-	// section, while the token still holds it.
-	if req.LockName != "" || req.LockToken != "" {
-		lock, ok := f.locks[req.LockName]
-		if !ok || !time.Now().Before(lock.expiresAt) || lock.token != req.LockToken {
-			return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrLockNotHeld.Error() + ": " + req.LockName, ErrorCode: filer_pb.FilerError_LOCK_NOT_HELD}, nil
-		}
-	}
 	if _, ok := f.entries[req.Directory]; !ok {
 		f.entries[req.Directory] = make(map[string]*filer_pb.Entry)
 	}
 	existing, exists := f.entries[req.Directory][req.Entry.Name]
-	// The filer refuses a write of a lock-required entry that does not name
-	// the lock its mark names.
-	if mark := existing.GetExtended()[filer_pb.ExtLockRequiredKey]; len(mark) > 0 && string(mark) != req.LockName {
-		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrLockNotHeld.Error() + ": " + string(mark), ErrorCode: filer_pb.FilerError_LOCK_NOT_HELD}, nil
+	if code, msg := f.lockRefusal(req.LockName, req.LockToken, existing, req.Entry); code != filer_pb.FilerError_OK {
+		return &filer_pb.CreateEntryResponse{Error: msg, ErrorCode: code}, nil
 	}
 	// O_EXCL is the filer's put-if-not-exists. Ignoring it here would let a test
 	// that races two writers see both of them win.
@@ -281,8 +309,8 @@ func (f *MemFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReque
 	if existing.IsDirectory != req.Entry.IsDirectory {
 		return nil, status.Errorf(codes.Unknown, "%s: existing entry type differs", path.Join(req.Directory, req.Entry.Name))
 	}
-	if mark := existing.Extended[filer_pb.ExtLockRequiredKey]; len(mark) > 0 {
-		return nil, status.Errorf(codes.FailedPrecondition, "%v: %s", filer_pb.ErrLockNotHeld, mark)
+	if code, msg := f.lockRefusal(req.LockName, req.LockToken, existing, req.Entry); code != filer_pb.FilerError_OK {
+		return nil, lockRefusalStatus(code, msg)
 	}
 	// The real filer validates ExpectedExtended under the per-path lock; without
 	// it here a lost update would look like a success.
@@ -326,8 +354,8 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 			return nil, status.Errorf(codes.FailedPrecondition, "extended attribute %q changed", key)
 		}
 	}
-	if mark := f.entries[req.Directory][req.Name].GetExtended()[filer_pb.ExtLockRequiredKey]; len(mark) > 0 {
-		return &filer_pb.DeleteEntryResponse{Error: filer_pb.ErrLockNotHeld.Error() + ": " + string(mark)}, nil
+	if code, msg := f.lockRefusal(req.LockName, req.LockToken, f.entries[req.Directory][req.Name], nil); code != filer_pb.FilerError_OK {
+		return nil, lockRefusalStatus(code, msg)
 	}
 	// The real filer then refuses a non-recursive delete of a non-empty folder.
 	if child := path.Join(req.Directory, req.Name); !req.IsRecursive && len(f.entries[child]) > 0 {
