@@ -776,13 +776,17 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			var err error
 			resp, err = filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
-				Directory:  dir,
-				Entry:      entry,
-				OExcl:      flag&os.O_EXCL != 0,
+				Directory: dir,
+				Entry:     entry,
+				// a file stored since the lookup is replaced at Close instead
+				OExcl:      flag&os.O_EXCL != 0 || old == nil,
 				Signatures: []int32{fs.signature},
 			})
 			return err
 		})
+		if old == nil && flag&os.O_EXCL == 0 && errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			return fs.OpenFile(ctx, fullFilePath, flag, perm)
+		}
 		if err != nil {
 			// a taken name — an exclusive create, or a file landing on a
 			// directory — is the os.ErrExist x/net/webdav answers 405 for

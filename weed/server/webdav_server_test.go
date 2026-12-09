@@ -1434,6 +1434,50 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 	}
 }
 
+// appearingFiler stores /f.txt as another writer just before the first create
+type appearingFiler struct {
+	*uploadFiler
+	stored bool
+}
+
+func (f *appearingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if !f.stored {
+		f.stored = true
+		f.files["/f.txt"] = true
+		f.existing["/f.txt"] = &filer_pb.Entry{Name: "f.txt", CommitTsNs: 7, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	}
+	return f.uploadFiler.CreateEntry(ctx, req)
+}
+
+// a file stored between the PUT's lookup and its create is replaced only
+// when the body arrives in full
+func TestPutNewFileStoredBeforeTheCreate(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		wantCode int
+	}{
+		{err: io.ErrUnexpectedEOF, wantCode: http.StatusMethodNotAllowed},
+		{err: io.EOF, wantCode: http.StatusNoContent},
+	} {
+		t.Run(fmt.Sprint(tc.err), func(t *testing.T) {
+			filer := &appearingFiler{uploadFiler: newUploadFiler(t)}
+			filer.files = map[string]bool{}
+			filer.existing = map[string]*filer_pb.Entry{}
+			rec := httptest.NewRecorder()
+			davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", &cutBody{data: "new", err: tc.err}))
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			if tc.err == io.EOF {
+				assert.False(t, filer.req.OExcl, "the replace was not stored")
+				assert.EqualValues(t, 3, filer.req.Entry.Attributes.FileSize)
+			} else {
+				assert.True(t, filer.req.OExcl, "the other writer's file was replaced")
+				assert.Nil(t, filer.updated, "stored the bytes that arrived over the other writer's file")
+			}
+		})
+	}
+}
+
 // a replacing PUT that Close refuses to store stores nothing and deletes the
 // chunks it saved; a folder deleted while the body arrived is not brought
 // back by the create at Close
