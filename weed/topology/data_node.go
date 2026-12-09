@@ -396,6 +396,21 @@ func (dn *DataNode) ServerAddress() pb.ServerAddress {
 	return pb.NewServerAddress(dn.Ip, dn.Port, dn.GrpcPort)
 }
 
+// ToVolumeLocation starts a volume location message for dn, reading its
+// address under the rack lock a re-registering server changes it under.
+func (dn *DataNode) ToVolumeLocation() *master_pb.VolumeLocation {
+	if rack, ok := dn.Parent().(*NodeImpl); ok {
+		rack.RLock()
+		defer rack.RUnlock()
+	}
+	return &master_pb.VolumeLocation{
+		Url:        dn.Url(),
+		PublicUrl:  dn.PublicUrl,
+		DataCenter: dn.GetDataCenterId(),
+		GrpcPort:   uint32(dn.GrpcPort),
+	}
+}
+
 type DataNodeInfo struct {
 	Url       string `json:"Url"`
 	PublicUrl string `json:"PublicUrl"`

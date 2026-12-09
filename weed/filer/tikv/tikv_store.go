@@ -19,6 +19,7 @@ import (
 	"github.com/tikv/client-go/v2/config"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/txnkv"
+	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
 
 const defaultBatchCommitSize = 10000
@@ -204,7 +205,7 @@ func (store *TikvStore) DeleteFolderChildren(ctx context.Context, path util.Full
 		}()
 	}
 
-	iter, err := iterTxn.Iter(directoryPrefix, nil)
+	iter, err := iterTxn.Iter(directoryPrefix, prefixEnd(directoryPrefix))
 	if err != nil {
 		return err
 	}
@@ -267,6 +268,8 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 	if startFileName > prefix {
 		lastFileStart = store.genDirectoryKeyPrefix(dirPath, startFileName)
 	}
+	upperBound := prefixEnd(directoryPrefix)
+	batchSize := scanBatchSize(limit, startFileName != "" && !includeStartFile)
 
 	txn, err := store.getTxn(ctx)
 	if err != nil {
@@ -274,7 +277,17 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 	}
 	var callbackErr error
 	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		iter, err := txn.Iter(lastFileStart, nil)
+		if upperBound != nil && bytes.Compare(lastFileStart, upperBound) >= 0 {
+			// startFileName is after every name with the prefix
+			return nil
+		}
+		// The scanner takes its batch size when it is created. A caller's
+		// transaction shares the snapshot with its other scans, so the
+		// default is set again.
+		snapshot := txn.GetSnapshot()
+		snapshot.SetScanBatchSize(batchSize)
+		iter, err := txn.Iter(lastFileStart, upperBound)
+		snapshot.SetScanBatchSize(txnsnapshot.DefaultScanBatchSize)
 		if err != nil {
 			return err
 		}
@@ -561,6 +574,34 @@ func (store *TikvStore) genDirectoryKeyPrefix(fullpath util.FullPath, startFileN
 		keyPrefix = append(keyPrefix, []byte(startFileName)...)
 	}
 	return store.getKey(keyPrefix)
+}
+
+// prefixEnd returns the smallest key greater than every key that starts with
+// prefix, or nil when there is none: prefix is empty or all 0xFF bytes.
+func prefixEnd(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] != 0xFF {
+			end := append([]byte(nil), prefix[:i+1]...)
+			end[i]++
+			return end
+		}
+	}
+	return nil
+}
+
+// scanBatchSize returns how many pairs a scan request of a listing of up to
+// limit entries asks for: the entries, the pair after them, which the listing
+// steps to before it stops, and the start file when the listing skips it. The
+// scanner takes a size below 2 for the default.
+func scanBatchSize(limit int64, skipsStartFile bool) int {
+	if limit <= 0 || limit >= txnsnapshot.DefaultScanBatchSize-2 {
+		return txnsnapshot.DefaultScanBatchSize
+	}
+	batchSize := int(limit) + 1
+	if skipsStartFile {
+		batchSize++
+	}
+	return batchSize
 }
 
 func isNotExists(err error) bool {

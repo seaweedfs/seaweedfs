@@ -97,6 +97,29 @@ func (entry *Entry) ClearSSE() {
 	}
 }
 
+// S3ContentDigestKeys are the extended attributes in which the S3 gateway
+// stores digests of the object's bytes: the ETag it reports ahead of
+// Attributes.Md5, and an additional checksum (CRC32, SHA256, ...).
+var S3ContentDigestKeys = []string{
+	s3_constants.ExtETagKey,
+	s3_constants.ExtChecksumAlgorithm,
+	s3_constants.ExtChecksumValue,
+	s3_constants.ExtChecksumType,
+}
+
+// ClearContentDigest drops every stored digest of the entry's content: the
+// whole-content MD5 and the S3 ETag and checksum. Call it when the bytes
+// change. The S3 ETag is read before Attributes.Md5 (s3api objectETag), so
+// clearing only the MD5 left S3 reporting the old content's ETag.
+func (entry *Entry) ClearContentDigest() {
+	if entry.Attributes != nil {
+		entry.Attributes.Md5 = nil
+	}
+	for _, key := range S3ContentDigestKeys {
+		delete(entry.Extended, key)
+	}
+}
+
 func (entry *Entry) IsDirectoryKeyObject() bool {
 	// Also true for a file promoted to a directory by a child write, which keeps its
 	// chunks/content, or its remote entry when the file was tiered to remote storage.

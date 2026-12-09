@@ -40,8 +40,10 @@ type S3VectorsBucketData struct {
 	Panels       []S3VectorsIndexPanel  `json:"panels"`
 	Operations   VectorOperationsData   `json:"operations"`
 	TotalIndexes int                    `json:"total_indexes"`
-	Truncated    bool                   `json:"truncated,omitempty"`
-	LastUpdated  time.Time              `json:"last_updated"`
+	// Indexes whose text-search fields the engine could not report.
+	TextSearchUnknown map[string]bool `json:"text_search_unknown,omitempty"`
+	Truncated         bool            `json:"truncated,omitempty"`
+	LastUpdated       time.Time       `json:"last_updated"`
 }
 
 // The S3 Vectors operations reach the filer through the admin server's own
@@ -149,7 +151,22 @@ func (s *AdminServer) GetS3VectorsBucketData(ctx context.Context, bucket string)
 			if isS3VectorsNotFound(err) {
 				continue
 			}
-			if err != nil {
+			// An index whose text-search fields the engine cannot report
+			// is listed from its catalog record, its fields marked unknown,
+			// so the page still shows the engines.
+			if isS3VectorsUnavailable(err) {
+				index.Index, err = s.s3VectorsServer.CatalogIndex(ctx, bucket, summary.IndexName)
+				if isS3VectorsNotFound(err) {
+					continue
+				}
+				if err != nil {
+					return S3VectorsBucketData{}, err
+				}
+				if data.TextSearchUnknown == nil {
+					data.TextSearchUnknown = map[string]bool{}
+				}
+				data.TextSearchUnknown[summary.IndexName] = true
+			} else if err != nil {
 				return S3VectorsBucketData{}, err
 			}
 			data.Indexes = append(data.Indexes, index.Index)
@@ -257,6 +274,11 @@ func (s *AdminServer) DeleteS3VectorsIndex(w http.ResponseWriter, r *http.Reques
 func isS3VectorsNotFound(err error) bool {
 	var e *s3vectors.Error
 	return errors.As(err, &e) && e.Code == "NotFoundException"
+}
+
+func isS3VectorsUnavailable(err error) bool {
+	var e *s3vectors.Error
+	return errors.As(err, &e) && e.Code == "ServiceUnavailableException"
 }
 
 func writeS3VectorsError(w http.ResponseWriter, err error) {

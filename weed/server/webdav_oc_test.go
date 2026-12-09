@@ -305,6 +305,8 @@ func TestContentMd5OnlyForWholeInlineContent(t *testing.T) {
 		"empty":             {&filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, true},
 		"inline and chunks": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 10}, Chunks: []*filer_pb.FileChunk{{FileId: "1,01", Offset: 5, Size: 5}}}, false},
 		"short of the size": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 10}}, false},
+		"past the size":     {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 3}}, false},
+		"stored, past size": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 3, Md5: util.Md5(hello)}}, false},
 		"directory":         {&filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, false},
 	} {
 		if got := contentMd5(tc.entry) != nil; got != tc.want {

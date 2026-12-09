@@ -226,14 +226,14 @@ func TestFsVerifyRestoreEntry(t *testing.T) {
 		c.pruneEntries = &prune
 
 		var counts fsVerifyCounts
-		c.repairEntry(path, attr, chunks, missing, &counts)
+		c.repairEntry(path, attr, chunks, missing, false, &counts)
 		if counts != (fsVerifyCounts{}) || len(filer.deleted) != 0 {
 			t.Fatalf("counts=%+v deleted=%v, want the entry kept", counts, filer.deleted)
 		}
 
 		// nothing restorable: pruned as before
 		changed.Attributes.Mtime--
-		c.repairEntry(path, attr, chunks, []*filer_pb.FileChunk{lost}, &counts)
+		c.repairEntry(path, attr, chunks, []*filer_pb.FileChunk{lost}, false, &counts)
 		if counts.pruned != 1 || len(filer.deleted) != 1 {
 			t.Fatalf("counts=%+v deleted=%v, want the entry pruned", counts, filer.deleted)
 		}
@@ -265,13 +265,15 @@ func TestFsVerifyRestoreKeepsEntryTheSourceMayHold(t *testing.T) {
 	unreadable := testChunk(8, 3, 0x33, 0, 10, "")
 	path := util.NewFullPath("/buckets/b", "file")
 	for _, c := range []struct {
-		name  string
-		chunk *filer_pb.FileChunk
-		kept  bool
+		name          string
+		chunk         *filer_pb.FileChunk
+		unknownVolume bool
+		kept          bool
 	}{
-		{"encrypted chunk held by the source", encrypted, true},
-		{"unreadable index", unreadable, true},
-		{"needle cut off the .dat", truncated, false},
+		{"encrypted chunk held by the source", encrypted, false, true},
+		{"unreadable index", unreadable, false, true},
+		{"needle cut off the .dat", truncated, false, false},
+		{"another chunk on an unknown volume", truncated, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			chunks := []*filer_pb.FileChunk{c.chunk}
@@ -282,7 +284,7 @@ func TestFsVerifyRestoreKeepsEntryTheSourceMayHold(t *testing.T) {
 			cmd.pruneEntries = &prune
 
 			var counts fsVerifyCounts
-			cmd.repairEntry(path, attr, chunks, chunks, &counts)
+			cmd.repairEntry(path, attr, chunks, chunks, c.unknownVolume, &counts)
 			if len(*uploads) != 0 || len(filer.updates) != 0 {
 				t.Fatalf("uploads=%d updates=%d, want none\n%s", len(*uploads), len(filer.updates), output)
 			}

@@ -96,6 +96,13 @@ type VectorBucket struct {
 	VectorBucketName        string                 `json:"vectorBucketName"`
 	CreationTime            time.Time              `json:"creationTime"`
 	EncryptionConfiguration map[string]interface{} `json:"encryptionConfiguration,omitempty"`
+	DefaultIndexMode        string                 `json:"defaultIndexMode,omitempty"`
+}
+
+type PutVectorBucketDefaultIndexModeRequest struct {
+	DefaultIndexMode string `json:"defaultIndexMode"`
+	VectorBucketName string `json:"vectorBucketName"`
+	VectorBucketArn  string `json:"vectorBucketArn"`
 }
 
 type ListVectorBucketsRequest struct {
@@ -153,7 +160,36 @@ type CreateIndexRequest struct {
 }
 
 type MetadataConfiguration struct {
-	NonFilterableMetadataKeys []string `json:"nonFilterableMetadataKeys"`
+	NonFilterableMetadataKeys []string                  `json:"nonFilterableMetadataKeys"`
+	TextSearchConfigurations  []TextSearchConfiguration `json:"textSearchConfigurations,omitempty"`
+}
+
+// TextSearchConfiguration is a metadata key searched as text; Status is
+// output only.
+type TextSearchConfiguration struct {
+	MetadataKey string `json:"metadataKey"`
+	Language    string `json:"language,omitempty"`
+	Status      string `json:"status,omitempty"`
+}
+
+type TextSearchConfigurationKey struct {
+	MetadataKey string `json:"metadataKey"`
+}
+
+type UpdateMetadataConfigurationRequest struct {
+	IndexArn         string `json:"indexArn"`
+	IndexName        string `json:"indexName"`
+	VectorBucketName string `json:"vectorBucketName"`
+	Add              *struct {
+		TextSearchConfigurations []TextSearchConfiguration `json:"textSearchConfigurations"`
+	} `json:"add"`
+	Delete *struct {
+		TextSearchConfigurations []TextSearchConfigurationKey `json:"textSearchConfigurations"`
+	} `json:"delete"`
+}
+
+type UpdateMetadataConfigurationResponse struct {
+	IndexArn string `json:"indexArn"`
 }
 
 type CreateIndexResponse struct {
@@ -173,6 +209,7 @@ type Index struct {
 	Dimension             int32                  `json:"dimension"`
 	DistanceMetric        string                 `json:"distanceMetric"`
 	IndexArn              string                 `json:"indexArn"`
+	IndexMode             string                 `json:"indexMode"`
 	IndexName             string                 `json:"indexName"`
 	MetadataConfiguration *MetadataConfiguration `json:"metadataConfiguration,omitempty"`
 	VectorBucketName      string                 `json:"vectorBucketName"`
@@ -180,6 +217,14 @@ type Index struct {
 
 type GetIndexResponse struct {
 	Index *Index `json:"index"`
+}
+
+type UpdateIndexModeRequest struct {
+	IndexArn         string `json:"indexArn"`
+	IndexMode        string `json:"indexMode"`
+	IndexName        string `json:"indexName"`
+	VectorBucketName string `json:"vectorBucketName"`
+	VectorBucketArn  string `json:"vectorBucketArn"`
 }
 
 type ListIndexesRequest struct {
@@ -290,7 +335,10 @@ type QueryVectorsRequest struct {
 	Filter           map[string]interface{} `json:"filter"`
 	IndexArn         string                 `json:"indexArn"`
 	IndexName        string                 `json:"indexName"`
+	NextToken        string                 `json:"nextToken"`
+	QueryMode        string                 `json:"queryMode"`
 	QueryVector      *QueryVector           `json:"queryVector"`
+	QueryTexts       []json.RawMessage      `json:"queryTexts"`
 	ReturnDistance   bool                   `json:"returnDistance"`
 	ReturnMetadata   bool                   `json:"returnMetadata"`
 	TopK             int32                  `json:"topK"`
@@ -307,6 +355,7 @@ type QueryOutputVector struct {
 
 type QueryVectorsResponse struct {
 	DistanceMetric string               `json:"distanceMetric"`
+	NextToken      string               `json:"nextToken,omitempty"`
 	Vectors        []*QueryOutputVector `json:"vectors"`
 }
 
