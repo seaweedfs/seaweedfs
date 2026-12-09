@@ -1060,6 +1060,9 @@ func applyDescriptorDefaultsToPersistedConfig(
 		defaults := descriptor.AdminRuntimeDefaults
 		if runtime.DetectionIntervalMinutes <= 0 {
 			runtime.DetectionIntervalMinutes = defaults.DetectionIntervalMinutes
+			if runtime.DetectionIntervalSeconds <= 0 {
+				runtime.DetectionIntervalSeconds = defaults.DetectionIntervalSeconds
+			}
 		}
 		if runtime.DetectionTimeoutSeconds <= 0 {
 			runtime.DetectionTimeoutSeconds = defaults.DetectionTimeoutSeconds

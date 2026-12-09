@@ -2554,8 +2554,11 @@ type AdminRuntimeDefaults struct {
 	// detection_timeout (which bounds the detection scan) and
 	// job_type_max_runtime (a lane-wide budget across all attempts).
 	ExecutionTimeoutSeconds int32 `protobuf:"varint,10,opt,name=execution_timeout_seconds,json=executionTimeoutSeconds,proto3" json:"execution_timeout_seconds,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// When set, replaces detection_interval_minutes, for a job that must
+	// notice work within the minute.
+	DetectionIntervalSeconds int32 `protobuf:"varint,11,opt,name=detection_interval_seconds,json=detectionIntervalSeconds,proto3" json:"detection_interval_seconds,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *AdminRuntimeDefaults) Reset() {
@@ -2658,6 +2661,13 @@ func (x *AdminRuntimeDefaults) GetExecutionTimeoutSeconds() int32 {
 	return 0
 }
 
+func (x *AdminRuntimeDefaults) GetDetectionIntervalSeconds() int32 {
+	if x != nil {
+		return x.DetectionIntervalSeconds
+	}
+	return 0
+}
+
 type AdminRuntimeConfig struct {
 	state                         protoimpl.MessageState `protogen:"open.v1"`
 	Enabled                       bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
@@ -2670,6 +2680,7 @@ type AdminRuntimeConfig struct {
 	RetryBackoffSeconds           int32                  `protobuf:"varint,8,opt,name=retry_backoff_seconds,json=retryBackoffSeconds,proto3" json:"retry_backoff_seconds,omitempty"`
 	JobTypeMaxRuntimeSeconds      int32                  `protobuf:"varint,9,opt,name=job_type_max_runtime_seconds,json=jobTypeMaxRuntimeSeconds,proto3" json:"job_type_max_runtime_seconds,omitempty"`
 	ExecutionTimeoutSeconds       int32                  `protobuf:"varint,10,opt,name=execution_timeout_seconds,json=executionTimeoutSeconds,proto3" json:"execution_timeout_seconds,omitempty"`
+	DetectionIntervalSeconds      int32                  `protobuf:"varint,11,opt,name=detection_interval_seconds,json=detectionIntervalSeconds,proto3" json:"detection_interval_seconds,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache
 }
@@ -2770,6 +2781,13 @@ func (x *AdminRuntimeConfig) GetJobTypeMaxRuntimeSeconds() int32 {
 func (x *AdminRuntimeConfig) GetExecutionTimeoutSeconds() int32 {
 	if x != nil {
 		return x.ExecutionTimeoutSeconds
+	}
+	return 0
+}
+
+func (x *AdminRuntimeConfig) GetDetectionIntervalSeconds() int32 {
+	if x != nil {
+		return x.DetectionIntervalSeconds
 	}
 	return 0
 }
@@ -4557,7 +4575,7 @@ const file_plugin_proto_rawDesc = "" +
 	"\x06fields\x18\x01 \x03(\v2\x1c.plugin.ValueMap.FieldsEntryR\x06fields\x1aN\n" +
 	"\vFieldsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
-	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xbb\x04\n" +
+	"\x05value\x18\x02 \x01(\v2\x13.plugin.ConfigValueR\x05value:\x028\x01\"\xf9\x04\n" +
 	"\x14AdminRuntimeDefaults\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12<\n" +
 	"\x1adetection_interval_minutes\x18\x02 \x01(\x05R\x18detectionIntervalMinutes\x12:\n" +
@@ -4570,7 +4588,8 @@ const file_plugin_proto_rawDesc = "" +
 	"\x15retry_backoff_seconds\x18\b \x01(\x05R\x13retryBackoffSeconds\x12>\n" +
 	"\x1cjob_type_max_runtime_seconds\x18\t \x01(\x05R\x18jobTypeMaxRuntimeSeconds\x12:\n" +
 	"\x19execution_timeout_seconds\x18\n" +
-	" \x01(\x05R\x17executionTimeoutSeconds\"\xb9\x04\n" +
+	" \x01(\x05R\x17executionTimeoutSeconds\x12<\n" +
+	"\x1adetection_interval_seconds\x18\v \x01(\x05R\x18detectionIntervalSeconds\"\xf7\x04\n" +
 	"\x12AdminRuntimeConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12<\n" +
 	"\x1adetection_interval_minutes\x18\x02 \x01(\x05R\x18detectionIntervalMinutes\x12:\n" +
@@ -4583,7 +4602,8 @@ const file_plugin_proto_rawDesc = "" +
 	"\x15retry_backoff_seconds\x18\b \x01(\x05R\x13retryBackoffSeconds\x12>\n" +
 	"\x1cjob_type_max_runtime_seconds\x18\t \x01(\x05R\x18jobTypeMaxRuntimeSeconds\x12:\n" +
 	"\x19execution_timeout_seconds\x18\n" +
-	" \x01(\x05R\x17executionTimeoutSeconds\"\xef\x05\n" +
+	" \x01(\x05R\x17executionTimeoutSeconds\x12<\n" +
+	"\x1adetection_interval_seconds\x18\v \x01(\x05R\x18detectionIntervalSeconds\"\xef\x05\n" +
 	"\x13RunDetectionRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x19\n" +
