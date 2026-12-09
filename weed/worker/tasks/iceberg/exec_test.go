@@ -44,6 +44,8 @@ type fakeFilerServer struct {
 	beforeLookup func(*fakeFilerServer, *filer_pb.LookupDirectoryEntryRequest)
 	// runs before a delete applies, without the lock, so it can change entries
 	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
+	// runs before a create applies, without the lock, so it can change entries
+	beforeCreate func(*fakeFilerServer, *filer_pb.CreateEntryRequest)
 	// applies the next update but answers with an error, as a lost reply does
 	loseUpdateReply bool
 
@@ -149,7 +151,11 @@ func (f *fakeFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream g
 func (f *fakeFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	f.createCalls++
+	beforeCreate := f.beforeCreate
 	f.mu.Unlock()
+	if beforeCreate != nil {
+		beforeCreate(f, req)
+	}
 
 	f.putEntry(req.Directory, req.Entry.Name, req.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
@@ -2604,6 +2610,28 @@ func TestMetadataVersionCASDetectsConcurrentUpdate(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "metadata version conflict") {
 		t.Fatalf("expected metadata version conflict, got %q", err)
+	}
+}
+
+func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	meta := populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	before := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]
+
+	other := []byte(`{"format-version":2,"table-uuid":"00000000-0000-0000-0000-000000000001"}`)
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, other, "metadata/v2.metadata.json")
+	if err == nil || errors.Is(err, errMetadataVersionConflict) || errors.Is(err, errCommitOutcomeUnknown) {
+		t.Fatalf("update with another table's metadata: got %v, want a refusal", err)
+	}
+	if after := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]; !bytes.Equal(after, before) {
+		t.Fatal("refused update changed the table entry")
+	}
+
+	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, strings.ToUpper(meta.TableUUID().String())))
+	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json"); err != nil {
+		t.Fatalf("update with the table's own metadata: %v", err)
 	}
 }
 

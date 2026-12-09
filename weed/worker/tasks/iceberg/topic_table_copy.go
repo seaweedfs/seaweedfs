@@ -1,12 +1,10 @@
 package iceberg
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
-	"math/rand/v2"
 	"path"
 	"strings"
 	"time"
@@ -64,12 +62,6 @@ func checkTopicTableOwner(meta table.Metadata, t topic.Topic, tt *mq_pb.TopicTab
 	return nil
 }
 
-type topicTableFile struct {
-	partition string
-	dir, name string
-	dataFile  iceberg.DataFile
-}
-
 type topicTableRange struct{ start, end int64 }
 
 type topicTableResult struct {
@@ -111,23 +103,29 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 	if err != nil {
 		return nil, fmt.Errorf("list partitions of %s: %w", t, err)
 	}
-	// what an earlier run committed goes whether or not this one commits
-	defer func() { deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, time.Now()) }()
+	// what an earlier run committed goes whether or not this one commits, unless its update may still land late
+	outcomeUnknown := false
+	defer func() {
+		if !outcomeUnknown {
+			deleteCoveredLogs(ctx, client, t, tt, bucket, tablePath, partitions, held, appendClock())
+		}
+	}()
 
 	w := &topicTableWriter{
 		h: h, client: client, t: t, bucket: bucket, dataPath: state.DataPath,
 		schema: meta.CurrentSchema(), spec: meta.PartitionSpec(), sortOrderID: meta.DefaultSortOrder(),
 		schemaless: conf.MessageRecordType == nil,
 	}
+	out := w.appender()
 	done := false
 	defer func() {
 		if !done {
-			w.remove(w.files)
+			out.remove(out.files)
 		}
 	}()
 	planned := map[string]topicTableRange{}
 	for _, p := range partitions {
-		if w.written >= topicTableRunBytes {
+		if out.full() {
 			break
 		}
 		sealed, err := topictable.ReadSealed(ctx, client, t, p)
@@ -159,7 +157,22 @@ func (h *Handler) copyTopicTable(ctx context.Context, client filer_pb.SeaweedFil
 		return checkTopicTableOwner(current, t, tt)
 	})
 	done = true
+	outcomeUnknown = errors.Is(err, errCommitOutcomeUnknown)
+	if err == nil && result.committed {
+		holdPastLateSnapshot(out.stamped, appendClock())
+	}
 	return result, err
+}
+
+// holdPastLateSnapshot keeps the topic's lock, which every log delete takes,
+// until readers' cached views hold a snapshot stamped at stamped and visible
+// by visible, when its LogDeleteGrace would otherwise end before that. A
+// cancelled run holds on too: its lock is released as it returns.
+func holdPastLateSnapshot(stamped, visible time.Time) {
+	seen := visible.Add(topictable.ViewRefresh)
+	if stamped.Add(topictable.LogDeleteGrace).Before(seen) {
+		appendSleep(seen.Sub(appendClock()))
+	}
 }
 
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot
@@ -216,8 +229,21 @@ type topicTableWriter struct {
 	spec        iceberg.PartitionSpec
 	sortOrderID int
 	schemaless  bool
-	files       []topicTableFile
-	written     int64
+	*tableAppendWriter
+}
+
+// appender is the writer of the topic's table, made on first use.
+func (w *topicTableWriter) appender() *tableAppendWriter {
+	if w.tableAppendWriter == nil {
+		w.tableAppendWriter = &tableAppendWriter{
+			h: w.h, client: w.client, bucket: w.bucket, dataPath: w.dataPath,
+			schema: w.schema, spec: w.spec, sortOrderID: w.sortOrderID,
+			runBytes: topicTableRunBytes, manifestPrefix: "mq",
+			// a reader's view of the table is ViewRefresh old, so the snapshot must be visible well within LogDeleteGrace of its timestamp
+			publishWithin: topictable.LogDeleteGrace / 2,
+		}
+	}
+	return w.tableAppendWriter
 }
 
 // copyPartition writes the rows of sealed's offsets from start as data files,
@@ -231,41 +257,23 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 	}
 	defer rows.Release()
 
-	var fileKey string
-	var filePartition map[int]any
-	var minOffset, maxOffset, total int64
-	flush := func() error {
-		if rows.Len() == 0 {
+	var minOffset, maxOffset int64
+	files := &tableFileRows[*filer_pb.LogEntry]{
+		w: w.appender(), rows: rows, group: sealed.Name, dir: path.Join("data", sealed.Name), fileBytes: topicTableFileBytes,
+		partition: func(entry *filer_pb.LogEntry) (map[int]any, string, error) {
+			return topicTablePartition(&w.spec, w.schema, sealed.Name, entry)
+		},
+		append: func(entry *filer_pb.LogEntry) error {
+			if rows.Len() == 0 {
+				minOffset = entry.Offset
+			}
+			if err := rows.Append(sealed.Name, entry); err != nil {
+				return err
+			}
+			maxOffset = entry.Offset
 			return nil
-		}
-		count := int64(rows.Len())
-		data, err := rows.WriteParquet()
-		if err != nil {
-			return err
-		}
-		dir := path.Join(s3tables.TablesPath, w.bucket, w.dataPath, "data", sealed.Name)
-		name := fmt.Sprintf("%d-%d-%s.parquet", minOffset, maxOffset, uuid.NewString())
-		if err := saveFilerFile(ctx, w.client, dir, name, data); err != nil {
-			return err
-		}
-		file := topicTableFile{partition: sealed.Name, dir: dir, name: name}
-		w.files = append(w.files, file)
-		w.written += int64(len(data))
-		builder, err := iceberg.NewDataFileBuilder(w.spec, iceberg.EntryContentData,
-			absoluteIcebergPath(w.bucket, w.dataPath, "data", sealed.Name, name), iceberg.ParquetFile,
-			filePartition, nil, nil, count, int64(len(data)))
-		if err != nil {
-			return err
-		}
-		stats, err := collectColumnStats(data, w.schema)
-		if err != nil {
-			return fmt.Errorf("column statistics of %s: %w", name, err)
-		}
-		stats.applyTo(builder)
-		builder.SortOrderID(w.sortOrderID)
-		w.files[len(w.files)-1].dataFile = builder.Build()
-		total += count
-		return nil
+		},
+		name: func() string { return fmt.Sprintf("%d-%d-%s.parquet", minOffset, maxOffset, uuid.NewString()) },
 	}
 
 	next, end := start, sealed.End
@@ -284,35 +292,23 @@ func (w *topicTableWriter) copyPartition(ctx context.Context, sealed *topictable
 		if logstore.IsControlEntry(entry) {
 			return false, nil
 		}
-		partition, key, err := topicTablePartition(&w.spec, w.schema, sealed.Name, entry)
+		added, err := files.add(ctx, entry)
 		if err != nil {
 			return false, err
 		}
-		if rows.Len() > 0 && (key != fileKey || rows.Size() >= topicTableFileBytes) {
-			if err := flush(); err != nil {
-				return false, err
-			}
-			if w.written >= topicTableRunBytes {
-				end = entry.Offset
-				return true, nil
-			}
+		if !added {
+			end = entry.Offset
+			return true, nil
 		}
-		if rows.Len() == 0 {
-			fileKey, filePartition, minOffset = key, partition, entry.Offset
-		}
-		if err := rows.Append(sealed.Name, entry); err != nil {
-			return false, err
-		}
-		maxOffset = entry.Offset
 		return false, nil
 	})
 	if err != nil {
-		return total, 0, err
+		return files.count, 0, err
 	}
-	if err := flush(); err != nil {
-		return total, 0, err
+	if err := files.flush(ctx); err != nil {
+		return files.count, 0, err
 	}
-	return total, end, nil
+	return files.count, end, nil
 }
 
 // topicTablePartition is the partition value of entry's row under spec, and
@@ -353,31 +349,11 @@ func topicTablePartition(spec *iceberg.PartitionSpec, schema *iceberg.Schema, pa
 // moved since this run planned is left as that writer left it, and this
 // run's files for it are removed rather than adding its offsets twice.
 func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileName string, planned map[string]topicTableRange, check func(table.Metadata) error) (*topicTableResult, error) {
-	metaDir := path.Join(s3tables.TablesPath, w.bucket, w.dataPath, "metadata")
-	var attemptArtifacts []string
-	removeAttempt := func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		for _, name := range attemptArtifacts {
-			if err := deleteFilerFile(cleanupCtx, w.client, metaDir, name); err != nil {
-				glog.Warningf("mq topic table: remove %s/%s: %v", metaDir, name, err)
-			}
-		}
-		attemptArtifacts = nil
-	}
-
 	result := &topicTableResult{}
-	var kept, dropped []topicTableFile
-	var attemptSnapshotID int64
-	err := w.h.commitWithRetry(ctx, w.client, w.bucket, tablePath, metadataFileName, Config{}, func(current table.Metadata, builder *table.MetadataBuilder) error {
-		removeAttempt()
-		result.committed, kept, dropped, attemptSnapshotID = false, nil, nil, 0
-		if err := check(current); err != nil {
-			return err
-		}
+	committed, kept, err := w.appender().commit(ctx, tablePath, metadataFileName, check, func(current table.Metadata) (*tableAppend, error) {
 		offsets, err := topictable.CommittedOffsets(current)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		next := maps.Clone(offsets)
 		for name, r := range planned {
@@ -385,156 +361,25 @@ func (w *topicTableWriter) commit(ctx context.Context, tablePath, metadataFileNa
 				next[name] = r.end
 			}
 		}
-		for _, file := range w.files {
-			if r := planned[file.partition]; offsets[file.partition] == r.start {
-				kept = append(kept, file)
-			} else {
-				dropped = append(dropped, file)
-			}
-		}
 		result.offsets = next
 		if maps.Equal(next, offsets) {
-			return nil
+			return nil, nil
 		}
-
-		parent := current.CurrentSnapshot()
-		var parentID *int64
-		var manifests []iceberg.ManifestFile
-		if parent != nil {
-			parentID = &parent.SnapshotID
-			if parent.ManifestList != "" {
-				data, err := loadFileByIcebergPath(ctx, w.client, w.bucket, w.dataPath, parent.ManifestList)
-				if err != nil {
-					return fmt.Errorf("read manifest list: %w", err)
-				}
-				if manifests, err = s3tables.ReadManifestList(data); err != nil {
-					return fmt.Errorf("parse manifest list: %w", err)
-				}
-			}
-		}
-		snapshotID := newTopicTableSnapshotID(current)
-		attemptSnapshotID = snapshotID
-		version := current.Version()
-		suffix := compactRandomSuffix()
-		var summary snapshotSummary
-		if len(kept) > 0 {
-			entries := make([]iceberg.ManifestEntry, 0, len(kept))
-			for _, file := range kept {
-				summary.addFile(file.dataFile)
-				entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, nil, nil, file.dataFile))
-			}
-			var buf bytes.Buffer
-			name := fmt.Sprintf("mq-%d-%s-m0.avro", snapshotID, suffix)
-			manifest, err := iceberg.WriteManifest(absoluteIcebergPath(w.bucket, w.dataPath, "metadata", name), &buf, version, w.spec, w.schema, snapshotID, entries)
-			if err != nil {
-				return fmt.Errorf("write manifest: %w", err)
-			}
-			if err := saveFilerFile(ctx, w.client, metaDir, name, buf.Bytes()); err != nil {
-				return err
-			}
-			attemptArtifacts = append(attemptArtifacts, name)
-			manifests = append([]iceberg.ManifestFile{manifest}, manifests...)
-		}
-		sequenceNumber := current.LastSequenceNumber() + 1
-		firstRowID := rowLineageFirstRowID(current)
-		var buf bytes.Buffer
-		addedRows, err := writeManifestList(version, &buf, snapshotID, parentID, &sequenceNumber, firstRowID, manifests)
-		if err != nil {
-			return fmt.Errorf("write manifest list: %w", err)
-		}
-		listName := fmt.Sprintf("snap-%d-%s.avro", snapshotID, suffix)
-		if err := saveFilerFile(ctx, w.client, metaDir, listName, buf.Bytes()); err != nil {
-			return err
-		}
-		attemptArtifacts = append(attemptArtifacts, listName)
-
-		schemaID := w.schema.ID
-		snapshot := &table.Snapshot{
-			SnapshotID:       snapshotID,
-			ParentSnapshotID: parentID,
-			SequenceNumber:   sequenceNumber,
-			TimestampMs:      time.Now().UnixMilli(),
-			ManifestList:     absoluteIcebergPath(w.bucket, w.dataPath, "metadata", listName),
-			Summary: summary.build(table.OpAppend, parent, map[string]string{
-				topictable.OffsetsProperty: topictable.EncodeOffsets(next),
-			}),
-			SchemaID: &schemaID,
-		}
-		setRowLineage(snapshot, version, firstRowID, addedRows)
-		if err := builder.AddSnapshot(snapshot); err != nil {
-			return err
-		}
-		if err := builder.SetSnapshotRef(table.MainBranch, snapshotID, table.BranchRef); err != nil {
-			return err
-		}
-		// writing the manifests took time a lease can lapse in; this is the last look before the table update
-		if err := check(current); err != nil {
-			return err
-		}
-		result.committed = true
-		return nil
+		return &tableAppend{
+			keep:       func(file tableAppendFile) bool { return offsets[file.group] == planned[file.group].start },
+			properties: map[string]string{topictable.OffsetsProperty: topictable.EncodeOffsets(next)},
+		}, nil
 	})
-	if errors.Is(err, errCommitOutcomeUnknown) && result.committed {
-		// the update may have landed with its reply lost, and then the table references these files
-		landed, checkErr := w.snapshotInLineage(tablePath, attemptSnapshotID)
-		if checkErr != nil || !landed {
-			// unknown or not yet visible: a late update could still land, so orphan removal decides
-			glog.Warningf("mq topic table: commit of snapshot %d to %s/%s has an unknown outcome (%v, recheck %v); its files are left for orphan removal", attemptSnapshotID, w.bucket, tablePath, err, checkErr)
-			return nil, err
-		}
-		err = nil
-	}
 	if err != nil {
-		removeAttempt()
-		w.remove(w.files)
 		return nil, err
 	}
-	w.remove(dropped)
+	result.committed = committed
 	result.files = int64(len(kept))
 	for _, file := range kept {
 		result.rows += file.dataFile.Count()
 	}
-	if !result.committed {
+	if !committed {
 		result.message = "another writer already copied these offsets"
 	}
 	return result, nil
-}
-
-// snapshotInLineage reads the table again and reports whether snapshotID is
-// the current snapshot or one of its ancestors.
-func (w *topicTableWriter) snapshotInLineage(tablePath string, snapshotID int64) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	state, err := loadCurrentMetadata(ctx, w.client, w.bucket, tablePath)
-	if err != nil {
-		return false, err
-	}
-	for snapshot := state.Metadata.CurrentSnapshot(); snapshot != nil; {
-		if snapshot.SnapshotID == snapshotID {
-			return true, nil
-		}
-		if snapshot.ParentSnapshotID == nil {
-			break
-		}
-		snapshot = state.Metadata.SnapshotByID(*snapshot.ParentSnapshotID)
-	}
-	return false, nil
-}
-
-func (w *topicTableWriter) remove(files []topicTableFile) {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for _, file := range files {
-		if err := deleteFilerFile(cleanupCtx, w.client, file.dir, file.name); err != nil {
-			glog.Warningf("mq topic table: remove %s/%s: %v", file.dir, file.name, err)
-		}
-	}
-}
-
-func newTopicTableSnapshotID(meta table.Metadata) int64 {
-	for {
-		if id := rand.Int64(); id > 0 && meta.SnapshotByID(id) == nil {
-			return id
-		}
-	}
 }
