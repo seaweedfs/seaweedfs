@@ -130,7 +130,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if tableHeld != nil && request.Table != nil && table != nil && !tableChanged && !schemaChanged {
 			var markErr error
 			if takenMark, markErr = b.topicTableMark(ctx, table); markErr != nil {
-				glog.Warningf("topic %s: read table %s.%s's mark: %v", t, table.Namespace, table.Name, markErr)
+				return nil, nil, status.Errorf(codes.Unavailable, "topic %s: read table %s.%s's record for a left mark to take off, try again: %v", t, table.Namespace, table.Name, markErr)
 			}
 		}
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {

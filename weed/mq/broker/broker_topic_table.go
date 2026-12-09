@@ -319,12 +319,13 @@ func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t to
 	if !topictable.SameTable(requestedTopicTable(request.Table, stored.Table), stored.Table) {
 		return true
 	}
-	// naming its table again takes off a mark a take-back or a detach left on it
+	// naming its table again takes off a mark a take-back or a detach left on
+	// it; a mark that cannot be read may be there, and is read again under the lock
 	if b.topicTables == nil {
 		return false
 	}
 	mark, err := b.topicTableMark(ctx, stored.Table)
-	return err == nil && mark != ""
+	return err != nil || mark != ""
 }
 
 // releaseTopicTable lets topic t leave its table tt, for no table or another

@@ -676,6 +676,73 @@ func TestTopicTakeBackRetriedWithAnotherChangeTakesItsMark(t *testing.T) {
 	}
 }
 
+// flakyTableFilers fails the calls fail picks, counted from 1, as a filer
+// that is briefly unreachable does.
+type flakyTableFilers struct {
+	icebergcatalog.FilerClient
+	calls int
+	fail  func(call int) bool
+}
+
+func (f *flakyTableFilers) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	f.calls++
+	if f.fail(f.calls) {
+		return status.Error(codes.Unavailable, "filer unreachable")
+	}
+	return f.FilerClient.WithFilerClient(streamingMode, fn)
+}
+
+// A configure naming the topic's table again, whose read of the table's mark
+// fails, does not answer success with the mark still on: a failed read before
+// the table writer's lock takes the lock anyway, and a failed read under it
+// answers Unavailable.
+func TestTopicTableMarkReadFailureIsNotASuccess(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail    func(call int) bool
+		wantErr bool
+	}{
+		"before the lock": {fail: func(call int) bool { return call == 1 }},
+		"under the lock":  {fail: func(call int) bool { return call == 2 }, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, b := newBalancer(t, "127.0.0.1:18888")
+			tables := withTableBucket(t, b)
+			events := testTopicTable(t, "events")
+			if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+				t.Fatal(err)
+			}
+			// a detach whose broker failed between its mark and its save
+			dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+			extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+			extended[s3tables.ExtendedKeyTopicDetached] = []byte(fenceTestTopic.String() + " stale")
+			tables.filer.Put(dir, "events", extended)
+
+			flaky := &flakyTableFilers{FilerClient: b.tableFilers, fail: tc.fail}
+			b.tableFilers = flaky
+			_, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events})
+			mark := tables.leftMark("events")
+			if tc.wantErr {
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("configure whose mark read failed under the lock: %v, want Unavailable", err)
+				}
+			} else if err != nil || mark != nil {
+				t.Fatalf("configure whose mark read failed before the lock: %v, mark %q; want the mark taken off", err, mark)
+			}
+			if err == nil && mark != nil {
+				t.Fatalf("configure answered success with the table still marked %q", mark)
+			}
+
+			flaky.fail = func(int) bool { return false }
+			if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+				t.Fatal(err)
+			}
+			if mark := tables.leftMark("events"); mark != nil {
+				t.Fatalf("the retry left the table marked %q", mark)
+			}
+		})
+	}
+}
+
 // A copier whose lease lapsed can publish after the broker's snapshot check;
 // the broker marks the table in a write conditioned on what that check read,
 // so the publish fails the mark and the topic stays on its table.
