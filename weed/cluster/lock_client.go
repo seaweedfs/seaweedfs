@@ -59,6 +59,10 @@ type LockClient struct {
 	// block an attempt on the TCP connect timeout, far past
 	// noLockServerRetryPeriod.
 	lockRpcTimeout time.Duration
+
+	// via, when set, carries every lock RPC instead of a dial to the lock's
+	// host; its filer forwards each one to the lock's primary.
+	via filer_pb.SeaweedFilerClient
 }
 
 func NewLockClient(grpcDialOption grpc.DialOption, seedFiler pb.ServerAddress) *LockClient {
@@ -71,6 +75,21 @@ func NewLockClient(grpcDialOption grpc.DialOption, seedFiler pb.ServerAddress) *
 		noLockServerRetryPeriod: 15 * time.Second,
 		lockRpcTimeout:          10 * time.Second,
 	}
+}
+
+// NewLockClientVia is a LockClient whose locks are taken, renewed and released
+// through client, for a caller that holds a filer client but no address.
+func NewLockClientVia(client filer_pb.SeaweedFilerClient) *LockClient {
+	lc := NewLockClient(nil, "")
+	lc.via = client
+	return lc
+}
+
+func (lc *LockClient) withFiler(host pb.ServerAddress, grpcDialOption grpc.DialOption, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if lc.via != nil {
+		return fn(lc.via)
+	}
+	return pb.WithGrpcFilerClient(false, 0, host, grpcDialOption, lc.TokenSource, fn)
 }
 
 // SetRing mirrors the master's LockRingUpdate so the client computes the same
@@ -441,7 +460,7 @@ func (lock *LiveLock) StopShortLivedLock() error {
 	defer func() {
 		atomic.StoreInt32(&lock.isLocked, 0)
 	}()
-	return pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
+	return lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		ctx, cancel := context.WithTimeout(context.Background(), lock.lc.lockRpcTimeout)
 		defer cancel()
 		if lock.lc.RequestContext != nil {
@@ -500,7 +519,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 	previousHostFiler := lock.hostFiler
 	previousOwner := lock.LockOwner()
 
-	err = pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
+	err = lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		// Bound each attempt: a ring member that is reachable from the masters
 		// but not from this filer would otherwise block on the connect timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
@@ -583,6 +602,11 @@ func (lock *LiveLock) Token() string {
 	lock.tokenMu.Lock()
 	defer lock.tokenMu.Unlock()
 	return lock.renewToken
+}
+
+// Key returns the name the lock was taken under.
+func (lock *LiveLock) Key() string {
+	return lock.key
 }
 
 func (lock *LiveLock) LockOwner() string {
