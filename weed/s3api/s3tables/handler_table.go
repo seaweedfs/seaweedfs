@@ -1320,6 +1320,7 @@ var renamedTableAttributes = []string{
 	ExtendedKeyMaintenanceStatus,
 	ExtendedKeyEntryType,
 	ExtendedKeyMoving,
+	ExtendedKeyIngest,
 }
 
 // catalogEntryKind describes the entry a rename operates on, so tables and
@@ -1847,6 +1848,10 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		}
 		if len(maintenanceStatusXattr) > 0 {
 			written[ExtendedKeyMaintenanceStatus] = maintenanceStatusXattr
+		}
+		// The table lock's name goes with the table.
+		if ingest, ok := srcExtended[ExtendedKeyIngest]; ok {
+			written[ExtendedKeyIngest] = ingest
 		}
 		// The destination goes up marked like a create, but under the rename's
 		// own claim so a create cannot adopt a record the rename still owes a

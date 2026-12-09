@@ -1,0 +1,285 @@
+package s3tables
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// counterKey holds the tests' counter. Being one of the package's own keys,
+// it is asserted absent before its first write, as every catalog key is.
+const counterKey = ExtendedKeyMaintenanceStatus
+
+// startMarkedTable seeds the table ns/t and gives it an ingest attribute and,
+// when marked, the lock-required mark naming its lock, as enabling ingestion
+// will. It returns the table path and lock name.
+func startMarkedTable(t *testing.T, marked bool) (*s3tablestest.MemFiler, string, string) {
+	t.Helper()
+	fs, _ := startRenameManager(t)
+	tablePath := GetTablePath(renameTestBucket, "ns", "t")
+	state := newIngestState(nil)
+	data, err := state.Encode()
+	require.NoError(t, err)
+	extended := fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended
+	extended[ExtendedKeyIngest] = data
+	if marked {
+		extended[filer_pb.ExtLockRequiredKey] = []byte(state.LockName())
+	}
+	fs.Put(GetNamespacePath(renameTestBucket, "ns"), "t", extended)
+	return fs, tablePath, state.LockName()
+}
+
+func counterOf(fs *s3tablestest.MemFiler) int {
+	n, _ := strconv.Atoi(string(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended[counterKey]))
+	return n
+}
+
+func increment(entry *filer_pb.Entry) error {
+	n, _ := strconv.Atoi(string(entry.Extended[counterKey]))
+	entry.Extended[counterKey] = []byte(strconv.Itoa(n + 1))
+	return nil
+}
+
+// Writers of one table, on either route, serialize: no increment is lost.
+func TestCatalogMutationsSerialize(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run("marked="+strconv.FormatBool(marked), func(t *testing.T) {
+			fs, tablePath, _ := startMarkedTable(t, marked)
+			const writers, each = 2, 4
+			var wg sync.WaitGroup
+			for w := 0; w < writers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := 0; i < each; i++ {
+						assert.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, increment))
+					}
+				}()
+			}
+			wg.Wait()
+			assert.Equal(t, writers*each, counterOf(fs))
+		})
+	}
+}
+
+// A marked entry is written under its lock: a caller that holds it passes it
+// and commits without taking it again, and a writer without it waits.
+func TestCatalogMutationUsesAHeldLock(t *testing.T) {
+	fs, tablePath, lockName := startMarkedTable(t, true)
+	held, err := cluster.NewLockClientVia(fs.Client).NewBlockingLongLivedLockWithin(lockName, "worker", 0, time.Second)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- MutateCatalogEntry(context.Background(), fs.Client, tablePath, held, increment) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a mutation under a held lock must not wait for it")
+	}
+	assert.Equal(t, 1, counterOf(fs))
+
+	other := make(chan error, 1)
+	go func() { other <- MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, increment) }()
+	select {
+	case err := <-other:
+		t.Fatalf("a writer without the lock wrote while it was held: %v", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	require.NoError(t, held.Stop())
+	require.NoError(t, <-other)
+	assert.Equal(t, 2, counterOf(fs))
+
+	stale, err := cluster.NewLockClientVia(fs.Client).NewBlockingLongLivedLockWithin("s3tables.table.other.lock", "worker", 0, time.Second)
+	require.NoError(t, err)
+	defer stale.Stop()
+	err = MutateCatalogEntry(context.Background(), fs.Client, tablePath, stale, increment)
+	assert.ErrorIs(t, err, ErrTableLockMismatch)
+}
+
+// A holder whose lock expired is refused without writing, and its write lands
+// once it takes the lock again. A mutation that took the lock itself takes it
+// again on its own.
+func TestCatalogMutationAfterTheLockExpired(t *testing.T) {
+	fs, tablePath, lockName := startMarkedTable(t, true)
+	held, err := cluster.NewLockClientVia(fs.Client).NewBlockingLongLivedLockWithin(lockName, "worker", 0, time.Second)
+	require.NoError(t, err)
+	fs.ExpireLock(lockName)
+
+	err = MutateCatalogEntry(context.Background(), fs.Client, tablePath, held, increment)
+	require.ErrorIs(t, err, ErrTableLockLost)
+	require.ErrorIs(t, err, filer_pb.ErrLockNotHeld)
+	assert.Equal(t, 0, counterOf(fs), "a refused write changes nothing")
+	held.Stop()
+
+	again, err := cluster.NewLockClientVia(fs.Client).NewBlockingLongLivedLockWithin(lockName, "worker", 0, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, again, increment))
+	again.Stop()
+	assert.Equal(t, 1, counterOf(fs))
+
+	expired := false
+	fs.OnUpdate = func(dir, name string) {
+		if !expired {
+			expired = true
+			fs.ExpireLock(lockName)
+		}
+	}
+	require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, increment))
+	assert.True(t, expired)
+	assert.Equal(t, 2, counterOf(fs), "the retry under the new lock applies once")
+}
+
+// lostReplyClient applies a catalog write and then loses its reply.
+type lostReplyClient struct {
+	filer_pb.SeaweedFilerClient
+	lost bool
+}
+
+func (c *lostReplyClient) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := c.SeaweedFilerClient.CreateEntry(ctx, in, opts...)
+	if err == nil && !c.lost && in.LockName != "" {
+		c.lost = true
+		return nil, status.Error(codes.Unavailable, "reply lost")
+	}
+	return resp, err
+}
+
+// A write whose reply is lost is found landed and not applied again.
+func TestCatalogMutationLostReplyAppliesOnce(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	client := &lostReplyClient{SeaweedFilerClient: fs.Client}
+	calls := 0
+	err := MutateCatalogEntry(context.Background(), client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		calls++
+		return increment(entry)
+	})
+	require.NoError(t, err)
+	assert.True(t, client.lost)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, counterOf(fs))
+}
+
+// oldStyleWrite is how a writer from an earlier release updates the entry:
+// UpdateEntry asserting the attributes it read.
+func oldStyleWrite(fs *s3tablestest.MemFiler, stored *filer_pb.Entry) error {
+	read := proto.Clone(stored).(*filer_pb.Entry)
+	expected := SnapshotExtended(read.Extended)
+	_ = increment(read)
+	_, err := fs.Client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+		Directory:        GetNamespacePath(renameTestBucket, "ns"),
+		Entry:            read,
+		ExpectedExtended: expected,
+	})
+	return err
+}
+
+// On an unmarked table an older writer and the mutation write through the
+// same compare, so one racing the other loses nothing. On a marked table the
+// filer refuses the older writer, which names no lock.
+func TestCatalogMutationRacesAnOlderWriter(t *testing.T) {
+	t.Run("unmarked", func(t *testing.T) {
+		fs, tablePath, _ := startMarkedTable(t, false)
+		raced := false
+		fs.OnUpdate = func(dir, name string) {
+			if !raced {
+				raced = true
+				require.NoError(t, oldStyleWrite(fs, fs.Get(dir, name)))
+			}
+		}
+		require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, increment))
+		assert.True(t, raced)
+		assert.Equal(t, 2, counterOf(fs), "both writes are kept")
+	})
+	t.Run("marked", func(t *testing.T) {
+		fs, tablePath, _ := startMarkedTable(t, true)
+		err := oldStyleWrite(fs, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+		assert.Equal(t, 0, counterOf(fs))
+		require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, increment))
+		assert.Equal(t, 1, counterOf(fs))
+	})
+}
+
+// The ingest attribute starts with a table and stays with it: a table
+// written before it existed gets one with its next metadata commit, other
+// writes leave it be, a rename carries it, a bad transition is refused, and
+// a delete ends it.
+func TestCatalogMutationKeepsTheIngestAttribute(t *testing.T) {
+	fs, m := startRenameManager(t)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	tablePath := GetTablePath(renameTestBucket, "ns", "t")
+	ingestOf := func(name string) []byte { return fs.Get(nsPath, name).Extended[ExtendedKeyIngest] }
+
+	require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		entry.Extended[ExtendedKeyTags] = []byte(`{"k":"v"}`)
+		return nil
+	}))
+	assert.Nil(t, ingestOf("t"), "a write that commits no metadata leaves an older table as it is")
+
+	location := "s3://" + renameTestBucket + "/ns/t/metadata/v4.metadata.json"
+	require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "UpdateTable", updateTableRequest(t, location, 4), nil, ""))
+	first := ingestOf("t")
+	require.NotNil(t, first, "a metadata commit starts the attribute")
+	state, err := DecodeIngestState(first)
+	require.NoError(t, err)
+
+	require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		moved := state
+		moved.Watermark = Watermark{Sequence: 2, Rows: 20, Bytes: 200}
+		data, err := moved.Encode()
+		entry.Extended[ExtendedKeyIngest] = data
+		return err
+	}))
+	err = MutateCatalogEntry(context.Background(), fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
+		back := state
+		back.Watermark = Watermark{Sequence: 1, Rows: 10, Bytes: 100}
+		data, err := back.Encode()
+		entry.Extended[ExtendedKeyIngest] = data
+		return err
+	})
+	assert.ErrorIs(t, err, ErrInvalidIngestState)
+
+	committed := ingestOf("t")
+	require.NoError(t, runRename(t, m, fs, &RenameTableRequest{
+		TableBucketARN:  mustBucketARN(t),
+		SourceNamespace: []string{"ns"}, SourceName: "t",
+		DestNamespace: []string{"ns"}, DestName: "t2",
+	}))
+	assert.Equal(t, committed, ingestOf("t2"), "the renamed table keeps its incarnation and lock")
+
+	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t2"))
+	requireOK(t, m, fs, "CreateTable", createTableRequest(t, "ns", "t2"))
+	recreated, err := DecodeIngestState(ingestOf("t2"))
+	require.NoError(t, err, "a create starts the attribute")
+	assert.NotEqual(t, state.Incarnation, recreated.Incarnation, "a table created again is a new incarnation")
+}
+
+// A write that removes the record ends the incarnation: the attribute and the
+// lock-required mark go with it.
+func TestSettleIngestStateDropsItWithTheRecord(t *testing.T) {
+	before := map[string][]byte{ExtendedKeyMetadata: []byte(`{}`), ExtendedKeyIngest: []byte(`x`), filer_pb.ExtLockRequiredKey: []byte("lock")}
+	after := map[string][]byte{ExtendedKeyIngest: []byte(`x`), filer_pb.ExtLockRequiredKey: []byte("lock")}
+	require.NoError(t, settleIngestState(before, after))
+	assert.Empty(t, after)
+
+	view := map[string][]byte{ExtendedKeyMetadata: []byte(`{}`), ExtendedKeyEntryType: []byte(EntryTypeView)}
+	require.NoError(t, settleIngestState(nil, view))
+	assert.NotContains(t, view, ExtendedKeyIngest, "views take no ingestion")
+
+	err := settleIngestState(nil, map[string][]byte{ExtendedKeyMetadata: []byte(`{}`), ExtendedKeyIngest: []byte(`not json`)})
+	assert.True(t, errors.Is(err, ErrInvalidIngestState))
+}

@@ -5,6 +5,7 @@ package s3tablestest
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"path"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // MemFiler is an in-memory filer used to drive Manager operations
@@ -30,6 +32,8 @@ type MemFiler struct {
 	// this map from several goroutines at once.
 	mu      sync.RWMutex
 	entries map[string]map[string]*filer_pb.Entry // dir -> name -> entry
+	locks   map[string]*memLock
+	lockSeq int
 	Client  filer_pb.SeaweedFilerClient
 	// Address is where Client dials, for callers that dial the filer themselves.
 	Address string
@@ -53,8 +57,58 @@ type MemFiler struct {
 	RejectDelete func(dir, name string) string
 }
 
+// memLock is a distributed lock as the filer grants it: a renewal by the
+// holder's token keeps the token, any other grant issues a new one.
+type memLock struct {
+	owner, token string
+	expiresAt    time.Time
+}
+
 func newMemFiler() *MemFiler {
-	return &MemFiler{entries: make(map[string]map[string]*filer_pb.Entry)}
+	return &MemFiler{entries: make(map[string]map[string]*filer_pb.Entry), locks: make(map[string]*memLock)}
+}
+
+func (f *MemFiler) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	lock, held := f.locks[req.Name]
+	held = held && now.Before(lock.expiresAt)
+	if held && lock.token != req.RenewToken {
+		return &filer_pb.LockResponse{Error: "lock already owned by " + lock.owner, LockOwner: lock.owner}, nil
+	}
+	if !held {
+		f.lockSeq++
+		lock = &memLock{owner: req.Owner, token: fmt.Sprintf("%s-%d", req.Name, f.lockSeq)}
+		f.locks[req.Name] = lock
+	}
+	lock.expiresAt = now.Add(time.Duration(req.SecondsToLock) * time.Second)
+	return &filer_pb.LockResponse{RenewToken: lock.token, LockOwner: lock.owner}, nil
+}
+
+func (f *MemFiler) DistributedUnlock(_ context.Context, req *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if lock, ok := f.locks[req.Name]; ok && lock.token == req.RenewToken {
+		delete(f.locks, req.Name)
+	}
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+// ExpireLock ends the lease of the lock name, as if its holder had stopped
+// renewing it: writes naming its token are refused from now on.
+func (f *MemFiler) ExpireLock(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.locks, name)
+}
+
+// LockHeld reports whether a lease on name is live.
+func (f *MemFiler) LockHeld(name string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	lock, ok := f.locks[name]
+	return ok && time.Now().Before(lock.expiresAt)
 }
 
 func (f *MemFiler) Get(dir, name string) *filer_pb.Entry {
@@ -143,17 +197,63 @@ func (f *MemFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.Ser
 }
 
 func (f *MemFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	// A conditional create is how the catalog updates an entry, so it runs
+	// the update hooks too.
+	if req.Condition != nil {
+		if hook := f.OnUpdate; hook != nil {
+			hook(req.Directory, req.Entry.Name)
+		}
+		if hook := f.BeforeUpdate; hook != nil {
+			f.BeforeUpdate = nil
+			hook()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The filer applies a lock-named write only inside the lock's critical
+	// section, while the token still holds it.
+	if req.LockName != "" || req.LockToken != "" {
+		lock, ok := f.locks[req.LockName]
+		if !ok || !time.Now().Before(lock.expiresAt) || lock.token != req.LockToken {
+			return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrLockNotHeld.Error() + ": " + req.LockName, ErrorCode: filer_pb.FilerError_LOCK_NOT_HELD}, nil
+		}
+	}
 	if _, ok := f.entries[req.Directory]; !ok {
 		f.entries[req.Directory] = make(map[string]*filer_pb.Entry)
 	}
+	existing, exists := f.entries[req.Directory][req.Entry.Name]
+	// The filer refuses a write of a lock-required entry that does not name
+	// the lock its mark names.
+	if mark := existing.GetExtended()[filer_pb.ExtLockRequiredKey]; len(mark) > 0 && string(mark) != req.LockName {
+		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrLockNotHeld.Error() + ": " + string(mark), ErrorCode: filer_pb.FilerError_LOCK_NOT_HELD}, nil
+	}
 	// O_EXCL is the filer's put-if-not-exists. Ignoring it here would let a test
 	// that races two writers see both of them win.
-	if _, exists := f.entries[req.Directory][req.Entry.Name]; exists && req.OExcl {
+	if exists && req.OExcl {
 		return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
-	f.entries[req.Directory][req.Entry.Name] = req.Entry
+	for _, clause := range req.GetCondition().GetClauses() {
+		var holds bool
+		switch clause.Kind {
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			holds = exists && clause.ExpectedEntry != nil && proto.Equal(existing, clause.ExpectedEntry) || !exists && clause.ExpectedEntry == nil
+		case filer_pb.WriteCondition_IF_NOT_EXISTS:
+			holds = !exists
+		case filer_pb.WriteCondition_IF_EXISTS:
+			holds = exists
+		}
+		if !holds {
+			return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	if exists && existing.IsDirectory != req.Entry.IsDirectory {
+		code := filer_pb.FilerError_EXISTING_IS_DIRECTORY
+		if !existing.IsDirectory {
+			code = filer_pb.FilerError_EXISTING_IS_FILE
+		}
+		return &filer_pb.CreateEntryResponse{Error: "existing entry type differs", ErrorCode: code}, nil
+	}
+	f.entries[req.Directory][req.Entry.Name] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
@@ -180,6 +280,9 @@ func (f *MemFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReque
 	// replacement into the entry it never was.
 	if existing.IsDirectory != req.Entry.IsDirectory {
 		return nil, status.Errorf(codes.Unknown, "%s: existing entry type differs", path.Join(req.Directory, req.Entry.Name))
+	}
+	if mark := existing.Extended[filer_pb.ExtLockRequiredKey]; len(mark) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v: %s", filer_pb.ErrLockNotHeld, mark)
 	}
 	// The real filer validates ExpectedExtended under the per-path lock; without
 	// it here a lost update would look like a success.
@@ -222,6 +325,9 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 		if !bytes.Equal(actual, expected) {
 			return nil, status.Errorf(codes.FailedPrecondition, "extended attribute %q changed", key)
 		}
+	}
+	if mark := f.entries[req.Directory][req.Name].GetExtended()[filer_pb.ExtLockRequiredKey]; len(mark) > 0 {
+		return &filer_pb.DeleteEntryResponse{Error: filer_pb.ErrLockNotHeld.Error() + ": " + string(mark)}, nil
 	}
 	// The real filer then refuses a non-recursive delete of a non-empty folder.
 	if child := path.Join(req.Directory, req.Name); !req.IsRecursive && len(f.entries[child]) > 0 {

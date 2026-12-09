@@ -140,6 +140,9 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 	absent []string,
 	mutate func(entry *filer_pb.Entry) error,
 ) error {
+	if IsCatalogEntryPath(path) {
+		return mutateCatalogEntry(ctx, client, path, nil, absent, mutate)
+	}
 	dir, name := splitPath(path)
 
 	for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
@@ -159,21 +162,7 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 		if err := mutate(entry); err != nil {
 			return err
 		}
-
-		_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-			Directory:        dir,
-			Entry:            entry,
-			ExpectedExtended: expected,
-		})
-		if err == nil {
-			return nil
-		}
-		// The filer answers an entry removed since the lookup with
-		// codes.NotFound; report it as the lookup's own miss.
-		if status.Code(err) == codes.NotFound {
-			return fmt.Errorf("%w: %s", filer_pb.ErrNotFound, path)
-		}
-		if status.Code(err) != codes.FailedPrecondition {
+		if retry, err := updateEntryIfUnchanged(ctx, client, path, entry, expected); !retry {
 			return err
 		}
 	}
@@ -214,7 +203,7 @@ func (h *S3TablesHandler) removeExtendedAttributes(ctx context.Context, client f
 // catalogRecordKeys are the attributes that make a directory a catalog record.
 var catalogRecordKeys = []string{
 	ExtendedKeyMetadata, ExtendedKeyMetadataVersion, ExtendedKeyPolicy, ExtendedKeyTags, ExtendedKeyEntryType,
-	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving,
+	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving, ExtendedKeyIngest,
 }
 
 // removeExtendedAttributesIf drops the given attributes only while they still
@@ -387,6 +376,7 @@ var s3tablesExtendedKeys = []string{
 	ExtendedKeyDeleting,
 	ExtendedKeyMoving,
 	ExtendedKeyVectorPolicy,
+	ExtendedKeyIngest,
 }
 
 // SnapshotExtended captures an entry's attributes as an UpdateEntry
@@ -919,6 +909,16 @@ type markRemovalWrites struct {
 func (w *markRemovalWrites) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
 	resp, err := w.SeaweedFilerClient.UpdateEntry(ctx, in, opts...)
 	if code := status.Code(err); code != codes.FailedPrecondition && code != codes.NotFound {
+		w.uncertain = true
+	}
+	return resp, err
+}
+
+// CreateEntry is UpdateEntry for a catalog entry, which is written by a
+// conditional create: a reply that refuses the write changed nothing.
+func (w *markRemovalWrites) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := w.SeaweedFilerClient.CreateEntry(ctx, in, opts...)
+	if err != nil || resp.GetErrorCode() == filer_pb.FilerError_OK {
 		w.uncertain = true
 	}
 	return resp, err
