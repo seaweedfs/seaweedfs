@@ -588,6 +588,21 @@ func TestHandoverRollbackDoesNotWaitForAStuckSubscription(t *testing.T) {
 	r.requireRolledBack("Stop", "Start")
 }
 
+// waitSubscriptionsStarted waits until the subscribe hook has run n times. The
+// hook runs in the subscription's own goroutine, so followMetadataUpdates can
+// return before it does; a takeover started then could time out its stop
+// before the hook has registered the subscription it should release.
+func waitSubscriptionsStarted(t *testing.T, started func() int, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for started() != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d subscriptions started, want %d", started(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // A handover refused because the subscription did not stop in time leaves no
 // goroutine waiting on that subscription: the rollback starts the next one,
 // through the start the mount uses, once the stuck one ends, and every later
@@ -640,6 +655,7 @@ func TestHandoverRollbackLeavesNothingWaitingOnAStuckSubscription(t *testing.T) 
 		}
 	})
 	r.src.followMetadataUpdates(time.Now(), r.src.metaFollower)
+	waitSubscriptionsStarted(t, started, 1)
 
 	for i := 0; i < 20; i++ {
 		_, _, err := r.takeover(testMountDir)
@@ -709,6 +725,7 @@ func TestUnmountDuringAHandoverRollbackJoinsTheStuckSubscription(t *testing.T) {
 		return len(releases)
 	}
 	r.src.followMetadataUpdates(time.Now(), r.src.metaFollower)
+	waitSubscriptionsStarted(t, started, 1)
 
 	_, _, err := r.takeover(testMountDir)
 	requireRefused(t, err, "did not stop")
