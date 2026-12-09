@@ -79,30 +79,32 @@ type FilerError int32
 
 const (
 	FilerError_OK                    FilerError = 0
-	FilerError_ENTRY_NAME_TOO_LONG   FilerError = 1 // name exceeds max_file_name_length
-	FilerError_PARENT_IS_FILE        FilerError = 2 // parent path component is a file, not a directory
-	FilerError_EXISTING_IS_DIRECTORY FilerError = 3 // cannot overwrite directory with file
-	FilerError_EXISTING_IS_FILE      FilerError = 4 // cannot overwrite file with directory
-	FilerError_ENTRY_ALREADY_EXISTS  FilerError = 5 // O_EXCL and entry already exists
-	FilerError_PRECONDITION_FAILED   FilerError = 6 // WriteCondition not satisfied
-	FilerError_READ_ONLY             FilerError = 7 // path matches a read-only storage rule (e.g. bucket over quota)
-	FilerError_TTL_NOT_ALLOWED       FilerError = 8 // require_no_ttl and the path resolves to a TTL
-	FilerError_LOCK_NOT_HELD         FilerError = 9 // lock_token does not hold lock_name
+	FilerError_ENTRY_NAME_TOO_LONG   FilerError = 1  // name exceeds max_file_name_length
+	FilerError_PARENT_IS_FILE        FilerError = 2  // parent path component is a file, not a directory
+	FilerError_EXISTING_IS_DIRECTORY FilerError = 3  // cannot overwrite directory with file
+	FilerError_EXISTING_IS_FILE      FilerError = 4  // cannot overwrite file with directory
+	FilerError_ENTRY_ALREADY_EXISTS  FilerError = 5  // O_EXCL and entry already exists
+	FilerError_PRECONDITION_FAILED   FilerError = 6  // WriteCondition not satisfied
+	FilerError_READ_ONLY             FilerError = 7  // path matches a read-only storage rule (e.g. bucket over quota)
+	FilerError_TTL_NOT_ALLOWED       FilerError = 8  // require_no_ttl and the path resolves to a TTL
+	FilerError_LOCK_NOT_HELD         FilerError = 9  // lock_token does not hold lock_name
+	FilerError_STORE_NOT_SHARED      FilerError = 10 // a lock_name write while a lock ring peer may run on another store
 )
 
 // Enum value maps for FilerError.
 var (
 	FilerError_name = map[int32]string{
-		0: "OK",
-		1: "ENTRY_NAME_TOO_LONG",
-		2: "PARENT_IS_FILE",
-		3: "EXISTING_IS_DIRECTORY",
-		4: "EXISTING_IS_FILE",
-		5: "ENTRY_ALREADY_EXISTS",
-		6: "PRECONDITION_FAILED",
-		7: "READ_ONLY",
-		8: "TTL_NOT_ALLOWED",
-		9: "LOCK_NOT_HELD",
+		0:  "OK",
+		1:  "ENTRY_NAME_TOO_LONG",
+		2:  "PARENT_IS_FILE",
+		3:  "EXISTING_IS_DIRECTORY",
+		4:  "EXISTING_IS_FILE",
+		5:  "ENTRY_ALREADY_EXISTS",
+		6:  "PRECONDITION_FAILED",
+		7:  "READ_ONLY",
+		8:  "TTL_NOT_ALLOWED",
+		9:  "LOCK_NOT_HELD",
+		10: "STORE_NOT_SHARED",
 	}
 	FilerError_value = map[string]int32{
 		"OK":                    0,
@@ -115,6 +117,7 @@ var (
 		"READ_ONLY":             7,
 		"TTL_NOT_ALLOWED":       8,
 		"LOCK_NOT_HELD":         9,
+		"STORE_NOT_SHARED":      10,
 	}
 )
 
@@ -8355,7 +8358,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x05SSE_C\x10\x01\x12\v\n" +
 	"\aSSE_KMS\x10\x02\x12\n" +
 	"\n" +
-	"\x06SSE_S3\x10\x03*\xdc\x01\n" +
+	"\x06SSE_S3\x10\x03*\xf2\x01\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +
@@ -8367,7 +8370,9 @@ const file_filer_proto_rawDesc = "" +
 	"\x13PRECONDITION_FAILED\x10\x06\x12\r\n" +
 	"\tREAD_ONLY\x10\a\x12\x13\n" +
 	"\x0fTTL_NOT_ALLOWED\x10\b\x12\x11\n" +
-	"\rLOCK_NOT_HELD\x10\t*u\n" +
+	"\rLOCK_NOT_HELD\x10\t\x12\x14\n" +
+	"\x10STORE_NOT_SHARED\x10\n" +
+	"*u\n" +
 	"\vPosixLockOp\x12\f\n" +
 	"\bTRY_LOCK\x10\x00\x12\n" +
 	"\n" +

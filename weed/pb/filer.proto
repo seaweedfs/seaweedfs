@@ -367,6 +367,7 @@ enum FilerError {
     READ_ONLY             = 7; // path matches a read-only storage rule (e.g. bucket over quota)
     TTL_NOT_ALLOWED       = 8; // require_no_ttl and the path resolves to a TTL
     LOCK_NOT_HELD         = 9; // lock_token does not hold lock_name
+    STORE_NOT_SHARED      = 10; // a lock_name write while a lock ring peer may run on another store
 }
 
 // ObjectMutation is one entry-level change applied by ObjectTransaction. All
