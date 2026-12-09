@@ -276,6 +276,18 @@ func TestCreateEntryUnderLockNeedsSharedStore(t *testing.T) {
 	c.fsA.filer.MetaAggregator = nil
 	expect("single filer", "/single", filer_pb.FilerError_OK)
 
+	// Peers compare the default store's signature only.
+	pathStore := newRenameTestStore()
+	c.fsA.filer.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/elsewhere/", "elsewhere", pathStore)
+	resp, err := c.fsA.CreateEntry(ctx, lockedCreate("/elsewhere/x", name, token))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_STORE_NOT_SHARED {
+		t.Fatalf("path-specific store: resp=%v err=%v", resp, err)
+	}
+	if _, err := pathStore.FindEntry(ctx, "/elsewhere/x"); err == nil {
+		t.Fatal("path-specific store: a refused create was stored")
+	}
+	expect("default store beside a path-specific one", "/beside", filer_pb.FilerError_OK)
+
 	// A ring that has dropped a peer the aggregator still follows is not a
 	// single filer.
 	followed := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)

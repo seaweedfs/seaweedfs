@@ -300,6 +300,13 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 			}
 			return
 		}
+		if path := util.NewFullPath(req.Directory, req.Entry.Name); !fs.filer.DefaultStoreHolds(path) {
+			resp = &filer_pb.CreateEntryResponse{
+				Error:     fmt.Sprintf("%v: %s is kept in a path-specific store", filer_pb.ErrStoreNotShared, path),
+				ErrorCode: filer_pb.FilerError_STORE_NOT_SHARED,
+			}
+			return
+		}
 		resp, applyErr = fs.applyCreateEntry(ctx, req, req.OExcl || conditionIsSet(req.Condition))
 	})
 	if lockErr != nil {
