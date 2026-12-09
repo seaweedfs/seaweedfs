@@ -531,3 +531,48 @@ func TestEnableEnabledTable(t *testing.T) {
 		t.Fatal("a marked table whose channel is invalid taken as enabled")
 	}
 }
+
+// A mutation waiting at the table's gate behind one that holds it ends
+// when its request does.
+func TestGateWaitEndsWithRequest(t *testing.T) {
+	h := newHarness(t, Limits{})
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		if req.Entry.GetName() == channelName {
+			once.Do(func() {
+				close(held)
+				<-release
+			})
+		}
+		return nil, nil
+	})
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(context.Background(), h.table, 1, "holder", 10)
+		first <- err
+	}()
+	<-held
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(ctx, h.table, 1, "waiter", 10)
+		waited <- err
+	}()
+	var err error
+	select {
+	case err = <-waited:
+	case <-time.After(5 * time.Second):
+		t.Error("waiter still blocked at the gate after its request ended")
+	}
+	close(release)
+	if ferr := <-first; ferr != nil {
+		t.Fatal(ferr)
+	}
+	if t.Failed() {
+		<-waited
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter: %v", err)
+	}
+}

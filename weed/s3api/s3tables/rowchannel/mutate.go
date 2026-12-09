@@ -36,7 +36,9 @@ type Ingester struct {
 // gate serializes one process's mutations of a table's channel, so its
 // requests queue here instead of polling the filer for the table lock.
 type gate struct {
-	mutate sync.Mutex
+	// mutate is held by the one mutation running; a request that ends while
+	// waiting for it stops waiting.
+	mutate chan struct{}
 	paging sync.Mutex
 	users  int
 }
@@ -51,7 +53,7 @@ func (in *Ingester) gate(t Table) (*gate, func()) {
 	in.mu.Lock()
 	g := in.gates[key]
 	if g == nil {
-		g = &gate{}
+		g = &gate{mutate: make(chan struct{}, 1)}
 		in.gates[key] = g
 	}
 	g.users++
@@ -111,8 +113,12 @@ func (in *Ingester) mutate(ctx context.Context, t Table, m mutation) (*State, er
 	}
 	g, done := in.gate(t)
 	defer done()
-	g.mutate.Lock()
-	defer g.mutate.Unlock()
+	select {
+	case g.mutate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("mutate channel %s: %w", t.Root(), ctx.Err())
+	}
+	defer func() { <-g.mutate }()
 	var state *State
 	err := in.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var err error
