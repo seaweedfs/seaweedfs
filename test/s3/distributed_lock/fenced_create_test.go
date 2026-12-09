@@ -47,8 +47,9 @@ func TestFilerWriteGuaranteesAcrossFilers(t *testing.T) {
 	t.Run("require_no_ttl", func(t *testing.T) { testRequireNoTtl(t, cluster) })
 }
 
-// A create naming a table lock, sent to either filer, is applied by the
-// lock's primary while the token holds the lock and refused once it does not.
+// The two filers keep separate stores, so a create naming a held table lock
+// is refused as STORE_NOT_SHARED by the lock's primary through either filer,
+// and one whose token does not hold the lock as LOCK_NOT_HELD.
 func testFencedCreateEntry(t *testing.T, cluster *distributedLockCluster) {
 	clients := []filer_pb.SeaweedFilerClient{cluster.filerClient(t, 0), cluster.filerClient(t, 1)}
 	owners := []pb.ServerAddress{cluster.filerServerAddress(0), cluster.filerServerAddress(1)}
@@ -79,17 +80,13 @@ func testFencedCreateEntry(t *testing.T, cluster *distributedLockCluster) {
 				name := fmt.Sprintf("held-%d-via-%d", i, via)
 				resp, err := clients[via].CreateEntry(ctx, fencedCreate(dir, name, lockName, token))
 				require.NoError(t, err)
-				require.Equal(t, filer_pb.FilerError_OK, resp.ErrorCode, "%s: %s", name, resp.Error)
-				found, err := clients[via].LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-				require.NoError(t, err, name)
-				require.NotNil(t, found.Entry, name)
+				require.Equal(t, filer_pb.FilerError_STORE_NOT_SHARED, resp.ErrorCode, "%s primary %d: %v", name, primary, resp)
+				_, err = clients[primary].LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+				require.Error(t, err, "%s: a refused create was stored", name)
 			}
 		}
 
-		resp, err := clients[other].CreateEntry(ctx, fencedCreate(dir, "held-0-via-0", lockName, renewed.RenewToken))
-		require.NoError(t, err)
-		require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode)
-
+		var resp *filer_pb.CreateEntryResponse
 		resp, err = clients[other].CreateEntry(ctx, fencedCreate(dir, "stale", lockName, "other-id/secret"))
 		require.NoError(t, err)
 		require.Equal(t, filer_pb.FilerError_LOCK_NOT_HELD, resp.ErrorCode, resp.Error)
