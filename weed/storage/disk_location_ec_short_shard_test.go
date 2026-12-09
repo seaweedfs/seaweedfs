@@ -104,3 +104,27 @@ func calculateLegacyShardSize(datFileSize int64) int64 {
 	row := int64(erasure_coding.DataShardsCount) * erasure_coding.ErasureCodingSmallBlockSize
 	return (datFileSize + row - 1) / row * erasure_coding.ErasureCodingSmallBlockSize
 }
+
+func TestLoadEcShardsWithIdxDirUsesOwnerVifSize(t *testing.T) {
+	const vid = needle.VolumeId(85)
+	datFileSize := int64(25*1024*1024 + 100)
+	shardSize := calculateLegacyShardSize(datFileSize)
+
+	ownerDir := t.TempDir()
+	ownerBase := erasure_coding.EcShardFileName("", ownerDir, int(vid))
+	writeEcVif(t, ownerBase, datFileSize)
+	writeSizedFile(t, ownerBase+".ecx", 0)
+
+	dir := t.TempDir()
+	l := NewDiskLocation(dir, 10, util.MinFreeSpace{}, dir, types.HardDriveType, nil, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(l.Close)
+	base := erasure_coding.EcShardFileName("", dir, int(vid))
+	writeSizedFile(t, base+erasure_coding.ToExt(0), shardSize)
+	writeSizedFile(t, base+erasure_coding.ToExt(1), 2*shardSize)
+	writeSizedFile(t, base+erasure_coding.ToExt(2), 2*shardSize)
+
+	if err := l.loadEcShardsWithIdxDir([]string{path.Base(base + erasure_coding.ToExt(0))}, "", vid, ownerDir, nil); err != nil {
+		t.Fatalf("loadEcShardsWithIdxDir: %v", err)
+	}
+	assertEcShardsMounted(t, l, vid, base, []int{0}, nil)
+}

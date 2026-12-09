@@ -335,7 +335,7 @@ func (l *DiskLocation) UnloadEcShard(vid needle.VolumeId, shardId erasure_coding
 
 func (l *DiskLocation) loadEcShards(shards []string, collection string, vid needle.VolumeId, onShardLoad func(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, ecVolume *erasure_coding.EcVolume)) (err error) {
 
-	for _, shard := range l.skipShortEcShards(shards, collection, vid) {
+	for _, shard := range l.skipShortEcShards(shards, collection, vid, l.IdxDirectory) {
 		shardId, err := strconv.ParseInt(path.Ext(shard)[3:], 10, 64)
 		if err != nil {
 			return fmt.Errorf("failed to parse ec shard name %v: %w", shard, err)
@@ -493,7 +493,7 @@ func (l *DiskLocation) loadAllEcShards(onShardLoad func(collection string, vid n
 // failure so the caller can log and continue with other volumes.
 func (l *DiskLocation) loadEcShardsWithIdxDir(shards []string, collection string, vid needle.VolumeId, idxDir string, onShardLoad func(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, ecVolume *erasure_coding.EcVolume)) error {
 
-	for _, shard := range l.skipShortEcShards(shards, collection, vid) {
+	for _, shard := range l.skipShortEcShards(shards, collection, vid, idxDir) {
 		ext := path.Ext(shard)
 		if len(ext) < 4 {
 			return fmt.Errorf("unexpected ec shard name %v", shard)
@@ -601,13 +601,14 @@ func (l *DiskLocation) handleFoundEcxFile(shards []string, collection string, vo
 }
 
 // skipShortEcShards leaves out the shards shorter than the size most of the
-// volume's shard files on this disk share, for an encode whose .vif records no
-// source size to check them against (AddEcVolumeShard does that otherwise).
+// volume's shard files on this disk share, for an encode whose .vif, found
+// through idxDir as the mount finds it, records no source size to check them
+// against (AddEcVolumeShard does that otherwise).
 // The majority counts every non-empty local shard file, mounted or not, so a
 // shard left out at startup stays out when a later pass retries it alone. Without a
 // strict majority it keeps them all. The skipped files stay on disk.
-func (l *DiskLocation) skipShortEcShards(shards []string, collection string, vid needle.VolumeId) []string {
-	if info, _ := l.ecEncodeVolumeInfo(collection, vid); info.GetDatFileSize() > 0 {
+func (l *DiskLocation) skipShortEcShards(shards []string, collection string, vid needle.VolumeId, idxDir string) []string {
+	if info, _ := l.ecEncodeVolumeInfo(collection, vid, idxDir); info.GetDatFileSize() > 0 {
 		return shards
 	}
 	base := erasure_coding.EcShardFileName(collection, l.Directory, int(vid))
@@ -712,7 +713,7 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 
 	// Custom ratio and source size come from the encode's own .vif; the
 	// server holds no cluster EC config in memory.
-	encodeInfo, ambiguous := l.ecEncodeVolumeInfo(collection, vid)
+	encodeInfo, ambiguous := l.ecEncodeVolumeInfo(collection, vid, l.IdxDirectory)
 	if ambiguous {
 		glog.Warningf("EC volume %d: sibling .vif files disagree on the encode; keeping EC shards", vid)
 		return true
@@ -819,11 +820,11 @@ func encodeNeedleVersion(info *volume_server_pb.VolumeInfo) needle.Version {
 }
 
 // ecEncodeVolumeInfo returns the .vif describing the encode of an EC volume:
-// the first with an EC shard config in the data dir, the idx dir, then the
+// the first with an EC shard config in the data dir, idxDir, then the
 // sibling data dir the mount takes it from under a shared idx dir. Without
 // one it falls back to the first .vif found in the data or idx dir, which
 // may be nil. ambiguous is set when sibling .vif files disagree on the run.
-func (l *DiskLocation) ecEncodeVolumeInfo(collection string, vid needle.VolumeId) (info *volume_server_pb.VolumeInfo, ambiguous bool) {
+func (l *DiskLocation) ecEncodeVolumeInfo(collection string, vid needle.VolumeId, idxDir string) (info *volume_server_pb.VolumeInfo, ambiguous bool) {
 	var fallback *volume_server_pb.VolumeInfo
 	load := func(vifName string) *volume_server_pb.VolumeInfo {
 		vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(vifName)
@@ -843,11 +844,11 @@ func (l *DiskLocation) ecEncodeVolumeInfo(collection string, vid needle.VolumeId
 			return vi, false
 		}
 	}
-	if l.IdxDirectory != "" && l.IdxDirectory != l.Directory {
-		if vi := load(erasure_coding.EcShardFileName(collection, l.IdxDirectory, int(vid)) + ".vif"); vi != nil {
+	if idxDir != "" && idxDir != l.Directory {
+		if vi := load(erasure_coding.EcShardFileName(collection, idxDir, int(vid)) + ".vif"); vi != nil {
 			return vi, false
 		}
-		vif, ambiguous := erasure_coding.SiblingEcConfigVif(collection, vid, l.Directory, l.IdxDirectory, l.storeDirs)
+		vif, ambiguous := erasure_coding.SiblingEcConfigVif(collection, vid, l.Directory, idxDir, l.storeDirs)
 		if ambiguous {
 			return nil, true
 		}
