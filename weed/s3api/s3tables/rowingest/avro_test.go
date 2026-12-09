@@ -295,6 +295,7 @@ func TestAvroContainerRejects(t *testing.T) {
 		{"wrong sync", cat(good[:len(good)-1], []byte{0}), 1, "sync marker"},
 		{"block with spare bytes", cat(ocfHeader(schema, "null"), ocfBlock(1, cat(row(1), []byte{0}))), 1, "bytes after its last row"},
 		{"block claims more rows", cat(ocfHeader(schema, "null"), ocfBlock(3, row(1))), 1, "more rows than it holds"},
+		{"block count past the row limit", cat(good, ocfBlock(math.MaxInt64, row(1))), MaxRows + 1, "more than 500000 rows"},
 		{"malformed final row", cat(good, ocfBlock(2, cat(row(3), []byte{0x80}))), 4, "a: Avro data ends inside a value"},
 		{"writer schema not a record", cat(ocfHeader(`"long"`, "null"), ocfBlock(1, row(1))), 0, "must be a record"},
 		{"writer schema not JSON", cat(ocfHeader(`{`, "null"), ocfBlock(1, row(1))), 0, "not JSON"},
@@ -362,24 +363,27 @@ func TestAvroEmptyItemLimit(t *testing.T) {
 		iceberg.NestedField{ID: 2, Name: "pad", Type: iceberg.PrimitiveTypes.Binary},
 	))
 	schema := `{"type":"record","name":"Row","fields":[{"name":"l","type":{"type":"array","items":{"type":"record","name":"E","fields":[]}}},{"name":"pad","type":"bytes"}]}`
-	// Every row lists n items that take no bytes, fewer than the bytes the
-	// last row pads the block with.
-	payload := func(rows, n int) []byte {
+	// Each row lists items that take no bytes, and the last row pads the
+	// block so that every count fits in the bytes that remain.
+	payload := func(pad int, counts ...int64) []byte {
 		var data []byte
-		for i := 1; i <= rows; i++ {
-			data = append(binary.AppendVarint(data, int64(n)), 0)
-			pad := 0
-			if i == rows {
-				pad = n
+		for i, n := range counts {
+			data = append(binary.AppendVarint(data, n), 0)
+			if i < len(counts)-1 {
+				data = avroBytes(data, nil)
+			} else {
+				data = avroBytes(data, make([]byte, pad))
 			}
-			data = avroBytes(data, make([]byte, pad))
 		}
-		return cat(ocfHeader(schema, "null"), ocfBlock(int64(rows), data))
+		return cat(ocfHeader(schema, "null"), ocfBlock(int64(len(counts)), data))
 	}
-	batch := mustDecode(t, v, FormatAvro, payload(2, maxEmptyItems/2))
+	const half = maxEmptyItems / 2
+	batch := mustDecode(t, v, FormatAvro, payload(half, half, half))
 	if got := batch.Record.Column(0).(*array.List).ListValues().Len(); got != maxEmptyItems {
 		t.Fatalf("decoded %d list items, want %d", got, maxEmptyItems)
 	}
-	_, err := v.Decode(FormatAvro, payload(2, maxEmptyItems/2+1))
+	_, err := v.Decode(FormatAvro, payload(half+1, half+1, half+1))
+	wantError(t, err, 2, "", "too many empty items")
+	_, err = v.Decode(FormatAvro, payload(0, 1, math.MaxInt64))
 	wantError(t, err, 2, "", "too many empty items")
 }

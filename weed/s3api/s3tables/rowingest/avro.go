@@ -94,7 +94,7 @@ func (v *Validator) decodeAvro(payload []byte, builder *array.RecordBuilder, pla
 		if count == 0 {
 			return 0, rowError(rows+1, "", "Avro block holds no rows")
 		}
-		if int64(rows)+count > MaxRows {
+		if count > MaxRows-int64(rows) {
 			return 0, rowError(MaxRows+1, "", "payload holds more than %d rows", MaxRows)
 		}
 		data := payload[d.pos : d.pos+int(size)]
@@ -274,7 +274,7 @@ func (d *avroData) readBlocks(empty bool, item func() error) error {
 			}
 		}
 		if empty {
-			if int64(d.emptyItems)+count > maxEmptyItems {
+			if count > maxEmptyItems-int64(d.emptyItems) {
 				return errors.New("Avro data holds too many empty items")
 			}
 			d.emptyItems += int(count)
