@@ -401,7 +401,7 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	}
 	// each table left is marked, so a copier past its last look at topic.conf cannot publish to it
 	for _, name := range []string{"events", "other"} {
-		if mark := tables.leftMark(name); string(mark) != fenceTestTopic.String() {
+		if mark := tables.leftMark(name); !strings.HasPrefix(string(mark), fenceTestTopic.String()+" ") {
 			t.Fatalf("table %s left with mark %q", name, mark)
 		}
 	}
@@ -896,6 +896,77 @@ func TestTopicLeavingAReplacedTableKeepsItsMark(t *testing.T) {
 	}
 	if mark := tables.leftMark("events"); string(mark) != "another topic" {
 		t.Fatalf("replacement table's mark is %q after a failed move", mark)
+	}
+}
+
+// A configure failing after it marked its table takes back only its own
+// mark: a configure that took the lock after its lease lapsed may have marked
+// the table since, as it left it in turn.
+func TestFailedLeaveKeepsAMarkItDidNotWrite(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	createForeignTable(t, tables, "other", testRecordType, nil)
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	var ours []byte
+	tables.filer.OnLookup = func(lookupDir, name string) {
+		if mark := tables.leftMark("events"); lookupDir == dir && name == "events" && mark != nil && ours == nil {
+			ours = mark
+			extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+			extended[s3tables.ExtendedKeyTopicDetached] = []byte(fenceTestTopic.String())
+			tables.filer.Put(dir, "events", extended)
+		}
+	}
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "other")}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("move to a foreign table: %v, want FailedPrecondition", err)
+	}
+	if ours == nil {
+		t.Fatal("the move never marked the table it was leaving")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v after a failed move", f.topicConf(t).Table)
+	}
+	if mark := tables.leftMark("events"); string(mark) != fenceTestTopic.String() {
+		t.Fatalf("the other configure's mark is %q after the failed move", mark)
+	}
+}
+
+// A table replaced, and its replacement marked, between a leaving topic's
+// check and its own mark keeps the replacement's mark.
+func TestFailedLeaveKeepsTheMarkOfATableThatReplacedItsOwn(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	replaced := false
+	tables.filer.OnUpdate = func(updateDir, name string) {
+		if updateDir == dir && name == "events" && !replaced {
+			replaced = true
+			tables.replace(t, "events")
+			extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+			extended[s3tables.ExtendedKeyTopicDetached] = []byte("another topic")
+			tables.filer.Put(dir, "events", extended)
+		}
+	}
+
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("detach while the table was replaced: %v, want Unavailable", err)
+	}
+	if !replaced {
+		t.Fatal("the detach wrote nothing to the table after its check")
+	}
+	if !topictable.SameTable(f.topicConf(t).Table, events) {
+		t.Fatalf("stored %v after a failed detach", f.topicConf(t).Table)
+	}
+	if mark := tables.leftMark("events"); string(mark) != "another topic" {
+		t.Fatalf("replacement table's mark is %q after a failed detach", mark)
 	}
 }
 

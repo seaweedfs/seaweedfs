@@ -134,11 +134,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 				return nil, nil, errTopicTableChangedUnlocked(t)
 			}
 			left := resp.Table
-			var marked bool
-			if marked, err = b.releaseTopicTable(ctx, t, left); marked {
+			var mark string
+			if mark, err = b.releaseTopicTable(ctx, t, left); mark != "" {
 				defer func() {
 					if err != nil {
-						b.keepTopicTableIfNamed(ctx, t, left)
+						b.keepTopicTableIfNamed(ctx, t, left, mark)
 					}
 				}()
 			}
@@ -197,11 +197,11 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if tableHeld == nil {
 			return nil, nil, errTopicTableChangedUnlocked(t)
 		}
-		var marked bool
-		if marked, err = b.releaseTopicTable(ctx, t, prevTable); marked {
+		var mark string
+		if mark, err = b.releaseTopicTable(ctx, t, prevTable); mark != "" {
 			defer func() {
 				if err != nil {
-					b.keepTopicTableIfNamed(ctx, t, prevTable)
+					b.keepTopicTableIfNamed(ctx, t, prevTable, mark)
 				}
 			}()
 		}

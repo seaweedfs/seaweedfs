@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,7 +169,7 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 	if err := topictable.CheckSchema(metadata.CurrentSchema(), schema); err != nil {
 		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
 	}
-	if err := b.unmarkTopicTable(ctx, bucket, tt); err != nil {
+	if err := b.unmarkTopicTable(ctx, bucket, tt, ""); err != nil {
 		return "", status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s: let topic %s back: %v", tt.Namespace, tt.Name, bucket, t, err)
 	}
 	return metadata.TableUUID().String(), nil
@@ -266,15 +268,15 @@ func (b *MessageQueueBroker) topicTableChangeNeedsLock(ctx context.Context, t to
 // topic to read or trim it. A table its owner has dropped holds nothing, and
 // neither does another table created at the name since: only a UUID other
 // than the one recorded proves that, a changed property does not. The empty
-// table is left marked, as markTopicTableLeft does; marked reports a mark
-// may have been written.
-func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) (marked bool, err error) {
+// table is left marked, as markTopicTableLeft does; mark is the value of a
+// mark that may have been written, or "".
+func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) (mark string, err error) {
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err != nil {
-		return false, status.Errorf(codes.FailedPrecondition, "topic %s table: %v", t, err)
+		return "", status.Errorf(codes.FailedPrecondition, "topic %s table: %v", t, err)
 	}
 	if b.topicTables == nil {
-		return false, status.Errorf(codes.Unavailable, "no table catalog")
+		return "", status.Errorf(codes.Unavailable, "no table catalog")
 	}
 	// read before the snapshot check, so the mark lands only on the record that check saw
 	var checked *filer_pb.Entry
@@ -282,7 +284,7 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 		checked = entry
 		return false, nil
 	}); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		return false, status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
+		return "", status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
 	}
 	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, []string{tt.Namespace}, tt.Name, "")
 	var tableErr *s3tables.S3TablesError
@@ -293,36 +295,37 @@ func (b *MessageQueueBroker) releaseTopicTable(ctx context.Context, t topic.Topi
 			registered, err = s3tables.TableRegistered(ctx, client, bucket, tt.Namespace, tt.Name)
 			return err
 		}); lookupErr != nil {
-			return false, status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, lookupErr)
+			return "", status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, lookupErr)
 		}
 		if registered {
-			return false, status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s exists but its policy keeps the broker from reading it, so topic %s cannot leave it", tt.Namespace, tt.Name, bucket, t)
+			return "", status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s exists but its policy keeps the broker from reading it, so topic %s cannot leave it", tt.Namespace, tt.Name, bucket, t)
 		}
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
+		return "", status.Errorf(codes.FailedPrecondition, "check table %s.%s in table bucket %s before leaving it: %v", tt.Namespace, tt.Name, bucket, err)
 	}
 	if loaded := metadata.TableUUID().String(); tt.TableUuid != "" && loaded != tt.TableUuid {
 		glog.V(0).Infof("topic %s leaves table %s.%s in table bucket %s: it is now table %s, not %s", t, tt.Namespace, tt.Name, bucket, loaded, tt.TableUuid)
-		return false, nil
+		return "", nil
 	}
 	if n := len(metadata.Snapshots()); n > 0 {
-		return false, status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
+		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s holds topic %s's history in %d snapshots, so the topic cannot leave it", tt.Namespace, tt.Name, bucket, t, n)
 	}
-	return true, b.markTopicTableLeft(ctx, t, bucket, tt, checked)
+	mark = t.String() + " " + strconv.FormatUint(rand.Uint64(), 36)
+	return mark, b.markTopicTableLeft(ctx, t, bucket, tt, checked, mark)
 }
 
-// markTopicTableLeft marks tt, the empty table topic t leaves, in a write
-// conditioned on its record being the one checked. A copier whose lease
+// markTopicTableLeft marks tt, the empty table topic t leaves, with mark in a
+// write conditioned on its record being the one checked. A copier whose lease
 // lapsed after its last look at topic.conf either published first, failing
 // this write, or finds the mark, or has its own conditional write failed by it.
-func (b *MessageQueueBroker) markTopicTableLeft(ctx context.Context, t topic.Topic, bucket string, tt *mq_pb.TopicTable, checked *filer_pb.Entry) error {
+func (b *MessageQueueBroker) markTopicTableLeft(ctx context.Context, t topic.Topic, bucket string, tt *mq_pb.TopicTable, checked *filer_pb.Entry, mark string) error {
 	err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
 		if checked == nil || !bytes.Equal(entry.Extended[s3tables.ExtendedKeyMetadata], checked.Extended[s3tables.ExtendedKeyMetadata]) {
 			return false, errTopicTableMoved
 		}
-		entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(t.String())
+		entry.Extended[s3tables.ExtendedKeyTopicDetached] = []byte(mark)
 		return true, nil
 	})
 	if errors.Is(err, errTopicTableMoved) || errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, s3tables.ErrConcurrentUpdate) {
@@ -337,9 +340,11 @@ func (b *MessageQueueBroker) markTopicTableLeft(ctx context.Context, t topic.Top
 var errTopicTableMoved = errors.New("table changed since its check")
 
 // unmarkTopicTable lets the copier of a topic naming tt publish to it again.
-func (b *MessageQueueBroker) unmarkTopicTable(ctx context.Context, bucket string, tt *mq_pb.TopicTable) error {
+// Given only a mark, it removes that mark and no other.
+func (b *MessageQueueBroker) unmarkTopicTable(ctx context.Context, bucket string, tt *mq_pb.TopicTable, only string) error {
 	err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
-		if _, marked := entry.Extended[s3tables.ExtendedKeyTopicDetached]; !marked {
+		mark, marked := entry.Extended[s3tables.ExtendedKeyTopicDetached]
+		if !marked || (only != "" && string(mark) != only) {
 			return false, nil
 		}
 		delete(entry.Extended, s3tables.ExtendedKeyTopicDetached)
@@ -351,9 +356,11 @@ func (b *MessageQueueBroker) unmarkTopicTable(ctx context.Context, bucket string
 	return err
 }
 
-// keepTopicTableIfNamed unmarks tt, the table a configure that failed after
-// releaseTopicTable was leaving, while topic.conf still names it.
-func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable) {
+// keepTopicTableIfNamed takes mark off tt, the table a configure that failed
+// after releaseTopicTable was leaving, while topic.conf still names it. A
+// mark written since, by a configure that left tt in turn or onto a table
+// that replaced it, is not this one's to take.
+func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, mark string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), topicConfTimeout)
 	defer cancel()
 	conf, err := b.fca.ReadTopicConfFromFiler(ctx, t)
@@ -362,7 +369,7 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 	}
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err == nil {
-		err = b.unmarkTopicTable(ctx, bucket, tt)
+		err = b.unmarkTopicTable(ctx, bucket, tt, mark)
 	}
 	if err != nil {
 		glog.Warningf("topic %s stays on table %s.%s, still marked as left: %v", t, tt.Namespace, tt.Name, err)
