@@ -117,7 +117,7 @@ func (r *jsonRow) unknownField(f *field, name string) error {
 			return rowError(r.row, child.path, "key differs in case from the column name")
 		}
 	}
-	return rowError(r.row, joinPath(f.path, name), "not a column of the table")
+	return rowError(r.row, f.path, "holds a key that is not in the table schema")
 }
 
 func (r *jsonRow) readValue(f *field, b array.Builder) error {
