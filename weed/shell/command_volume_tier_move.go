@@ -184,7 +184,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 
 	for _, vid := range volumeIds {
 		collection := volumeIdToCollection[vid]
-		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, toDiskType, *toDataCenter, allLocations, volumeReplicas[uint32(vid)]); err != nil {
+		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, toDiskType, *toDataCenter, allLocations, volumeReplicas[uint32(vid)], *applyChange); err != nil {
 			fmt.Printf("tier move volume %d: %v\n", vid, err)
 		}
 		allLocations = rotateDataNodes(allLocations)
@@ -249,7 +249,7 @@ func isOneOf(server string, locations []wdclient.Location) bool {
 	return false
 }
 
-func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, allLocations []location, replicas []*VolumeReplica) (err error) {
+func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, allLocations []location, replicas []*VolumeReplica, applyChanges bool) (err error) {
 	// find volume location
 	locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(vid))
 	if !found {
@@ -288,10 +288,12 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 			// This addresses data inconsistency risk in multi-replica volumes (issue #7797)
 			// by syncing missing entries between replicas before moving
 			sourceLoc, selectErr := volume_replica.SyncAndSelectBestReplica(
-				commandEnv.option.GrpcDialOption, vid, collection, locations, dst.dataNode.Id, writer)
+				commandEnv.option.GrpcDialOption, vid, collection, locations, dst.dataNode.Id, applyChanges, writer)
 			if selectErr != nil {
-				fmt.Fprintf(writer, "failed to sync and select source replica for volume %d: %v\n", vid, selectErr)
-				continue
+				// The sync does not depend on dst, so another destination would fail the
+				// same way. Moving a replica without the needles only the others hold
+				// would lose them when the others are deleted.
+				return fmt.Errorf("not moved, its replicas could not be reconciled: %w", selectErr)
 			}
 			sourceVolumeServer := sourceLoc.ServerAddress()
 

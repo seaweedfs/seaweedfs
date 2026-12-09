@@ -236,6 +236,19 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	return ma.peerSharesStore[peer]
 }
 
+// PeerOnOtherStore returns a followed peer not known to run on this filer's
+// store, or "" when every followed peer does. A peer not yet connected counts.
+func (ma *MetaAggregator) PeerOnOtherStore() pb.ServerAddress {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer := range ma.peerChans {
+		if !peer.Equals(ma.self) && !ma.peerSharesStore[peer] {
+			return peer
+		}
+	}
+	return ""
+}
+
 // peerLogListTimeout bounds one peer's log directory listing.
 const peerLogListTimeout = 30 * time.Second
 
@@ -704,6 +717,9 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	}
 	if err := checkPeerDigest(peer, peerDigest, peerSignature == f.Signature); err != nil {
 		glog.Errorf("%v", err)
+		// A peer back at the same address may run on another store than the
+		// one recorded for it.
+		ma.notePeerStore(peer, stopChan, false)
 		// A refused peer counts as unreachable, so the loop retires it from the
 		// low watermarks instead of letting its zero hold every subscriber.
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)

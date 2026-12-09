@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -953,6 +954,39 @@ func TestTopicTableChecksAgainBeforeTheTableUpdate(t *testing.T) {
 	})
 }
 
+// The durable metadata save sits before the last look, so a detach landing
+// during it stops the run instead of the table taking the topic's history.
+func TestTopicTableChecksAfterTheMetadataSave(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.writeLog(t, p, ts, entries(0, 4, ts)...)
+	f.writeLog(t, p, ts, entries(4, 6, ts)...)
+	metaDir := path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "metadata")
+	detached := false
+	f.fs.beforeCreate = func(_ *fakeFilerServer, req *filer_pb.CreateEntryRequest) {
+		if strings.HasSuffix(req.Entry.Name, ".metadata.json") && !detached {
+			detached = true
+			f.writeConf(t, nil, nil)
+		}
+	}
+	_, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil)
+	if !errors.Is(err, errTopicTableDetached) {
+		t.Fatalf("got %v, want the detach", err)
+	}
+	if snapshot := f.metadata(t).CurrentSnapshot(); snapshot != nil {
+		t.Fatalf("snapshot %d committed", snapshot.SnapshotID)
+	}
+	if got := len(f.fs.listDir(path.Join(s3tables.TablesPath, "lake", f.setup.dataPath(), "data", topictable.PartitionName(f.topic, p)))); got != 0 {
+		t.Fatalf("%d data files left behind", got)
+	}
+	for _, entry := range f.fs.listDir(metaDir) {
+		if strings.HasSuffix(entry.Name, ".metadata.json") || strings.HasPrefix(entry.Name, "snap-") || strings.HasPrefix(entry.Name, "mq-") {
+			t.Fatalf("staged %s left behind", entry.Name)
+		}
+	}
+}
+
 func TestTopicTableStopsAtATableThatReplacedTheTopics(t *testing.T) {
 	f := newTopicTableFixture(t, nil)
 	p := partitionOf(gen2, 0, 4096)
@@ -1019,6 +1053,127 @@ func TestTopicTableDeletesLogsAGraceOldCommitHolds(t *testing.T) {
 		t.Fatalf("logs %v a grace after the commit, want only %s", got, newest)
 	}
 	assertEachOffsetOnce(t, f.allRows(t), map[string][]int64{topictable.PartitionName(f.topic, p): offsetsFrom(0, 9)})
+}
+
+// The log-deletion grace runs from a snapshot's timestamp, so a save that
+// stalls past it before the table update must not leave the published
+// snapshot looking older than its readers' view of the table.
+func TestTopicTableSlowMetadataSaveKeepsTheGrace(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+
+	// the first metadata save takes two graces
+	var slept atomic.Int64
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	appendClock = func() time.Time { return time.Now().Add(time.Duration(slept.Load())) }
+	f.fs.beforeCreate = func(_ *fakeFilerServer, req *filer_pb.CreateEntryRequest) {
+		if strings.HasSuffix(req.Entry.Name, ".metadata.json") {
+			slept.CompareAndSwap(0, int64(2*topictable.LogDeleteGrace))
+		}
+	}
+
+	// the run's own cleanup follows its commit
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	var logs []string
+	for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+		if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+			logs = append(logs, entry.Name)
+		}
+	}
+	if len(logs) != 3 {
+		t.Fatalf("logs %v right after the commit, want all 3", logs)
+	}
+	if age := appendClock().Sub(time.UnixMilli(f.metadata(t).CurrentSnapshot().TimestampMs)); age > topictable.LogDeleteGrace/2 {
+		t.Fatalf("the published snapshot is %v old", age)
+	}
+}
+
+// A table update that lands past the snapshot's grace keeps the topic's lock,
+// which every log delete takes, until readers' cached views hold the
+// snapshot, so its own cleanup deletes nothing before then.
+func TestTopicTableLateTableUpdateKeepsTheGrace(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+
+	var elapsed atomic.Int64
+	clock, sleep := appendClock, appendSleep
+	t.Cleanup(func() { appendClock, appendSleep = clock, sleep })
+	appendClock = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
+	appendSleep = func(d time.Duration) { elapsed.Add(int64(d)) }
+	var landed time.Time
+	f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+		// the update reaches the filer two graces after the snapshot was stamped
+		elapsed.Add(int64(2 * topictable.LogDeleteGrace))
+		landed = appendClock()
+		return nil
+	}
+	var deletes []time.Time
+	f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+		if req.Directory == topic.PartitionDir(f.topic, p) {
+			deletes = append(deletes, appendClock())
+		}
+	}
+
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	if len(deletes) == 0 {
+		t.Fatal("the cleanup deleted nothing once readers held the snapshot")
+	}
+	for _, at := range deletes {
+		if at.Before(landed.Add(topictable.ViewRefresh)) {
+			t.Fatalf("a log file went %v after the table update, within the %v readers' views lag", at.Sub(landed), topictable.ViewRefresh)
+		}
+	}
+}
+
+// A table update whose outcome is unknown may still land, past its grace,
+// after the run lets go of the lock, so the run's own cleanup deletes nothing.
+func TestTopicTableUnknownOutcomeSkipsTheCleanup(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.fence(p, false)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+
+	// the first commit is a grace old when the next run's update goes unanswered
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	appendClock = func() time.Time { return time.Now().Add(2 * topictable.LogDeleteGrace) }
+	f.writeLog(t, p, ts, entries(12, 14, ts)...)
+	f.fs.beforeUpdate = func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error {
+		return status.Error(codes.Unavailable, "connection reset")
+	}
+	deletes := 0
+	f.fs.beforeDelete = func(_ *fakeFilerServer, req *filer_pb.DeleteEntryRequest) {
+		if req.Directory == topic.PartitionDir(f.topic, p) {
+			deletes++
+		}
+	}
+	if _, err := (&Handler{}).copyTopicTable(context.Background(), f.client, f.topic, f.table, nil); !errors.Is(err, errCommitOutcomeUnknown) {
+		t.Fatalf("got %v, want an unknown outcome", err)
+	}
+	if deletes != 0 {
+		t.Fatalf("the run deleted %d log files after an unknown outcome", deletes)
+	}
 }
 
 // A run whose topic leaves the table, or whose table is dropped or replaced,

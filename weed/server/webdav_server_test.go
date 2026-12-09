@@ -19,7 +19,10 @@ import (
 
 	"golang.org/x/net/webdav"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -1469,6 +1472,37 @@ func (f *appearingFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEn
 	return f.uploadFiler.CreateEntry(ctx, req)
 }
 
+// unseenFiler's lookups miss /f.txt while its creates find the name taken
+type unseenFiler struct {
+	createRecordingFiler
+	creates int
+}
+
+func (f *unseenFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == "f.txt" {
+		return nil, filer_pb.ErrNotFound
+	}
+	return f.createRecordingFiler.LookupDirectoryEntry(ctx, req)
+}
+
+func (f *unseenFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.creates++
+	return f.createRecordingFiler.CreateEntry(ctx, req)
+}
+
+// a create that keeps finding the name its lookup missed retries once
+func TestOpenFileCreateRetriesATakenNameOnce(t *testing.T) {
+	filer := &unseenFiler{createRecordingFiler: createRecordingFiler{dirs: map[string]bool{"/": true}, files: map[string]bool{"/f.txt": true}}}
+	fs := &WebDavFileSystem{option: &WebDavOption{
+		Filer:          startFakeWebDavFiler(t, filer),
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+
+	_, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	assert.ErrorIs(t, err, os.ErrExist)
+	assert.Equal(t, 2, filer.creates)
+}
+
 // a file stored between the PUT's lookup and its create is replaced only
 // when the body arrives in full
 func TestPutNewFileStoredBeforeTheCreate(t *testing.T) {
@@ -1658,6 +1692,14 @@ func (v *deleteRecordingVolume) fileIds() []string {
 // server, which its volume lookups then report
 func startDeleteRecordingVolume(t *testing.T, filer *uploadFiler) *deleteRecordingVolume {
 	t.Helper()
+	volume, port := serveDeleteRecordingVolume(t)
+	filer.volumeGrpcPort = port
+	return volume
+}
+
+// serveDeleteRecordingVolume serves a deleteRecordingVolume on a free port
+func serveDeleteRecordingVolume(t *testing.T) (*deleteRecordingVolume, uint32) {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -1667,8 +1709,7 @@ func startDeleteRecordingVolume(t *testing.T, filer *uploadFiler) *deleteRecordi
 	volume_server_pb.RegisterVolumeServerServer(srv, volume)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
-	filer.volumeGrpcPort = uint32(lis.Addr().(*net.TCPAddr).Port)
-	return volume
+	return volume, uint32(lis.Addr().(*net.TCPAddr).Port)
 }
 
 // x/net closes the file after a failed write too; what the buffer still
@@ -1981,5 +2022,174 @@ func TestPropfindDepth(t *testing.T) {
 		if want == "" && rec.Code != http.StatusInternalServerError {
 			t.Errorf("Depth infinity on %s = %d, want 500", name, rec.Code)
 		}
+	}
+}
+
+// racingPutFiler keeps one file, /f.txt, with commit stamps like the filer's.
+// Its failAt-th chunk upload fails; when the PUT then removes the entry it
+// created, another writer stores the path at once.
+type racingPutFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	volume         string // host:port of the stand-in volume server
+	volumeGrpcPort uint32
+	failAt         int
+	deleteFails    bool // removing the PUT's entry fails, and no one stores the path
+	mu             sync.Mutex
+	stored         *filer_pb.Entry
+	stamp          int64
+	assigns        int
+	updates        int
+}
+
+func (f *racingPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.Directory == "/" && req.Name == "" || req.Directory == "" && req.Name == "/" {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}}, nil
+	}
+	if req.Directory != "/" || req.Name != "f.txt" || f.stored == nil {
+		return nil, filer_pb.ErrNotFound
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(f.stored).(*filer_pb.Entry)}, nil
+}
+
+func (f *racingPutFiler) store(entry *filer_pb.Entry) *filer_pb.Entry {
+	f.stamp++
+	f.stored = proto.Clone(entry).(*filer_pb.Entry)
+	f.stored.CommitTsNs = f.stamp
+	return f.stored
+}
+
+func (f *racingPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.OExcl && f.stored != nil {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
+	stored := f.store(req.Entry)
+	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{NewEntry: proto.Clone(stored).(*filer_pb.Entry)},
+	}}, nil
+}
+
+func (f *racingPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updates++
+	if f.stored == nil {
+		return nil, status.Errorf(codes.NotFound, "not found /f.txt")
+	}
+	f.store(req.Entry)
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *racingPutFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleteFails {
+		return &filer_pb.DeleteEntryResponse{Error: "filer unavailable"}, nil
+	}
+	f.stored = nil
+	// the other writer's PUT lands between this removal and the Close
+	f.store(&filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")})
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (f *racingPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assigns++
+	if f.assigns == f.failAt {
+		return nil, status.Error(codes.PermissionDenied, "volume write failed")
+	}
+	return &filer_pb.AssignVolumeResponse{FileId: uploadFid(f.assigns), Location: &filer_pb.Location{Url: f.volume}}, nil
+}
+
+func (f *racingPutFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volume, GrpcPort: f.volumeGrpcPort}}}
+	}
+	return resp, nil
+}
+
+func newRacingPutFS(t *testing.T, failAt int) (*WebDavFileSystem, *racingPutFiler, *deleteRecordingVolume) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		fmt.Fprintf(w, `{"size":%d}`, n)
+	}))
+	t.Cleanup(volume.Close)
+	deletes, port := serveDeleteRecordingVolume(t)
+	filer := &racingPutFiler{volume: strings.TrimPrefix(volume.URL, "http://"), volumeGrpcPort: port, failAt: failAt}
+	return &WebDavFileSystem{option: &WebDavOption{
+		Filer:          startFakeWebDavFiler(t, filer),
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		MaxMB:          1,
+	}}, filer, deletes
+}
+
+// A write after a failed upload fails too, instead of uploading the
+// buffer again and carrying on with a gap in the file.
+func TestWriteAfterFailedUploadFails(t *testing.T) {
+	fs, filer, _ := newRacingPutFS(t, 1)
+	f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, 512<<10)); err != nil {
+		t.Fatal(err)
+	}
+	// flushes the buffered 512 KiB, which fails
+	if _, err := f.Write(make([]byte, 768<<10)); err == nil {
+		t.Fatal("the first upload was to fail")
+	}
+	if n, err := f.Write([]byte("more")); err == nil || n != 0 {
+		t.Errorf("Write after a failed upload = %d, %v; want an error", n, err)
+	}
+	if err := f.Close(); err == nil {
+		t.Error("Close after a failed upload succeeded")
+	}
+	if filer.assigns != 1 || filer.updates != 0 {
+		t.Errorf("after the failed upload: %d more upload(s), %d commit(s); want none", filer.assigns-1, filer.updates)
+	}
+}
+
+// A PUT whose chunk upload failed is over: closing it must neither upload
+// the buffer again nor commit, over the file another writer stored meanwhile,
+// and the chunks it stored before the failure go.
+func TestPutFailedUploadKeepsOtherWritersFile(t *testing.T) {
+	// 2.5 MiB arrives in pieces and crosses two buffer flushes
+	body := strings.Repeat("0123456789abcdef", 160*1024)
+	for _, tc := range []struct {
+		name        string
+		failAt      int
+		deleteFails bool
+		wantDeleted []string
+	}{
+		{"first chunk fails", 1, false, nil},
+		{"second chunk fails", 2, false, []string{uploadFid(1)}},
+		// the empty entry the PUT created stays; nothing is uploaded into it
+		{"removing the entry fails", 2, true, []string{uploadFid(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, tc.failAt)
+			filer.deleteFails = tc.deleteFails
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", strings.NewReader(body)))
+
+			if rec.Code < 400 {
+				t.Errorf("PUT with a failed chunk upload = %d, want an error", rec.Code)
+			}
+			if filer.assigns != tc.failAt {
+				t.Errorf("the PUT uploaded %d more chunk(s) after the failed one", filer.assigns-tc.failAt)
+			}
+			if filer.updates != 0 {
+				t.Errorf("the failed PUT committed its entry")
+			}
+			if got := string(filer.stored.GetContent()); !tc.deleteFails && got != "other" {
+				t.Errorf("stored /f.txt = %d chunks, %d bytes; want the other writer's file", len(filer.stored.GetChunks()), filer.stored.GetAttributes().GetFileSize())
+			}
+			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds(), "chunks deleted")
+		})
 	}
 }

@@ -19,10 +19,16 @@ import (
 // with no credentials to verify against, signature checking is skipped inside
 // newChunkedReader.
 func getRequestDataReader(s3a *S3ApiServer, r *http.Request) (io.ReadCloser, s3err.ErrorCode) {
+	return requestDataReader(s3a, r, isAwsChunkedUpload(r))
+}
+
+// requestDataReader is getRequestDataReader for a caller that tells whether the
+// body is aws-chunked.
+func requestDataReader(s3a *S3ApiServer, r *http.Request, awsChunked bool) (io.ReadCloser, s3err.ErrorCode) {
 	var s3ErrCode s3err.ErrorCode
 	signedSha256 := unwrapSignedPayload(&r.Body)
 	dataReader := r.Body
-	if isAwsChunkedUpload(r) {
+	if awsChunked {
 		dataReader, s3ErrCode = s3a.iam.newChunkedReader(r)
 		if s3ErrCode != s3err.ErrNone {
 			return nil, s3ErrCode

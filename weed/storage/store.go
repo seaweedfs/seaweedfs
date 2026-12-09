@@ -163,7 +163,6 @@ func NewStore(
 	for i, dir := range dirnames {
 		storeDirs[i] = util.ResolvePath(dir)
 	}
-	var wg sync.WaitGroup
 	for i := 0; i < len(dirnames); i++ {
 		var tags []string
 		if i < len(diskTags) {
@@ -205,12 +204,25 @@ func NewStore(
 				glog.V(2).Infof("NewEcShardsChan full during startup for shard %d.%d, will be reported in heartbeat", vid, shardId)
 			}
 		}
+	}
 
+	// Locations can share one -dir.idx, so every sweep finishes before any
+	// loader starts writing index rebuilds there.
+	var wg sync.WaitGroup
+	for _, location := range s.Locations {
+		wg.Add(1)
+		go func(diskLoc *DiskLocation) {
+			defer wg.Done()
+			diskLoc.removeStaleStagingFiles()
+		}(location)
+	}
+	wg.Wait()
+	for i, location := range s.Locations {
 		wg.Add(1)
 		go func(id uint32, diskLoc *DiskLocation) {
 			defer wg.Done()
 			diskLoc.loadExistingVolumesWithId(needleMapKind, ldbTimeout, id)
-		}(diskId, location)
+		}(uint32(i), location)
 	}
 	wg.Wait()
 

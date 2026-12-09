@@ -650,7 +650,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			}
 
 			if targetAbsent {
-				if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListTables", bucketName, namespaceName, "", "") {
+				if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListTables", bucketName, namespaceName, "", "", nil) {
 					return ErrAccessDenied
 				}
 				return filer_pb.ErrNotFound
@@ -695,7 +695,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				if !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrAttributeNotFound) {
 					return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 				}
-				if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListTables", bucketName, "", "", "") {
+				if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListTables", bucketName, "", "", "", nil) {
 					return ErrAccessDenied
 				}
 				return filer_pb.ErrNotFound
@@ -1320,6 +1320,8 @@ var renamedTableAttributes = []string{
 	ExtendedKeyMaintenanceStatus,
 	ExtendedKeyEntryType,
 	ExtendedKeyMoving,
+	ExtendedKeyIngest,
+	filer_pb.ExtLockRequiredKey,
 }
 
 // catalogEntryKind describes the entry a rename operates on, so tables and
@@ -1847,6 +1849,13 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		}
 		if len(maintenanceStatusXattr) > 0 {
 			written[ExtendedKeyMaintenanceStatus] = maintenanceStatusXattr
+		}
+		// The table lock goes with the table, and so does the mark that
+		// makes its writes name it.
+		for _, key := range []string{ExtendedKeyIngest, filer_pb.ExtLockRequiredKey} {
+			if data, ok := srcExtended[key]; ok {
+				written[key] = data
+			}
 		}
 		// The destination goes up marked like a create, but under the rename's
 		// own claim so a create cannot adopt a record the rename still owes a

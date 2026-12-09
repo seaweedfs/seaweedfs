@@ -9,14 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
-
-// jobStatusUpdateAttempts bounds the read-modify-write retry loop for the job
-// status attribute. Asserting the whole attribute set makes a lost race more
-// likely, so allow a couple of retries before giving up.
-const jobStatusUpdateAttempts = 3
 
 // buildJobStatus folds the operations this job ran into the AWS job types that
 // govern them. Operations that did not run are left out so a partial run does
@@ -64,28 +57,8 @@ func recordJobStatus(
 	}
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
-	dir, name := path.Dir(tableDir), path.Base(tableDir)
-
-	for attempt := 0; attempt < jobStatusUpdateAttempts; attempt++ {
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if err != nil {
-			glog.V(1).Infof("iceberg maintenance: cannot record job status for %s/%s: %v", bucketName, tablePath, err)
-			return
-		}
-		if resp == nil || resp.Entry == nil {
-			return
-		}
-
-		entry := resp.Entry
+	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
 		current := entry.Extended[s3tables.ExtendedKeyMaintenanceStatus]
-		// Assert every attribute, not just our own: UpdateEntry rewrites the
-		// whole entry, so a narrow assertion would let this write revert a
-		// maintenance configuration an operator just disabled.
-		expected := s3tables.SnapshotExtended(entry.Extended, s3tables.ExtendedKeyMaintenanceStatus)
-
 		merged := s3tables.MaintenanceJobStatus{}
 		if len(current) > 0 {
 			if err := json.Unmarshal(current, &merged); err != nil {
@@ -96,31 +69,14 @@ func recordJobStatus(
 		for jobType, value := range jobStatus {
 			merged[jobType] = value
 		}
-
 		data, err := json.Marshal(merged)
 		if err != nil {
-			glog.V(1).Infof("iceberg maintenance: cannot marshal job status for %s/%s: %v", bucketName, tablePath, err)
-			return
-		}
-
-		if entry.Extended == nil {
-			entry.Extended = make(map[string][]byte)
+			return err
 		}
 		entry.Extended[s3tables.ExtendedKeyMaintenanceStatus] = data
-
-		_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-			Directory:        dir,
-			Entry:            entry,
-			ExpectedExtended: expected,
-		})
-		if err == nil {
-			return
-		}
-		if status.Code(err) != codes.FailedPrecondition {
-			glog.V(1).Infof("iceberg maintenance: cannot record job status for %s/%s: %v", bucketName, tablePath, err)
-			return
-		}
+		return nil
+	})
+	if err != nil {
+		glog.V(1).Infof("iceberg maintenance: cannot record job status for %s/%s: %v", bucketName, tablePath, err)
 	}
-
-	glog.V(1).Infof("iceberg maintenance: gave up recording job status for %s/%s after %d attempts", bucketName, tablePath, jobStatusUpdateAttempts)
 }
