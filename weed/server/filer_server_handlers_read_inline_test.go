@@ -21,8 +21,8 @@ func TestGetInlineFileServesItsSizeNotItsContentLength(t *testing.T) {
 		{name: "grown range across the content end", fileSize: 9, rangeSpec: "bytes=3-6", wantCode: http.StatusPartialContent, want: "lo\x00\x00"},
 		{name: "grown range past the content", fileSize: 9, rangeSpec: "bytes=6-8", wantCode: http.StatusPartialContent, want: "\x00\x00\x00"},
 		{name: "grown suffix range", fileSize: 9, rangeSpec: "bytes=-5", wantCode: http.StatusPartialContent, want: "o\x00\x00\x00\x00"},
-		{name: "shrunk", fileSize: 3, wantCode: http.StatusOK, want: "hel"},
-		{name: "shrunk range", fileSize: 3, rangeSpec: "bytes=1-", wantCode: http.StatusPartialContent, want: "el"},
+		{name: "shrunk", fileSize: 4, wantCode: http.StatusOK, want: "hell"},
+		{name: "shrunk range", fileSize: 4, rangeSpec: "bytes=1-", wantCode: http.StatusPartialContent, want: "ell"},
 		{name: "exact", fileSize: 5, wantCode: http.StatusOK, want: "hello"},
 	}
 	for _, tc := range cases {

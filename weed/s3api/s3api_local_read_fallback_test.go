@@ -461,8 +461,8 @@ func TestS3InlineReadServesItsSizeNotItsContentLength(t *testing.T) {
 		{name: "grown", fileSize: 9, wantCode: http.StatusOK, want: "hello\x00\x00\x00\x00"},
 		{name: "grown range across the content end", fileSize: 9, rangeSpec: "bytes=3-6", wantCode: http.StatusPartialContent, want: "lo\x00\x00"},
 		{name: "grown range past the content", fileSize: 9, rangeSpec: "bytes=6-8", wantCode: http.StatusPartialContent, want: "\x00\x00\x00"},
-		{name: "shrunk", fileSize: 3, wantCode: http.StatusOK, want: "hel"},
-		{name: "shrunk range", fileSize: 3, rangeSpec: "bytes=1-", wantCode: http.StatusPartialContent, want: "el"},
+		{name: "shrunk", fileSize: 4, wantCode: http.StatusOK, want: "hell"},
+		{name: "shrunk range", fileSize: 4, rangeSpec: "bytes=1-", wantCode: http.StatusPartialContent, want: "ell"},
 		{name: "exact range", fileSize: 5, rangeSpec: "bytes=1-3", wantCode: http.StatusPartialContent, want: "ell"},
 	}
 	for _, tc := range cases {
