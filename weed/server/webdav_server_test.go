@@ -1434,6 +1434,26 @@ func TestPutCutShortKeepsOnlyWhatCannotLoseData(t *testing.T) {
 	}
 }
 
+// a file stored over an interrupted new file's placeholder while its tail
+// uploads is not overwritten by the bytes that arrived
+func TestPutCutShortNewFileStoredOverDuringTheCommit(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.existing = map[string]*filer_pb.Entry{}
+	filer.beforeUpdate = func() {
+		filer.existing["/f.txt"] = &filer_pb.Entry{Name: "f.txt", CommitTsNs: 7, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}}
+	}
+	volume := startDeleteRecordingVolume(t, filer)
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	body := &cutBody{data: strings.Repeat("x", 1<<20+10), err: io.ErrUnexpectedEOF}
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	assert.Nil(t, filer.updated, "stored the bytes that arrived over the other writer's file")
+	assert.ElementsMatch(t, []string{uploadFid(1), uploadFid(2)}, volume.fileIds())
+}
+
 // appearingFiler stores /f.txt as another writer just before the first create
 type appearingFiler struct {
 	*uploadFiler

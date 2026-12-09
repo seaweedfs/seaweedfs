@@ -22,6 +22,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
 	"golang.org/x/net/webdav"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -598,6 +600,7 @@ type WebDavFile struct {
 	writeErr   error                 // a write failed, so the upload is incomplete
 	saved      []*filer_pb.FileChunk // chunks this open uploaded
 	committing bool                  // Close got past its last flush
+	keptOver   *filer_pb.Entry       // the placeholder a cut-short upload is kept over
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -1175,7 +1178,20 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					Signatures: []int32{f.fs.signature},
 				}
 
+				if f.keptOver != nil {
+					// a file stored over the placeholder since the check is not overwritten
+					request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+						ExpectedEntry: f.keptOver,
+					}}}
+				}
 				if _, err := client.UpdateEntry(ctx, request); err != nil {
+					if f.keptOver != nil {
+						switch status.Code(err) {
+						case codes.FailedPrecondition, codes.NotFound:
+							f.fs.deleteChunks(append(f.saved, manifests...))
+						}
+					}
 					return fmt.Errorf("update %s: %v", f.name, err)
 				}
 
@@ -1250,13 +1266,15 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 		f.fs.deleteChunks(f.saved)
 		return cause
 	}
-	if stored, err := f.fs.getEntry(context.Background(), f.name); err != nil || stored.CommitTsNs != f.createdTsNs {
+	stored, err := f.fs.getEntry(context.Background(), f.name)
+	if err != nil || stored.CommitTsNs != f.createdTsNs {
 		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): the path changed meanwhile, keeping it as it is", f.name, f.off, cause)
 		f.fs.deleteChunks(f.saved)
 		return cause
 	}
 	outcome.mtime = 0
-	_, err := f.Write(nil) // sets up the upload when nothing arrived
+	f.keptOver = stored
+	_, err = f.Write(nil) // sets up the upload when nothing arrived
 	if err == nil {
 		err = f.closeUpload()
 	}
