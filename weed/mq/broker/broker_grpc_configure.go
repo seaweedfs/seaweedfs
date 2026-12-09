@@ -146,13 +146,14 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 				return nil, nil, err
 			}
 		}
+		var takenMark string
 		if table != nil && (tableChanged || schemaChanged) {
 			recordType := resp.MessageRecordType
 			if schemaChanged {
 				recordType = request.MessageRecordType
 			}
-			tableUUID, err := b.ensureTopicTable(ctx, t, table, recordType)
-			if err != nil {
+			var tableUUID string
+			if tableUUID, takenMark, err = b.ensureTopicTable(ctx, t, table, recordType); err != nil {
 				return nil, nil, err
 			}
 			table = withTableUUID(table, tableUUID)
@@ -174,6 +175,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 			return nil, nil, fmt.Errorf("update topic conf: %w", err)
 		}
+		b.takeTopicTableMark(ctx, t, table, takenMark)
 
 		// Invalidate topic cache since we just updated the topic
 		b.invalidateTopicCache(t)
@@ -209,9 +211,10 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			return nil, nil, err
 		}
 	}
+	var takenMark string
 	if table != nil {
-		tableUUID, err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType)
-		if err != nil {
+		var tableUUID string
+		if tableUUID, takenMark, err = b.ensureTopicTable(ctx, t, table, request.MessageRecordType); err != nil {
 			return nil, nil, err
 		}
 		table = withTableUUID(table, tableUUID)
@@ -243,6 +246,7 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 	if err := b.fca.SaveTopicConfToFiler(ctx, t, resp, entry); err != nil {
 		return nil, nil, fmt.Errorf("configure topic: %w", err)
 	}
+	b.takeTopicTableMark(ctx, t, table, takenMark)
 
 	// Invalidate topic cache since we just created/updated the topic
 	b.invalidateTopicCache(t)

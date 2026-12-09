@@ -116,21 +116,23 @@ func withTableUUID(tt *mq_pb.TopicTable, tableUUID string) *mq_pb.TopicTable {
 // an existing one only if it names t as its topic and can hold t's rows. The
 // broker creates it as the cluster, with no caller identity, so the table is
 // owned by its namespace's owner like any other table there. It returns the
-// table's UUID, for topic.conf to record which table at the name is the topic's.
-func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, recordType *schema_pb.RecordType) (string, error) {
+// table's UUID, for topic.conf to record which table at the name is the topic's,
+// and the left mark the table carries, which takeTopicTableMark removes once
+// topic.conf names the table.
+func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, recordType *schema_pb.RecordType) (uuid, mark string, err error) {
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err != nil {
-		return "", status.Errorf(codes.InvalidArgument, "topic table: %v", err)
+		return "", "", status.Errorf(codes.InvalidArgument, "topic table: %v", err)
 	}
 	if tt.Namespace == "" || tt.Name == "" {
-		return "", status.Errorf(codes.InvalidArgument, "topic table needs a namespace and a name")
+		return "", "", status.Errorf(codes.InvalidArgument, "topic table needs a namespace and a name")
 	}
 	schema, err := topictable.Schema(recordType)
 	if err != nil {
-		return "", status.Errorf(codes.InvalidArgument, "topic %s record type has no table layout: %v", t, err)
+		return "", "", status.Errorf(codes.InvalidArgument, "topic %s record type has no table layout: %v", t, err)
 	}
 	if b.topicTables == nil {
-		return "", status.Errorf(codes.Unavailable, "no table catalog")
+		return "", "", status.Errorf(codes.Unavailable, "no table catalog")
 	}
 	namespace := []string{tt.Namespace}
 	_, metadata, err := b.topicTables.LoadTable(ctx, bucket, namespace, tt.Name, "")
@@ -138,10 +140,10 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 		var spec iceberg.PartitionSpec
 		var order table.SortOrder
 		if spec, err = topictable.PartitionSpec(schema); err != nil {
-			return "", err
+			return "", "", err
 		}
 		if order, err = topictable.SortOrder(schema); err != nil {
-			return "", err
+			return "", "", err
 		}
 		_, metadata, err = b.topicTables.CreateTable(ctx, bucket, namespace, icebergcatalog.CreateTableRequest{
 			Name:          tt.Name,
@@ -151,28 +153,49 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 			Properties:    iceberg.Properties{topictable.TopicProperty: topictable.TopicPropertyValue(t)},
 		}, "")
 		if err != nil {
-			return "", status.Errorf(codes.FailedPrecondition, "create table %s.%s in table bucket %s for topic %s: %v", tt.Namespace, tt.Name, bucket, t, err)
+			return "", "", status.Errorf(codes.FailedPrecondition, "create table %s.%s in table bucket %s for topic %s: %v", tt.Namespace, tt.Name, bucket, t, err)
 		}
 		glog.V(0).Infof("created table %s.%s in table bucket %s for topic %s", tt.Namespace, tt.Name, bucket, t)
-		return metadata.TableUUID().String(), nil
+		return metadata.TableUUID().String(), "", nil
 	}
 	if err != nil {
-		return "", status.Errorf(codes.FailedPrecondition, "load table %s.%s in table bucket %s: %v", tt.Namespace, tt.Name, bucket, err)
+		return "", "", status.Errorf(codes.FailedPrecondition, "load table %s.%s in table bucket %s: %v", tt.Namespace, tt.Name, bucket, err)
 	}
 	if owner := metadata.Properties()[topictable.TopicProperty]; owner != topictable.TopicPropertyValue(t) {
-		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s is not topic %s's: its %s is %q", tt.Namespace, tt.Name, bucket, t, topictable.TopicProperty, owner)
+		return "", "", status.Errorf(codes.FailedPrecondition, "table %s.%s in table bucket %s is not topic %s's: its %s is %q", tt.Namespace, tt.Name, bucket, t, topictable.TopicProperty, owner)
 	}
 	// the table bucket's tree, never /topics, so retention there cannot reach the table
 	if !strings.HasPrefix(metadata.Location()+"/", "s3://"+bucket+"/") {
-		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s is located at %s, outside table bucket %s", tt.Namespace, tt.Name, metadata.Location(), bucket)
+		return "", "", status.Errorf(codes.FailedPrecondition, "table %s.%s is located at %s, outside table bucket %s", tt.Namespace, tt.Name, metadata.Location(), bucket)
 	}
 	if err := topictable.CheckSchema(metadata.CurrentSchema(), schema); err != nil {
-		return "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
+		return "", "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
 	}
-	if err := b.unmarkTopicTable(ctx, bucket, tt, ""); err != nil {
-		return "", status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s: let topic %s back: %v", tt.Namespace, tt.Name, bucket, t, err)
+	if err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
+		mark = string(entry.Extended[s3tables.ExtendedKeyTopicDetached])
+		return false, nil
+	}); err != nil {
+		return "", "", status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s: read its record for topic %s: %v", tt.Namespace, tt.Name, bucket, t, err)
 	}
-	return metadata.TableUUID().String(), nil
+	return metadata.TableUUID().String(), mark, nil
+}
+
+// takeTopicTableMark removes mark, the left mark ensureTopicTable found on
+// tt, once topic.conf names tt, so the topic's copier may publish to it
+// again. A mark written since is left. A failure leaves the table named and
+// marked: the copier then fails its runs until the topic leaves the table
+// and comes back.
+func (b *MessageQueueBroker) takeTopicTableMark(ctx context.Context, t topic.Topic, tt *mq_pb.TopicTable, mark string) {
+	if mark == "" {
+		return
+	}
+	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
+	if err == nil {
+		err = b.unmarkTopicTable(ctx, bucket, tt, mark)
+	}
+	if err != nil {
+		glog.Warningf("topic %s is back on table %s.%s, still marked as left: %v", t, tt.Namespace, tt.Name, err)
+	}
 }
 
 // topicTableLockWait bounds how long a configure waits for the table writer,

@@ -415,6 +415,48 @@ func TestTopicLeavesAnEmptyTable(t *testing.T) {
 	}
 }
 
+// A configure taking a marked table back keeps the mark until topic.conf
+// names the table again: one failing before its save leaves the table marked,
+// so a copier past its last look at topic.conf still cannot publish to it.
+func TestTopicTakingATableBackKeepsItsMarkUntilSaved(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+	left := tables.leftMark("events")
+	if left == nil {
+		t.Fatal("the table left is not marked")
+	}
+
+	f.mu.Lock()
+	f.failMutations = 1 << 30
+	f.mu.Unlock()
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err == nil {
+		t.Fatal("taking the table back saved topic.conf through a failing filer")
+	}
+	if stored := f.topicConf(t).Table; stored != nil {
+		t.Fatalf("stored %v after a failed save", stored)
+	}
+	if mark := tables.leftMark("events"); string(mark) != string(left) {
+		t.Fatalf("table no topic names is marked %q after a failed take-back, want %q", mark, left)
+	}
+
+	f.mu.Lock()
+	f.failMutations = 0
+	f.mu.Unlock()
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Fatalf("table taken back still marked %q", mark)
+	}
+}
+
 // A copier whose lease lapsed can publish after the broker's snapshot check;
 // the broker marks the table in a write conditioned on what that check read,
 // so the publish fails the mark and the topic stays on its table.
