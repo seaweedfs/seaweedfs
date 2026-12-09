@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -497,9 +498,20 @@ const (
 	filerFileChunkSize = 8 * 1024 * 1024
 )
 
+// saveOptions say how saveFilerFile writes.
+type saveOptions struct {
+	// durable fsyncs the volume upload, whatever the path's storage rule
+	// says, and the filer entry before either replies.
+	durable bool
+}
+
 // saveFilerFile saves a file to the filer, inline when it is small and as
 // volume chunks when it is not.
 func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte) error {
+	return saveFilerFileWith(ctx, client, dir, fileName, content, saveOptions{})
+}
+
+func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte, opts saveOptions) error {
 	entry := &filer_pb.Entry{
 		Name: fileName,
 		Attributes: &filer_pb.FuseAttributes{
@@ -512,7 +524,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 	if len(content) <= inlineContentLimit {
 		entry.Content = content
 	} else {
-		chunks, err := uploadFilerChunks(ctx, client, path.Join(dir, fileName), content)
+		chunks, err := uploadFilerChunks(ctx, client, path.Join(dir, fileName), content, opts)
 		if err != nil {
 			return fmt.Errorf("upload %s/%s: %w", dir, fileName, err)
 		}
@@ -522,6 +534,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 	resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
 		Directory: dir,
 		Entry:     entry,
+		Fsync:     opts.durable,
 	})
 	if err != nil {
 		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
@@ -534,7 +547,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 
 // uploadFilerChunks writes content to volume servers, assigning through the
 // filer so the entry's storage rules apply.
-func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, fullPath string, content []byte) ([]*filer_pb.FileChunk, error) {
+func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, fullPath string, content []byte, opts saveOptions) ([]*filer_pb.FileChunk, error) {
 	assignFn := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
 		resp, err := client.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{
 			Count:            int32(count),
@@ -556,7 +569,7 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			PublicUrl: resp.Location.PublicUrl,
 			Count:     uint64(count),
 			Auth:      security.EncodedJwt(resp.Auth),
-			Fsync:     resp.Fsync,
+			Fsync:     resp.Fsync || opts.durable,
 		}, nil
 	}
 
@@ -649,6 +662,9 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 	} else {
 		metadataObj = make(map[string]json.RawMessage)
 	}
+	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !sameTableUUID(stored, staged) {
+		return fmt.Errorf("table %s is now table %s, not %s", tableDir, stored, staged)
+	}
 	metadataObj["fullMetadata"] = newFullMetadata
 	metadataJSON, err := json.Marshal(metadataObj)
 	if err != nil {
@@ -696,6 +712,40 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
 	}
 	return nil
+}
+
+// storedTableUUID is the UUID of the table a catalog record's metadata
+// object describes, or "" when it records none.
+func storedTableUUID(metadataObj map[string]json.RawMessage) string {
+	if id := icebergTableUUID(metadataObj["fullMetadata"]); id != "" {
+		return id
+	}
+	var iceberg struct {
+		TableUUID string `json:"tableUuid"`
+	}
+	if raw, ok := metadataObj["iceberg"]; ok && json.Unmarshal(raw, &iceberg) == nil {
+		return iceberg.TableUUID
+	}
+	return ""
+}
+
+func icebergTableUUID(fullMetadata []byte) string {
+	var meta struct {
+		TableUUID string `json:"table-uuid"`
+	}
+	if len(fullMetadata) == 0 || json.Unmarshal(fullMetadata, &meta) != nil {
+		return ""
+	}
+	return meta.TableUUID
+}
+
+func sameTableUUID(a, b string) bool {
+	ua, errA := uuid.Parse(a)
+	ub, errB := uuid.Parse(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return ua == ub
 }
 
 func metadataVersionXattr(version int) []byte {
