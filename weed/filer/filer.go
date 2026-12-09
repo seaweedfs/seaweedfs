@@ -856,12 +856,8 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 	glog.V(4).InfofCtx(ctx, "find uncached directory: %s", dirPath)
 	findCtx := ctx
 	if ctx.Value(storeTransactionKey{}) != nil {
-		// Inside a store transaction the lookups read the store only, as a
-		// non-exclusive create's own does: a remote stat would hold the
-		// transaction open on the remote. A caller that writes in one fetches
-		// missing parents from a remote mount before it begins
-		// (FetchMissingRemoteParents), so a remote object at a parent's key is
-		// found here, and promoted.
+		// Read the store only, so no remote stat holds the transaction open;
+		// the caller ran FetchMissingRemoteParents before it began.
 		findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
 	}
 	dirEntry, findErr := f.FindEntry(findCtx, util.FullPath(dirPath))
@@ -869,8 +865,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		return findErr
 	}
 	if dirEntry == nil && ctx.Value(expiredParentsRefusedKey{}) != nil {
-		// An expired entry stays stored inside a transaction, where the lookup
-		// reports it absent: a directory made here would go over it unseen.
+		// An expired parent is hidden from the lookup but still stored.
 		if _, rowErr := f.Store.FindEntry(ctx, util.FullPath(dirPath)); rowErr == nil {
 			return &ExpiredEntryError{Path: util.FullPath(dirPath)}
 		} else if !errors.Is(rowErr, filer_pb.ErrNotFound) {

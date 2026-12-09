@@ -295,20 +295,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	resp.LogTsNs = fs.filer.LogFenceTsNs()
 	resp.LogSignature = fs.filer.Signature
 
-	// The path lock is this filer's alone. Two filers that each take themselves
-	// for the path's write owner, as they do while their rings disagree, each
-	// pass the check under their own lock. On a store that refuses a commit over
-	// a concurrent write, a routed create checks and writes in one transaction
-	// (createEntryInTransaction), so the store decides between them.
+	// The path lock is per filer, so two filers that both own the path while
+	// their rings disagree can both pass the check; a store that refuses
+	// conflicting commits decides between them in one transaction.
 	transactional := routed && fs.filer.RefusesConflictingCommits(fullpath)
 
 	// Evaluate the optional precondition against the current entry while the
 	// path lock is held, so the check and the write are atomic on this filer.
 	// The fetched entry is then handed to CreateEntry below so it does not look
 	// the same path up again under the lock. A transactional create always
-	// looks here, outside the transaction: only such a lookup removes an
-	// expired entry, and tells subscribers, before the create takes the path.
-	// Inside a transaction an expired entry stays until the commit.
+	// looks here: only a lookup outside a transaction removes an expired entry.
 	var existing *filer.Entry
 	if conditionIsSet(req.Condition) || scopeKeepOnly(ctx) || transactional {
 		current, findErr := fs.filer.FindEntry(ctx, fullpath)
@@ -346,13 +342,8 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	if err := checkScopeRetainedData(ctx, string(fullpath), existing, req.Entry, req.GetChunkAuth(), false, fs.newScopeManifestReader()); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
-	// A remote object stored at the key of a parent the create makes is
-	// fetched before the transaction, whose lookups read the store only:
-	// creating the entry then promotes it to a prefix object instead of hiding
-	// it behind a plain directory. The lookup above fetches parents only for a
-	// target the remote holds. A create that skips its parents makes none, and
-	// fetches none: a scoped caller's grant is not checked on them then. A
-	// create its scope refuses fetches none either.
+	// Lookups inside the transaction read the store only, so remote parents
+	// are fetched first and get promoted rather than hidden by a directory.
 	if transactional && !req.SkipCheckParentDirectory {
 		fs.filer.FetchMissingRemoteParents(ctx, fullpath)
 	}
@@ -360,10 +351,8 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	// The chunks are prepared under the path lock, which keeps the entry this
 	// create replaces from changing first: the new list may keep that entry's
 	// manifests, and filer.CreateEntry deletes the chunks the list drops. A
-	// transactional create keeps no manifest of an entry its lookup did not
-	// return: the transaction holds it to that entry only when it keeps that
-	// entry's manifests, and an entry another filer stored meanwhile may be
-	// deleted before the create commits.
+	// transactional create keeps only manifests of the entry its lookup
+	// returned, since another filer's entry may be deleted before the commit.
 	replaced := existing
 	if replaced == nil && !transactional && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch {
 		if current, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr == nil {
@@ -405,26 +394,13 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 	return
 }
 
-// createEntryInTransaction runs a routed create's check and write in one store
-// transaction, on a store that refuses the commit when another writer changed
-// the entry after the transaction began, and runs it again then. Another
-// filer's write of the path, which this filer's path lock does not hold off,
-// makes this create fail its check instead of being overwritten by it.
-//
-// existing is what the caller read at the path (nil: nothing) and checked the
-// request against. Each attempt reads the path again and checks the request's
-// condition against that; an exclusive create over an entry fails as such. A
-// create whose chunks may keep existing's manifests, or that a scope checked
-// against existing, is taken only over that same entry. CreateEntry adjusts
-// newEntry to the entry it replaces, its inode and crtime among others, so each
-// attempt starts again from the entry as requested.
-//
-// What the write leaves for after it waits for the commit: the events of the
-// parents it created and of the entry, which adopt the stamps the write took,
-// and the deletion of the chunks the replaced entry held and newEntry does not.
-// A create that fails for certain deletes the manifests its preparation wrote.
+// createEntryInTransaction checks and writes a routed create in one store
+// transaction, retried while the store refuses the commit for a concurrent
+// write, so another filer's write of the path fails this create's check
+// instead of being overwritten. existing is the entry the caller checked; a
+// create that keeps its manifests or was scope-checked against it is taken
+// only over that same entry. Events and chunk deletion wait for the commit.
 func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) error {
-	// Stored manifests are kept only for a chunk list this long (ReuseStoredManifests).
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
 	var observed *filer_pb.WriteCondition_Clause
 	if scopeKeepOnly(ctx) || keepsManifests {
@@ -438,8 +414,6 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	}
 	requested := *newEntry
 	requested.Extended = maps.Clone(newEntry.Extended)
-	// the stamp is the one CreateEntry takes for its write; one the request
-	// carried is nobody's to announce or release, as for the root, not written
 	requested.CommitTsNs = 0
 	var replaced *filer.Entry
 	var parents []*filer.Entry
@@ -471,12 +445,8 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			}
 		}
 		if current == nil {
-			// The path may hold an expired entry: the one the lookup before the
-			// transaction found, expired since, or one another filer stored after
-			// it. An expired entry stays stored inside a transaction, and the
-			// write would go over it unseen: only a lookup outside one removes it.
-			// The store's own read tells whether a row is there; a lookup could
-			// ask a remote mount, holding the transaction open on the remote.
+			// An expired entry is hidden from the lookup but still stored; it is
+			// removed outside the transaction and the create retried.
 			if _, err := fs.filer.Store.FindEntry(ctx, newEntry.FullPath); err == nil {
 				return &filer.ExpiredEntryError{Path: newEntry.FullPath}
 			} else if !errors.Is(err, filer_pb.ErrNotFound) {
@@ -484,16 +454,9 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			}
 		}
 		replaced = current
-		// a parent that expired comes back as ExpiredEntryError, as the entry
-		// itself does above
 		writeCtx := filer.WithCreatedParents(filer.WithReplacedChunksKept(filer.WithExpiredParentsRefused(ctx)), &parents)
-		// An exclusive create that found the path empty, the store's row
-		// included, needs no exclusive lookup from CreateEntry: the commit
-		// refuses it once another writer fills the path, and the lookup before
-		// the transaction asked the remote mount already. Its own would ask
-		// again, inside the transaction. What that lookup found and the store
-		// does not hold, a remote object whose fetched entry was not kept, is
-		// asked about again.
+		// An empty path needs no exclusive lookup: the commit refuses a
+		// concurrent fill. A remote object the earlier lookup found is checked.
 		exclusive := req.OExcl && (current != nil || existing != nil)
 		if err := fs.filer.CreateEntry(writeCtx, newEntry, current, exclusive, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, maxFilenameLength); err != nil {
 			return err
@@ -504,8 +467,6 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	uncertain, err := fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
 	var expired *filer.ExpiredEntryError
 	for expiries := 1; errors.As(err, &expired) && expiries < entryUpdateAttempts; expiries++ {
-		// removes the expired entry, the create's own or a parent's, telling
-		// subscribers, before the create runs again
 		if _, findErr := fs.filer.FindEntry(ctx, expired.Path); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 			err = fmt.Errorf("find entry %s: %w", expired.Path, findErr)
 			break
@@ -514,8 +475,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 	}
 	if err != nil {
 		release()
-		// A commit with unknown outcome may already reference these manifests.
-		// Those kept from the stored entry are still its own.
+		// An uncertain commit may already reference the new manifests.
 		if !uncertain {
 			kept := req.Entry.GetChunks()
 			if existing != nil {
@@ -525,8 +485,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		}
 		return err
 	}
-	if stamp == 0 {
-		// nothing written: CreateEntry leaves the root alone
+	if stamp == 0 { // CreateEntry leaves the root unwritten
 		return nil
 	}
 	for _, parent := range parents {

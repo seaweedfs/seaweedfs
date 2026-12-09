@@ -19,23 +19,15 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// An exclusive or conditional create reads the path, decides, then writes. The
-// path lock that keeps the two together is one filer's: each filer on a shared
-// store has its own. Such a create is routed to the path's write owner, but two
-// filers can each take themselves for it, since each works the owner out from
-// its own copy of the ring, and the copies differ for a while after the filer
-// set changes. These tests run two filer servers on one store, neither with a
-// ring, and have the other filer's write commit between this filer's lookup of
-// the path and its write, on a store that refuses a commit over a key changed
-// since the transaction began, as TiKV does.
+// Two filers on one store can both take themselves for a path's write owner
+// while their rings disagree. These tests commit the other filer's write
+// between this filer's lookup and its write, on a store that refuses a commit
+// over a key changed since the transaction began, as TiKV does.
 
-// versionedTxnStore is txnRenameStore keeping a version per path, bumped by
-// every committed write, and refusing a commit that writes a path another
-// writer changed after the transaction began, as TiKV refuses an optimistic
-// transaction's commit. Commits and writes outside a transaction hold commitMu
-// across the store's refuse and afterOp hooks, so a test that writes to the
-// store from those would deadlock; these tests write from afterFind, which runs
-// outside every lock.
+// versionedTxnStore is txnRenameStore with a version per path, refusing a
+// commit over a path another writer changed after the transaction began.
+// Tests write to the store from afterFind: the refuse and afterOp hooks run
+// under commitMu and would deadlock.
 type versionedTxnStore struct {
 	*txnRenameStore
 	commitMu  sync.Mutex
@@ -176,10 +168,8 @@ func exclusiveCreateOfHead(holder string) *filer_pb.CreateEntryRequest {
 	}
 }
 
-// Two hosts claim one volume through two filers at once, each by creating the
-// volume's HEAD exclusively. One claim has to lose: two that both win each go on
-// as the volume's only writer. An exclusive create that also carries a
-// condition still fails as exclusive.
+// Two hosts claim one volume through two filers, each by an exclusive create of
+// its HEAD: one claim has to lose, even when it also carries a condition.
 func TestExclusiveCreatesThroughTwoFilersLetOneThrough(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -246,10 +236,8 @@ func flushOfF(t *testing.T, base *filer.Entry, chunk string) *filer_pb.CreateEnt
 	}
 }
 
-// Two mounts flush f through two filers, each from the entry both read. The
-// second to commit must be refused, to merge with the first and send again: an
-// overwrite drops the first flush's data while both mounts were told theirs is
-// stored.
+// Two mounts flush f through two filers from the same entry: the second commit
+// must be refused, not overwrite the first.
 func TestConditionalCreatesThroughTwoFilersLetOneThrough(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -289,9 +277,7 @@ func TestConditionalCreatesThroughTwoFilersLetOneThrough(t *testing.T) {
 	}
 }
 
-// rm f through another filer while a mount flushes f: the flush must not bring
-// back the file the unlink removed, pointing at a chunk the unlink queued for
-// deletion.
+// rm f through another filer during a flush: the flush must not bring f back.
 func TestConditionalCreateDoesNotBringBackAnEntryAnotherFilerDeleted(t *testing.T) {
 	a, b, store, queue := twoFilersOnOneStore(t)
 	base := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
@@ -317,9 +303,8 @@ func TestConditionalCreateDoesNotBringBackAnEntryAnotherFilerDeleted(t *testing.
 	checkNoStampInFlight(t, a, b)
 }
 
-// An S3 PUT with a condition another filer's change leaves true, a new tag say,
-// is stored over what that filer wrote: the transaction checks the request's
-// condition, not that the entry is the one the filer first read.
+// A conditional PUT whose condition still holds after another filer's change
+// is stored over it: the transaction checks the request's condition.
 func TestConditionalCreateHoldsWhileItsConditionHolds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -362,11 +347,8 @@ func TestConditionalCreateHoldsWhileItsConditionHolds(t *testing.T) {
 	}
 }
 
-// A create over an entry with manifests may keep them, when its chunk list is
-// long enough, so it is taken only over that entry: once another filer has
-// written the path, it is refused even though its condition still holds, as
-// those manifests may be gone. A shorter list keeps none and is held to its
-// condition only.
+// A create long enough to keep the replaced entry's manifests is taken only
+// over that entry; a shorter one is held to its condition only.
 func TestCreateThatMayKeepStoredManifestsIsHeldToThatEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -417,9 +399,8 @@ func TestCreateThatMayKeepStoredManifestsIsHeldToThatEntry(t *testing.T) {
 	}
 }
 
-// A rerun starts again from the entry as requested. An attempt that wrote over
-// an entry took its inode and crtime; when that entry is gone by the next
-// attempt, the new file must not carry them.
+// A rerun starts from the entry as requested, not with the inode and crtime
+// of an entry an earlier attempt wrote over.
 func TestCreateRerunStartsFromTheRequestedEntry(t *testing.T) {
 	a, b, store, queue := twoFilersOnOneStore(t)
 	store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
@@ -478,9 +459,8 @@ func TestCreateOfTheRootInTransactionAnnouncesNothing(t *testing.T) {
 	checkNoStampInFlight(t, a)
 }
 
-// A path left holding an expired S3 entry is free to create on. The lookup
-// that removes the entry, telling subscribers, runs outside the transaction:
-// inside one the entry would stay until the commit and be written over unseen.
+// A path holding an expired S3 entry is free to create on; the entry is
+// removed by a lookup outside the transaction.
 func TestExclusiveCreateTakesThePlaceOfAnExpiredEntry(t *testing.T) {
 	a, _, store, queue := twoFilersOnOneStore(t)
 	expired := fileEntryWithChunk("/ckpt/run/head", 101, storedChunk)
@@ -503,11 +483,8 @@ func TestExclusiveCreateTakesThePlaceOfAnExpiredEntry(t *testing.T) {
 	checkNoStampInFlight(t, a)
 }
 
-// An entry that expires between the lookup before the transaction and the
-// read inside it is still stored there, where the read reports it absent.
-// The create gives way: a lookup outside the transaction removes the expired
-// entry, telling subscribers, and the create runs again over an empty path. As
-// for any expired S3 entry, its chunks are left to their TTL.
+// An entry that expires between the outer lookup and the transaction makes
+// the create give way, remove it outside the transaction, and run again.
 func TestCreateLetsAnEntryThatExpiredMeanwhileGoFirst(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -626,10 +603,8 @@ func remoteMountServer(t *testing.T, objects map[string]*filer_pb.RemoteEntry) (
 	return server, base, client
 }
 
-// A create under a remote mount asks the remote about its path, and about a
-// parent it makes, before the transaction, never inside it: a remote stat
-// there would hold the transaction open on the remote, past the five seconds
-// FoundationDB gives one.
+// A create under a remote mount stats the remote before the transaction, never
+// inside it, where it would hold the transaction open.
 func TestCreateInTransactionStatsTheRemoteOnlyBeforeTheTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -670,9 +645,8 @@ func TestCreateInTransactionStatsTheRemoteOnlyBeforeTheTransaction(t *testing.T)
 	}
 }
 
-// A remote object stored at the key of a parent the create makes stays
-// readable: fetched before the transaction, it is promoted to a prefix object
-// instead of hidden behind a plain directory.
+// A remote object at a parent's key is fetched before the transaction and
+// promoted to a prefix object, not hidden behind a directory.
 func TestCreateInTransactionPromotesARemoteObjectAtItsParentsKey(t *testing.T) {
 	server, base, client := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
 		"/m/reports": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"reports"`},
@@ -759,10 +733,8 @@ func TestExclusiveCreateInTransactionRefusesTheRemoteObjectItsLookupFound(t *tes
 	}
 }
 
-// An expired S3 object stored where the create makes a parent stays stored
-// inside the transaction, where its lookup reports it absent. The create
-// gives way: a lookup outside the transaction removes the object, telling
-// subscribers, and the create runs again, making the directory.
+// An expired S3 object where the create makes a parent is removed outside
+// the transaction, and the create runs again.
 func TestCreateLetsAnExpiredParentGoFirst(t *testing.T) {
 	a, _, store, queue := twoFilersOnOneStore(t)
 	expired := fileEntryWithChunk("/ckpt/run/a", 101, storedChunk)
@@ -788,9 +760,8 @@ func TestCreateLetsAnExpiredParentGoFirst(t *testing.T) {
 	checkNoStampInFlight(t, a)
 }
 
-// A create that fails for certain deletes the manifests its preparation wrote,
-// which nothing will read; it keeps the request's own chunks and those of the
-// entry it was to replace. One whose commit may have landed keeps them all.
+// A create that fails for certain deletes the manifests it wrote, keeping
+// the request's and the replaced entry's chunks; an uncertain one keeps all.
 func TestRefusedCreateInTransactionDeletesTheManifestsItWrote(t *testing.T) {
 	const manifest = "5,0e05"
 	for _, tc := range []struct {
@@ -832,9 +803,7 @@ func TestRefusedCreateInTransactionDeletesTheManifestsItWrote(t *testing.T) {
 	}
 }
 
-// A flush that replaces one name of a hard-linked file inside a transaction
-// leaves the file's chunk to its other name, deleting it neither inside the
-// transaction nor after the commit.
+// Replacing one name of a hard-linked file leaves the chunk to its other name.
 func TestCreateInTransactionKeepsTheChunksAnotherHardLinkReads(t *testing.T) {
 	a, _, store, queue := twoFilersOnOneStore(t)
 	store.entries["/dir"] = newDirectoryEntry("/dir", 100)
@@ -863,10 +832,8 @@ func TestCreateInTransactionKeepsTheChunksAnotherHardLinkReads(t *testing.T) {
 	checkNoStampInFlight(t, a)
 }
 
-// A create whose commit is refused for a directory another filer made meanwhile
-// runs again, and subscribers hear what committed: the other filer's directory,
-// then the entry, and nothing of the refused attempt, which made that directory
-// too.
+// A create refused for another filer's directory runs again; subscribers see
+// only what committed.
 func TestRefusedCreateRunsAgainAndAnnouncesWhatCommitted(t *testing.T) {
 	a, b, store, queue := twoFilersOnOneStore(t)
 	// the third lookup of x is the one CreateEntry makes right before it
@@ -904,9 +871,8 @@ func TestRefusedCreateRunsAgainAndAnnouncesWhatCommitted(t *testing.T) {
 	checkNoStampInFlight(t, a, b)
 }
 
-// A create made inside a transaction announces the directories it made once it
-// commits, before the entry: subscribers replay the entry into their own store
-// and need its parent there first.
+// Directories a transactional create made are announced after the commit,
+// before the entry.
 func TestCreateInTransactionAnnouncesTheDirectoriesItMade(t *testing.T) {
 	a, _, store, queue := twoFilersOnOneStore(t)
 	req := exclusiveCreateOfHead("a")
@@ -924,9 +890,8 @@ func TestCreateInTransactionAnnouncesTheDirectoriesItMade(t *testing.T) {
 	checkNoStampInFlight(t, a)
 }
 
-// A create whose commit the store keeps refusing, or answers without saying
-// whether it landed, stores nothing the filer goes on to tell anyone about: no
-// event, no chunk deleted, of the entry it was to replace or of its own.
+// A create whose commit keeps being refused, or is uncertain, sends no event
+// and deletes no chunks.
 func TestCreateWithoutACommitAnnouncesAndDeletesNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -958,9 +923,8 @@ func TestCreateWithoutACommitAnnouncesAndDeletesNothing(t *testing.T) {
 	}
 }
 
-// Claims and flushes race through two filers with nothing ordering them: one of
-// each set is stored and told about, and the others are refused, however the
-// transactions interleave. Under -race this runs them at once.
+// Claims and flushes race through two filers: one of each set is stored and
+// the others refused, however they interleave.
 func TestCreatesRacingThroughTwoFilersLetOneThroughEach(t *testing.T) {
 	const racers = 6
 	race := func(t *testing.T, a, b *FilerServer, send func(server *FilerServer, racer int) (*filer_pb.CreateEntryResponse, error), refused filer_pb.FilerError) int32 {
@@ -1027,10 +991,8 @@ func TestCreatesRacingThroughTwoFilersLetOneThroughEach(t *testing.T) {
 	})
 }
 
-// A rename into a directory it makes keeps a remote object at that
-// directory's key readable, as a create does: fetched before the rename's
-// transaction, whose parent lookups read the store only, it is promoted to a
-// prefix object.
+// A rename into a directory it makes promotes a remote object at that
+// directory's key, as a create does.
 func TestRenamePromotesARemoteObjectAtTheKeyOfAParentItMakes(t *testing.T) {
 	server, base, _ := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
 		"/m/reports": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"reports"`},

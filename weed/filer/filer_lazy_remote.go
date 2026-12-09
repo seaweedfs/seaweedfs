@@ -177,8 +177,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 }
 
 // FetchMissingRemoteParents fetches p's missing parents from the remote mount
-// holding p, if any. A write that makes them inside a store transaction calls
-// it before the transaction begins, whose lookups read the store only.
+// holding p, if any.
 func (f *Filer) FetchMissingRemoteParents(ctx context.Context, p util.FullPath) {
 	if f.RemoteStorage == nil {
 		return

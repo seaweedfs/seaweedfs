@@ -45,10 +45,8 @@ func recordCreatedParent(ctx context.Context, dirEntry *Entry) bool {
 
 type replacedChunksKeptKey struct{}
 
-// WithReplacedChunksKept has CreateEntry leave the chunks of the entry it
-// replaces in place. A caller creating inside a store transaction deletes them
-// with DeleteChunksIfNotNew once the transaction has committed: deleted before,
-// they are gone from the entry that stays when the commit is refused.
+// WithReplacedChunksKept has CreateEntry leave the replaced entry's chunks for
+// the caller to delete after its transaction commits.
 func WithReplacedChunksKept(ctx context.Context) context.Context {
 	return context.WithValue(ctx, replacedChunksKeptKey{}, true)
 }
@@ -60,18 +58,14 @@ func replacedChunksKept(ctx context.Context) bool {
 
 type expiredParentsRefusedKey struct{}
 
-// WithExpiredParentsRefused is for a caller that creates inside a store
-// transaction and can expire an entry with a lookup outside it. A parent the
-// store holds but a lookup inside the transaction reports absent, an entry
-// that expired, stays stored until the commit; CreateEntry answers it with
-// ExpiredEntryError instead of making a directory over it unseen.
+// WithExpiredParentsRefused has CreateEntry return ExpiredEntryError for an
+// expired parent instead of making a directory over it inside a transaction.
 func WithExpiredParentsRefused(ctx context.Context) context.Context {
 	return context.WithValue(ctx, expiredParentsRefusedKey{}, true)
 }
 
-// ExpiredEntryError is an entry that expired but stays stored inside a store
-// transaction, where a lookup reports it absent. A lookup outside a transaction
-// removes it, telling subscribers.
+// ExpiredEntryError is an expired entry still stored inside a transaction; a
+// lookup outside one removes it.
 type ExpiredEntryError struct {
 	Path util.FullPath
 }
