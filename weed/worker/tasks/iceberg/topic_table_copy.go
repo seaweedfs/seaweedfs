@@ -176,18 +176,34 @@ func holdPastLateSnapshot(stamped, visible time.Time) {
 	}
 }
 
+// topicTableSightingsIdle is how long a handler keeps the sightings of a
+// table it does not load again. One loaded after that starts its grace over,
+// which only delays its log deletes.
+var topicTableSightingsIdle = time.Hour
+
 // sight records the snapshots of meta this handler has not loaded before as
 // loaded now, and returns when it first loaded each.
 func (h *Handler) sight(meta table.Metadata) topictable.Sightings {
+	now := appendClock()
 	h.sightingsMu.Lock()
 	defer h.sightingsMu.Unlock()
 	if h.sightings == nil {
-		h.sightings = map[string]topictable.Sightings{}
+		h.sightings = map[string]tableSightings{}
+	}
+	for key, held := range h.sightings {
+		if now.Sub(held.loaded) > topicTableSightingsIdle {
+			delete(h.sightings, key)
+		}
 	}
 	key := meta.TableUUID().String()
-	seen := h.sightings[key].Sight(meta, appendClock())
-	h.sightings[key] = seen
+	seen := h.sightings[key].seen.Sight(meta, now)
+	h.sightings[key] = tableSightings{seen: seen, loaded: now}
 	return seen
+}
+
+type tableSightings struct {
+	seen   topictable.Sightings
+	loaded time.Time
 }
 
 // deleteCoveredLogs deletes the log files of t's partitions that a snapshot

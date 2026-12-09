@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
@@ -39,7 +38,7 @@ type Handler struct {
 	// sightings are when this worker first loaded each snapshot of the
 	// topic tables it copies to, by table UUID
 	sightingsMu sync.Mutex
-	sightings   map[string]topictable.Sightings
+	sightings   map[string]tableSightings
 }
 
 const filerConnectTimeout = 5 * time.Second

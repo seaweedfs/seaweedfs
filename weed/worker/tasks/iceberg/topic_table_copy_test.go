@@ -1333,3 +1333,33 @@ func TestTopicTableCleanupStopsWhenTheTableMovesAway(t *testing.T) {
 		})
 	}
 }
+
+// A table the worker has not loaded for topicTableSightingsIdle, such as one
+// dropped or replaced, is forgotten; one it still copies to is kept.
+func TestHandlerForgetsTheSightingsOfATableItStoppedLoading(t *testing.T) {
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	appendClock = func() time.Time { return now }
+	newTable := func() table.Metadata {
+		meta, err := table.NewMetadata(newTestSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://test-bucket/ns/tbl", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	h := &Handler{}
+	gone, kept := newTable(), newTable()
+	h.sight(gone)
+	h.sight(kept)
+	now = now.Add(topicTableSightingsIdle / 2)
+	h.sight(kept)
+	now = now.Add(topicTableSightingsIdle/2 + time.Second)
+	h.sight(kept)
+	if _, ok := h.sightings[gone.TableUUID().String()]; ok {
+		t.Fatalf("still holds the sightings of a table last loaded %v ago", topicTableSightingsIdle+time.Second)
+	}
+	if _, ok := h.sightings[kept.TableUUID().String()]; !ok {
+		t.Fatal("forgot the table it still loads")
+	}
+}
