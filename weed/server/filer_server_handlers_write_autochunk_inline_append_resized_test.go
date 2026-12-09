@@ -36,11 +36,11 @@ func TestFilerInlineAppendStartsAtFileSize(t *testing.T) {
 		wantErr  bool
 		same     bool // too large to read back: the append must leave it as it was
 	}{
-		{name: "shrunk, small append", size: 3, data: small, want: "helXY", inline: true},
+		{name: "shrunk, small append", size: 3, data: small, want: "hello"[:3] + "XY", inline: true},
 		// Fits the limit only from the file's size, not from the content's.
-		{name: "shrunk, append up to limit", size: 3, data: large[:12], want: "hel" + string(large[:12]), inline: true},
-		{name: "shrunk, chunked append", size: 3, data: large, want: "hel" + string(large)},
-		{name: "shrunk, empty append", size: 3, data: []byte{}, want: "hel"},
+		{name: "shrunk, append up to limit", size: 3, data: large[:12], want: "hello"[:3] + string(large[:12]), inline: true},
+		{name: "shrunk, chunked append", size: 3, data: large, want: "hello"[:3] + string(large)},
+		{name: "shrunk, empty append", size: 3, data: []byte{}, want: "hello"[:3]},
 		{name: "cut to zero, small append", size: 0, data: small, want: "XY", inline: true},
 		{name: "grown, small append", size: 9, data: small, want: "hello\x00\x00\x00\x00XY", inline: true},
 		{name: "grown, chunked append", size: 9, data: large, want: "hello\x00\x00\x00\x00" + string(large)},
@@ -52,7 +52,7 @@ func TestFilerInlineAppendStartsAtFileSize(t *testing.T) {
 		// The upload chose inline buffering, but the file is past the limit by
 		// the time the entry is built.
 		{name: "grown past limit, buffered append", size: 30, data: small, buffered: true, want: "hello" + string(make([]byte, 25)) + "XY"},
-		{name: "shrunk, buffered append past limit", size: 3, data: large[:15], buffered: true, want: "hel" + string(large[:15])},
+		{name: "shrunk, buffered append past limit", size: 3, data: large[:15], buffered: true, want: "hello"[:3] + string(large[:15])},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
