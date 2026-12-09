@@ -5973,6 +5973,10 @@ type LockRequest struct {
 	RenewToken    string                 `protobuf:"bytes,3,opt,name=renew_token,json=renewToken,proto3" json:"renew_token,omitempty"`
 	IsMoved       bool                   `protobuf:"varint,4,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
 	Owner         string                 `protobuf:"bytes,5,opt,name=owner,proto3" json:"owner,omitempty"`
+	// wait_ms, on a new acquisition, asks the lock server to hold an attempt
+	// that finds the lock owned up to this long, answering once it grants
+	// the lock at its release. Zero answers at once.
+	WaitMs        int64 `protobuf:"varint,6,opt,name=wait_ms,json=waitMs,proto3" json:"wait_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6040,6 +6044,13 @@ func (x *LockRequest) GetOwner() string {
 		return x.Owner
 	}
 	return ""
+}
+
+func (x *LockRequest) GetWaitMs() int64 {
+	if x != nil {
+		return x.WaitMs
+	}
+	return 0
 }
 
 type LockResponse struct {
@@ -8325,14 +8336,15 @@ const file_filer_proto_rawDesc = "" +
 	"\x05entry\x18\x01 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12J\n" +
 	"\x0emetadata_event\x18\x02 \x01(\v2#.filer_pb.SubscribeMetadataResponseR\rmetadataEvent\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x03 \x01(\x03R\alogTsNs\x12#\n" +
-	"\rlog_signature\x18\x04 \x01(\x05R\flogSignature\"\x9b\x01\n" +
+	"\rlog_signature\x18\x04 \x01(\x05R\flogSignature\"\xb4\x01\n" +
 	"\vLockRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12&\n" +
 	"\x0fseconds_to_lock\x18\x02 \x01(\x03R\rsecondsToLock\x12\x1f\n" +
 	"\vrenew_token\x18\x03 \x01(\tR\n" +
 	"renewToken\x12\x19\n" +
 	"\bis_moved\x18\x04 \x01(\bR\aisMoved\x12\x14\n" +
-	"\x05owner\x18\x05 \x01(\tR\x05owner\"\xb1\x01\n" +
+	"\x05owner\x18\x05 \x01(\tR\x05owner\x12\x17\n" +
+	"\await_ms\x18\x06 \x01(\x03R\x06waitMs\"\xb1\x01\n" +
 	"\fLockResponse\x12\x1f\n" +
 	"\vrenew_token\x18\x01 \x01(\tR\n" +
 	"renewToken\x12\x1d\n" +
