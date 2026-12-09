@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -130,6 +131,12 @@ func (s IngestState) ValidateTransition(next IngestState) error {
 		return fmt.Errorf("%w: fence %s(%d) cannot become %s(%d)", ErrInvalidIngestState, from.State, from.Epoch, to.State, to.Epoch)
 	}
 	return nil
+}
+
+// RecordTableUUID is the UUID of the Iceberg table a catalog entry records,
+// or "" when it records none.
+func RecordTableUUID(entry *filer_pb.Entry) string {
+	return icebergTableUUID(entry.GetExtended()[ExtendedKeyMetadata])
 }
 
 func icebergTableUUID(record []byte) string {

@@ -481,6 +481,52 @@ func TestTopicTakingATableBackOutlivesItsCaller(t *testing.T) {
 	}
 }
 
+// A table replaced at its name between a take-back's load and its read of the
+// left mark, by one another topic left, keeps that topic's mark: the mark read
+// is not the loaded table's.
+func TestTopicTakingATableBackLeavesTheMarkOfItsReplacement(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	events := testTopicTable(t, "events")
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}); err != nil {
+		t.Fatal(err)
+	}
+	loaded := tableUUIDOf(t, tables, "events")
+
+	// the take-back's load reads the table entry first, its mark read next
+	dir := path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+	lookups, replaced := 0, false
+	tables.filer.OnLookup = func(lookupDir, name string) {
+		if lookupDir != dir || name != "events" || replaced {
+			return
+		}
+		if lookups++; lookups == 2 {
+			replaced = true
+			tables.filer.OnLookup = nil
+			tables.replace(t, "events")
+			extended := maps.Clone(tables.filer.Get(dir, "events").Extended)
+			extended[s3tables.ExtendedKeyTopicDetached] = []byte("another topic")
+			tables.filer.Put(dir, "events", extended)
+		}
+	}
+
+	_, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: events})
+	if !replaced {
+		t.Fatal("the take-back read the table entry fewer than twice")
+	}
+	if mark := tables.leftMark("events"); string(mark) != "another topic" {
+		t.Fatalf("replacement table's mark is %q after a take-back of the table it replaced (configure: %v)", mark, err)
+	}
+	if err == nil {
+		if got := f.topicConf(t).Table.TableUuid; got == loaded {
+			t.Fatalf("topic.conf names table %s, which the name no longer holds", got)
+		}
+	}
+}
+
 // A copier whose lease lapsed can publish after the broker's snapshot check;
 // the broker marks the table in a write conditioned on what that check read,
 // so the publish fails the mark and the topic stays on its table.

@@ -171,13 +171,20 @@ func (b *MessageQueueBroker) ensureTopicTable(ctx context.Context, t topic.Topic
 	if err := topictable.CheckSchema(metadata.CurrentSchema(), schema); err != nil {
 		return "", "", status.Errorf(codes.FailedPrecondition, "table %s.%s cannot hold topic %s: %v", tt.Namespace, tt.Name, t, err)
 	}
+	// the mark is read from the record of the table just loaded, not one that replaced it at the name since
+	loaded := metadata.TableUUID().String()
 	if err := b.withTopicTableEntry(ctx, bucket, tt, func(entry *filer_pb.Entry) (bool, error) {
+		if recorded := s3tables.RecordTableUUID(entry); recorded != loaded {
+			return false, errTopicTableMoved
+		}
 		mark = string(entry.Extended[s3tables.ExtendedKeyTopicDetached])
 		return false, nil
-	}); err != nil {
+	}); errors.Is(err, errTopicTableMoved) || errors.Is(err, filer_pb.ErrNotFound) {
+		return "", "", status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s changed while topic %s was taking it, try again", tt.Namespace, tt.Name, bucket, t)
+	} else if err != nil {
 		return "", "", status.Errorf(codes.Unavailable, "table %s.%s in table bucket %s: read its record for topic %s: %v", tt.Namespace, tt.Name, bucket, t, err)
 	}
-	return metadata.TableUUID().String(), mark, nil
+	return loaded, mark, nil
 }
 
 // takeTopicTableMark removes mark, the left mark ensureTopicTable found on
