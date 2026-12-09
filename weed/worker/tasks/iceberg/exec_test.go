@@ -2557,6 +2557,28 @@ func TestMetadataVersionCASDetectsConcurrentUpdate(t *testing.T) {
 	}
 }
 
+func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	meta := populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	before := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]
+
+	other := []byte(`{"format-version":2,"table-uuid":"00000000-0000-0000-0000-000000000001"}`)
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, other, "metadata/v2.metadata.json")
+	if err == nil || errors.Is(err, errMetadataVersionConflict) || errors.Is(err, errCommitOutcomeUnknown) {
+		t.Fatalf("update with another table's metadata: got %v, want a refusal", err)
+	}
+	if after := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]; !bytes.Equal(after, before) {
+		t.Fatal("refused update changed the table entry")
+	}
+
+	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, meta.TableUUID().String()))
+	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json"); err != nil {
+		t.Fatalf("update with the table's own metadata: %v", err)
+	}
+}
+
 func cloneEntryForTest(t *testing.T, entry *filer_pb.Entry) *filer_pb.Entry {
 	t.Helper()
 

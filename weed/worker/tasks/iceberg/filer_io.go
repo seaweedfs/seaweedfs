@@ -661,6 +661,9 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 	} else {
 		metadataObj = make(map[string]json.RawMessage)
 	}
+	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && stored != staged {
+		return fmt.Errorf("table %s is now table %s, not %s", tableDir, stored, staged)
+	}
 	metadataObj["fullMetadata"] = newFullMetadata
 	metadataJSON, err := json.Marshal(metadataObj)
 	if err != nil {
@@ -708,6 +711,31 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
 	}
 	return nil
+}
+
+// storedTableUUID is the UUID of the table a catalog record's metadata
+// object describes, or "" when it records none.
+func storedTableUUID(metadataObj map[string]json.RawMessage) string {
+	if id := icebergTableUUID(metadataObj["fullMetadata"]); id != "" {
+		return id
+	}
+	var iceberg struct {
+		TableUUID string `json:"tableUuid"`
+	}
+	if raw, ok := metadataObj["iceberg"]; ok && json.Unmarshal(raw, &iceberg) == nil {
+		return iceberg.TableUUID
+	}
+	return ""
+}
+
+func icebergTableUUID(fullMetadata []byte) string {
+	var meta struct {
+		TableUUID string `json:"table-uuid"`
+	}
+	if len(fullMetadata) == 0 || json.Unmarshal(fullMetadata, &meta) != nil {
+		return ""
+	}
+	return meta.TableUUID
 }
 
 func metadataVersionXattr(version int) []byte {
