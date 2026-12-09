@@ -1,0 +1,215 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+func lockNameServedBy(t *testing.T, ring *lock_manager.LockRing, primary pb.ServerAddress) string {
+	t.Helper()
+	for i := 0; i < 4000; i++ {
+		name := fmt.Sprintf("s3tables.table.%d.1", i)
+		if ring.GetPrimary(name) == primary {
+			return name
+		}
+	}
+	t.Fatalf("no lock name served by %s", primary)
+	return ""
+}
+
+func lockedCreate(p util.FullPath, lockName, token string) *filer_pb.CreateEntryRequest {
+	dir, name := p.DirAndName()
+	return &filer_pb.CreateEntryRequest{
+		Directory:                dir,
+		SkipCheckParentDirectory: true,
+		LockName:                 lockName,
+		LockToken:                token,
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS},
+		}},
+		Entry: &filer_pb.Entry{
+			Name:       name,
+			Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644, Inode: 1},
+		},
+	}
+}
+
+func (c *twoFilers) lock(t *testing.T, fs *FilerServer, name, token string, seconds int64) string {
+	t.Helper()
+	resp, err := fs.DistributedLock(context.Background(), &filer_pb.LockRequest{Name: name, RenewToken: token, SecondsToLock: seconds, Owner: "writer"})
+	if err != nil || resp.Error != "" || resp.RenewToken == "" {
+		t.Fatalf("lock %s: resp=%v err=%v", name, resp, err)
+	}
+	return resp.RenewToken
+}
+
+func (c *twoFilers) create(addr pb.ServerAddress, req *filer_pb.CreateEntryRequest) (resp *filer_pb.CreateEntryResponse, err error) {
+	err = pb.WithFilerClient(false, 0, addr, c.dial, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		resp, err = client.CreateEntry(ctx, req)
+		return err
+	})
+	return
+}
+
+func (c *twoFilers) exists(p util.FullPath) bool {
+	_, err := c.store.FindEntry(context.Background(), p)
+	return err == nil
+}
+
+func TestCreateEntryUnderLockChecksToken(t *testing.T) {
+	c := newTwoFilers(t)
+	servers := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, servers)
+	setRing(c.fsB, 0, servers)
+	name := lockNameServedBy(t, c.fsA.filer.Dlm.LockRing, c.addrA)
+	ctx := context.Background()
+	token := c.lock(t, c.fsA, name, "", 60)
+	renewed := c.lock(t, c.fsA, name, token, 60)
+
+	for i, presented := range []string{renewed, token} {
+		p := util.FullPath(fmt.Sprintf("/held-%d", i))
+		resp, err := c.fsA.CreateEntry(ctx, lockedCreate(p, name, presented))
+		if err != nil || resp.ErrorCode != filer_pb.FilerError_OK || !c.exists(p) {
+			t.Fatalf("token %d of the held acquisition: resp=%v err=%v", i, resp, err)
+		}
+	}
+
+	resp, err := c.fsA.CreateEntry(ctx, lockedCreate("/held-0", name, renewed))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("a failed condition under a held lock: resp=%v err=%v, want PRECONDITION_FAILED", resp, err)
+	}
+
+	refused := map[string]*filer_pb.CreateEntryRequest{
+		"unknown lock":        lockedCreate("/unknown-lock", "s3tables.table.none.1", renewed),
+		"another acquisition": lockedCreate("/other-token", name, "other-id/secret"),
+		"token without lock":  lockedCreate("/no-name", "", renewed),
+		"lock without token":  lockedCreate("/no-token", name, ""),
+	}
+	for what, req := range refused {
+		p := util.NewFullPath(req.Directory, req.Entry.Name)
+		existed := c.exists(p)
+		resp, err := c.fsA.CreateEntry(ctx, req)
+		if err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD {
+			t.Fatalf("%s: resp=%v err=%v, want LOCK_NOT_HELD", what, resp, err)
+		}
+		if !existed && c.exists(p) {
+			t.Fatalf("%s: a refused create was stored", what)
+		}
+	}
+	_, err = filer_pb.CreateEntryWithResponse(ctx, directCreateClient{fs: c.fsA}, lockedCreate("/client", name, "other-id/secret"))
+	if !errors.Is(err, filer_pb.ErrLockNotHeld) || errors.Is(err, filer_pb.ErrPreconditionFailed) {
+		t.Fatalf("client error %v, want ErrLockNotHeld only", err)
+	}
+
+	if unlock, err := c.fsA.DistributedUnlock(ctx, &filer_pb.UnlockRequest{Name: name, RenewToken: renewed}); err != nil || unlock.Error != "" {
+		t.Fatalf("unlock: %v %v", unlock, err)
+	}
+	if resp, err := c.fsA.CreateEntry(ctx, lockedCreate("/released", name, renewed)); err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD || c.exists("/released") {
+		t.Fatalf("released lock: resp=%v err=%v, want LOCK_NOT_HELD", resp, err)
+	}
+
+	short := c.lock(t, c.fsA, name, "", 1)
+	time.Sleep(1100 * time.Millisecond)
+	if resp, err := c.fsA.CreateEntry(ctx, lockedCreate("/expired", name, short)); err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD || c.exists("/expired") {
+		t.Fatalf("expired lock: resp=%v err=%v, want LOCK_NOT_HELD", resp, err)
+	}
+	c.lock(t, c.fsA, name, "", 60)
+	if resp, err := c.fsA.CreateEntry(ctx, lockedCreate("/regranted", name, short)); err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD || c.exists("/regranted") {
+		t.Fatalf("lock granted to another holder: resp=%v err=%v, want LOCK_NOT_HELD", resp, err)
+	}
+}
+
+// A create naming a lock goes to the lock's primary, not the path's write
+// owner; the primary answers for the token either way.
+func TestCreateEntryUnderLockForwardedToPrimary(t *testing.T) {
+	c := newTwoFilers(t)
+	servers := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, servers)
+	setRing(c.fsB, 0, servers)
+	name := lockNameServedBy(t, c.fsA.filer.Dlm.LockRing, c.addrB)
+	token := c.lock(t, c.fsB, name, "", 60)
+	ownedByA := c.keyOwnedBy(t, c.addrA, c.addrA)
+
+	resp, err := c.create(c.addrA, lockedCreate(ownedByA, name, token))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_OK || !c.exists(ownedByA) {
+		t.Fatalf("create through A: resp=%v err=%v, want it applied by B", resp, err)
+	}
+	if _, found := c.fsA.filer.Dlm.GetLock(name); found {
+		t.Fatal("A took a copy of B's lock")
+	}
+	refused := c.keyOwnedBy(t, c.addrB, c.addrB)
+	resp, err = c.create(c.addrA, lockedCreate(refused, name, "other-id/secret"))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD || c.exists(refused) {
+		t.Fatalf("stale token through A: resp=%v err=%v, want LOCK_NOT_HELD from B", resp, err)
+	}
+
+	// A forward reaching a filer that is not the primary is refused, not
+	// forwarded again.
+	moved := lockedCreate(refused, name, token)
+	moved.IsMoved = true
+	resp, err = c.fsA.CreateEntry(ringPeerCtx(), moved)
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD || c.exists(refused) {
+		t.Fatalf("forwarded create on a non-primary: resp=%v err=%v, want LOCK_NOT_HELD", resp, err)
+	}
+}
+
+func TestCreateEntryUnderLockPrimaryUnreachable(t *testing.T) {
+	fs, store := createRouteServer(t)
+	var peer pb.ServerAddress
+	for _, member := range fs.filer.Dlm.LockRing.GetSnapshot() {
+		if member != fs.option.Host {
+			peer = member
+		}
+	}
+	name := lockNameServedBy(t, fs.filer.Dlm.LockRing, peer)
+	p := util.FullPath("/test/unreachable")
+	resp, err := fs.CreateEntry(context.Background(), lockedCreate(p, name, "id/secret"))
+	if err == nil && resp.ErrorCode == filer_pb.FilerError_OK {
+		t.Fatal("a create naming a lock whose primary is unreachable was applied")
+	}
+	if _, found := store.entries[string(p)]; found {
+		t.Fatal("the create reached the local store")
+	}
+}
+
+// A ring change moves the lock to B. A, which still holds the lease, hands
+// it over before forwarding the create, and B applies it.
+func TestCreateEntryUnderLockMovedByRingChange(t *testing.T) {
+	c := newTwoFilers(t, func(fs *FilerServer) {
+		fs.SetupDlmReplication()
+		t.Cleanup(func() { fs.dlmHandoffCancel() })
+	})
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+	setRing(c.fsB, 0, []pb.ServerAddress{c.addrA})
+	both := []pb.ServerAddress{c.addrA, c.addrB}
+	next := lock_manager.NewLockRing(0)
+	next.SetSnapshot(both, 1)
+	name := lockNameServedBy(t, next, c.addrB)
+	token := c.lock(t, c.fsA, name, "", 60)
+
+	setRing(c.fsA, 0, both)
+	setRing(c.fsB, 0, both)
+	p := util.FullPath("/moved")
+	resp, err := c.create(c.addrA, lockedCreate(p, name, token))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_OK || !c.exists(p) {
+		t.Fatalf("create after the lock moved: resp=%v err=%v", resp, err)
+	}
+	if lock, found := c.fsB.filer.Dlm.GetLock(name); !found || lock.IsBackup {
+		t.Fatalf("B does not serve the moved lock: %+v found=%v", lock, found)
+	}
+	renewed := c.lock(t, c.fsB, name, token, 60)
+	p = "/moved-renewed"
+	if resp, err := c.create(c.addrB, lockedCreate(p, name, renewed)); err != nil || resp.ErrorCode != filer_pb.FilerError_OK || !c.exists(p) {
+		t.Fatalf("create at B with the renewed token: resp=%v err=%v", resp, err)
+	}
+}

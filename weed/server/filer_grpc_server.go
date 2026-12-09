@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -230,7 +231,9 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		glog.V(4).InfofCtx(ctx, "CreateEntry %s/%s with HardLinkId %x counter=%d", req.Directory, req.Entry.Name, req.Entry.HardLinkId, req.Entry.HardLinkCounter)
 	}
 
-	resp = &filer_pb.CreateEntryResponse{}
+	if req.LockName != "" || req.LockToken != "" {
+		return fs.createEntryUnderLock(ctx, req)
+	}
 
 	// An exclusive or conditional create is a read-then-write that the per-path
 	// lock below only makes atomic on this filer, while the store's insert is an
@@ -270,7 +273,64 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 			return &filer_pb.CreateEntryResponse{}, err
 		}
 	}
+	return fs.applyCreateEntry(ctx, req, routed)
+}
 
+// createEntryUnderLock applies a create that names a lock on the lock's
+// primary, inside the lock's critical section, so the holder cannot change
+// between the check and the store write. Another filer forwards it there
+// once; a forwarded create reaching a filer that is not the primary, or one
+// whose token does not hold the lock, is refused with LOCK_NOT_HELD.
+func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if req.LockName == "" {
+		return lockNotHeldResponse(req, errors.New("lock_token without lock_name")), nil
+	}
+	if fs.filer.Dlm == nil {
+		return lockNotHeldResponse(req, lock_manager.NoLockServerError), nil
+	}
+	var resp *filer_pb.CreateEntryResponse
+	var applyErr error
+	movedTo, lockErr := fs.filer.Dlm.WithLock(req.LockName, req.LockToken, func() {
+		resp, applyErr = fs.applyCreateEntry(ctx, req, req.OExcl || conditionIsSet(req.Condition))
+	})
+	if lockErr != nil {
+		return lockNotHeldResponse(req, lockErr), nil
+	}
+	if movedTo == "" {
+		return resp, applyErr
+	}
+	if req.IsMoved {
+		return lockNotHeldResponse(req, fmt.Errorf("not the lock's primary, %s is", movedTo)), nil
+	}
+	if scopeKeepOnly(ctx) {
+		return nil, status.Error(codes.PermissionDenied, "filer: scoped CreateEntry cannot be forwarded to the lock's primary")
+	}
+	glog.V(2).InfofCtx(ctx, "CreateEntry %s/%s: forwarding to lock %s primary %s", req.Directory, req.Entry.Name, req.LockName, movedTo)
+	req.IsMoved = true
+	err := pb.WithFilerClient(false, 0, movedTo, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
+		if e != nil {
+			return e
+		}
+		fs.awaitOwnerEvents(ctx, movedTo, forwardedWriteTsNs(forwarded.GetMetadataEvent(), forwarded.GetLogTsNs()))
+		resp = forwarded
+		return nil
+	})
+	if err != nil {
+		return &filer_pb.CreateEntryResponse{}, err
+	}
+	return resp, nil
+}
+
+func lockNotHeldResponse(req *filer_pb.CreateEntryRequest, reason error) *filer_pb.CreateEntryResponse {
+	return &filer_pb.CreateEntryResponse{
+		Error:     fmt.Sprintf("%v: %s: %v", filer_pb.ErrLockNotHeld, req.LockName, reason),
+		ErrorCode: filer_pb.FilerError_LOCK_NOT_HELD,
+	}
+}
+
+func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, routed bool) (resp *filer_pb.CreateEntryResponse, err error) {
+	resp = &filer_pb.CreateEntryResponse{}
 	newEntry := filer.FromPbEntry(req.Directory, req.Entry)
 	so, err := fs.applyStorageDefaultsToEntry(ctx, newEntry)
 	if err != nil {
