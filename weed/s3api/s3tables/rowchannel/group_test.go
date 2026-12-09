@@ -416,3 +416,37 @@ func TestGateWaitLeavesTheQueue(t *testing.T) {
 		t.Fatalf("reservations %+v", s.Reservations)
 	}
 }
+
+// A grouped write that revokes an expired reservation records the revoked
+// batch ID in the state every member gets back.
+func TestGroupRecordsARevocation(t *testing.T) {
+	h := newHarness(t, Limits{ReservationTimeout: 10})
+	ctx := context.Background()
+	generation := h.state(t).Generation
+	if _, _, err := h.in.reserve(ctx, h.table, generation, "old", 1); err != nil {
+		t.Fatal(err)
+	}
+	states := make([]*State, 3)
+	errs := h.groupHeld(t, 3, func() { h.advance(time.Minute) }, nil, func(i int) error {
+		var err error
+		_, states[i], err = h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1)
+		return err
+	})
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+		if !states[i].revoked("old") {
+			t.Fatalf("reserve %d got revoked %v", i, states[i].Revoked)
+		}
+	}
+	s := h.state(t)
+	if !s.revoked("old") || s.reservation("old") >= 0 {
+		t.Fatalf("revoked %v reservations %+v", s.Revoked, s.Reservations)
+	}
+	for i := range 3 {
+		if s.reservation(fmt.Sprintf("b%d", i)) < 0 {
+			t.Fatalf("b%d not reserved: %+v", i, s.Reservations)
+		}
+	}
+}

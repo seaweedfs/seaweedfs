@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -646,12 +647,37 @@ func TestVolumeReadEndsWithRequest(t *testing.T) {
 // A table written before ingestion records existed, dropped and created
 // again while it is being enabled, is not enabled in its place.
 func TestEnableRefusesReplacedLegacyTable(t *testing.T) {
-	h := newBareHarness(t)
-	h.fs.BeforeUpdate = func() { putTable(t, h.fs) }
-	if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err == nil {
-		t.Fatal("enabled the table that replaced the one checked")
+	for name, put := range map[string]func(t *testing.T, fs *s3tablestest.MemFiler){
+		"inline metadata": func(t *testing.T, fs *s3tablestest.MemFiler) { putTable(t, fs) },
+		// no table UUID, and the same creation second
+		"metadata location": func(t *testing.T, fs *s3tablestest.MemFiler) {
+			putTableRecord(t, fs, "metadataLocation", "s3://tb/ns/t/metadata/00001.metadata.json")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &harness{fs: s3tablestest.Start(t), blobs: newMemBlobs(), creates: &createRecorder{}}
+			put(t, h.fs)
+			h.fs.BeforeUpdate = func() { put(t, h.fs) }
+			if _, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err == nil {
+				t.Fatal("enabled the table that replaced the one checked")
+			}
+			if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
+				t.Fatalf("replacement marked %s", mark)
+			}
+		})
 	}
-	if mark := s3tables.TableLockName(h.fs.Get(path.Dir(testTablePath), path.Base(testTablePath))); mark != "" {
-		t.Fatalf("replacement marked %s", mark)
+}
+
+// The channel records the latest revocations, bounded.
+func TestRevokedRecordIsBounded(t *testing.T) {
+	s := &State{}
+	for i := 0; i < maxRevokedKept+3; i++ {
+		s.Reservations = append(s.Reservations, Reservation{BatchID: fmt.Sprintf("b%d", i), DeadlineNs: 1})
+	}
+	if n := len(s.revokeExpired(time.Unix(1, 0))); n != maxRevokedKept+3 {
+		t.Fatalf("revoked %d", n)
+	}
+	if len(s.Revoked) != maxRevokedKept || s.revoked("b2") || !s.revoked("b3") || !s.revoked(fmt.Sprintf("b%d", maxRevokedKept+2)) {
+		t.Fatalf("recorded %d: %v", len(s.Revoked), s.Revoked)
 	}
 }
