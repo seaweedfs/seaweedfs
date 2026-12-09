@@ -65,6 +65,12 @@ func newIngestState(extended map[string][]byte) IngestState {
 	}
 }
 
+// NewIngestState starts the ingestion record of a table written before the
+// record existed; see newIngestState.
+func NewIngestState(extended map[string][]byte) IngestState {
+	return newIngestState(extended)
+}
+
 // LockName is the name of the table's lock.
 func (s IngestState) LockName() string {
 	return "s3tables.table." + s.TableUUID + "." + s.Incarnation
