@@ -66,7 +66,7 @@ func TestFenceClosesAndReopensTheChannel(t *testing.T) {
 	before := h.state(t)
 	h.commit(t)
 
-	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second)
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestFenceRacingAnAdmission(t *testing.T) {
 	var hold *s3tables.FenceHold
 	h.blobs.setOnPut(func(string) error {
 		var err error
-		hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+		hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second)
 		return err
 	})
 	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 1)); !errors.Is(err, ErrClosed) {
@@ -360,7 +360,7 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 			ctx := context.Background()
 			h.admit(t, 1)
 			h.admit(t, 2)
-			if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+			if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 				t.Fatal(err)
 			}
 			// the delete runs: the record is still there
@@ -394,7 +394,7 @@ func TestSweepFinishesADiscardCutShort(t *testing.T) {
 	h := newHarness(t, Limits{})
 	ctx := context.Background()
 	h.admit(t, 1)
-	if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+	if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
@@ -432,12 +432,12 @@ func TestSweepLeavesALiveChannel(t *testing.T) {
 	}
 	live("open")
 
-	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second)
 	if !errors.Is(err, s3tables.ErrRowsPending) || hold != nil {
 		t.Fatalf("close with a row pending: %+v %v", hold, err)
 	}
 	h.commit(t)
-	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second); err != nil {
+	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	live("closed by a fence")
@@ -445,7 +445,7 @@ func TestSweepLeavesALiveChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	live("deleting")

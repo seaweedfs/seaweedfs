@@ -18,7 +18,10 @@ type fenceHoldKey struct{}
 // the table it is about to change has row ingestion enabled and the request
 // holds no fence on it. withIngestFence then takes the fence and runs the
 // handler again.
-type errNeedsFence struct{ path string }
+type errNeedsFence struct {
+	path  string
+	table IngestState
+}
 
 func (e *errNeedsFence) Error() string {
 	return "the change needs the ingestion fence of " + e.path
@@ -35,12 +38,13 @@ func isNeedsFence(err error) bool {
 // without row ingestion, and errNeedsFence for an enabled table the request
 // holds no fence on.
 func ingestGate(ctx context.Context, tablePath string, extended map[string][]byte) (*FenceHold, error) {
-	if _, enabled := EnabledIngestState(extended); !enabled {
+	table, enabled := EnabledIngestState(extended)
+	if !enabled {
 		return nil, nil
 	}
 	hold, _ := ctx.Value(fenceHoldKey{}).(*FenceHold)
 	if hold == nil || hold.Path != tablePath {
-		return nil, &errNeedsFence{path: tablePath}
+		return nil, &errNeedsFence{path: tablePath, table: table}
 	}
 	if _, err := hold.Check(extended); err != nil {
 		return nil, err
@@ -75,7 +79,7 @@ func (h *S3TablesHandler) withIngestFence(w http.ResponseWriter, r *http.Request
 	var hold *FenceHold
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var err error
-		hold, err = CloseFence(r.Context(), client, need.path, h.getAccountID(r), deleting, IngestDrainWait)
+		hold, err = CloseFence(r.Context(), client, need.path, need.table, h.getAccountID(r), deleting, IngestDrainWait)
 		return err
 	})
 	if errors.Is(err, ErrIngestNotEnabled) {

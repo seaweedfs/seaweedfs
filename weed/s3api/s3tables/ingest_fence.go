@@ -179,8 +179,8 @@ func (f *FenceHold) Publish(extended map[string][]byte) error {
 // waits up to wait for the watermark to reach the channel's head; rows still
 // pending then release the fence and return ErrRowsPending. A fence another
 // change holds is recovered once it expires, and returns ErrFenceBusy until
-// then.
-func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath, requester string, deleting bool, wait time.Duration) (*FenceHold, error) {
+// then. A table naming a table refuses any other incarnation at tablePath.
+func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, table IngestState, requester string, deleting bool, wait time.Duration) (*FenceHold, error) {
 	channels, err := registeredIngestChannels()
 	if err != nil {
 		return nil, err
@@ -193,6 +193,9 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 			state, enabled := EnabledIngestState(entry.Extended)
 			if !enabled {
 				return ErrIngestNotEnabled
+			}
+			if table.TableUUID != "" && !sameIncarnation(state, table) {
+				return fmt.Errorf("%w: the table was replaced", ErrConcurrentUpdate)
 			}
 			if state.Fence.State != FenceOpen {
 				busy = true

@@ -21,7 +21,7 @@ import (
 // ingestion changes nothing.
 func Disable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath, requester string, wait time.Duration) error {
 	tablePath = path.Clean(tablePath)
-	hold, err := s3tables.CloseFence(ctx, client, tablePath, requester, false, wait)
+	hold, err := s3tables.CloseFence(ctx, client, tablePath, s3tables.IngestState{}, requester, false, wait)
 	if errors.Is(err, s3tables.ErrIngestNotEnabled) {
 		return nil
 	}
