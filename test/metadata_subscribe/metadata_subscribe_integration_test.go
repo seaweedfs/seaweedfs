@@ -880,6 +880,7 @@ func startSeaweedFSCluster(ctx context.Context, dataDir string) (*TestCluster, e
 		"-port", "8888",
 		"-master", "127.0.0.1:9333",
 		"-ip", "127.0.0.1",
+		"-defaultStoreDir", filerDir,
 	)
 	filerLogFile, err := os.Create(filepath.Join(filerDir, "filer.log"))
 	if err != nil {
