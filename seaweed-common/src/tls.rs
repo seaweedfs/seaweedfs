@@ -94,6 +94,16 @@ const FIPS_CERTIFICATE_KEYS: &[rustls::pki_types::AlgorithmIdentifier] = &[
     alg_id::ML_DSA_87,
 ];
 
+/// Whether FIPS mode verifies certificates with `key`: Go's list, less ML-DSA
+/// on the AWS-LC FIPS module, whose validation does not cover it. Some
+/// rustls-webpki releases report every aws-lc-rs algorithm as FIPS, so
+/// `fips()` alone does not keep ML-DSA out.
+fn fips_certificate_key_allowed(key: rustls::pki_types::AlgorithmIdentifier) -> bool {
+    FIPS_CERTIFICATE_KEYS.contains(&key)
+        && !(fips::VALIDATED_MODULE
+            && [alg_id::ML_DSA_44, alg_id::ML_DSA_65, alg_id::ML_DSA_87].contains(&key))
+}
+
 /// The aws-lc-rs verification algorithms limited to Go's FIPS signature
 /// schemes and certificate keys, and on the AWS-LC FIPS module to the
 /// approved ones. The filter keeps an algorithm a later rustls adds out of
@@ -106,7 +116,7 @@ fn fips_signature_verification_algorithms() -> WebPkiSupportedAlgorithms {
         let all = default
             .all
             .iter()
-            .filter(|alg| FIPS_CERTIFICATE_KEYS.contains(&alg.public_key_alg_id()))
+            .filter(|alg| fips_certificate_key_allowed(alg.public_key_alg_id()))
             .filter(|alg| !fips::VALIDATED_MODULE || alg.fips())
             .copied()
             .collect::<Vec<_>>();
@@ -430,6 +440,20 @@ mod tests {
 
     #[cfg(feature = "fips")]
     #[test]
+    fn a_fips_build_verifies_no_ml_dsa_certificates() {
+        let ml_dsa = [alg_id::ML_DSA_44, alg_id::ML_DSA_65, alg_id::ML_DSA_87];
+        assert!(
+            fips_provider()
+                .signature_verification_algorithms
+                .all
+                .iter()
+                .all(|alg| !ml_dsa.contains(&alg.public_key_alg_id()))
+        );
+        assert!(ml_dsa.iter().all(|key| !fips_certificate_key_allowed(*key)));
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
     fn a_fips_build_refuses_ml_dsa_keys_its_module_does_not_cover() {
         let Err(err) = load(&provider_for(FipsMode::On), ML_DSA_44_KEY) else {
             panic!("an ML-DSA key loaded in FIPS mode");
@@ -487,7 +511,7 @@ mod tests {
                 .signature_verification_algorithms
                 .all
                 .iter()
-                .all(|alg| FIPS_CERTIFICATE_KEYS.contains(&alg.public_key_alg_id()))
+                .all(|alg| fips_certificate_key_allowed(alg.public_key_alg_id()))
         );
         if fips::VALIDATED_MODULE {
             assert!(provider.signature_verification_algorithms.fips());
