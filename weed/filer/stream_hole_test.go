@@ -72,3 +72,36 @@ func TestFileReaderSizesByEntry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), size, "a stale remote size does not extend the local data")
 }
+
+func TestChunkStreamReaderReadAtAcrossManyHoles(t *testing.T) {
+	data := map[string]string{"/1,a": "ab", "/1,b": "cd", "/1,c": "e", "/1,d": "f"}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, data[r.URL.Path])
+	}))
+	t.Cleanup(volume.Close)
+	lookup := func(_ context.Context, fileId string) ([]string, error) {
+		return []string{volume.URL + "/" + fileId}, nil
+	}
+	chunks := []*filer_pb.FileChunk{
+		{FileId: "1,a", Offset: 0, Size: 2}, {FileId: "1,b", Offset: 2, Size: 2},
+		{FileId: "1,c", Offset: 6, Size: 1}, {FileId: "1,d", Offset: 9, Size: 1},
+	}
+	want := "abcd\x00\x00e\x00\x00f\x00\x00"
+
+	reader := NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks)
+	t.Cleanup(func() { _ = reader.Close() })
+	reader.readHolesAsZeros(int64(len(want)))
+	for _, off := range []int{11, 0, 7, 3, 9, 4, 1, 10, 6, 2, 8, 5} {
+		for n := 1; off+n <= len(want); n++ {
+			buf := make([]byte, n)
+			got, err := reader.ReadAt(buf, int64(off))
+			require.NoError(t, err, "ReadAt(%d, %d)", off, n)
+			require.Equal(t, want[off:off+n], string(buf[:got]), "ReadAt(%d, %d)", off, n)
+		}
+	}
+	_, err := reader.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	all, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(all))
+}

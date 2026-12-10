@@ -551,6 +551,9 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	if c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
 		return nil
 	}
+	if c.fileSize > 0 {
+		return c.bufferSparse(offset)
+	}
 	// glog.V(2).Infof("c.chunkView: %v buffer:[%d,%d) offset:%d totalSize:%d", c.chunkView, c.bufferOffset, c.bufferOffset+int64(len(c.buffer)), offset, c.totalSize)
 
 	// find a possible chunk view
@@ -571,9 +574,6 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 		}
 	}
 
-	if offset < c.fileSize {
-		return c.bufferHole(offset)
-	}
 	return io.EOF
 }
 
@@ -584,22 +584,40 @@ func (c *ChunkStreamReader) readHolesAsZeros(size int64) {
 	c.totalSize = max(c.totalSize, size)
 }
 
-// bufferHole buffers zeros from offset up to the next chunk view or the file
-// size, and keeps c.chunkView next to the buffer so the walk still finds
-// views on either side.
-func (c *ChunkStreamReader) bufferHole(offset int64) error {
-	end, adjacent := c.fileSize, c.chunkView
-	for p := c.head; p != nil; p = p.Next {
-		if insideChunk(offset, p.Value) {
+// bufferSparse steps from the current view to the first view ending after
+// offset, then buffers that view if it covers offset, or zeros up to its start
+// or the file size.
+func (c *ChunkStreamReader) bufferSparse(offset int64) error {
+	p := c.chunkView
+	if p == nil {
+		p = c.head
+	}
+	for p != nil && p.Prev != nil && p.Value.ViewOffset > offset {
+		p = p.Prev
+	}
+	for p != nil && p.Next != nil && p.Value.ViewOffset+int64(p.Value.ViewSize) <= offset {
+		p = p.Next
+	}
+	if p != nil && insideChunk(offset, p.Value) {
+		c.chunkView = p
+		if err := c.fetchChunkToBuffer(p.Value); err != nil {
+			return err
+		}
+		if offset >= c.bufferOffset+int64(len(c.buffer)) {
 			return io.EOF
 		}
-		adjacent = p
+		return nil
+	}
+	if offset >= c.fileSize {
+		return io.EOF
+	}
+	end := c.fileSize
+	if p != nil {
+		c.chunkView = p
 		if p.Value.ViewOffset > offset {
 			end = p.Value.ViewOffset
-			break
 		}
 	}
-	c.chunkView = adjacent
 	c.buffer = holeZeros[:min(end-offset, int64(len(holeZeros)))]
 	c.bufferOffset = offset
 	return nil
