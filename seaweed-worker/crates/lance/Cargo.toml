@@ -59,7 +59,7 @@ tracing-subscriber.workspace = true
 object_store = "0.13"
 bytes = "1"
 moka = { version = "0.12", features = ["sync"] }
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 md-5 = "0.10"
 hex = "0.4"
 base64 = "0.22"
