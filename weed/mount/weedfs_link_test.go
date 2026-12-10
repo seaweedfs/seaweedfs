@@ -514,3 +514,33 @@ func TestLinkRefusedByFilerReturnsEPERMAndLeavesSourceWritable(t *testing.T) {
 		t.Fatalf("source mode %v after the write, want 0600", cached.Attr.Mode.Perm())
 	}
 }
+
+// The refusal ends the filer walk: a second filer that cannot be reached does
+// not replace it with a transport error and turn EPERM into EIO.
+func TestLinkRefusalSurvivesAnUnreachableSecondFiler(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+	_, sourceInode := linkTestSource(t, wfs, "src.txt", 0)
+
+	down, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	downPort := down.Addr().(*net.TCPAddr).Port
+	_ = down.Close()
+	wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, pb.NewServerAddressWithGrpcPort("127.0.0.1:1", downPort))
+
+	server.updateEntry = func(req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+		if len(req.GetEntry().GetHardLinkId()) > 0 {
+			return nil, status.Errorf(codes.PermissionDenied, "filer: UpdateEntry: hard link %x cannot be attached", req.GetEntry().GetHardLinkId())
+		}
+		return &filer_pb.UpdateEntryResponse{}, nil
+	}
+
+	st := wfs.Link(make(chan struct{}), &fuse.LinkIn{
+		InHeader:  fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 99, Gid: 100}}},
+		Oldnodeid: sourceInode,
+	}, "second.txt", &fuse.EntryOut{})
+	if st != fuse.EPERM {
+		t.Fatalf("Link status = %v, want EPERM", st)
+	}
+}
