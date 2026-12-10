@@ -274,6 +274,32 @@ func TestDiscardRemovesTheIngestRoot(t *testing.T) {
 	}
 }
 
+// An upload that outlasts a discard's wait recreates its batch after the
+// discard removed the ingest root; its failed publication deletes it.
+func TestUploadOutlastingADiscardDeletesItsBatch(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	generation := h.state(t).Generation
+	entry := h.tableEntry(t)
+	h.blobs.setOnPut(func(string) error {
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); !errors.Is(err, ErrNotEnabled) {
+		t.Fatalf("admit across a discard: %v", err)
+	}
+	if files := h.files(t, h.table.batchesDir()); len(files) != 0 {
+		t.Fatalf("batches left: %v", files)
+	}
+}
+
 // A discard removes the pages a trim kept before the channel entry, so a
 // discard cut short after it leaves no ingest root without a channel.
 func TestDiscardRemovesTrimmedPagesFirst(t *testing.T) {

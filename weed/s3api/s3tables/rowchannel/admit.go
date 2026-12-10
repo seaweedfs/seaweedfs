@@ -75,8 +75,8 @@ func (in *Ingester) admitAs(ctx context.Context, t Table, generation uint64, b B
 		SpecID:   header.SpecID,
 	})
 	switch {
-	case errors.Is(err, ErrRevoked), errors.Is(err, ErrClosed):
-		// Revoked or cancelled: no publication can name it any more.
+	case errors.Is(err, ErrRevoked), errors.Is(err, ErrClosed), errors.Is(err, ErrNotEnabled):
+		// Revoked, cancelled or discarded: no publication can name it any more.
 		if delErr := in.deleteFile(ctx, t.batchesDir(), batchID); delErr != nil {
 			glog.Warningf("row ingest %s: delete unpublished batch %s: %v", t.Root(), batchID, delErr)
 		}
