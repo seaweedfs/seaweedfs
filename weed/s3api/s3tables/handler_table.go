@@ -2379,10 +2379,6 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	// lives in the mutation, where it sees the value that is current now.
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		write := func(extended map[string][]byte) error {
-			hold, err := ingestGate(r.Context(), target.tablePath, extended)
-			if err != nil {
-				return err
-			}
 			if !bytes.Equal(extended[ExtendedKeyMetadata], target.storedMetadata) {
 				return fmt.Errorf("%w: %s", ErrConcurrentUpdate, ExtendedKeyMetadata)
 			}
@@ -2392,6 +2388,10 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 			// applied afterwards.
 			if !bytes.Equal(extended[ExtendedKeyPolicy], target.storedPolicy) {
 				return fmt.Errorf("%w: %s", ErrConcurrentUpdate, ExtendedKeyPolicy)
+			}
+			hold, err := ingestGate(r.Context(), target.tablePath, extended)
+			if err != nil {
+				return err
 			}
 			if hold != nil {
 				// the change lands with the fence moving to releasing

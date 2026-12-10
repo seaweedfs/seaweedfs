@@ -645,3 +645,43 @@ func TestFenceCleanupOfAnUnconfirmedAcquisitionKeepsOneDeadline(t *testing.T) {
 	require.Error(t, err)
 	assert.Less(t, time.Since(time.Unix(0, lostAt.Load())), fenceGrace+300*time.Millisecond)
 }
+
+// An UpdateTable authorized on one table takes no fence on a table that
+// replaced it at the name before the write: the stale read is a conflict.
+func TestUpdateTableTakesNoFenceOnATableReplacedAfterAuthorization(t *testing.T) {
+	fs, m := startRenameManager(t)
+	markTable(t, fs, true)
+	req := fencedUpdateRequest(t, fs, v4Location)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	// authorization reads the table, then its bucket; the write reads the
+	// table next
+	var bucketRead, replaced atomic.Bool
+	var replacement atomic.Value
+	fs.OnLookup = func(dir, name string) {
+		if name == renameTestBucket {
+			bucketRead.Store(true)
+		}
+		if dir != nsPath || name != "t" || !bucketRead.Load() || replaced.Swap(true) {
+			return
+		}
+		var meta tableMetadataInternal
+		require.NoError(t, json.Unmarshal(fs.Get(nsPath, "t").Extended[ExtendedKeyMetadata], &meta))
+		meta.VersionToken = generateVersionToken()
+		data, err := json.Marshal(meta)
+		require.NoError(t, err)
+		extended := fs.Get(nsPath, "t").Extended
+		extended[ExtendedKeyMetadata] = data
+		fs.Put(nsPath, "t", extended)
+		replacement.Store(markTable(t, fs, true))
+	}
+	t.Cleanup(func() { fs.OnLookup = nil })
+
+	err := runUpdateTable(m, fs, req)
+	lockName, _ := replacement.Load().(string)
+	require.NotEmpty(t, lockName)
+	assert.Zero(t, testChannels.get(lockName).closes)
+	assert.Equal(t, Fence{State: FenceOpen}, ingestOf(t, fs, "t").Fence)
+	var tableErr *S3TablesError
+	require.True(t, errors.As(err, &tableErr), "%v", err)
+	assert.Equal(t, ErrCodeConflict, tableErr.Type)
+}
