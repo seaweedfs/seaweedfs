@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -125,4 +126,13 @@ func TestChunkStreamReaderShortChunkFailsSparseRead(t *testing.T) {
 	_, err = reader.ReadAt(make([]byte, 1), 3)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.ErrorIs(t, ReaderSourceError(reader), io.ErrUnexpectedEOF)
+}
+
+func TestChunkStreamReaderSparseRejectsNegativeOffset(t *testing.T) {
+	reader := NewFileReader(nil, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 9}}).(*ChunkStreamReader)
+	for _, off := range []int64{-1, math.MinInt64} {
+		n, err := reader.ReadAt(make([]byte, 4), off)
+		assert.Error(t, err, "ReadAt %d", off)
+		assert.Zero(t, n, "ReadAt %d", off)
+	}
 }

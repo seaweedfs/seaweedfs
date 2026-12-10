@@ -588,6 +588,9 @@ func (c *ChunkStreamReader) readHolesAsZeros(size int64) {
 // offset, then buffers that view if it covers offset, or zeros up to its start
 // or the file size.
 func (c *ChunkStreamReader) bufferSparse(offset int64) error {
+	if offset < 0 {
+		return fmt.Errorf("read at negative offset %d", offset)
+	}
 	p := c.chunkView
 	if p == nil {
 		p = c.head
