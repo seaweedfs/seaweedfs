@@ -1109,11 +1109,13 @@ func unplannedReplicas(planned []string, current []pb.ServerAddress) []string {
 // deleteUnplannedReplica deletes a regular copy this task never marked
 // readonly, so it may have taken writes during the encode. It is marked
 // readonly first and kept, failing the task, while it holds needles the EC
-// volume lacks.
+// volume lacks. The mark is not persisted on a shard holder: persisting
+// rewrites <base>.vif, which a disk holding shards shares with the EC volume.
 func (t *ErasureCodingTask) deleteUnplannedReplica(ctx context.Context, server string, ecx *ecxReader) error {
+	persist := !slices.ContainsFunc(ecx.holders, pb.ServerAddress(server).Equals)
 	return operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
-			if _, err := client.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: t.volumeID, Persist: true}); err != nil {
+			if _, err := client.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: t.volumeID, Persist: persist}); err != nil {
 				return err
 			}
 			missing, err := needlesMissingFromEc(ctx, client, t.volumeID, t.collection, ecx)
@@ -1122,6 +1124,14 @@ func (t *ErasureCodingTask) deleteUnplannedReplica(ctx context.Context, server s
 			}
 			if missing > 0 {
 				return fmt.Errorf("copy holds %d needles the EC volume lacks; kept readonly", missing)
+			}
+			// A restart since the mark reopens an unpersisted copy to writes.
+			status, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: t.volumeID})
+			if err != nil {
+				return err
+			}
+			if !status.GetIsReadOnly() {
+				return fmt.Errorf("copy became writable after its needles were checked; kept")
 			}
 			_, err = client.VolumeDelete(ctx, &volume_server_pb.VolumeDeleteRequest{VolumeId: t.volumeID})
 			return err
