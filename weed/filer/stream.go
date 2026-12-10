@@ -2,6 +2,7 @@ package filer
 
 import (
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	"fmt"
@@ -83,8 +84,8 @@ func IsSameData(a, b *filer_pb.Entry) bool {
 	if FileSize(a) != FileSize(b) {
 		return false
 	}
-	if len(a.Content) > 0 || len(b.Content) > 0 {
-		return bytes.Equal(a.Content, b.Content)
+	if !bytes.Equal(a.Content, b.Content) {
+		return false
 	}
 
 	return isSameChunks(a.Chunks, b.Chunks)
@@ -94,20 +95,36 @@ func isSameChunks(a, b []*filer_pb.FileChunk) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	sortedA := slices.Clone(a)
-	sortedB := slices.Clone(b)
-	slices.SortFunc(sortedA, func(i, j *filer_pb.FileChunk) int {
-		return strings.Compare(i.ETag, j.ETag)
-	})
-	slices.SortFunc(sortedB, func(i, j *filer_pb.FileChunk) int {
-		return strings.Compare(i.ETag, j.ETag)
-	})
-	for i := 0; i < len(sortedA); i++ {
-		if sortedA[i].ETag != sortedB[i].ETag {
+	// With the original order and timestamps intact, overlapping chunks
+	// have the same precedence, including ties.
+	if slices.EqualFunc(a, b, func(x, y *filer_pb.FileChunk) bool {
+		return x.ModifiedTsNs == y.ModifiedTsNs && sameChunkRangeAndData(x, y)
+	}) {
+		return true
+	}
+
+	// Disjoint chunks can be rewritten or listed in a different order.
+	byOffset := func(x, y *filer_pb.FileChunk) int { return cmp.Compare(x.Offset, y.Offset) }
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.SortFunc(a, byOffset)
+	slices.SortFunc(b, byOffset)
+	for i, chunk := range a {
+		if !sameChunkRangeAndData(chunk, b[i]) || (i > 0 && a[i-1].Offset+int64(a[i-1].Size) > chunk.Offset) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameChunkRangeAndData(a, b *filer_pb.FileChunk) bool {
+	if a.Offset != b.Offset || a.Size != b.Size || a.IsChunkManifest != b.IsChunkManifest {
+		return false
+	}
+	if a.ETag != "" || b.ETag != "" {
+		return a.ETag == b.ETag
+	}
+	// An absent digest cannot identify the bytes of two different needles.
+	return (a.FileId != "" || a.Fid != nil) && sameChunk(a, b)
 }
 
 // WriteInlineContent writes bytes [offset, offset+size) of a file whose data
