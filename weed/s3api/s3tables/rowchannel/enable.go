@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
 )
 
@@ -85,6 +86,9 @@ type EnableOptions struct {
 	// filers it lists, and each of those filers. Without it only the filer
 	// Enable talks to is checked.
 	GrpcDialOption grpc.DialOption
+	// FilerTokenSource authenticates the calls to the filers the master
+	// lists, as the client Enable is given authenticates its own.
+	FilerTokenSource security.FilerTokenSource
 }
 
 var (
@@ -195,7 +199,7 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		return Table{}, fmt.Errorf("%w: the filer runs %s, which does not enforce the lock-required mark", ErrLocksUnchecked, config.Version)
 	}
 	if opts.GrpcDialOption != nil {
-		if err := CheckClusterFilers(ctx, config.Masters, config.FilerGroup, opts.GrpcDialOption); err != nil {
+		if err := CheckClusterFilers(ctx, config.Masters, config.FilerGroup, opts.GrpcDialOption, opts.FilerTokenSource); err != nil {
 			return Table{}, err
 		}
 	}
@@ -361,7 +365,7 @@ func enforcesLockMark(config *filer_pb.GetFilerConfigurationResponse) bool {
 
 // CheckClusterFilers verifies that every filer of filerGroup the masters
 // list reports enforcing the lock-required mark.
-func CheckClusterFilers(ctx context.Context, masters []string, filerGroup string, dialOption grpc.DialOption) error {
+func CheckClusterFilers(ctx context.Context, masters []string, filerGroup string, dialOption grpc.DialOption, source security.FilerTokenSource) error {
 	var nodes []*master_pb.ListClusterNodesResponse_ClusterNode
 	var lastErr error
 	for _, master := range masters {
@@ -385,7 +389,7 @@ func CheckClusterFilers(ctx context.Context, masters []string, filerGroup string
 	}
 	var refused []string
 	for _, node := range nodes {
-		err := pb.WithFilerClient(false, 0, pb.ServerAddress(node.Address), dialOption, func(client filer_pb.SeaweedFilerClient) error {
+		err := pb.WithGrpcFilerClient(false, 0, pb.ServerAddress(node.Address), dialOption, source, func(client filer_pb.SeaweedFilerClient) error {
 			config, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return err
