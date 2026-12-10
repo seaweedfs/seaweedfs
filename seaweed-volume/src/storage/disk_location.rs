@@ -308,8 +308,8 @@ impl DiskLocation {
                 let keep_vif = std::path::Path::new(&ecx_path).exists()
                     || (self.idx_directory != self.directory
                         && std::path::Path::new(&format!("{}.ecx", volume_name)).exists());
-                remove_volume_files(&volume_name, keep_vif);
-                remove_volume_files(&idx_name, keep_vif);
+                let _ = remove_volume_files(&volume_name, keep_vif);
+                let _ = remove_volume_files(&idx_name, keep_vif);
                 continue;
             }
 
