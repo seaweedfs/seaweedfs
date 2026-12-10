@@ -216,8 +216,13 @@ jobs:
           cd seaweed-volume
           cargo build --features fips
           mkdir -p "$RUNNER_TEMP/vol"
-          WEED_FIPS_MODE=strict timeout 5 target/debug/weed-volume -dir="$RUNNER_TEMP/vol" -port=18580 -master=localhost:19333 > "$RUNNER_TEMP/vol.log" 2>&1 || true
+          status=0
+          WEED_FIPS_MODE=strict timeout 5 target/debug/weed-volume -dir="$RUNNER_TEMP/vol" -port=18580 -master=localhost:19333 > "$RUNNER_TEMP/vol.log" 2>&1 || status=$?
           cat "$RUNNER_TEMP/vol.log"
+          if [ "$status" -ne 124 ]; then
+            echo "weed-volume exited with status $status before the 5s timeout"
+            exit 1
+          fi
           grep -q "the cryptographic module is AWS-LC FIPS" "$RUNNER_TEMP/vol.log"
 
   rust-unit-tests-windows:
