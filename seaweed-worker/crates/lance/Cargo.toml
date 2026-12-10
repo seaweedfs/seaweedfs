@@ -65,12 +65,8 @@ hex = "0.4"
 base64 = "0.22"
 # The S3 gateway's SSE-S3 envelope: AES-256-GCM wraps keys, AES-256-CTR wraps
 # bytes, HMAC-SHA256 commits them; the filer's volume encryption is AES-256-GCM.
-aes = "0.8"
-ctr = "0.9"
-aes-gcm = "0.10"
-hmac = "0.12"
-sha2 = "0.10"
-hkdf = "0.12"
+# Also the sha256 digest. On the AWS-LC FIPS module in a fips build.
+aws-lc-rs = "1"
 flate2 = "1"
 zstd = "0.13"
 # security.toml and the gRPC TLS weed processes use with it: the client
