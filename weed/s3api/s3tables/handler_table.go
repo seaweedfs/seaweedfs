@@ -1169,6 +1169,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		return err
 	}
 
+	removed := tableEntry
 	// Delete the table
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		dataPath := metadata.root(bucketName, tablePath)
@@ -1285,6 +1286,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			if err := h.claimCatalogRecord(r.Context(), client, tablePath, snapshot, "delete"); err != nil {
 				return err
 			}
+			removed = entry
 			claimed := snapshotExtended(entry.Extended)
 			claimed[ExtendedKeyDeleting] = []byte("delete")
 			if !keepData {
@@ -1351,6 +1353,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		if err := h.claimCatalogRecord(r.Context(), client, tablePath, snapshotExtended(entry.Extended), "delete"); err != nil {
 			return err
 		}
+		removed = entry
 		if keepData {
 			return h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, tablePath, claimed, catalogRecordKeys...)
 		}
@@ -1387,7 +1390,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		return err
 	}
 	if hold == nil {
-		discardDisabledChannel(r.Context(), filerClient, tableEntry)
+		discardDisabledChannel(r.Context(), filerClient, removed)
 	}
 
 	h.writeJSON(w, http.StatusOK, nil)

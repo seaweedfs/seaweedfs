@@ -491,3 +491,33 @@ func TestDeleteDiscardsADisabledTablesChannel(t *testing.T) {
 	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
 	assert.True(t, testChannels.wasDiscarded(lockName))
 }
+
+// A table enabled and disabled again between the delete's first read and
+// its claim leaves a closed channel; the delete discards it.
+func TestDeleteDiscardsTheChannelOfTheClaimedRecord(t *testing.T) {
+	fs, m := startRenameManager(t)
+	lockName := markTable(t, fs, false)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	lookups := 0
+	fs.OnLookup = func(dir, name string) {
+		if dir != nsPath || name != "t" {
+			return
+		}
+		lookups++
+		if lookups != 2 {
+			return
+		}
+		entry := fs.Get(nsPath, "t")
+		state, err := ingestStateOf(entry)
+		require.NoError(t, err)
+		state.Fence.Epoch = 1
+		require.NoError(t, setIngestState(entry, state))
+		fs.Put(nsPath, "t", entry.Extended)
+		_, err = testChannels.Close(context.Background(), nil, "", entry, 1, false)
+		require.NoError(t, err)
+	}
+	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
+	fs.OnLookup = nil
+	assert.Nil(t, fs.Get(nsPath, "t"))
+	assert.True(t, testChannels.wasDiscarded(lockName))
+}
