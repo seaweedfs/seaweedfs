@@ -336,14 +336,51 @@ func (h *S3TablesHandler) releaseCatalogRecord(
 	expected map[string][]byte,
 ) error {
 	return h.mutateEntryExtended(ctx, client, path, func(extended map[string][]byte) error {
-		for key, want := range expected {
-			if !bytes.Equal(extended[key], want) {
-				return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, path)
-			}
+		if err := claimedRecordHeld(extended, expected, path); err != nil {
+			return err
 		}
 		delete(extended, ExtendedKeyDeleting)
 		return nil
 	})
+}
+
+// removeClaimedAttributesIf is removeExtendedAttributesIf for a record a
+// delete or rename claimed as claimed, checked by claimedRecordHeld.
+func (h *S3TablesHandler) removeClaimedAttributesIf(
+	ctx context.Context,
+	client filer_pb.SeaweedFilerClient,
+	path string,
+	claimed map[string][]byte,
+	keys ...string,
+) error {
+	return h.mutateEntryExtended(ctx, client, path, func(extended map[string][]byte) error {
+		if err := claimedRecordHeld(extended, claimed, path); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			delete(extended, key)
+		}
+		return nil
+	})
+}
+
+// claimedRecordHeld checks that extended still holds the record claimed
+// captures. A claim can outlast its fence, which RecoverFence then finishes,
+// so the ingest attribute may differ in its fence alone, at no later epoch.
+func claimedRecordHeld(extended, claimed map[string][]byte, path string) error {
+	for key, want := range claimed {
+		if key == ExtendedKeyIngest && want != nil {
+			now, nowErr := DecodeIngestState(extended[key])
+			was, wasErr := DecodeIngestState(want)
+			if nowErr == nil && wasErr == nil && sameIncarnation(now, was) && now.Watermark == was.Watermark && now.Fence.Epoch <= was.Fence.Epoch {
+				continue
+			}
+		}
+		if !bytes.Equal(extended[key], want) {
+			return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, path)
+		}
+	}
+	return nil
 }
 
 // updateExtendedAttribute applies mutate to the current value of key and writes
