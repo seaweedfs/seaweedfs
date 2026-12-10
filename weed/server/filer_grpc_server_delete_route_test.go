@@ -104,13 +104,16 @@ func TestDeleteEntryMissAsksOwnerOnlyOnSeparateStore(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		sharesStore bool
-		scoped      bool
+		scope       *scope // nil: an unscoped caller
 		forwards    int32
 	}{
-		{"shared store", true, false, 0},
-		{"separate store", false, false, 1},
+		{"shared store", true, nil, 0},
+		{"separate store", false, nil, 1},
 		// A scoped caller's token goes along, and the owner checks it again.
-		{"separate store scoped", false, true, 1},
+		{"separate store scoped", false, &scope{}, 1},
+		// The hop is a DeleteEntry call, which this token may not make: the
+		// delete it sent through StreamMutateEntry keeps the local answer.
+		{"separate store stream-only token", false, &scope{methods: []string{"StreamMutateEntry"}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _ := createRouteServer(t)
@@ -149,8 +152,8 @@ func TestDeleteEntryMissAsksOwnerOnlyOnSeparateStore(t *testing.T) {
 
 			name := peerOwnedName(t, fs)
 			ctx := context.Background()
-			if tc.scoped {
-				ctx = withScopeKeepOnly(ctx)
+			if tc.scope != nil {
+				ctx = (&filerGrpcScope{}).withWriteAuthority(ctx, tc.scope)
 			}
 			resp, err := fs.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/test", Name: name})
 			if err != nil || resp.GetError() != "" {

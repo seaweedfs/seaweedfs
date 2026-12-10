@@ -1698,8 +1698,10 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	// Exclusive and conditional creates land on the write owner, and a store of
 	// its own reaches this one only through replication: a miss here is not
 	// authoritative until the owner misses too. A scoped delete goes there with
-	// the caller's token, and the owner runs the scope's checks again.
-	if err == filer_pb.ErrNotFound && !req.IsMoved && filer.HeldLock(ctx) == "" && fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
+	// the caller's token, and the owner runs the scope's checks again. The hop
+	// is a DeleteEntry call, so a token that may delete only through
+	// StreamMutateEntry keeps the local answer, as before forwarding.
+	if err == filer_pb.ErrNotFound && !req.IsMoved && filer.HeldLock(ctx) == "" && scopeAllowsMethod(ctx, filer_pb.SeaweedFiler_DeleteEntry_FullMethodName) && fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
 		unlockPath()
 		if ownerResp, handled, forwardErr := fs.forwardDeleteEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr

@@ -240,6 +240,45 @@ func TestScopedForwardAppliesInGrantAndRefusesOutsideAtOwner(t *testing.T) {
 	}
 }
 
+// The rename case above finds its source in the store both filers share, so
+// it renames locally. On a store of its own the owner may hold a source this
+// filer has not seen yet: the scoped rename then goes to the owner with the
+// caller's token, and the owner renames it in its store.
+func TestScopedRenameMissReachesOwnerStore(t *testing.T) {
+	c, key := newMovedPeerFilers(t)
+	storeB := separateStores(c)
+	p := movedKeyUnder(t, c, movedGrantDir, c.addrB)
+	ctx := context.Background()
+	now := time.Now()
+	if err := storeB.InsertEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath(movedGrantDir),
+		Attr:     filer.Attr{Mode: os.ModeDir | 0755, Mtime: now, Crtime: now},
+	}); err != nil {
+		t.Fatalf("seed %s on the owner: %v", movedGrantDir, err)
+	}
+	if err := storeB.InsertEntry(ctx, newFileEntry(string(p), 7)); err != nil {
+		t.Fatalf("seed %s on the owner: %v", p, err)
+	}
+	dir, name := p.DirAndName()
+	renamed := util.FullPath(string(p) + "-renamed")
+
+	client := peerClient(t, c, c.addrA, movedScopedToken(key, []string{movedGrantDir}, nil))
+	if _, err := client.AtomicRenameEntry(movedCtx(t), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: dir, OldName: name, NewDirectory: dir, NewName: name + "-renamed",
+	}); err != nil {
+		t.Fatalf("scoped rename of a source only the owner holds: %v", err)
+	}
+	if _, err := storeB.FindEntry(ctx, p); err != filer_pb.ErrNotFound {
+		t.Fatalf("the owner kept the source after the rename: %v", err)
+	}
+	if _, err := storeB.FindEntry(ctx, renamed); err != nil {
+		t.Fatalf("the owner has no renamed entry: %v", err)
+	}
+	if !c.absent(t, renamed) {
+		t.Fatal("the forwarding filer renamed into its own store")
+	}
+}
+
 // is_moved set by a client is refused by a filer that does not own the key,
 // and on the key's owner it is a direct write under the caller's scope.
 func TestScopedClientSetMovedRefusedOnNonOwnerDirectOnOwner(t *testing.T) {
@@ -327,6 +366,16 @@ func TestScopedMovedPosixLockKeepsGrantRules(t *testing.T) {
 	op, rng = movedLock(filer_pb.PosixLockOp_TRY_LOCK, posixlock.Write, 5)
 	if _, err := lock(peerClientFrom(t, c, c.addrA, writer, notRingMember), true, false, op, rng); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("client-set is_moved lock on the non-owner: %v, want PermissionDenied", err)
+	}
+	// The same from a ring member's address passes the marker check, but a
+	// scoped lock is still decided only in the owner's table, which holds an
+	// overlapping lock: the non-owner turns it down unapplied.
+	op, rng = movedLock(filer_pb.PosixLockOp_TRY_LOCK, posixlock.Write, 7)
+	if _, err := lock(peerClientFrom(t, c, c.addrA, writer, "127.0.0.1"), true, false, op, rng); !filer_pb.IsLockUnsettled(err) {
+		t.Fatalf("scoped is_moved lock on the non-owner from a ring member's address: %v, want lock unsettled", err)
+	}
+	if posixLockCount(c.fsA, lockKey) != 0 || posixLockCount(c.fsB, lockKey) != 1 {
+		t.Fatalf("after the turned-down lock: forwarder holds %d, owner %d, want 0 and 1", posixLockCount(c.fsA, lockKey), posixLockCount(c.fsB, lockKey))
 	}
 	op, rng = movedLock(filer_pb.PosixLockOp_UNLOCK, posixlock.Unlock, 4)
 	if _, err := lock(peerClientFrom(t, c, c.addrB, writer, notRingMember), true, false, op, rng); err != nil {

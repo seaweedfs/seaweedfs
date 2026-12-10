@@ -75,6 +75,14 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 			if err := fs.checkMovedMarker(ctx, req.IsMoved, owner); err != nil {
 				return &filer_pb.PosixLockResponse{}, err
 			}
+			if req.IsMoved && scopeKeepOnly(ctx) {
+				// Only the owner's table decides a scoped lock. A moved
+				// marker here comes from a ring that disagrees with this
+				// one, or from a client at a ring member's address; granting
+				// it from this table could overlap the owner's locks. The
+				// sender retries once the rings agree.
+				return &filer_pb.PosixLockResponse{}, filer_pb.LockUnsettledError("posix lock %s: not the owner, %s is", req.Key, owner)
+			}
 			if !req.IsMoved {
 				forwarded := &filer_pb.PosixLockRequest{
 					Key:     req.Key,

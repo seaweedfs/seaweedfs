@@ -15,6 +15,14 @@ func (s *filerGrpcScope) withWriteAuthority(ctx context.Context, sc *scope) cont
 	return context.WithValue(withScopeKeepOnly(ctx), scopeWriteAuthorityKey{}, &scopeWriteAuthority{s: s, sc: sc})
 }
 
+// scopeAllowsMethod reports whether the caller's token may call fullMethod
+// itself, so a handler can tell whether a hop that calls it on the token's
+// behalf will be admitted. Without a scoped token every method is allowed.
+func scopeAllowsMethod(ctx context.Context, fullMethod string) bool {
+	authority, _ := ctx.Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
+	return authority == nil || authority.sc == nil || authority.sc.methodAllowed(fullMethod)
+}
+
 // scopeKeepOnlyContextKey marks a handler call admitted for a scoped token.
 // It is deliberately unexported so callers cannot manufacture the marker
 // through a public context contract; the gRPC scope interceptor is the only
