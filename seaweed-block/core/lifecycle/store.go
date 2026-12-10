@@ -81,12 +81,13 @@ type FileStore struct {
 // publishLocked republishes the immutable snapshot of records. Caller holds
 // mu or owns s.
 func (s *FileStore) publishLocked() {
-	s.rev.bump()
 	m := make(map[string]VolumeRecord, len(s.records))
 	for k, r := range s.records {
 		m[k] = r
 	}
 	s.snap.Store(&m)
+	// After the snapshot: a reader that sees the new count sees the new records.
+	s.rev.bump()
 }
 
 // GetVolumeSnapshot is GetVolume without the store mutex, for the lease

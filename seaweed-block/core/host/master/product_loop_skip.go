@@ -1,6 +1,7 @@
 package master
 
 import (
+	"errors"
 	"reflect"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,10 @@ import (
 var (
 	productLoopShadowCheck     atomic.Bool
 	productLoopShadowViolation atomic.Pointer[func(string)]
+	// productLoopShadowCompared and productLoopShadowVoided count the
+	// comparisons made and those dropped because an input other than the
+	// placements moved during the pass: the denominator of "no violation".
+	productLoopShadowCompared, productLoopShadowVoided atomic.Uint64
 )
 
 // productLoopInputs is every input of the placement pass (reconcile, ready
@@ -33,10 +38,11 @@ type productLoopSkip struct {
 	// verification, which the gate and the post-probe check read.
 	placements []lifecycle.PlacementIntent
 	verified   []lifecycle.VerifiedPlacement
-	// readServers are the servers whose format reads that tick's reconcile
-	// may consult: only their entries' pruning can change its outcome by time.
-	readServers []string
-	lastFull    time.Time
+	// pruneAt is the earliest prune of a format read that tick's reconcile
+	// may consult, computed then: every input of it is in the key, and a later
+	// report only moves it later. Zero: none.
+	pruneAt  time.Time
+	lastFull time.Time
 }
 
 // productLoopInputsNow reads the inputs' counts; ok is false when one of them
@@ -72,6 +78,24 @@ func (h *Host) productLoopInputsNow(stores *LifecycleStores) (productLoopInputs,
 	return in, true
 }
 
+// productLoopPruneAt is the earliest prune of a format read reconcile may
+// consult at these inputs (productLoopSkip.pruneAt).
+func (h *Host) productLoopPruneAt(in productLoopInputs, nodes []lifecycle.NodeRegistration) time.Time {
+	servers := consultedReadServers(in.admissionLevel, nodes)
+	if h.reads == nil || len(servers) == 0 {
+		return time.Time{}
+	}
+	return h.reads.nextPrune(h.servedBy, servers)
+}
+
+// productLoopNow is the product loop's clock: time.Now, or a test's.
+func (h *Host) productLoopNow() time.Time {
+	if h.productLoopClock != nil {
+		return h.productLoopClock()
+	}
+	return time.Now()
+}
+
 // productLoopFullEvery is the longest a skip lasts: a full tick runs at
 // least this often, so an input nothing counts is acted on within it.
 func (h *Host) productLoopFullEvery() time.Duration {
@@ -90,10 +114,8 @@ func (h *Host) productLoopSkipNow(in productLoopInputs, ok bool, now time.Time) 
 	if d := h.obs.Store().NextDeadline(); !d.IsZero() && !now.Before(d) {
 		return false
 	}
-	if h.reads != nil && len(s.readServers) > 0 {
-		if d := h.reads.nextPrune(h.servedBy, s.readServers); !d.IsZero() && !now.Before(d) {
-			return false
-		}
+	if !s.pruneAt.IsZero() && !now.Before(s.pruneAt) {
+		return false
 	}
 	return true
 }
@@ -102,8 +124,8 @@ func (h *Host) productLoopSkipNow(in productLoopInputs, ok bool, now time.Time) 
 // consult for these inputs: every registered node at a nonzero admission
 // level (newWorkRefused), none at level 0. Listing a node reconcile skips only
 // adds a deadline, so the list may be wider than reconcile's reads.
-func (h *Host) consultedReadServers(nodes []lifecycle.NodeRegistration) []string {
-	if h.admissionFormatLevel() == 0 {
+func consultedReadServers(level uint32, nodes []lifecycle.NodeRegistration) []string {
+	if level == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(nodes))
@@ -126,8 +148,10 @@ func (h *Host) shadowCompare(start, end productLoopInputs, res LifecycleProductT
 	others := end
 	others.placements = start.placements
 	if others != start {
+		productLoopShadowVoided.Add(1)
 		return
 	}
+	productLoopShadowCompared.Add(1)
 	switch {
 	case start.placements != end.placements:
 		(*report)("a skipped tick would have hidden a reconciled placement")
@@ -136,4 +160,17 @@ func (h *Host) shadowCompare(start, end productLoopInputs, res LifecycleProductT
 	case !reflect.DeepEqual(verified, h.loopSkip.verified):
 		(*report)("a skipped tick would have reused a different verified set")
 	}
+}
+
+// reconcileWriteFailed reports a reconcile that failed for a reason other
+// than too few candidates: a failed placement write keeps its retry on every
+// tick, so such a tick is never the reuse point. Too few candidates follows
+// from counted inputs (the volume, the nodes), so it is.
+func reconcileWriteFailed(results []lifecycle.ReconcileResult) bool {
+	for _, r := range results {
+		if r.Err != nil && !errors.Is(r.Err, lifecycle.ErrInsufficientPlacementCandidates) {
+			return true
+		}
+	}
+	return false
 }

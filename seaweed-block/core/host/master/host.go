@@ -196,6 +196,8 @@ type Host struct {
 	noWorkChanges atomic.Uint64
 	// loopSkip is the product loop's last full no-op tick (workspaceMu held).
 	loopSkip productLoopSkip
+	// productLoopClock replaces time.Now in the product loop's skip decision (tests).
+	productLoopClock func() time.Time
 	// retirementMu serializes the background worker and explicit retirement passes.
 	// Retry times are disposable pacing, never retirement evidence. Entries
 	// exist only for current reserved volume records; no retirement history.

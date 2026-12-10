@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 
@@ -110,7 +109,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 	// safety bound and before any input's deadline, reuses that tick's
 	// placement pass: it would reconcile nothing, verify the same and ask
 	// nothing. The gate below runs on every tick either way.
-	now := time.Now()
+	now := h.productLoopNow()
 	start, countable := h.productLoopInputsNow(stores)
 	skip := h.productLoopSkipNow(start, countable, now)
 	shadow := skip && productLoopShadowCheck.Load()
@@ -120,7 +119,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 	var result LifecycleProductTickResult
 	var placements []lifecycle.PlacementIntent
 	var verified []lifecycle.VerifiedPlacement
-	var readServers []string
+	reconcileFailed := false
 	if skip {
 		placements, verified = h.loopSkip.placements, h.loopSkip.verified
 	} else {
@@ -128,9 +127,9 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		// New placements never choose a co-located node under strict journal
 		// isolation; existing placements still verify against every node.
 		reconciled := h.reconcilePlacements(stores, nodes)
+		reconcileFailed = reconcileWriteFailed(reconciled)
 		placements = h.readyPlacements(stores.Placements.ListPlacements())
 		verified = h.verifyPlacements(placements, nodes)
-		readServers = h.consultedReadServers(nodes)
 		result = LifecycleProductTickResult{
 			ReconciledVolumes:  len(reconciled),
 			VerifiedPlacements: len(verified),
@@ -223,8 +222,8 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 	// An unverified placement is no reason to run again: it becomes verified
 	// only through a counted input, and a verified one stops being so through
 	// a counted input or a deadline; the cached verified set keeps it as is.
-	if countable && start == end && !acted && result.PublishedAsks == 0 {
-		h.loopSkip = productLoopSkip{valid: true, key: end, placements: placements, verified: verified, readServers: readServers, lastFull: now}
+	if countable && start == end && !acted && result.PublishedAsks == 0 && !reconcileFailed {
+		h.loopSkip = productLoopSkip{valid: true, key: end, placements: placements, verified: verified, pruneAt: h.productLoopPruneAt(end, stores.Nodes.ListNodes()), lastFull: now}
 	}
 	return result, nil
 }

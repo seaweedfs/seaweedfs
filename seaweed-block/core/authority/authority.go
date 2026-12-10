@@ -937,6 +937,8 @@ func VolumeBridge(ctx context.Context, pub *Publisher, consumer AssignmentConsum
 }
 
 // StateRevision is the count of writes of the publisher's assignment state
-// (every line it mints, moves or drops). A reader that sees the same count
-// twice read the same lines in between.
+// (every line it mints, moves or drops) and of the lease view derived from
+// it. The view is written after the state and counted again then, so a
+// reader that saw a count before the view moved sees a newer one after: the
+// same count twice means the same lines in between.
 func (p *Publisher) StateRevision() uint64 { return p.stateChanges.Load() }

@@ -125,13 +125,14 @@ func openDeletionReservationStore(dir string, syncParent func(string) error) (*D
 // publishLocked republishes the immutable snapshot of records (token slices
 // copied). Called wherever records is assigned; caller holds mu or owns s.
 func (s *DeletionReservationStore) publishLocked() {
-	s.rev.bump()
 	m := make(map[string]DeletionReservation, len(s.records))
 	for k, r := range s.records {
 		r.Tokens = append([]string(nil), r.Tokens...)
 		m[k] = r
 	}
 	s.snap.Store(&m)
+	// After the snapshot: a reader that sees the new count sees the new records.
+	s.rev.bump()
 }
 
 // ReservedSnapshot is Reserved without the store mutex, for the lease

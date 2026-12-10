@@ -154,6 +154,8 @@ func TestMain(m *testing.M) {
 	}
 	productLoopShadowViolation.Store(&report)
 	code := m.Run()
+	fmt.Fprintf(os.Stderr, "product loop shadow check: %d comparisons, %d voided (another input moved), %d violations\n",
+		productLoopShadowCompared.Load(), productLoopShadowVoided.Load(), len(shadowViolations))
 	if len(shadowViolations) > 0 {
 		fmt.Fprintf(os.Stderr, "product loop shadow check: %d violations:\n%s\n", len(shadowViolations), strings.Join(shadowViolations, "\n"))
 		if code == 0 {
@@ -193,44 +195,170 @@ func (r *idleRig) settle(t *testing.T) {
 	t.Fatal("the loop never reached a reused pass")
 }
 
-// A change of any counted input is acted on at the next tick: the pass runs
-// in full again (its placement_verified events appear).
+// Each term of the skip key is consulted: a change of that input alone makes
+// the next tick run the full pass. setup runs before the loop settles.
 func TestSkippedTickActsOnEachCountedChange(t *testing.T) {
 	noShadow(t)
 	ctx := context.Background()
+	atLevel0 := func(t *testing.T, r *idleRig) { r.h.format.v.Store(0) }
 	for _, c := range []struct {
 		name   string
+		setup  func(t *testing.T, r *idleRig)
 		mutate func(t *testing.T, r *idleRig)
 	}{
-		{"node registered", func(t *testing.T, r *idleRig) {
+		{name: "volume created", mutate: func(t *testing.T, r *idleRig) {
+			if _, err := r.h.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "zz", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "deletion reserved", mutate: func(t *testing.T, r *idleRig) {
+			if _, err := r.h.Lifecycle().Deletions.Admit("zz", "t1"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "node registered", mutate: func(t *testing.T, r *idleRig) {
 			if _, err := r.h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-9", DataAddr: "127.0.0.1:9299", CtrlAddr: "127.0.0.1:9199"}); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"placement applied", func(t *testing.T, r *idleRig) {
+		{name: "placement applied", mutate: func(t *testing.T, r *idleRig) {
 			if _, err := r.h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "zz", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "zz", ServerID: "node-0", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica, DataAddr: "127.0.0.1:29998", CtrlAddr: "127.0.0.1:29999"}}}); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"binding registered", func(t *testing.T, r *idleRig) {
+		{name: "binding registered", mutate: func(t *testing.T, r *idleRig) {
 			if err := r.h.Lifecycle().WorkspaceBindings.Register(lifecycle.WorkspaceBinding{VolumeID: "zz", ServerID: "node-0", DataAddr: "127.0.0.1:29998", CtrlAddr: "127.0.0.1:29999"}); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"slot content changed", func(t *testing.T, r *idleRig) {
+		{name: "slot content changed", mutate: func(t *testing.T, r *idleRig) {
 			slot := r.slots["node-0"][0]
 			slot.Reachable = !slot.Reachable // a content change, whatever the rig sent
 			r.heartbeat(t, ctx, "node-0")
 		}},
+		{name: "line minted", mutate: func(t *testing.T, r *idleRig) {
+			if err := r.h.ctrl.SubmitAssignmentAsk(authority.AssignmentAsk{VolumeID: "zz", ReplicaID: "r1", DataAddr: "127.0.0.1:29998", CtrlAddr: "127.0.0.1:29999", Intent: authority.IntentBind}); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, ok := r.h.Publisher().VolumeAuthorityLine("zz"); ok {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the line for zz was never minted")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}},
+		{name: "format read reported", mutate: func(t *testing.T, r *idleRig) {
+			r.h.reads.note("node-1", "zz", "p", 1)
+		}},
+		{name: "no-work set changed", mutate: func(t *testing.T, r *idleRig) {
+			// The writers (spec retirement) store and count together.
+			r.h.noWork.Store("zz", "deleted")
+			r.h.noWorkChanges.Add(1)
+		}},
+		{name: "node co-located", mutate: func(t *testing.T, r *idleRig) {
+			if r.h.journal == nil {
+				t.Skip("no journal isolation in this build")
+			}
+			if colocated, _ := r.h.journal.observe("node-9", r.h.journal.self); !colocated {
+				t.Fatal("the store's own identity was not co-located")
+			}
+		}},
+		{name: "admission level raised", setup: atLevel0, mutate: func(t *testing.T, r *idleRig) {
+			r.h.formatFinalizing.Store(true)
+		}},
+		{name: "format level raised", setup: func(t *testing.T, r *idleRig) {
+			atLevel0(t, r)
+			r.h.formatFinalizing.Store(true) // admission stays 1 across the raise
+		}, mutate: func(t *testing.T, r *idleRig) {
+			r.h.format.v.Store(1)
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newIdleRig(t, 6, time.Minute)
+			if c.setup != nil {
+				c.setup(t, r)
+			}
 			r.settle(t)
 			c.mutate(t, r)
 			if !r.fullTick(t) {
 				t.Fatalf("the tick after %q reused the last pass", c.name)
 			}
 		})
+	}
+}
+
+// fakeLoopClock makes the product loop read *now instead of time.Now.
+func fakeLoopClock(r *idleRig) *time.Time {
+	now := time.Now()
+	r.h.workspaceMu.Lock()
+	r.h.productLoopClock = func() time.Time { return now }
+	r.h.workspaceMu.Unlock()
+	return &now
+}
+
+// settleAt moves the loop's clock to at and ticks until a tick reuses the
+// pass there: the reuse point is then at most a tick before at.
+func (r *idleRig) settleAt(t *testing.T, clock *time.Time, at time.Time) {
+	t.Helper()
+	r.h.workspaceMu.Lock()
+	*clock = at
+	r.h.workspaceMu.Unlock()
+	r.settle(t)
+}
+
+// The observation store's next deadline passing, with no heartbeat and no
+// count moving, makes the next tick full: an expiry is acted on when due,
+// not at the safety bound.
+func TestSkippedTickActsAtObservationDeadline(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 6, time.Minute)
+	clock := fakeLoopClock(r)
+	d := r.h.obs.Store().NextDeadline()
+	if d.IsZero() {
+		t.Fatal("no observation deadline to pass")
+	}
+	r.settleAt(t, clock, d.Add(-time.Second))
+	if r.fullTick(t) {
+		t.Fatal("a tick before the deadline ran the full pass")
+	}
+	r.h.workspaceMu.Lock()
+	*clock = d.Add(time.Millisecond) // well inside the safety bound (15 s)
+	r.h.workspaceMu.Unlock()
+	if !r.fullTick(t) {
+		t.Fatalf("the tick after the observation deadline %v reused the pass", d)
+	}
+}
+
+// A format read that reconcile may consult and that is pruned by time (its
+// volume not served) makes the next tick full when the prune is due.
+func TestSkippedTickActsAtFormatReadPrune(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 6, time.Minute)
+	r.h.format.v.Store(0)
+	r.h.formatFinalizing.Store(true) // admission level 1: reconcile consults reads
+	r.h.reads.note("node-1", "ghost", "p", 1)
+	time.Sleep(20 * time.Millisecond)
+	for _, n := range []string{"node-0", "node-1", "node-2"} {
+		r.heartbeat(t, context.Background(), n) // observation deadlines move past the prune
+	}
+	clock := fakeLoopClock(r)
+	prune := r.h.reads.nextPrune(r.h.servedBy, []string{"node-1"})
+	if d := r.h.obs.Store().NextDeadline(); prune.IsZero() || !prune.Before(d) {
+		t.Fatalf("prune %v not before the observation deadline %v", prune, d)
+	}
+	r.settleAt(t, clock, prune.Add(-time.Second))
+	if r.fullTick(t) {
+		t.Fatal("a tick before the prune ran the full pass")
+	}
+	r.h.workspaceMu.Lock()
+	*clock = prune.Add(time.Millisecond)
+	r.h.workspaceMu.Unlock()
+	if !r.fullTick(t) {
+		t.Fatalf("the tick after the format read's prune %v reused the pass", prune)
 	}
 }
 
