@@ -704,6 +704,9 @@ func (iter *LogFileIterator) getNext() (logEntry *filer_pb.LogEntry, err error) 
 	var n int
 	for {
 		n, err = iter.r.Read(iter.sizeBuf)
+		if err == io.EOF {
+			missingLogVolumes.found(iter.filePath)
+		}
 		if err != nil {
 			return
 		}
