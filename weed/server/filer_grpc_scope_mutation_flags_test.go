@@ -27,28 +27,78 @@ func TestScopeUnaryRenameAndLockBoundaries(t *testing.T) {
 	})
 }
 
-func TestScopeRejectsMovedMutations(t *testing.T) {
+// is_moved passes the scope: the handler acts on it only as the key's write
+// owner, where the request gets every scope check below, so it buys a client
+// nothing. The replication marker and the lock-cooling probe stay
+// filer-internal.
+func TestScopeAdmitsMovedAndRejectsInternalFlags(t *testing.T) {
 	h := newScopeHarness(t)
+	h.fake.putDir(aliceWS)
 	c := h.client(scopedToken("alice", time.Hour, []string{aliceWS}, nil))
 
-	expectScopeDenied(t, h, "DeleteEntry", "moved delete", func() error {
-		_, err := c.DeleteEntry(scopeCtx(t), &filer_pb.DeleteEntryRequest{
-			Directory: aliceWS,
-			Name:      "file",
-			IsMoved:   true,
+	expectScopeForwarded(t, h, "CreateEntry", "moved create", func() error {
+		_, err := c.CreateEntry(scopeCtx(t), &filer_pb.CreateEntryRequest{
+			Directory: aliceWS, Entry: &filer_pb.Entry{Name: "file"}, IsMoved: true,
 		})
 		return err
 	})
-	expectScopeDenied(t, h, "PosixLock", "moved lock", func() error {
+	expectScopeForwarded(t, h, "UpdateEntry", "moved update", func() error {
+		_, err := c.UpdateEntry(scopeCtx(t), &filer_pb.UpdateEntryRequest{
+			Directory: aliceWS, Entry: &filer_pb.Entry{Name: "file"}, IsMoved: true,
+		})
+		return err
+	})
+	expectScopeForwarded(t, h, "DeleteEntry", "moved delete", func() error {
+		_, err := c.DeleteEntry(scopeCtx(t), &filer_pb.DeleteEntryRequest{
+			Directory: aliceWS, Name: "file", IsMoved: true,
+		})
+		return err
+	})
+	expectScopeForwarded(t, h, "PosixLock", "moved lock", func() error {
 		_, err := c.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
 			Key:     scopePosixLockKeyPrefix + aliceWS + "/file",
+			Op:      filer_pb.PosixLockOp_TRY_LOCK,
 			IsMoved: true,
+		})
+		return err
+	})
+	// The grant still binds a moved request.
+	expectScopeDenied(t, h, "DeleteEntry", "moved delete outside the grant", func() error {
+		_, err := c.DeleteEntry(scopeCtx(t), &filer_pb.DeleteEntryRequest{
+			Directory: bobWS, Name: "file", IsMoved: true,
+		})
+		return err
+	})
+
+	expectScopeDenied(t, h, "CreateEntry", "create from another cluster", func() error {
+		_, err := c.CreateEntry(scopeCtx(t), &filer_pb.CreateEntryRequest{
+			Directory: aliceWS, Entry: &filer_pb.Entry{Name: "file"}, IsFromOtherCluster: true,
+		})
+		return err
+	})
+	expectScopeDenied(t, h, "UpdateEntry", "update from another cluster", func() error {
+		_, err := c.UpdateEntry(scopeCtx(t), &filer_pb.UpdateEntryRequest{
+			Directory: aliceWS, Entry: &filer_pb.Entry{Name: "file"}, IsFromOtherCluster: true,
+		})
+		return err
+	})
+	expectScopeDenied(t, h, "DeleteEntry", "delete from another cluster", func() error {
+		_, err := c.DeleteEntry(scopeCtx(t), &filer_pb.DeleteEntryRequest{
+			Directory: aliceWS, Name: "file", IsFromOtherCluster: true,
 		})
 		return err
 	})
 	expectScopeDenied(t, h, "PosixLock", "cooling-probe lock", func() error {
 		_, err := c.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
 			Key:          scopePosixLockKeyPrefix + aliceWS + "/file",
+			CoolingProbe: true,
+		})
+		return err
+	})
+	expectScopeDenied(t, h, "PosixLock", "moved cooling-probe lock", func() error {
+		_, err := c.PosixLock(scopeCtx(t), &filer_pb.PosixLockRequest{
+			Key:          scopePosixLockKeyPrefix + aliceWS + "/file",
+			IsMoved:      true,
 			CoolingProbe: true,
 		})
 		return err

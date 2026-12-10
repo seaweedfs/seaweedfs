@@ -72,9 +72,6 @@ func (fs *FilerServer) PosixLock(ctx context.Context, req *filer_pb.PosixLockReq
 
 	if fs.filer.Dlm != nil {
 		if owner := fs.filer.Dlm.LockRing.GetPrimary(req.Key); owner != "" && owner != fs.option.Host {
-			if !req.IsMoved && scopeKeepOnly(ctx) {
-				return &filer_pb.PosixLockResponse{}, status.Error(codes.PermissionDenied, "scoped PosixLock cannot be forwarded")
-			}
 			if err := fs.checkMovedMarker(ctx, req.IsMoved, owner); err != nil {
 				return &filer_pb.PosixLockResponse{}, err
 			}

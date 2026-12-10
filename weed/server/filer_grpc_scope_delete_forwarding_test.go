@@ -5,16 +5,17 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
-func TestScopeDeleteRefusesForwardingAndAllowsOwnerLocal(t *testing.T) {
+// A scoped delete whose key the other filer owns goes there like an unscoped
+// one; the owner's own scope checks are covered with real tokens in
+// filer_grpc_scope_peer_forward_test.go.
+func TestScopeDeleteForwardsToOwnerAndAllowsOwnerLocal(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		scoped, remote, denied bool
+		name           string
+		scoped, remote bool
 	}{
-		{name: "scoped remote owner", scoped: true, remote: true, denied: true},
+		{name: "scoped remote owner", scoped: true, remote: true},
 		{name: "scoped local owner", scoped: true},
 		{name: "unscoped remote owner", remote: true},
 	} {
@@ -37,14 +38,8 @@ func TestScopeDeleteRefusesForwardingAndAllowsOwnerLocal(t *testing.T) {
 				ctx = withScopeKeepOnly(ctx)
 			}
 			resp, err := c.fsA.DeleteEntry(ctx, req)
-			if tc.denied {
-				if status.Code(err) != codes.PermissionDenied || req.IsMoved {
-					t.Fatalf("forwarding error=%v moved=%v, want refusal before forwarding", err, req.IsMoved)
-				}
-				if got := c.stored(t, p); got != "seed" {
-					t.Fatalf("refused delete changed stored entry to %q", got)
-				}
-				return
+			if req.IsMoved != tc.remote {
+				t.Fatalf("delete forwarded=%v, want %v", req.IsMoved, tc.remote)
 			}
 			if err != nil || resp.GetError() != "" {
 				t.Fatalf("delete response=%v error=%v", resp, err)
