@@ -2,7 +2,6 @@ package repl_util
 
 import (
 	"context"
-	"fmt"
 	"io"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -25,7 +24,8 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 			return copyWithDecryption(filerSource, entry, writeFunc)
 		}
 		if entry.IsInRemoteOnly() {
-			return fmt.Errorf("cannot copy remote-only file %q from local chunk views", entry.Name)
+			glog.Warningf("skip copying remote-only file %q: its data is not cached locally", entry.Name)
+			return nil
 		}
 	}
 	return copyChunkViews(chunkViews, filerSource.LookupFileId, writeFunc, int64(filer.FileSize(entry)))

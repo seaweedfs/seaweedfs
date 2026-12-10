@@ -29,7 +29,7 @@ func TestCopyFromChunkViewsAllHole(t *testing.T) {
 
 	out.Reset()
 	entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 9}
-	if err := CopyFromChunkViews(views, nil, write, entry); err == nil || out.Len() != 0 {
+	if err := CopyFromChunkViews(views, nil, write, entry); err != nil || out.Len() != 0 {
 		t.Fatalf("remote-only file: wrote %d bytes, err = %v", out.Len(), err)
 	}
 }
