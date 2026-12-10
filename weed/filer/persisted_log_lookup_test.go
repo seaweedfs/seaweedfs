@@ -403,6 +403,57 @@ func TestReplayOfAStreamedLogFileForgetsItsMissesOnceReadWhole(t *testing.T) {
 	}
 }
 
+// A chunk fetched whole was found even when its records only decode as part
+// of the streamed file, so its earlier misses must not count toward the grace
+// of a later outage.
+func TestReplayForgetsAChunksMissesOnceItIsFetchedForStreaming(t *testing.T) {
+	const grace = 400 * time.Millisecond
+	withLogVolumeMissGrace(t, grace)
+	all := logEntriesAt(10, 20, 30, 40)
+	full := encodeLogRecords(t, all)
+	cut := len(encodeLogRecords(t, all[:2])) + 3
+	var missing atomic.Bool
+	prevLoad := loadLogFileEntriesFn
+	loadLogFileEntriesFn = func(_ *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+		if missing.Load() {
+			return nil, false, fmt.Errorf("volume 3 not found for fileId %s", chunk.GetFileIdString())
+		}
+		return decodeLogRecords(full[:cut])
+	}
+	t.Cleanup(func() { loadLogFileEntriesFn = prevLoad })
+	prevStream := newLogFileStreamReader
+	newLogFileStreamReader = func(_ *wdclient.MasterClient, _ []*filer_pb.FileChunk) io.Reader {
+		return bytes.NewReader(full)
+	}
+	t.Cleanup(func() { newLogFileStreamReader = prevStream })
+	file := logFileEntry(
+		&filer_pb.FileChunk{FileId: "3,01", Offset: 0, Size: uint64(cut), ModifiedTsNs: 45},
+		&filer_pb.FileChunk{FileId: "3,02", Offset: int64(cut), Size: uint64(len(full) - cut), ModifiedTsNs: 45},
+	)
+	replay := func() ([]int64, error) {
+		iter, v := replayQueue(nil, file)
+		return replayAll(iter, v)
+	}
+
+	start := time.Now()
+	missing.Store(true)
+	for _, at := range []time.Duration{0, grace / 2} {
+		time.Sleep(time.Until(start.Add(at)))
+		if got, err := replay(); err == nil {
+			t.Fatalf("replay at %v ended cleanly with %v, want a not-found error", at, got)
+		}
+	}
+	missing.Store(false)
+	if got, err := replay(); err != nil || fmt.Sprint(got) != fmt.Sprint([]int64{10, 20, 30, 40}) {
+		t.Fatalf("replay with the chunk back: %v, %v", got, err)
+	}
+	missing.Store(true)
+	time.Sleep(time.Until(start.Add(grace + 50*time.Millisecond)))
+	if got, err := replay(); err == nil {
+		t.Fatalf("replay ended cleanly with %v: the file was skipped on its first miss after its chunk was fetched", got)
+	}
+}
+
 // A lookup the master did not answer also reads "volume N not found", but the
 // volume may be fine. Skipping would drop the file's events for good; the
 // replay must stop instead, so the subscriber resumes from here.
