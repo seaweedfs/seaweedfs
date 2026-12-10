@@ -15,6 +15,11 @@ name = "weed_lance_worker"
 name = "weed-worker"
 path = "src/main.rs"
 
+[features]
+# TLS, JWTs, the SSE-S3 envelope and digests on the AWS-LC FIPS 140-3 module.
+# Building it needs CMake and Go.
+fips = ["seaweed-common/fips"]
+
 [dependencies]
 # Helpers the Rust volume server needs as well. A path dependency because
 # the two trees are separate cargo workspaces with no common root manifest.
