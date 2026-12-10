@@ -357,8 +357,28 @@ func TestUpdateTableRunsTheHandshake(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		commitRows(t, fs, tablePath, 2)
 	}()
+	var mu sync.Mutex
+	var published *Fence
+	fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, _ *filer_pb.CreateEntryResponse) error {
+		var written tableMetadataInternal
+		if req.Entry.Name != "t" || json.Unmarshal(req.Entry.Extended[ExtendedKeyMetadata], &written) != nil || written.MetadataLocation != v4Location {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if state, err := ingestStateOf(req.Entry); published == nil && err == nil {
+			published = &state.Fence
+		}
+		return nil
+	})
+	t.Cleanup(func() { fs.AfterCreate(nil) })
 
 	require.NoError(t, runUpdateTable(m, fs, fencedUpdateRequest(t, fs, v4Location)))
+	mu.Lock()
+	require.NotNil(t, published, "the metadata write was seen")
+	assert.Equal(t, FenceReleasing, published.State, "the metadata write publishes the fence")
+	assert.Equal(t, uint64(1), published.Epoch)
+	mu.Unlock()
 	var meta tableMetadataInternal
 	require.NoError(t, json.Unmarshal(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended[ExtendedKeyMetadata], &meta))
 	assert.Equal(t, v4Location, meta.MetadataLocation)
