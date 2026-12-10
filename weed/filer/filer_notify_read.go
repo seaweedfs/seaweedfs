@@ -767,7 +767,7 @@ func (iter *LogFileIterator) getNextCached() (logEntry *filer_pb.LogEntry, err e
 		}
 		entries, loadErr := iter.cache.getOrLoad(chunk.GetFileIdString(), int64(chunk.Size), func() ([]*filer_pb.LogEntry, bool, error) {
 			entries, cacheable, err := loadLogFileEntriesFn(iter.masterClient, chunk)
-			if err == nil {
+			if err == nil || errors.Is(err, errLogChunkIncomplete) {
 				missingLogVolumes.found(VolumeId(chunk.GetFileIdString()), chunk.GetFileIdString())
 			}
 			return entries, cacheable, err
