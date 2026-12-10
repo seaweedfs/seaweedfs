@@ -332,10 +332,12 @@ func scopeHasEntryEqual(condition *filer_pb.WriteCondition) bool {
 }
 
 // checkClientEntry admits retained chunks or chunks with valid assignment proofs.
-// A hard-link id may be retained there, or a fresh id may be introduced by an
-// update of an existing unlinked entry. Attaching another path's id is refused.
+// A hard-link id may be retained there; introducing one is refused. The
+// second name of a link can never be created under a scope (it has no stored
+// entry to retain the id from), so a fresh id would only leave the source
+// sharing a link nobody else holds, and unwritable under the scope.
 // Client signatures stay allowed so mounts can filter their own events.
-func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method, p string, e *filer_pb.Entry, condition *filer_pb.WriteCondition, chunkAuth map[string]string, allowNewHardLink bool) error {
+func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method, p string, e *filer_pb.Entry, condition *filer_pb.WriteCondition, chunkAuth map[string]string) error {
 	if err := scopeCheckEntryShape(e); err != nil {
 		return sc.deny(method, err.Error())
 	}
@@ -401,17 +403,7 @@ func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method
 	if stored != nil && bytes.Equal(stored.HardLinkId, e.HardLinkId) {
 		return nil
 	}
-	if !allowNewHardLink || stored == nil || len(stored.HardLinkId) > 0 || !scopeLooksLikeNewHardLinkId(e.HardLinkId) {
-		return sc.deny(method, fmt.Sprintf("hard link %x cannot be attached to %s", e.HardLinkId, p))
-	}
-	value, kvErr := s.backend.scopeKvGet(ctx, e.HardLinkId)
-	if kvErr != nil {
-		return sc.deny(method, fmt.Sprintf("hard link registry unavailable: %v", kvErr))
-	}
-	if len(value) > 0 {
-		return sc.deny(method, fmt.Sprintf("hard link %s already exists elsewhere", hex.EncodeToString(e.HardLinkId)))
-	}
-	return nil
+	return sc.deny(method, fmt.Sprintf("hard link %x cannot be attached to %s", e.HardLinkId, p))
 }
 
 func (s *filerGrpcScope) checkCreate(ctx context.Context, sc *scope, m string, req *filer_pb.CreateEntryRequest) error {
@@ -436,7 +428,7 @@ func (s *filerGrpcScope) checkCreate(ctx context.Context, sc *scope, m string, r
 	// CreateEntry reports precondition refusals in its coded response, also on
 	// StreamMutateEntry. Leave this check to the locked handler so mount clients
 	// recognize the verdict and fence writeback publication.
-	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), nil, req.GetChunkAuth(), false)
+	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), nil, req.GetChunkAuth())
 }
 
 func (s *filerGrpcScope) checkUpdate(ctx context.Context, sc *scope, m string, req *filer_pb.UpdateEntryRequest) error {
@@ -453,7 +445,7 @@ func (s *filerGrpcScope) checkUpdate(ctx context.Context, sc *scope, m string, r
 	if err != nil {
 		return err
 	}
-	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), req.GetCondition(), req.GetChunkAuth(), true)
+	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), req.GetCondition(), req.GetChunkAuth())
 }
 
 func (s *filerGrpcScope) checkAppend(ctx context.Context, sc *scope, m string, req *filer_pb.AppendToEntryRequest) error {
@@ -464,7 +456,7 @@ func (s *filerGrpcScope) checkAppend(ctx context.Context, sc *scope, m string, r
 	if err := s.checkAncestors(ctx, sc, m, p); err != nil {
 		return err
 	}
-	return s.checkClientEntry(ctx, sc, m, p, &filer_pb.Entry{Name: req.GetEntryName(), Chunks: req.GetChunks()}, nil, req.GetChunkAuth(), false)
+	return s.checkClientEntry(ctx, sc, m, p, &filer_pb.Entry{Name: req.GetEntryName(), Chunks: req.GetChunks()}, nil, req.GetChunkAuth())
 }
 
 // checkAncestors refuses a write at p that would make an ancestor outside the

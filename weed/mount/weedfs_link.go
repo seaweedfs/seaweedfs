@@ -286,6 +286,13 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	if err != nil {
 		glog.V(0).Infof("Link %v -> %s: %v", oldEntryPath, newEntryPath, err)
+		// A filer that does not let this client link the file (a scoped
+		// token never introduces a hard-link id) is a refusal, not an I/O
+		// failure: link(2) reports EPERM, and callers such as git and uv
+		// fall back to a copy or rename.
+		if grpcstatus.Code(err) == codes.PermissionDenied {
+			return fuse.EPERM
+		}
 		return entryCreateErrorToFuseStatus(err)
 	}
 

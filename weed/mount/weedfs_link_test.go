@@ -458,3 +458,59 @@ func TestFirstLinkRefusedWithoutALinkToTakeFails(t *testing.T) {
 		t.Fatalf("name %q was made after the refusal", server.lastEntry.GetName())
 	}
 }
+
+// Under a scoped token the filer refuses to give a file a new hard-link id.
+// Link reports EPERM rather than EIO and leaves the source as it was: no id
+// in the cache, no second name, and the next write carries no link id, so
+// the filer's shared-link rule cannot refuse it.
+func TestLinkRefusedByFilerReturnsEPERMAndLeavesSourceWritable(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+	sourcePath, sourceInode := linkTestSource(t, wfs, "src.txt", 0)
+
+	var mu sync.Mutex
+	var accepted []*filer_pb.UpdateEntryRequest
+	server.updateEntry = func(req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+		if len(req.GetEntry().GetHardLinkId()) > 0 {
+			return nil, status.Errorf(codes.PermissionDenied, "filer: UpdateEntry: hard link %x cannot be attached", req.GetEntry().GetHardLinkId())
+		}
+		mu.Lock()
+		accepted = append(accepted, proto.Clone(req).(*filer_pb.UpdateEntryRequest))
+		mu.Unlock()
+		return &filer_pb.UpdateEntryResponse{}, nil
+	}
+
+	st := wfs.Link(make(chan struct{}), &fuse.LinkIn{
+		InHeader:  fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 99, Gid: 100}}},
+		Oldnodeid: sourceInode,
+	}, "second.txt", &fuse.EntryOut{})
+	if st != fuse.EPERM {
+		t.Fatalf("Link status = %v, want EPERM", st)
+	}
+	server.mu.Lock()
+	created := server.lastEntry
+	server.mu.Unlock()
+	if created != nil {
+		t.Fatalf("name %q was created after the refusal", created.GetName())
+	}
+	if cached := cachedLink(t, wfs, sourcePath); len(cached.HardLinkId) != 0 || cached.HardLinkCounter != 0 {
+		t.Fatalf("source cached with hard link %x counter %d after the refusal", cached.HardLinkId, cached.HardLinkCounter)
+	}
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId = sourceInode
+	in.Valid, in.Mode = fuse.FATTR_MODE, 0o600
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("write to the source after the refused link: %v", code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(accepted) != 1 {
+		t.Fatalf("source updates after the refusal = %d, want 1", len(accepted))
+	}
+	if id := accepted[0].GetEntry().GetHardLinkId(); len(id) != 0 {
+		t.Fatalf("the write after the refusal carries link id %x", id)
+	}
+	if cached := cachedLink(t, wfs, sourcePath); cached.Attr.Mode.Perm() != 0o600 {
+		t.Fatalf("source mode %v after the write, want 0600", cached.Attr.Mode.Perm())
+	}
+}
