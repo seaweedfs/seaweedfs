@@ -124,4 +124,5 @@ func TestChunkStreamReaderShortChunkFailsSparseRead(t *testing.T) {
 
 	_, err = reader.ReadAt(make([]byte, 1), 3)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.ErrorIs(t, ReaderSourceError(reader), io.ErrUnexpectedEOF)
 }
