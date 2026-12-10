@@ -9,7 +9,7 @@ import (
 
 // A scoped delete whose key the other filer owns goes there like an unscoped
 // one; the owner's own scope checks are covered with real tokens in
-// filer_grpc_scope_peer_forward_test.go.
+// filer_grpc_scope_moved_forward_test.go.
 func TestScopeDeleteForwardsToOwnerAndAllowsOwnerLocal(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

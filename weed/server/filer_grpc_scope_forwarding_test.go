@@ -44,7 +44,7 @@ func scopedForwardUpdateRequest(p util.FullPath, expected *filer_pb.Entry, value
 
 // A scoped conditional write whose key the other filer owns goes there like an
 // unscoped one, marked moved; the owner's own scope checks are covered with
-// real tokens in filer_grpc_scope_peer_forward_test.go.
+// real tokens in filer_grpc_scope_moved_forward_test.go.
 func TestScopedConditionalWritesForwardToRemoteOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
