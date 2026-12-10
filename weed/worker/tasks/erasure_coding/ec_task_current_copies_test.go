@@ -34,6 +34,15 @@ type fakeCopyServer struct {
 	readonly  bool
 	persisted bool
 	deletes   int
+	// restartsAfterIdxRead drops an unpersisted readonly mark once the .idx
+	// is read, as a restart would.
+	restartsAfterIdxRead bool
+}
+
+func (f *fakeCopyServer) VolumeStatus(context.Context, *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: f.readonly}, nil
 }
 
 func (f *fakeCopyServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -55,6 +64,10 @@ func (f *fakeCopyServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream 
 	content := f.idx
 	if req.IsEcVolume {
 		content = f.ecx
+	} else {
+		f.mu.Lock()
+		f.readonly = f.readonly && (f.persisted || !f.restartsAfterIdxRead)
+		f.mu.Unlock()
 	}
 	if len(content) > 0 {
 		if err := stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content}); err != nil {
@@ -229,6 +242,22 @@ func TestDeleteOriginalVolumeDoesNotPersistReadonlyOnShardHolder(t *testing.T) {
 	require.True(t, readonly)
 	require.False(t, lateTarget.persisted)
 	require.Equal(t, 1, deletes)
+}
+
+// An unpersisted mark is lost to a restart; the copy may have taken writes
+// after its needles were checked, so it is kept.
+func TestDeleteOriginalVolumeKeepsShardHolderCopyWritableAfterCheck(t *testing.T) {
+	planned, lateTarget := startFakeCopyServer(t), startFakeCopyServer(t)
+	lateTarget.idx = indexBytes(indexEntry{key: 7, size: 100})
+	lateTarget.ecx = indexBytes(indexEntry{key: 7, size: 100})
+	lateTarget.restartsAfterIdxRead = true
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{planned, lateTarget}}
+	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), lateTarget, planned)
+
+	require.ErrorContains(t, task.deleteOriginalVolume(context.Background()), "became writable")
+
+	_, deletes := lateTarget.state()
+	require.Zero(t, deletes)
 }
 
 // The late copy was never readonly during the encode; one holding a needle
