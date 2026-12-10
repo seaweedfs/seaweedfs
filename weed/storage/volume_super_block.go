@@ -49,8 +49,21 @@ func (v *Volume) readSuperBlock() (err error) {
 		v.SuperBlock, err = super_block.ReadSuperBlock(v.DataBackend)
 	}
 	if v.volumeInfo != nil && v.volumeInfo.Replication != "" {
-		if replication, err := super_block.NewReplicaPlacementFromString(v.volumeInfo.Replication); err != nil {
-			return fmt.Errorf("Error parse volume %d replication %s : %v", v.Id, v.volumeInfo.Replication, err)
+		stored := v.volumeInfo.Replication
+		replication, parseErr := super_block.NewReplicaPlacementFromString(stored)
+		if parseErr != nil && len(stored) > 3 {
+			// Older releases ignored everything after the third character and
+			// saved the string as given, so keep reading it the same way.
+			if legacy, legacyErr := super_block.NewReplicaPlacementFromString(stored[:3]); legacyErr == nil {
+				glog.Warningf("volume %d: replication %q in .vif is too long, using %s as older releases did", v.Id, stored, legacy)
+				replication, parseErr = legacy, nil
+			}
+		}
+		if parseErr != nil {
+			// A .vif written by an older release can hold a string that is no
+			// longer accepted. Keep the volume loadable with its superblock's
+			// placement rather than refusing to mount it.
+			glog.Warningf("volume %d: ignoring replication %q in .vif: %v; keeping %s from the superblock", v.Id, stored, parseErr, v.SuperBlock.ReplicaPlacement)
 		} else {
 			v.SuperBlock.ReplicaPlacement = replication
 		}
