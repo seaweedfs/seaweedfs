@@ -102,3 +102,20 @@ func TestBucketWritesDecideOnOneRead(t *testing.T) {
 		})
 	}
 }
+
+// An absent target whose bucket cannot be read is refused rather than judged
+// without the bucket's policy.
+func TestAbsentTargetRefusedWhenTheBucketCannotBeRead(t *testing.T) {
+	fs, m := startRenameManager(t)
+	req, err := newManagerRequest(assignedCtx(), "GetTable", nil, "admin")
+	require.NoError(t, err)
+	arn, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "missing")
+	require.NoError(t, err)
+	authorize := func(client filer_pb.SeaweedFilerClient) bool {
+		return m.handler.authorizeAbsentTarget(req, NewManagerClient(client), "GetTable", renameTestBucket, "ns", "missing", arn, nil)
+	}
+
+	require.True(t, authorize(fs.Client), "a readable bucket lets the caller in")
+	unreadable := &failNthLookupClient{SeaweedFilerClient: fs.Client, target: GetTableBucketPath(renameTestBucket), nth: 1}
+	require.False(t, authorize(unreadable), "an unreadable bucket refuses")
+}
