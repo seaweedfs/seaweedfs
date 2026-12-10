@@ -388,6 +388,35 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 	}
 }
 
+// A table deleted while disabled has its channel discarded without the
+// path; a discard cut short there is finished by the sweep.
+func TestSweepFinishesTheDiscardOfADisabledTable(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	if err := Disable(ctx, h.fs.Client, testTablePath, "alice", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
+	if err := filer_pb.DoRemove(ctx, h.fs.Client, path.Dir(testTablePath), path.Base(testTablePath), true, true, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mutateChannel(ctx, h.fs.Client, h.table, func(s *State) (bool, error) {
+		s.State = StateDeleting
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !h.sweepFinds(t) {
+		t.Fatal("the sweep did not find the channel of a table deleted while disabled")
+	}
+	if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); !discarded || err != nil {
+		t.Fatalf("sweep: %v %v", discarded, err)
+	}
+	if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
+		t.Fatalf("ingest root left: %+v", e)
+	}
+}
+
 // A discard cut short after it removed the batches left the channel; the
 // sweep finishes it.
 func TestSweepFinishesADiscardCutShort(t *testing.T) {
