@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -359,6 +361,102 @@ func TestGroupDropsAMemberEndedBeforeARetry(t *testing.T) {
 	if s := h.state(t); len(s.Reservations) != 4 || s.reservation("b0") >= 0 || s.reservation("other") < 0 {
 		t.Fatalf("reservations %+v", s.Reservations)
 	}
+}
+
+// A member the group leaves out returns without waiting for the write
+// that carries the others.
+func TestGroupLetsALeftOutMemberGo(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	generation := h.state(t).Generation
+	ended, cancel := context.WithCancel(ctx)
+	returned := make(chan error, 1)
+	var writes atomic.Int32
+	var waitedOut atomic.Bool
+	h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		h.creates.record(req)
+		if req.Directory != h.table.Root() || req.Entry.GetName() != channelName {
+			return nil, nil
+		}
+		switch writes.Add(1) {
+		case 1:
+			for h.queued() < 3 || selecting() < 3 {
+				time.Sleep(time.Millisecond)
+			}
+		case 2:
+			// the group's first write: end b0 and fail the compare
+			cancel()
+			h.writeUnder(t, req, func(s *State) {
+				s.Reservations = append(s.Reservations, Reservation{BatchID: "other", Token: "other", Generation: s.Generation, DeadlineNs: h.now().Add(time.Hour).UnixNano(), Bytes: 1, After: s.Head.Sequence})
+			})
+		case 4:
+			// the retry, without b0: b0 must not wait for it
+			select {
+			case err := <-returned:
+				returned <- err
+			case <-time.After(5 * time.Second):
+				waitedOut.Store(true)
+			}
+		}
+		return nil, nil
+	})
+	defer h.fs.OnCreate(func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		h.creates.record(req)
+		return nil, nil
+	})
+	blocker := make(chan error, 1)
+	go func() {
+		_, _, err := h.in.reserve(ctx, h.table, generation, "blocker", 1)
+		blocker <- err
+	}()
+	for writes.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	others := make(chan error, 2)
+	for i := 1; i <= 2; i++ {
+		go func(i int) {
+			_, _, err := h.in.reserve(ctx, h.table, generation, fmt.Sprintf("b%d", i), 1)
+			others <- err
+		}(i)
+	}
+	// b0 queues last, so one of the others runs the group
+	for selecting() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		_, _, err := h.in.reserve(ended, h.table, generation, "b0", 1)
+		returned <- err
+	}()
+	if err := <-blocker; err != nil {
+		t.Fatalf("blocking reservation: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-others; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-returned; !errors.Is(err, context.Canceled) {
+		t.Fatalf("b0: %v", err)
+	}
+	if waitedOut.Load() {
+		t.Fatal("b0 waited for a write that left it out")
+	}
+	if s := h.state(t); s.reservation("b0") >= 0 || s.reservation("b1") < 0 || s.reservation("b2") < 0 || s.reservation("other") < 0 {
+		t.Fatalf("reservations %+v", s.Reservations)
+	}
+}
+
+// selecting is how many goroutines wait in mutate's select at a gate.
+func selecting() int {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	n := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, "rowchannel.(*Ingester).mutate(") {
+			n++
+		}
+	}
+	return n
 }
 
 // A request that ends while it waits at the gate leaves the queue, so the
