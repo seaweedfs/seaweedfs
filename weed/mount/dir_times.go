@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -148,6 +149,20 @@ func (d *dirTimes) drop(inode uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.pending, inode)
+}
+
+// moved follows the rename of the directory at oldPath, and of the directories
+// below it, in the names kept for the changes waiting: one the kernel forgets
+// before its save is saved under the name it has now.
+func (d *dirTimes) moved(oldPath, newPath util.FullPath) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for inode, change := range d.pending {
+		if rest, found := strings.CutPrefix(string(change.path), string(oldPath)); found && (rest == "" || rest[0] == '/') {
+			change.path = util.FullPath(string(newPath) + rest)
+			d.pending[inode] = change
+		}
+	}
 }
 
 // stop leaves the changes made from now on to their callers to save, before

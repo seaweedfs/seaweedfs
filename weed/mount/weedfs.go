@@ -448,6 +448,10 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		// Open files are flushed first: their buffered writes would otherwise
 		// die with the process.
 		asyncDrained := true
+		if wfs.dirTimes != nil {
+			// Requests are still served: changes from now on save their own.
+			wfs.dirTimes.stop()
+		}
 		done := make(chan struct{})
 		go func() {
 			if !wfs.flushOpenFiles() {
@@ -455,8 +459,6 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 			}
 			wfs.asyncFlushWg.Wait()
 			if wfs.dirTimes != nil {
-				// Requests are still served: later changes save their own.
-				wfs.dirTimes.stop()
 				// bounded by the wait below
 				wfs.dirTimes.saveNow(context.Background())
 			}

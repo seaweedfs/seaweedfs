@@ -482,22 +482,34 @@ const dirTimesCurrent = fuse.Status(syscall.EALREADY)
 // times (saveEntryAttributes), and a stale copy is never written back. Errors
 // are not retried: callers ignore the outcome, and retrying a write conflict
 // on a directory many writers share only adds to the conflicts. The mount
-// keeps showing times it failed to save, as with -writebackCache.
+// keeps showing times it did not save, as with -writebackCache, unless a
+// later change superseded them or the directory is gone.
 func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 	ctx := context.Background()
 	unlock := func() {}
-	defer func() { unlock() }()
+	keep := true
+	defer func() {
+		unlock()
+		if keep && wfs.inodeToPath.HasInode(inode) {
+			wfs.setDirMtime(inode, t)
+		}
+	}()
 	current, _, entry, status := wfs.maybeReadEntry(ctx, inode)
 	switch {
 	case status == fuse.OK && current == "":
-		return // removed, still open
+		keep = false // removed, still open: Rmdir kept its times
+		return
 	case status == fuse.OK:
-		if current, _, entry, unlock, status = wfs.lockNodePublication(ctx, inode, current, nil, entry); status != fuse.OK || current == "" {
+		if current, _, entry, unlock, status = wfs.lockNodePublication(ctx, inode, current, nil, entry); status != fuse.OK {
+			return
+		}
+		if current == "" {
+			keep = false
 			return
 		}
 		path = current
 	case wfs.inodeToPath.HasInode(inode):
-		return // the kernel holds it under a name that went, or the filer failed
+		return // the filer failed, or the kernel holds it under a name that went
 	default:
 		// The kernel forgot the directory: it goes by the name it had, while
 		// that still names it. A rename may have put another one there.
@@ -515,6 +527,7 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 	// dropping what only the filer holds: its extended attributes and, when the
 	// root is a bucket, the bucket's quota and the settings S3 keeps on it.
 	if string(path) == wfs.option.FilerMountRootPath || !entry.GetIsDirectory() {
+		keep = false
 		return
 	}
 	// The cached entry first, the filer's after a refused comparison.
@@ -526,12 +539,11 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 		next.Attributes.Ctime, next.Attributes.CtimeNs = t.Unix(), int32(t.Nanosecond())
 		return fuse.OK
 	}, func(live, acked *filer_pb.Entry) {})
-	if status != fuse.OK && status != dirTimesCurrent {
-		glog.V(1).Infof("save times of directory %s: %v", path, status)
-		if wfs.inodeToPath.HasInode(inode) {
-			wfs.setDirMtime(inode, t)
-		}
+	if status == fuse.OK || status == dirTimesCurrent {
+		keep = false
+		return
 	}
+	glog.V(1).Infof("save times of directory %s: %v", path, status)
 }
 
 // changedBefore reports whether the entry records no change at t or later: its

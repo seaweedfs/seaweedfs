@@ -349,6 +349,61 @@ func TestDirTimesKeptAfterFailuresAreTheLatest(t *testing.T) {
 	}
 }
 
+// A directory that cannot be read when its save comes keeps showing its times.
+func TestDirTimesAreKeptWhenTheDirectoryCannotBeRead(t *testing.T) {
+	wfs, fake, inode := newDirTimesWFS(t)
+	wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+	shown, _ := wfs.dirMtimeOverlay(inode)
+	// The mount's copy is gone, and the filer fails to read the entry.
+	if err := wfs.metaCache.DeleteEntry(context.Background(), util.FullPath("/dir")); err != nil {
+		t.Fatal(err)
+	}
+	wfs.inodeToPath.InvalidateChildrenCache(util.FullPath("/"))
+	fake.mu.Lock()
+	fake.lookupErr = status.Error(codes.Internal, "store read failed")
+	fake.mu.Unlock()
+
+	saveDirTimesNow(t, wfs)
+	if _, updates := storedDir(fake); updates != 0 {
+		t.Fatalf("%d updates", updates)
+	}
+	if got, ok := wfs.dirMtimeOverlay(inode); !ok || !got.Equal(shown) {
+		t.Fatalf("the mount shows %v %v, want the change's %v kept", got, ok, shown)
+	}
+}
+
+// A directory renamed while its change waits keeps the change under its new
+// name, for the save of a directory the kernel forgets.
+func TestRenameKeepsTheNameOfAWaitingDirectoryCurrent(t *testing.T) {
+	wfs, fake, checkpoints, _ := newRenameRaceWFS(t)
+	fake.mu.Lock()
+	fake.entries["/checkpoints/run"] = &filer_pb.Entry{
+		Name:        "run",
+		IsDirectory: true,
+		Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0o777 | 1<<31), Uid: 123, Gid: 456, Mtime: 1, Crtime: 1},
+	}
+	fake.mu.Unlock()
+	run := wfs.inodeToPath.Lookup("/checkpoints/run", time.Now().Unix(), true, false, 0, true)
+	saves := make(chan savedDirTimes, 16)
+	wfs.dirTimes = newDirTimes(recordSaves(saves), time.Hour)
+	wfs.dirTimes.touch(run, "/checkpoints/run", time.Now())
+
+	if code := renameFile(wfs, checkpoints, checkpoints, "run", "done"); code != fuse.OK {
+		t.Fatalf("rename: %v", code)
+	}
+	if err := wfs.dirTimes.saveNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if s := receiveSave(t, saves); s.inode == run {
+			if s.path != "/checkpoints/done" {
+				t.Fatalf("saved under %s, want /checkpoints/done", s.path)
+			}
+			return
+		}
+	}
+}
+
 // Past dirTimesMaxPending directories waiting, a change saves its directory
 // before it returns, as every change did before.
 func TestDirTimesPastTheLimitAreSavedByTheChange(t *testing.T) {

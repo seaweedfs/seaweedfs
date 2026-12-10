@@ -57,7 +57,8 @@ func TestRmdirRefusedByTheFiler(t *testing.T) {
 }
 
 // Removing a directory forgets its change waiting for a save: a directory made
-// at its name in the same second can be given its inode.
+// at its name in the same second can be given its inode. The directory, still
+// open, keeps showing the change's times.
 func TestRmdirDropsTheDirectoryTimesOfTheDirectory(t *testing.T) {
 	wfs, _ := newCreateTestWFS(t)
 	fake := &renameRaceFiler{entries: map[util.FullPath]*filer_pb.Entry{}}
@@ -73,11 +74,21 @@ func TestRmdirDropsTheDirectoryTimesOfTheDirectory(t *testing.T) {
 	wfs.dirTimes = newDirTimes(func(inode uint64, _ util.FullPath, _ time.Time) { saved <- inode }, time.Hour)
 	dir := wfs.inodeToPath.Lookup("/d", time.Now().Unix(), true, false, 0, true)
 	sub := wfs.inodeToPath.Lookup("/d/sub", time.Now().Unix(), true, false, 0, true)
-	wfs.dirTimes.touch(sub, "/d/sub", time.Now())
+	changed := time.Now()
+	wfs.dirTimes.touch(sub, "/d/sub", changed)
 
 	header := callerHeader(dir, 0, 0)
 	if code := wfs.Rmdir(make(chan struct{}), &header, "sub"); code != fuse.OK {
 		t.Fatalf("Rmdir = %v", code)
+	}
+	in := &fuse.GetAttrIn{}
+	in.NodeId = sub
+	var out fuse.AttrOut
+	if code := wfs.GetAttr(nil, in, &out); code != fuse.OK {
+		t.Fatalf("GetAttr of the open directory: %v", code)
+	}
+	if out.Mtime != uint64(changed.Unix()) || out.Mtimensec != uint32(changed.Nanosecond()) {
+		t.Fatalf("the open directory shows mtime %d.%d, want the change's %d.%d", out.Mtime, out.Mtimensec, changed.Unix(), changed.Nanosecond())
 	}
 	if err := wfs.dirTimes.saveNow(context.Background()); err != nil {
 		t.Fatal(err)

@@ -212,6 +212,29 @@ func TestDirTimesDropForgetsTheChange(t *testing.T) {
 	}
 }
 
+// A rename of a directory, or of one above it, renames the name kept for its
+// change; a name that only begins the same way stays.
+func TestDirTimesMovedFollowsARename(t *testing.T) {
+	saves := make(chan savedDirTimes, 16)
+	d := newDirTimes(recordSaves(saves), time.Hour)
+	at := time.Unix(1000, 0)
+	d.touch(1, "/a", at)
+	d.touch(2, "/a/b", at)
+	d.touch(3, "/ab", at)
+	d.moved("/a", "/z")
+	if err := d.saveNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := map[uint64]util.FullPath{}
+	for range 3 {
+		s := receiveSave(t, saves)
+		got[s.inode] = s.path
+	}
+	if got[1] != "/z" || got[2] != "/z/b" || got[3] != "/ab" {
+		t.Fatalf("saved under %v, want /z, /z/b and /ab", got)
+	}
+}
+
 // After stop, changes are left to the caller, and those before are saved.
 func TestDirTimesStopLeavesLaterChangesToTheCaller(t *testing.T) {
 	saves := make(chan savedDirTimes, 16)
