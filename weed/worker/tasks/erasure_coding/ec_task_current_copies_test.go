@@ -30,15 +30,17 @@ type fakeCopyServer struct {
 	idx     []byte
 	ecx     []byte
 
-	mu       sync.Mutex
-	readonly bool
-	deletes  int
+	mu        sync.Mutex
+	readonly  bool
+	persisted bool
+	deletes   int
 }
 
-func (f *fakeCopyServer) VolumeMarkReadonly(context.Context, *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+func (f *fakeCopyServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.readonly = true
+	f.persisted = f.persisted || req.Persist
 	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
 }
 
@@ -206,9 +208,27 @@ func TestDeleteOriginalVolumeDeletesCopyOutsidePlan(t *testing.T) {
 	require.Equal(t, 1, plannedDeletes)
 	lateReadonly, lateDeletes := late.state()
 	require.True(t, lateReadonly, "the late copy is fenced before it is checked")
+	require.True(t, late.persisted)
 	require.Equal(t, 1, lateDeletes)
 	_, targetDeletes := target.state()
 	require.Zero(t, targetDeletes, "an EC-only holder gets no regular VolumeDelete")
+}
+
+// A persisted readonly mark rewrites <base>.vif, which a disk holding shards
+// shares with the EC volume, dropping its EC config.
+func TestDeleteOriginalVolumeDoesNotPersistReadonlyOnShardHolder(t *testing.T) {
+	planned, lateTarget := startFakeCopyServer(t), startFakeCopyServer(t)
+	lateTarget.idx = indexBytes(indexEntry{key: 7, size: 100})
+	lateTarget.ecx = indexBytes(indexEntry{key: 7, size: 100})
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{planned, lateTarget}}
+	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), lateTarget, planned)
+
+	require.NoError(t, task.deleteOriginalVolume(context.Background()))
+
+	readonly, deletes := lateTarget.state()
+	require.True(t, readonly)
+	require.False(t, lateTarget.persisted)
+	require.Equal(t, 1, deletes)
 }
 
 // The late copy was never readonly during the encode; one holding a needle
