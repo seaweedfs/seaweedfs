@@ -35,15 +35,18 @@ func Disable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath,
 		delete(entry.Extended, filer_pb.ExtLockRequiredKey)
 		return nil
 	})
+	// the release outlives the command's cancellation: once unmarked, a
+	// retry finds the table not enabled and cannot finish it
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockWait)
+	defer cancel()
 	if err != nil {
-		if releaseErr := s3tables.ReleaseFence(context.WithoutCancel(ctx), client, tablePath, hold.State); releaseErr != nil {
+		if releaseErr := s3tables.ReleaseFence(releaseCtx, client, tablePath, hold.State); releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}
 		return fmt.Errorf("disable ingestion on %s: %w", tablePath, err)
 	}
-	// unmarked now: the release leaves the channel closed, and a retry
-	// would find the table not enabled, so the release must not stop early
-	return s3tables.ReleaseFence(context.WithoutCancel(ctx), client, tablePath, hold.State)
+	// unmarked now: the release leaves the channel closed
+	return s3tables.ReleaseFence(releaseCtx, client, tablePath, hold.State)
 }
 
 // Status is a table's row ingestion as the catalog and the channel record it.
