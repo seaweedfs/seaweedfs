@@ -38,7 +38,7 @@ type commandFsVerify struct {
 	verbose            *bool
 	metadataFromLog    *bool
 	pruneEntries       *bool
-	restore            *restoreSource
+	restore            needleSource
 	uploadRestored     restoreUploadFn
 	concurrency        *int
 	modifyTimeAgoAtSec int64
@@ -102,12 +102,14 @@ func (c *commandFsVerify) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 	}
 
 	if *restoreFrom != "" {
-		if c.restore, err = openRestoreSource(*restoreFrom); err != nil {
-			return fmt.Errorf("open restore source: %w", err)
+		source, openErr := openRestoreSource(*restoreFrom)
+		if openErr != nil {
+			return fmt.Errorf("open restore source: %w", openErr)
 		}
+		c.restore = source
 		c.uploadRestored = c.uploadRestoredBytes
 		defer func() {
-			c.restore.Close()
+			source.Close()
 			c.restore = nil
 		}()
 	}

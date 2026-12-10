@@ -30,6 +30,12 @@ func restoreSourceMayHold(err error) bool {
 	return errors.As(err, new(restoreSourceMayHoldError))
 }
 
+// needleSource holds the intact needles a repair copies to new file ids.
+type needleSource interface {
+	readNeedle(vid needle.VolumeId, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error)
+	collection(vid needle.VolumeId) string
+}
+
 // restoreSource reads needles from regular volume files left on disk outside
 // any volume server, <collection>_<vid>.dat/.idx or <vid>.dat/.idx.
 type restoreSource struct {
@@ -190,4 +196,11 @@ func (s *restoreSource) readNeedle(vid needle.VolumeId, key types.NeedleId, cook
 		return nil, fmt.Errorf("needle %s in %s has cookie %08x, want %08x", key, v.datPath, uint32(n.Cookie), uint32(cookie))
 	}
 	return n, nil
+}
+
+func (s *restoreSource) collection(vid needle.VolumeId) string {
+	if v, found := s.volumes[vid]; found {
+		return v.collection
+	}
+	return ""
 }

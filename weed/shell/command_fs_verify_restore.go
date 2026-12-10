@@ -219,7 +219,7 @@ func (c *commandFsVerify) readRestorableNeedle(chunk *filer_pb.FileChunk) (*need
 	if err := checkRestoredContent(chunk, n); err != nil {
 		return nil, "", err
 	}
-	return n, c.restore.volumes[vid].collection, nil
+	return n, c.restore.collection(vid), nil
 }
 
 // checkRestoredContent compares the needle's content with what the chunk
