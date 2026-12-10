@@ -61,4 +61,14 @@ func TestFileReaderSizesByEntry(t *testing.T) {
 	data, err = io.ReadAll(NewFileReader(nil, entry))
 	require.NoError(t, err)
 	assert.Empty(t, data, "a remote-only entry has no local data to read")
+
+	cached := &filer_pb.Entry{
+		Chunks:      []*filer_pb.FileChunk{{FileId: "1,aa", Offset: 0, Size: 2}},
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 2, Mtime: 50},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 9, RemoteMtime: 100},
+	}
+	require.Equal(t, uint64(9), FileSize(cached))
+	size, err := NewFileReader(nil, cached).(*ChunkStreamReader).Seek(0, io.SeekEnd)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), size, "a stale remote size does not extend the local data")
 }

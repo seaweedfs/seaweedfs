@@ -129,7 +129,7 @@ func NewFileReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry) io.R
 	}
 	reader := NewChunkStreamReader(filerClient, entry.GetChunks())
 	if !entry.IsInRemoteOnly() {
-		reader.readHolesAsZeros(int64(FileSize(entry)))
+		reader.readHolesAsZeros(int64(maxUint64(TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
 	}
 	return reader
 }
