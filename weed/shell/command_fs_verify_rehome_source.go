@@ -31,6 +31,8 @@ type liveVolume struct {
 type liveVolumeCopy struct {
 	server   pb.ServerAddress
 	version  needle.Version
+	revision uint32
+	idxSize  uint64
 	needles  map[types.NeedleId]restoreNeedleLocation
 	indexErr error
 }
@@ -71,9 +73,27 @@ func (s *liveNeedleSource) readNeedle(vid needle.VolumeId, key types.NeedleId, c
 	return nil, err
 }
 
+// readCopyNeedle reads through the copy's cached .idx, read again once when
+// the copy was compacted or written to since: the volume keeps taking writes.
 func (s *liveNeedleSource) readCopyNeedle(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error) {
+	n, err := s.readIndexedNeedle(vid, c, key, cookie)
+	if err == nil || c.indexErr != nil {
+		return n, err
+	}
+	if current, statusErr := s.readCopyStatus(vid, c.server); statusErr != nil || current.CompactionRevision == c.revision && current.IdxFileSize == c.idxSize {
+		return n, err
+	}
+	fresh := &liveVolumeCopy{server: c.server}
+	if loadErr := s.loadCopyIndex(vid, fresh); loadErr != nil {
+		return nil, restoreSourceMayHoldError{fmt.Errorf("volume %d on %s changed, re-read its .idx: %w", vid, c.server, loadErr)}
+	}
+	*c = *fresh
+	return s.readIndexedNeedle(vid, c, key, cookie)
+}
+
+func (s *liveNeedleSource) readIndexedNeedle(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error) {
 	if c.needles == nil && c.indexErr == nil {
-		c.version, c.needles, c.indexErr = s.loadCopyIndex(vid, c.server)
+		c.indexErr = s.loadCopyIndex(vid, c)
 	}
 	if c.indexErr != nil {
 		return nil, restoreSourceMayHoldError{fmt.Errorf("volume %d on %s: %w", vid, c.server, c.indexErr)}
@@ -137,12 +157,20 @@ func (s *liveNeedleSource) readCopyRecord(vid needle.VolumeId, c *liveVolumeCopy
 	return n, nil
 }
 
+func (s *liveNeedleSource) readCopyStatus(vid needle.VolumeId, server pb.ServerAddress) (status *volume_server_pb.ReadVolumeFileStatusResponse, err error) {
+	err = operation.WithVolumeServerClient(false, server, s.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		status, err = client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: uint32(vid)})
+		return err
+	})
+	return status, err
+}
+
 // loadCopyIndex reads the copy's needle version and its .idx as of the
 // copy's current compaction revision.
-func (s *liveNeedleSource) loadCopyIndex(vid needle.VolumeId, server pb.ServerAddress) (needle.Version, map[types.NeedleId]restoreNeedleLocation, error) {
+func (s *liveNeedleSource) loadCopyIndex(vid needle.VolumeId, c *liveVolumeCopy) error {
 	var status *volume_server_pb.ReadVolumeFileStatusResponse
 	var idxBytes bytes.Buffer
-	err := operation.WithVolumeServerClient(true, server, s.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+	err := operation.WithVolumeServerClient(true, c.server, s.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 		var err error
 		status, err = client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: uint32(vid)})
 		if err != nil {
@@ -176,11 +204,12 @@ func (s *liveNeedleSource) loadCopyIndex(vid needle.VolumeId, server pb.ServerAd
 		}
 	})
 	if err != nil {
-		return 0, nil, err
+		return err
 	}
 	needles, err := readRestoreIndex(bytes.NewReader(idxBytes.Bytes()), int64(idxBytes.Len()), fmt.Sprintf("volume %d .idx", vid))
 	if err != nil {
-		return 0, nil, err
+		return err
 	}
-	return needle.Version(status.Version), needles, nil
+	c.version, c.revision, c.idxSize, c.needles = needle.Version(status.Version), status.CompactionRevision, status.IdxFileSize, needles
+	return nil
 }

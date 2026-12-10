@@ -26,7 +26,9 @@ type liveSourceTestVolumeServer struct {
 	fsVerifyTestVolumeServer
 	vid         uint32
 	idx, dat    []byte
+	revision    uint32
 	unavailable bool
+	copyFails   bool
 	idxCopies   int
 	blobReads   int
 }
@@ -55,17 +57,24 @@ func (s *liveSourceTestVolumeServer) ReadVolumeFileStatus(_ context.Context, req
 		VolumeId:           s.vid,
 		IdxFileSize:        uint64(len(s.idx)),
 		DatFileSize:        uint64(len(s.dat)),
-		CompactionRevision: 3,
+		CompactionRevision: s.compactionRevision(),
 		Collection:         "pics",
 		Version:            uint32(needle.GetCurrentVersion()),
 	}, nil
+}
+
+func (s *liveSourceTestVolumeServer) compactionRevision() uint32 {
+	return max(s.revision, 3)
 }
 
 func (s *liveSourceTestVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
 	if req.VolumeId != s.vid || req.Ext != ".idx" || req.IsEcVolume || req.Collection != "pics" {
 		return fmt.Errorf("unexpected copy %+v", req)
 	}
-	if req.CompactionRevision != 3 {
+	if s.copyFails {
+		return status.Error(codes.Unavailable, "connection reset")
+	}
+	if req.CompactionRevision != s.compactionRevision() {
 		return fmt.Errorf("volume %d is compacted", req.VolumeId)
 	}
 	s.idxCopies++
@@ -170,5 +179,59 @@ func TestLiveNeedleSourceRejectsCorruptedNeedle(t *testing.T) {
 	})
 	if _, err := source.readNeedle(7, 1, 0x11); !errors.Is(err, needle.ErrorCorrupted) {
 		t.Fatalf("got %v, want a CRC failure", err)
+	}
+}
+
+func TestLiveNeedleSourceRereadsChangedIndex(t *testing.T) {
+	dir := t.TempDir()
+	volumeFiles := func(name string, needles ...uint64) *liveSourceTestVolumeServer {
+		base := filepath.Join(dir, name)
+		v := newTestRestoreVolume(t, base)
+		for _, key := range needles {
+			v.write(key, uint32(key)*0x11, []byte(fmt.Sprintf("needle %d", key)), false)
+		}
+		v.close()
+		return newLiveSourceTestVolumeServer(t, 7, base)
+	}
+	live := volumeFiles("loaded", 1, 2)
+	source := newLiveNeedleSource(grpc.WithTransportCredentials(insecure.NewCredentials()), map[uint32]*shadowedVolume{
+		7: {collection: "pics", regular: []pb.ServerAddress{startLiveSourceTestServer(t, live)}},
+	})
+	read := func(key uint64, wantCopies int) {
+		t.Helper()
+		n, err := source.readNeedle(7, types.NeedleId(key), types.Cookie(uint32(key)*0x11))
+		if err != nil {
+			t.Fatalf("needle %d: %v", key, err)
+		}
+		if want := fmt.Sprintf("needle %d", key); string(n.Data) != want {
+			t.Errorf("needle %d holds %q, want %q", key, n.Data, want)
+		}
+		if live.idxCopies != wantCopies {
+			t.Errorf("needle %d: .idx copied %d times, want %d", key, live.idxCopies, wantCopies)
+		}
+	}
+	read(1, 1)
+
+	// written after the .idx was read; a failed re-read keeps the cached one
+	appended := volumeFiles("appended", 1, 2, 3)
+	live.idx, live.dat, live.copyFails = appended.idx, appended.dat, true
+	if _, err := source.readNeedle(7, 3, 0x33); !restoreSourceMayHold(err) {
+		t.Errorf("needle 3 with the .idx unreadable: got %v, want a may-hold error", err)
+	}
+	read(2, 1)
+	live.copyFails = false
+	read(3, 2)
+
+	// compaction dropped needle 1 and moved the others
+	compacted := volumeFiles("compacted", 2, 3)
+	live.idx, live.dat, live.revision = compacted.idx, compacted.dat, 4
+	read(2, 3)
+
+	// an unchanged copy is not copied again for a key it lacks
+	if _, err := source.readNeedle(7, 9, 0x99); !errors.Is(err, errNotInRestoreSource) {
+		t.Errorf("unknown key: got %v, want errNotInRestoreSource", err)
+	}
+	if live.idxCopies != 3 {
+		t.Errorf(".idx copied %d times, want 3", live.idxCopies)
 	}
 }
