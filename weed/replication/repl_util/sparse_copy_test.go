@@ -32,6 +32,16 @@ func TestCopyFromChunkViewsAllHole(t *testing.T) {
 	if err := CopyFromChunkViews(views, nil, write, entry); err != nil || out.Len() != 0 {
 		t.Fatalf("remote-only file: wrote %d bytes, err = %v", out.Len(), err)
 	}
+
+	out.Reset()
+	cached := &filer_pb.Entry{
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 2, Mtime: 50},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 9, RemoteMtime: 100},
+		Chunks:      []*filer_pb.FileChunk{{FileId: "1,aa", Offset: 0, Size: 2}},
+	}
+	if err := CopyFromChunkViews(views, nil, write, cached); err != nil || out.Len() != 2 {
+		t.Fatalf("cached file with a stale remote size: wrote %d bytes, err = %v", out.Len(), err)
+	}
 }
 
 func TestCopyChunkViewsPreservesGaps(t *testing.T) {

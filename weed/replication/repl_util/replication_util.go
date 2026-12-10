@@ -28,7 +28,7 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 			return nil
 		}
 	}
-	return copyChunkViews(chunkViews, filerSource.LookupFileId, writeFunc, int64(filer.FileSize(entry)))
+	return copyChunkViews(chunkViews, filerSource.LookupFileId, writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
 }
 
 func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, writeFunc func(data []byte) error) error {
