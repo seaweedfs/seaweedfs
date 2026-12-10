@@ -192,6 +192,10 @@ type Host struct {
 	specDesired map[string]bool
 	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.
 	noWork sync.Map
+	// noWorkChanges counts Store and Delete of noWork (the product loop's skip key).
+	noWorkChanges atomic.Uint64
+	// loopSkip is the product loop's last full no-op tick (workspaceMu held).
+	loopSkip productLoopSkip
 	// retirementMu serializes the background worker and explicit retirement passes.
 	// Retry times are disposable pacing, never retirement evidence. Entries
 	// exist only for current reserved volume records; no retirement history.

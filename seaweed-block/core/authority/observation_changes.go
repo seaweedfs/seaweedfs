@@ -173,5 +173,8 @@ func (s *ObservationStore) expireDueLocked(now time.Time) bool {
 			due = true
 		}
 	}
+	if due {
+		s.changes++
+	}
 	return due
 }

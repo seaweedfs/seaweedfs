@@ -66,6 +66,8 @@ type VolumeRecord struct {
 
 // FileStore persists one JSON record per volume ID.
 type FileStore struct {
+	// rev counts committed changes (Revision).
+	rev                  changeCount
 	mu                   sync.Mutex
 	dir                  string
 	writeErr             error // a failed put requires reopen before another mutation
@@ -79,6 +81,7 @@ type FileStore struct {
 // publishLocked republishes the immutable snapshot of records. Caller holds
 // mu or owns s.
 func (s *FileStore) publishLocked() {
+	s.rev.bump()
 	m := make(map[string]VolumeRecord, len(s.records))
 	for k, r := range s.records {
 		m[k] = r

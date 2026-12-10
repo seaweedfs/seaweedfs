@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 
@@ -105,32 +106,62 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		h.workspaceMu.Unlock()
 		return LifecycleProductTickResult{}, nil
 	}
-	nodes := stores.Nodes.ListNodes()
-	// New placements never choose a co-located node under strict journal
-	// isolation; existing placements still verify against every node.
-	reconciled := h.reconcilePlacements(stores, nodes)
-	placements := h.readyPlacements(stores.Placements.ListPlacements())
-	verified := h.verifyPlacements(placements, nodes)
-	result := LifecycleProductTickResult{
-		ReconciledVolumes:  len(reconciled),
-		VerifiedPlacements: len(verified),
+	// A tick whose counted inputs equal the last full no-op tick's, inside the
+	// safety bound and before any input's deadline, reuses that tick's
+	// placement pass: it would reconcile nothing, verify the same and ask
+	// nothing. The gate below runs on every tick either way.
+	now := time.Now()
+	start, countable := h.productLoopInputsNow(stores)
+	skip := h.productLoopSkipNow(start, countable, now)
+	shadow := skip && productLoopShadowCheck.Load()
+	if shadow {
+		skip = false
 	}
-	h.recordPlacementVerifiedEvents(verified)
+	var result LifecycleProductTickResult
+	var placements []lifecycle.PlacementIntent
+	var verified []lifecycle.VerifiedPlacement
+	var readServers []string
+	if skip {
+		placements, verified = h.loopSkip.placements, h.loopSkip.verified
+	} else {
+		nodes := stores.Nodes.ListNodes()
+		// New placements never choose a co-located node under strict journal
+		// isolation; existing placements still verify against every node.
+		reconciled := h.reconcilePlacements(stores, nodes)
+		placements = h.readyPlacements(stores.Placements.ListPlacements())
+		verified = h.verifyPlacements(placements, nodes)
+		readServers = h.consultedReadServers(stores, nodes)
+		result = LifecycleProductTickResult{
+			ReconciledVolumes:  len(reconciled),
+			VerifiedPlacements: len(verified),
+		}
+		if !shadow {
+			h.recordPlacementVerifiedEvents(verified)
+		}
+	}
 	h.workspaceMu.Unlock()
 	submitted, probeCount, blockedCount, directAsks, err := h.submitPlacementSnapshots(placements)
 	h.workspaceMu.Lock()
 	defer h.workspaceMu.Unlock()
+	acted := submitted || len(directAsks) > 0
+	// Only a full tick that ends here without acting becomes the reuse point.
+	h.loopSkip.valid = h.loopSkip.valid && skip && !acted
 	if err != nil {
 		return result, err
 	}
 	// A remote probe may have overlapped a placement/move/delete. Never use
 	// its captured intent after that local intent has changed.
 	if !reflect.DeepEqual(placements, h.readyPlacements(stores.Placements.ListPlacements())) {
+		h.loopSkip.valid = false
 		return result, nil
 	}
-	verified = h.verifyPlacements(placements, stores.Nodes.ListNodes())
 	result.PromotionProbes += probeCount
 	result.PromotionBlocked += blockedCount
+	if skip && !acted {
+		return result, nil
+	}
+	// A skipped tick whose gate acted runs the rest in full; so does the next.
+	verified = h.verifyPlacements(placements, stores.Nodes.ListNodes())
 	if submitted {
 		result.PublishedAsks++
 	}
@@ -181,6 +212,16 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 			}
 			result.PublishedAsks++
 		}
+	}
+	if skip {
+		return result, nil
+	}
+	end, _ := h.productLoopInputsNow(stores)
+	if shadow {
+		h.shadowCompare(start, end, result, verified)
+	}
+	if countable && start == end && !acted && result.PublishedAsks == 0 && result.SkippedUnverified == 0 {
+		h.loopSkip = productLoopSkip{valid: true, key: end, placements: placements, verified: verified, readServers: readServers, lastFull: now}
 	}
 	return result, nil
 }

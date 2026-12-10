@@ -49,6 +49,8 @@ type DeletionReservation struct {
 
 // DeletionReservationStore persists the reservations as one JSON document.
 type DeletionReservationStore struct {
+	// rev counts committed changes (Revision).
+	rev     changeCount
 	mu      sync.Mutex
 	dir     string
 	records map[string]DeletionReservation
@@ -123,6 +125,7 @@ func openDeletionReservationStore(dir string, syncParent func(string) error) (*D
 // publishLocked republishes the immutable snapshot of records (token slices
 // copied). Called wherever records is assigned; caller holds mu or owns s.
 func (s *DeletionReservationStore) publishLocked() {
+	s.rev.bump()
 	m := make(map[string]DeletionReservation, len(s.records))
 	for k, r := range s.records {
 		r.Tokens = append([]string(nil), r.Tokens...)

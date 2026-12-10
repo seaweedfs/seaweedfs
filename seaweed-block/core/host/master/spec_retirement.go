@@ -103,6 +103,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 	h.noWork.Range(func(key, _ any) bool {
 		if !current[key.(string)] {
 			h.noWork.Delete(key)
+			h.noWorkChanges.Add(1)
 		}
 		return true
 	})
@@ -178,6 +179,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 			continue
 		}
 		h.noWork.Store(id, state)
+		h.noWorkChanges.Add(1)
 		h.workspaceMu.Lock()
 		retire := h.specDesired != nil && !h.specDesired[id] && state == layout.StateDeleted
 		if retire {
@@ -204,6 +206,7 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 				retiredAt := time.Now() // the last removal's write completed
 				retired++
 				h.noWork.Delete(id)
+				h.noWorkChanges.Add(1)
 				delete(h.retirementNext, id)
 				h.log.Printf("blockmaster: retired spec-removed volume metadata volume=%q head_state=%s reservation=committed", id, state)
 				h.logDeleteStep(deleteStepRetired, id, reservation.Tokens, epoch, "retired", retiredAt)
@@ -284,6 +287,7 @@ func (h *Host) refreshHostDeletionProofs(ctx context.Context, server string) err
 		}
 		if state == layout.StateDeleting || state == layout.StateDeleted {
 			h.noWork.Store(id, state)
+			h.noWorkChanges.Add(1)
 		}
 	}
 	return ctx.Err()

@@ -1,0 +1,281 @@
+package master
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/authority"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
+	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// idleRig is a format level 1 cluster built through the production RPC path:
+// three nodes, each volume RF1 with a workspace binding, placed, reported and
+// assigned. Once every line is minted, nothing changes.
+type idleRig struct {
+	h      *Host
+	conn   *grpc.ClientConn
+	vols   []string
+	server map[string]string
+	slots  map[string][]*control.HeartbeatSlot
+}
+
+func newIdleRig(t *testing.T, volumes int, window time.Duration) *idleRig {
+	t.Helper()
+	h, err := New(Config{Freshness: authority.FreshnessConfig{FreshnessWindow: window}, Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume, WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) { return authority.WorkspaceHead{}, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Start()
+	t.Cleanup(func() { closeTestMaster(t, h) })
+	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	r := &idleRig{h: h, conn: conn, server: map[string]string{}, slots: map[string][]*control.HeartbeatSlot{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	nodes := []string{"node-0", "node-1", "node-2"}
+	for i, n := range nodes {
+		if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: n, DataAddr: fmt.Sprintf("127.0.0.1:%d", 9200+i), CtrlAddr: fmt.Sprintf("127.0.0.1:%d", 9100+i)}); err != nil {
+			t.Fatal(err)
+		}
+		r.heartbeat(t, ctx, n)
+	}
+	ws := control.NewWorkspaceServiceClient(conn)
+	for i := 0; i < volumes; i++ {
+		vol := fmt.Sprintf("v%03d", i)
+		node := nodes[i%len(nodes)]
+		data, ctrl := fmt.Sprintf("127.0.0.1:%d", 20000+2*i), fmt.Sprintf("127.0.0.1:%d", 20001+2*i)
+		if _, err := control.NewLifecycleServiceClient(conn).CreateVolume(ctx, &control.CreateVolumeRequest{VolumeId: vol, SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ws.RegisterWorkspaceBinding(ctx, &control.WorkspaceBinding{VolumeId: vol, ServerId: node, DataAddr: data, CtrlAddr: ctrl}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ws.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: vol, ServerId: node, ReplicaId: "r1"}); err != nil {
+			t.Fatal(err)
+		}
+		r.vols = append(r.vols, vol)
+		r.server[vol] = node
+		r.slots[node] = append(r.slots[node], &control.HeartbeatSlot{VolumeId: vol, ReplicaId: "r1", DataAddr: data, CtrlAddr: ctrl})
+	}
+	for _, n := range nodes {
+		r.heartbeat(t, ctx, n)
+	}
+	// Tick until every volume has its line; the loop then has nothing to do.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := h.RunLifecycleProductTick(); err != nil {
+			t.Fatal(err)
+		}
+		missing := 0
+		for _, v := range r.vols {
+			if _, ok := h.Publisher().VolumeAuthorityLine(v); !ok {
+				missing++
+			}
+		}
+		if missing == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d volumes still without a line", missing)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return r
+}
+
+func (r *idleRig) heartbeat(t *testing.T, ctx context.Context, node string) {
+	t.Helper()
+	if _, err := control.NewObservationServiceClient(r.conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: node, SentAt: timestamppb.Now(), Reachable: true, Eligible: true, Slots: r.slots[node]}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *idleRig) verifiedEvents(vol string) int {
+	n := 0
+	for _, e := range r.h.events.list(vol) {
+		if e.Type == "placement_verified" {
+			n++
+		}
+	}
+	return n
+}
+
+// An idle tick redoes the whole placement pass: every volume's placement is
+// reconciled and verified again and appends another placement_verified event,
+// though nothing it reads changed. With unchanged inputs the tick does none of
+// that work.
+func TestIdleProductTickSkipsUnchangedPlacementWork(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 30, time.Minute)
+	if _, err := r.h.RunLifecycleProductTick(); err != nil { // the settling tick: a no-op
+		t.Fatal(err)
+	}
+	before := r.verifiedEvents("v000")
+	for i := 0; i < 3; i++ {
+		res, err := r.h.RunLifecycleProductTick()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.PublishedAsks != 0 {
+			t.Fatalf("idle tick %d published %d asks", i, res.PublishedAsks)
+		}
+	}
+	if after := r.verifiedEvents("v000"); after != before {
+		t.Fatalf("three idle ticks appended %d placement_verified events for v000; want 0", after-before)
+	}
+}
+
+var (
+	shadowMu         sync.Mutex
+	shadowViolations []string
+)
+
+// TestMain runs every test of the package with the shadow check on: a tick
+// that would skip runs its full pass anyway and any difference a skip would
+// have hidden fails the run (an input nobody counted).
+func TestMain(m *testing.M) {
+	productLoopShadowCheck.Store(true)
+	report := func(msg string) {
+		shadowMu.Lock()
+		shadowViolations = append(shadowViolations, msg)
+		shadowMu.Unlock()
+	}
+	productLoopShadowViolation.Store(&report)
+	code := m.Run()
+	if len(shadowViolations) > 0 {
+		fmt.Fprintf(os.Stderr, "product loop shadow check: %d violations:\n%s\n", len(shadowViolations), strings.Join(shadowViolations, "\n"))
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+// noShadow turns the shadow check off for a test that asserts the skip
+// itself.
+func noShadow(t *testing.T) {
+	productLoopShadowCheck.Store(false)
+	t.Cleanup(func() { productLoopShadowCheck.Store(true) })
+}
+
+// settle ticks until a tick reuses the last pass (appends no event).
+func (r *idleRig) settle(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 5; i++ {
+		before := r.verifiedEvents("v000")
+		if _, err := r.h.RunLifecycleProductTick(); err != nil {
+			t.Fatal(err)
+		}
+		if r.verifiedEvents("v000") == before {
+			return
+		}
+	}
+	t.Fatal("the loop never reached a reused pass")
+}
+
+// A change of any counted input is acted on at the next tick: the pass runs
+// in full again (its placement_verified events appear).
+func TestSkippedTickActsOnEachCountedChange(t *testing.T) {
+	noShadow(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		name   string
+		mutate func(t *testing.T, r *idleRig)
+	}{
+		{"node registered", func(t *testing.T, r *idleRig) {
+			if _, err := r.h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-9", DataAddr: "127.0.0.1:9299", CtrlAddr: "127.0.0.1:9199"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"placement applied", func(t *testing.T, r *idleRig) {
+			if _, err := r.h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "zz", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "zz", ServerID: "node-0", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica, DataAddr: "127.0.0.1:29998", CtrlAddr: "127.0.0.1:29999"}}}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"binding registered", func(t *testing.T, r *idleRig) {
+			if err := r.h.Lifecycle().WorkspaceBindings.Register(lifecycle.WorkspaceBinding{VolumeID: "zz", ServerID: "node-0", DataAddr: "127.0.0.1:29998", CtrlAddr: "127.0.0.1:29999"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"slot content changed", func(t *testing.T, r *idleRig) {
+			r.slots["node-0"][0].Reachable = false
+			r.heartbeat(t, ctx, "node-0")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newIdleRig(t, 6, time.Minute)
+			r.settle(t)
+			before := r.verifiedEvents("v000")
+			c.mutate(t, r)
+			if _, err := r.h.RunLifecycleProductTick(); err != nil {
+				t.Fatal(err)
+			}
+			if r.verifiedEvents("v000") == before {
+				t.Fatalf("the tick after %q reused the last pass", c.name)
+			}
+		})
+	}
+}
+
+// A holder restarted at the same addresses reports a new incarnation: the
+// line issued for the dead process is refreshed for the new one, also while
+// the loop has been reusing its pass.
+func TestSkippedTickRefreshesRestartedHolder(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 6, time.Minute)
+	r.settle(t)
+	r.slots["node-0"][0].Incarnation = "restarted"
+	r.heartbeat(t, context.Background(), "node-0")
+	res, err := r.h.RunLifecycleProductTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PublishedAsks == 0 {
+		t.Fatalf("the restarted holder of %s got no refresh: %+v", r.slots["node-0"][0].VolumeId, res)
+	}
+}
+
+// Live heartbeats refresh timestamps only: the loop keeps reusing its pass
+// and runs it in full only at the safety bound (a quarter window), not on
+// every heartbeat or tick.
+func TestHeartbeatsKeepSkippingUntilSafetyBound(t *testing.T) {
+	noShadow(t)
+	const window = 2 * time.Second
+	r := newIdleRig(t, 6, window)
+	r.settle(t)
+	ctx := context.Background()
+	before := r.verifiedEvents("v000")
+	ticks := 0
+	end := time.Now().Add(3 * time.Second)
+	nextBeat := time.Now()
+	for time.Now().Before(end) {
+		if !time.Now().Before(nextBeat) {
+			for _, n := range []string{"node-0", "node-1", "node-2"} {
+				r.heartbeat(t, ctx, n)
+			}
+			nextBeat = time.Now().Add(200 * time.Millisecond)
+		}
+		if _, err := r.h.RunLifecycleProductTick(); err != nil {
+			t.Fatal(err)
+		}
+		ticks++
+		time.Sleep(50 * time.Millisecond)
+	}
+	full := r.verifiedEvents("v000") - before
+	// 3 s at a 0.5 s bound: about 6 full passes; without the skip, one per tick.
+	if full < 3 || full > 9 {
+		t.Fatalf("%d full passes in %d ticks over 3 s with a %v window; want 3..9 (the safety bound's)", full, ticks, window)
+	}
+}
