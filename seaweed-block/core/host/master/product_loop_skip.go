@@ -34,7 +34,7 @@ type productLoopSkip struct {
 	placements []lifecycle.PlacementIntent
 	verified   []lifecycle.VerifiedPlacement
 	// readServers are the servers whose format reads that tick's reconcile
-	// consulted: only their entries' pruning can change its outcome by time.
+	// may consult: only their entries' pruning can change its outcome by time.
 	readServers []string
 	lastFull    time.Time
 }
@@ -98,31 +98,17 @@ func (h *Host) productLoopSkipNow(in productLoopInputs, ok bool, now time.Time) 
 	return true
 }
 
-// consultedReadServers lists the servers whose format reads reconcile
-// consults for these inputs: at a nonzero admission level, each node some
-// ready volume is not placed on (newWorkRefused). None at level 0.
-func (h *Host) consultedReadServers(stores *LifecycleStores, nodes []lifecycle.NodeRegistration) []string {
+// consultedReadServers lists the servers whose format reads reconcile may
+// consult for these inputs: every registered node at a nonzero admission
+// level (newWorkRefused), none at level 0. Listing a node reconcile skips only
+// adds a deadline, so the list may be wider than reconcile's reads.
+func (h *Host) consultedReadServers(nodes []lifecycle.NodeRegistration) []string {
 	if h.admissionFormatLevel() == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
-	var out []string
-	for _, v := range h.readyVolumeRecords(stores.liveVolumes()) {
-		placed := map[string]bool{}
-		if p, ok := stores.Placements.GetPlacement(v.Spec.VolumeID); ok {
-			for _, slot := range p.Slots {
-				placed[slot.ServerID] = true
-			}
-		}
-		for _, n := range nodes {
-			if !placed[n.ServerID] && !seen[n.ServerID] {
-				seen[n.ServerID] = true
-				out = append(out, n.ServerID)
-			}
-		}
-		if len(out) == len(nodes) {
-			break
-		}
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, n.ServerID)
 	}
 	return out
 }

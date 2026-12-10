@@ -130,7 +130,7 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		reconciled := h.reconcilePlacements(stores, nodes)
 		placements = h.readyPlacements(stores.Placements.ListPlacements())
 		verified = h.verifyPlacements(placements, nodes)
-		readServers = h.consultedReadServers(stores, nodes)
+		readServers = h.consultedReadServers(nodes)
 		result = LifecycleProductTickResult{
 			ReconciledVolumes:  len(reconciled),
 			VerifiedPlacements: len(verified),

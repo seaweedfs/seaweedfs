@@ -170,15 +170,23 @@ func noShadow(t *testing.T) {
 	t.Cleanup(func() { productLoopShadowCheck.Store(true) })
 }
 
-// settle ticks until a tick reuses the last pass (appends no event).
+// fullTick runs one tick and reports whether it ran the placement pass in
+// full (a reused pass verifies nothing). The event ring is shared and
+// bounded, so the tick result, not an event count, tells the two apart.
+func (r *idleRig) fullTick(t *testing.T) bool {
+	t.Helper()
+	res, err := r.h.RunLifecycleProductTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.VerifiedPlacements > 0
+}
+
+// settle ticks until a tick reuses the last pass.
 func (r *idleRig) settle(t *testing.T) {
 	t.Helper()
 	for i := 0; i < 5; i++ {
-		before := r.verifiedEvents("v000")
-		if _, err := r.h.RunLifecycleProductTick(); err != nil {
-			t.Fatal(err)
-		}
-		if r.verifiedEvents("v000") == before {
+		if !r.fullTick(t) {
 			return
 		}
 	}
@@ -217,12 +225,8 @@ func TestSkippedTickActsOnEachCountedChange(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := newIdleRig(t, 6, time.Minute)
 			r.settle(t)
-			before := r.verifiedEvents("v000")
 			c.mutate(t, r)
-			if _, err := r.h.RunLifecycleProductTick(); err != nil {
-				t.Fatal(err)
-			}
-			if r.verifiedEvents("v000") == before {
+			if !r.fullTick(t) {
 				t.Fatalf("the tick after %q reused the last pass", c.name)
 			}
 		})
@@ -256,8 +260,7 @@ func TestHeartbeatsKeepSkippingUntilSafetyBound(t *testing.T) {
 	r := newIdleRig(t, 6, window)
 	r.settle(t)
 	ctx := context.Background()
-	before := r.verifiedEvents("v000")
-	ticks := 0
+	ticks, full := 0, 0
 	end := time.Now().Add(3 * time.Second)
 	nextBeat := time.Now()
 	for time.Now().Before(end) {
@@ -267,13 +270,12 @@ func TestHeartbeatsKeepSkippingUntilSafetyBound(t *testing.T) {
 			}
 			nextBeat = time.Now().Add(200 * time.Millisecond)
 		}
-		if _, err := r.h.RunLifecycleProductTick(); err != nil {
-			t.Fatal(err)
+		if r.fullTick(t) {
+			full++
 		}
 		ticks++
 		time.Sleep(50 * time.Millisecond)
 	}
-	full := r.verifiedEvents("v000") - before
 	// 3 s at a 0.5 s bound: about 6 full passes; without the skip, one per tick.
 	if full < 3 || full > 9 {
 		t.Fatalf("%d full passes in %d ticks over 3 s with a %v window; want 3..9 (the safety bound's)", full, ticks, window)
