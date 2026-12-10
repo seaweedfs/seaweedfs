@@ -5,6 +5,7 @@ package mount
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -65,6 +66,50 @@ func TestFlushForHandoverWaitsForBackgroundWork(t *testing.T) {
 	}
 	if time.Since(start) < 90*time.Millisecond {
 		t.Fatalf("returned after %v, before the background work finished", time.Since(start))
+	}
+}
+
+// Directory times waiting for their save in the background are saved before
+// the handover, which refuses to go without them.
+func TestFlushForHandoverSavesDirectoryTimes(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	saved := make(chan uint64, 1)
+	wfs.dirTimes = newDirTimes(func(inode uint64, _ util.FullPath, _ time.Time) { saved <- inode }, time.Hour)
+	wfs.dirTimes.touch(5, "/dir", time.Now())
+	if err := wfs.ExportHandoverState(&bytes.Buffer{}); err == nil {
+		t.Fatal("export went through with directory times waiting")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := wfs.FlushForHandover(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	select {
+	case inode := <-saved:
+		if inode != 5 {
+			t.Fatalf("saved inode %d, want 5", inode)
+		}
+	default:
+		t.Fatal("the flush left the directory times unsaved")
+	}
+	exportToBytes(t, wfs)
+}
+
+// A save of directory times the filer does not answer ends the flush at its
+// deadline, and the export still refuses.
+func TestFlushForHandoverHonoursDeadlineOnDirectoryTimes(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	release := make(chan struct{})
+	defer close(release)
+	wfs.dirTimes = newDirTimes(func(uint64, util.FullPath, time.Time) { <-release }, time.Hour)
+	wfs.dirTimes.touch(5, "/dir", time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := wfs.FlushForHandover(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("flush: %v, want the deadline to end the wait", err)
+	}
+	if err := wfs.ExportHandoverState(&bytes.Buffer{}); err == nil {
+		t.Fatal("export went through with directory times being saved")
 	}
 }
 

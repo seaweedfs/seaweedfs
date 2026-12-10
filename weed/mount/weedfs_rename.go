@@ -481,6 +481,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			wfs.inodeToPath.AdjustSubdirCount(newDir, 1)
 		}
 	}
+	if oldEntry != nil && oldEntry.IsDirectory && wfs.dirTimes != nil {
+		wfs.dirTimes.moved(oldPath, newPath)
+	}
 
 	return fuse.OK
 
