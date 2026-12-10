@@ -56,3 +56,31 @@ func TestCancelledFetchKeepsCachedLocations(t *testing.T) {
 	assert.Equal(t, int32(0), inv.invalidations.Load(), "a cancelled read must not evict the volume's locations")
 	assert.Equal(t, int32(0), lookups.Load(), "a cancelled read must not look the volume up again")
 }
+
+func TestIsSameDataChecksChunkLayout(t *testing.T) {
+	chunk := func(id, tag string, start, ts int64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: id, ETag: tag, Offset: start, Size: 2, ModifiedTsNs: ts}
+	}
+	entry := func(chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 4}, Chunks: chunks}
+	}
+	a, b := chunk("1,a", "A", 0, 1), chunk("1,b", "B", 2, 1)
+	assert.False(t, IsSameData(entry(a, b), entry(chunk("1,a", "A", 2, 1), chunk("1,b", "B", 0, 1))))
+	assert.True(t, IsSameData(entry(a, b), entry(b, chunk("1,c", "A", 0, 2))))
+
+	shorter := chunk("1,a", "A", 0, 1)
+	shorter.Size = 1
+	assert.False(t, IsSameData(entry(a, b), entry(shorter, b)))
+
+	mixedA, mixedB := entry(a, b), entry(a, chunk("1,c", "C", 2, 1))
+	mixedA.Content, mixedB.Content = []byte("x"), []byte("x")
+	assert.False(t, IsSameData(mixedA, mixedB))
+
+	overlap := chunk("1,b", "B", 0, 1)
+	assert.False(t, IsSameData(entry(a, overlap), entry(overlap, a)))
+	assert.False(t, IsSameData(entry(a, overlap), entry(chunk("1,a", "A", 0, 2), overlap)))
+
+	untagged := chunk("1,a", "", 0, 1)
+	assert.True(t, IsSameData(entry(untagged), entry(chunk("1,a", "", 0, 1))))
+	assert.False(t, IsSameData(entry(untagged), entry(chunk("1,b", "", 0, 1))))
+}
