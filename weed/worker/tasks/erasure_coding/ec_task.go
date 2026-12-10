@@ -924,15 +924,16 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 
 // deleteOriginalVolume deletes the original volume from the replicas detection
 // planned and from any other server the master lists with a regular copy now:
-// one that was down at detection, or a copy repaired in since. Without master
-// addresses only the planned replicas are known.
+// one that was down at detection, or a copy repaired in since. It then waits
+// for the master to list no regular copy. Without master addresses only the
+// planned replicas are known.
 func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 	// Get replicas from task parameters (set during detection)
-	replicas := t.getReplicas()
+	planned := t.getReplicas()
 
-	if len(replicas) == 0 {
+	if len(planned) == 0 {
 		glog.Warningf("No replicas found for volume %d, falling back to source server only", t.volumeID)
-		replicas = []string{t.server}
+		planned = []string{t.server}
 	}
 
 	var unplanned []string
@@ -941,17 +942,18 @@ func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("look up current copies of volume %d: %w", t.volumeID, err)
 		}
-		unplanned = unplannedReplicas(replicas, current)
+		unplanned = unplannedReplicas(planned, current)
 	} else {
 		glog.Warningf("EC volume %d: no master addresses, deleting only the replicas detection planned", t.volumeID)
 	}
 
 	// Empty stub replicas were already removed before distribute; skip them so
 	// VolumeDelete does not run on a server that now holds only EC shards.
-	replicas = append(replicasPendingDelete(replicas, t.emptyReplicasDeleted), unplanned...)
+	replicas := append(replicasPendingDelete(planned, t.emptyReplicasDeleted), unplanned...)
+	ecx := t.newEcxReader()
 	if len(replicas) == 0 {
 		glog.V(0).Infof("EC volume %d: all original replicas were empty stubs removed before distribute", t.volumeID)
-		return nil
+		return t.confirmNoRegularCopies(ctx, slices.Concat(planned, unplanned), ecx)
 	}
 
 	t.GetLogger().WithFields(map[string]interface{}{
@@ -961,7 +963,6 @@ func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 	}).Info("Starting original volume deletion from replica servers")
 
 	// Delete volume from all replica locations
-	ecx := t.newEcxReader()
 	var deleteErrors []string
 	successCount := 0
 
@@ -1024,7 +1025,51 @@ func (t *ErasureCodingTask) deleteOriginalVolume(ctx context.Context) error {
 		"replica_servers": replicas,
 	}).Info("Successfully deleted volume from all replica servers")
 
-	return nil
+	return t.confirmNoRegularCopies(ctx, slices.Concat(planned, unplanned), ecx)
+}
+
+var (
+	regularCopyUnregisterAttempts = 10
+	regularCopyUnregisterInterval = 2 * time.Second
+)
+
+// confirmNoRegularCopies polls the master until it lists no regular copy of
+// the volume; a deleted copy unregisters with its server's next heartbeat. A
+// server first listed now is deleted like any copy outside the plan, and a
+// copy still listed after the wait fails the task.
+func (t *ErasureCodingTask) confirmNoRegularCopies(ctx context.Context, deleted []string, ecx *ecxReader) error {
+	if len(t.masterAddresses) == 0 {
+		return nil
+	}
+	var remaining []pb.ServerAddress
+	var lookupErr error
+	for attempt := 0; attempt < regularCopyUnregisterAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(regularCopyUnregisterInterval):
+			}
+		}
+		remaining, lookupErr = pluginworker.LookupRegularVolumeLocations(ctx, t.masterAddresses, t.grpcDialOption, t.volumeID)
+		if lookupErr != nil {
+			continue
+		}
+		if len(remaining) == 0 {
+			return nil
+		}
+		for _, server := range unplannedReplicas(deleted, remaining) {
+			glog.Warningf("EC volume %d: regular copy on %s appeared during the delete", t.volumeID, server)
+			if err := t.deleteUnplannedReplica(ctx, server, ecx); err != nil {
+				return fmt.Errorf("failed to delete volume %d from %s: %w", t.volumeID, server, err)
+			}
+			deleted = append(deleted, server)
+		}
+	}
+	if lookupErr != nil {
+		return fmt.Errorf("confirm no regular copy of volume %d remains: %w", t.volumeID, lookupErr)
+	}
+	return fmt.Errorf("volume %d still has a regular copy on %v after deleting it", t.volumeID, remaining)
 }
 
 // getReplicas extracts regular .dat replica servers from unified sources.

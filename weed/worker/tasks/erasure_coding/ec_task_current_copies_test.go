@@ -3,11 +3,15 @@ package erasure_coding
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
+	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -77,22 +81,30 @@ func startFakeCopyServer(t *testing.T) *fakeCopyServer {
 }
 
 // fakeVolumeListMaster lists a regular copy of the volume on each server in
-// regular, and EC shards of it on each server in ecOnly.
+// regular until it is deleted, and EC shards of it on each server in ecOnly.
 type fakeVolumeListMaster struct {
 	master_pb.UnimplementedSeaweedServer
 
 	mu      sync.Mutex
-	regular []pb.ServerAddress
-	ecOnly  []pb.ServerAddress
-	err     error
-	lists   int
+	regular []*fakeCopyServer
+	ecOnly  []*fakeCopyServer
+	// appearsAt and goneAt bound the list calls (1-based) a regular copy is
+	// listed in, besides its delete.
+	appearsAt map[*fakeCopyServer]int
+	goneAt    map[*fakeCopyServer]int
+	// lingers is how many lists a deleted copy is still listed in.
+	lingers   int
+	deletedAt map[*fakeCopyServer]int
+	err       error
+	failFrom  int
+	lists     int
 }
 
 func (f *fakeVolumeListMaster) VolumeList(_ context.Context, req *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lists++
-	if f.err != nil {
+	if f.err != nil && f.lists >= f.failFrom {
 		return nil, f.err
 	}
 	rack := &master_pb.RackInfo{Id: "rack1"}
@@ -102,11 +114,25 @@ func (f *fakeVolumeListMaster) VolumeList(_ context.Context, req *master_pb.Volu
 		return &master_pb.DataNodeInfo{Id: host, Address: host, GrpcPort: uint32(grpcPort), DiskInfos: map[string]*master_pb.DiskInfo{"": disk}}
 	}
 	for _, vid := range req.VolumeIds {
-		for _, address := range f.regular {
-			rack.DataNodeInfos = append(rack.DataNodeInfos, node(address, &master_pb.DiskInfo{VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: vid}}}))
+		for _, server := range f.regular {
+			if f.lists < f.appearsAt[server] || f.goneAt[server] > 0 && f.lists >= f.goneAt[server] {
+				continue
+			}
+			if _, deletes := server.state(); deletes > 0 {
+				if f.deletedAt == nil {
+					f.deletedAt = make(map[*fakeCopyServer]int)
+				}
+				if _, seen := f.deletedAt[server]; !seen {
+					f.deletedAt[server] = f.lists
+				}
+				if f.lists-f.deletedAt[server] >= f.lingers {
+					continue
+				}
+			}
+			rack.DataNodeInfos = append(rack.DataNodeInfos, node(server.address, &master_pb.DiskInfo{VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: vid}}}))
 		}
-		for _, address := range f.ecOnly {
-			rack.DataNodeInfos = append(rack.DataNodeInfos, node(address, &master_pb.DiskInfo{EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: vid, EcIndexBits: 1}}}))
+		for _, server := range f.ecOnly {
+			rack.DataNodeInfos = append(rack.DataNodeInfos, node(server.address, &master_pb.DiskInfo{EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: vid, EcIndexBits: 1}}}))
 		}
 	}
 	return &master_pb.VolumeListResponse{TopologyInfo: &master_pb.TopologyInfo{
@@ -154,7 +180,7 @@ func TestUnplannedReplicasDedupesAgainstPlannedServers(t *testing.T) {
 
 func TestLookupRegularVolumeLocationsSkipsEcOnlyHolders(t *testing.T) {
 	regular, ecOnly := startFakeCopyServer(t), startFakeCopyServer(t)
-	master := &fakeVolumeListMaster{regular: []pb.ServerAddress{regular.address}, ecOnly: []pb.ServerAddress{ecOnly.address}}
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{regular}, ecOnly: []*fakeCopyServer{ecOnly}}
 
 	holders, err := pluginworker.LookupRegularVolumeLocations(context.Background(), []string{startFakeVolumeListMaster(t, master)},
 		grpc.WithTransportCredentials(insecure.NewCredentials()), 147)
@@ -169,8 +195,8 @@ func TestDeleteOriginalVolumeDeletesCopyOutsidePlan(t *testing.T) {
 	late.idx = indexBytes(indexEntry{key: 7, size: 100})
 	target.ecx = indexBytes(indexEntry{key: 7, size: 100})
 	master := &fakeVolumeListMaster{
-		regular: []pb.ServerAddress{planned.address, late.address},
-		ecOnly:  []pb.ServerAddress{target.address},
+		regular: []*fakeCopyServer{planned, late},
+		ecOnly:  []*fakeCopyServer{target},
 	}
 	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, planned)
 
@@ -191,7 +217,7 @@ func TestDeleteOriginalVolumeKeepsCopyOutsidePlanWithNeedlesEcLacks(t *testing.T
 	planned, late, target := startFakeCopyServer(t), startFakeCopyServer(t), startFakeCopyServer(t)
 	late.idx = indexBytes(indexEntry{key: 7, size: 100}, indexEntry{key: 8, size: 50})
 	target.ecx = indexBytes(indexEntry{key: 7, size: 100})
-	master := &fakeVolumeListMaster{regular: []pb.ServerAddress{planned.address, late.address}}
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{planned, late}}
 	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, planned)
 
 	err := task.deleteOriginalVolume(context.Background())
@@ -207,7 +233,10 @@ func TestDeleteOriginalVolumeKeepsCopyOutsidePlanWithNeedlesEcLacks(t *testing.T
 // must not be deleted again, as its server now shares the EC volume's .vif.
 func TestDeleteOriginalVolumeSkipsSweptStubStillListed(t *testing.T) {
 	stub, data, target := startFakeCopyServer(t), startFakeCopyServer(t), startFakeCopyServer(t)
-	master := &fakeVolumeListMaster{regular: []pb.ServerAddress{stub.address, data.address}}
+	master := &fakeVolumeListMaster{
+		regular: []*fakeCopyServer{stub, data},
+		goneAt:  map[*fakeCopyServer]int{stub: 2},
+	}
 	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, stub, data)
 	task.emptyReplicasDeleted = map[string]bool{string(stub.address): true}
 
@@ -231,4 +260,106 @@ func TestDeleteOriginalVolumeFailsWhenMasterLookupFails(t *testing.T) {
 	_, plannedDeletes := planned.state()
 	require.Zero(t, plannedDeletes)
 	require.Equal(t, 1, master.listCount())
+}
+
+func shortenUnregisterWait(t *testing.T) {
+	attempts, interval := regularCopyUnregisterAttempts, regularCopyUnregisterInterval
+	regularCopyUnregisterAttempts, regularCopyUnregisterInterval = 5, 10*time.Millisecond
+	t.Cleanup(func() { regularCopyUnregisterAttempts, regularCopyUnregisterInterval = attempts, interval })
+}
+
+// A deleted copy unregisters with its server's next heartbeat.
+func TestDeleteOriginalVolumeWaitsForDeletedCopyToUnregister(t *testing.T) {
+	shortenUnregisterWait(t)
+	planned, target := startFakeCopyServer(t), startFakeCopyServer(t)
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{planned}, lingers: 2}
+	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, planned)
+
+	require.NoError(t, task.deleteOriginalVolume(context.Background()))
+	require.Equal(t, 4, master.listCount(), "one lookup before the delete, three until the copy is gone")
+}
+
+func TestDeleteOriginalVolumeFailsWhenCopyStaysRegistered(t *testing.T) {
+	shortenUnregisterWait(t)
+	planned, target := startFakeCopyServer(t), startFakeCopyServer(t)
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{planned}, lingers: 1000}
+	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, planned)
+
+	err := task.deleteOriginalVolume(context.Background())
+	require.ErrorContains(t, err, "still has a regular copy")
+	require.ErrorContains(t, err, planned.address.ToHttpAddress())
+	_, deletes := planned.state()
+	require.Equal(t, 1, deletes, "a copy already deleted is not deleted again")
+}
+
+// A copy that registers after the pre-delete lookup is deleted too.
+func TestDeleteOriginalVolumeDeletesCopyAppearingDuringDelete(t *testing.T) {
+	shortenUnregisterWait(t)
+	planned, late, target := startFakeCopyServer(t), startFakeCopyServer(t), startFakeCopyServer(t)
+	master := &fakeVolumeListMaster{
+		regular:   []*fakeCopyServer{planned, late},
+		appearsAt: map[*fakeCopyServer]int{late: 2},
+	}
+	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, planned)
+
+	require.NoError(t, task.deleteOriginalVolume(context.Background()))
+
+	lateReadonly, lateDeletes := late.state()
+	require.True(t, lateReadonly)
+	require.Equal(t, 1, lateDeletes)
+}
+
+func TestDeleteOriginalVolumeFailsWhenRemainingCopiesCannotBeConfirmed(t *testing.T) {
+	shortenUnregisterWait(t)
+	planned, target := startFakeCopyServer(t), startFakeCopyServer(t)
+	master := &fakeVolumeListMaster{regular: []*fakeCopyServer{planned}, err: fmt.Errorf("master unavailable"), failFrom: 2}
+	task := newCurrentCopiesTask(startFakeVolumeListMaster(t, master), target, planned)
+
+	require.ErrorContains(t, task.deleteOriginalVolume(context.Background()), "confirm no regular copy")
+	_, deletes := planned.state()
+	require.Equal(t, 1, deletes)
+}
+
+// Real master and volume servers: the copy on the server outside the plan is
+// found through the master, deleted, and seen to unregister.
+func TestDeleteOriginalVolumeDeletesCopyOutsidePlanViaMaster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	cluster := framework.StartDualVolumeCluster(t, matrix.P1())
+	serverAddress := func(index int) string {
+		_, grpcPort, err := net.SplitHostPort(cluster.VolumeGRPCAddress(index))
+		require.NoError(t, err)
+		return cluster.VolumeAdminAddress(index) + "." + grpcPort
+	}
+	const (
+		volumeID   = uint32(94786)
+		collection = "ec-current-copies"
+	)
+	var clients []volume_server_pb.VolumeServerClient
+	for i := 0; i < 2; i++ {
+		conn, client := framework.DialVolumeServer(t, cluster.VolumeGRPCAddress(i))
+		t.Cleanup(func() { conn.Close() })
+		framework.AllocateVolume(t, client, volumeID, collection)
+		clients = append(clients, client)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dialOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+	require.Eventually(t, func() bool {
+		holders, err := pluginworker.LookupRegularVolumeLocations(ctx, []string{cluster.MasterAddress()}, dialOption, volumeID)
+		return err == nil && len(holders) == 2
+	}, 30*time.Second, 200*time.Millisecond, "master never listed both copies")
+
+	task := newMasterHolderCleanupTask([]string{cluster.MasterAddress()}, serverAddress(0), volumeID, collection, serverAddress(0))
+	task.sources = []*worker_pb.TaskSource{{Node: serverAddress(0), VolumeId: volumeID}}
+
+	require.NoError(t, task.deleteOriginalVolume(ctx))
+
+	for i, client := range clients {
+		_, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
+		require.Error(t, err, "copy on server %d must be deleted", i)
+	}
 }
