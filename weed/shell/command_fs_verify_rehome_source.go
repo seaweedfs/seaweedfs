@@ -83,7 +83,11 @@ func (s *liveNeedleSource) readCopyNeedle(vid needle.VolumeId, c *liveVolumeCopy
 	if current, statusErr := s.readCopyStatus(vid, c.server); statusErr != nil || current.CompactionRevision == c.revision && current.IdxFileSize == c.idxSize {
 		return n, err
 	}
-	c.needles = nil
+	fresh := &liveVolumeCopy{server: c.server}
+	if loadErr := s.loadCopyIndex(vid, fresh); loadErr != nil {
+		return nil, restoreSourceMayHoldError{fmt.Errorf("volume %d on %s changed, re-read its .idx: %w", vid, c.server, loadErr)}
+	}
+	*c = *fresh
 	return s.readIndexedNeedle(vid, c, key, cookie)
 }
 
