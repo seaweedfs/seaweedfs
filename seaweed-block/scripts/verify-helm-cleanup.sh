@@ -69,7 +69,7 @@ wait_for_k8s_cleanup() {
     local residue
     residue="$(
       {
-        kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount -A -o name
+        kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount,role,rolebinding -A -o name
         kubectl get storageclass,csidriver,clusterrole,clusterrolebinding -o name
         kubectl get volumeattachments.storage.k8s.io \
           -o custom-columns=NAME:.metadata.name,ATTACHER:.spec.attacher,PV:.spec.source.persistentVolumeName --no-headers
@@ -95,7 +95,7 @@ else
 fi
 
 capture "k8s-resources.after-cleanup.txt" bash -c '
-  kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount -A -o name
+  kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount,role,rolebinding -A -o name
   kubectl get storageclass,csidriver,clusterrole,clusterrolebinding -o name
   kubectl get volumeattachments.storage.k8s.io \
     -o custom-columns=NAME:.metadata.name,ATTACHER:.spec.attacher,PV:.spec.source.persistentVolumeName --no-headers

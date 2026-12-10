@@ -79,7 +79,7 @@ require_clean_shared_lab() {
   local residue
   residue="$({
     helm status sw-block --namespace kube-system 2>/dev/null && echo "helm/sw-block"
-    kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount -A -o name 2>/dev/null \
+    kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount,role,rolebinding -A -o name 2>/dev/null \
       | grep -E '(sw-block|seaweed-block|block\.csi\.seaweedfs\.com)' || true
     kubectl get storageclass,csidriver,clusterrole,clusterrolebinding -o name 2>/dev/null \
       | grep -E '(sw-block|seaweed-block|block\.csi\.seaweedfs\.com)' || true

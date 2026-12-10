@@ -108,6 +108,7 @@ Apply the service stack:
 ```bash
 kubectl apply -f /tmp/sw-block-stack.yaml
 kubectl apply -f deploy/k8s/alpha/rbac.yaml
+kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true
 kubectl apply -f deploy/k8s/alpha/csi-driver.yaml
 kubectl apply -f deploy/k8s/alpha/csi-controller.yaml
 kubectl apply -f deploy/k8s/alpha/csi-node.yaml
@@ -167,6 +168,7 @@ kubectl delete -f deploy/k8s/alpha/csi-node.yaml --ignore-not-found=true
 kubectl delete -f deploy/k8s/alpha/csi-controller.yaml --ignore-not-found=true
 kubectl delete -f deploy/k8s/alpha/csi-driver.yaml --ignore-not-found=true
 kubectl delete -f deploy/k8s/alpha/rbac.yaml --ignore-not-found=true
+kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true
 kubectl delete -f /tmp/sw-block-stack.yaml --ignore-not-found=true
 ```
 

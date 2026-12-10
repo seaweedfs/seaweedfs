@@ -260,6 +260,8 @@ kubectl get nodes -o wide >"$ARTIFACT_DIR/nodes.before.txt"
 
 log "apply RBAC"
 kubectl apply -f "$ROOT/deploy/k8s/alpha/rbac.yaml" | tee "$ARTIFACT_DIR/apply-rbac.log"
+# Earlier alpha manifests bound the launcher cluster-wide; it now has a Role in kube-system.
+kubectl delete clusterrolebinding,clusterrole sw-block-master-launcher --ignore-not-found=true | tee -a "$ARTIFACT_DIR/apply-rbac.log"
 
 log "apply seaweed-block control plane"
 log "apply mutual TLS Secrets (keys kept outside the artifact directory)"

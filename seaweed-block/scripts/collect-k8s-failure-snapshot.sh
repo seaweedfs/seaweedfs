@@ -92,7 +92,7 @@ capture "$ARTIFACT_DIR/k8s/pods-all.yaml" kubectl get pods -A -o yaml
 capture "$ARTIFACT_DIR/k8s/pvc-all.yaml" kubectl get pvc -A -o yaml
 capture "$ARTIFACT_DIR/k8s/volumeattachments.yaml" kubectl get volumeattachments -o yaml
 capture "$ARTIFACT_DIR/k8s/events-all.txt" kubectl get events -A --sort-by=.lastTimestamp
-capture "$ARTIFACT_DIR/k8s/sw-block-resources.txt" bash -c "kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount -A -o name; kubectl get storageclass,csidriver,clusterrole,clusterrolebinding -o name"
+capture "$ARTIFACT_DIR/k8s/sw-block-resources.txt" bash -c "kubectl get deploy,daemonset,statefulset,pod,svc,pvc,pv,configmap,secret,serviceaccount,role,rolebinding -A -o name; kubectl get storageclass,csidriver,clusterrole,clusterrolebinding -o name"
 
 capture "$ARTIFACT_DIR/k8s/blockvolume-deployments.yaml" kubectl -n "$NAMESPACE" get deploy -l app=sw-blockvolume -o yaml
 capture "$ARTIFACT_DIR/k8s/blockvolume-pods.yaml" kubectl -n "$NAMESPACE" get pods -l app=sw-blockvolume -o yaml
