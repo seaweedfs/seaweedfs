@@ -453,6 +453,12 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 		{"table created again", func(t *testing.T, h *harness) {
 			putTable(t, h.fs)
 		}},
+		{"view created at the name", func(t *testing.T, h *harness) {
+			h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), map[string][]byte{
+				s3tables.ExtendedKeyMetadata:  []byte(`{}`),
+				s3tables.ExtendedKeyEntryType: []byte(s3tables.EntryTypeView),
+			})
+		}},
 		{"table created again and enabled", func(t *testing.T, h *harness) {
 			putTable(t, h.fs)
 			fresh, err := Enable(context.Background(), h.fs.Client, testTablePath, EnableOptions{Replication: "001"})

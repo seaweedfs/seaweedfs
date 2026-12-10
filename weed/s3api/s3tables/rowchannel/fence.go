@@ -220,8 +220,9 @@ func Orphaned(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table) 
 	if err != nil {
 		return false, fmt.Errorf("look up %s: %w", state.DeletedFrom, err)
 	}
-	// a delete that keeps the table's data keeps its directory, without the record
-	if _, ok := resp.Entry.GetExtended()[s3tables.ExtendedKeyMetadata]; !ok {
+	// a delete that keeps the table's data keeps its directory, without the
+	// record; a view may take the name after it
+	if _, ok := resp.Entry.GetExtended()[s3tables.ExtendedKeyMetadata]; !ok || s3tables.EntryType(resp.Entry.GetExtended()) == s3tables.EntryTypeView {
 		return true, nil
 	}
 	record, err := ReadRecord(resp.Entry)
