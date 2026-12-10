@@ -4028,6 +4028,62 @@ mod tests {
         assert!(store.unmount_volume(vid).unwrap());
     }
 
+    /// A .dat that cannot be unlinked loads again on restart, so the delete
+    /// must fail and leave the volume registered rather than report it gone.
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_volume_fails_when_dat_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        let vid = VolumeId(5);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        write_test_needle(&mut store, vid, 1, b"keep");
+        let dat_path = store.find_volume(vid).unwrap().1.file_name(".dat");
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = tmp.path().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("directory permissions are not enforced here");
+            return;
+        }
+        let failed = store.delete_volume(vid, false, false, false);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            failed.is_err(),
+            "delete reported success with the .dat on disk"
+        );
+        assert!(std::path::Path::new(&dat_path).exists());
+        let (_, v) = store
+            .find_volume(vid)
+            .expect("failed delete unregistered the volume");
+        assert!(v.is_read_only());
+        assert!(v.unavailable_error().is_some());
+        let mut n = Needle {
+            id: NeedleId(2),
+            cookie: Cookie(2),
+            data_size: 1,
+            data: b"x".to_vec(),
+            ..Needle::default()
+        };
+        assert!(store.write_volume_needle(vid, &mut n, true).is_err());
+        assert!(read_test_needle(&store, vid, 1).is_err());
+
+        store.delete_volume(vid, false, false, false).unwrap();
+        assert!(store.find_volume(vid).is_none());
+        for ext in [".dat", ".idx", ".vif"] {
+            let base = volume_file_name(dir, "", vid);
+            assert!(
+                !std::path::Path::new(&format!("{base}{ext}")).exists(),
+                "{ext} survived"
+            );
+        }
+    }
+
     /// Writes, overwrites and deletes that land while the copy is parked
     /// off the store lock must all survive the commit via makeup_diff.
     fn check_writes_during_compaction_survive_commit(kind: NeedleMapKind) {

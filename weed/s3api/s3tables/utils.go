@@ -175,6 +175,10 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
 	}
+	// files at the namespace's own directory would hold every other record's
+	if TableDataDirFromMetadataLocation(metadataLocation) == path.Join(GetTableBucketPath(bucketName), namespace) {
+		return fmt.Errorf("metadata location must be a directory within namespace %s", namespace)
+	}
 	return nil
 }
 

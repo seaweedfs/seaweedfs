@@ -6898,8 +6898,15 @@ impl Volume {
         // regular volume does not strip the EC volume's info file.
         let keep_vif = self.shares_vif_with_ec_volume();
         self.close_locked();
-        remove_volume_files(&self.data_file_name(), keep_vif);
-        remove_volume_files(&self.index_file_name(), keep_vif);
+        let removed = remove_volume_files(&self.data_file_name(), keep_vif)
+            .and_then(|()| remove_volume_files(&self.index_file_name(), keep_vif));
+        if let Err(e) = removed {
+            // What is left can load again on restart, so the volume stays
+            // registered: closed, refusing I/O, and open to a retried delete.
+            self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+            self.io_unavailable.set(e.to_string());
+            return Err(VolumeError::Io(e));
+        }
         Ok(())
     }
 
@@ -7178,9 +7185,13 @@ pub(crate) fn fsync_dir_if_openable(path: &str) -> io::Result<()> {
     }
 }
 
-/// Remove all files associated with a volume.
+/// Remove all files associated with a volume, stopping at the first .dat,
+/// .idx or .vif that cannot be removed: a reload finds a volume by those, and
+/// stopping in order leaves either the whole volume or no .dat, never a .dat
+/// stripped of its index. The other files are derived or temporary, so a
+/// failed removal there is ignored.
 /// .dat/.idx removals log at info level so destructive calls are traceable.
-pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
+pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) -> io::Result<()> {
     for ext in &[
         ".dat",
         ".idx",
@@ -7198,13 +7209,27 @@ pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
         }
         let path = format!("{}{}", base, ext);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let existed = fs::remove_file(&path).is_ok();
-        if existed && (*ext == ".dat" || *ext == ".idx") {
-            tracing::info!("removed volume file {} (size={})", path, size);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if *ext == ".dat" || *ext == ".idx" {
+                    tracing::info!("removed volume file {} (size={})", path, size);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::info!("failed to remove volume file {}: {}", path, e);
+                if matches!(*ext, ".dat" | ".idx" | ".vif") {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("remove volume file {path}: {e}"),
+                    ));
+                }
+            }
         }
     }
     // leveldb uses a directory
     let _ = fs::remove_dir_all(format!("{}.ldb", base));
+    Ok(())
 }
 
 // ============================================================================

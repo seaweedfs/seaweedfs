@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -216,6 +217,153 @@ func TestRowsIngestFullRingThrottles(t *testing.T) {
 		http.StatusTooManyRequests, s3tables.ErrCodeTooManyRequestsException, "full")
 	if got := acceptedRows(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":2}\n")))); got != 1 {
 		t.Fatalf("acceptedRows %d", got)
+	}
+}
+
+// evolveIngestTable adds the optional string column extra to ns/ingest
+// through UpdateTable, which runs the closing handshake. commit stands in
+// for the row-ingest worker while the handshake waits.
+func evolveIngestTable(t *testing.T, client filer_pb.SeaweedFilerClient, commit func()) error {
+	t.Helper()
+	ctx := context.Background()
+	entry, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/" + rowsTestBucket + "/ns", Name: "ingest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := rowchannel.ReadRecord(entry.Entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := table.ParseMetadataBytes(record.FullMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder, err := table.MetadataBuilderFromBase(base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	evolved := iceberg.NewSchema(1, append(base.CurrentSchema().Fields(),
+		iceberg.NestedField{ID: 3, Name: "extra", Type: iceberg.PrimitiveTypes.String})...)
+	if err := builder.AddSchema(evolved); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.SetCurrentSchemaID(1); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored struct {
+		VersionToken string `json:"versionToken"`
+	}
+	if err := json.Unmarshal(entry.Entry.Extended[s3tables.ExtendedKeyMetadata], &stored); err != nil {
+		t.Fatal(err)
+	}
+	if commit != nil {
+		go commit()
+	}
+	manager := s3tables.NewManager()
+	manager.SetTrusted(true)
+	return manager.Execute(ctx, s3tables.NewManagerClient(client), "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: "arn:aws:s3tables:us-east-1:000000000000:bucket/" + rowsTestBucket,
+		Namespace:      []string{"ns"}, Name: "ingest",
+		VersionToken: stored.VersionToken,
+		Metadata:     &s3tables.TableMetadata{FullMetadata: full},
+	}, nil, "owner")
+}
+
+// commitIngestRows moves the watermark of ns/ingest to the channel's head,
+// as the row-ingest worker's commit does.
+func commitIngestRows(t *testing.T, fs filer_pb.SeaweedFilerClient, in *rowchannel.Ingester, tbl rowchannel.Table) {
+	t.Helper()
+	state, _, err := in.Read(context.Background(), tbl)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	err = s3tables.MutateCatalogEntry(context.Background(), fs, rowsIngestTablePath, nil, func(e *filer_pb.Entry) error {
+		record, err := rowchannel.ReadRecord(e)
+		if err != nil {
+			return err
+		}
+		ingest := record.Ingest
+		ingest.Watermark = s3tables.Watermark{Sequence: state.Head.Sequence, Rows: state.Head.Rows, Bytes: state.Head.Bytes}
+		data, err := ingest.Encode()
+		e.Extended[s3tables.ExtendedKeyIngest] = data
+		return err
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+// A schema change on an ingesting table lands only after the rows admitted
+// under the old schema are committed; puts then validate against the new
+// schema, and a put that read the catalog before the change but the channel
+// after it is turned away with 503 instead of admitting rows of a replaced
+// schema.
+func TestRowsIngestSchemaChangeHandshake(t *testing.T) {
+	s3a, router, fs := newRowsTestServerOnFiler(t)
+	fs.ServeVolumes(t)
+	addRowsIdentity(s3a, "full", append(append([]Action{}, rowsTestPutActions...), s3_constants.S3TABLES_ACTION_GET_CHANNEL)...)
+	createIngestTable(t, fs.Client, "ingest")
+	ctx := context.Background()
+	tbl, err := rowchannel.Enable(ctx, fs.Client, rowsIngestTablePath, rowchannel.EnableOptions{Replication: "000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := rowsQuery(rowsIngestTableARN)
+	if got := acceptedRows(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":1}\n")))); got != 1 {
+		t.Fatalf("acceptedRows %d", got)
+	}
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":2,\"extra\":\"x\"}\n"))),
+		http.StatusBadRequest, s3tables.ErrCodeBadRequestException, "not in the table schema")
+	stale, err := filer_pb.LookupEntry(ctx, fs.Client, &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/" + rowsTestBucket + "/ns", Name: "ingest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	in := rowchannel.NewIngester(s3a)
+	saved := s3tables.IngestDrainWait
+	s3tables.IngestDrainWait = 300 * time.Millisecond
+	err = evolveIngestTable(t, fs.Client, nil)
+	s3tables.IngestDrainWait = saved
+	if err == nil || !strings.Contains(err.Error(), "not committed") {
+		t.Fatalf("schema change with a row pending: %v", err)
+	}
+	if err := evolveIngestTable(t, fs.Client, func() {
+		time.Sleep(200 * time.Millisecond)
+		commitIngestRows(t, fs.Client, in, tbl)
+	}); err != nil {
+		t.Fatalf("schema change: %v", err)
+	}
+	refs, _, err := in.Refs(ctx, tbl, 0)
+	if err != nil || len(refs) != 1 || refs[0].SchemaID != 0 {
+		t.Fatalf("refs %+v: %v", refs, err)
+	}
+
+	// The put validated against the catalog read before the change.
+	r := newSignedPutRows(t, "full", query, []byte("{\"id\":3}\n"))
+	_, err = newTableRowIngester(s3a).PutRows(r, &s3tables.IngestTable{ARN: rowsIngestTableARN, Entry: stale.Entry}, "", rowsPayloadFormatJSON, []byte("{\"id\":3}\n"))
+	var rowsErr *rowsError
+	if !errors.As(err, &rowsErr) || rowsErr.status != http.StatusServiceUnavailable || rowsErr.code != s3tables.ErrCodeServiceUnavailableException {
+		t.Fatalf("put on a catalog read before the change: %v", err)
+	}
+
+	if got := acceptedRows(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":2,\"extra\":\"x\"}\n")))); got != 1 {
+		t.Fatalf("acceptedRows %d", got)
+	}
+	refs, _, err = in.Refs(ctx, tbl, 1)
+	if err != nil || len(refs) != 1 || refs[0].SchemaID != 1 {
+		t.Fatalf("refs after the change %+v: %v", refs, err)
+	}
+	if got := bufferedRows(t, serveRows(router, newSignedGetChannel(t, "full", query))); got != 1 {
+		t.Fatalf("buffered rows %d", got)
 	}
 }
 

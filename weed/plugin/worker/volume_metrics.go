@@ -92,6 +92,10 @@ func FetchDefaultReplicaPlacement(ctx context.Context, masterAddresses []string,
 }
 
 func FetchVolumeList(ctx context.Context, address string, grpcDialOption grpc.DialOption) (*master_pb.VolumeListResponse, error) {
+	return fetchVolumeList(ctx, address, grpcDialOption, &master_pb.VolumeListRequest{})
+}
+
+func fetchVolumeList(ctx context.Context, address string, grpcDialOption grpc.DialOption, request *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
 	var lastErr error
 	for _, candidate := range MasterAddressCandidates(address) {
 		if ctx.Err() != nil {
@@ -108,7 +112,7 @@ func FetchVolumeList(ctx context.Context, address string, grpcDialOption grpc.Di
 
 		client := master_pb.NewSeaweedClient(conn)
 		callCtx, cancelCall := context.WithTimeout(ctx, 10*time.Second)
-		response, callErr := pb.CollectVolumeList(callCtx, client, &master_pb.VolumeListRequest{})
+		response, callErr := pb.CollectVolumeList(callCtx, client, request)
 		cancelCall()
 		_ = conn.Close()
 

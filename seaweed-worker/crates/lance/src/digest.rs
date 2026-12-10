@@ -8,9 +8,9 @@
 use std::fmt;
 
 use anyhow::{Result, bail};
+use aws_lc_rs::digest::{SHA256, digest};
 use md5::{Digest as _, Md5};
 use seaweed_common::fips::FipsMode;
-use sha2::Sha256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContentDigest {
@@ -48,9 +48,9 @@ impl ContentDigest {
         match self {
             Self::Md5 => Md5::digest(data).into(),
             Self::Sha256 => {
-                let full = Sha256::digest(data);
+                let full = digest(&SHA256, data);
                 let mut cut = [0u8; 16];
-                cut.copy_from_slice(&full[..16]);
+                cut.copy_from_slice(&full.as_ref()[..16]);
                 cut
             }
         }

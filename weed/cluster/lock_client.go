@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,19 @@ type LockClient struct {
 	RequestContext func(context.Context) context.Context
 	// TokenSource supplies per-call filer authorization. A nil source preserves
 	// the existing anonymous behavior.
-	TokenSource     security.FilerTokenSource
+	TokenSource security.FilerTokenSource
+	// ContendedPause, when set before using the client, is the first pause
+	// of a blocking acquisition after another owner answers for the lock;
+	// each further such answer doubles it up to lockRetryPause, with jitter.
+	// Zero keeps the fixed lockRetryPause.
+	ContendedPause time.Duration
+	// ReleaseWait, when set before using the client, has a blocking
+	// acquisition ask the lock server to hold each attempt that finds the
+	// lock owned up to this long and grant it at its release. A waiter
+	// then takes a lock its holder keeps coming back for at its next
+	// release instead of only when a poll lands between two holds. A server
+	// that answers at once is polled as without it.
+	ReleaseWait     time.Duration
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -196,6 +209,8 @@ type LiveLock struct {
 	lockTTL             time.Duration
 	consecutiveFailures int             // Track connection failures to trigger fallback
 	acquireDone         <-chan struct{} // ends the waits of a blocking acquisition; nil after it
+	acquiring           bool            // set during a blocking acquisition
+	contended           int             // "already owned" answers during this acquisition
 }
 
 // NewShortLivedLock creates a lock with a 5-second duration.
@@ -355,8 +370,8 @@ func (lc *LockClient) StartLongLivedLock(key string, owner string, onLockOwnerCh
 // waiter must pick it up promptly, otherwise cross-mount write handoff stalls
 // long enough to time out clients.
 func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWait time.Duration) error {
-	lock.acquireDone = ctx.Done()
-	defer func() { lock.acquireDone = nil }()
+	lock.acquireDone, lock.acquiring, lock.contended = ctx.Done(), true, 0
+	defer func() { lock.acquireDone, lock.acquiring = nil, false }()
 	started := time.Now()
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
@@ -429,10 +444,16 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 	return err
 }
 
-// pause spaces lock attempts, ending early when a blocking acquisition's
-// context does.
+const lockRetryPause = time.Second
+
 func (lock *LiveLock) pause() {
-	timer := time.NewTimer(time.Second)
+	lock.pauseFor(lockRetryPause)
+}
+
+// pauseFor spaces lock attempts, ending early when a blocking acquisition's
+// context does.
+func (lock *LiveLock) pauseFor(d time.Duration) {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
@@ -440,10 +461,44 @@ func (lock *LiveLock) pause() {
 	}
 }
 
+// contendedPause is the pause after another owner answered for the lock.
+func (lock *LiveLock) contendedPause() time.Duration {
+	if lock.lc.ContendedPause <= 0 || !lock.acquiring {
+		return lockRetryPause
+	}
+	d := contendedBackoff(lock.lc.ContendedPause, lock.contended)
+	lock.contended++
+	return d
+}
+
+// contendedBackoff is first doubled n times, capped at lockRetryPause, less
+// a random part of up to half of it.
+func contendedBackoff(first time.Duration, n int) time.Duration {
+	d := lockRetryPause
+	if n < 32 && first < lockRetryPause>>n {
+		d = first << n
+	}
+	if half := d / 2; half > 0 {
+		d -= rand.N(half)
+	}
+	return d
+}
+
+// releaseWait is how long the server may hold this attempt for the lock's
+// release: only for a new acquisition in a blocking one, and well inside
+// the attempt's timeout.
+func (lock *LiveLock) releaseWait(attemptTimeout time.Duration) time.Duration {
+	if lock.lc.ReleaseWait <= 0 || !lock.acquiring || lock.Token() != "" {
+		return 0
+	}
+	return min(lock.lc.ReleaseWait, attemptTimeout/2).Truncate(time.Millisecond)
+}
+
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
 	sentAt := time.Now()
-	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout)
+	wait := lock.releaseWait(attemptTimeout)
+	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout, wait)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
 		lock.pause()
@@ -452,10 +507,14 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 	if errorMessage != "" {
 		if strings.Contains(errorMessage, "lock already owned") {
 			glog.V(3).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
+			if wait == 0 || time.Since(sentAt) < wait {
+				// the server did not wait for the release: space the polls
+				lock.pauseFor(lock.contendedPause())
+			}
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
+			lock.pause()
 		}
-		lock.pause()
 		return false, fmt.Errorf("%v", errorMessage)
 	}
 	if !granted {
@@ -535,7 +594,7 @@ func (lock *LiveLock) Stop() error {
 	return lock.StopShortLivedLock()
 }
 
-func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorMessage string, granted bool, err error) {
+func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (errorMessage string, granted bool, err error) {
 	glog.V(4).Infof("LOCK: doLock calling DistributedLock - key=%s filer=%s owner=%s",
 		lock.key, lock.hostFiler, lock.self)
 
@@ -556,6 +615,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 			RenewToken:    lock.Token(),
 			IsMoved:       false,
 			Owner:         lock.self,
+			WaitMs:        wait.Milliseconds(),
 		})
 		glog.V(4).Infof("LOCK: DistributedLock response - key=%s err=%v", lock.key, err)
 		if err == nil && resp != nil {

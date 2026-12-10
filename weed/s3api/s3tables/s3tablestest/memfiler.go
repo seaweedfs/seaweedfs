@@ -59,6 +59,9 @@ type MemFiler struct {
 	// StoreNotShared refuses every lock-named write, as a filer does while a
 	// lock ring peer may run on another store.
 	StoreNotShared bool
+	// OlderRelease reports no capabilities, as a filer of a release that
+	// does not enforce the lock-required mark.
+	OlderRelease bool
 
 	hooksMu     sync.Mutex
 	onCreate    func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)
@@ -448,7 +451,11 @@ func (f *MemFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeReq
 }
 
 func (f *MemFiler) GetFilerConfiguration(_ context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath}, nil
+	resp := &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath, Version: "test"}
+	if !f.OlderRelease {
+		resp.Capabilities = []string{filer_pb.CapabilityLockRequiredMark}
+	}
+	return resp, nil
 }
 
 func (f *MemFiler) Ping(_ context.Context, _ *filer_pb.PingRequest) (*filer_pb.PingResponse, error) {

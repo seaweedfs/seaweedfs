@@ -73,13 +73,19 @@ func createIcebergRowsTable(t *testing.T, client *S3TablesClient, prefix string)
 	name := bucket.ARN[strings.LastIndex(bucket.ARN, "/")+1:]
 	_, err = client.CreateNamespace(bucket.ARN, []string{"ns"})
 	require.NoError(t, err)
-	meta, err := table.NewMetadata(rowsSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://"+name+"/ns/events", iceberg.Properties{"format-version": "2"})
+	created, err := client.CreateTable(bucket.ARN, []string{"ns"}, "events", "ICEBERG", &s3tables.TableMetadata{FullMetadata: rowsTableMetadata(t, name)}, nil)
+	require.NoError(t, err)
+	return rowsTable{bucket: name, arn: created.TableARN, path: path.Join(s3tables.TablesPath, name, "ns", "events")}
+}
+
+// rowsTableMetadata is the Iceberg metadata of table ns/events in bucket.
+func rowsTableMetadata(t *testing.T, bucket string) []byte {
+	t.Helper()
+	meta, err := table.NewMetadata(rowsSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, "s3://"+bucket+"/ns/events", iceberg.Properties{"format-version": "2"})
 	require.NoError(t, err)
 	full, err := json.Marshal(meta)
 	require.NoError(t, err)
-	created, err := client.CreateTable(bucket.ARN, []string{"ns"}, "events", "ICEBERG", &s3tables.TableMetadata{FullMetadata: full}, nil)
-	require.NoError(t, err)
-	return rowsTable{bucket: name, arn: created.TableARN, path: path.Join(s3tables.TablesPath, name, "ns", "events")}
+	return full
 }
 
 // enableRows enables ingestion on tbl. The filers' lock-named writes wait for

@@ -25,10 +25,15 @@ const (
 
 // Fence is the catalog side of the closing handshake: State at Epoch. An
 // attempt takes a new epoch, so a delayed requester cannot act on a later
-// attempt's fence.
+// attempt's fence. A closing or releasing fence names its Requester, the
+// DeadlineNs after which anyone may abort it, and the Token of the
+// acquisition that wrote it.
 type Fence struct {
-	State FenceState `json:"state"`
-	Epoch uint64     `json:"epoch"`
+	State      FenceState `json:"state"`
+	Epoch      uint64     `json:"epoch"`
+	Requester  string     `json:"requester,omitempty"`
+	DeadlineNs int64      `json:"deadlineNs,omitempty"`
+	Token      string     `json:"token,omitempty"`
 }
 
 // Watermark is how far row ingestion has committed: the last committed
@@ -126,10 +131,10 @@ func (s IngestState) ValidateTransition(next IngestState) error {
 	if n.Sequence == w.Sequence && n != w {
 		return fmt.Errorf("%w: watermark %+v grows without a new sequence", ErrInvalidIngestState, n)
 	}
-	if next.Fence == s.Fence {
+	from, to := s.Fence, next.Fence
+	if from.State == to.State && from.Epoch == to.Epoch {
 		return nil
 	}
-	from, to := s.Fence, next.Fence
 	switch {
 	case from.State == FenceOpen && to.State == FenceClosing && to.Epoch > from.Epoch:
 	case from.State == FenceClosing && to.State == FenceReleasing && to.Epoch == from.Epoch:

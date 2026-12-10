@@ -1,0 +1,124 @@
+name: "S3 Tables Row Ingestion E2E"
+
+on:
+  pull_request:
+    paths:
+      - 'weed/s3api/**'
+      - 'weed/admin/plugin/**'
+      - 'weed/pb/**'
+      - 'weed/filer/**'
+      - 'weed/server/**'
+      - 'weed/shell/**'
+      - 'weed/ec/**'
+      - 'weed/storage/**'
+      - 'weed/worker/tasks/iceberg/**'
+      - 'seaweed-volume/**'
+      - 'test/s3tables/row_ingest/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/s3-tables-row-ingest-tests.yml'
+  push:
+    branches: [ master ]
+    paths:
+      - 'weed/s3api/**'
+      - 'weed/admin/plugin/**'
+      - 'weed/pb/**'
+      - 'weed/filer/**'
+      - 'weed/server/**'
+      - 'weed/shell/**'
+      - 'weed/ec/**'
+      - 'weed/storage/**'
+      - 'weed/worker/tasks/iceberg/**'
+      - 'seaweed-volume/**'
+      - 'test/s3tables/row_ingest/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/s3-tables-row-ingest-tests.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+
+permissions:
+  contents: read
+
+jobs:
+  row-ingest-e2e:
+    name: Row Ingestion E2E (${{ matrix.volume }} volume)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        volume: [go, rust]
+    env:
+      VOLUME_SERVER_IMPL: ${{ matrix.volume }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/seaweed-volume/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.volume == 'rust'
+      - name: Fingerprint build toolchain
+        id: toolchain
+        if: matrix.volume == 'rust'
+        run: echo "fingerprint=$(getconf GNU_LIBC_VERSION | tr ' ' '-')-rustc-$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - name: Cache cargo registry and target
+        if: matrix.volume == 'rust' && runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            seaweed-volume/target/debug
+          key: row-ingest-e2e-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('seaweed-volume/Cargo.lock') }}
+          restore-keys: |
+            row-ingest-e2e-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-
+      - name: Build integration binaries
+        working-directory: test/s3tables/row_ingest
+        run: |
+          set -e
+          make ./weed
+          if [ "${{ matrix.volume }}" = "rust" ]; then make ./weed-volume CARGO_PROFILE=dev; fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        working-directory: test/s3tables/row_ingest
+        run: |
+          python -m pip install -r requirements.txt
+          make duckdb-extensions DUCKDB_EXTENSION_DIRECTORY="$RUNNER_TEMP/duckdb-extensions"
+      - name: Run the row ingestion suite
+        working-directory: test/s3tables/row_ingest
+        env:
+          DUCKDB_EXTENSION_DIRECTORY: ${{ runner.temp }}/duckdb-extensions
+        run: |
+          ./run_test.sh --basetemp="$RUNNER_TEMP/row-ingest" --junitxml="$RUNNER_TEMP/row-ingest.xml"
+          python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "row-ingest.xml").findall(".//testcase")
+          volume = os.environ["VOLUME_SERVER_IMPL"]
+          assert all(f"[{volume}" in case.get("name", "") for case in cases), volume
+          skipped = [case.find("skipped").get("message") for case in cases if case.find("skipped") is not None]
+          assert not skipped, skipped
+          assert len(cases) >= 46, f"expected at least 46 cases, got {len(cases)}"
+          print(f"{len(cases)} passed")
+          PYTHON
+      - name: Upload integration diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: row-ingest-e2e-diagnostics-${{ matrix.volume }}
+          path: |
+            ${{ runner.temp }}/row-ingest
+            ${{ runner.temp }}/row-ingest.xml
+          if-no-files-found: ignore
+          retention-days: 7

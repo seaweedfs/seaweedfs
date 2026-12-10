@@ -30,6 +30,12 @@ func restoreSourceMayHold(err error) bool {
 	return errors.As(err, new(restoreSourceMayHoldError))
 }
 
+// needleSource holds the intact needles a repair copies to new file ids.
+type needleSource interface {
+	readNeedle(vid needle.VolumeId, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error)
+	collection(vid needle.VolumeId) string
+}
+
 // restoreSource reads needles from regular volume files left on disk outside
 // any volume server, <collection>_<vid>.dat/.idx or <vid>.dat/.idx.
 type restoreSource struct {
@@ -124,30 +130,36 @@ func openRestoreVolume(base string) (*restoreVolume, error) {
 	return &restoreVolume{idxPath: base + ".idx", datPath: base + ".dat", dat: dat, version: superBlock.Version}, nil
 }
 
-// loadRestoreIndex maps each key to its last live record. A later tombstone
-// does not hide an earlier record: a needle deleted on the volume but still
-// referenced by the filer is worth restoring when its bytes are intact.
 func loadRestoreIndex(idxPath string) (map[types.NeedleId]restoreNeedleLocation, error) {
 	idxFile, err := os.Open(idxPath)
 	if err != nil {
 		return nil, err
 	}
 	defer idxFile.Close()
-	// a cut-short last record would read as a key the volume never held
-	if info, err := idxFile.Stat(); err != nil {
+	info, err := idxFile.Stat()
+	if err != nil {
 		return nil, err
-	} else if info.Size()%types.NeedleMapEntrySize != 0 {
-		return nil, fmt.Errorf("read %s: size %d is not a multiple of %d", idxPath, info.Size(), types.NeedleMapEntrySize)
+	}
+	return readRestoreIndex(idxFile, info.Size(), idxPath)
+}
+
+// readRestoreIndex maps each key to its last live record. A later tombstone
+// does not hide an earlier record: a needle deleted on the volume but still
+// referenced by the filer is worth restoring when its bytes are intact.
+func readRestoreIndex(r io.ReaderAt, size int64, name string) (map[types.NeedleId]restoreNeedleLocation, error) {
+	// a cut-short last record would read as a key the volume never held
+	if size%types.NeedleMapEntrySize != 0 {
+		return nil, fmt.Errorf("read %s: size %d is not a multiple of %d", name, size, types.NeedleMapEntrySize)
 	}
 	needles := make(map[types.NeedleId]restoreNeedleLocation)
-	err = idx.WalkIndexFile(idxFile, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+	err := idx.WalkIndexFile(r, 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
 		if !offset.IsZero() && size.IsValid() {
 			needles[key] = restoreNeedleLocation{offset: offset, size: size}
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", idxPath, err)
+		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
 	return needles, nil
 }
@@ -190,4 +202,11 @@ func (s *restoreSource) readNeedle(vid needle.VolumeId, key types.NeedleId, cook
 		return nil, fmt.Errorf("needle %s in %s has cookie %08x, want %08x", key, v.datPath, uint32(n.Cookie), uint32(cookie))
 	}
 	return n, nil
+}
+
+func (s *restoreSource) collection(vid needle.VolumeId) string {
+	if v, found := s.volumes[vid]; found {
+		return v.collection
+	}
+	return ""
 }

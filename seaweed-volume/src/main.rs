@@ -118,8 +118,9 @@ fn install_crypto_provider_for_fips_mode(config: &config::VolumeServerConfig) {
         });
     match installed {
         Ok(setting) if setting.mode.is_fips() => info!(
-            "{}: TLS limited to the FIPS 140-3 versions, suites, groups and signature schemes Go allows; the cryptographic module is not validated",
-            setting
+            "{}: TLS limited to the FIPS 140-3 versions, suites, groups and signature schemes Go allows; {}",
+            setting,
+            seaweed_common::fips::MODULE_NOTE
         ),
         Ok(setting) => info!("{}", setting),
         Err(e) => {

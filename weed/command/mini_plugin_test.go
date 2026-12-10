@@ -15,7 +15,7 @@ func TestMiniDefaultPluginJobTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildPluginWorkerHandlers(mini default) err = %v", err)
 	}
-	if len(handlers) != 11 {
-		t.Fatalf("expected mini default job types to include 11 handlers, got %d", len(handlers))
+	if len(handlers) != 12 {
+		t.Fatalf("expected mini default job types to include 12 handlers, got %d", len(handlers))
 	}
 }

@@ -92,8 +92,19 @@ func (v *Volume) destroyLocked(onlyEmpty bool, onlyGarbage bool, keepRemoteData 
 	// volume does not strip the EC volume's info file.
 	keepVif := v.sharesVifWithEcVolume()
 	v.doClose()
-	removeVolumeFiles(v.DataFileName(), keepVif)
-	removeVolumeFiles(v.IndexFileName(), keepVif)
+	if err = removeVolumeFiles(v.DataFileName(), keepVif); err == nil {
+		err = removeVolumeFiles(v.IndexFileName(), keepVif)
+	}
+	if err != nil {
+		// What is left can load again on restart, so the volume stays
+		// registered: closed, refusing I/O, and open to a retried delete.
+		v.noWriteLock.Lock()
+		v.noWriteOrDelete = true
+		v.ioUnavailable = true
+		v.ioUnavailableError = err.Error()
+		v.noWriteLock.Unlock()
+		v.isCompactionInProgress.Store(false)
+	}
 	return
 }
 
@@ -131,24 +142,35 @@ func (v *Volume) sharesVifWithEcVolume() bool {
 	return v.location.HasEcxFileOnDisk(v.Collection, v.Id)
 }
 
-func removeVolumeFiles(filename string, keepVif bool) {
+// removeVolumeFiles stops at the first .dat, .idx or .vif it cannot remove:
+// a reload finds a volume by those, and stopping in order leaves either the
+// whole volume or no .dat, never a .dat stripped of its index. The other
+// files are derived or temporary, so a failed removal there is only logged.
+func removeVolumeFiles(filename string, keepVif bool) error {
 	// .dat/.idx removals log at V(0) so destructive calls are traceable.
-	deleteAndLog := func(ext string) {
+	deleteAndLog := func(ext string) error {
 		fullFilename := filename + "." + ext
 		st, statErr := os.Stat(fullFilename)
 		err := os.RemoveAll(fullFilename)
 		if err != nil {
 			glog.V(0).Infof("failed to remove volume file %s: %s", fullFilename, err)
-			return
+			return err
 		}
 		if statErr == nil && (ext == "dat" || ext == "idx") {
 			glog.Infof("removed volume file %s (size=%d)", fullFilename, st.Size())
 		}
+		return nil
 	}
-	deleteAndLog("dat")
-	deleteAndLog("idx")
+	if err := deleteAndLog("dat"); err != nil {
+		return err
+	}
+	if err := deleteAndLog("idx"); err != nil {
+		return err
+	}
 	if !keepVif {
-		deleteAndLog("vif")
+		if err := deleteAndLog("vif"); err != nil {
+			return err
+		}
 	}
 	// sorted index file
 	deleteAndLog("sdx")
@@ -165,6 +187,7 @@ func removeVolumeFiles(filename string, keepVif bool) {
 	deleteAndLog("note")
 	// marker for a volume whose failed-batch recovery could not be verified
 	deleteAndLog("unavailable")
+	return nil
 }
 
 // asyncRequestAppend queues a request for the batch worker, starting it on the

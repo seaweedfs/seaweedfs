@@ -701,11 +701,15 @@ mod tests {
         Ok(())
     }
 
-    /// `offered` and the FIPS signature schemes, each sorted.
+    /// `offered` and the signature schemes FIPS mode allows, each sorted.
     fn sorted_against_fips(
         mut offered: Vec<SignatureScheme>,
     ) -> (Vec<SignatureScheme>, Vec<SignatureScheme>) {
-        let mut want = seaweed_common::tls::FIPS_SIGNATURE_SCHEMES.to_vec();
+        let mut want: Vec<_> = seaweed_common::tls::FIPS_SIGNATURE_SCHEMES
+            .iter()
+            .copied()
+            .filter(|s| seaweed_common::tls::fips_scheme_allowed(*s))
+            .collect();
         offered.sort_by_key(|s| u16::from(*s));
         want.sort_by_key(|s| u16::from(*s));
         (offered, want)

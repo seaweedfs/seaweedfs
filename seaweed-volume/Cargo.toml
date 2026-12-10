@@ -19,6 +19,8 @@ path = "src/main.rs"
 # Disable with --no-default-features for 4-byte offsets (32GB max volume size).
 default = ["5bytes"]
 5bytes = []
+# TLS and JWTs on the AWS-LC FIPS 140-3 module. Building it needs CMake and Go.
+fips = ["seaweed-common/fips"]
 
 [lints.clippy]
 # Protobuf message literals keep `..Default::default()` on purpose: it is
@@ -62,7 +64,7 @@ clap = { version = "4", features = ["derive"] }
 prometheus = { version = "0.13", default-features = false, features = ["process"] }
 
 # JWT
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 
 # TLS
 rustls = "0.23"
