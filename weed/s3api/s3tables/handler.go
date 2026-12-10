@@ -570,9 +570,9 @@ func isAuthError(err error) bool {
 // authorizeAbsentTarget reports whether the caller may learn the target
 // resolved to nothing, so a caller without a grant gets the same response a
 // denied existing target would give. The bucket named by the target still
-// applies whatever metadata and policy load; with nothing readable to
-// evaluate, only an identity-level grant on the operation, the admin, or a
-// default-allow deployment passes. A non-nil grant also passes an action it
+// applies its metadata and policy, and one that cannot be read refuses; with
+// no bucket to evaluate, only an identity-level grant on the operation, the
+// admin, or a default-allow deployment passes. A non-nil grant also passes an action it
 // allows on the target's canonical ARN, unless a bucket policy Deny vetoes it.
 func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string, grant iamGrant) bool {
 	principal := h.getAccountID(r)
@@ -584,19 +584,27 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 	var bucketTags map[string]string
 	if bucketName != "" {
 		bucketPath := GetTableBucketPath(bucketName)
-		_ = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			if data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata); err == nil {
+		err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 				var meta tableBucketMetadata
 				if json.Unmarshal(data, &meta) == nil {
 					bucketOwner = meta.OwnerAccountID
 				}
 			}
-			if policy, err := h.readPolicy(r, client, bucketPath); err == nil {
-				bucketPolicy = policy
-			}
-			bucketTags, _ = h.readTags(r.Context(), client, bucketPath)
+			bucketPolicy = policyFromEntry(bucket)
+			bucketTags, _ = tagsFromEntry(bucket)
 			return nil
 		})
+		if err != nil {
+			return false
+		}
 	}
 
 	bucketARN := h.generateTableBucketARN(bucketOwner, bucketName)

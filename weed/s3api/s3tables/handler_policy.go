@@ -140,17 +140,19 @@ func (h *S3TablesHandler) handlePutTableBucketPolicy(w http.ResponseWriter, r *h
 	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return err
+		}
+		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
 		if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
-		if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
-			return err
-		}
-		bucketTags, err = h.readTags(r.Context(), client, bucketPath)
+		bucketPolicy = policyFromEntry(bucket)
+		bucketTags, err = tagsFromEntry(bucket)
 		return err
 	})
 
@@ -325,31 +327,21 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return err
+		}
+		data, err := extendedAttr(bucket, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
 		if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
-
-		// Fetch bucket policy if it exists
-		policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-		if err != nil {
-			if !errors.Is(err, ErrAttributeNotFound) {
-				return fmt.Errorf("failed to read bucket policy: %w", err)
-			}
-			// Policy not found is not an error; bucketPolicy remains empty
-		} else {
-			bucketPolicy = string(policyData)
+		if bucketPolicy = policyFromEntry(bucket); bucketPolicy != "" {
+			bucketTags, err = tagsFromEntry(bucket)
 		}
-		if bucketPolicy != "" {
-			if bucketTags, err = h.readTags(r.Context(), client, bucketPath); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
