@@ -152,7 +152,11 @@ func (p *producer) run(t *testing.T, client *S3TablesClient, tbl rowsTable, firs
 			p.mu.Lock()
 			p.refusals++
 			p.mu.Unlock()
-			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
 	}
 }
@@ -387,7 +391,7 @@ func TestRowIngestionSweepsADeleteCutShort(t *testing.T) {
 	result, err := client.PutRows(tbl.arn, "", "JSON", jsonRows(1, 2))
 	requireAccepted(t, result, err, 2)
 
-	_, err = s3tables.CloseFence(ctx, f, tbl.path, "test", true, 0)
+	_, err = s3tables.CloseFence(ctx, f, tbl.path, s3tables.IngestState{}, "test", true, 0)
 	require.NoError(t, err)
 	found, err := rowchannel.DeletedChannels(ctx, f)
 	require.NoError(t, err)

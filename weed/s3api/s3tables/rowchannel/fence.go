@@ -204,8 +204,13 @@ func Orphaned(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table) 
 	if errors.Is(err, ErrNotEnabled) {
 		return false, nil
 	}
-	if err != nil || state.State != StateDeleting || state.DeletedFrom == "" {
+	if err != nil || state.State != StateDeleting {
 		return false, err
+	}
+	// only the discard of a table deleted while disabled, which runs after
+	// the record is gone, marks a channel deleting without its path
+	if state.DeletedFrom == "" {
+		return true, nil
 	}
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: path.Dir(state.DeletedFrom), Name: path.Base(state.DeletedFrom)})
 	if errors.Is(err, filer_pb.ErrNotFound) {
@@ -213,6 +218,11 @@ func Orphaned(ctx context.Context, client filer_pb.SeaweedFilerClient, t Table) 
 	}
 	if err != nil {
 		return false, fmt.Errorf("look up %s: %w", state.DeletedFrom, err)
+	}
+	// a delete that keeps the table's data keeps its directory, without the
+	// record; a view may take the name after it
+	if _, ok := resp.Entry.GetExtended()[s3tables.ExtendedKeyMetadata]; !ok || s3tables.EntryType(resp.Entry.GetExtended()) == s3tables.EntryTypeView {
+		return true, nil
 	}
 	record, err := ReadRecord(resp.Entry)
 	if err != nil {

@@ -5,11 +5,14 @@ import (
 	"errors"
 	"path"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc"
 )
 
 func (h *harness) tableEntry(t *testing.T) *filer_pb.Entry {
@@ -64,7 +67,7 @@ func TestFenceClosesAndReopensTheChannel(t *testing.T) {
 	before := h.state(t)
 	h.commit(t)
 
-	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second)
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -111,7 +114,7 @@ func TestFenceRacingAnAdmission(t *testing.T) {
 	var hold *s3tables.FenceHold
 	h.blobs.setOnPut(func(string) error {
 		var err error
-		hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+		hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second)
 		return err
 	})
 	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 1)); !errors.Is(err, ErrClosed) {
@@ -186,6 +189,48 @@ func TestDisableDrainsAndEnableResumes(t *testing.T) {
 	}
 }
 
+// beforeConfig runs once before the first GetFilerConfiguration, which
+// Enable sends between reading the table and taking its lock.
+type beforeConfig struct {
+	filer_pb.SeaweedFilerClient
+	once *sync.Once
+	fn   func()
+}
+
+func (c beforeConfig) GetFilerConfiguration(ctx context.Context, in *filer_pb.GetFilerConfigurationRequest, opts ...grpc.CallOption) (*filer_pb.GetFilerConfigurationResponse, error) {
+	c.once.Do(c.fn)
+	return c.SeaweedFilerClient.GetFilerConfiguration(ctx, in, opts...)
+}
+
+// An enable that read the table disabled, overtaken before it took the
+// lock by enables and a disable that moved the epoch, keeps the channel at
+// the table's epoch.
+func TestEnableOvertakenBeforeItsLock(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	if err := Disable(ctx, h.fs.Client, testTablePath, "operator", time.Second); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	client := beforeConfig{SeaweedFilerClient: h.fs.Client, once: &sync.Once{}, fn: func() {
+		if _, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err != nil {
+			t.Errorf("competing enable: %v", err)
+		}
+		if err := Disable(ctx, h.fs.Client, testTablePath, "operator", time.Second); err != nil {
+			t.Errorf("competing disable: %v", err)
+		}
+		if _, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err != nil {
+			t.Errorf("second competing enable: %v", err)
+		}
+	}}
+	if _, err := Enable(ctx, client, testTablePath, EnableOptions{Replication: "001"}); err != nil {
+		t.Fatalf("overtaken enable: %v", err)
+	}
+	fence := h.ingest(t).Fence
+	if s := h.state(t); s.State != StateOpen || s.Epoch != fence.Epoch {
+		t.Fatalf("channel %+v, table fence %+v", s, fence)
+	}
+}
+
 // A filer that does not report enforcing the lock-required mark refuses
 // the enable.
 func TestEnableRefusesAnOlderFiler(t *testing.T) {
@@ -227,6 +272,143 @@ func TestDiscardRemovesTheIngestRoot(t *testing.T) {
 	}
 	if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
 		t.Fatalf("ingest root left: %+v", e)
+	}
+}
+
+// An upload that outlasts a discard's wait recreates its batch after the
+// discard removed the ingest root; its failed publication deletes it.
+func TestUploadOutlastingADiscardDeletesItsBatch(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	generation := h.state(t).Generation
+	entry := h.tableEntry(t)
+	h.blobs.setOnPut(func(string) error {
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); !errors.Is(err, ErrNotEnabled) {
+		t.Fatalf("admit across a discard: %v", err)
+	}
+	if files := h.files(t, h.table.batchesDir()); len(files) != 0 {
+		t.Fatalf("batches left: %v", files)
+	}
+}
+
+// lookupHookClient runs after on the outcome of every lookup.
+type lookupHookClient struct {
+	filer_pb.SeaweedFilerClient
+	after func(req *filer_pb.LookupDirectoryEntryRequest, err error)
+}
+
+func (c lookupHookClient) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest, opts ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := c.SeaweedFilerClient.LookupDirectoryEntry(ctx, req, opts...)
+	c.after(req, err)
+	return resp, err
+}
+
+// A request cancelled once its publication found the channel discarded
+// still deletes its batch.
+func TestCancelledAdmitDeletesTheBatchOfADiscardedChannel(t *testing.T) {
+	h := newHarness(t, Limits{})
+	h.admit(t, 1)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	generation := h.state(t).Generation
+	entry := h.tableEntry(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var discarded atomic.Bool
+	h.in.filer = testFiler{lookupHookClient{h.fs.Client, func(req *filer_pb.LookupDirectoryEntryRequest, err error) {
+		if discarded.Load() && req.Directory == h.table.Root() && req.Name == channelName && err != nil {
+			cancel()
+		}
+	}}}
+	h.blobs.setOnPut(func(string) error {
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(context.Background(), h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		discarded.Store(true)
+		return (fenceChannels{}).Discard(context.Background(), h.fs.Client, entry)
+	})
+	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); !errors.Is(err, ErrNotEnabled) {
+		t.Fatalf("admit across a discard: %v", err)
+	}
+	if files := h.files(t, h.table.batchesDir()); len(files) != 0 {
+		t.Fatalf("batches left: %v", files)
+	}
+}
+
+// A batch linked after a discard removed its channel, with the reply lost,
+// is deleted: no publication can name it.
+func TestLostUploadReplyAfterADiscardDeletesItsBatch(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	generation := h.state(t).Generation
+	entry := h.tableEntry(t)
+	h.blobs.setOnPut(func(string) error {
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, _ *filer_pb.CreateEntryResponse) error {
+		if req.Directory == h.table.batchesDir() {
+			return errors.New("reply lost")
+		}
+		return nil
+	})
+	t.Cleanup(func() { h.fs.AfterCreate(nil) })
+	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); err == nil {
+		t.Fatal("admit with its upload reply lost succeeded")
+	}
+	if files := h.files(t, h.table.batchesDir()); len(files) != 0 {
+		t.Fatalf("batches left: %v", files)
+	}
+}
+
+// A page written after a discard removed its channel is deleted: no state
+// can name it.
+func TestPageWrittenAfterADiscardIsDeleted(t *testing.T) {
+	h := newHarness(t, Limits{RingCapacity: 4})
+	ctx := context.Background()
+	h.admit(t, 1)
+	h.admit(t, 2)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	entry := h.tableEntry(t)
+	var discarded atomic.Bool
+	h.blobs.setOnPut(func(fullPath string) error {
+		if path.Dir(fullPath) != h.table.pagesDir() {
+			return nil
+		}
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		discarded.Store(true)
+		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	h.admit(t, 3)
+	if !discarded.Load() {
+		t.Fatal("the third batch did not page the ring")
+	}
+	if files := h.files(t, h.table.pagesDir()); len(files) != 0 {
+		t.Fatalf("pages left: %v", files)
 	}
 }
 
@@ -295,8 +477,19 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"record cleared, data kept", func(t *testing.T, h *harness) {
+			h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), map[string][]byte{
+				filer_pb.ExtLockRequiredKey: []byte(h.table.LockName()),
+			})
+		}},
 		{"table created again", func(t *testing.T, h *harness) {
 			putTable(t, h.fs)
+		}},
+		{"view created at the name", func(t *testing.T, h *harness) {
+			h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), map[string][]byte{
+				s3tables.ExtendedKeyMetadata:  []byte(`{}`),
+				s3tables.ExtendedKeyEntryType: []byte(s3tables.EntryTypeView),
+			})
 		}},
 		{"table created again and enabled", func(t *testing.T, h *harness) {
 			putTable(t, h.fs)
@@ -311,7 +504,7 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 			ctx := context.Background()
 			h.admit(t, 1)
 			h.admit(t, 2)
-			if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+			if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 				t.Fatal(err)
 			}
 			// the delete runs: the record is still there
@@ -339,13 +532,42 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 	}
 }
 
+// A table deleted while disabled has its channel discarded without the
+// path; a discard cut short there is finished by the sweep.
+func TestSweepFinishesTheDiscardOfADisabledTable(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	if err := Disable(ctx, h.fs.Client, testTablePath, "alice", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
+	if err := filer_pb.DoRemove(ctx, h.fs.Client, path.Dir(testTablePath), path.Base(testTablePath), true, true, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mutateChannel(ctx, h.fs.Client, h.table, func(s *State) (bool, error) {
+		s.State = StateDeleting
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !h.sweepFinds(t) {
+		t.Fatal("the sweep did not find the channel of a table deleted while disabled")
+	}
+	if discarded, err := SweepDeleted(ctx, h.fs.Client, h.table); !discarded || err != nil {
+		t.Fatalf("sweep: %v %v", discarded, err)
+	}
+	if e := h.fs.Get(path.Dir(h.table.Root()), path.Base(h.table.Root())); e != nil {
+		t.Fatalf("ingest root left: %+v", e)
+	}
+}
+
 // A discard cut short after it removed the batches left the channel; the
 // sweep finishes it.
 func TestSweepFinishesADiscardCutShort(t *testing.T) {
 	h := newHarness(t, Limits{})
 	ctx := context.Background()
 	h.admit(t, 1)
-	if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+	if _, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), nil)
@@ -383,12 +605,12 @@ func TestSweepLeavesALiveChannel(t *testing.T) {
 	}
 	live("open")
 
-	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second)
+	hold, err := s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second)
 	if !errors.Is(err, s3tables.ErrRowsPending) || hold != nil {
 		t.Fatalf("close with a row pending: %+v %v", hold, err)
 	}
 	h.commit(t)
-	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", false, time.Second); err != nil {
+	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", false, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	live("closed by a fence")
@@ -396,7 +618,7 @@ func TestSweepLeavesALiveChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, "alice", true, 0); err != nil {
+	if hold, err = s3tables.CloseFence(ctx, h.fs.Client, testTablePath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	live("deleting")

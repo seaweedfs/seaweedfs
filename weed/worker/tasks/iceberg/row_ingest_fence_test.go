@@ -81,7 +81,7 @@ func TestRowIngestDrainsAClosingFence(t *testing.T) {
 	}
 	done := make(chan closed, 1)
 	go func() {
-		hold, err := s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, "alice", false, 30*time.Second)
+		hold, err := s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, s3tables.IngestState{}, "alice", false, 30*time.Second)
 		done <- closed{hold, err}
 	}()
 	deadline := time.Now().Add(10 * time.Second)
@@ -159,7 +159,7 @@ func TestRowIngestRefusesAReleasingFence(t *testing.T) {
 func TestRowIngestFinishesAnAbandonedRelease(t *testing.T) {
 	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
 	ctx := context.Background()
-	hold, err := s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, "alice", false, time.Second)
+	hold, err := s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, s3tables.IngestState{}, "alice", false, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestRowIngestDetectsAClosingFenceWithRowsPending(t *testing.T) {
 	if due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now(), rowIngestDueAge); err != nil || due != "" {
 		t.Fatalf("a fresh small batch is due: %q %v", due, err)
 	}
-	go s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, "alice", false, 5*time.Second)
+	go s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, s3tables.IngestState{}, "alice", false, 5*time.Second)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now(), rowIngestDueAge)
@@ -216,7 +216,7 @@ func TestRowIngestDetectsAClosingFenceWithRowsPending(t *testing.T) {
 func TestRowIngestSkipsADeletingChannel(t *testing.T) {
 	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
 	f.admit(t, 1)
-	if _, err := s3tables.CloseFence(context.Background(), f.fs.Client, riCatalogPath, "alice", true, 0); err != nil {
+	if _, err := s3tables.CloseFence(context.Background(), f.fs.Client, riCatalogPath, s3tables.IngestState{}, "alice", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	if result := f.mustRun(t); result.committed {

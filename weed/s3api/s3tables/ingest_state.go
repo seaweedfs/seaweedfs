@@ -25,13 +25,15 @@ const (
 
 // Fence is the catalog side of the closing handshake: State at Epoch. An
 // attempt takes a new epoch, so a delayed requester cannot act on a later
-// attempt's fence. A closing or releasing fence names its Requester and the
-// DeadlineNs after which anyone may abort it.
+// attempt's fence. A closing or releasing fence names its Requester, the
+// DeadlineNs after which anyone may abort it, and the Token of the
+// acquisition that wrote it.
 type Fence struct {
 	State      FenceState `json:"state"`
 	Epoch      uint64     `json:"epoch"`
 	Requester  string     `json:"requester,omitempty"`
 	DeadlineNs int64      `json:"deadlineNs,omitempty"`
+	Token      string     `json:"token,omitempty"`
 }
 
 // Watermark is how far row ingestion has committed: the last committed

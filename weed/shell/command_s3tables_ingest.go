@@ -71,9 +71,10 @@ func (c *commandS3TablesIngestEnable) Do(args []string, commandEnv *CommandEnv, 
 	defer cancel()
 	return withFilerClient(commandEnv, func(client filer_pb.SeaweedFilerClient) error {
 		t, err := rowchannel.Enable(ctx, client, tablePath, rowchannel.EnableOptions{
-			Limits:         rowchannel.Limits{RingCapacity: *ringCapacity},
-			Replication:    *replication,
-			GrpcDialOption: commandEnv.GrpcDialOption(),
+			Limits:           rowchannel.Limits{RingCapacity: *ringCapacity},
+			Replication:      *replication,
+			GrpcDialOption:   commandEnv.GrpcDialOption(),
+			FilerTokenSource: commandEnv.option.FilerTokenSource,
 		})
 		if err != nil {
 			return err
