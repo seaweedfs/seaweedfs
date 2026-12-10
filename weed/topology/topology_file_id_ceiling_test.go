@@ -249,6 +249,56 @@ func TestFileIdDrawNearTheLargestId(t *testing.T) {
 	}
 }
 
+// A needle id no master hands out, such as one under a fid a client made up,
+// pinned the sequence at the largest id, and every assignment after it failed.
+func TestOutOfRangeReportedFileKeyKeepsFileIdsComing(t *testing.T) {
+	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit} {
+		topo := newFileIdTestTopology()
+		topo.ReportMaxFileKey("good:8080", 1000)
+		topo.ReportMaxFileKey("bad:8080", bad)
+		topo.ReportMaxFileKey("bad:8080", bad)
+		for i := 0; i < 3; i++ {
+			if id := handOut(t, topo); id <= 1000 || id >= fileIdLimit {
+				t.Fatalf("file id %d handed out after a report of %d, want one past 1000 and below %d", id, bad, uint64(fileIdLimit))
+			}
+		}
+	}
+
+	topo := newFileIdTestTopology()
+	topo.ReportMaxFileKey("good:8080", fileIdLimit-unrecordedFileIdMargin-4*fileIdCeilingStep)
+	if _, err := topo.nextFileId(1); err != nil {
+		t.Fatalf("a report just under the limit: %v", err)
+	}
+}
+
+// A master that followed such a report recorded a ceiling near the largest id
+// through raft. Replaying it must not use the ids up again.
+func TestOutOfRangeRecordedCeilingIsIgnored(t *testing.T) {
+	topo := newFileIdTestTopology()
+	topo.RaiseFileIdCeiling(5000, "")
+	topo.RaiseFileIdCeiling(math.MaxUint64-fileIdCeilingStep, "")
+	if got := topo.FileIdCeiling(); got != 5000 {
+		t.Fatalf("file id ceiling %d, want 5000", got)
+	}
+	if id := handOut(t, topo); id < 5000 || id >= fileIdLimit {
+		t.Fatalf("file id %d handed out, want one at or past 5000 and below %d", id, uint64(fileIdLimit))
+	}
+}
+
+// A draw near the limit is refused rather than recording a ceiling past it.
+func TestFileIdDrawNearTheLimit(t *testing.T) {
+	topo := newFileIdTestTopology()
+	records := &countingRaftServer{topo: topo}
+	topo.RaftServer = records
+	topo.Sequence.SetMax(fileIdLimit - fileIdCeilingStep)
+	if id, err := topo.nextFileId(1); err == nil {
+		t.Fatalf("handed out file id %d next to the limit", id)
+	}
+	if got := records.count.Load(); got != 0 {
+		t.Fatalf("%d ceilings recorded for a draw that was refused", got)
+	}
+}
+
 // sameCeilingRaftServer is a master that has just taken over and proposes, as
 // its first ceiling, the very one the master before it recorded last and it
 // has not applied yet.
