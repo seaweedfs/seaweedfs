@@ -123,8 +123,23 @@ func WriteInlineContent(w io.Writer, content []byte, offset, size int64) error {
 	return writeZero(w, size)
 }
 
+// paddedContent reads as inline content followed by zeros.
+type paddedContent []byte
+
+func (c paddedContent) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	if off < int64(len(c)) {
+		n = copy(p, c[off:])
+	}
+	clear(p[n:])
+	return len(p), nil
+}
+
 func NewFileReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry) io.Reader {
 	if len(entry.Content) > 0 {
+		if size := int64(entry.GetAttributes().GetFileSize()); size > int64(len(entry.Content)) {
+			return io.NewSectionReader(paddedContent(entry.Content), 0, size)
+		}
 		return bytes.NewReader(entry.Content)
 	}
 	reader := NewChunkStreamReader(filerClient, entry.GetChunks())

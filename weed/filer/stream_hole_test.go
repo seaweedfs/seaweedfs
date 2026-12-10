@@ -72,6 +72,22 @@ func TestFileReaderSizesByEntry(t *testing.T) {
 	size, err := NewFileReader(nil, cached).(*ChunkStreamReader).Seek(0, io.SeekEnd)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), size, "a stale remote size does not extend the local data")
+
+	inline := &filer_pb.Entry{Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{FileSize: 6}}
+	reader := NewFileReader(nil, inline).(io.ReadSeeker)
+	size, err = reader.Seek(0, io.SeekEnd)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), size)
+	_, err = reader.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	data, err = io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, "abc\x00\x00\x00", string(data), "inline content grown by a truncate reads its tail as zeros")
+
+	inline.Attributes.FileSize = 2
+	data, err = io.ReadAll(NewFileReader(nil, inline))
+	require.NoError(t, err)
+	assert.Equal(t, "abc", string(data), "content past the recorded size is data")
 }
 
 func TestChunkStreamReaderReadAtAcrossManyHoles(t *testing.T) {
