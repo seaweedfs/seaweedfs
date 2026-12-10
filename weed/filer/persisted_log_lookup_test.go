@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -318,6 +320,86 @@ func TestLogVolumeMissSettlesOnlyAfterContinuousMisses(t *testing.T) {
 	}
 	if m.settled("4", t0.Add(150*time.Second)) || !m.settled("4", t0.Add(3*time.Minute)) {
 		t.Fatal("not settled after missing for the grace since the pause")
+	}
+}
+
+// A chunk its volume server does not have is missing on its own, so reads of
+// other chunks from the same volume must not keep its file from being skipped.
+func TestReplaySkipsALogChunkItsVolumeLacksWhileTheVolumeServesOthers(t *testing.T) {
+	const grace = 300 * time.Millisecond
+	withLogVolumeMissGrace(t, grace)
+	lost := encodeLogRecords(t, logEntriesAt(10, 20))
+	other := encodeLogRecords(t, logEntriesAt(30, 40))
+	volumeUrl, _ := logVolumeServer(t, map[string][]byte{"3,02": other})
+	mc := connectReplayMaster(t, &replayMaster{volumeUrl: volumeUrl})
+
+	start := time.Now()
+	for {
+		iter, v := replayQueue(mc, logFileEntry(logChunk("3,01", lost)), logFileEntry(logChunk("3,02", other)))
+		got, err := replayAll(iter, v)
+		if err == nil {
+			if fmt.Sprint(got) != fmt.Sprint([]int64{30, 40}) {
+				t.Fatalf("replayed %v, want only the next file's [30 40]", got)
+			}
+			return
+		}
+		if !isChunkNotFoundError(err) || len(got) != 0 {
+			t.Fatalf("replay before the grace: %v after %v, want a not-found error and nothing", got, err)
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("the file was never skipped: %v", err)
+		}
+		iter, v = replayQueue(mc, logFileEntry(logChunk("3,02", other)))
+		if got, err := replayAll(iter, v); err != nil || fmt.Sprint(got) != fmt.Sprint([]int64{30, 40}) {
+			t.Fatalf("replay of the volume's other chunk: %v, %v", got, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A streamed file read to its end has all its chunks back, so its earlier
+// misses must not count toward the grace of a later outage.
+func TestReplayOfAStreamedLogFileForgetsItsMissesOnceReadWhole(t *testing.T) {
+	const grace = 400 * time.Millisecond
+	withLogVolumeMissGrace(t, grace)
+	all := logEntriesAt(10, 20, 30, 40)
+	full := encodeLogRecords(t, all)
+	cut := len(encodeLogRecords(t, all[:2])) + 3
+	stubChunkLoader(t, map[string][]byte{"3,01": full[:cut], "3,02": full[cut:]})
+	var missing atomic.Bool
+	prev := newLogFileStreamReader
+	newLogFileStreamReader = func(_ *wdclient.MasterClient, _ []*filer_pb.FileChunk) io.Reader {
+		if missing.Load() {
+			return iotest.ErrReader(errors.New("volume 3 not found for fileId 3,02"))
+		}
+		return bytes.NewReader(full)
+	}
+	t.Cleanup(func() { newLogFileStreamReader = prev })
+	file := logFileEntry(
+		&filer_pb.FileChunk{FileId: "3,01", Offset: 0, Size: uint64(cut), ModifiedTsNs: 45},
+		&filer_pb.FileChunk{FileId: "3,02", Offset: int64(cut), Size: uint64(len(full) - cut), ModifiedTsNs: 45},
+	)
+	replay := func() ([]int64, error) {
+		iter, v := replayQueue(nil, file)
+		return replayAll(iter, v)
+	}
+
+	start := time.Now()
+	missing.Store(true)
+	for _, at := range []time.Duration{0, grace / 2} {
+		time.Sleep(time.Until(start.Add(at)))
+		if got, err := replay(); err == nil {
+			t.Fatalf("replay at %v ended cleanly with %v, want a not-found error", at, got)
+		}
+	}
+	missing.Store(false)
+	if got, err := replay(); err != nil || fmt.Sprint(got) != fmt.Sprint([]int64{10, 20, 30, 40}) {
+		t.Fatalf("replay with the chunks back: %v, %v", got, err)
+	}
+	missing.Store(true)
+	time.Sleep(time.Until(start.Add(grace + 50*time.Millisecond)))
+	if got, err := replay(); err == nil {
+		t.Fatalf("replay ended cleanly with %v: the file was skipped on its first miss after it was read whole", got)
 	}
 }
 
