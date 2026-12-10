@@ -69,7 +69,10 @@ func (ri *tableRowIngester) PutRows(r *http.Request, it *s3tables.IngestTable, _
 	if err != nil {
 		return 0, admissionError(err)
 	}
-	if state.State != rowchannel.StateOpen {
+	// The schema validated against is the catalog's at the channel's epoch:
+	// a catalog read before a closing handshake that has since reopened the
+	// channel may hold a schema the change replaced.
+	if fence := record.Ingest.Fence; state.State != rowchannel.StateOpen || fence.State != s3tables.FenceOpen || fence.Epoch != state.Epoch {
 		return 0, admissionError(rowchannel.ErrClosed)
 	}
 	bucket, _, _, err := s3tables.ParseTableFromARN(it.ARN)
@@ -128,7 +131,7 @@ func (ri *tableRowIngester) GetChannel(r *http.Request, it *s3tables.IngestTable
 		if err != nil {
 			return nil, err
 		}
-		if !state.Admitted() {
+		if !state.Admitted() || state.State == rowchannel.StateDeleting {
 			return nil, rowsChannelMissing()
 		}
 		watermark := record.Ingest.Watermark
@@ -168,7 +171,10 @@ func (ri *tableRowIngester) lookupTable(ctx context.Context, arn string) (*filer
 }
 
 // admissionError answers a failed admission: a full channel is throttled,
-// one not admitting asks for a retry, anything else is a server fault.
+// one not admitting asks for a retry, anything else is a server fault. A
+// channel closed by a closing handshake answers 503 ServiceUnavailable,
+// the one retryable error the PutRows model lists; it has no
+// InvalidStateException or ConflictException.
 func admissionError(err error) error {
 	switch {
 	case errors.Is(err, rowchannel.ErrNotEnabled):

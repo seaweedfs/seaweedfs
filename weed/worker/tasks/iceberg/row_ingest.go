@@ -37,9 +37,16 @@ var (
 	// gateways hold for one channel write and maintenance for one commit.
 	rowIngestTableLockWait = time.Minute
 	// rowIngestFence decides, on the catalog entry a commit publishes to,
-	// whether the table's fence lets the row worker commit. The worker
-	// commits in every fence state; the closing handshake checks here.
-	rowIngestFence = func(s3tables.IngestState) error { return nil }
+	// whether the table's fence lets the row worker commit: while open, and
+	// while closing, which waits for it to commit what was admitted before
+	// the close. A releasing fence has published an external change the
+	// rows were not validated against, and it reopens admission next.
+	rowIngestFence = func(state s3tables.IngestState) error {
+		if state.Fence.State == s3tables.FenceReleasing {
+			return fmt.Errorf("%w: releasing at epoch %d", errRowIngestFenceReleasing, state.Fence.Epoch)
+		}
+		return nil
+	}
 )
 
 const (
@@ -58,6 +65,7 @@ var (
 	// another schema or partition spec than the table's current ones.
 	errRowIngestSchemaChanged  = errors.New("pending rows were admitted under another schema or partition spec")
 	errRowIngestWatermarkMoved = errors.New("the committed watermark moved")
+	errRowIngestFenceReleasing = errors.New("the table's fence is releasing an external change")
 )
 
 // rowIngestLockName is the lock one worker of a table's channel holds for a
@@ -130,6 +138,13 @@ func (r *rowIngest) run(ctx context.Context, bucket, tablePath string, want *row
 	defer worker.Stop()
 
 	var cleanup []error
+	if record.Ingest.Fence.State != s3tables.FenceOpen {
+		// finish a handshake its holder left: releasing at once, closing
+		// past its deadline
+		if _, err := s3tables.RecoverFence(ctx, r.client, catalogPath); err != nil {
+			cleanup = append(cleanup, fmt.Errorf("recover fence: %w", err))
+		}
+	}
 	if err := r.in.Reconcile(ctx, t); err != nil {
 		cleanup = append(cleanup, fmt.Errorf("reconcile channel: %w", err))
 	}
@@ -146,9 +161,14 @@ func (r *rowIngest) run(ctx context.Context, bucket, tablePath string, want *row
 	if err := r.in.Trim(ctx, t, watermark.Sequence); err != nil {
 		cleanup = append(cleanup, fmt.Errorf("trim through %d: %w", watermark.Sequence, err))
 	}
-	refs, _, err := r.in.Refs(ctx, t, watermark.Sequence)
+	refs, channel, err := r.in.Refs(ctx, t, watermark.Sequence)
 	if err != nil {
 		return result, errors.Join(append(cleanup, err)...)
+	}
+	if channel.State == rowchannel.StateDeleting {
+		// its table's delete discards the rows
+		result.message = "the table is being deleted"
+		return result, errors.Join(cleanup...)
 	}
 	if len(refs) == 0 {
 		result.message = "nothing pending"

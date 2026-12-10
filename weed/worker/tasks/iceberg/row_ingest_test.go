@@ -158,7 +158,8 @@ func (f *rowIngestFixture) admit(t *testing.T, ids ...int) rowchannel.BatchRef {
 	return f.admitAs(t, meta.CurrentSchema(), meta.PartitionSpec(), ids...)
 }
 
-func (f *rowIngestFixture) admitAs(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, ids ...int) rowchannel.BatchRef {
+// validated is rows of ids as JSON, validated against schema.
+func (f *rowIngestFixture) validated(t *testing.T, schema *iceberg.Schema, ids ...int) *rowingest.Batch {
 	t.Helper()
 	v, err := rowingest.NewValidator(schema)
 	if err != nil {
@@ -172,6 +173,12 @@ func (f *rowIngestFixture) admitAs(t *testing.T, schema *iceberg.Schema, spec ic
 	if err != nil {
 		t.Fatal(err)
 	}
+	return b
+}
+
+func (f *rowIngestFixture) admitAs(t *testing.T, schema *iceberg.Schema, spec iceberg.PartitionSpec, ids ...int) rowchannel.BatchRef {
+	t.Helper()
+	b := f.validated(t, schema, ids...)
 	defer b.Release()
 	state, _, err := f.in.Read(context.Background(), f.table)
 	if err != nil {

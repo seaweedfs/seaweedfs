@@ -114,7 +114,7 @@ func (s *Server) handleCommitTransaction(w http.ResponseWriter, r *http.Request)
 				}
 			}
 			if isS3TablesConflict(err) {
-				writeError(w, http.StatusConflict, "CommitFailedException", "Version token mismatch")
+				writeError(w, http.StatusConflict, "CommitFailedException", commitConflictMessage(err))
 				return
 			}
 			logManagerError("CommitTransaction UpdateTable", err)
