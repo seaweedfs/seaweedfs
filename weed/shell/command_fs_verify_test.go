@@ -123,6 +123,7 @@ func newFsVerifyTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerSe
 func newFsVerifyTestCommand(t *testing.T, commandEnv *CommandEnv, output *bytes.Buffer, volumeLocations ...pb.ServerAddress) *commandFsVerify {
 	t.Helper()
 	pruneEntries := false
+	rehomeShadowed := false
 	metadataFromLog := false
 	verbose := false
 	concurrency := 0
@@ -133,6 +134,7 @@ func newFsVerifyTestCommand(t *testing.T, commandEnv *CommandEnv, output *bytes.
 		verbose:         &verbose,
 		metadataFromLog: &metadataFromLog,
 		pruneEntries:    &pruneEntries,
+		rehomeShadowed:  &rehomeShadowed,
 		concurrency:     &concurrency,
 		waitChan:        make(map[string]chan struct{}),
 	}

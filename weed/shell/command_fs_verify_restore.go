@@ -34,6 +34,22 @@ type restoreTarget struct {
 	ttlSec     int32
 }
 
+// repairWords name the repair restoreEntry makes in its output: a restore
+// of lost needles or a rehome of needles off shadowed volumes.
+type repairWords struct{ unable, verb, past, progressive string }
+
+var (
+	restoreWords = repairWords{unable: "not restorable", verb: "restore", past: "restored", progressive: "restoring"}
+	rehomeWords  = repairWords{unable: "not rehomed", verb: "rehome", past: "rehomed", progressive: "rehoming"}
+)
+
+func (c *commandFsVerify) words() repairWords {
+	if *c.rehomeShadowed {
+		return rehomeWords
+	}
+	return restoreWords
+}
+
 type restorableChunk struct {
 	chunk      *filer_pb.FileChunk
 	collection string
@@ -44,6 +60,7 @@ type restorableChunk struct {
 // update. restorable reports that at least one missing chunk has intact bytes
 // in the restore source, or may have, whether or not the update landed.
 func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAttributes, rawChunks, missing []*filer_pb.FileChunk) (restored, restorable bool) {
+	w := c.words()
 	var ready []restorableChunk
 	mayHold := false
 	seen := make(map[string]bool)
@@ -55,7 +72,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		seen[fileId] = true
 		_, collection, err := c.readRestorableNeedle(chunk)
 		if err != nil {
-			fmt.Fprintf(c.writer, "not restorable %s chunk %s: %v\n", path, fileId, err)
+			fmt.Fprintf(c.writer, "%s %s chunk %s: %v\n", w.unable, path, fileId, err)
 			mayHold = mayHold || restoreSourceMayHold(err)
 			continue
 		}
@@ -76,15 +93,15 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		return nil
 	})
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		fmt.Fprintf(c.writer, "skip restoring %s: entry deleted since verification\n", path)
+		fmt.Fprintf(c.writer, "skip %s %s: entry deleted since verification\n", w.progressive, path)
 		return false, true
 	}
 	if err != nil {
-		fmt.Fprintf(c.writer, "restore %s failed: %v\n", path, err)
+		fmt.Fprintf(c.writer, "%s %s failed: %v\n", w.verb, path, err)
 		return false, true
 	}
 	if entryChangedSince(current, attr, rawChunks) {
-		fmt.Fprintf(c.writer, "skip restoring %s: entry changed since verification\n", path)
+		fmt.Fprintf(c.writer, "skip %s %s: entry changed since verification\n", w.progressive, path)
 		return false, true
 	}
 
@@ -93,11 +110,11 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		// the filer gives an entry and needles without a TTL the path rule's
 		ruleTtlSec, err := c.pathRuleTtlSec(path)
 		if err != nil {
-			fmt.Fprintf(c.writer, "restore %s failed: %v\n", path, err)
+			fmt.Fprintf(c.writer, "%s %s failed: %v\n", w.verb, path, err)
 			return false, true
 		}
 		if ruleTtlSec > 0 {
-			fmt.Fprintf(c.writer, "skip restoring %s: the entry has no TTL, but its path rule would give the restored entry and needles one\n", path)
+			fmt.Fprintf(c.writer, "skip %s %s: the entry has no TTL, but its path rule would give the %s entry and needles one\n", w.progressive, path, w.past)
 			return false, true
 		}
 	}
@@ -112,7 +129,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 			fileId, err = c.uploadRestored(restoreTarget{path, r.collection, ttlSec}, n.Data, n.IsCompressed(), restoreMimeType(n))
 		}
 		if err != nil {
-			fmt.Fprintf(c.writer, "not restored %s chunk %s: %v\n", path, oldFileId, err)
+			fmt.Fprintf(c.writer, "not %s %s chunk %s: %v\n", w.past, path, oldFileId, err)
 			continue
 		}
 		newFileIds[oldFileId] = fileId
@@ -132,7 +149,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		} else if chunk.IsChunkManifest {
 			rewritten, manifestUploads, err := c.rewriteRestoredManifest(restoreTarget{path, ready[0].collection, ttlSec}, chunk, newFileIds, applied)
 			if err != nil {
-				fmt.Fprintf(c.writer, "restore %s: rewrite manifest %s: %v\n", path, oldFileId, err)
+				fmt.Fprintf(c.writer, "%s %s: rewrite manifest %s: %v\n", w.verb, path, oldFileId, err)
 				continue
 			}
 			if rewritten != nil {
@@ -144,7 +161,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 	var unused []orphanedNeedle
 	for _, oldFileId := range slices.Sorted(maps.Keys(newFileIds)) {
 		if _, found := applied[oldFileId]; !found {
-			fmt.Fprintf(c.writer, "not restored %s chunk %s: no chunk list it is in could be rewritten\n", path, oldFileId)
+			fmt.Fprintf(c.writer, "not %s %s chunk %s: no chunk list it is in could be rewritten\n", w.past, path, oldFileId)
 			unused = append(unused, newOrphanedNeedle(newFileIds[oldFileId]))
 		}
 	}
@@ -166,26 +183,26 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		})
 	})
 	if errors.Is(err, filer_pb.ErrPreconditionFailed) {
-		fmt.Fprintf(c.writer, "skip restoring %s: entry changed since verification\n", path)
+		fmt.Fprintf(c.writer, "skip %s %s: entry changed since verification\n", w.progressive, path)
 		deleteOrphanedNeedles(c.env, path, uploaded, true)
 		return false, true
 	}
 	if errors.Is(err, filer_pb.ErrReadOnly) {
-		fmt.Fprintf(c.writer, "skip restoring %s: path is read-only\n", path)
+		fmt.Fprintf(c.writer, "skip %s %s: path is read-only\n", w.progressive, path)
 		deleteOrphanedNeedles(c.env, path, uploaded, true)
 		return false, true
 	}
 	if err != nil {
 		// the update may still have landed, so the new needles stay
-		fmt.Fprintf(c.writer, "restore %s failed: %v\n", path, err)
+		fmt.Fprintf(c.writer, "%s %s failed: %v\n", w.verb, path, err)
 		return false, true
 	}
 	for _, oldFileId := range slices.Sorted(maps.Keys(applied)) {
-		fmt.Fprintf(c.writer, "restored %s chunk %s -> %s\n", path, oldFileId, applied[oldFileId])
+		fmt.Fprintf(c.writer, "%s %s chunk %s -> %s\n", w.past, path, oldFileId, applied[oldFileId])
 	}
 	for _, r := range ready {
 		if _, found := applied[r.chunk.GetFileIdString()]; found && r.chunk.IsChunkManifest {
-			fmt.Fprintf(c.writer, "restored %s manifest %s: run fs.verify again to check the chunks it holds\n", path, r.chunk.GetFileIdString())
+			fmt.Fprintf(c.writer, "%s %s manifest %s: run fs.verify again to check the chunks it holds\n", w.past, path, r.chunk.GetFileIdString())
 		}
 	}
 	return true, true
@@ -322,7 +339,7 @@ func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest
 			nested, nestedUploads, err := c.rewriteRestoredManifest(target, chunk, newFileIds, repointed)
 			if err != nil {
 				// the parent keeps referencing it as before
-				fmt.Fprintf(c.writer, "restore %s: rewrite manifest %s: %v\n", target.path, oldFileId, err)
+				fmt.Fprintf(c.writer, "%s %s: rewrite manifest %s: %v\n", c.words().verb, target.path, oldFileId, err)
 				continue
 			}
 			if nested != nil {
@@ -354,27 +371,7 @@ func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest
 // the given stored form, and reads it back: the restore only counts when the
 // volume server holds exactly these bytes, gzipped exactly when asked.
 func (c *commandFsVerify) uploadRestoredBytes(target restoreTarget, data []byte, gzipped bool, mimeType string) (string, error) {
-	var assign *filer_pb.AssignVolumeResponse
-	err := c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.AssignVolume(context.Background(), &filer_pb.AssignVolumeRequest{
-			Count:            1,
-			Collection:       target.collection,
-			TtlSec:           target.ttlSec,
-			Path:             target.path.Sanitized(),
-			ExpectedDataSize: uint64(len(data)),
-		})
-		if err != nil {
-			return err
-		}
-		if resp.Error != "" {
-			return errors.New(resp.Error)
-		}
-		if resp.Location == nil {
-			return errors.New("no location")
-		}
-		assign = resp
-		return nil
-	})
+	assign, err := c.assignRestored(target, len(data))
 	if err != nil {
 		return "", fmt.Errorf("assign volume: %w", err)
 	}
@@ -407,6 +404,52 @@ func (c *commandFsVerify) uploadRestoredBytes(target restoreTarget, data []byte,
 		return "", fmt.Errorf("upload %s: %w", assign.FileId, err)
 	}
 	return assign.FileId, nil
+}
+
+// shadowedAssignAttempts bounds how often an assignment on a shadowed volume
+// is asked again; an assignment writes nothing, so a refused one leaves no
+// needle behind.
+const shadowedAssignAttempts = 5
+
+// assignRestored assigns a file id for a repaired needle, never on a shadowed
+// volume, where it would share the risk it is moved away from.
+func (c *commandFsVerify) assignRestored(target restoreTarget, size int) (*filer_pb.AssignVolumeResponse, error) {
+	for attempt := 1; ; attempt++ {
+		var assign *filer_pb.AssignVolumeResponse
+		err := c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.AssignVolume(context.Background(), &filer_pb.AssignVolumeRequest{
+				Count:            1,
+				Collection:       target.collection,
+				TtlSec:           target.ttlSec,
+				Path:             target.path.Sanitized(),
+				ExpectedDataSize: uint64(size),
+			})
+			if err != nil {
+				return err
+			}
+			if resp.Error != "" {
+				return errors.New(resp.Error)
+			}
+			if resp.Location == nil {
+				return errors.New("no location")
+			}
+			assign = resp
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		fid, err := filer_pb.ToFileIdObject(assign.FileId)
+		if err != nil {
+			return nil, err
+		}
+		if _, shadowed := c.shadowed[fid.VolumeId]; !shadowed {
+			return assign, nil
+		}
+		if attempt == shadowedAssignAttempts {
+			return nil, fmt.Errorf("%d assignments in a row were on shadowed volumes, last %s", attempt, assign.FileId)
+		}
+	}
 }
 
 func readBackRestored(url, fileId string, data []byte, gzipped bool) error {
