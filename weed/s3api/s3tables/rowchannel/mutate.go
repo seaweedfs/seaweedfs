@@ -72,6 +72,9 @@ type queued struct {
 	done  bool
 	state *State
 	err   error
+	// out is closed once the write running q's group has left it out
+	out  chan struct{}
+	left bool
 }
 
 // NewIngester is an Ingester writing through filer.
@@ -148,7 +151,7 @@ func (in *Ingester) mutate(ctx context.Context, t Table, m mutation) (*State, er
 	}
 	g, done := in.gate(t)
 	defer done()
-	q := &queued{ctx: ctx, m: m}
+	q := &queued{ctx: ctx, m: m, out: make(chan struct{})}
 	g.queueMu.Lock()
 	g.queue = append(g.queue, q)
 	g.queueMu.Unlock()
@@ -158,8 +161,13 @@ func (in *Ingester) mutate(ctx context.Context, t Table, m mutation) (*State, er
 		if g.dequeue(q) {
 			return nil, q.ended(t)
 		}
-		// a running write took q into its group: wait for its outcome
-		g.mutate <- struct{}{}
+		// a running write took q into its group: wait for its outcome,
+		// unless the group leaves q out
+		select {
+		case g.mutate <- struct{}{}:
+		case <-q.out:
+			return nil, q.ended(t)
+		}
 	}
 	defer func() { <-g.mutate }()
 	if !q.done {
@@ -184,6 +192,8 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 	for _, q := range group {
 		if q.err = q.ended(t); q.err == nil {
 			live = append(live, q)
+		} else {
+			q.leaveOut()
 		}
 	}
 	switch len(live) {
@@ -210,6 +220,7 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 		changed := false
 		for i, q := range live {
 			if errs[i] = q.ended(t); errs[i] != nil {
+				q.leaveOut()
 				continue
 			}
 			next := s.clone()
@@ -230,6 +241,10 @@ func (in *Ingester) mutateGroup(t Table, group []*queued) {
 	}
 	glog.V(1).Infof("row ingest %s: write of %d mutations: %v; applying each alone", t.Root(), len(live), err)
 	for _, q := range live {
+		if q.err = q.ended(t); q.err != nil {
+			q.leaveOut()
+			continue
+		}
 		q.state, q.err = in.mutateAlone(q.ctx, t, q.m)
 	}
 }
@@ -246,6 +261,15 @@ func (g *gate) dequeue(q *queued) bool {
 		}
 	}
 	return false
+}
+
+// leaveOut lets q return once its request has ended and the group no
+// longer carries it. Only the goroutine running the group calls it.
+func (q *queued) leaveOut() {
+	if !q.left {
+		q.left = true
+		close(q.out)
+	}
 }
 
 // ended is the error of a member whose request has ended, or nil.
