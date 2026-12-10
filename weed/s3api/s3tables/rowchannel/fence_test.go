@@ -347,6 +347,39 @@ func TestCancelledAdmitDeletesTheBatchOfADiscardedChannel(t *testing.T) {
 	}
 }
 
+// A batch linked after a discard removed its channel, with the reply lost,
+// is deleted: no publication can name it.
+func TestLostUploadReplyAfterADiscardDeletesItsBatch(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	h.admit(t, 1)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	generation := h.state(t).Generation
+	entry := h.tableEntry(t)
+	h.blobs.setOnPut(func(string) error {
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	h.fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, _ *filer_pb.CreateEntryResponse) error {
+		if req.Directory == h.table.batchesDir() {
+			return errors.New("reply lost")
+		}
+		return nil
+	})
+	t.Cleanup(func() { h.fs.AfterCreate(nil) })
+	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); err == nil {
+		t.Fatal("admit with its upload reply lost succeeded")
+	}
+	if files := h.files(t, h.table.batchesDir()); len(files) != 0 {
+		t.Fatalf("batches left: %v", files)
+	}
+}
+
 // A discard removes the pages a trim kept before the channel entry, so a
 // discard cut short after it leaves no ingest root without a channel.
 func TestDiscardRemovesTrimmedPagesFirst(t *testing.T) {
