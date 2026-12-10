@@ -326,6 +326,10 @@ func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespa
 	if !isValidTablePath(metadataPath) {
 		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", "invalid table location path"}
 	}
+	// never the namespace's own directory, which holds every other table's location
+	if clientLocation != "" && path.Clean("/"+metadataPath) == path.Clean("/"+flattenNamespacePath(namespace)) {
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", "table location must be a directory within namespace " + flattenNamespacePath(namespace)}
+	}
 
 	// Authoritative existence check: ask the catalog whether a table is registered
 	// at this name. If it is, refuse with 409 as the Iceberg REST spec requires;
