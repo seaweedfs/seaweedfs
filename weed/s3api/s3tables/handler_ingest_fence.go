@@ -116,6 +116,47 @@ func (h *S3TablesHandler) withIngestFence(w http.ResponseWriter, r *http.Request
 	return err
 }
 
+// disabledChannelEpoch returns the epoch at which table, a record a delete
+// holds no fence on, kept its channel closed after its row ingestion was
+// disabled.
+func disabledChannelEpoch(table *filer_pb.Entry, hold *FenceHold) (uint64, bool) {
+	state, err := ingestStateOf(table)
+	if hold != nil || err != nil || state.Fence.Epoch == 0 {
+		return 0, false
+	}
+	return state.Fence.Epoch, true
+}
+
+// markDisabledChannel marks the channel of table, a disabled table at
+// tablePath, as deleting from there, so the sweep finds it if the delete
+// stops once the record is gone. The delete must hold the record's claim,
+// which keeps a rename from moving the record off the path; unmark reverts
+// the mark, and the claim is given up only once it did.
+func markDisabledChannel(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, table *filer_pb.Entry, hold *FenceHold) (unmark func() error) {
+	epoch, ok := disabledChannelEpoch(table, hold)
+	if !ok {
+		return func() error { return nil }
+	}
+	channels, err := registeredIngestChannels()
+	if err != nil {
+		glog.Warningf("mark the channel of %s deleting: %v", tablePath, err)
+		return func() error { return nil }
+	}
+	// a failed mark leaves the discard after the delete to remove the channel
+	if _, err := channels.Close(ctx, client, tablePath, table, epoch, true); err != nil {
+		glog.Warningf("mark the channel of %s deleting: %v", tablePath, err)
+	}
+	return func() error {
+		ctx, cancel := fenceCleanupContext(ctx)
+		defer cancel()
+		// a channel enabled again meanwhile carries no mark
+		if _, err := channels.Close(ctx, client, tablePath, table, epoch, false); err != nil && !errors.Is(err, ErrFenceLost) {
+			return err
+		}
+		return nil
+	}
+}
+
 // discardDisabledChannel discards the channel a deleted table kept closed
 // after its row ingestion was disabled. A table whose fence never moved
 // was never enabled and has none.

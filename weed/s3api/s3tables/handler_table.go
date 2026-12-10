@@ -1241,11 +1241,10 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 				}
 				claimed := snapshotExtended(tableEntry.Extended)
 				claimed[ExtendedKeyDeleting] = []byte("delete")
+				unmark := markDisabledChannel(r.Context(), client, tablePath, tableEntry, hold)
 				if !keepData {
 					if err := h.deleteDirectory(r.Context(), client, dataPath); err != nil {
-						if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, tablePath, claimed); relErr != nil {
-							glog.Warningf("delete table %s: release claim: %v", tablePath, relErr)
-						}
+						h.releaseTableDelete(r.Context(), client, tablePath, claimed, unmark)
 						return err
 					}
 				}
@@ -1289,11 +1288,10 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			removed = entry
 			claimed := snapshotExtended(entry.Extended)
 			claimed[ExtendedKeyDeleting] = []byte("delete")
+			unmark := markDisabledChannel(r.Context(), client, tablePath, entry, hold)
 			if !keepData {
 				if err := h.deleteDirectory(r.Context(), client, dataPath); err != nil {
-					if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, tablePath, claimed); relErr != nil {
-						glog.Warningf("delete table %s: release claim: %v", tablePath, relErr)
-					}
+					h.releaseTableDelete(r.Context(), client, tablePath, claimed, unmark)
 					return err
 				}
 			}
@@ -1314,12 +1312,28 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			if claim := string(tableEntry.Extended[ExtendedKeyDeleting]); claim != "" && claim != "delete" {
 				return ErrVersionTokenMismatch
 			}
+			expected := snapshotExtended(tableEntry.Extended)
+			release := func() {}
+			if _, ok := disabledChannelEpoch(tableEntry, hold); ok {
+				// The channel is marked under a claim, as the other deletes
+				// mark it.
+				if err := h.claimCatalogRecord(r.Context(), client, tablePath, expected, "delete"); err != nil {
+					if errors.Is(err, ErrConcurrentUpdate) {
+						return ErrVersionTokenMismatch
+					}
+					return err
+				}
+				expected[ExtendedKeyDeleting] = []byte("delete")
+				unmark := markDisabledChannel(r.Context(), client, tablePath, tableEntry, hold)
+				release = func() { h.releaseTableDelete(r.Context(), client, tablePath, expected, unmark) }
+			}
 			if keepData {
-				err = h.removeExtendedAttributesIf(r.Context(), client, tablePath, snapshotExtended(tableEntry.Extended), catalogRecordKeys...)
+				err = h.removeExtendedAttributesIf(r.Context(), client, tablePath, expected, catalogRecordKeys...)
 			} else {
-				err = h.deleteDirectoryIfMatches(r.Context(), client, tablePath, tableEntry)
+				err = h.deleteDirectoryIfMatches(r.Context(), client, tablePath, &filer_pb.Entry{Extended: expected})
 			}
 			if err != nil {
+				release()
 				if errors.Is(err, ErrConcurrentUpdate) {
 					return ErrVersionTokenMismatch
 				}
@@ -1354,13 +1368,12 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			return err
 		}
 		removed = entry
+		unmark := markDisabledChannel(r.Context(), client, tablePath, entry, hold)
 		if keepData {
 			return h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, tablePath, claimed, catalogRecordKeys...)
 		}
 		if err := h.deleteDirectoryIfMatches(r.Context(), client, tablePath, &filer_pb.Entry{Extended: claimed}); err != nil {
-			if relErr := h.releaseCatalogRecord(context.WithoutCancel(r.Context()), client, tablePath, claimed); relErr != nil {
-				glog.Warningf("delete table %s: release claim: %v", tablePath, relErr)
-			}
+			h.releaseTableDelete(r.Context(), client, tablePath, claimed, unmark)
 			return err
 		}
 		return nil
@@ -1395,6 +1408,19 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 
 	h.writeJSON(w, http.StatusOK, nil)
 	return nil
+}
+
+// releaseTableDelete gives up a table delete's claim on tablePath once unmark
+// reverted the mark on its channel. A mark left keeps the claim, so a rename
+// cannot move the record off the path the mark names.
+func (h *S3TablesHandler) releaseTableDelete(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, claimed map[string][]byte, unmark func() error) {
+	if err := unmark(); err != nil {
+		glog.Warningf("delete table %s: keep the claim of a marked channel: %v", tablePath, err)
+		return
+	}
+	if err := h.releaseCatalogRecord(context.WithoutCancel(ctx), client, tablePath, claimed); err != nil {
+		glog.Warningf("delete table %s: release claim: %v", tablePath, err)
+	}
 }
 
 // renamedTableAttributes are the catalog attributes a rename clears from the
