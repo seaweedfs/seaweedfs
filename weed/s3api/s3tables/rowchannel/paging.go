@@ -161,6 +161,14 @@ func (in *Ingester) pagePrefix(ctx context.Context, t Table, state *State, n int
 		s.PagedThrough = pg.Last
 		return true, nil
 	})
+	if errors.Is(err, ErrNotEnabled) {
+		// A discard removed the channel under the write: no state can name the page.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockWait)
+		if delErr := in.deleteFile(cleanupCtx, t.pagesDir(), name); delErr != nil {
+			glog.Warningf("row ingest %s: delete page %s of a discarded channel: %v", t.Root(), name, delErr)
+		}
+		cancel()
+	}
 	return err
 }
 

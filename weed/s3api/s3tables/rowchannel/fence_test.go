@@ -380,6 +380,38 @@ func TestLostUploadReplyAfterADiscardDeletesItsBatch(t *testing.T) {
 	}
 }
 
+// A page written after a discard removed its channel is deleted: no state
+// can name it.
+func TestPageWrittenAfterADiscardIsDeleted(t *testing.T) {
+	h := newHarness(t, Limits{RingCapacity: 4})
+	ctx := context.Background()
+	h.admit(t, 1)
+	h.admit(t, 2)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	entry := h.tableEntry(t)
+	var discarded atomic.Bool
+	h.blobs.setOnPut(func(fullPath string) error {
+		if path.Dir(fullPath) != h.table.pagesDir() {
+			return nil
+		}
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(ctx, h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		discarded.Store(true)
+		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	h.admit(t, 3)
+	if !discarded.Load() {
+		t.Fatal("the third batch did not page the ring")
+	}
+	if files := h.files(t, h.table.pagesDir()); len(files) != 0 {
+		t.Fatalf("pages left: %v", files)
+	}
+}
+
 // A discard removes the pages a trim kept before the channel entry, so a
 // discard cut short after it leaves no ingest root without a channel.
 func TestDiscardRemovesTrimmedPagesFirst(t *testing.T) {
