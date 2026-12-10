@@ -107,6 +107,21 @@ func TestIsS3TablesConflict(t *testing.T) {
 	}
 }
 
+// A commit turned away by rows still pending ingestion says so, not that
+// its version token was stale.
+func TestCommitConflictMessage(t *testing.T) {
+	pending := s3tables.ErrRowsPending.Error() + " (committed through 3 of 5)"
+	if got := commitConflictMessage(&s3tables.S3TablesError{Type: s3tables.ErrCodeConflict, Message: pending}); got != pending {
+		t.Fatalf("pending rows: %q", got)
+	}
+	if got := commitConflictMessage(&s3tables.S3TablesError{Type: s3tables.ErrCodeConflict, Message: "version token mismatch"}); got != "Version token mismatch" {
+		t.Fatalf("stale token: %q", got)
+	}
+	if got := commitConflictMessage(s3tables.ErrVersionTokenMismatch); got != "Version token mismatch" {
+		t.Fatalf("stale token error: %q", got)
+	}
+}
+
 // A create-on-commit is a create, and it writes the new table's metadata file
 // before the registration that authorizes it.
 func TestCreateOnCommitDeniedBeforeAnyWrite(t *testing.T) {
