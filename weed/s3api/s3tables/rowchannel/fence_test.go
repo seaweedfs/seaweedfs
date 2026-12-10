@@ -339,6 +339,11 @@ func TestSweepDiscardsTheChannelOfADeletedTable(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"record cleared, data kept", func(t *testing.T, h *harness) {
+			h.fs.Put(path.Dir(testTablePath), path.Base(testTablePath), map[string][]byte{
+				filer_pb.ExtLockRequiredKey: []byte(h.table.LockName()),
+			})
+		}},
 		{"table created again", func(t *testing.T, h *harness) {
 			putTable(t, h.fs)
 		}},
