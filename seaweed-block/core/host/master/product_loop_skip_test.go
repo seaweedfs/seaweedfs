@@ -218,7 +218,8 @@ func TestSkippedTickActsOnEachCountedChange(t *testing.T) {
 			}
 		}},
 		{"slot content changed", func(t *testing.T, r *idleRig) {
-			r.slots["node-0"][0].Reachable = false
+			slot := r.slots["node-0"][0]
+			slot.Reachable = !slot.Reachable // a content change, whatever the rig sent
 			r.heartbeat(t, ctx, "node-0")
 		}},
 	} {
