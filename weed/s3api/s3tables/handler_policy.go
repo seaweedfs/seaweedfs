@@ -465,7 +465,13 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 	var bucketPolicy, tablePolicy string
 	var bucketTags, tableTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.readTableMetadataAttr(r.Context(), client, tablePath)
+		// One lookup of the table and one of its bucket: what is decided on is
+		// what each held at one instant.
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
+			return err
+		}
+		data, err := tableMetadata(table)
 		if err != nil {
 			return err
 		}
@@ -473,16 +479,16 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 			return fmt.Errorf("failed to unmarshal table metadata: %w", err)
 		}
 
-		if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return fmt.Errorf("failed to read policy: %w", err)
+		}
+		bucketPolicy = policyFromEntry(bucket)
+		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		if bucketTags, err = h.readTags(r.Context(), client, bucketPath); err != nil {
-			return err
-		}
-		if tablePolicy, err = h.readPolicy(r, client, tablePath); err != nil {
-			return err
-		}
-		tableTags, err = h.readTags(r.Context(), client, tablePath)
+		tablePolicy = policyFromEntry(table)
+		tableTags, err = tagsFromEntry(table)
 		return err
 	})
 
@@ -695,7 +701,13 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 	var bucketPolicy, tablePolicy string
 	var bucketTags, tableTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.readTableMetadataAttr(r.Context(), client, tablePath)
+		// One lookup of the table and one of its bucket: what is decided on is
+		// what each held at one instant.
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
+			return err
+		}
+		data, err := tableMetadata(table)
 		if err != nil {
 			return err
 		}
@@ -703,16 +715,16 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 			return fmt.Errorf("failed to unmarshal table metadata: %w", err)
 		}
 
-		if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return fmt.Errorf("failed to read policy: %w", err)
+		}
+		bucketPolicy = policyFromEntry(bucket)
+		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		if bucketTags, err = h.readTags(r.Context(), client, bucketPath); err != nil {
-			return err
-		}
-		if tablePolicy, err = h.readPolicy(r, client, tablePath); err != nil {
-			return err
-		}
-		tableTags, err = h.readTags(r.Context(), client, tablePath)
+		tablePolicy = policyFromEntry(table)
+		tableTags, err = tagsFromEntry(table)
 		return err
 	})
 	if err != nil {
@@ -808,8 +820,13 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 	var createdAt time.Time
 	requestTagKeys := mapKeys(req.Tags)
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		// Read metadata for ownership check
-		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
+		// Read metadata for ownership check, with the policy and tags, from
+		// one lookup of the resource
+		entry, err := h.lookupEntry(r.Context(), client, resourcePath)
+		var data []byte
+		if err == nil {
+			data, err = resourceMetadata(entry, rType)
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
@@ -825,12 +842,12 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 
 		// Fetch bucket policy if we have a bucket name
 		if bucketName != "" {
-			bucketPath := GetTableBucketPath(bucketName)
-			if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+			bucket, err := h.resourceBucket(r.Context(), client, entry, resourcePath, bucketName)
+			if err != nil {
 				return err
 			}
-			bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-			if err != nil {
+			bucketPolicy = policyFromEntry(bucket)
+			if bucketTags, err = tagsFromEntry(bucket); err != nil {
 				return err
 			}
 		}
@@ -839,19 +856,14 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			if _, tableNamespace, tableName, err = parseTableFromARN(req.ResourceARN); err != nil {
 				return err
 			}
-			if tablePolicy, err = h.readPolicy(r, client, resourcePath); err != nil {
-				return err
-			}
+			tablePolicy = policyFromEntry(entry)
 		}
 
 		// Read existing tags
-		data, err = h.getExtendedAttribute(r.Context(), client, resourcePath, extendedKey)
-		if err != nil {
-			if !errors.Is(err, ErrAttributeNotFound) {
+		if data, ok := entry.Extended[extendedKey]; ok {
+			if err := json.Unmarshal(data, &existingTags); err != nil {
 				return err
 			}
-		} else if err := json.Unmarshal(data, &existingTags); err != nil {
-			return err
 		}
 
 		// Checked after the reads, so they all came from the bound bucket.
@@ -994,12 +1006,9 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 
 		// Fetch bucket policy if we have a bucket name
 		if bucketName != "" {
-			// A bucket's tags are listed from the entry already read.
-			bucketEntry := entry
-			if bucketPath := GetTableBucketPath(bucketName); bucketPath != resourcePath {
-				if bucketEntry, err = h.lookupEntry(r.Context(), client, bucketPath); err != nil {
-					return fmt.Errorf("failed to read policy: %w", err)
-				}
+			bucketEntry, err := h.resourceBucket(r.Context(), client, entry, resourcePath, bucketName)
+			if err != nil {
+				return err
 			}
 			bucketPolicy = policyFromEntry(bucketEntry)
 			if bucketTags, err = tagsFromEntry(bucketEntry); err != nil {
@@ -1105,8 +1114,13 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 	var tableNamespace, tableName string
 	var createdAt time.Time
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		// Read metadata for ownership check
-		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
+		// Read metadata for ownership check, with the policy and tags, from
+		// one lookup of the resource
+		entry, err := h.lookupEntry(r.Context(), client, resourcePath)
+		var data []byte
+		if err == nil {
+			data, err = resourceMetadata(entry, rType)
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
@@ -1122,12 +1136,12 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 
 		// Fetch bucket policy if we have a bucket name
 		if bucketName != "" {
-			bucketPath := GetTableBucketPath(bucketName)
-			if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+			bucket, err := h.resourceBucket(r.Context(), client, entry, resourcePath, bucketName)
+			if err != nil {
 				return err
 			}
-			bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-			if err != nil {
+			bucketPolicy = policyFromEntry(bucket)
+			if bucketTags, err = tagsFromEntry(bucket); err != nil {
 				return err
 			}
 		}
@@ -1136,18 +1150,13 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 			if _, tableNamespace, tableName, err = parseTableFromARN(req.ResourceARN); err != nil {
 				return err
 			}
-			if tablePolicy, err = h.readPolicy(r, client, resourcePath); err != nil {
-				return err
-			}
+			tablePolicy = policyFromEntry(entry)
 		}
 
-		data, err = h.getExtendedAttribute(r.Context(), client, resourcePath, extendedKey)
-		if err != nil {
-			if !errors.Is(err, ErrAttributeNotFound) {
+		if data, ok := entry.Extended[extendedKey]; ok {
+			if err := json.Unmarshal(data, &tags); err != nil {
 				return err
 			}
-		} else if err := json.Unmarshal(data, &tags); err != nil {
-			return err
 		}
 
 		// Checked after the reads, so they all came from the bound bucket.
@@ -1251,23 +1260,29 @@ func (h *S3TablesHandler) absentTagTargetError(r *http.Request, client filer_pb.
 	return filer_pb.ErrNotFound
 }
 
-// readResourceMetadata returns the metadata xattr of a tagging target. A table
-// ARN reads it the way the table operations do, so a view or an unfinished
-// record at that name is absent.
-func (h *S3TablesHandler) readResourceMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient, resourcePath string, rType ResourceType) ([]byte, error) {
-	entry, err := h.lookupEntry(ctx, client, resourcePath)
-	if err != nil {
-		return nil, err
-	}
-	return resourceMetadata(entry, rType)
-}
-
-// resourceMetadata is readResourceMetadata on an entry already read.
+// resourceMetadata returns the metadata xattr of a tagging target's entry. A
+// table ARN reads it the way the table operations do, so a view or an
+// unfinished record at that name is absent.
 func resourceMetadata(entry *filer_pb.Entry, rType ResourceType) ([]byte, error) {
 	if rType == ResourceTypeTable {
 		return tableMetadata(entry)
 	}
 	return extendedAttr(entry, ExtendedKeyMetadata)
+}
+
+// resourceBucket returns the bucket of a tagging target whose entry was read
+// at resourcePath: that same entry when the target is the bucket, otherwise
+// one lookup of the bucket.
+func (h *S3TablesHandler) resourceBucket(ctx context.Context, client filer_pb.SeaweedFilerClient, entry *filer_pb.Entry, resourcePath, bucketName string) (*filer_pb.Entry, error) {
+	bucketPath := GetTableBucketPath(bucketName)
+	if bucketPath == resourcePath {
+		return entry, nil
+	}
+	bucket, err := h.lookupEntry(ctx, client, bucketPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read policy: %w", err)
+	}
+	return bucket, nil
 }
 
 // resolveResourcePath determines the resource path and extended attribute key from a resource ARN
