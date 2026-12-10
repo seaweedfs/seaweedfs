@@ -113,6 +113,48 @@ func TestARESTCreateTakesOnlyAFreshLocation(t *testing.T) {
 	}
 }
 
+// A client-named location is a directory inside its namespace, never the
+// namespace's own directory: a table or stage rooted there, in a namespace
+// still empty, holds every later table's location in it, so every other create
+// in the namespace answered 409 for as long as it lived.
+func TestARESTCreateCannotTakeItsNamespacesDirectory(t *testing.T) {
+	t.Setenv("ICEBERG_ENABLE_STAGE_CREATE", "true")
+	const bucket = "warehouse"
+	fc := &writeLogFiler{memFiler: newMemFiler()}
+	seedNamespace(fc.memFiler, bucket, "finance", "alice")
+	s := NewServer(fc, nil)
+	create := func(body, who string) int {
+		w := httptest.NewRecorder()
+		s.handleCreateTable(w, withActions(newCreateTableRequest(t, bucket, "finance", body, who), who, creatorActions...))
+		return w.Code
+	}
+	for _, body := range []string{
+		`{"name":"squat","location":"s3://warehouse/finance"}`,
+		`{"name":"squat","location":"s3://warehouse/finance/"}`,
+		`{"name":"squat","location":"s3://warehouse/finance///"}`,
+		`{"name":"squat","location":" s3://warehouse/finance//// "}`,
+		`{"name":"squat","location":"s3://warehouse/finance/./"}`,
+		`{"name":"squat","location":"s3://warehouse/finance/x/.."}`,
+		`{"name":"squat","location":"s3://warehouse/finance","stage-create":true}`,
+	} {
+		fc.created = nil
+		if code := create(body, "mallory"); code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", body, code)
+		}
+		if len(fc.created) != 0 {
+			t.Errorf("%s: a refused create wrote %v", body, fc.created)
+		}
+	}
+	// positive controls: the namespace still takes tables, at an assigned
+	// location and at a fresh one named inside it
+	if code := create(`{"name":"orders"}`, "mallory"); code != http.StatusOK {
+		t.Errorf("create without a location: status = %d, want 200", code)
+	}
+	if code := create(`{"name":"fresh","location":"s3://warehouse/finance/fresh"}`, "mallory"); code != http.StatusOK {
+		t.Errorf("create at a fresh location inside the namespace: status = %d, want 200", code)
+	}
+}
+
 // Two creates can both find a name free. The one the catalog registers second
 // is a conflict and leaves nothing in the directory the server picked for it.
 func TestCreateTableThatLosesTheRaceIsConflict(t *testing.T) {

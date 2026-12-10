@@ -207,6 +207,39 @@ vector_platform_supported() {
     esac
 }
 
+# Extract a zip archive. Only the Windows assets are zips, and Git for Windows
+# does not always ship unzip, so fall back to what Windows has: its bsdtar
+# (System32\tar.exe; Git Bash's own tar is GNU tar, which cannot read zips) and
+# PowerShell. Python is the last resort.
+extract_zip() {
+    local archive="$1" dest="$2" tool
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$archive" -d "$dest"
+        return
+    fi
+    while IFS= read -r tool; do
+        case "$("$tool" --version 2>/dev/null)" in
+            *bsdtar*) "$tool" -xf "$archive" -C "$dest" && return 0 ;;
+        esac
+    done < <(type -ap bsdtar tar)
+    for tool in powershell pwsh; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        local archive_arg="$archive" dest_arg="$dest"
+        if command -v cygpath >/dev/null 2>&1; then
+            archive_arg="$(cygpath -w "$archive")"
+            dest_arg="$(cygpath -w "$dest")"
+        fi
+        ZIP_ARCHIVE="$archive_arg" ZIP_DEST="$dest_arg" "$tool" -NoProfile -NonInteractive -Command \
+            '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:ZIP_ARCHIVE -DestinationPath $env:ZIP_DEST -Force' \
+            && return 0
+    done
+    for tool in python3 python; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        "$tool" -m zipfile -e "$archive" "$dest" && return 0
+    done
+    error "Could not extract ${archive##*/}: install unzip, or make bsdtar, PowerShell or Python available"
+}
+
 # Install a single component
 install_component() {
     local component="$1" os="$2" arch="$3"
@@ -223,7 +256,7 @@ install_component() {
 
             info "Extracting ${asset_name}..."
             case "$asset_name" in
-                *.zip) unzip -q "${tmpdir}/${asset_name}" -d "$tmpdir" ;;
+                *.zip) extract_zip "${tmpdir}/${asset_name}" "$tmpdir" ;;
                 *)     tar xzf "${tmpdir}/${asset_name}" -C "$tmpdir" ;;
             esac
 
@@ -255,7 +288,7 @@ install_component() {
 
             info "Extracting ${asset_name}..."
             if [ "$os" = "windows" ]; then
-                unzip -q "${tmpdir}/${asset_name}" -d "$tmpdir"
+                extract_zip "${tmpdir}/${asset_name}" "$tmpdir"
             else
                 tar xzf "${tmpdir}/${asset_name}" -C "$tmpdir"
             fi
@@ -325,8 +358,7 @@ install_component() {
             info "Extracting ${asset_name}..."
             local vector_name="weed-vector"
             if [ "$os" = "windows" ]; then
-                command -v unzip >/dev/null || error "unzip is required for Windows vector archives"
-                unzip -q "${tmpdir}/${asset_name}" -d "$tmpdir"
+                extract_zip "${tmpdir}/${asset_name}" "$tmpdir"
                 vector_name="weed-vector.exe"
             else
                 tar xzf "${tmpdir}/${asset_name}" -C "$tmpdir"

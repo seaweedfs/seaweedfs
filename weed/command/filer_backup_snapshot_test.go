@@ -1,14 +1,23 @@
 package command
 
 import (
+	"context"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 )
 
@@ -58,7 +67,7 @@ func TestInitialSnapshotSkipsSyncCursors(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink := &recordSink{created: map[string]*filer_pb.Entry{}}
-	if _, err := runInitialSnapshot(lis.Addr().String(), filerSource, "/", "/", nil, nil, nil, nil, sink, false, nil); err != nil {
+	if _, err := runInitialSnapshot(lis.Addr().String(), filerSource, "/", "/", nil, nil, nil, nil, sink, false, false, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,5 +79,160 @@ func TestInitialSnapshotSkipsSyncCursors(t *testing.T) {
 	want := []string{"/data", "/data/a.txt", "/etc", "/etc/seaweedfs", "/etc/seaweedfs/filer.conf"}
 	if strings.Join(created, ",") != strings.Join(want, ",") {
 		t.Fatalf("seeded %v, want %v", created, want)
+	}
+}
+
+func seedLiveTree(t *testing.T, dirs map[string][]*filer_pb.Entry, dataSink sink.ReplicationSink, disableErrorRetry bool) error {
+	t.Helper()
+	filerAddr, _ := startFiler(t, &snapshotListFiler{dirs: dirs})
+	filerSource := &source.FilerSource{}
+	if err := filerSource.DoInitialize("localhost:1", filerAddr.ToGrpcAddress(), "/", false); err != nil {
+		t.Fatal(err)
+	}
+	_, err := runInitialSnapshot(filerAddr.ToGrpcAddress(), filerSource, "/", "/", nil, nil, nil, nil, dataSink, false, disableErrorRetry, nil)
+	return err
+}
+
+func seededKeys(sink *recordSink) string {
+	var created []string
+	for key := range sink.created {
+		created = append(created, key)
+	}
+	sort.Strings(created)
+	return strings.Join(created, ",")
+}
+
+func TestInitialSnapshotSkipsMultipartUploadParts(t *testing.T) {
+	dirs := map[string][]*filer_pb.Entry{
+		"/":                        {{Name: "buckets", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets":                 {{Name: "bkt", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/bkt":             {{Name: ".uploads", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, {Name: "obj", Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/bkt/.uploads":    {{Name: "u1", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/bkt/.uploads/u1": {{Name: "0001_x.part", Attributes: &filer_pb.FuseAttributes{}}},
+	}
+	sink := &recordSink{created: map[string]*filer_pb.Entry{}}
+	if err := seedLiveTree(t, dirs, sink, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := seededKeys(sink), "/buckets,/buckets/bkt,/buckets/bkt/.uploads,/buckets/bkt/obj"; got != want {
+		t.Fatalf("seeded %s, want %s", got, want)
+	}
+}
+
+type failKeySink struct {
+	*recordSink
+	failKey string
+}
+
+func (s *failKeySink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	if key == s.failKey {
+		return errors.New("customer key unavailable")
+	}
+	return s.recordSink.CreateEntry(key, entry, signatures)
+}
+
+func TestInitialSnapshotDisableErrorRetrySkipsFailedEntries(t *testing.T) {
+	dirs := map[string][]*filer_pb.Entry{
+		"/": {{Name: "a.txt", Attributes: &filer_pb.FuseAttributes{}}, {Name: "b.txt", Attributes: &filer_pb.FuseAttributes{}}},
+	}
+
+	failing := &failKeySink{recordSink: &recordSink{created: map[string]*filer_pb.Entry{}}, failKey: "/a.txt"}
+	if err := seedLiveTree(t, dirs, failing, false); err == nil || !strings.Contains(err.Error(), "customer key unavailable") {
+		t.Fatalf("walk error = %v, want the seed failure", err)
+	}
+
+	skipping := &failKeySink{recordSink: &recordSink{created: map[string]*filer_pb.Entry{}}, failKey: "/a.txt"}
+	if err := seedLiveTree(t, dirs, skipping, true); err != nil {
+		t.Fatalf("walk with -disableErrorRetry: %v", err)
+	}
+	if got := seededKeys(skipping.recordSink); got != "/b.txt" {
+		t.Fatalf("seeded %s, want /b.txt", got)
+	}
+}
+
+type liveTreeKvFiler struct {
+	kvFilerServer
+	tree   snapshotListFiler
+	walked atomic.Int32
+}
+
+func (f *liveTreeKvFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	f.walked.Add(1)
+	return f.tree.ListEntries(req, stream)
+}
+
+func (f *liveTreeKvFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return &filer_pb.LookupDirectoryEntryResponse{}, nil
+}
+
+func startLiveTreeBackup(t *testing.T) (*liveTreeKvFiler, pb.ServerAddress, grpc.DialOption, string, FilerBackupOptions) {
+	fake := &liveTreeKvFiler{
+		kvFilerServer: kvFilerServer{kv: map[string][]byte{}},
+		tree: snapshotListFiler{dirs: map[string][]*filer_pb.Entry{
+			"/":     {{Name: "live", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}}},
+			"/live": {{Name: "a.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}},
+		}},
+	}
+	filerAddr, dial := startFiler(t, fake)
+
+	destination := t.TempDir()
+	config := util.GetViper()
+	config.Set("sink.local.enabled", true)
+	config.Set("sink.local.directory", destination)
+	t.Cleanup(func() {
+		config.Set("sink.local.enabled", false)
+		config.Set("sink.local.directory", "")
+	})
+
+	options := filerBackupOptions
+	address := string(filerAddr)
+	options.filer = &address
+	initialSnapshot := false
+	options.initialSnapshot = &initialSnapshot
+	return fake, filerAddr, dial, destination, options
+}
+
+func TestFilerBackup_FreshSyncSeedsLiveTree(t *testing.T) {
+	fake, filerAddr, dial, destination, options := startLiveTreeBackup(t)
+
+	before := time.Now().Add(-2 * time.Minute).UnixNano()
+	if _, err := doFilerBackup(dial, &options, nil, nil, nil, 1, 1, 0); err == nil {
+		t.Fatal("doFilerBackup returned nil, want the subscription failure")
+	}
+	if fake.walked.Load() == 0 {
+		t.Fatal("fresh sync did not walk the live tree")
+	}
+	if _, err := os.Stat(filepath.Join(destination, "live", "a.txt")); err != nil {
+		t.Fatalf("live file not seeded: %v", err)
+	}
+
+	sinkId, legacySinkId := backupCheckpointIds("/", findSink(util.GetViper()), false)
+	checkpoint, err := getOffsetWithFallback(dial, filerAddr, nil, BackupKeyPrefix, sinkId, BackupKeyPrefix, legacySinkId)
+	if err != nil || checkpoint < before {
+		t.Fatalf("checkpoint = (%d, %v), want the walk-start time", checkpoint, err)
+	}
+}
+
+func TestFilerBackup_CheckpointSkipsWalk(t *testing.T) {
+	fake, filerAddr, dial, destination, options := startLiveTreeBackup(t)
+
+	sinkId, _ := backupCheckpointIds("/", findSink(util.GetViper()), false)
+	const checkpoint = int64(12345)
+	if err := setOffset(dial, filerAddr, nil, BackupKeyPrefix, sinkId, checkpoint); err != nil {
+		t.Fatalf("seed checkpoint: %v", err)
+	}
+
+	resumeTsNs, err := doFilerBackup(dial, &options, nil, nil, nil, 1, 1, 0)
+	if err == nil {
+		t.Fatal("doFilerBackup returned nil, want the subscription failure")
+	}
+	if resumeTsNs != checkpoint {
+		t.Fatalf("resume position = %d, want the checkpoint %d", resumeTsNs, checkpoint)
+	}
+	if walked := fake.walked.Load(); walked != 0 {
+		t.Fatalf("resumed backup walked the tree %d times", walked)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "live")); !os.IsNotExist(err) {
+		t.Fatalf("resumed backup seeded the destination: %v", err)
 	}
 }

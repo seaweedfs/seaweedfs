@@ -6,8 +6,9 @@
 //! `GODEBUG=fips140` and refuse to start when it differs from the setting; the
 //! Rust binaries take it from the setting alone, and under [`FipsMode::On`]
 //! and [`FipsMode::Strict`] restrict TLS to what Go's `crypto/tls` allows in
-//! FIPS mode (see [`crate::tls`]). This restricts behaviour only: the
-//! cryptography underneath is still the non-validated aws-lc-rs build.
+//! FIPS mode (see [`crate::tls`]). Only a build with the `fips` cargo feature
+//! runs that cryptography on the AWS-LC FIPS 140-3 module ([`VALIDATED_MODULE`]);
+//! any other build restricts behaviour only.
 //!
 //! Each binary reads `fips.mode` with the parser it uses for the rest of
 //! security.toml and hands the value to [`resolve`], so the mode and the JWT
@@ -26,6 +27,16 @@ pub const ENV: &str = "WEED_FIPS_MODE";
 /// [`ENV`] nor [`SETTING`] sets one; the Docker image's entrypoint sets it to
 /// the mode it runs every process in.
 pub const DEFAULT_ENV: &str = "WEED_FIPS_MODE_DEFAULT";
+
+/// Whether this build links the AWS-LC FIPS 140-3 module.
+pub const VALIDATED_MODULE: bool = cfg!(feature = "fips");
+
+/// How a FIPS-mode startup log line describes the cryptographic module.
+pub const MODULE_NOTE: &str = if VALIDATED_MODULE {
+    "the cryptographic module is AWS-LC FIPS"
+} else {
+    "the cryptographic module is not validated"
+};
 
 /// The modes `fips.mode` names. Unset reads as [`FipsMode::Off`], which is
 /// how every Rust binary behaved before the setting existed.

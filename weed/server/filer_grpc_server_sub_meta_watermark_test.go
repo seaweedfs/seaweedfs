@@ -271,3 +271,144 @@ func TestAggWatermarkHoldRewindRedelivers(t *testing.T) {
 		t.Fatalf("after release: delivered %v, want [%d]", delivered, ts2)
 	}
 }
+
+// TestAggMemoryHoldResumeSendsNothingTwice pins the memory-hold rewind of the
+// aggregated loop: a ring read held at an entry resumes with the gated cursor
+// at aggMemoryHoldResumeTsNs, and the resumed read delivers the held entry
+// once and nothing delivered before it. The ring reads gated cursors
+// inclusively, so resuming at the last delivered entry (as the loop did) sends
+// it again; under writes an aggregated subscriber holds on almost every event,
+// so almost every event was sent twice.
+func TestAggMemoryHoldResumeSendsNothingTwice(t *testing.T) {
+	lb := log_buffer.NewLogBuffer("agg-mem-hold", 10*time.Minute,
+		func(logBuffer *log_buffer.LogBuffer, startTime, stopTime time.Time, buf []byte, minOffset, maxOffset int64) {
+		},
+		func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+			return startPosition, false, nil
+		},
+		func() {})
+	defer lb.ShutdownLogBuffer()
+
+	ts1 := time.Now().Add(-time.Second).UnixNano()
+	ts2 := ts1 + 1000
+	ts3 := ts1 + 2000
+	for i, ts := range []int64{ts1, ts2, ts3} {
+		if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{TsNs: ts, Data: []byte{byte(i)}, Key: []byte("k"), Offset: int64(i)}); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+
+	holdTsNs := ts1
+	var heldAtTsNs, deliveredUpToTsNs int64
+	var delivered []int64
+	guarded := func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if logEntry.TsNs > holdTsNs {
+			heldAtTsNs = logEntry.TsNs
+			return false, errHeldByPeerWatermark
+		}
+		delivered = append(delivered, logEntry.TsNs)
+		deliveredUpToTsNs = logEntry.TsNs
+		return false, nil
+	}
+	read := func(name string, from int64) []int64 {
+		t.Helper()
+		delivered = nil
+		_, _, err := lb.LoopProcessLogData(name, log_buffer.NewMessagePosition(from, gapResumeCursorOffset), 0, func() bool { return false }, guarded)
+		if err != nil && !errors.Is(err, errHeldByPeerWatermark) && !errors.Is(err, log_buffer.ResumeFromDiskError) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return delivered
+	}
+
+	if got := read("first", ts1-1); len(got) != 1 || got[0] != ts1 || heldAtTsNs != ts2 {
+		t.Fatalf("first read: delivered %v held at %d, want [%d] held at %d", got, heldAtTsNs, ts1, ts2)
+	}
+	// Characterization: the gated cursor is inclusive, which is why resuming at
+	// the last delivered entry re-sent it.
+	holdTsNs = ts2
+	if got := read("at-last-delivered", deliveredUpToTsNs); len(got) != 2 || got[0] != ts1 {
+		t.Fatalf("a gated cursor at %d should re-read it: delivered %v", ts1, got)
+	}
+
+	// The loop's resume: the held entry once, then the next hold.
+	deliveredUpToTsNs, heldAtTsNs = ts1, ts2 // the state the first read left
+	holdTsNs = ts2
+	if got := read("resume", aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs)); len(got) != 1 || got[0] != ts2 || heldAtTsNs != ts3 {
+		t.Fatalf("resume: delivered %v held at %d, want [%d] held at %d", got, heldAtTsNs, ts2, ts3)
+	}
+	holdTsNs = ts3
+	if got := read("resume-again", aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs)); len(got) != 1 || got[0] != ts3 {
+		t.Fatalf("second resume: delivered %v, want [%d]", got, ts3)
+	}
+}
+
+func TestAggMemoryHoldResumeTsNsNeverBelowSkips(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		delivered, held, want int64
+	}{
+		{"held entry after the last delivered one", 100, 105, 104},
+		{"held entry adjacent to the last delivered one", 104, 105, 104},
+		{"gap machinery skipped onto the held entry", 105, 105, 105},
+		{"gap machinery skipped past the held entry's position", 110, 105, 110},
+		{"nothing delivered yet", 0, 105, 104},
+	} {
+		if got := aggMemoryHoldResumeTsNs(c.delivered, c.held); got != c.want {
+			t.Errorf("%s: aggMemoryHoldResumeTsNs(%d, %d) = %d, want %d", c.name, c.delivered, c.held, got, c.want)
+		}
+	}
+}
+
+// TestAggMemoryHoldResumeAcrossSealedWindow: the aggregator ring seals its
+// window about once a minute, so the held entry, usually the newest one, is
+// often the last entry of a window sealed during the hold. A gated cursor equal
+// to a sealed window's last entry skips that window, so the resume must still
+// deliver the held entry.
+func TestAggMemoryHoldResumeAcrossSealedWindow(t *testing.T) {
+	lb := log_buffer.NewLogBuffer("agg-mem-hold-sealed", 10*time.Minute, nil, nil, func() {})
+	defer lb.ShutdownLogBuffer()
+
+	ts1 := time.Now().Add(-time.Second).UnixNano()
+	ts2 := ts1 + 1000
+	ts3 := ts1 + 2000
+	add := func(i int, ts int64) {
+		if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{TsNs: ts, Data: []byte{byte(i)}, Key: []byte("k"), Offset: int64(i)}); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	add(0, ts1)
+	add(1, ts2)
+
+	holdTsNs := ts1
+	var heldAtTsNs, deliveredUpToTsNs int64
+	var delivered []int64
+	guarded := func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if logEntry.TsNs > holdTsNs {
+			heldAtTsNs = logEntry.TsNs
+			return false, errHeldByPeerWatermark
+		}
+		delivered = append(delivered, logEntry.TsNs)
+		deliveredUpToTsNs = logEntry.TsNs
+		return false, nil
+	}
+	read := func(name string, from int64) []int64 {
+		t.Helper()
+		delivered = nil
+		_, _, err := lb.LoopProcessLogData(name, log_buffer.NewMessagePosition(from, gapResumeCursorOffset), 0, func() bool { return false }, guarded)
+		if err != nil && !errors.Is(err, errHeldByPeerWatermark) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return delivered
+	}
+
+	if got := read("first", ts1-1); len(got) != 1 || got[0] != ts1 || heldAtTsNs != ts2 {
+		t.Fatalf("first read: delivered %v held at %d, want [%d] held at %d", got, heldAtTsNs, ts1, ts2)
+	}
+	lb.ForceFlush()
+	add(2, ts3)
+
+	holdTsNs = ts3
+	if got := read("resume", aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs)); len(got) != 2 || got[0] != ts2 || got[1] != ts3 {
+		t.Fatalf("resume: delivered %v, want [%d %d]", got, ts2, ts3)
+	}
+}
