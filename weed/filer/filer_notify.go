@@ -494,6 +494,51 @@ func isChunkNotFoundError(err error) bool {
 		httpNotFoundPattern.MatchString(errMsg)
 }
 
+// logVolumeMissGrace is how long reads from a log chunk's volume must keep
+// failing with not found before the rest of the log file is skipped. A master
+// answers not found for a live volume until its server reports, which can be
+// well after the master's warm-up when both restarted, so a single answer
+// does not tell a deleted volume from one that is coming back.
+var logVolumeMissGrace = 5 * time.Minute
+
+type logVolumeMiss struct{ first, last time.Time }
+
+type logVolumeMisses struct {
+	mu    sync.Mutex
+	since map[string]logVolumeMiss
+}
+
+// missingLogVolumes is shared by every replay, so the grace runs from the
+// first failed read, not once per subscriber.
+var missingLogVolumes = &logVolumeMisses{since: make(map[string]logVolumeMiss)}
+
+// settled records a not-found read from key and reports whether reads from it
+// have kept failing for logVolumeMissGrace, with no pause that long between.
+func (m *logVolumeMisses) settled(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, miss := range m.since {
+		if now.Sub(miss.last) >= logVolumeMissGrace {
+			delete(m.since, k)
+		}
+	}
+	miss, seen := m.since[key]
+	if !seen {
+		miss.first = now
+	}
+	miss.last = now
+	m.since[key] = miss
+	return now.Sub(miss.first) >= logVolumeMissGrace
+}
+
+func (m *logVolumeMisses) found(keys ...string) {
+	m.mu.Lock()
+	for _, key := range keys {
+		delete(m.since, key)
+	}
+	m.mu.Unlock()
+}
+
 // persistedLogReplayLimit caps concurrent legacy replays; decodes are shared
 // through the persisted-log cache, so this only bounds the listing fan-out.
 const persistedLogReplayLimit = 64
