@@ -91,7 +91,7 @@ func TestEncryptedObjectsRefused(t *testing.T) {
 		p := "/buckets/b/" + name
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
 			rec := serve(method, p, map[string]string{"Range": "bytes=0-2"})
-			if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "CIPH") {
+			if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "CIP") {
 				t.Errorf("%s %s = %d %q, want 403 without the stored bytes", method, name, rec.Code, rec.Body.String())
 			}
 		}

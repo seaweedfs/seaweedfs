@@ -44,6 +44,8 @@ type fakeFilerServer struct {
 	beforeLookup func(*fakeFilerServer, *filer_pb.LookupDirectoryEntryRequest)
 	// runs before a delete applies, without the lock, so it can change entries
 	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
+	// runs before a create applies, without the lock, so it can change entries
+	beforeCreate func(*fakeFilerServer, *filer_pb.CreateEntryRequest)
 	// applies the next update but answers with an error, as a lost reply does
 	loseUpdateReply bool
 
@@ -149,7 +151,11 @@ func (f *fakeFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream g
 func (f *fakeFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	f.createCalls++
+	beforeCreate := f.beforeCreate
 	f.mu.Unlock()
+	if beforeCreate != nil {
+		beforeCreate(f, req)
+	}
 
 	f.putEntry(req.Directory, req.Entry.Name, req.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
@@ -2239,6 +2245,56 @@ func TestPersistPlanningIndexUsesMetadataXattrCASGuard(t *testing.T) {
 	}
 }
 
+// A plan that retries after losing a race merges the sections stored then,
+// not ones it copied from the entry that lost.
+func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: "metadata/snap-1.avro", SequenceNumber: 1},
+		},
+	}
+	populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	plan := func(compaction string) *planningIndex {
+		index := &planningIndex{SnapshotID: 1, ManifestList: "metadata/snap-1.avro", UpdatedAtMs: time.Now().UnixMilli()}
+		if compaction != "" {
+			index.Compaction = &planningIndexCompaction{ConfigHash: compaction}
+		} else {
+			index.RewriteManifests = &planningIndexRewriteManifests{Threshold: 2}
+		}
+		return index
+	}
+	stored := func() *planningIndex {
+		entry := fs.getEntry(path.Dir(tableDir), path.Base(tableDir))
+		state, err := parseTableMetadataEnvelope(entry.Extended[s3tables.ExtendedKeyMetadata], setup.BucketName, setup.tablePath())
+		if err != nil {
+			t.Fatalf("parse stored metadata: %v", err)
+		}
+		return state.PlanningIndex
+	}
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("older")); err != nil {
+		t.Fatalf("seed planning index: %v", err)
+	}
+
+	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
+		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("newer"))
+	}
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("")); err != nil {
+		t.Fatalf("persistPlanningIndex: %v", err)
+	}
+	got := stored()
+	if got.Compaction == nil || got.Compaction.ConfigHash != "newer" {
+		t.Fatalf("compaction section %+v, want the racing writer's", got.Compaction)
+	}
+	if got.RewriteManifests == nil {
+		t.Fatal("the retried plan's own section was not written")
+	}
+}
+
 func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.T) {
 	fs, client := startFakeFiler(t)
 
@@ -2473,7 +2529,7 @@ func TestMetadataVersionCAS(t *testing.T) {
 
 	// The table xattr has metadataVersion=1. Try updating with wrong expected version.
 	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 99, []byte(`{}`), "metadata/v100.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 99, []byte(`{}`), "metadata/v100.metadata.json", "")
 	if err == nil {
 		t.Fatal("expected version conflict error")
 	}
@@ -2482,7 +2538,7 @@ func TestMetadataVersionCAS(t *testing.T) {
 	}
 
 	// Correct expected version should succeed
-	err = updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json")
+	err = updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json", "")
 	if err != nil {
 		t.Fatalf("expected success with correct version, got: %v", err)
 	}
@@ -2548,12 +2604,34 @@ func TestMetadataVersionCASDetectsConcurrentUpdate(t *testing.T) {
 		return nil
 	}
 
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json", "")
 	if err == nil {
 		t.Fatal("expected version conflict error")
 	}
 	if !strings.Contains(err.Error(), "metadata version conflict") {
 		t.Fatalf("expected metadata version conflict, got %q", err)
+	}
+}
+
+func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	meta := populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	before := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]
+
+	other := []byte(`{"format-version":2,"table-uuid":"00000000-0000-0000-0000-000000000001"}`)
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, other, "metadata/v2.metadata.json", "")
+	if err == nil || errors.Is(err, errMetadataVersionConflict) || errors.Is(err, errCommitOutcomeUnknown) {
+		t.Fatalf("update with another table's metadata: got %v, want a refusal", err)
+	}
+	if after := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]; !bytes.Equal(after, before) {
+		t.Fatal("refused update changed the table entry")
+	}
+
+	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, strings.ToUpper(meta.TableUUID().String())))
+	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json", ""); err != nil {
+		t.Fatalf("update with the table's own metadata: %v", err)
 	}
 }
 

@@ -133,6 +133,26 @@ func (fsw *FilerStoreWrapper) listsInNameOrder(dirPath util.FullPath) bool {
 	return !ok || !u.ListsUnordered()
 }
 
+// defaultStoreHoldsTree reports whether the default store holds path and
+// every path under it: no path-specific store serves path or a subtree of it.
+func (fsw *FilerStoreWrapper) defaultStoreHoldsTree(path util.FullPath) bool {
+	if !fsw.hasPathSpecificStore {
+		return true
+	}
+	if fsw.getActualStore(path) != fsw.defaultStore {
+		return false
+	}
+	under := strings.TrimSuffix(string(path), "/") + "/"
+	holds := true
+	fsw.pathToStore.Walk(func(prefix []byte, _ string) bool {
+		if strings.HasPrefix(string(prefix), under) {
+			holds = false
+		}
+		return true
+	})
+	return holds
+}
+
 // SameActualStore reports whether two paths resolve to the same underlying
 // store. When path-specific stores are configured, different subtrees may
 // be served by different backends.

@@ -669,14 +669,17 @@ func startMiniClusterInDir(testDir string, extraArgs []string) (*TestCluster, er
 
 	s3Endpoint := fmt.Sprintf("http://127.0.0.1:%d", s3Port)
 	cluster := &TestCluster{
-		dataDir:    testDir,
-		ctx:        ctx,
-		cancel:     cancel,
-		masterPort: masterPort,
-		volumePort: volumePort,
-		filerPort:  filerPort,
-		s3Port:     s3Port,
-		s3Endpoint: s3Endpoint,
+		dataDir:       testDir,
+		ctx:           ctx,
+		cancel:        cancel,
+		masterPort:    masterPort,
+		volumePort:    volumePort,
+		filerPort:     filerPort,
+		s3Port:        s3Port,
+		filerGrpcPort: filerGrpcPort,
+		s3Endpoint:    s3Endpoint,
+
+		icebergEndpoint: fmt.Sprintf("http://127.0.0.1:%d", icebergPort),
 	}
 
 	// Create empty security.toml to disable JWT authentication in tests
@@ -710,29 +713,8 @@ func startMiniClusterInDir(testDir string, extraArgs []string) (*TestCluster, er
 		// Change to test directory so mini picks up security.toml.
 		os.Chdir(testDir)
 
-		baseArgs := []string{
-			"-dir=" + testDir,
-			"-master.dir=" + testDir,
-			"-master.port=" + strconv.Itoa(masterPort),
-			"-master.port.grpc=" + strconv.Itoa(masterGrpcPort),
-			"-volume.port=" + strconv.Itoa(volumePort),
-			"-volume.port.grpc=" + strconv.Itoa(volumeGrpcPort),
-			"-volume.port.public=" + strconv.Itoa(volumePort),
-			"-volume.publicUrl=127.0.0.1:" + strconv.Itoa(volumePort),
-			"-filer.port=" + strconv.Itoa(filerPort),
-			"-filer.port.grpc=" + strconv.Itoa(filerGrpcPort),
-			"-s3.port=" + strconv.Itoa(s3Port),
-			"-s3.port.grpc=" + strconv.Itoa(s3GrpcPort),
-			"-webdav=false",    // Disable WebDAV
-			"-s3.port.lance=0", // Disable Lance
-			"-s3.port.iceberg=" + strconv.Itoa(icebergPort),
-			"-admin.ui=false",              // Disable admin UI
-			"-master.volumeSizeLimitMB=32", // Small volumes for testing
-			"-ip=127.0.0.1",
-			"-master.peers=none",     // Faster startup
-			"-s3.iam.readOnly=false", // Enable IAM write operations for tests
-		}
-		baseArgs = append(baseArgs, testutil.MiniAdminArgs(adminPort)...)
+		baseArgs := miniArgs(testDir, miniPorts{master: masterPort, masterGrpc: masterGrpcPort, volume: volumePort, volumeGrpc: volumeGrpcPort,
+			filer: filerPort, filerGrpc: filerGrpcPort, s3: s3Port, s3Grpc: s3GrpcPort, iceberg: icebergPort, admin: adminPort})
 		if len(extraArgs) > 0 {
 			baseArgs = append(baseArgs, extraArgs...)
 		}
@@ -762,6 +744,37 @@ func startMiniClusterInDir(testDir string, extraArgs []string) (*TestCluster, er
 
 	cluster.isRunning = true
 	return cluster, nil
+}
+
+// miniPorts are the ports a weed mini instance listens on.
+type miniPorts struct {
+	master, masterGrpc, volume, volumeGrpc, filer, filerGrpc, s3, s3Grpc, iceberg, admin int
+}
+
+// miniArgs are the weed mini flags of the test clusters.
+func miniArgs(testDir string, p miniPorts) []string {
+	return append([]string{
+		"-dir=" + testDir,
+		"-master.dir=" + testDir,
+		"-master.port=" + strconv.Itoa(p.master),
+		"-master.port.grpc=" + strconv.Itoa(p.masterGrpc),
+		"-volume.port=" + strconv.Itoa(p.volume),
+		"-volume.port.grpc=" + strconv.Itoa(p.volumeGrpc),
+		"-volume.port.public=" + strconv.Itoa(p.volume),
+		"-volume.publicUrl=127.0.0.1:" + strconv.Itoa(p.volume),
+		"-filer.port=" + strconv.Itoa(p.filer),
+		"-filer.port.grpc=" + strconv.Itoa(p.filerGrpc),
+		"-s3.port=" + strconv.Itoa(p.s3),
+		"-s3.port.grpc=" + strconv.Itoa(p.s3Grpc),
+		"-webdav=false",    // Disable WebDAV
+		"-s3.port.lance=0", // Disable Lance
+		"-s3.port.iceberg=" + strconv.Itoa(p.iceberg),
+		"-admin.ui=false",              // Disable admin UI
+		"-master.volumeSizeLimitMB=32", // Small volumes for testing
+		"-ip=127.0.0.1",
+		"-master.peers=none",     // Faster startup
+		"-s3.iam.readOnly=false", // Enable IAM write operations for tests
+	}, testutil.MiniAdminArgs(p.admin)...)
 }
 
 // startMiniClusterWithExtraArgs starts a weed mini instance for a single test.

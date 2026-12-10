@@ -351,7 +351,7 @@ func (h *S3TablesHandler) handleListViews(w http.ResponseWriter, r *http.Request
 			if !errors.Is(err, filer_pb.ErrNotFound) && !errors.Is(err, ErrAttributeNotFound) {
 				return err
 			}
-			if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListViews", bucketName, namespaceName, "", "") {
+			if !h.authorizeAbsentTarget(r, &singleClient{client}, "ListViews", bucketName, namespaceName, "", "", nil) {
 				return ErrAccessDenied
 			}
 			return filer_pb.ErrNotFound

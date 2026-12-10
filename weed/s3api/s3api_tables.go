@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
@@ -23,6 +24,7 @@ import (
 type S3TablesApiServer struct {
 	s3a     *S3ApiServer
 	handler *s3tables.S3TablesHandler
+	rows    rowIngester
 }
 
 // NewS3TablesApiServer creates a new S3 Tables API server
@@ -30,6 +32,7 @@ func NewS3TablesApiServer(s3a *S3ApiServer) *S3TablesApiServer {
 	return &S3TablesApiServer{
 		s3a:     s3a,
 		handler: s3tables.NewS3TablesHandler(),
+		rows:    newTableRowIngester(s3a),
 	}
 }
 
@@ -151,6 +154,8 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) {
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("DeleteTable", buildDeleteTableRequest)), "S3Tables-DeleteTable"))
 	router.Methods(http.MethodPut).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/rename").MatcherFunc(serviceMatcher).
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("RenameTable", buildRenameTableRequest)), "S3Tables-RenameTable"))
+	router.Methods(http.MethodGet).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/metadata-location").MatcherFunc(serviceMatcher).
+		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("GetTableMetadataLocation", buildGetTableMetadataLocationRequest)), "S3Tables-GetTableMetadataLocation"))
 
 	router.Methods(http.MethodPut).Path("/tables/{tableBucketARN:" + tableBucketARNRegex + "}/{namespace}/{name}/policy").MatcherFunc(serviceMatcher).
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("PutTablePolicy", buildPutTablePolicyRequest)), "S3Tables-PutTablePolicy"))
@@ -179,6 +184,12 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) {
 
 	router.Methods(http.MethodGet).Path("/get-table").MatcherFunc(serviceMatcher).
 		HandlerFunc(track(s3a.authenticateS3Tables(s3TablesApi.handleRestOperation("GetTable", buildGetTableRequest)), "S3Tables-GetTable"))
+
+	// Row ingestion streams its body, so it does not go through handleRestOperation.
+	router.Methods(http.MethodPost).Path("/tables/rows").MatcherFunc(serviceMatcher).
+		HandlerFunc(track(s3a.rowsRoute("PutRows", s3_constants.ACTION_WRITE, maxRowsPayloadBytes, s3TablesApi.handlePutRows), "S3Tables-PutRows"))
+	router.Methods(http.MethodGet).Path("/tables/channel").MatcherFunc(serviceMatcher).
+		HandlerFunc(track(s3a.rowsRoute("GetChannel", s3_constants.ACTION_READ, 0, s3TablesApi.handleGetChannel), "S3Tables-GetChannel"))
 
 	// Every S3 Tables operation this gateway serves has a route above. A request
 	// signed for s3tables that none of them took is answered here: the /{bucket}
@@ -783,38 +794,46 @@ func extractCredentialScope(r *http.Request) string {
 // which performs granular permission checks based on the specific operation.
 func (s3a *S3ApiServer) authenticateS3Tables(f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		glog.V(2).Infof("S3Tables: authenticateS3Tables called, iam.isEnabled()=%t", s3a.iam.isEnabled())
-		if !s3a.iam.isEnabled() {
-			f(w, r)
-			return
-		}
-
-		// Use AuthSignatureOnly to authenticate the request without authorizing specific actions
-		identity, errCode := s3a.iam.AuthSignatureOnly(r)
+		r, errCode := s3a.authenticateS3TablesRequest(r)
 		if errCode != s3err.ErrNone {
-			glog.Errorf("S3Tables: AuthSignatureOnly failed: %v", errCode)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-
-		// Store the authenticated identity in request context
-		if identity != nil && identity.Name != "" {
-			accountId := ""
-			if identity.Account != nil {
-				accountId = identity.Account.Id
-			}
-			glog.V(2).Infof("S3Tables: authenticated identity Name=%s Account.Id=%s", identity.Name, accountId)
-			r = r.WithContext(recordIdentityInContext(r, identity))
-		} else {
-			glog.V(2).Infof("S3Tables: authenticated identity is nil or empty name")
-		}
-
 		f(w, r)
 	}
 }
 
+// authenticateS3TablesRequest verifies the signature of r and returns it with
+// the authenticated identity in its context.
+func (s3a *S3ApiServer) authenticateS3TablesRequest(r *http.Request) (*http.Request, s3err.ErrorCode) {
+	glog.V(2).Infof("S3Tables: authenticateS3Tables called, iam.isEnabled()=%t", s3a.iam.isEnabled())
+	if !s3a.iam.isEnabled() {
+		return r, s3err.ErrNone
+	}
+
+	// Use AuthSignatureOnly to authenticate the request without authorizing specific actions
+	identity, errCode := s3a.iam.AuthSignatureOnly(r)
+	if errCode != s3err.ErrNone {
+		glog.Errorf("S3Tables: AuthSignatureOnly failed: %v", errCode)
+		return r, errCode
+	}
+
+	// Store the authenticated identity in request context
+	if identity != nil && identity.Name != "" {
+		accountId := ""
+		if identity.Account != nil {
+			accountId = identity.Account.Id
+		}
+		glog.V(2).Infof("S3Tables: authenticated identity Name=%s Account.Id=%s", identity.Name, accountId)
+		r = r.WithContext(recordIdentityInContext(r, identity))
+	} else {
+		glog.V(2).Infof("S3Tables: authenticated identity is nil or empty name")
+	}
+	return r, s3err.ErrNone
+}
+
 // maintenanceTableTarget pulls the bucket/namespace/table triple every
-// table-scoped maintenance route carries in its path.
+// table-scoped route carries in its path.
 func maintenanceTableTarget(r *http.Request) (tableBucketARN string, namespace []string, name string, err error) {
 	if tableBucketARN, err = getDecodedPathParam(r, "tableBucketARN"); err != nil {
 		return "", nil, "", err
@@ -886,6 +905,18 @@ func buildGetTableMaintenanceConfigurationRequest(r *http.Request) (interface{},
 		return nil, err
 	}
 	return &s3tables.GetTableMaintenanceConfigurationRequest{
+		TableBucketARN: tableBucketARN,
+		Namespace:      namespace,
+		Name:           name,
+	}, nil
+}
+
+func buildGetTableMetadataLocationRequest(r *http.Request) (interface{}, error) {
+	tableBucketARN, namespace, name, err := maintenanceTableTarget(r)
+	if err != nil {
+		return nil, err
+	}
+	return &s3tables.GetTableRequest{
 		TableBucketARN: tableBucketARN,
 		Namespace:      namespace,
 		Name:           name,
