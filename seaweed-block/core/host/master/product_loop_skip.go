@@ -115,7 +115,7 @@ func (h *Host) consultedReadServers(nodes []lifecycle.NodeRegistration) []string
 
 // shadowCompare reports, in a test build with the shadow check on, a full
 // tick that a skip would have hidden: it changed an input, asked anything,
-// left a placement unverified, or verified differently from the cache.
+// or verified differently from the cache.
 func (h *Host) shadowCompare(start, end productLoopInputs, res LifecycleProductTickResult, verified []lifecycle.VerifiedPlacement) {
 	report := productLoopShadowViolation.Load()
 	if report == nil {
@@ -133,8 +133,6 @@ func (h *Host) shadowCompare(start, end productLoopInputs, res LifecycleProductT
 		(*report)("a skipped tick would have hidden a reconciled placement")
 	case res.PublishedAsks != 0:
 		(*report)("a skipped tick would have hidden a published ask")
-	case res.SkippedUnverified != 0:
-		(*report)("a skipped tick would have hidden an unverified placement")
 	case !reflect.DeepEqual(verified, h.loopSkip.verified):
 		(*report)("a skipped tick would have reused a different verified set")
 	}

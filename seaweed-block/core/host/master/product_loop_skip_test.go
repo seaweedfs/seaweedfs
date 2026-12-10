@@ -282,3 +282,36 @@ func TestHeartbeatsKeepSkippingUntilSafetyBound(t *testing.T) {
 		t.Fatalf("%d full passes in %d ticks over 3 s with a %v window; want 3..9 (the safety bound's)", full, ticks, window)
 	}
 }
+
+// A placed RF1 volume whose holder reports no slot (stopped, parked, down)
+// stays unverified; idle ticks still reuse the pass, so the loop is not back
+// to full passes during exactly the outage it should stay light in.
+func TestIdleTicksSkipWithOneSilentRF1Volume(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 6, time.Minute)
+	ctx := context.Background()
+	const vol = "silent"
+	if _, err := control.NewLifecycleServiceClient(r.conn).CreateVolume(ctx, &control.CreateVolumeRequest{VolumeId: vol, SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ws := control.NewWorkspaceServiceClient(r.conn)
+	if _, err := ws.RegisterWorkspaceBinding(ctx, &control.WorkspaceBinding{VolumeId: vol, ServerId: "node-0", DataAddr: "127.0.0.1:29990", CtrlAddr: "127.0.0.1:29991"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: vol, ServerId: "node-0", ReplicaId: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.h.RunLifecycleProductTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SkippedUnverified == 0 {
+		t.Fatalf("the silent volume was not left unverified: %+v", res)
+	}
+	r.settle(t)
+	for i := 0; i < 3; i++ {
+		if r.fullTick(t) {
+			t.Fatalf("idle tick %d ran the full pass with one silent RF1 volume present", i+1)
+		}
+	}
+}

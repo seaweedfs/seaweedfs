@@ -220,7 +220,10 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 	if shadow {
 		h.shadowCompare(start, end, result, verified)
 	}
-	if countable && start == end && !acted && result.PublishedAsks == 0 && result.SkippedUnverified == 0 {
+	// An unverified placement is no reason to run again: it becomes verified
+	// only through a counted input, and a verified one stops being so through
+	// a counted input or a deadline; the cached verified set keeps it as is.
+	if countable && start == end && !acted && result.PublishedAsks == 0 {
 		h.loopSkip = productLoopSkip{valid: true, key: end, placements: placements, verified: verified, readServers: readServers, lastFull: now}
 	}
 	return result, nil
