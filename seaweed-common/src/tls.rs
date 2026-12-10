@@ -68,7 +68,7 @@ pub const FIPS_SIGNATURE_SCHEMES: &[SignatureScheme] = &[
 
 /// Whether FIPS mode signs and verifies with `scheme`: Go's list, less ML-DSA
 /// on the AWS-LC FIPS module, whose validation does not cover it.
-fn fips_scheme_allowed(scheme: SignatureScheme) -> bool {
+pub fn fips_scheme_allowed(scheme: SignatureScheme) -> bool {
     FIPS_SIGNATURE_SCHEMES.contains(&scheme)
         && !(fips::VALIDATED_MODULE
             && matches!(
