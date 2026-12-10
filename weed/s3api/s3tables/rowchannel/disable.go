@@ -41,8 +41,9 @@ func Disable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath,
 		}
 		return fmt.Errorf("disable ingestion on %s: %w", tablePath, err)
 	}
-	// unmarked now: the release leaves the channel closed
-	return s3tables.ReleaseFence(ctx, client, tablePath, hold.State)
+	// unmarked now: the release leaves the channel closed, and a retry
+	// would find the table not enabled, so the release must not stop early
+	return s3tables.ReleaseFence(context.WithoutCancel(ctx), client, tablePath, hold.State)
 }
 
 // Status is a table's row ingestion as the catalog and the channel record it.
