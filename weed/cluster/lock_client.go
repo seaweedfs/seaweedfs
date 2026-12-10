@@ -31,7 +31,14 @@ type LockClient struct {
 	// of a blocking acquisition after another owner answers for the lock;
 	// each further such answer doubles it up to lockRetryPause, with jitter.
 	// Zero keeps the fixed lockRetryPause.
-	ContendedPause  time.Duration
+	ContendedPause time.Duration
+	// ReleaseWait, when set before using the client, has a blocking
+	// acquisition ask the lock server to hold each attempt that finds the
+	// lock owned up to this long and grant it at its release. A waiter
+	// then takes a lock its holder keeps coming back for at its next
+	// release instead of only when a poll lands between two holds. A server
+	// that answers at once is polled as without it.
+	ReleaseWait     time.Duration
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -477,10 +484,21 @@ func contendedBackoff(first time.Duration, n int) time.Duration {
 	return d
 }
 
+// releaseWait is how long the server may hold this attempt for the lock's
+// release: only for a new acquisition in a blocking one, and well inside
+// the attempt's timeout.
+func (lock *LiveLock) releaseWait(attemptTimeout time.Duration) time.Duration {
+	if lock.lc.ReleaseWait <= 0 || !lock.acquiring || lock.Token() != "" {
+		return 0
+	}
+	return min(lock.lc.ReleaseWait, attemptTimeout/2).Truncate(time.Millisecond)
+}
+
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
 	sentAt := time.Now()
-	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout)
+	wait := lock.releaseWait(attemptTimeout)
+	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout, wait)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
 		lock.pause()
@@ -489,7 +507,10 @@ func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Dura
 	if errorMessage != "" {
 		if strings.Contains(errorMessage, "lock already owned") {
 			glog.V(3).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
-			lock.pauseFor(lock.contendedPause())
+			if wait == 0 || time.Since(sentAt) < wait {
+				// the server did not wait for the release: space the polls
+				lock.pauseFor(lock.contendedPause())
+			}
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
 			lock.pause()
@@ -573,7 +594,7 @@ func (lock *LiveLock) Stop() error {
 	return lock.StopShortLivedLock()
 }
 
-func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorMessage string, granted bool, err error) {
+func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (errorMessage string, granted bool, err error) {
 	glog.V(4).Infof("LOCK: doLock calling DistributedLock - key=%s filer=%s owner=%s",
 		lock.key, lock.hostFiler, lock.self)
 
@@ -594,6 +615,7 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 			RenewToken:    lock.Token(),
 			IsMoved:       false,
 			Owner:         lock.self,
+			WaitMs:        wait.Milliseconds(),
 		})
 		glog.V(4).Infof("LOCK: DistributedLock response - key=%s err=%v", lock.key, err)
 		if err == nil && resp != nil {
