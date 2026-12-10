@@ -604,7 +604,7 @@ func (c *ChunkStreamReader) bufferSparse(offset int64) error {
 			return err
 		}
 		if offset >= c.bufferOffset+int64(len(c.buffer)) {
-			return io.EOF
+			return io.ErrUnexpectedEOF
 		}
 		return nil
 	}

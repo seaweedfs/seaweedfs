@@ -105,3 +105,23 @@ func TestChunkStreamReaderReadAtAcrossManyHoles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, want, string(all))
 }
+
+func TestChunkStreamReaderShortChunkFailsSparseRead(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "AB")
+	}))
+	t.Cleanup(volume.Close)
+	lookup := func(_ context.Context, fileId string) ([]string, error) {
+		return []string{volume.URL + "/" + fileId}, nil
+	}
+	reader := NewChunkStreamReaderFromLookup(context.Background(), lookup, []*filer_pb.FileChunk{{FileId: "1,aa", Offset: 0, Size: 4}})
+	t.Cleanup(func() { _ = reader.Close() })
+	reader.readHolesAsZeros(6)
+
+	data, err := io.ReadAll(reader)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Equal(t, "AB", string(data))
+
+	_, err = reader.ReadAt(make([]byte, 1), 3)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
