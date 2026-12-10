@@ -578,7 +578,10 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 			case readErr == io.EOF:
 				readErr = nil
 			case isChunkNotFoundError(readErr):
-				// Volume or chunk was deleted, skip the rest of this log file
+				if !missingLogVolumes.settled(iter.currentFileIterator.missKey(), time.Now()) {
+					readErr = fmt.Errorf("%s is skipped only once missing for %v: %w", iter.currentFileIterator.filePath, logVolumeMissGrace, readErr)
+					break
+				}
 				glog.Warningf("skipping rest of %s: %v", iter.currentFileIterator.filePath, readErr)
 				readErr = nil
 			}
@@ -672,6 +675,15 @@ func (iter *LogFileIterator) startStreaming() {
 	iter.cur, iter.curPos = nil, 0
 }
 
+// missKey names what a not-found read failed on: the volume of the chunk being
+// loaded, or the file itself while it is streamed.
+func (iter *LogFileIterator) missKey() string {
+	if iter.r == nil && iter.chunkIdx > 0 {
+		return VolumeId(iter.chunks[iter.chunkIdx-1].GetFileIdString())
+	}
+	return iter.filePath
+}
+
 func (iter *LogFileIterator) Close() error {
 	if r, ok := iter.r.(io.Closer); ok {
 		return r.Close()
@@ -746,7 +758,11 @@ func (iter *LogFileIterator) getNextCached() (logEntry *filer_pb.LogEntry, err e
 			continue
 		}
 		entries, loadErr := iter.cache.getOrLoad(chunk.GetFileIdString(), int64(chunk.Size), func() ([]*filer_pb.LogEntry, bool, error) {
-			return loadLogFileEntriesFn(iter.masterClient, chunk)
+			entries, cacheable, err := loadLogFileEntriesFn(iter.masterClient, chunk)
+			if err == nil {
+				missingLogVolumes.found(VolumeId(chunk.GetFileIdString()))
+			}
+			return entries, cacheable, err
 		})
 		if loadErr != nil {
 			if errors.Is(loadErr, errLogChunkIncomplete) {
