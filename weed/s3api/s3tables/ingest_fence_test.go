@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -684,4 +686,182 @@ func TestUpdateTableTakesNoFenceOnATableReplacedAfterAuthorization(t *testing.T)
 	var tableErr *S3TablesError
 	require.True(t, errors.As(err, &tableErr), "%v", err)
 	assert.Equal(t, ErrCodeConflict, tableErr.Type)
+}
+
+// catalogKeysOf lists the catalog record attributes entry carries.
+func catalogKeysOf(entry *filer_pb.Entry) []string {
+	var keys []string
+	for _, key := range catalogRecordKeys {
+		if _, ok := entry.GetExtended()[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// outlastFence moves the clock past every fence's deadline, as a delete or
+// rename that ran longer than the fence's grace sees it.
+func outlastFence(t *testing.T) {
+	saved := fenceNow
+	fenceNow = func() time.Time { return saved().Add(time.Hour) }
+	t.Cleanup(func() { fenceNow = saved })
+}
+
+// A delete whose purge outlasts its fence's grace finds the fence recovered
+// by a worker meanwhile; it still clears the record it claimed.
+func TestDeleteOutlastingItsFenceClearsTheRecord(t *testing.T) {
+	for _, withToken := range []bool{false, true} {
+		t.Run("token="+strconv.FormatBool(withToken), func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			lockName := markTable(t, fs, true)
+			require.NoError(t, runRename(t, m, fs, &RenameTableRequest{
+				TableBucketARN:  mustBucketARN(t),
+				SourceNamespace: []string{"ns"}, SourceName: "t",
+				DestNamespace: []string{"ns"}, DestName: "t2",
+			}))
+			req := &DeleteTableRequest{TableBucketARN: mustBucketARN(t), Namespace: []string{"ns"}, Name: "t2"}
+			destPath := GetTablePath(renameTestBucket, "ns", "t2")
+			if withToken {
+				req.VersionToken = generateVersionToken()
+				require.NoError(t, MutateCatalogEntry(context.Background(), fs.Client, destPath, nil, func(entry *filer_pb.Entry) error {
+					var meta tableMetadataInternal
+					if err := json.Unmarshal(entry.Extended[ExtendedKeyMetadata], &meta); err != nil {
+						return err
+					}
+					meta.VersionToken = req.VersionToken
+					data, err := json.Marshal(meta)
+					entry.Extended[ExtendedKeyMetadata] = data
+					return err
+				}))
+			}
+			recovered := false
+			fs.BeforeDelete = func() {
+				outlastFence(t)
+				open, err := RecoverFence(context.Background(), fs.Client, destPath)
+				require.NoError(t, err)
+				recovered = open
+			}
+
+			require.NoError(t, m.Execute(assignedCtx(), NewManagerClient(fs.Client), "DeleteTable", req, nil, ""))
+			require.True(t, recovered, "the fence was recovered during the purge")
+			assert.Empty(t, catalogKeysOf(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t2")))
+			assert.True(t, testChannels.wasDiscarded(lockName))
+		})
+	}
+}
+
+// A rename's destination whose fence is recovered before it is confirmed is
+// still confirmed, or removed when the rename rolls back; neither leaves it
+// claimed.
+func TestRenameDestinationFenceRecoveredMidClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// closeAt is the lookup of the destination namespace, counted from
+		// the one that finds the destination claimed, at which the
+		// namespace's delete claims it; 0 never does.
+		closeAt int
+	}{
+		{"confirm", 0},
+		{"roll back before the source clears", 1},
+		{"roll back after the destination is confirmed", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, m := startRenameManager(t)
+			lockName := markTable(t, fs, true)
+			bucketPath := GetTableBucketPath(renameTestBucket)
+			nsPath := GetNamespacePath(renameTestBucket, "ns")
+			destPath := GetTablePath(renameTestBucket, "ns", "t2")
+			lookups := 0
+			fs.OnLookup = func(dir, name string) {
+				if dir != bucketPath || name != "ns" {
+					return
+				}
+				if dest := fs.Get(nsPath, "t2"); lookups == 0 && (dest == nil || string(dest.Extended[ExtendedKeyDeleting]) != renameDestClaim) {
+					return
+				}
+				lookups++
+				if lookups == 1 {
+					outlastFence(t)
+					open, err := RecoverFence(context.Background(), fs.Client, destPath)
+					require.NoError(t, err)
+					require.True(t, open)
+				}
+				if lookups == tc.closeAt {
+					extended := maps.Clone(fs.Get(bucketPath, "ns").Extended)
+					extended[ExtendedKeyDeleting] = []byte("delete")
+					fs.Put(bucketPath, "ns", extended)
+				}
+			}
+			t.Cleanup(func() { fs.OnLookup = nil })
+
+			err := runRename(t, m, fs, &RenameTableRequest{
+				TableBucketARN:  mustBucketARN(t),
+				SourceNamespace: []string{"ns"}, SourceName: "t",
+				DestNamespace: []string{"ns"}, DestName: "t2",
+			})
+			require.NotZero(t, lookups, "the destination was claimed")
+			src, dest := fs.Get(nsPath, "t"), fs.Get(nsPath, "t2")
+			require.NotNil(t, src)
+			assert.NotContains(t, catalogKeysOf(src), ExtendedKeyDeleting)
+			if tc.closeAt == 0 {
+				require.NoError(t, err)
+				require.NotNil(t, dest)
+				assert.NotContains(t, catalogKeysOf(dest), ExtendedKeyDeleting)
+				assert.Empty(t, catalogKeysOf(src))
+				assert.Equal(t, lockName, ingestOf(t, fs, "t2").LockName())
+				assert.Equal(t, FenceOpen, ingestOf(t, fs, "t2").Fence.State)
+				return
+			}
+			require.Error(t, err)
+			assert.Empty(t, catalogKeysOf(dest))
+			assert.Contains(t, catalogKeysOf(src), ExtendedKeyMetadata)
+			assert.Equal(t, lockName, ingestOf(t, fs, "t").LockName())
+		})
+	}
+}
+
+// A claimed record is still held after recovery finished the fence it was
+// claimed under, but not past a newer fence, a commit or another incarnation.
+func TestClaimedRecordHeldAfterRecovery(t *testing.T) {
+	claimedState := newIngestState(nil)
+	claimedState.Fence = Fence{State: FenceClosing, Epoch: 2, Requester: "alice", DeadlineNs: 1, Token: "x"}
+	encode := func(state IngestState) []byte {
+		data, err := state.Encode()
+		require.NoError(t, err)
+		return data
+	}
+	claimed := map[string][]byte{ExtendedKeyMetadata: []byte("m"), ExtendedKeyIngest: encode(claimedState), ExtendedKeyDeleting: []byte("delete")}
+	for _, tc := range []struct {
+		name   string
+		change func(state *IngestState)
+		held   bool
+	}{
+		{"unchanged", func(*IngestState) {}, true},
+		{"recovered", func(s *IngestState) { s.Fence = Fence{State: FenceOpen, Epoch: 2} }, true},
+		{"fenced again", func(s *IngestState) { s.Fence = Fence{State: FenceClosing, Epoch: 3} }, false},
+		{"rows committed", func(s *IngestState) {
+			s.Fence = Fence{State: FenceOpen, Epoch: 2}
+			s.Watermark = Watermark{Sequence: 1, Rows: 1, Bytes: 1}
+		}, false},
+		{"another incarnation", func(s *IngestState) { *s = newIngestState(nil) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := claimedState
+			tc.change(&state)
+			extended := maps.Clone(claimed)
+			extended[ExtendedKeyIngest] = encode(state)
+			err := claimedRecordHeld(extended, claimed, "/t")
+			if tc.held {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, ErrConcurrentUpdate)
+			}
+		})
+	}
+	extended := maps.Clone(claimed)
+	delete(extended, ExtendedKeyIngest)
+	assert.ErrorIs(t, claimedRecordHeld(extended, claimed, "/t"), ErrConcurrentUpdate, "the ingest attribute removed")
+	extended = maps.Clone(claimed)
+	extended[ExtendedKeyMetadata] = []byte("n")
+	assert.ErrorIs(t, claimedRecordHeld(extended, claimed, "/t"), ErrConcurrentUpdate, "the record changed")
 }

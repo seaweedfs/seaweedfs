@@ -1249,7 +1249,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 						return err
 					}
 				}
-				err := h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, tablePath, claimed,
+				err := h.removeClaimedAttributesIf(context.WithoutCancel(r.Context()), client, tablePath, claimed,
 					catalogRecordKeys...)
 				if err != nil {
 					if errors.Is(err, ErrConcurrentUpdate) {
@@ -1297,7 +1297,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 					return err
 				}
 			}
-			return h.removeExtendedAttributesIf(context.WithoutCancel(r.Context()), client, tablePath, claimed,
+			return h.removeClaimedAttributesIf(context.WithoutCancel(r.Context()), client, tablePath, claimed,
 				catalogRecordKeys...)
 		}
 		// Colocated table: the name path holds the data. A token caller's
@@ -1978,7 +1978,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			for key := range written {
 				keys = append(keys, key)
 			}
-			if backErr := h.removeExtendedAttributesIf(ctx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
+			if backErr := h.removeClaimedAttributesIf(ctx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
 				glog.Warningf("rename %s: back out destination: %v", destPath, backErr)
 			}
 			h.removeLeftoverDirectory(ctx, client, destPath)
@@ -2013,7 +2013,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		// entirely.
 		commitCtx := context.WithoutCancel(r.Context())
 		destConfirmed := false
-		if err = h.removeExtendedAttributesIf(commitCtx, client, destPath, written, ExtendedKeyDeleting); err == nil {
+		if err = h.removeClaimedAttributesIf(commitCtx, client, destPath, written, ExtendedKeyDeleting); err == nil {
 			destConfirmed = true
 			err = h.parentStillOpen(commitCtx, client, destNamespacePath, isDestNamespace, destParent)
 		}
@@ -2030,7 +2030,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 					confirmed[key] = data
 					keys = append(keys, key)
 				}
-				if backErr := h.removeExtendedAttributesIf(commitCtx, client, destPath, confirmed, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
+				if backErr := h.removeClaimedAttributesIf(commitCtx, client, destPath, confirmed, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
 					glog.Warningf("rename %s: remove confirmed destination: %v", destPath, backErr)
 				} else {
 					h.removeLeftoverDirectory(commitCtx, client, destPath)
@@ -2072,7 +2072,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 				for key := range written {
 					keys = append(keys, key)
 				}
-				if backErr := h.removeExtendedAttributesIf(commitCtx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
+				if backErr := h.removeClaimedAttributesIf(commitCtx, client, destPath, written, keys...); backErr != nil && !errors.Is(backErr, filer_pb.ErrNotFound) {
 					glog.Warningf("rename %s: remove unfinished destination: %v", destPath, backErr)
 				} else {
 					h.removeLeftoverDirectory(commitCtx, client, destPath)
