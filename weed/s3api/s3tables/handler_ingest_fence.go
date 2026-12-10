@@ -95,7 +95,8 @@ func (h *S3TablesHandler) withIngestFence(w http.ResponseWriter, r *http.Request
 		h.writeError(w, http.StatusConflict, ErrCodeConflict, "table changed during the request, retry the request")
 	}
 	finishErr := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		ctx := context.WithoutCancel(r.Context())
+		ctx, cancel := fenceCleanupContext(r.Context())
+		defer cancel()
 		if deleting && err == nil {
 			channels, chErr := registeredIngestChannels()
 			if chErr != nil {
@@ -122,7 +123,9 @@ func discardDisabledChannel(ctx context.Context, filerClient FilerClient, table 
 	channels, err := registeredIngestChannels()
 	if err == nil {
 		err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			return channels.Discard(context.WithoutCancel(ctx), client, table)
+			ctx, cancel := fenceCleanupContext(ctx)
+			defer cancel()
+			return channels.Discard(ctx, client, table)
 		})
 	}
 	if err != nil {

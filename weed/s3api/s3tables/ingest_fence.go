@@ -269,7 +269,9 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 
 // releaseAfter releases a fence its holder gives up, and returns err.
 func releaseAfter(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
-	if releaseErr := ReleaseFence(context.WithoutCancel(ctx), client, hold.Path, hold.State); releaseErr != nil {
+	ctx, cancel := fenceCleanupContext(ctx)
+	defer cancel()
+	if releaseErr := ReleaseFence(ctx, client, hold.Path, hold.State); releaseErr != nil {
 		glog.Warningf("release the ingestion fence of %s at %d: %v", hold.Path, hold.State.Fence.Epoch, releaseErr)
 	}
 	return err
@@ -329,6 +331,12 @@ func ReleaseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, table
 		return notFoundIsDone(err)
 	}
 	return nil
+}
+
+// fenceCleanupContext outlives the request's cancellation but not the
+// fence's grace, past which recovery finishes the fence anyway.
+func fenceCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), fenceGrace)
 }
 
 var errFenceStep = errors.New("the fence is not where the step starts")
