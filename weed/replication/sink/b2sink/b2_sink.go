@@ -115,8 +115,9 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 	}
 
 	targetObject := bucket.Object(key)
-	writer := targetObject.NewWriter(context.Background())
-	defer writer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writer := targetObject.NewWriter(ctx)
 
 	writeFunc := func(data []byte) error {
 		_, writeErr := writer.Write(data)
@@ -124,18 +125,23 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 	}
 
 	if len(entry.Content) > 0 {
-		content, err := repl_util.MaybeDecryptContent(entry.Content, entry)
-		if err != nil {
-			return fmt.Errorf("decrypt inline SSE content: %w", err)
+		content, decryptErr := repl_util.MaybeDecryptContent(entry.Content, entry)
+		if decryptErr != nil {
+			err = fmt.Errorf("decrypt inline SSE content: %w", decryptErr)
+		} else {
+			err = writeFunc(content)
 		}
-		return writeFunc(content)
+	} else {
+		err = repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc, entry)
 	}
 
-	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc, entry); err != nil {
+	if err != nil {
+		// Close finalizes the object. Cancel first if its contents are incomplete.
+		cancel()
+		_ = writer.Close()
 		return err
 	}
-
-	return nil
+	return writer.Close()
 
 }
 
