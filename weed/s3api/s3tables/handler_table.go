@@ -1710,27 +1710,18 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			}
 		}
 
-		bucketPath := GetTableBucketPath(bucketName)
-		data, err = h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
-		if err == nil {
+		bucket, err := h.lookupEntry(r.Context(), client, GetTableBucketPath(bucketName))
+		if err != nil {
+			return fmt.Errorf("failed to fetch bucket metadata: %w", err)
+		}
+		if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 			if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 				return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 			}
-		} else if !errors.Is(err, ErrAttributeNotFound) {
-			return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 		}
-		policyData, err = h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-		if err == nil {
-			bucketPolicy = string(policyData)
-		} else if !errors.Is(err, ErrAttributeNotFound) {
-			return fmt.Errorf("failed to fetch bucket policy: %w", err)
-		}
-		bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-		if err != nil {
-			return err
-		}
-
-		return nil
+		bucketPolicy = policyFromEntry(bucket)
+		bucketTags, err = tagsFromEntry(bucket)
+		return err
 	})
 
 	if err != nil {
@@ -1789,19 +1780,18 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 	var destNamespacePolicy string
 	var destExists bool
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, destNamespacePath, ExtendedKeyMetadata)
+		destNamespaceEntry, err := h.lookupEntry(r.Context(), client, destNamespacePath)
+		if err != nil {
+			return err
+		}
+		data, err := extendedAttr(destNamespaceEntry, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
 		if err := json.Unmarshal(data, &destNamespaceMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal destination namespace metadata: %w", err)
 		}
-		policyData, err := h.getExtendedAttribute(r.Context(), client, destNamespacePath, ExtendedKeyPolicy)
-		if err == nil {
-			destNamespacePolicy = string(policyData)
-		} else if !errors.Is(err, ErrAttributeNotFound) {
-			return fmt.Errorf("failed to fetch destination namespace policy: %w", err)
-		}
+		destNamespacePolicy = policyFromEntry(destNamespaceEntry)
 		if destEntry, err := h.lookupEntry(r.Context(), client, destPath); err == nil {
 			_, hasMetadata := destEntry.Extended[ExtendedKeyMetadata]
 			destExists = hasMetadata && !isUnfinishedCreate(destEntry.Extended)

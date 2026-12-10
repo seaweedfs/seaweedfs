@@ -155,6 +155,12 @@ func TestTableWritesDecideOnOneRead(t *testing.T) {
 		{"RegisterTable, bucket", "RegisterTable", &RegisterTableRequest{TableBucketARN: arn, Namespace: []string{"ns"}, Name: "r",
 			MetadataLocation: "s3://" + renameTestBucket + "/ns/r/metadata/v1.metadata.json"}, "",
 			bucket, bucketGrant, map[int][2]string{2: {"", "open"}}, http.StatusForbidden, ErrCodeAccessDenied, noNewTable("r")},
+		{"RenameTable, bucket", "RenameTable", renameTToT2(t, ""), "",
+			bucket, bucketGrant, map[int][2]string{2: {"", "open"}}, http.StatusForbidden, ErrCodeAccessDenied,
+			func(t *testing.T, fs *s3tablestest.MemFiler) {
+				tableUnchanged(readOnly)(t, fs)
+				noNewTable("t2")(t, fs)
+			}},
 
 		// The table's policy grants; it is read across two lookups. A caller
 		// the table hides itself from is told there is no such table.
