@@ -6,6 +6,7 @@ import (
 	"path"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,6 +292,52 @@ func TestUploadOutlastingADiscardDeletesItsBatch(t *testing.T) {
 			return err
 		}
 		return (fenceChannels{}).Discard(ctx, h.fs.Client, entry)
+	})
+	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); !errors.Is(err, ErrNotEnabled) {
+		t.Fatalf("admit across a discard: %v", err)
+	}
+	if files := h.files(t, h.table.batchesDir()); len(files) != 0 {
+		t.Fatalf("batches left: %v", files)
+	}
+}
+
+// lookupHookClient runs after on the outcome of every lookup.
+type lookupHookClient struct {
+	filer_pb.SeaweedFilerClient
+	after func(req *filer_pb.LookupDirectoryEntryRequest, err error)
+}
+
+func (c lookupHookClient) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest, opts ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := c.SeaweedFilerClient.LookupDirectoryEntry(ctx, req, opts...)
+	c.after(req, err)
+	return resp, err
+}
+
+// A request cancelled once its publication found the channel discarded
+// still deletes its batch.
+func TestCancelledAdmitDeletesTheBatchOfADiscardedChannel(t *testing.T) {
+	h := newHarness(t, Limits{})
+	h.admit(t, 1)
+	saved := discardWait
+	discardWait = 0
+	t.Cleanup(func() { discardWait = saved })
+	generation := h.state(t).Generation
+	entry := h.tableEntry(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var discarded atomic.Bool
+	h.in.filer = testFiler{lookupHookClient{h.fs.Client, func(req *filer_pb.LookupDirectoryEntryRequest, err error) {
+		if discarded.Load() && req.Directory == h.table.Root() && req.Name == channelName && err != nil {
+			cancel()
+		}
+	}}}
+	h.blobs.setOnPut(func(string) error {
+		h.blobs.setOnPut(nil)
+		if _, err := (fenceChannels{}).Close(context.Background(), h.fs.Client, testTablePath, entry, 1, true); err != nil {
+			return err
+		}
+		discarded.Store(true)
+		return (fenceChannels{}).Discard(context.Background(), h.fs.Client, entry)
 	})
 	if _, err := h.in.Admit(ctx, h.table, generation, h.batch(t, 2)); !errors.Is(err, ErrNotEnabled) {
 		t.Fatalf("admit across a discard: %v", err)
