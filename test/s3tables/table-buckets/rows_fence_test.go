@@ -152,7 +152,11 @@ func (p *producer) run(t *testing.T, client *S3TablesClient, tbl rowsTable, firs
 			p.mu.Lock()
 			p.refusals++
 			p.mu.Unlock()
-			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
 	}
 }
