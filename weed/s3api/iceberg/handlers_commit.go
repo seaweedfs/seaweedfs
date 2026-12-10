@@ -432,7 +432,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 				sleepBeforeCommitRetry(attempt)
 				continue
 			}
-			writeError(w, http.StatusConflict, "CommitFailedException", "Version token mismatch")
+			writeError(w, http.StatusConflict, "CommitFailedException", commitConflictMessage(err))
 			return
 		}
 

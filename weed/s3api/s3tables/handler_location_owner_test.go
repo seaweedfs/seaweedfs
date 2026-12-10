@@ -35,22 +35,28 @@ func TestLocationOwnedByOneRecord(t *testing.T) {
 		MetadataLocation: renameLocation("ns/own/metadata/v1.metadata.json"),
 	})
 
-	refused := func(t *testing.T, operation string, input interface{}) {
+	refused := func(t *testing.T, want int, code, operation string, input interface{}) {
 		t.Helper()
 		status, resp := runHandler(t, m, fs.Client, operation, input)
-		assert.Equal(t, http.StatusConflict, status, "%s: %+v", operation, resp)
-		assert.Equal(t, ErrCodeConflict, resp.Type)
+		assert.Equal(t, want, status, "%s: %+v", operation, resp)
+		assert.Equal(t, code, resp.Type)
 		assert.NotContains(t, resp.Message, "ns/t")
 	}
 	checkRefusals := func(t *testing.T) {
-		for _, location := range []string{
-			"ns/t/metadata/v3.metadata.json",
-			"ns/t/data/part/metadata/v1.metadata.json",
-			"ns/metadata/v1.metadata.json",
+		for _, c := range []struct {
+			location string
+			status   int
+			code     string
+		}{
+			{"ns/t/metadata/v3.metadata.json", http.StatusConflict, ErrCodeConflict},
+			{"ns/t/data/part/metadata/v1.metadata.json", http.StatusConflict, ErrCodeConflict},
+			// the namespace's own directory, which holds every record's files
+			{"ns/metadata/v1.metadata.json", http.StatusBadRequest, ErrCodeInvalidRequest},
 		} {
-			refused(t, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", Format: FormatLance, MetadataLocation: renameLocation(location)})
-			refused(t, "RegisterTable", &RegisterTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", MetadataLocation: renameLocation(location)})
-			refused(t, "CreateView", &CreateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", MetadataLocation: renameLocation(location)})
+			location := c.location
+			refused(t, c.status, c.code, "CreateTable", &CreateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", Format: FormatLance, MetadataLocation: renameLocation(location)})
+			refused(t, c.status, c.code, "RegisterTable", &RegisterTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", MetadataLocation: renameLocation(location)})
+			refused(t, c.status, c.code, "CreateView", &CreateViewRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "alias", MetadataLocation: renameLocation(location)})
 			// the catalog refuses any update that moves a record's root (ErrLocationMove), before it looks at who holds the new one
 			status, resp := runHandler(t, m, fs.Client, "UpdateTable", &UpdateTableRequest{TableBucketARN: bucketARN, Namespace: []string{"ns"}, Name: "own", MetadataVersion: 2, MetadataLocation: renameLocation(location)})
 			assert.Equal(t, http.StatusBadRequest, status, "UpdateTable: %+v", resp)

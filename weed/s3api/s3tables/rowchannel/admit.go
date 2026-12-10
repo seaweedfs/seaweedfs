@@ -75,11 +75,13 @@ func (in *Ingester) admitAs(ctx context.Context, t Table, generation uint64, b B
 		SpecID:   header.SpecID,
 	})
 	switch {
-	case errors.Is(err, ErrRevoked), errors.Is(err, ErrClosed):
-		// Revoked or cancelled: no publication can name it any more.
-		if delErr := in.deleteFile(ctx, t.batchesDir(), batchID); delErr != nil {
+	case errors.Is(err, ErrRevoked), errors.Is(err, ErrClosed), errors.Is(err, ErrNotEnabled):
+		// Revoked, cancelled or discarded: no publication can name it any more.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockWait)
+		if delErr := in.deleteFile(cleanupCtx, t.batchesDir(), batchID); delErr != nil {
 			glog.Warningf("row ingest %s: delete unpublished batch %s: %v", t.Root(), batchID, delErr)
 		}
+		cancel()
 		return BatchRef{}, err
 	case err != nil:
 		// The outcome is unknown: the reservation stays until a
@@ -234,7 +236,7 @@ func (in *Ingester) release(ctx context.Context, t Table, res Reservation) {
 		s.Reservations = append(s.Reservations[:i], s.Reservations[i+1:]...)
 		return true, nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrNotEnabled) {
 		glog.V(1).Infof("row ingest %s: release reservation %s: %v", t.Root(), res.BatchID, err)
 		return
 	}

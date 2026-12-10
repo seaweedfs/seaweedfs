@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,7 +161,7 @@ func TestFenceTransitions(t *testing.T) {
 	fs, tablePath, lockName := startMarkedTable(t, true)
 	ctx := context.Background()
 
-	hold, err := CloseFence(ctx, fs.Client, tablePath, "alice", false, time.Second)
+	hold, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
 	require.NoError(t, err)
 	state := ingestOf(t, fs, "t")
 	assert.Equal(t, FenceClosing, state.Fence.State)
@@ -174,7 +175,7 @@ func TestFenceTransitions(t *testing.T) {
 	require.NoError(t, MutateCatalogEntry(ctx, fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
 		return hold.Publish(entry.Extended)
 	}))
-	assert.Equal(t, Fence{State: FenceReleasing, Epoch: 1, Requester: "alice", DeadlineNs: state.Fence.DeadlineNs}, ingestOf(t, fs, "t").Fence)
+	assert.Equal(t, Fence{State: FenceReleasing, Epoch: 1, Requester: "alice", DeadlineNs: state.Fence.DeadlineNs, Token: state.Fence.Token}, ingestOf(t, fs, "t").Fence)
 	assert.False(t, testChannels.get(lockName).open, "the channel stays closed until the release")
 
 	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, hold.State))
@@ -187,7 +188,7 @@ func TestFenceTransitions(t *testing.T) {
 	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, hold.State))
 	assert.Equal(t, 1, testChannels.get(lockName).opens)
 
-	hold, err = CloseFence(ctx, fs.Client, tablePath, "bob", false, time.Second)
+	hold, err = CloseFence(ctx, fs.Client, tablePath, IngestState{}, "bob", false, time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(2), hold.State.Fence.Epoch)
 	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, hold.State))
@@ -197,7 +198,7 @@ func TestFenceTransitions(t *testing.T) {
 // A table without ingestion enabled takes no fence.
 func TestFenceNeedsAnEnabledTable(t *testing.T) {
 	fs, tablePath, _ := startMarkedTable(t, false)
-	_, err := CloseFence(context.Background(), fs.Client, tablePath, "alice", false, time.Second)
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
 	assert.ErrorIs(t, err, ErrIngestNotEnabled)
 	assert.Equal(t, Fence{State: FenceOpen}, ingestOf(t, fs, "t").Fence)
 }
@@ -210,7 +211,7 @@ func TestFenceWaitsForTheRowsAdmittedBeforeIt(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		commitRows(t, fs, tablePath, 3)
 	}()
-	hold, err := CloseFence(context.Background(), fs.Client, tablePath, "alice", false, 10*time.Second)
+	hold, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, 10*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(3), hold.Head)
 	assert.True(t, hold.Drained(hold.State))
@@ -221,14 +222,14 @@ func TestFenceWaitsForTheRowsAdmittedBeforeIt(t *testing.T) {
 func TestFenceRefusesWithRowsPending(t *testing.T) {
 	fs, tablePath, lockName := startMarkedTable(t, true)
 	testChannels.setHead(lockName, 2)
-	_, err := CloseFence(context.Background(), fs.Client, tablePath, "alice", false, 300*time.Millisecond)
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, 300*time.Millisecond)
 	require.ErrorIs(t, err, ErrRowsPending)
 	assert.ErrorIs(t, err, ErrConcurrentUpdate, "a conflict the caller retries")
 	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, ingestOf(t, fs, "t").Fence)
 	assert.True(t, testChannels.get(lockName).open)
 
 	// a delete does not wait
-	hold, err := CloseFence(context.Background(), fs.Client, tablePath, "alice", true, 0)
+	hold, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", true, 0)
 	require.NoError(t, err)
 	assert.True(t, testChannels.get(lockName).deleting)
 	require.NoError(t, ReleaseFence(context.Background(), fs.Client, tablePath, hold.State))
@@ -241,17 +242,17 @@ func TestFenceRefusesWithRowsPending(t *testing.T) {
 func TestFenceExpiryRecovery(t *testing.T) {
 	fs, tablePath, lockName := startMarkedTable(t, true)
 	ctx := context.Background()
-	a, err := CloseFence(ctx, fs.Client, tablePath, "alice", false, time.Second)
+	a, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
 	require.NoError(t, err)
 
-	_, err = CloseFence(ctx, fs.Client, tablePath, "alice", false, time.Second)
+	_, err = CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
 	require.ErrorIs(t, err, ErrFenceBusy)
 	assert.Equal(t, uint64(1), ingestOf(t, fs, "t").Fence.Epoch)
 
 	saved := fenceNow
 	fenceNow = func() time.Time { return saved().Add(time.Hour) }
 	defer func() { fenceNow = saved }()
-	b, err := CloseFence(ctx, fs.Client, tablePath, "alice", false, time.Second)
+	b, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(2), b.State.Fence.Epoch)
 	ch := testChannels.get(lockName)
@@ -277,7 +278,7 @@ func TestFenceExpiryRecovery(t *testing.T) {
 func TestFenceRecoversAReleasingFence(t *testing.T) {
 	fs, tablePath, lockName := startMarkedTable(t, true)
 	ctx := context.Background()
-	hold, err := CloseFence(ctx, fs.Client, tablePath, "alice", false, time.Second)
+	hold, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
 	require.NoError(t, err)
 	require.NoError(t, MutateCatalogEntry(ctx, fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
 		return hold.Publish(entry.Extended)
@@ -287,6 +288,42 @@ func TestFenceRecoversAReleasingFence(t *testing.T) {
 	assert.True(t, open)
 	assert.True(t, testChannels.get(lockName).open)
 	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, ingestOf(t, fs, "t").Fence)
+}
+
+// A change authorized on one table takes no fence on a table that replaced
+// it at the same name.
+func TestFenceRefusesAReplacedTable(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	authorized := ingestOf(t, fs, "t")
+	replacement := markTable(t, fs, true)
+
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, authorized, "alice", false, time.Second)
+	require.ErrorIs(t, err, ErrConcurrentUpdate)
+	assert.Equal(t, Fence{State: FenceOpen}, ingestOf(t, fs, "t").Fence)
+	assert.Zero(t, testChannels.get(replacement).closes)
+}
+
+// A table replaced at the path between the fence write and the channel
+// close keeps its own channel open.
+func TestFenceClosesOnlyTheChannelOfItsIncarnation(t *testing.T) {
+	fs, tablePath, lockName := startMarkedTable(t, true)
+	var replacement string
+	fs.OnLookup = func(dir, name string) {
+		if replacement != "" || name != "t" {
+			return
+		}
+		if state, err := ingestStateOf(fs.Get(dir, name)); err == nil && state.Fence.State == FenceClosing {
+			replacement = markTable(t, fs, true)
+		}
+	}
+	t.Cleanup(func() { fs.OnLookup = nil })
+
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+	require.ErrorIs(t, err, ErrFenceLost)
+	require.NotEmpty(t, replacement)
+	require.NotEqual(t, lockName, replacement)
+	assert.Zero(t, testChannels.get(replacement).closes)
+	assert.Equal(t, Fence{State: FenceOpen}, ingestOf(t, fs, "t").Fence)
 }
 
 func fencedUpdateRequest(t *testing.T, fs *s3tablestest.MemFiler, location string) *UpdateTableRequest {
@@ -320,8 +357,28 @@ func TestUpdateTableRunsTheHandshake(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		commitRows(t, fs, tablePath, 2)
 	}()
+	var mu sync.Mutex
+	var published *Fence
+	fs.AfterCreate(func(req *filer_pb.CreateEntryRequest, _ *filer_pb.CreateEntryResponse) error {
+		var written tableMetadataInternal
+		if req.Entry.Name != "t" || json.Unmarshal(req.Entry.Extended[ExtendedKeyMetadata], &written) != nil || written.MetadataLocation != v4Location {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if state, err := ingestStateOf(req.Entry); published == nil && err == nil {
+			published = &state.Fence
+		}
+		return nil
+	})
+	t.Cleanup(func() { fs.AfterCreate(nil) })
 
 	require.NoError(t, runUpdateTable(m, fs, fencedUpdateRequest(t, fs, v4Location)))
+	mu.Lock()
+	require.NotNil(t, published, "the metadata write was seen")
+	assert.Equal(t, FenceReleasing, published.State, "the metadata write publishes the fence")
+	assert.Equal(t, uint64(1), published.Epoch)
+	mu.Unlock()
 	var meta tableMetadataInternal
 	require.NoError(t, json.Unmarshal(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended[ExtendedKeyMetadata], &meta))
 	assert.Equal(t, v4Location, meta.MetadataLocation)
@@ -452,7 +509,7 @@ func TestDeleteDiscardsADisabledTablesChannel(t *testing.T) {
 	lockName := markTable(t, fs, true)
 	ctx := context.Background()
 	tablePath := GetTablePath(renameTestBucket, "ns", "t")
-	hold, err := CloseFence(ctx, fs.Client, tablePath, "test", false, time.Second)
+	hold, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "test", false, time.Second)
 	require.NoError(t, err)
 	require.NoError(t, MutateCatalogEntry(ctx, fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
 		if err := hold.Publish(entry.Extended); err != nil {
@@ -467,4 +524,164 @@ func TestDeleteDiscardsADisabledTablesChannel(t *testing.T) {
 	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
 	assert.Nil(t, fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t"))
 	assert.True(t, testChannels.wasDiscarded(lockName))
+}
+
+// A table enabled and disabled again between the delete's first read and
+// its claim leaves a closed channel; the delete discards it.
+func TestDeleteDiscardsTheChannelOfTheClaimedRecord(t *testing.T) {
+	fs, m := startRenameManager(t)
+	lockName := markTable(t, fs, false)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	lookups := 0
+	fs.OnLookup = func(dir, name string) {
+		if dir != nsPath || name != "t" {
+			return
+		}
+		lookups++
+		if lookups != 2 {
+			return
+		}
+		entry := fs.Get(nsPath, "t")
+		state, err := ingestStateOf(entry)
+		require.NoError(t, err)
+		state.Fence.Epoch = 1
+		require.NoError(t, setIngestState(entry, state))
+		fs.Put(nsPath, "t", entry.Extended)
+		_, err = testChannels.Close(context.Background(), nil, "", entry, 1, false)
+		require.NoError(t, err)
+	}
+	require.NoError(t, runDeleteTable(t, m, fs, "ns", "t"))
+	fs.OnLookup = nil
+	assert.Nil(t, fs.Get(nsPath, "t"))
+	assert.True(t, testChannels.wasDiscarded(lockName))
+}
+
+// An acquisition whose write landed while its reply and the check after it
+// were lost releases the fence it wrote.
+func TestFenceReleasesAnUnconfirmedAcquisition(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var lost atomic.Bool
+	fs.AfterCreate(func(*filer_pb.CreateEntryRequest, *filer_pb.CreateEntryResponse) error {
+		if lost.Swap(true) {
+			return nil
+		}
+		cancel()
+		return errors.New("reply lost")
+	})
+	t.Cleanup(func() { fs.AfterCreate(nil) })
+
+	_, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+	require.Error(t, err)
+	require.True(t, lost.Load())
+	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, ingestOf(t, fs, "t").Fence)
+}
+
+func TestFenceLeavesAnIdenticalFenceOfAnotherRequest(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	saved := fenceNow
+	now := saved()
+	fenceNow = func() time.Time { return now }
+	defer func() { fenceNow = saved }()
+	var refused, raced atomic.Bool
+	fs.OnCreate(func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		if refused.Swap(true) {
+			return nil, nil
+		}
+		return &filer_pb.CreateEntryResponse{Error: "refused"}, nil
+	})
+	t.Cleanup(func() { fs.OnCreate(nil) })
+	var other *FenceHold
+	var otherErr error
+	fs.OnLookup = func(string, string) {
+		if refused.Load() && !raced.Swap(true) {
+			other, otherErr = CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+		}
+	}
+	t.Cleanup(func() { fs.OnLookup = nil })
+
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+	require.Error(t, err)
+	require.NoError(t, otherErr)
+	require.NotNil(t, other)
+	_, err = other.Check(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended)
+	assert.NoError(t, err)
+}
+
+func TestFenceCleanupOfAnUnconfirmedAcquisitionKeepsOneDeadline(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	savedGrace := fenceGrace
+	fenceGrace = time.Second
+	defer func() { fenceGrace = savedGrace }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var lost atomic.Bool
+	var lostAt atomic.Int64
+	fs.AfterCreate(func(*filer_pb.CreateEntryRequest, *filer_pb.CreateEntryResponse) error {
+		if lost.Swap(true) {
+			return nil
+		}
+		lostAt.Store(time.Now().UnixNano())
+		cancel()
+		return errors.New("reply lost")
+	})
+	t.Cleanup(func() { fs.AfterCreate(nil) })
+	stalled := make(chan struct{})
+	var lookups atomic.Int32
+	fs.OnLookup = func(string, string) {
+		if !lost.Load() {
+			return
+		}
+		if lookups.Add(1) == 1 {
+			time.Sleep(700 * time.Millisecond)
+			return
+		}
+		<-stalled
+	}
+	t.Cleanup(func() { close(stalled) })
+
+	_, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+	require.Error(t, err)
+	assert.Less(t, time.Since(time.Unix(0, lostAt.Load())), fenceGrace+300*time.Millisecond)
+}
+
+// An UpdateTable authorized on one table takes no fence on a table that
+// replaced it at the name before the write: the stale read is a conflict.
+func TestUpdateTableTakesNoFenceOnATableReplacedAfterAuthorization(t *testing.T) {
+	fs, m := startRenameManager(t)
+	markTable(t, fs, true)
+	req := fencedUpdateRequest(t, fs, v4Location)
+	nsPath := GetNamespacePath(renameTestBucket, "ns")
+	// authorization reads the table, then its bucket; the write reads the
+	// table next
+	var bucketRead, replaced atomic.Bool
+	var replacement atomic.Value
+	fs.OnLookup = func(dir, name string) {
+		if name == renameTestBucket {
+			bucketRead.Store(true)
+		}
+		if dir != nsPath || name != "t" || !bucketRead.Load() || replaced.Swap(true) {
+			return
+		}
+		var meta tableMetadataInternal
+		require.NoError(t, json.Unmarshal(fs.Get(nsPath, "t").Extended[ExtendedKeyMetadata], &meta))
+		meta.VersionToken = generateVersionToken()
+		data, err := json.Marshal(meta)
+		require.NoError(t, err)
+		extended := fs.Get(nsPath, "t").Extended
+		extended[ExtendedKeyMetadata] = data
+		fs.Put(nsPath, "t", extended)
+		replacement.Store(markTable(t, fs, true))
+	}
+	t.Cleanup(func() { fs.OnLookup = nil })
+
+	err := runUpdateTable(m, fs, req)
+	lockName, _ := replacement.Load().(string)
+	require.NotEmpty(t, lockName)
+	assert.Zero(t, testChannels.get(lockName).closes)
+	assert.Equal(t, Fence{State: FenceOpen}, ingestOf(t, fs, "t").Fence)
+	var tableErr *S3TablesError
+	require.True(t, errors.As(err, &tableErr), "%v", err)
+	assert.Equal(t, ErrCodeConflict, tableErr.Type)
 }

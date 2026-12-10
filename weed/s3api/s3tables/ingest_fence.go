@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -131,6 +132,17 @@ func (f *FenceHold) Drained(state IngestState) bool {
 // Check verifies that extended, a catalog entry's attributes, still holds
 // this fence, and for a change that waited, that its rows are committed.
 func (f *FenceHold) Check(extended map[string][]byte) (IngestState, error) {
+	state, err := f.held(extended)
+	if err != nil {
+		return IngestState{}, err
+	}
+	if !f.Deleting && !f.Drained(state) {
+		return IngestState{}, ErrRowsPending
+	}
+	return state, nil
+}
+
+func (f *FenceHold) held(extended map[string][]byte) (IngestState, error) {
 	data, ok := extended[ExtendedKeyIngest]
 	if !ok {
 		return IngestState{}, ErrFenceLost
@@ -141,9 +153,6 @@ func (f *FenceHold) Check(extended map[string][]byte) (IngestState, error) {
 	}
 	if !sameIncarnation(state, f.State) || state.Fence.State != FenceClosing || state.Fence.Epoch != f.State.Fence.Epoch {
 		return IngestState{}, fmt.Errorf("%w: %s(%d), held at closing(%d)", ErrFenceLost, state.Fence.State, state.Fence.Epoch, f.State.Fence.Epoch)
-	}
-	if !f.Deleting && !f.Drained(state) {
-		return IngestState{}, ErrRowsPending
 	}
 	return state, nil
 }
@@ -171,13 +180,14 @@ func (f *FenceHold) Publish(extended map[string][]byte) error {
 // waits up to wait for the watermark to reach the channel's head; rows still
 // pending then release the fence and return ErrRowsPending. A fence another
 // change holds is recovered once it expires, and returns ErrFenceBusy until
-// then.
-func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath, requester string, deleting bool, wait time.Duration) (*FenceHold, error) {
+// then. A table naming a table refuses any other incarnation at tablePath.
+func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string, table IngestState, requester string, deleting bool, wait time.Duration) (*FenceHold, error) {
 	channels, err := registeredIngestChannels()
 	if err != nil {
 		return nil, err
 	}
 	hold := &FenceHold{Path: tablePath, Deleting: deleting}
+	token := uuid.NewString()
 	for attempt := 0; ; attempt++ {
 		var busy bool
 		err := MutateCatalogEntry(ctx, client, tablePath, nil, func(entry *filer_pb.Entry) error {
@@ -185,6 +195,9 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 			state, enabled := EnabledIngestState(entry.Extended)
 			if !enabled {
 				return ErrIngestNotEnabled
+			}
+			if table.TableUUID != "" && !sameIncarnation(state, table) {
+				return fmt.Errorf("%w: the table was replaced", ErrConcurrentUpdate)
 			}
 			if state.Fence.State != FenceOpen {
 				busy = true
@@ -195,6 +208,7 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 				Epoch:      state.Fence.Epoch + 1,
 				Requester:  requester,
 				DeadlineNs: fenceNow().Add(wait + fenceGrace).UnixNano(),
+				Token:      token,
 			}
 			hold.State = state
 			return setIngestState(entry, state)
@@ -203,7 +217,7 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 			break
 		}
 		if !busy || attempt > 0 {
-			return nil, err
+			return nil, releaseUnconfirmed(ctx, client, hold, err)
 		}
 		// a fence left by a holder that is gone is released, then taken
 		recovered, err := RecoverFence(ctx, client, tablePath)
@@ -216,6 +230,9 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 	}
 	entry, err := lookupCatalogEntry(ctx, client, tablePath)
 	if err != nil {
+		return nil, releaseAfter(ctx, client, hold, err)
+	}
+	if _, err := hold.held(entry.Extended); err != nil {
 		return nil, releaseAfter(ctx, client, hold, err)
 	}
 	hold.Entry = entry
@@ -258,7 +275,14 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 
 // releaseAfter releases a fence its holder gives up, and returns err.
 func releaseAfter(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
-	if releaseErr := ReleaseFence(context.WithoutCancel(ctx), client, hold.Path, hold.State); releaseErr != nil {
+	ctx, cancel := fenceCleanupContext(ctx)
+	defer cancel()
+	return releaseWithin(ctx, client, hold, err)
+}
+
+// releaseWithin is releaseAfter under ctx, a cleanup context already taken.
+func releaseWithin(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
+	if releaseErr := ReleaseFence(ctx, client, hold.Path, hold.State); releaseErr != nil {
 		glog.Warningf("release the ingestion fence of %s at %d: %v", hold.Path, hold.State.Fence.Epoch, releaseErr)
 	}
 	return err
@@ -285,7 +309,7 @@ func ReleaseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, table
 			}
 			state.Fence.State = to
 			if to == FenceOpen {
-				state.Fence.Requester, state.Fence.DeadlineNs = "", 0
+				state.Fence.Requester, state.Fence.DeadlineNs, state.Fence.Token = "", 0, ""
 			}
 			return setIngestState(entry, state)
 		})
@@ -318,6 +342,30 @@ func ReleaseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, table
 		return notFoundIsDone(err)
 	}
 	return nil
+}
+
+// releaseUnconfirmed releases the fence a failed acquisition may still
+// have written, when the table holds exactly that fence, and returns err.
+func releaseUnconfirmed(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
+	if hold.State.Fence.State != FenceClosing {
+		return err
+	}
+	ctx, cancel := fenceCleanupContext(ctx)
+	defer cancel()
+	entry, lookupErr := lookupCatalogEntry(ctx, client, hold.Path)
+	if lookupErr != nil {
+		return err
+	}
+	if state, decodeErr := ingestStateOf(entry); decodeErr != nil || !sameIncarnation(state, hold.State) || state.Fence != hold.State.Fence {
+		return err
+	}
+	return releaseWithin(ctx, client, hold, err)
+}
+
+// fenceCleanupContext outlives the request's cancellation but not the
+// fence's grace, past which recovery finishes the fence anyway.
+func fenceCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), fenceGrace)
 }
 
 var errFenceStep = errors.New("the fence is not where the step starts")
