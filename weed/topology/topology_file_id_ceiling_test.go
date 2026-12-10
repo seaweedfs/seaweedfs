@@ -252,7 +252,7 @@ func TestFileIdDrawNearTheLargestId(t *testing.T) {
 // A needle id no master hands out, such as one under a fid a client made up,
 // pinned the sequence at the largest id, and every assignment after it failed.
 func TestOutOfRangeReportedFileKeyKeepsFileIdsComing(t *testing.T) {
-	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit} {
+	for _, bad := range []uint64{math.MaxUint64, math.MaxUint64 - unrecordedFileIdMargin, fileIdLimit, fileIdLimit - 1, fileIdLimit - unrecordedFileIdMargin - fileIdCeilingStep} {
 		topo := newFileIdTestTopology()
 		topo.ReportMaxFileKey("good:8080", 1000)
 		topo.ReportMaxFileKey("bad:8080", bad)

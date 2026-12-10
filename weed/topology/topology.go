@@ -1116,9 +1116,10 @@ const fileIdLimit = 1 << 63
 // recorded count: the one this master recorded since may already have passed
 // ids that a master in between, or before it took over, handed out.
 func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
-	if key >= fileIdLimit {
+	// following one this close to the limit would leave no ids to hand out
+	if limit := uint64(fileIdLimit - unrecordedFileIdMargin - 2*fileIdCeilingStep); key >= limit {
 		if prev, seen := t.ignoredFileKeys.Swap(reporter, key); !seen || prev.(uint64) != key {
-			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, uint64(fileIdLimit))
+			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, limit)
 		}
 		return
 	}
