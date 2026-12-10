@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -186,6 +187,7 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 		return nil, err
 	}
 	hold := &FenceHold{Path: tablePath, Deleting: deleting}
+	token := uuid.NewString()
 	for attempt := 0; ; attempt++ {
 		var busy bool
 		err := MutateCatalogEntry(ctx, client, tablePath, nil, func(entry *filer_pb.Entry) error {
@@ -206,6 +208,7 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 				Epoch:      state.Fence.Epoch + 1,
 				Requester:  requester,
 				DeadlineNs: fenceNow().Add(wait + fenceGrace).UnixNano(),
+				Token:      token,
 			}
 			hold.State = state
 			return setIngestState(entry, state)
@@ -301,7 +304,7 @@ func ReleaseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, table
 			}
 			state.Fence.State = to
 			if to == FenceOpen {
-				state.Fence.Requester, state.Fence.DeadlineNs = "", 0
+				state.Fence.Requester, state.Fence.DeadlineNs, state.Fence.Token = "", 0, ""
 			}
 			return setIngestState(entry, state)
 		})

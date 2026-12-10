@@ -175,7 +175,7 @@ func TestFenceTransitions(t *testing.T) {
 	require.NoError(t, MutateCatalogEntry(ctx, fs.Client, tablePath, nil, func(entry *filer_pb.Entry) error {
 		return hold.Publish(entry.Extended)
 	}))
-	assert.Equal(t, Fence{State: FenceReleasing, Epoch: 1, Requester: "alice", DeadlineNs: state.Fence.DeadlineNs}, ingestOf(t, fs, "t").Fence)
+	assert.Equal(t, Fence{State: FenceReleasing, Epoch: 1, Requester: "alice", DeadlineNs: state.Fence.DeadlineNs, Token: state.Fence.Token}, ingestOf(t, fs, "t").Fence)
 	assert.False(t, testChannels.get(lockName).open, "the channel stays closed until the release")
 
 	require.NoError(t, ReleaseFence(ctx, fs.Client, tablePath, hold.State))
@@ -576,4 +576,35 @@ func TestFenceReleasesAnUnconfirmedAcquisition(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, lost.Load())
 	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, ingestOf(t, fs, "t").Fence)
+}
+
+func TestFenceLeavesAnIdenticalFenceOfAnotherRequest(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	saved := fenceNow
+	now := saved()
+	fenceNow = func() time.Time { return now }
+	defer func() { fenceNow = saved }()
+	var refused, raced atomic.Bool
+	fs.OnCreate(func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		if refused.Swap(true) {
+			return nil, nil
+		}
+		return &filer_pb.CreateEntryResponse{Error: "refused"}, nil
+	})
+	t.Cleanup(func() { fs.OnCreate(nil) })
+	var other *FenceHold
+	var otherErr error
+	fs.OnLookup = func(string, string) {
+		if refused.Load() && !raced.Swap(true) {
+			other, otherErr = CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+		}
+	}
+	t.Cleanup(func() { fs.OnLookup = nil })
+
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+	require.Error(t, err)
+	require.NoError(t, otherErr)
+	require.NotNil(t, other)
+	_, err = other.Check(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended)
+	assert.NoError(t, err)
 }
