@@ -140,11 +140,30 @@ func WriteInlineContent(w io.Writer, content []byte, offset, size int64) error {
 	return writeZero(w, size)
 }
 
+// paddedContent reads as inline content followed by zeros.
+type paddedContent []byte
+
+func (c paddedContent) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	if off < int64(len(c)) {
+		n = copy(p, c[off:])
+	}
+	clear(p[n:])
+	return len(p), nil
+}
+
 func NewFileReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry) io.Reader {
 	if len(entry.Content) > 0 {
+		if size := int64(entry.GetAttributes().GetFileSize()); size > int64(len(entry.Content)) {
+			return io.NewSectionReader(paddedContent(entry.Content), 0, size)
+		}
 		return bytes.NewReader(entry.Content)
 	}
-	return NewChunkStreamReader(filerClient, entry.GetChunks())
+	reader := NewChunkStreamReader(filerClient, entry.GetChunks())
+	if !entry.IsInRemoteOnly() {
+		reader.readHolesAsZeros(int64(maxUint64(TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
+	}
+	return reader
 }
 
 type DoStreamContent func(writer io.Writer) error
@@ -441,6 +460,7 @@ type ChunkStreamReader struct {
 	chunkBuffersBytes int64
 	lookupFileId      wdclient.LookupFileIdFunctionType
 	sourceErr         error
+	fileSize          int64
 }
 
 var _ = io.ReadSeeker(&ChunkStreamReader{})
@@ -563,6 +583,9 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	if c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
 		return nil
 	}
+	if c.fileSize > 0 {
+		return c.bufferSparse(offset)
+	}
 	// glog.V(2).Infof("c.chunkView: %v buffer:[%d,%d) offset:%d totalSize:%d", c.chunkView, c.bufferOffset, c.bufferOffset+int64(len(c.buffer)), offset, c.totalSize)
 
 	// find a possible chunk view
@@ -584,6 +607,55 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	}
 
 	return io.EOF
+}
+
+var holeZeros = make([]byte, 256*1024)
+
+func (c *ChunkStreamReader) readHolesAsZeros(size int64) {
+	c.fileSize = size
+	c.totalSize = max(c.totalSize, size)
+}
+
+// bufferSparse steps from the current view to the first view ending after
+// offset, then buffers that view if it covers offset, or zeros up to its start
+// or the file size.
+func (c *ChunkStreamReader) bufferSparse(offset int64) error {
+	if offset < 0 {
+		return fmt.Errorf("read at negative offset %d", offset)
+	}
+	p := c.chunkView
+	if p == nil {
+		p = c.head
+	}
+	for p != nil && p.Prev != nil && p.Value.ViewOffset > offset {
+		p = p.Prev
+	}
+	for p != nil && p.Next != nil && p.Value.ViewOffset+int64(p.Value.ViewSize) <= offset {
+		p = p.Next
+	}
+	if p != nil && insideChunk(offset, p.Value) {
+		c.chunkView = p
+		if err := c.fetchChunkToBuffer(p.Value); err != nil {
+			return err
+		}
+		if offset >= c.bufferOffset+int64(len(c.buffer)) {
+			return c.rememberSourceError(io.ErrUnexpectedEOF)
+		}
+		return nil
+	}
+	if offset >= c.fileSize {
+		return io.EOF
+	}
+	end := c.fileSize
+	if p != nil {
+		c.chunkView = p
+		if p.Value.ViewOffset > offset {
+			end = p.Value.ViewOffset
+		}
+	}
+	c.buffer = holeZeros[:min(end-offset, int64(len(holeZeros)))]
+	c.bufferOffset = offset
+	return nil
 }
 
 func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
