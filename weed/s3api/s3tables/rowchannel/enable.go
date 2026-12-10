@@ -226,6 +226,20 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 	if err := probeLockCheck(ctx, client, t); err != nil {
 		return Table{}, err
 	}
+	// what was read before the lock may be stale; once the table is marked,
+	// its catalog writes wait for the lock held here
+	if entry, record, err = lookup(); err != nil {
+		return Table{}, err
+	}
+	if !record.HasIngest || record.Ingest.TableUUID != t.TableUUID || record.Ingest.Incarnation != t.Incarnation {
+		return Table{}, fmt.Errorf("table %s changed incarnation while ingestion was being enabled", tablePath)
+	}
+	if record.Ingest.Fence.State != s3tables.FenceOpen {
+		return Table{}, fmt.Errorf("%w: table %s moved to fence %s(%d) while ingestion was being enabled", s3tables.ErrFenceBusy, tablePath, record.Ingest.Fence.State, record.Ingest.Fence.Epoch)
+	}
+	if mark = s3tables.TableLockName(entry); mark != "" && mark != t.LockName() {
+		return Table{}, fmt.Errorf("table %s is marked for lock %s, not %s", tablePath, mark, t.LockName())
+	}
 	state := &State{
 		Version:     stateVersion,
 		TableUUID:   t.TableUUID,

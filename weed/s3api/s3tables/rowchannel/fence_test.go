@@ -5,11 +5,13 @@ import (
 	"errors"
 	"path"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc"
 )
 
 func (h *harness) tableEntry(t *testing.T) *filer_pb.Entry {
@@ -183,6 +185,48 @@ func TestDisableDrainsAndEnableResumes(t *testing.T) {
 	}
 	if ref := h.admit(t, 2); ref.Sequence != 2 {
 		t.Fatalf("sequence %d after enabling again", ref.Sequence)
+	}
+}
+
+// beforeConfig runs once before the first GetFilerConfiguration, which
+// Enable sends between reading the table and taking its lock.
+type beforeConfig struct {
+	filer_pb.SeaweedFilerClient
+	once *sync.Once
+	fn   func()
+}
+
+func (c beforeConfig) GetFilerConfiguration(ctx context.Context, in *filer_pb.GetFilerConfigurationRequest, opts ...grpc.CallOption) (*filer_pb.GetFilerConfigurationResponse, error) {
+	c.once.Do(c.fn)
+	return c.SeaweedFilerClient.GetFilerConfiguration(ctx, in, opts...)
+}
+
+// An enable that read the table disabled, overtaken before it took the
+// lock by enables and a disable that moved the epoch, keeps the channel at
+// the table's epoch.
+func TestEnableOvertakenBeforeItsLock(t *testing.T) {
+	h := newHarness(t, Limits{})
+	ctx := context.Background()
+	if err := Disable(ctx, h.fs.Client, testTablePath, "operator", time.Second); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	client := beforeConfig{SeaweedFilerClient: h.fs.Client, once: &sync.Once{}, fn: func() {
+		if _, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err != nil {
+			t.Errorf("competing enable: %v", err)
+		}
+		if err := Disable(ctx, h.fs.Client, testTablePath, "operator", time.Second); err != nil {
+			t.Errorf("competing disable: %v", err)
+		}
+		if _, err := Enable(ctx, h.fs.Client, testTablePath, EnableOptions{Replication: "001"}); err != nil {
+			t.Errorf("second competing enable: %v", err)
+		}
+	}}
+	if _, err := Enable(ctx, client, testTablePath, EnableOptions{Replication: "001"}); err != nil {
+		t.Fatalf("overtaken enable: %v", err)
+	}
+	fence := h.ingest(t).Fence
+	if s := h.state(t); s.State != StateOpen || s.Epoch != fence.Epoch {
+		t.Fatalf("channel %+v, table fence %+v", s, fence)
 	}
 }
 
