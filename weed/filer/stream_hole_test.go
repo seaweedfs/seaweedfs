@@ -1,0 +1,64 @@
+package filer
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestChunkStreamReaderReadsHolesAsZeros(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, map[string]string{"/1,aa": "AB", "/1,bb": "CD"}[r.URL.Path])
+	}))
+	t.Cleanup(volume.Close)
+	lookup := func(_ context.Context, fileId string) ([]string, error) {
+		return []string{volume.URL + "/" + fileId}, nil
+	}
+	chunks := []*filer_pb.FileChunk{{FileId: "1,aa", Offset: 1, Size: 2}, {FileId: "1,bb", Offset: 5, Size: 2}}
+
+	reader := NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks)
+	t.Cleanup(func() { _ = reader.Close() })
+	reader.readHolesAsZeros(9)
+
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, "\x00AB\x00\x00CD\x00\x00", string(data))
+
+	for _, tc := range []struct {
+		off  int64
+		want string
+	}{{7, "\x00\x00"}, {1, "AB"}, {3, "\x00\x00"}, {0, "\x00A"}, {5, "CD"}, {2, "B\x00\x00C"}, {6, "D\x00\x00"}} {
+		buf := make([]byte, len(tc.want))
+		n, err := reader.ReadAt(buf, tc.off)
+		require.NoError(t, err, "ReadAt %d", tc.off)
+		assert.Equal(t, tc.want, string(buf[:n]), "ReadAt %d", tc.off)
+	}
+
+	size, err := reader.Seek(0, io.SeekEnd)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9), size)
+
+	plain := NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks)
+	t.Cleanup(func() { _ = plain.Close() })
+	data, err = io.ReadAll(plain)
+	require.NoError(t, err)
+	assert.Empty(t, data, "readers not built by NewFileReader still stop at a hole")
+}
+
+func TestFileReaderSizesByEntry(t *testing.T) {
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 9}}
+	data, err := io.ReadAll(NewFileReader(nil, entry))
+	require.NoError(t, err)
+	assert.Equal(t, make([]byte, 9), data)
+
+	entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 9}
+	data, err = io.ReadAll(NewFileReader(nil, entry))
+	require.NoError(t, err)
+	assert.Empty(t, data, "a remote-only entry has no local data to read")
+}

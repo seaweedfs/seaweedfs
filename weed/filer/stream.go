@@ -127,7 +127,11 @@ func NewFileReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry) io.R
 	if len(entry.Content) > 0 {
 		return bytes.NewReader(entry.Content)
 	}
-	return NewChunkStreamReader(filerClient, entry.GetChunks())
+	reader := NewChunkStreamReader(filerClient, entry.GetChunks())
+	if !entry.IsInRemoteOnly() {
+		reader.readHolesAsZeros(int64(FileSize(entry)))
+	}
+	return reader
 }
 
 type DoStreamContent func(writer io.Writer) error
@@ -424,6 +428,7 @@ type ChunkStreamReader struct {
 	chunkBuffersBytes int64
 	lookupFileId      wdclient.LookupFileIdFunctionType
 	sourceErr         error
+	fileSize          int64
 }
 
 var _ = io.ReadSeeker(&ChunkStreamReader{})
@@ -566,7 +571,38 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 		}
 	}
 
+	if offset < c.fileSize {
+		return c.bufferHole(offset)
+	}
 	return io.EOF
+}
+
+var holeZeros = make([]byte, 256*1024)
+
+func (c *ChunkStreamReader) readHolesAsZeros(size int64) {
+	c.fileSize = size
+	c.totalSize = max(c.totalSize, size)
+}
+
+// bufferHole buffers zeros from offset up to the next chunk view or the file
+// size, and keeps c.chunkView next to the buffer so the walk still finds
+// views on either side.
+func (c *ChunkStreamReader) bufferHole(offset int64) error {
+	end, adjacent := c.fileSize, c.chunkView
+	for p := c.head; p != nil; p = p.Next {
+		if insideChunk(offset, p.Value) {
+			return io.EOF
+		}
+		adjacent = p
+		if p.Value.ViewOffset > offset {
+			end = p.Value.ViewOffset
+			break
+		}
+	}
+	c.chunkView = adjacent
+	c.buffer = holeZeros[:min(end-offset, int64(len(holeZeros)))]
+	c.bufferOffset = offset
+	return nil
 }
 
 func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
