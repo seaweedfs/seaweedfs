@@ -461,6 +461,11 @@ func TestHandoverExportRefusals(t *testing.T) {
 			wfs.asyncCreates.Add(1)
 			return func() { wfs.asyncCreates.Add(-1) }
 		}, "still being sent"},
+		{"directory times", func(t *testing.T, wfs *WFS) func() {
+			wfs.dirTimes = newDirTimes(func(uint64, util.FullPath, time.Time) {}, time.Hour)
+			wfs.dirTimes.touch(5, "/dir", time.Now())
+			return func() { wfs.dirTimes.saveNow(context.Background()) }
+		}, "directory times"},
 		{"filer token", func(t *testing.T, wfs *WFS) func() {
 			wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 			return func() { wfs.chunkProofs = nil }

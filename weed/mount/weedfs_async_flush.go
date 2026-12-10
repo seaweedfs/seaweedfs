@@ -172,6 +172,16 @@ func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFul
 // Called before unmount cleanup to ensure no data is lost.
 func (wfs *WFS) WaitForAsyncFlush() {
 	wfs.asyncFlushWg.Wait()
+	// Directory times waiting for their save go out before the mount does,
+	// unless the filer does not take them in time.
+	if wfs.dirTimes != nil {
+		wfs.dirTimes.stop()
+		ctx, cancel := context.WithTimeout(context.Background(), metadataFlushTimeout)
+		if err := wfs.dirTimes.saveNow(ctx); err != nil {
+			glog.Warningf("unmount: times of %d directories not saved: %v", wfs.dirTimes.unsaved(), err)
+		}
+		cancel()
+	}
 	// Shutdown reaches here from both the interrupt hook and the path that
 	// resumes once serving stops, so closing has to survive a second caller.
 	wfs.asyncFlushClose.Do(func() {

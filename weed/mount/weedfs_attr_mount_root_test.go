@@ -45,15 +45,16 @@ func (s *savedEntriesFiler) updateCount() int {
 // root: its entry is synthesized from the mount options, so saving it would
 // replace the real directory on the filer, wiping a bucket's quota and the
 // settings S3 keeps on it. Directories below the root are still saved.
-func TestTouchDirMtimeCtimeLeavesTheMountRootOnTheFiler(t *testing.T) {
+func TestSaveDirTimesLeavesTheMountRootOnTheFiler(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
 	root := util.FullPath("/buckets/b1")
 	wfs.option.FilerMountRootPath = string(root)
 	fake := &savedEntriesFiler{}
 	startFakeFiler(t, wfs, fake)
 
-	wfs.inodeToPath.Lookup(root, 1, true, false, 0, false)
+	rootInode := wfs.inodeToPath.Lookup(root, 1, true, false, 0, false)
 	wfs.inodeToPath.MarkChildrenCached(root)
+	subInode := wfs.inodeToPath.Lookup(root.Child("sub"), 1, true, false, 0, false)
 	sub := &filer_pb.Entry{
 		Name:        "sub",
 		IsDirectory: true,
@@ -63,8 +64,8 @@ func TestTouchDirMtimeCtimeLeavesTheMountRootOnTheFiler(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wfs.touchDirMtimeCtime(root)
-	wfs.touchDirMtimeCtime(root.Child("sub"))
+	wfs.saveDirTimes(rootInode, root, time.Now())
+	wfs.saveDirTimes(subInode, root.Child("sub"), time.Now())
 
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
@@ -81,7 +82,7 @@ func TestTouchDirMtimeCtimeLeavesTheMountRootOnTheFiler(t *testing.T) {
 }
 
 // The directory times update is tried once; other saves still retry.
-func TestTouchDirMtimeCtimeIsTriedOnce(t *testing.T) {
+func TestSaveDirTimesIsTriedOnce(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
 	root := util.FullPath("/buckets/b1")
 	wfs.option.FilerMountRootPath = string(root)
@@ -90,6 +91,7 @@ func TestTouchDirMtimeCtimeIsTriedOnce(t *testing.T) {
 
 	wfs.inodeToPath.Lookup(root, 1, true, false, 0, false)
 	wfs.inodeToPath.MarkChildrenCached(root)
+	subInode := wfs.inodeToPath.Lookup(root.Child("sub"), 1, true, false, 0, false)
 	sub := &filer_pb.Entry{
 		Name:        "sub",
 		IsDirectory: true,
@@ -103,7 +105,7 @@ func TestTouchDirMtimeCtimeIsTriedOnce(t *testing.T) {
 	metadataFlushSleep = func(_ context.Context, d time.Duration) { backoffs = append(backoffs, d) }
 	defer func() { metadataFlushSleep = oldSleep }()
 
-	wfs.touchDirMtimeCtime(root.Child("sub"))
+	wfs.saveDirTimes(subInode, root.Child("sub"), time.Now())
 	if n := fake.updateCount(); n != 1 || len(backoffs) != 0 {
 		t.Fatalf("touch sent %d updates and waited out backoffs %v, want 1 update and none", n, backoffs)
 	}

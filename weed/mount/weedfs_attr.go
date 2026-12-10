@@ -89,6 +89,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	}
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
+			wfs.keepDirMtime(input, next)
 			return wfs.applySetAttr(path, input, next)
 		}, func(live, acked *filer_pb.Entry) {
 			retainSetAttr(input, live, acked)
@@ -442,49 +443,143 @@ func (wfs *WFS) outputFilerEntry(out *fuse.EntryOut, inode uint64, entry *filer.
 	wfs.setAttrByFilerEntry(&out.Attr, inode, entry)
 }
 
-// touchDirMtimeCtimeBest updates a directory's mtime and ctime using the
-// best strategy for the current mode:
-//   - WritebackCache: local meta cache only (no filer RPC)
-//   - Normal mode: filer UpdateEntry RPC for POSIX correctness
+// touchDirMtimeCtimeBest sets a directory's mtime and ctime to now after an
+// entry in it was created or removed, as POSIX requires. With -writebackCache
+// they stay in an in-memory overlay (setDirMtime), avoiding LevelDB reads and
+// writes. Otherwise they are saved to the filer in the background (dirTimes),
+// and the mount shows them meanwhile (dirMtimeOverlay).
 func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
+	// The kernel holds the directory an operation changes an entry of, so the
+	// table knows it unless a rename moved it meanwhile.
+	inode, found := wfs.inodeToPath.GetInode(dirPath)
+	if !found {
+		return
+	}
+	now := time.Now()
 	if wfs.option.WritebackCache {
-		wfs.touchDirMtimeCtimeLocal(dirPath)
-	} else {
-		wfs.touchDirMtimeCtime(dirPath)
+		wfs.setDirMtime(inode, now)
+		return
+	}
+	if string(dirPath) == wfs.option.FilerMountRootPath {
+		return // its times are the mount's own (setRootAttr), and never saved
+	}
+	// A WFS not made by NewSeaweedFileSystem has no background saves.
+	if wfs.dirTimes == nil || !wfs.dirTimes.touch(inode, dirPath, now) {
+		wfs.saveDirTimes(inode, dirPath, now)
 	}
 }
 
-// touchDirMtimeCtime updates a directory's mtime and ctime on the filer.
-// POSIX requires this when entries are created or removed in the directory.
-// It is tried once: callers ignore the outcome, and retrying a write conflict
-// on a directory many writers share only stalls them.
-func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
+// dirTimesCurrent is the status of a directory times save that found nothing
+// to save.
+const dirTimesCurrent = fuse.Status(syscall.EALREADY)
+
+// saveDirTimes saves t as the mtime and ctime of the directory inode on the
+// filer, unless the directory changed at t or later (changedBefore). path is
+// the directory's name at t, for a directory the kernel forgot since. The save
+// holds the directory's publication lock and is conditional on the entry it
+// was made from, like a chmod's: when another change replaced the entry
+// meanwhile, the filer's entry is read and the rule applied to it, up to three
+// times (saveEntryAttributes), and a stale copy is never written back. Errors
+// are not retried: callers ignore the outcome, and retrying a write conflict
+// on a directory many writers share only adds to the conflicts. The mount
+// keeps showing times it failed to save, as with -writebackCache.
+func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
+	ctx := context.Background()
+	unlock := func() {}
+	defer func() { unlock() }()
+	current, _, entry, status := wfs.maybeReadEntry(ctx, inode)
+	switch {
+	case status == fuse.OK && current == "":
+		return // removed, still open
+	case status == fuse.OK:
+		if current, _, entry, unlock, status = wfs.lockNodePublication(ctx, inode, current, nil, entry); status != fuse.OK || current == "" {
+			return
+		}
+		path = current
+	case wfs.inodeToPath.HasInode(inode):
+		return // the kernel holds it under a name that went, or the filer failed
+	default:
+		// The kernel forgot the directory: it goes by the name it had, while
+		// that still names it. A rename may have put another one there.
+		unlock = wfs.lockMetadataPublication(path)
+		if entry, _, status = wfs.maybeLoadEntry(ctx, path); status != fuse.OK {
+			return
+		}
+		if dir, _ := path.DirAndName(); !sameFile(inode, path, filer.FromPbEntry(dir, entry)) {
+			return
+		}
+	}
 	// The mount root reports its own times (setRootAttr), and maybeLoadEntry
 	// synthesizes its entry from the mount options instead of reading the
 	// filer. Saving that entry would replace the real directory on the filer,
 	// dropping what only the filer holds: its extended attributes and, when the
 	// root is a bucket, the bucket's quota and the settings S3 keeps on it.
-	if string(dirPath) == wfs.option.FilerMountRootPath {
+	if string(path) == wfs.option.FilerMountRootPath || !entry.GetIsDirectory() {
 		return
 	}
-	dirEntry, _, code := wfs.maybeLoadEntry(context.Background(), dirPath)
-	if code != fuse.OK || dirEntry == nil || dirEntry.Attributes == nil {
-		return
+	// The cached entry first, the filer's after a refused comparison.
+	_, status = wfs.saveEntryAttributes(ctx, path, entry, 0, func(next *filer_pb.Entry) fuse.Status {
+		if !changedBefore(next, t) {
+			return dirTimesCurrent
+		}
+		next.Attributes.Mtime, next.Attributes.MtimeNs = t.Unix(), int32(t.Nanosecond())
+		next.Attributes.Ctime, next.Attributes.CtimeNs = t.Unix(), int32(t.Nanosecond())
+		return fuse.OK
+	}, func(live, acked *filer_pb.Entry) {})
+	if status != fuse.OK && status != dirTimesCurrent {
+		glog.V(1).Infof("save times of directory %s: %v", path, status)
+		if wfs.inodeToPath.HasInode(inode) {
+			wfs.setDirMtime(inode, t)
+		}
 	}
-	now := time.Now()
-	dirEntry.Attributes.Mtime = now.Unix()
-	dirEntry.Attributes.MtimeNs = int32(now.Nanosecond())
-	dirEntry.Attributes.Ctime = now.Unix()
-	dirEntry.Attributes.CtimeNs = int32(now.Nanosecond())
-	wfs.saveEntry(dirPath, dirEntry, true)
 }
 
-// touchDirMtimeCtimeLocal updates a directory's mtime and ctime in an in-memory
-// overlay, avoiding LevelDB reads and writes entirely. The overlay is applied
-// by applyInMemoryDirMtime when GetAttr/Lookup reads the directory's attributes.
-func (wfs *WFS) touchDirMtimeCtimeLocal(dirPath util.FullPath) {
-	if inode, found := wfs.inodeToPath.GetInode(dirPath); found {
-		wfs.setDirMtime(inode, time.Now())
+// changedBefore reports whether the entry records no change at t or later: its
+// ctime, or its mtime when it has no ctime, is before t. A later change of the
+// directory, by this mount or another, wins over one at t: a create or remove
+// there set times as late already, and an explicit mtime, as tar and rsync -a
+// set after filling a directory, must not be replaced by the time of a change
+// made before it.
+func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
+	attr := entry.GetAttributes()
+	if attr == nil {
+		return false
+	}
+	sec, nsec := attr.Ctime, attr.CtimeNs
+	if sec == 0 {
+		sec, nsec = attr.Mtime, attr.MtimeNs
+	}
+	return t.After(time.Unix(sec, int64(nsec)))
+}
+
+// dirMtimeOverlay is the time of the latest change in the directory inode the
+// mount shows over its entry: kept in memory with -writebackCache or when its
+// save failed, otherwise until its save ends.
+func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
+	// The save first: a failed one keeps its time below before it ends.
+	if wfs.dirTimes != nil {
+		t, ok = wfs.dirTimes.latest(inode)
+	}
+	wfs.dirMtimeMu.Lock()
+	kept, found := wfs.dirMtimeMap[inode]
+	wfs.dirMtimeMu.Unlock()
+	if found && (!ok || kept.After(t)) {
+		t, ok = kept, true
+	}
+	return t, ok
+}
+
+// keepDirMtime gives a directory the mtime the mount shows for it
+// (dirMtimeOverlay) in the entry a SetAttr saves, before applySetAttr sets the
+// SetAttr's own mtime, if any, over it: the ctime the SetAttr sets hides the
+// overlay from then on, and makes the save in the background skip the
+// directory.
+func (wfs *WFS) keepDirMtime(input *fuse.SetAttrIn, entry *filer_pb.Entry) {
+	if !entry.GetIsDirectory() {
+		return
+	}
+	if t, ok := wfs.dirMtimeOverlay(input.NodeId); ok && changedBefore(entry, t) {
+		entry.Attributes.Mtime, entry.Attributes.MtimeNs = t.Unix(), int32(t.Nanosecond())
 	}
 }
 
@@ -493,6 +588,12 @@ const dirMtimeMapMaxSize = 8192
 func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
+	if wfs.dirMtimeMap == nil {
+		wfs.dirMtimeMap = make(map[uint64]time.Time)
+	}
+	if kept, found := wfs.dirMtimeMap[inode]; found && !t.After(kept) {
+		return // a later time is kept already, as when saves fail out of order
+	}
 	if len(wfs.dirMtimeMap) >= dirMtimeMapMaxSize {
 		for k := range wfs.dirMtimeMap {
 			delete(wfs.dirMtimeMap, k)
@@ -503,20 +604,17 @@ func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 }
 
 // applyInMemoryDirMtime overlays the in-memory mtime/ctime onto fuse.Attr
-// for directories that had recent child mutations.
+// for directories that had recent child mutations, unless the attributes
+// record a change at that time or later (changedBefore).
 func (wfs *WFS) applyInMemoryDirMtime(out *fuse.Attr, inode uint64) {
-	wfs.dirMtimeMu.Lock()
-	if t, ok := wfs.dirMtimeMap[inode]; ok {
-		sec := uint64(t.Unix())
-		nsec := uint32(t.Nanosecond())
-		if sec > out.Mtime || (sec == out.Mtime && nsec > out.Mtimensec) {
-			out.Mtime = sec
-			out.Mtimensec = nsec
-			out.Ctime = sec
-			out.Ctimensec = nsec
-		}
+	t, ok := wfs.dirMtimeOverlay(inode)
+	// out.Ctime is the entry's ctime, or its mtime when it has none
+	if !ok || !t.After(time.Unix(int64(out.Ctime), int64(out.Ctimensec))) {
+		return
 	}
-	wfs.dirMtimeMu.Unlock()
+	sec, nsec := uint64(t.Unix()), uint32(t.Nanosecond())
+	out.Mtime, out.Mtimensec = sec, nsec
+	out.Ctime, out.Ctimensec = sec, nsec
 }
 
 const atimeMapMaxSize = 8192

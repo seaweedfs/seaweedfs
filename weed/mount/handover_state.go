@@ -148,6 +148,11 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 	if n := wfs.asyncCreates.Load(); n > 0 {
 		blockers.add("%d file creates are still being sent to the filer", n)
 	}
+	if wfs.dirTimes != nil {
+		if n := wfs.dirTimes.unsaved(); n > 0 {
+			blockers.add("%d directory times are still to be saved to the filer", n)
+		}
+	}
 	if err := wfs.exportedHandles.handOver(handoverEventSettleWait); err != nil {
 		blockers.add("%v", err)
 	}

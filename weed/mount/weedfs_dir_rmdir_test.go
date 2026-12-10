@@ -55,3 +55,37 @@ func TestRmdirRefusedByTheFiler(t *testing.T) {
 		})
 	}
 }
+
+// Removing a directory forgets its change waiting for a save: a directory made
+// at its name in the same second can be given its inode.
+func TestRmdirDropsTheDirectoryTimesOfTheDirectory(t *testing.T) {
+	wfs, _ := newCreateTestWFS(t)
+	fake := &renameRaceFiler{entries: map[util.FullPath]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, stickyDirFiler{fake})
+	for _, p := range []util.FullPath{"/d", "/d/sub"} {
+		fake.entries[p] = &filer_pb.Entry{
+			Name:        p.Name(),
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{FileMode: 0o755 | 1<<31, Mtime: 1, Crtime: 1},
+		}
+	}
+	saved := make(chan uint64, 16)
+	wfs.dirTimes = newDirTimes(func(inode uint64, _ util.FullPath, _ time.Time) { saved <- inode }, time.Hour)
+	dir := wfs.inodeToPath.Lookup("/d", time.Now().Unix(), true, false, 0, true)
+	sub := wfs.inodeToPath.Lookup("/d/sub", time.Now().Unix(), true, false, 0, true)
+	wfs.dirTimes.touch(sub, "/d/sub", time.Now())
+
+	header := callerHeader(dir, 0, 0)
+	if code := wfs.Rmdir(make(chan struct{}), &header, "sub"); code != fuse.OK {
+		t.Fatalf("Rmdir = %v", code)
+	}
+	if err := wfs.dirTimes.saveNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	close(saved)
+	for inode := range saved {
+		if inode == sub {
+			t.Fatal("the removed directory's times were saved")
+		}
+	}
+}

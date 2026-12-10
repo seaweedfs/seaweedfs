@@ -120,6 +120,13 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	// Directory times waiting for their save in the background have nothing
+	// that crosses to carry them.
+	if wfs.dirTimes != nil {
+		if err := wfs.dirTimes.saveNow(ctx); err != nil {
+			return err
+		}
+	}
 	if len(errs) > 0 {
 		glog.Warningf("flush before handover: %d handles failed to flush", len(errs))
 	}

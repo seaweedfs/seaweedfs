@@ -215,6 +215,9 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		targetEntry = proto.Clone(oldEntry).(*filer_pb.Entry)
 		wfs.mapPbIdFromFilerToLocal(targetEntry)
 	}
+	if inode, found := wfs.inodeToPath.GetInode(entryFullPath); found && wfs.dirTimes != nil {
+		wfs.dirTimes.drop(inode)
+	}
 	wfs.inodeToPath.RemovePath(entryFullPath, func(inode uint64) {
 		if targetEntry != nil {
 			wfs.rememberRemovedDir(inode, targetEntry)

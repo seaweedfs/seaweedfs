@@ -26,8 +26,9 @@ import (
 //	                           which has neither path nor open count left.
 //	openMtimeCache             dropped: only decides FOPEN_KEEP_CACHE, the next open refills it.
 //	refreshingDirs             dropped: background directory refreshes, redone on demand.
-//	pendingAsyncFlush, asyncFlushWg, asyncCreates
-//	                           empty: export refuses while any is pending.
+//	pendingAsyncFlush, asyncFlushWg, asyncCreates, dirTimes
+//	                           empty: export refuses while any is pending (FlushForHandover
+//	                           saves dirTimes' directory times).
 //	hardLinkLockTable, fhLockTable, metadataPublicationLocks
 //	                           empty: locks of operations in flight, which the drain finished.
 //	readAuth, chunkProofs      not carried: export refuses with a filer token configured.

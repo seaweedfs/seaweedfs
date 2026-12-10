@@ -243,6 +243,10 @@ type WFS struct {
 	attrValidSec      uint64                     // kernel FUSE attr cache TTL in seconds
 	dirIdleEvict      time.Duration
 
+	// dirTimes saves the new times of changed directories to the filer in the
+	// background; nil for a WFS not made by NewSeaweedFileSystem.
+	dirTimes *dirTimes
+
 	metadataPublicationOnce  sync.Once
 	metadataPublicationLocks *util.LockTable[util.FullPath]
 
@@ -383,6 +387,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 	}
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, dirTimesDelay)
 
 	// With writeback caching, this mount is the single writer. Increase kernel
 	// FUSE cache TTLs so the kernel doesn't re-issue Lookup/GetAttr for every
@@ -449,6 +454,12 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 				glog.Warningf("some open files failed to flush before shutdown")
 			}
 			wfs.asyncFlushWg.Wait()
+			if wfs.dirTimes != nil {
+				// Requests are still served: later changes save their own.
+				wfs.dirTimes.stop()
+				// bounded by the wait below
+				wfs.dirTimes.saveNow(context.Background())
+			}
 			close(done)
 		}()
 		select {
