@@ -277,6 +277,11 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 func releaseAfter(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
 	ctx, cancel := fenceCleanupContext(ctx)
 	defer cancel()
+	return releaseWithin(ctx, client, hold, err)
+}
+
+// releaseWithin is releaseAfter under ctx, a cleanup context already taken.
+func releaseWithin(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
 	if releaseErr := ReleaseFence(ctx, client, hold.Path, hold.State); releaseErr != nil {
 		glog.Warningf("release the ingestion fence of %s at %d: %v", hold.Path, hold.State.Fence.Epoch, releaseErr)
 	}
@@ -345,16 +350,16 @@ func releaseUnconfirmed(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	if hold.State.Fence.State != FenceClosing {
 		return err
 	}
-	lookupCtx, cancel := fenceCleanupContext(ctx)
+	ctx, cancel := fenceCleanupContext(ctx)
 	defer cancel()
-	entry, lookupErr := lookupCatalogEntry(lookupCtx, client, hold.Path)
+	entry, lookupErr := lookupCatalogEntry(ctx, client, hold.Path)
 	if lookupErr != nil {
 		return err
 	}
 	if state, decodeErr := ingestStateOf(entry); decodeErr != nil || !sameIncarnation(state, hold.State) || state.Fence != hold.State.Fence {
 		return err
 	}
-	return releaseAfter(ctx, client, hold, err)
+	return releaseWithin(ctx, client, hold, err)
 }
 
 // fenceCleanupContext outlives the request's cancellation but not the

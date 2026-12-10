@@ -608,3 +608,40 @@ func TestFenceLeavesAnIdenticalFenceOfAnotherRequest(t *testing.T) {
 	_, err = other.Check(fs.Get(GetNamespacePath(renameTestBucket, "ns"), "t").Extended)
 	assert.NoError(t, err)
 }
+
+func TestFenceCleanupOfAnUnconfirmedAcquisitionKeepsOneDeadline(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	savedGrace := fenceGrace
+	fenceGrace = time.Second
+	defer func() { fenceGrace = savedGrace }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var lost atomic.Bool
+	var lostAt atomic.Int64
+	fs.AfterCreate(func(*filer_pb.CreateEntryRequest, *filer_pb.CreateEntryResponse) error {
+		if lost.Swap(true) {
+			return nil
+		}
+		lostAt.Store(time.Now().UnixNano())
+		cancel()
+		return errors.New("reply lost")
+	})
+	t.Cleanup(func() { fs.AfterCreate(nil) })
+	stalled := make(chan struct{})
+	var lookups atomic.Int32
+	fs.OnLookup = func(string, string) {
+		if !lost.Load() {
+			return
+		}
+		if lookups.Add(1) == 1 {
+			time.Sleep(700 * time.Millisecond)
+			return
+		}
+		<-stalled
+	}
+	t.Cleanup(func() { close(stalled) })
+
+	_, err := CloseFence(ctx, fs.Client, tablePath, IngestState{}, "alice", false, time.Second)
+	require.Error(t, err)
+	assert.Less(t, time.Since(time.Unix(0, lostAt.Load())), fenceGrace+300*time.Millisecond)
+}
