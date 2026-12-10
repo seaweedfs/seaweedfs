@@ -289,6 +289,29 @@ func TestFenceRecoversAReleasingFence(t *testing.T) {
 	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, ingestOf(t, fs, "t").Fence)
 }
 
+// A table replaced at the path between the fence write and the channel
+// close keeps its own channel open.
+func TestFenceClosesOnlyTheChannelOfItsIncarnation(t *testing.T) {
+	fs, tablePath, lockName := startMarkedTable(t, true)
+	var replacement string
+	fs.OnLookup = func(dir, name string) {
+		if replacement != "" || name != "t" {
+			return
+		}
+		if state, err := ingestStateOf(fs.Get(dir, name)); err == nil && state.Fence.State == FenceClosing {
+			replacement = markTable(t, fs, true)
+		}
+	}
+	t.Cleanup(func() { fs.OnLookup = nil })
+
+	_, err := CloseFence(context.Background(), fs.Client, tablePath, "alice", false, time.Second)
+	require.ErrorIs(t, err, ErrFenceLost)
+	require.NotEmpty(t, replacement)
+	require.NotEqual(t, lockName, replacement)
+	assert.Zero(t, testChannels.get(replacement).closes)
+	assert.Equal(t, Fence{State: FenceOpen}, ingestOf(t, fs, "t").Fence)
+}
+
 func fencedUpdateRequest(t *testing.T, fs *s3tablestest.MemFiler, location string) *UpdateTableRequest {
 	t.Helper()
 	var meta tableMetadataInternal

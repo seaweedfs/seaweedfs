@@ -131,6 +131,17 @@ func (f *FenceHold) Drained(state IngestState) bool {
 // Check verifies that extended, a catalog entry's attributes, still holds
 // this fence, and for a change that waited, that its rows are committed.
 func (f *FenceHold) Check(extended map[string][]byte) (IngestState, error) {
+	state, err := f.held(extended)
+	if err != nil {
+		return IngestState{}, err
+	}
+	if !f.Deleting && !f.Drained(state) {
+		return IngestState{}, ErrRowsPending
+	}
+	return state, nil
+}
+
+func (f *FenceHold) held(extended map[string][]byte) (IngestState, error) {
 	data, ok := extended[ExtendedKeyIngest]
 	if !ok {
 		return IngestState{}, ErrFenceLost
@@ -141,9 +152,6 @@ func (f *FenceHold) Check(extended map[string][]byte) (IngestState, error) {
 	}
 	if !sameIncarnation(state, f.State) || state.Fence.State != FenceClosing || state.Fence.Epoch != f.State.Fence.Epoch {
 		return IngestState{}, fmt.Errorf("%w: %s(%d), held at closing(%d)", ErrFenceLost, state.Fence.State, state.Fence.Epoch, f.State.Fence.Epoch)
-	}
-	if !f.Deleting && !f.Drained(state) {
-		return IngestState{}, ErrRowsPending
 	}
 	return state, nil
 }
@@ -216,6 +224,9 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 	}
 	entry, err := lookupCatalogEntry(ctx, client, tablePath)
 	if err != nil {
+		return nil, releaseAfter(ctx, client, hold, err)
+	}
+	if _, err := hold.held(entry.Extended); err != nil {
 		return nil, releaseAfter(ctx, client, hold, err)
 	}
 	hold.Entry = entry
