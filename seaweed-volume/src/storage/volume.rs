@@ -2258,7 +2258,7 @@ impl Volume {
                         "failed to read remote super block during load"
                     );
                     remote_super_block_failed = true;
-                    self.apply_vif_replication();
+                    self.apply_vif_replication(false)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -2804,26 +2804,25 @@ impl Volume {
 
         *self.super_block.write().unwrap() = SuperBlock::from_bytes(&full_buf)?;
 
-        self.apply_vif_replication();
-
-        Ok(())
+        self.apply_vif_replication(true)
     }
 
     /// A .vif replication string overrides the superblock's placement. Older
     /// releases saved strings the parser now refuses: past three characters only
     /// the first three counted, and anything else leaves the superblock's
-    /// placement in place rather than failing the load.
-    fn apply_vif_replication(&self) {
+    /// placement in place, or fails the load when no superblock was read.
+    fn apply_vif_replication(&self, super_block_read: bool) -> Result<(), VolumeError> {
         let stored = self.volume_info.read().unwrap().replication.clone();
         if stored.is_empty() {
-            return;
+            return Ok(());
         }
         let mut parsed = ReplicaPlacement::from_string(&stored);
         if parsed.is_err()
             && stored.len() > 3
             && let Some(legacy) = stored
                 .get(..3)
-                .and_then(|s| ReplicaPlacement::from_string(s).ok())
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| ReplicaPlacement::from_string(p).ok())
         {
             warn!(
                 volume_id = self.id.0,
@@ -2836,6 +2835,7 @@ impl Volume {
         let mut sb = self.super_block.write().unwrap();
         match parsed {
             Ok(rp) => sb.replica_placement = rp,
+            Err(e) if !super_block_read => return Err(e.into()),
             Err(e) => warn!(
                 volume_id = self.id.0,
                 "ignoring replication {:?} in .vif: {}; keeping {} from the superblock",
@@ -2844,6 +2844,7 @@ impl Volume {
                 sb.replica_placement
             ),
         }
+        Ok(())
     }
 
     fn maybe_write_super_block(
@@ -13561,7 +13562,12 @@ mod tests {
 
     #[test]
     fn test_vif_replication_from_older_releases_still_loads() {
-        for (stored, want) in [("0011", "001"), ("00a", "010"), ("0a01", "010")] {
+        for (stored, want) in [
+            ("0011", "001"),
+            ("00a", "010"),
+            ("0a01", "010"),
+            ("00 a", "010"),
+        ] {
             let tmp = TempDir::new().unwrap();
             let dir = tmp.path().to_str().unwrap();
             {
