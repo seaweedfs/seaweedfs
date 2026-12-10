@@ -585,16 +585,18 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 	if bucketName != "" {
 		bucketPath := GetTableBucketPath(bucketName)
 		_ = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			if data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata); err == nil {
+			bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+			if err != nil {
+				return nil
+			}
+			if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 				var meta tableBucketMetadata
 				if json.Unmarshal(data, &meta) == nil {
 					bucketOwner = meta.OwnerAccountID
 				}
 			}
-			if policy, err := h.readPolicy(r, client, bucketPath); err == nil {
-				bucketPolicy = policy
-			}
-			bucketTags, _ = h.readTags(r.Context(), client, bucketPath)
+			bucketPolicy = policyFromEntry(bucket)
+			bucketTags, _ = tagsFromEntry(bucket)
 			return nil
 		})
 	}
