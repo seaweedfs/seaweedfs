@@ -217,7 +217,7 @@ func Enable(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath s
 		}
 	}
 
-	lock, err := cluster.NewLockClientVia(client).NewBlockingLongLivedLockContext(ctx, t.LockName(), lockOwner, 0, lockWait)
+	lock, err := NewLockClient(client).NewBlockingLongLivedLockContext(ctx, t.LockName(), lockOwner, 0, lockWait)
 	if err != nil {
 		return Table{}, fmt.Errorf("take table lock %s: %w", t.LockName(), err)
 	}

@@ -919,6 +919,10 @@ message LockRequest {
     string renew_token = 3;
     bool is_moved = 4;
     string owner = 5;
+    // wait_ms, on a new acquisition, asks the lock server to hold an attempt
+    // that finds the lock owned up to this long, answering once it grants
+    // the lock at its release. Zero answers at once.
+    int64 wait_ms = 6;
 }
 message LockResponse {
     string renew_token = 1;

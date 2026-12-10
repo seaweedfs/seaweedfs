@@ -990,6 +990,7 @@ impl FilerClient {
             renew_token: renew_token.to_string(),
             is_moved: false,
             owner: owner.to_string(),
+            wait_ms: 0,
         };
         let resp = self
             .inner

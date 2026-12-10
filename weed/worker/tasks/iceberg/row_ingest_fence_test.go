@@ -168,7 +168,7 @@ func TestRowIngestFinishesAnAbandonedRelease(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now())
+	due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now(), rowIngestDueAge)
 	if err != nil || due == "" {
 		t.Fatalf("detection of a releasing fence: %q %v", due, err)
 	}
@@ -189,13 +189,13 @@ func TestRowIngestDetectsAClosingFenceWithRowsPending(t *testing.T) {
 	f := newRowIngestFixture(t, *iceberg.UnpartitionedSpec)
 	ctx := context.Background()
 	f.admit(t, 1)
-	if due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now()); err != nil || due != "" {
+	if due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now(), rowIngestDueAge); err != nil || due != "" {
 		t.Fatalf("a fresh small batch is due: %q %v", due, err)
 	}
 	go s3tables.CloseFence(ctx, f.fs.Client, riCatalogPath, s3tables.IngestState{}, "alice", false, 5*time.Second)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now())
+		due, err := rowIngestDueReason(ctx, f.in, f.record(t), time.Now(), rowIngestDueAge)
 		if err != nil {
 			t.Fatal(err)
 		}

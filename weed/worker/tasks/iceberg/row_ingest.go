@@ -95,7 +95,7 @@ type rowIngest struct {
 }
 
 func newRowIngest(h *Handler, client filer_pb.SeaweedFilerClient, owner string) *rowIngest {
-	return &rowIngest{h: h, client: client, in: rowchannel.NewIngester(singleFilerClient{client}), locks: cluster.NewLockClientVia(client), owner: owner}
+	return &rowIngest{h: h, client: client, in: rowchannel.NewIngester(singleFilerClient{client}), locks: rowchannel.NewLockClient(client), owner: owner}
 }
 
 // readRowIngestRecord reads the catalog entry at catalogPath of a table with
