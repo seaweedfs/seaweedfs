@@ -496,25 +496,26 @@ func isFinishedNamespaceEntry(entry *filer_pb.Entry) bool {
 	return isNamespaceEntry(entry) && !isUnfinishedCreate(entry.Extended)
 }
 
-// loadNamespaceMetadata resolves a namespace to its metadata. A directory that
-// carries no namespace metadata is not a namespace, so a missing attribute
-// reports the same absence as a missing entry and every caller tests one
-// condition instead of forgetting the second.
-func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient FilerClient, bucketName, namespaceName string) (*namespaceMetadata, error) {
+// loadNamespaceMetadata resolves a namespace to its metadata, and returns the
+// entry it read it from. A directory that carries no namespace metadata is not
+// a namespace, so a missing attribute reports the same absence as a missing
+// entry and every caller tests one condition instead of forgetting the second.
+func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient FilerClient, bucketName, namespaceName string) (*namespaceMetadata, *filer_pb.Entry, error) {
 	var metadata *namespaceMetadata
+	var entry *filer_pb.Entry
 	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		namespacePath := GetNamespacePath(bucketName, namespaceName)
-		entry, err := h.lookupEntry(ctx, client, namespacePath)
-		if err != nil {
+		var err error
+		if entry, err = h.lookupEntry(ctx, client, namespacePath); err != nil {
 			return err
 		}
 		metadata, err = namespaceMetadataFromEntry(entry, namespacePath)
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return metadata, nil
+	return metadata, entry, nil
 }
 
 // namespaceMetadataFromEntry is loadNamespaceMetadata on the entry already
@@ -529,17 +530,6 @@ func namespaceMetadataFromEntry(entry *filer_pb.Entry, namespacePath string) (*n
 		return nil, fmt.Errorf("failed to unmarshal namespace metadata: %w", err)
 	}
 	return &metadata, nil
-}
-
-// readTableMetadataAttr returns the table-metadata xattr at tablePath. A view,
-// an unfinished record, or a directory without it is not a table, so each reads
-// as a missing entry.
-func (h *S3TablesHandler) readTableMetadataAttr(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string) ([]byte, error) {
-	entry, err := h.lookupEntry(ctx, client, tablePath)
-	if err != nil {
-		return nil, err
-	}
-	return tableMetadata(entry)
 }
 
 // lookupEntry returns the filer entry at the given path.

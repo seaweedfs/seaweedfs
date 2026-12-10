@@ -46,10 +46,10 @@ func TestViewAuthLooksUpEachEntryOnce(t *testing.T) {
 		}, map[string]int{bucket: 1, namespace + "/v": 2}},
 		{"DeleteView", "DeleteView", func() interface{} { return deleteViewRequest(t, "d", versionTokenOf(t, fs, "d")) },
 			map[string]int{bucket: 1, namespace + "/d": 4, namespace + "/d/metadata": 1}},
-		// The create's own authorization still reads the bucket and the
-		// namespace attribute by attribute.
+		// The create's own authorization reads the bucket and the namespace
+		// once each, before the bucket's read for the table found there.
 		{"CreateTable existing", "CreateTable", func() interface{} { return createTableRequest(t, "ns", "t") },
-			map[string]int{bucket: 4, namespace: 3, namespace + "/t": 1}},
+			map[string]int{bucket: 2, namespace: 2, namespace + "/t": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := tc.input()
