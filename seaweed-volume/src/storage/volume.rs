@@ -2258,11 +2258,7 @@ impl Volume {
                         "failed to read remote super block during load"
                     );
                     remote_super_block_failed = true;
-                    let replication = self.volume_info.read().unwrap().replication.clone();
-                    if !replication.is_empty() {
-                        self.super_block.write().unwrap().replica_placement =
-                            ReplicaPlacement::from_string(&replication)?;
-                    }
+                    self.apply_vif_replication();
                 }
                 Err(e) => return Err(e),
             }
@@ -2808,14 +2804,46 @@ impl Volume {
 
         *self.super_block.write().unwrap() = SuperBlock::from_bytes(&full_buf)?;
 
-        // Match Go: if volumeInfo.Replication is set, override super block's ReplicaPlacement
-        let replication = self.volume_info.read().unwrap().replication.clone();
-        if !replication.is_empty() {
-            let rp = ReplicaPlacement::from_string(&replication)?;
-            self.super_block.write().unwrap().replica_placement = rp;
-        }
+        self.apply_vif_replication();
 
         Ok(())
+    }
+
+    /// A .vif replication string overrides the superblock's placement. Older
+    /// releases saved strings the parser now refuses: past three characters only
+    /// the first three counted, and anything else leaves the superblock's
+    /// placement in place rather than failing the load.
+    fn apply_vif_replication(&self) {
+        let stored = self.volume_info.read().unwrap().replication.clone();
+        if stored.is_empty() {
+            return;
+        }
+        let mut parsed = ReplicaPlacement::from_string(&stored);
+        if parsed.is_err()
+            && stored.len() > 3
+            && let Some(legacy) = stored
+                .get(..3)
+                .and_then(|s| ReplicaPlacement::from_string(s).ok())
+        {
+            warn!(
+                volume_id = self.id.0,
+                "replication {:?} in .vif is too long, using {} as older releases did",
+                stored,
+                legacy
+            );
+            parsed = Ok(legacy);
+        }
+        let mut sb = self.super_block.write().unwrap();
+        match parsed {
+            Ok(rp) => sb.replica_placement = rp,
+            Err(e) => warn!(
+                volume_id = self.id.0,
+                "ignoring replication {:?} in .vif: {}; keeping {} from the superblock",
+                stored,
+                e,
+                sb.replica_placement
+            ),
+        }
     }
 
     fn maybe_write_super_block(
@@ -13529,6 +13557,52 @@ mod tests {
         // Superblock version (3) overrides the .vif version (2)
         assert_eq!(v.volume_info().version, VERSION_3.0 as u32);
         assert_eq!(v.version(), VERSION_3);
+    }
+
+    #[test]
+    fn test_vif_replication_from_older_releases_still_loads() {
+        for (stored, want) in [("0011", "001"), ("00a", "010"), ("0a01", "010")] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            {
+                let _v = Volume::new(
+                    dir,
+                    dir,
+                    VolumeId(1),
+                    NeedleMapKind::InMemory,
+                    &VolumeSpec {
+                        replica_placement: Some(ReplicaPlacement::from_string("010").unwrap()),
+                        ..VolumeSpec::default()
+                    },
+                )
+                .unwrap();
+            }
+            let vif = VifVolumeInfo {
+                version: Version::current().0 as u32,
+                bytes_offset: OFFSET_SIZE as u32,
+                replication: stored.to_string(),
+                ..VifVolumeInfo::default()
+            };
+            std::fs::write(
+                format!("{}/1.vif", dir),
+                serde_json::to_string_pretty(&vif).unwrap(),
+            )
+            .unwrap();
+
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec::default(),
+            )
+            .unwrap_or_else(|e| panic!("replication {stored:?} in .vif failed to load: {e}"));
+            assert_eq!(
+                v.super_block().replica_placement.to_string(),
+                want,
+                "replication {stored:?} in .vif"
+            );
+        }
     }
 
     #[test]
