@@ -236,17 +236,25 @@ func TestSkippedTickActsOnEachCountedChange(t *testing.T) {
 			slot.Reachable = !slot.Reachable // a content change, whatever the rig sent
 			r.heartbeat(t, ctx, "node-0")
 		}},
-		{name: "line minted", mutate: func(t *testing.T, r *idleRig) {
-			if err := r.h.ctrl.SubmitAssignmentAsk(authority.AssignmentAsk{VolumeID: "zz", ReplicaID: "r1", DataAddr: "127.0.0.1:29998", CtrlAddr: "127.0.0.1:29999", Intent: authority.IntentBind}); err != nil {
+		{name: "line refreshed", mutate: func(t *testing.T, r *idleRig) {
+			// The refresh the loop sends for a restarted holder, here with no
+			// heartbeat behind it: only the publisher's line moves.
+			line, ok := r.h.Publisher().VolumeAuthorityLine("v000")
+			if !ok {
+				t.Fatal("v000 has no line")
+			}
+			ask := authority.AssignmentAsk{VolumeID: "v000", ReplicaID: line.ReplicaID, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr, Intent: authority.IntentRefreshEndpoint, Incarnation: "refreshed",
+				ExpectCurrent: &authority.ExpectedLine{ReplicaID: line.ReplicaID, Epoch: line.Epoch, DataAddr: line.DataAddr, CtrlAddr: line.CtrlAddr}}
+			if err := r.h.ctrl.SubmitAssignmentAsk(ask); err != nil {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				if _, ok := r.h.Publisher().VolumeAuthorityLine("zz"); ok {
+				if got, _ := r.h.Publisher().VolumeAuthorityLine("v000"); got.Incarnation == "refreshed" {
 					return
 				}
 				if time.Now().After(deadline) {
-					t.Fatal("the line for zz was never minted")
+					t.Fatal("the refresh of v000 was never published")
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -340,11 +348,12 @@ func TestSkippedTickActsAtFormatReadPrune(t *testing.T) {
 	r := newIdleRig(t, 6, time.Minute)
 	r.h.format.v.Store(0)
 	r.h.formatFinalizing.Store(true) // admission level 1: reconcile consults reads
+	// A shorter reads window puts the prune well before every observation
+	// deadline (the freshness window), so only the prune can end the skip.
+	r.h.reads.mu.Lock()
+	r.h.reads.window = 30 * time.Second
+	r.h.reads.mu.Unlock()
 	r.h.reads.note("node-1", "ghost", "p", 1)
-	time.Sleep(20 * time.Millisecond)
-	for _, n := range []string{"node-0", "node-1", "node-2"} {
-		r.heartbeat(t, context.Background(), n) // observation deadlines move past the prune
-	}
 	clock := fakeLoopClock(r)
 	prune := r.h.reads.nextPrune(r.h.servedBy, []string{"node-1"})
 	if d := r.h.obs.Store().NextDeadline(); prune.IsZero() || !prune.Before(d) {
@@ -441,5 +450,24 @@ func TestIdleTicksSkipWithOneSilentRF1Volume(t *testing.T) {
 		if r.fullTick(t) {
 			t.Fatalf("idle tick %d ran the full pass with one silent RF1 volume present", i+1)
 		}
+	}
+}
+
+// The shadow check compares at all: on an idle cluster, ticks that would
+// skip run their full pass and are compared (the package's "no violation"
+// has this denominator at least).
+func TestShadowCheckComparesIdleTicks(t *testing.T) {
+	if !productLoopShadowCheck.Load() {
+		t.Skip("shadow check off")
+	}
+	r := newIdleRig(t, 6, time.Minute)
+	before := productLoopShadowCompared.Load()
+	for i := 0; i < 4; i++ {
+		if _, err := r.h.RunLifecycleProductTick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if productLoopShadowCompared.Load() == before {
+		t.Fatal("four idle ticks with the shadow check on made no comparison")
 	}
 }
