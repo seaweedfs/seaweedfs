@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 // CopyFromChunkViews copies chunk data with optional SSE decryption.
@@ -22,8 +23,12 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 		if sseType != filer_pb.SSEType_NONE {
 			return copyWithDecryption(filerSource, entry, writeFunc)
 		}
+		if entry.IsInRemoteOnly() {
+			glog.Warningf("skip copying remote-only file %q: its data is not cached locally", entry.Name)
+			return nil
+		}
 	}
-	return copyChunkViews(chunkViews, filerSource, writeFunc)
+	return copyChunkViews(chunkViews, filerSource.LookupFileId, writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
 }
 
 func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, writeFunc func(data []byte) error) error {
@@ -68,12 +73,20 @@ func CloseMaybeDecryptedReader(original, decrypted io.Reader) {
 	}
 }
 
-func copyChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerSource *source.FilerSource, writeFunc func(data []byte) error) error {
+func copyChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], lookupFileId wdclient.LookupFileIdFunctionType, writeFunc func(data []byte) error, fileSize int64) error {
 
+	var offset int64
 	for x := chunkViews.Front(); x != nil; x = x.Next {
 		chunk := x.Value
 
-		fileUrls, err := filerSource.LookupFileId(context.Background(), chunk.FileId)
+		if fileSize > 0 && offset < chunk.ViewOffset {
+			if err := writeBackupZeros(writeFunc, chunk.ViewOffset-offset); err != nil {
+				return err
+			}
+		}
+		offset = chunk.ViewOffset + int64(chunk.ViewSize)
+
+		fileUrls, err := lookupFileId(context.Background(), chunk.FileId)
 		if err != nil {
 			return err
 		}
@@ -100,6 +113,21 @@ func copyChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerSourc
 		if writeErr != nil {
 			return writeErr
 		}
+	}
+	return writeBackupZeros(writeFunc, fileSize-offset)
+}
+
+func writeBackupZeros(writeFunc func([]byte) error, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	zeros := make([]byte, min(size, 256*1024))
+	for size > 0 {
+		n := min(size, int64(len(zeros)))
+		if err := writeFunc(zeros[:n]); err != nil {
+			return err
+		}
+		size -= n
 	}
 	return nil
 }
