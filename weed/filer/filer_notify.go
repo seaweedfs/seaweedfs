@@ -531,9 +531,11 @@ func (m *logVolumeMisses) settled(key string, now time.Time) bool {
 	return now.Sub(miss.first) >= logVolumeMissGrace
 }
 
-func (m *logVolumeMisses) found(key string) {
+func (m *logVolumeMisses) found(keys ...string) {
 	m.mu.Lock()
-	delete(m.since, key)
+	for _, key := range keys {
+		delete(m.since, key)
+	}
 	m.mu.Unlock()
 }
 
