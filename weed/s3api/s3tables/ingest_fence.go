@@ -211,7 +211,7 @@ func CloseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePa
 			break
 		}
 		if !busy || attempt > 0 {
-			return nil, err
+			return nil, releaseUnconfirmed(ctx, client, hold, err)
 		}
 		// a fence left by a holder that is gone is released, then taken
 		recovered, err := RecoverFence(ctx, client, tablePath)
@@ -331,6 +331,24 @@ func ReleaseFence(ctx context.Context, client filer_pb.SeaweedFilerClient, table
 		return notFoundIsDone(err)
 	}
 	return nil
+}
+
+// releaseUnconfirmed releases the fence a failed acquisition may still
+// have written, when the table holds exactly that fence, and returns err.
+func releaseUnconfirmed(ctx context.Context, client filer_pb.SeaweedFilerClient, hold *FenceHold, err error) error {
+	if hold.State.Fence.State != FenceClosing {
+		return err
+	}
+	lookupCtx, cancel := fenceCleanupContext(ctx)
+	defer cancel()
+	entry, lookupErr := lookupCatalogEntry(lookupCtx, client, hold.Path)
+	if lookupErr != nil {
+		return err
+	}
+	if state, decodeErr := ingestStateOf(entry); decodeErr != nil || !sameIncarnation(state, hold.State) || state.Fence != hold.State.Fence {
+		return err
+	}
+	return releaseAfter(ctx, client, hold, err)
 }
 
 // fenceCleanupContext outlives the request's cancellation but not the

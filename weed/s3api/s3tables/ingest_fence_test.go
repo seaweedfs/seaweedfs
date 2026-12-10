@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -520,4 +521,26 @@ func TestDeleteDiscardsTheChannelOfTheClaimedRecord(t *testing.T) {
 	fs.OnLookup = nil
 	assert.Nil(t, fs.Get(nsPath, "t"))
 	assert.True(t, testChannels.wasDiscarded(lockName))
+}
+
+// An acquisition whose write landed while its reply and the check after it
+// were lost releases the fence it wrote.
+func TestFenceReleasesAnUnconfirmedAcquisition(t *testing.T) {
+	fs, tablePath, _ := startMarkedTable(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var lost atomic.Bool
+	fs.AfterCreate(func(*filer_pb.CreateEntryRequest, *filer_pb.CreateEntryResponse) error {
+		if lost.Swap(true) {
+			return nil
+		}
+		cancel()
+		return errors.New("reply lost")
+	})
+	t.Cleanup(func() { fs.AfterCreate(nil) })
+
+	_, err := CloseFence(ctx, fs.Client, tablePath, "alice", false, time.Second)
+	require.Error(t, err)
+	require.True(t, lost.Load())
+	assert.Equal(t, Fence{State: FenceOpen, Epoch: 1}, ingestOf(t, fs, "t").Fence)
 }
