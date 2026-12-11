@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -364,7 +365,14 @@ type baseMark struct {
 	// Past maxFailedFolds, bareSends keeps a send without its chunks, which
 	// sent holds.
 	sends     []*filer_pb.Entry
-	bareSends []*filer_pb.Entry
+	bareSends []bareSend
+}
+
+// bareSend is a send without its chunks, and the digest of those a read of
+// it takes (see visibleChunks).
+type bareSend struct {
+	entry   *filer_pb.Entry
+	visible [sha256.Size]byte
 }
 
 // sentChunks holds what the chunks such flushes sent add over base: the file
@@ -396,7 +404,7 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 			// Any other may be the stored one too.
 			m.sends = append(m.sends[:len(m.sends):len(m.sends)], proto.Clone(entry).(*filer_pb.Entry))
 			if len(m.sends) > maxFailedFolds {
-				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], withoutChunks(m.sends[1]))
+				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], withoutChunks(m.sends[1], m.folds))
 				m.sends = append(m.sends[:1:1], m.sends[2:]...)
 			}
 		}
@@ -420,13 +428,17 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 	})
 }
 
-// withoutChunks is e with no chunks, its size kept.
-func withoutChunks(e *filer_pb.Entry) *filer_pb.Entry {
+// withoutChunks is e with no chunks, its size kept, and the chunks a read of
+// it takes with the folds undone.
+func withoutChunks(e *filer_pb.Entry, folds []*chunkFold) bareSend {
 	bare := &filer_pb.Entry{Attributes: proto.Clone(e.GetAttributes()).(*filer_pb.FuseAttributes), Content: e.Content, Extended: e.Extended}
 	if bare.Attributes != nil {
 		bare.Attributes.FileSize = filer.FileSize(e)
 	}
-	return bare
+	for _, f := range folds {
+		e = f.unfold(e)
+	}
+	return bareSend{entry: bare, visible: visibleChunks(e.GetChunks())}
 }
 
 // holdsAll reports whether every chunk is one the failed flushes sent.
