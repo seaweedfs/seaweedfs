@@ -293,6 +293,14 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// A "dir/" key is kept as the directory's own entry, which holds a marker's
+	// inline body but not an object's data: a copy onto one came out an empty
+	// directory, and the chunks copied for it were left unreferenced.
+	if strings.HasSuffix(dstObject, "/") {
+		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+		return
+	}
+
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
