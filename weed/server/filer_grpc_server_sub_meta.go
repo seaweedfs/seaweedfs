@@ -362,11 +362,30 @@ var errHeldByPeerWatermark = fmt.Errorf("held by aggregated peer watermark: %w",
 // almost every event twice. A cursor equal to a sealed window's last entry
 // skips that window, though, so resuming at the held entry loses it when its
 // window seals during the hold. Ring timestamps are unique and increasing:
-// resume one before the held entry, which re-sends a delivered entry only when
-// the two are adjacent, and never below deliveredUpToTsNs (the gap machinery's
-// intentional skips raise it to the cursor).
+// resume one before the held entry, and never below deliveredUpToTsNs (the gap
+// machinery's intentional skips raise it to the cursor). That lands on the last
+// delivered entry when the two are adjacent, which is common: the ring stamps
+// an out-of-order arrival one past its newest entry. skipRingRedelivery drops
+// that entry on the re-read.
 func aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs int64) int64 {
 	return max(deliveredUpToTsNs, heldAtTsNs-1)
+}
+
+// skipRingRedelivery drops an entry stamped like the last one eachLogEntryFn
+// took: ring timestamps are unique, so it is that same entry, re-read by a
+// resume at its timestamp.
+func skipRingRedelivery(eachLogEntryFn log_buffer.EachLogEntryFuncType) log_buffer.EachLogEntryFuncType {
+	var deliveredTsNs int64
+	return func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if logEntry.TsNs == deliveredTsNs {
+			return false, nil
+		}
+		isDone, err := eachLogEntryFn(logEntry)
+		if !errors.Is(err, errHeldByPeerWatermark) {
+			deliveredTsNs = logEntry.TsNs
+		}
+		return isDone, err
+	}
 }
 
 // resolveAggReadHoldTsNs bounds how far an aggregated subscriber may read: a
@@ -841,7 +860,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		}
 		return isDone, err
 	}
-	memEachLogEntryFn := guardedEachLogEntryFn(holdMemTsNs)
+	memEachLogEntryFn := skipRingRedelivery(guardedEachLogEntryFn(holdMemTsNs))
 	// waitHeld pauses a held read until a peer reports further progress, or
 	// the retry interval elapses (a peer dropped past its grace, or a log file
 	// landing that no watermark covers). Arriving data is deliberately not a

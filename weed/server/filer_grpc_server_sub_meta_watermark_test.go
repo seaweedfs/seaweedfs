@@ -342,6 +342,55 @@ func TestAggMemoryHoldResumeSendsNothingTwice(t *testing.T) {
 	}
 }
 
+// TestAggMemoryHoldResumeAfterBumpedArrival: the ring stamps an out-of-order
+// arrival one past its newest entry, so a hold on it resumes at the entry
+// delivered just before. The resumed read must not send that entry again.
+func TestAggMemoryHoldResumeAfterBumpedArrival(t *testing.T) {
+	lb := log_buffer.NewLogBuffer("agg-mem-hold-bumped", 10*time.Minute, nil, nil, func() {})
+	defer lb.ShutdownLogBuffer()
+
+	ts1 := time.Now().Add(-time.Second).UnixNano()
+	for i, ts := range []int64{ts1, ts1 - 500} {
+		if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{TsNs: ts, Data: []byte{byte(i)}, Key: []byte("k"), Offset: int64(i)}); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+
+	holdTsNs := ts1
+	var heldAtTsNs, deliveredUpToTsNs int64
+	var delivered []int64
+	each := skipRingRedelivery(func(logEntry *filer_pb.LogEntry) (bool, error) {
+		if logEntry.TsNs > holdTsNs {
+			heldAtTsNs = logEntry.TsNs
+			return false, errHeldByPeerWatermark
+		}
+		delivered = append(delivered, logEntry.TsNs)
+		deliveredUpToTsNs = logEntry.TsNs
+		return false, nil
+	})
+	read := func(name string, from int64) []int64 {
+		t.Helper()
+		delivered = nil
+		_, _, err := lb.LoopProcessLogData(name, log_buffer.NewMessagePosition(from, gapResumeCursorOffset), 0, func() bool { return false }, each)
+		if err != nil && !errors.Is(err, errHeldByPeerWatermark) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return delivered
+	}
+
+	if got := read("first", ts1-1); len(got) != 1 || got[0] != ts1 || heldAtTsNs != ts1+1 {
+		t.Fatalf("first read: delivered %v held at %d, want [%d] held at %d", got, heldAtTsNs, ts1, ts1+1)
+	}
+	holdTsNs = ts1 + 1
+	resumeTsNs := aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs)
+	if resumeTsNs != ts1 {
+		t.Fatalf("resume at %d, want the last delivered entry %d", resumeTsNs, ts1)
+	}
+	if got := read("resume", resumeTsNs); len(got) != 1 || got[0] != ts1+1 {
+		t.Fatalf("resume: delivered %v, want [%d]", got, ts1+1)
+	}
+}
+
 func TestAggMemoryHoldResumeTsNsNeverBelowSkips(t *testing.T) {
 	for _, c := range []struct {
 		name                  string
