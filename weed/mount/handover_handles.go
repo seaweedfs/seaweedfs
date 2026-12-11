@@ -37,6 +37,8 @@ import (
 //	                            flushes are skipped, so it stays dirty for good and its entry, with
 //	                            the chunk list its uploads built, exists only in the handle.
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
+//	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
+//	nonAppendWrite              rebuilt: set, so the new process flushes the handle the ordinary way.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
@@ -57,6 +59,8 @@ func (fh *FileHandle) handoverBlocker() string {
 		return fmt.Sprintf("%s: holds a distributed lock", name)
 	case fh.dirtyPages.HasPendingUploads():
 		return fmt.Sprintf("%s: dirty pages or uploads in flight", name)
+	case fh.appendUnsettled:
+		return fmt.Sprintf("%s: an append of unknown outcome is not settled", name)
 	case fh.isDeleted:
 		// Never published again; its dirty flags cross as they are.
 	case fh.unpublishedCreate():
