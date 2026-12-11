@@ -374,7 +374,7 @@ func TestCreateWhoseAnswerWasLostKeepsTheRefusalWithoutProof(t *testing.T) {
 		{name: "a peer's utimes since", replace: func(e *filer_pb.Entry) { e.Attributes.Mtime += 60 }},
 		{name: "a peer's utimes since, within the second", replace: func(e *filer_pb.Entry) { e.Attributes.MtimeNs += 1000 }},
 		{name: "a peer's xattr since", replace: func(e *filer_pb.Entry) {
-			e.Extended = map[string][]byte{XATTR_PREFIX + "user.tag": []byte("theirs")}
+			e.Extended = map[string][]byte{"xattr-user.tag": []byte("theirs")}
 		}},
 		// S3 tagging changes no time.
 		{name: "an S3 tag since", replace: func(e *filer_pb.Entry) {
@@ -565,7 +565,7 @@ func TestCreateWhoseAnswerWasLostKeepsTheRefusalWhenNoFilerAnswers(t *testing.T)
 
 func TestStoredBySend(t *testing.T) {
 	sent := &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)},
-		Extended:   map[string][]byte{XATTR_PREFIX + "user.a": []byte("1")},
+		Extended:   map[string][]byte{"xattr-user.a": []byte("1")},
 		Attributes: &filer_pb.FuseAttributes{Inode: 42, Crtime: 7, Mtime: 8, FileMode: 0o644, Uid: 2000, Gid: 20, FileSize: 200}}
 	with := func(edit func(*filer_pb.Entry)) *filer_pb.Entry {
 		e := proto.Clone(sent).(*filer_pb.Entry)
@@ -608,9 +608,9 @@ func TestStoredBySend(t *testing.T) {
 		{"another size", with(func(e *filer_pb.Entry) { e.Attributes.FileSize = 300 }), false},
 		{"other inline content", with(func(e *filer_pb.Entry) { e.Content = []byte("x") }), false},
 		{"another mime", with(func(e *filer_pb.Entry) { e.Attributes.Mime = "text/plain" }), false},
-		{"another user xattr value", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.a"] = []byte("2") }), false},
-		{"a user xattr more", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.b"] = []byte("1") }), false},
-		{"a user xattr less", with(func(e *filer_pb.Entry) { delete(e.Extended, XATTR_PREFIX+"user.a") }), false},
+		{"another user xattr value", with(func(e *filer_pb.Entry) { e.Extended["xattr-user.a"] = []byte("2") }), false},
+		{"a user xattr more", with(func(e *filer_pb.Entry) { e.Extended["xattr-user.b"] = []byte("1") }), false},
+		{"a user xattr less", with(func(e *filer_pb.Entry) { delete(e.Extended, "xattr-user.a") }), false},
 		{"an S3 tag", with(func(e *filer_pb.Entry) { e.Extended["X-Amz-Tagging-k"] = []byte("v") }), false},
 		{"a hard link", with(func(e *filer_pb.Entry) { e.HardLinkId = []byte("h") }), false},
 		{"a remote object", with(func(e *filer_pb.Entry) { e.RemoteEntry = &filer_pb.RemoteEntry{} }), false},
