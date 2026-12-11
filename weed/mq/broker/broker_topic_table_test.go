@@ -1091,10 +1091,7 @@ func TestTopicCannotLeaveATableItsPolicyHides(t *testing.T) {
 
 func serveFiler(t *testing.T, server filer_pb.SeaweedFilerServer) pb.ServerAddress {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenGrpc(t)
 	grpcServer := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, server)
 	go grpcServer.Serve(listener)

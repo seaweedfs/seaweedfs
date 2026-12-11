@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"sort"
 	"testing"
 	"time"
@@ -25,10 +24,7 @@ import (
 )
 
 func startFollower(t *testing.T, srv mq_pb.SeaweedMessagingServer) (string, *grpc.Server) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenGrpc(t)
 	server := grpc.NewServer()
 	mq_pb.RegisterSeaweedMessagingServer(server, srv)
 	go server.Serve(listener)

@@ -53,10 +53,7 @@ func TestWithFilerClientSendsAdminToken(t *testing.T) {
 	t.Setenv("WEED_JWT_FILER_SIGNING_GRPC_KEY", string(key))
 	t.Setenv("WEED_JWT_FILER_SIGNING_KEY", "")
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listener := listenGrpc(t)
 	_, portText, err := net.SplitHostPort(listener.Addr().String())
 	if err != nil {
 		t.Fatalf("split listener address: %v", err)
