@@ -75,6 +75,23 @@ func TestNoReplaceRenameToFilerWithoutCheckIsRefusedBeforeSending(t *testing.T) 
 	}
 }
 
+// A filer upgraded under a running mount: the list read before it lacked the
+// check, and is read again once it is filerCapsRecheck old.
+func TestNoReplaceRenameRereadsCapabilitiesItLacked(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
+		t.Fatalf("RENAME_NOREPLACE to a filer without the check = %v, want EINVAL", got)
+	}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
+		t.Fatalf("RENAME_NOREPLACE right after the read = %v, want EINVAL from the kept list", got)
+	}
+	wfs.filerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE after the filer was upgraded = %v, want OK", got)
+	}
+}
+
 // A filer whose capabilities cannot be read is not one without the check:
 // EIO, not the EINVAL that sends the caller to a lookup-then-rename fallback.
 func TestNoReplaceRenameWhenCapabilitiesCannotBeReadFails(t *testing.T) {

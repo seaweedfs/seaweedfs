@@ -189,7 +189,7 @@ type WFS struct {
 	mount_pb.UnimplementedSeaweedMountServer
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
 	// until a read succeeds (see filerHasCapability).
-	filerCaps             atomic.Pointer[[]string]
+	filerCaps             atomic.Pointer[filerCapabilities]
 	option                *Option
 	metaCache             *meta_cache.MetaCache
 	stats                 statsCache
