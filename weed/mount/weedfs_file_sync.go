@@ -463,6 +463,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	if err == nil && fh.pageWrites.Load() == publication.writes {
 		fh.pendingAppend = false
+		fh.pendingAttrs = 0
 		fh.dirtyMetadata = false
 		fh.dirtyContent = false
 	}

@@ -44,7 +44,11 @@ type FileHandle struct {
 	nonAppendWrite bool
 	// appendUnsettled: an append went out and the entry after it could not be
 	// read; until one is adopted, no flush appends the handle's chunks again.
-	appendUnsettled       bool
+	appendUnsettled bool
+	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
+	// _MTIME, and pendingXattr) made while the handle was dirty, which its
+	// flush still publishes. An append flush publishes them after the append.
+	pendingAttrs          uint32
 	writebackContentError *atomic.Bool
 	dirtyMetadata         bool
 	dirtyContent          bool
@@ -589,6 +593,7 @@ func (fh *FileHandle) ResetDirtyPages() {
 	fh.dirtyMetadata = false
 	fh.dirtyContent = false
 	fh.pendingAppend = false
+	fh.pendingAttrs = 0
 	fh.contentType = ""
 }
 

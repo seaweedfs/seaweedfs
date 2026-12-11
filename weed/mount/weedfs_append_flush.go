@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -215,6 +216,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	}
 	var entry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
+	pending := fh.pendingAttrs
 	tail, empty, err := appendedChunks(base, entry)
 	if empty {
 		// Nothing past the base: no bytes to place, only attributes, which
@@ -277,10 +279,49 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		return true, &appendOutcomeError{err: err}
 	}
 	wfs.adoptAppendedEntry(fh, path, stored, version)
+	if pending != 0 {
+		// Attribute changes made since the base go out after the record:
+		// the ordinary flush publishes them over the adopted entry, with no
+		// chunk of its own to place.
+		reapplyPendingAttrs(fh, entry, pending)
+		if err == nil {
+			return false, nil
+		}
+	}
 	if err != nil {
 		return true, &appendOutcomeError{err: err}
 	}
 	return true, nil
+}
+
+// pendingXattr marks, in FileHandle.pendingAttrs, an extended attribute
+// changed while the handle was dirty.
+const pendingXattr uint32 = 1 << 31
+
+// reapplyPendingAttrs puts the attribute changes pending names back from
+// wanted, the handle's entry before the append, onto the adopted entry, and
+// leaves the handle dirty for the ordinary flush that publishes them.
+func reapplyPendingAttrs(fh *FileHandle, wanted *filer_pb.Entry, pending uint32) {
+	w := wanted.GetAttributes()
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		if pending&fuse.FATTR_MODE != 0 {
+			e.Attributes.FileMode = w.GetFileMode()
+		}
+		if pending&fuse.FATTR_UID != 0 {
+			e.Attributes.Uid = w.GetUid()
+		}
+		if pending&fuse.FATTR_GID != 0 {
+			e.Attributes.Gid = w.GetGid()
+		}
+		if pending&fuse.FATTR_MTIME != 0 {
+			e.Attributes.Mtime, e.Attributes.MtimeNs = w.GetMtime(), w.GetMtimeNs()
+		}
+		if pending&pendingXattr != 0 {
+			e.Extended = proto.Clone(wanted).(*filer_pb.Entry).Extended
+		}
+	})
+	fh.pendingAttrs = pending
+	fh.dirtyMetadata = true
 }
 
 // settleAppend reads the stored entry for a handle whose last append's outcome
