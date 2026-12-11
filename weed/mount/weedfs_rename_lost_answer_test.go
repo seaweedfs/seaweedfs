@@ -990,12 +990,13 @@ func TestRenameWhoseAnswerWasLostSucceedsForAFileItPublishedFirst(t *testing.T) 
 	checkMovedLocally(t, wfs, "tmp", "final", out.NodeId)
 }
 
-// Another client removes the new name while the mount reads the rename's
-// outcome. The removal reaches the mount while no inode here has the name, so
-// no handle, and its tombstone keeps the replay's older entry out. The moved
-// handle then gets the removal from the replay and is marked deleted, as an
-// unlink marks it, so its flushes publish nothing.
-func TestRenameReplayGivesARemovalSinceToTheMovedHandle(t *testing.T) {
+// Another client renames the new name away while the mount reads the
+// rename's outcome. The event reaches the mount while no inode here has the
+// name, so no handle, and its tombstone keeps the replay's older entry out.
+// A tombstone does not say whether the file was unlinked or renamed, nor
+// where to, so the moved handle is not marked deleted: marked, it would drop
+// the writes made through it.
+func TestRenameReplayDoesNotTakeANameVacatedSinceForAnUnlink(t *testing.T) {
 	store := newLostRenameStore()
 	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
 	fake.lose.Store(1)
@@ -1013,12 +1014,18 @@ func TestRenameReplayGivesARemovalSinceToTheMovedHandle(t *testing.T) {
 			return
 		}
 		once.Do(func() {
+			elsewhere := lostRenameFile("elsewhere", lostRenameInode)
+			elsewhere.CommitTsNs = 6000
 			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
-				Directory:         "/",
-				TsNs:              6000,
-				EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "final"}},
+				Directory: "/",
+				TsNs:      6000,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "final"},
+					NewEntry:      elsewhere,
+					NewParentPath: "/",
+				},
 			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
-				t.Errorf("apply the other client's removal: %v", err)
+				t.Errorf("apply the other client's rename: %v", err)
 			}
 			wfs.metaCache.WaitForEntryInvalidations()
 		})
@@ -1028,10 +1035,10 @@ func TestRenameReplayGivesARemovalSinceToTheMovedHandle(t *testing.T) {
 		t.Fatalf("rename = %v, want OK: the move landed", code)
 	}
 	wfs.metaCache.WaitForEntryInvalidations()
-	if !fh.isDeleted {
-		t.Fatal("the moved handle missed the removal of its name: its flush would publish there")
+	if fh.isDeleted {
+		t.Fatal("the moved handle was marked deleted for a name renamed away: its writes would be dropped")
 	}
 	if local, _, err := wfs.metaCache.FindEntry(context.Background(), "/final"); err == nil && local != nil {
-		t.Fatalf("local /final = %v, want the name removed", local)
+		t.Fatalf("local /final = %v, want the name vacated", local)
 	}
 }
