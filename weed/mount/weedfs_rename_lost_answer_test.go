@@ -1091,3 +1091,79 @@ func TestRenameReplayDoesNotTakeANameVacatedSinceForAnUnlink(t *testing.T) {
 		t.Fatalf("local /final = %v, want the name vacated", local)
 	}
 }
+
+// Another client renames the new name away and then moves or unlinks the file
+// at the name it went to, both while the mount reads the rename's outcome. The
+// moved handle follows each rename away and takes what happened at the last
+// name, as the events would have given it.
+func TestRenameReplayFollowsTheFileThroughLaterRenames(t *testing.T) {
+	for _, then := range []string{"renamed", "unlinked"} {
+		t.Run(then, func(t *testing.T) {
+			store := newLostRenameStore()
+			fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+			fake.lose.Store(1)
+			source := lostRenameFile("tmp", lostRenameInode)
+			source.CommitTsNs = 5000
+			wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+			wireLostRenameView(t, wfs, nil, source)
+			inode, _ := wfs.inodeToPath.GetInode("/tmp")
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
+			wfs.streamMutate = newStreamMutateMux(wfs)
+			t.Cleanup(wfs.streamMutate.Close)
+			apply := func(resp *filer_pb.SubscribeMetadataResponse) {
+				if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), resp, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Errorf("apply the other client's event: %v", err)
+				}
+			}
+			renamed := func(from, to string, tsNs int64) *filer_pb.SubscribeMetadataResponse {
+				moved := lostRenameFile(to, lostRenameInode)
+				moved.CommitTsNs = tsNs
+				return &filer_pb.SubscribeMetadataResponse{
+					Directory: "/",
+					TsNs:      tsNs,
+					EventNotification: &filer_pb.EventNotification{
+						OldEntry:      lostRenameFile(from, lostRenameInode),
+						NewEntry:      moved,
+						NewParentPath: "/",
+					},
+				}
+			}
+			var once sync.Once
+			fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+				if r.Name != "final" {
+					return
+				}
+				once.Do(func() {
+					apply(renamed("final", "elsewhere", 6000))
+					if then == "renamed" {
+						apply(renamed("elsewhere", "third", 7000))
+					} else {
+						apply(&filer_pb.SubscribeMetadataResponse{
+							Directory:         "/",
+							TsNs:              7000,
+							EventNotification: &filer_pb.EventNotification{OldEntry: lostRenameFile("elsewhere", lostRenameInode)},
+						})
+					}
+					wfs.metaCache.WaitForEntryInvalidations()
+				})
+			}
+
+			if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+				t.Fatalf("rename = %v, want OK: the move landed", code)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+			if then == "unlinked" {
+				if !fh.isDeleted {
+					t.Fatal("the moved handle missed the unlink of the name its file went to: its flush would publish there")
+				}
+				return
+			}
+			if fh.isDeleted {
+				t.Fatal("the moved handle was marked deleted for a file renamed away: its writes would be dropped")
+			}
+			if got, ok := wfs.inodeToPath.GetInode("/third"); !ok || got != inode {
+				t.Fatalf("/third maps to %d (%v), want the moved file's inode %d: the handle stopped at a vacated name", got, ok, inode)
+			}
+		})
+	}
+}
