@@ -186,10 +186,33 @@ func TestRefusedNoReplaceRenameKeepsWritebackFlush(t *testing.T) {
 	}
 }
 
-// A rename the filer refused moved nothing: an open handle of the source
-// publishes under its name again. After an outcome the mount cannot read (a
-// reply without the checked field, a failed store write), the rename may have
-// run and the handle stays marked.
+// With the writeback cache, a change made through a handle left open across
+// a rename is published by the deferred flush after close, under the new name.
+func TestRenamedOpenHandleKeepsWritebackFlush(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	wfs.option.WritebackCache = true
+	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
+	fh.RememberPath("/checkpoints/a")
+	fh.writebackContentError = new(atomic.Bool)
+	if got := renameWithFlags(wfs, dir, "a", "c", 0); got != fuse.OK {
+		t.Fatalf("rename a to c = %v, want OK", got)
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+	fh.dirtyMetadata = true
+	wfs.completeAsyncFlush(fh)
+	if c := fake.stored("/checkpoints/c"); c.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("c at the filer after the deferred flush = %v, want mode 0600: the flush after the rename published nothing", c.GetAttributes())
+	}
+	if a := fake.stored("/checkpoints/a"); a != nil {
+		t.Fatalf("a = %v after the rename, want it gone", a)
+	}
+}
+
+// Once the rename is refused or applied here, an open handle of the source
+// publishes again, under whichever name it has. After a failure the mount
+// cannot read (a failed store write), the rename may have run and the handle
+// stays marked.
 func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -209,7 +232,8 @@ func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 		{"target not a directory", 0, "c", func(f *renameRaceFiler) {
 			f.refuseRename = status.Error(codes.FailedPrecondition, "/checkpoints/c not directory")
 		}, fuse.ENOTDIR, false},
-		{"reply without the checked field", RenameNoReplace, "c", func(f *renameRaceFiler) { f.uncheckedReply = true }, fuse.EIO, true},
+		{"moved", 0, "c", nil, fuse.OK, false},
+		{"reply without the checked field", RenameNoReplace, "c", func(f *renameRaceFiler) { f.uncheckedReply = true }, fuse.EIO, false},
 		{"store write failed", 0, "c", func(f *renameRaceFiler) { f.failRenames = true }, fuse.EIO, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
