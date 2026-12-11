@@ -384,6 +384,55 @@ func TestRenameReplayKeepsANewerWriteToTheDestination(t *testing.T) {
 	}
 }
 
+// The move landed; while the mount checks its outcome, another client
+// creates a file at the old name, and the moved file is written again (its
+// commit stamp now past the move's). The replay keeps both: the old name goes
+// only while the mount still holds the moved file there.
+func TestRenameReplayLeavesAFileCreatedAtTheOldNameSince(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	recreated := lostRenameFile("tmp", lostRenameInode+1)
+	recreated.CommitTsNs = 5500
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "tmp" {
+			return
+		}
+		// The source lookup has answered that the old name is free.
+		once.Do(func() {
+			store.mu.Lock()
+			store.entries["/tmp"] = proto.Clone(recreated).(*filer_pb.Entry)
+			store.entries["/final"].CommitTsNs = 6000
+			store.mu.Unlock()
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory:         "/",
+				TsNs:              recreated.CommitTsNs,
+				EventNotification: &filer_pb.EventNotification{NewEntry: recreated, NewParentPath: "/"},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the peer's create: %v", err)
+			}
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	ctx := context.Background()
+	if local, _, err := wfs.metaCache.FindEntry(ctx, "/tmp"); err != nil || local == nil || local.Inode != lostRenameInode+1 {
+		t.Fatalf("local /tmp = %v (%v), want the file created there since", local, err)
+	}
+	if local, _, err := wfs.metaCache.FindEntry(ctx, "/final"); err != nil || local == nil || local.Inode != lostRenameInode {
+		t.Fatalf("local /final = %v (%v), want the moved file", local, err)
+	}
+}
+
 // renameOutcome asks again by itself and within its bound: a filer that
 // refuses connections must not add RetryOnError's sleeps of a second and
 // more to a rename that is already late.
