@@ -301,33 +301,13 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, scCode)
 			return
 		}
-		// mkdir replaces this entry outright, so a lock recorded on the entry itself
-		// is what stands in the way -- not the latest version, which a versioned
-		// write of the same key is free to add to. Check it under the same lock the
-		// marker delete takes, so the entry cannot change in between.
+		// The marker replaces the entry at the path, which is checked under the
+		// same lock the marker delete takes.
 		markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
-			if !objectLockEnabled {
-				return s3err.ErrNone
-			}
-			// mkdir replaces the entry on the default filer, so the lock check
-			// must read there too — a routed read can miss a marker the owner
-			// has not received yet.
-			existing, existErr := s3a.getEntry(fullDirPath, entryName)
-			if errors.Is(existErr, filer_pb.ErrNotFound) {
-				return s3err.ErrNone
-			}
-			if existErr != nil {
-				glog.Errorf("PutObjectHandler: cannot read existing marker %s/%s: %v", bucket, object, existErr)
-				return s3err.ErrInternalError
-			}
-			if lockErr := s3a.enforceObjectLockOnEntry(existing, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); lockErr != nil {
-				glog.V(2).Infof("PutObjectHandler: object lock permissions check failed for %s/%s: %v", bucket, object, lockErr)
-				return s3err.ErrAccessDenied
-			}
-			return s3err.ErrNone
+			return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 		}, func() s3err.ErrorCode {
-			if err := s3a.mkdir(
-				fullDirPath, entryName,
+			if err := s3a.mkdirIf(
+				fullDirPath, entryName, directoryMarkerCondition(),
 				func(entry *filer_pb.Entry) {
 					if objectContentType == "" {
 						objectContentType = s3_constants.FolderMimeType
@@ -360,7 +340,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 						glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
 					}
 				}); err != nil {
-				return filerErrorToS3Error(err)
+				return directoryMarkerWriteError(err)
 			}
 			return s3err.ErrNone
 		})
