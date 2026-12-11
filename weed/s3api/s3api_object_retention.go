@@ -339,10 +339,10 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 }
 
 // setObjectRetention sets object retention configuration
-func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool) error {
+func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool) (*filer_pb.Entry, error) {
 	entry, entryPath, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Check if object is already under retention
@@ -353,12 +353,12 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 				// Attempting to change retention mode
 				if string(existingMode) == s3_constants.RetentionModeCompliance {
 					// Cannot change compliance mode retention without bypass
-					return ErrComplianceModeActive
+					return nil, ErrComplianceModeActive
 				}
 
 				if string(existingMode) == s3_constants.RetentionModeGovernance && !bypassGovernance {
 					// Cannot change governance mode retention without bypass
-					return ErrGovernanceModeActive
+					return nil, ErrGovernanceModeActive
 				}
 			}
 
@@ -371,12 +371,12 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 						// Attempting to decrease retention period
 						if string(existingMode) == s3_constants.RetentionModeCompliance {
 							// Cannot decrease compliance mode retention without bypass
-							return ErrComplianceModeActive
+							return nil, ErrComplianceModeActive
 						}
 
 						if string(existingMode) == s3_constants.RetentionModeGovernance && !bypassGovernance {
 							// Cannot decrease governance mode retention without bypass
-							return ErrGovernanceModeActive
+							return nil, ErrGovernanceModeActive
 						}
 					}
 
@@ -411,7 +411,10 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 	// overwrite each other's Extended map changes.
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), entryPath).DirAndName()
 	entry.Name = name
-	return s3a.updateEntry(dir, entry)
+	if err := s3a.updateEntry(dir, entry); err != nil {
+		return nil, err
+	}
+	return entry, nil
 }
 
 // ====================================================================

@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 )
 
@@ -49,7 +50,8 @@ func (s3a *S3ApiServer) PutObjectRetentionHandler(w http.ResponseWriter, r *http
 	}
 
 	// Set retention on the object
-	if err := s3a.setObjectRetention(bucket, object, versionId, retention, governanceBypassAllowed); err != nil {
+	entry, err := s3a.setObjectRetention(bucket, object, versionId, retention, governanceBypassAllowed)
+	if err != nil {
 		glog.Errorf("PutObjectRetentionHandler: failed to set retention: %v", err)
 
 		// Handle specific error cases
@@ -75,6 +77,8 @@ func (s3a *S3ApiServer) PutObjectRetentionHandler(w http.ResponseWriter, r *http
 
 	// Record metrics
 	stats_collect.RecordBucketActiveTime(bucket)
+	// the in-place update returns no filer stamp, so the event takes the gateway's clock
+	s3a.publishObjectUpdate(r, s3notification.EventObjectRetentionPut, bucket, object, versionId, entry, 0)
 
 	// Return success (HTTP 200 with no body)
 	w.WriteHeader(http.StatusOK)

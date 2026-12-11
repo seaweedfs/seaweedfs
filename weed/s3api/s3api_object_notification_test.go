@@ -89,6 +89,8 @@ const testObjectNotificationXML = `<NotificationConfiguration>
   <QueueConfiguration><Id>removed</Id><Queue>arn:aws:sqs:::raw</Queue><Event>s3:ObjectRemoved:*</Event></QueueConfiguration>
   <QueueConfiguration><Id>stale</Id><Queue>arn:aws:sqs:::removed-target</Queue><Event>s3:ObjectCreated:*</Event>
     <Filter><S3Key><FilterRule><Name>prefix</Name><Value>stale/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
+  <QueueConfiguration><Id>changes</Id><Queue>arn:aws:sqs:::raw</Queue>
+    <Event>s3:ObjectTagging:*</Event><Event>s3:ObjectAcl:Put</Event><Event>s3:ObjectRetention:Put</Event></QueueConfiguration>
 </NotificationConfiguration>`
 
 // withNotifications gives s3a bucket b with testObjectNotificationXML, the
@@ -557,4 +559,118 @@ func TestPostPolicyBucketHandlerPublishesObjectCreatedPost(t *testing.T) {
 	require.Equal(t, "ObjectCreated:Post", record.Name)
 	require.Equal(t, int64(len("posted")), *record.Size)
 	require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
+}
+
+// putObjectThroughHandler writes object with body through the PUT handler.
+func putObjectThroughHandler(t *testing.T, s3a *S3ApiServer, object, body string) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s3a.PutObjectHandler(w, objectRequest(http.MethodPut, object, "", body))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+func TestObjectTaggingHandlersPublishTaggingEvents(t *testing.T) {
+	s3a, filerImpl, publisher := routedNotificationServer(t, "")
+	putObjectThroughHandler(t, s3a, "meta/t", "tagged")
+
+	tagging := `<Tagging><TagSet><Tag><Key>color</Key><Value>red</Value></Tag></TagSet></Tagging>`
+	w := httptest.NewRecorder()
+	s3a.PutObjectTaggingHandler(w, objectRequest(http.MethodPut, "meta/t", "tagging", tagging))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	record := publishedRecords(t, publisher)["changes"]
+	require.Equal(t, "ObjectTagging:Put", record.Name)
+	require.Equal(t, "meta/t", record.Key)
+	require.Equal(t, int64(len("tagged")), *record.Size)
+	sum := md5.Sum([]byte("tagged"))
+	require.Equal(t, hex.EncodeToString(sum[:]), record.ETag)
+	require.Equal(t, filerImpl.lastStamp(), record.Sequencer, "the tag update's filer stamp")
+
+	w = httptest.NewRecorder()
+	s3a.DeleteObjectTaggingHandler(w, objectRequest(http.MethodDelete, "meta/t", "tagging", ""))
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	record = publishedRecords(t, publisher)["changes"]
+	require.Equal(t, "ObjectTagging:Delete", record.Name)
+	require.Equal(t, filerImpl.lastStamp(), record.Sequencer)
+}
+
+func TestPutObjectAclHandlerPublishesOnlyAChange(t *testing.T) {
+	s3a, _, publisher := routedNotificationServer(t, "")
+	putObjectThroughHandler(t, s3a, "meta/a", "acl")
+	countAcl := func() int {
+		n := 0
+		for _, m := range publisher.published() {
+			if m.Value.Fields[s3notification.ColumnEventName].GetStringValue() == "ObjectAcl:Put" {
+				n++
+			}
+		}
+		return n
+	}
+
+	for i, want := range []int{1, 1} {
+		r := objectRequest(http.MethodPut, "meta/a", "acl", "")
+		r.Body = http.NoBody
+		r.Header.Set(s3_constants.AmzCannedAcl, "authenticated-read")
+		w := httptest.NewRecorder()
+		s3a.PutObjectAclHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, want, countAcl(), "after PutObjectAcl %d", i+1)
+	}
+}
+
+func TestPutObjectRetentionHandlerPublishesRetention(t *testing.T) {
+	s3a, _, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
+	config, _ := s3a.bucketConfigCache.Get("b")
+	config.ObjectLockConfig = &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}
+	putObjectThroughHandler(t, s3a, "meta/r", "locked")
+
+	until := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	body := `<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>` + until + `</RetainUntilDate></Retention>`
+	w := httptest.NewRecorder()
+	s3a.PutObjectRetentionHandler(w, objectRequest(http.MethodPut, "meta/r", "retention", body))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	record := publishedRecords(t, publisher)["changes"]
+	require.Equal(t, "ObjectRetention:Put", record.Name)
+	require.Equal(t, "meta/r", record.Key)
+	require.Equal(t, int64(len("locked")), *record.Size)
+	require.NotEmpty(t, record.VersionID)
+}
+
+// AtomicRenameEntry moves the entry within the fake's map.
+func (f *stampingFiler) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	oldPath, newPath := req.OldDirectory+"/"+req.OldName, req.NewDirectory+"/"+req.NewName
+	entry, ok := f.entries[oldPath]
+	if !ok {
+		return nil, filer_pb.ErrNotFound
+	}
+	delete(f.entries, oldPath)
+	entry.Name = req.NewName
+	f.entries[newPath] = entry
+	return &filer_pb.AtomicRenameEntryResponse{}, nil
+}
+
+func TestRenameObjectHandlerPublishesRemovedAndCreated(t *testing.T) {
+	s3a, _, publisher := routedNotificationServer(t, "")
+	putObjectThroughHandler(t, s3a, "in/from", "moved")
+	publisher.mu.Lock()
+	publisher.messages = nil
+	publisher.mu.Unlock()
+
+	r := objectRequest(http.MethodPut, "in/to", "renameObject", "")
+	r.Header.Set(s3_constants.AmzRenameSource, "in/from")
+	w := httptest.NewRecorder()
+	s3a.RenameObjectHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	records := publishedRecords(t, publisher)
+	require.Len(t, records, 2)
+	require.Equal(t, "ObjectRemoved:Delete", records["removed"].Name)
+	require.Equal(t, "in/from", records["removed"].Key)
+	created := records["created-in"]
+	require.Equal(t, "ObjectCreated:Put", created.Name)
+	require.Equal(t, "in/to", created.Key)
+	require.Equal(t, int64(len("moved")), *created.Size)
+	sum := md5.Sum([]byte("moved"))
+	require.Equal(t, hex.EncodeToString(sum[:]), created.ETag)
 }

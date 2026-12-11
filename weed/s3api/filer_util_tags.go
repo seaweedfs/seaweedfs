@@ -35,9 +35,11 @@ func (s3a *S3ApiServer) getTags(parentDirectoryPath string, entryName string) (t
 	return
 }
 
-func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, tags map[string]string) (err error) {
+// setTags replaces the entry's tags and returns the entry as updated, with the
+// filer's stamp of the update.
+func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, tags map[string]string) (entry *filer_pb.Entry, logTsNs int64, err error) {
 
-	return s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
+	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
 
 		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: parentDirectoryPath,
@@ -60,20 +62,26 @@ func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath stri
 			resp.Entry.Extended[S3TAG_PREFIX+k] = []byte(v)
 		}
 
-		return filer_pb.UpdateEntry(context.Background(), client, &filer_pb.UpdateEntryRequest{
+		updated, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
 			Directory:          parentDirectoryPath,
 			Entry:              resp.Entry,
 			IsFromOtherCluster: false,
 			Signatures:         nil,
 		})
-
+		if err != nil {
+			return err
+		}
+		entry, logTsNs = resp.Entry, updated.GetLogTsNs()
+		return nil
 	})
-
+	return entry, logTsNs, err
 }
 
-func (s3a *S3ApiServer) rmTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string) (err error) {
+// rmTags removes the entry's tags and returns the entry as updated, with the
+// filer's stamp of the update; entry is nil when there were no tags to remove.
+func (s3a *S3ApiServer) rmTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string) (entry *filer_pb.Entry, logTsNs int64, err error) {
 
-	return s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
+	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
 
 		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: parentDirectoryPath,
@@ -95,13 +103,17 @@ func (s3a *S3ApiServer) rmTags(owner pb.ServerAddress, parentDirectoryPath strin
 			return nil
 		}
 
-		return filer_pb.UpdateEntry(context.Background(), client, &filer_pb.UpdateEntryRequest{
+		updated, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
 			Directory:          parentDirectoryPath,
 			Entry:              resp.Entry,
 			IsFromOtherCluster: false,
 			Signatures:         nil,
 		})
-
+		if err != nil {
+			return err
+		}
+		entry, logTsNs = resp.Entry, updated.GetLogTsNs()
+		return nil
 	})
-
+	return entry, logTsNs, err
 }
