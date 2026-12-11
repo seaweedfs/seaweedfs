@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
@@ -87,6 +88,8 @@ const testObjectNotificationXML = `<NotificationConfiguration>
   <QueueConfiguration><Id>puts</Id><Queue>arn:aws:sqs:::orders</Queue><Event>s3:ObjectCreated:Put</Event>
     <Filter><S3Key><FilterRule><Name>prefix</Name><Value>out/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
   <QueueConfiguration><Id>removed</Id><Queue>arn:aws:sqs:::raw</Queue><Event>s3:ObjectRemoved:*</Event></QueueConfiguration>
+  <QueueConfiguration><Id>multipart</Id><Queue>arn:aws:sqs:::raw</Queue><Event>s3:MultipartUpload:*</Event><Event>s3:ObjectCreated:CompleteMultipartUpload</Event>
+    <Filter><S3Key><FilterRule><Name>prefix</Name><Value>parts/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
   <QueueConfiguration><Id>stale</Id><Queue>arn:aws:sqs:::removed-target</Queue><Event>s3:ObjectCreated:*</Event>
     <Filter><S3Key><FilterRule><Name>prefix</Name><Value>stale/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
 </NotificationConfiguration>`
@@ -425,6 +428,111 @@ func TestCompleteMultipartUploadHandlerPublishesObjectCreated(t *testing.T) {
 			require.Len(t, publisher.published(), 1, "a retried completion must not publish again")
 		})
 	}
+}
+
+// multipartRecords are the published records of the multipart rule, in order.
+func multipartRecords(publisher *fakeNotificationPublisher) []*schema_pb.RecordValue {
+	var records []*schema_pb.RecordValue
+	for _, m := range publisher.published() {
+		if m.Value.Fields[s3notification.ColumnConfigurationID].GetStringValue() == "multipart" {
+			records = append(records, m.Value)
+		}
+	}
+	return records
+}
+
+func TestMultipartUploadPublishesItsPartsAndCompletion(t *testing.T) {
+	s3a, filerImpl, publisher := routedNotificationServer(t, "")
+	filerImpl.entries["/buckets/b/src"] = &filer_pb.Entry{
+		Name: "src", Content: []byte("copied part"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: uint64(len("copied part"))},
+	}
+	out, code := s3a.createMultipartUpload(objectRequest(http.MethodPost, "parts/big", "uploads", ""),
+		&s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("parts/big")})
+	require.Equal(t, s3err.ErrNone, code)
+	uploadID := *out.UploadId
+
+	w := httptest.NewRecorder()
+	s3a.PutObjectPartHandler(w, objectRequest(http.MethodPut, "parts/big", "partNumber=1&uploadId="+uploadID, "uploaded part"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Len(t, w.Header()["ETag"], 1)
+	uploadedETag := w.Header()["ETag"][0]
+	partStamp := filerImpl.lastStamp()
+
+	// an inline source is re-read through the stream path, a chunked one copies its chunks
+	filerImpl.volume.mu.Lock()
+	filerImpl.volume.stored["7,01637037d6"] = []byte("chunked part")
+	filerImpl.volume.mu.Unlock()
+	filerImpl.entries["/buckets/b/chunked-src"] = &filer_pb.Entry{
+		Name:       "chunked-src",
+		Chunks:     []*filer_pb.FileChunk{{FileId: "7,01637037d6", Size: uint64(len("chunked part")), ModifiedTsNs: 1}},
+		Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: uint64(len("chunked part"))},
+	}
+	var copiedETags []string
+	for i, source := range []string{"/b/src", "/b/chunked-src"} {
+		copyPart := objectRequest(http.MethodPut, "parts/big", fmt.Sprintf("partNumber=%d&uploadId=%s", i+2, uploadID), "")
+		copyPart.Header.Set("X-Amz-Copy-Source", source)
+		w = httptest.NewRecorder()
+		s3a.CopyObjectPartHandler(w, copyPart)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Len(t, w.Header()["ETag"], 1)
+		copiedETags = append(copiedETags, w.Header()["ETag"][0])
+	}
+
+	// one part: a part before the last must be 5 MiB
+	body := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + uploadedETag + `</ETag></Part></CompleteMultipartUpload>`
+	w = httptest.NewRecorder()
+	s3a.CompleteMultipartUploadHandler(w, objectRequest(http.MethodPost, "parts/big", "uploadId="+uploadID, body))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	records := multipartRecords(publisher)
+	require.Len(t, records, 4)
+	str := func(r *schema_pb.RecordValue, column string) string { return r.Fields[column].GetStringValue() }
+	for i, want := range []struct {
+		name, etag string
+		number     int32
+		size       int64
+	}{
+		{"MultipartUpload:PartUploaded", uploadedETag, 1, int64(len("uploaded part"))},
+		{"MultipartUpload:PartCopied", copiedETags[0], 2, int64(len("copied part"))},
+		{"MultipartUpload:PartCopied", copiedETags[1], 3, int64(len("chunked part"))},
+	} {
+		r := records[i]
+		require.Equal(t, want.name, str(r, s3notification.ColumnEventName))
+		require.Equal(t, "parts/big", str(r, s3notification.ColumnObjectKey))
+		require.Equal(t, uploadID, str(r, s3notification.ColumnUploadID))
+		require.Equal(t, want.number, r.Fields[s3notification.ColumnPartNumber].GetInt32Value())
+		require.Equal(t, want.size, r.Fields[s3notification.ColumnPartSize].GetInt64Value())
+		require.Equal(t, strings.Trim(want.etag, `"`), str(r, s3notification.ColumnPartETag))
+		_, hasSize := r.Fields[s3notification.ColumnObjectSize]
+		require.False(t, hasSize, "a part event has no object size")
+	}
+	require.Equal(t, partStamp, records[0].Fields[s3notification.ColumnSequencer].GetInt64Value(), "the part's filer stamp")
+	require.Equal(t, "ObjectCreated:CompleteMultipartUpload", str(records[3], s3notification.ColumnEventName))
+	require.Equal(t, uploadID, str(records[3], s3notification.ColumnUploadID))
+	_, hasPart := records[3].Fields[s3notification.ColumnPartNumber]
+	require.False(t, hasPart, "a completion names no part")
+}
+
+func TestAbortMultipartUploadPublishesAborted(t *testing.T) {
+	s3a, _, publisher := routedNotificationServer(t, "")
+	out, code := s3a.createMultipartUpload(objectRequest(http.MethodPost, "parts/gone", "uploads", ""),
+		&s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("parts/gone")})
+	require.Equal(t, s3err.ErrNone, code)
+
+	w := httptest.NewRecorder()
+	s3a.AbortMultipartUploadHandler(w, objectRequest(http.MethodDelete, "parts/gone", "uploadId="+*out.UploadId, ""))
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	records := multipartRecords(publisher)
+	require.Len(t, records, 1)
+	require.Equal(t, "MultipartUpload:Aborted", records[0].Fields[s3notification.ColumnEventName].GetStringValue())
+	require.Equal(t, *out.UploadId, records[0].Fields[s3notification.ColumnUploadID].GetStringValue())
+
+	// aborting an upload that is gone publishes nothing
+	w = httptest.NewRecorder()
+	s3a.AbortMultipartUploadHandler(w, objectRequest(http.MethodDelete, "parts/gone", "uploadId="+*out.UploadId, ""))
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	require.Len(t, multipartRecords(publisher), 1)
 }
 
 func TestRemovedEventName(t *testing.T) {
