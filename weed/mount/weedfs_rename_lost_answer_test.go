@@ -443,6 +443,40 @@ func TestRenameReplayLeavesAFileCreatedAtTheOldNameSince(t *testing.T) {
 	}
 }
 
+// The mount holds the source as content no log position describes, as a
+// write applied without a stamp leaves it. The replay removes the old name at
+// the source's own commit all the same: unstamped, the removal would take what
+// an event queued ahead of it put at the name since, and a delayed copy of the
+// source's own write would bring the name back.
+func TestRenameReplayRemovesAnUnversionedSourceAtItsStamp(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	ctx := context.Background()
+	if _, version, err := wfs.metaCache.FindEntry(ctx, "/tmp"); err != nil || version != 0 {
+		t.Fatalf("seeded /tmp at version %d (%v), want it unversioned", version, err)
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if err := wfs.metaCache.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+		Directory:         "/",
+		TsNs:              source.CommitTsNs,
+		EventNotification: &filer_pb.EventNotification{NewEntry: source, NewParentPath: "/"},
+	}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply the delayed write: %v", err)
+	}
+	if local, _, err := wfs.metaCache.FindEntry(ctx, "/tmp"); err == nil && local != nil {
+		t.Fatal("a delayed copy of the source's write brought the old name back")
+	}
+}
+
 // The table numbers a file apart from another it knows that was created at
 // the same path in the same second, so the source's inode here can differ
 // from its stored one. The replay moves the inode this mount has for the
