@@ -236,6 +236,7 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 		s3a.publishObjectEvent(r, s3notification.Event{
 			Name: s3notification.EventObjectCreatedCompleteMultipartUpload, Bucket: bucket, Key: object,
 			Size: size, ETag: aws.StringValue(response.ETag), VersionID: aws.StringValue(response.VersionId), LogTsNs: logTsNs,
+			UploadID: uploadID,
 		})
 	}
 
@@ -268,7 +269,7 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	response, errCode := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
+	freed, errCode := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(bucket),
 		Key:      objectKey(aws.String(object)),
 		UploadId: aws.String(uploadID),
@@ -279,7 +280,14 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	glog.V(3).Info("AbortMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)))
+	glog.V(3).Infof("AbortMultipartUploadHandler %s/%s upload %s freed %v", bucket, object, uploadID, freed)
+	// an upload a racing completion committed was not aborted; removing the
+	// upload directory returns no filer stamp, so the event takes the gateway's clock
+	if freed {
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventMultipartUploadAborted, Bucket: bucket, Key: object, UploadID: uploadID,
+		})
+	}
 
 	//https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
@@ -544,6 +552,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 	// start the TTL clock before CompleteMultipartUpload ever assembled
 	// the object. filer.conf storage rules are the opposite case: they
 	// place the bytes the part becomes, so they resolve against the object.
+	r, commit := withObjectCommit(r)
 	etag, errCode, sseMetadata := s3a.putToFiler(withMultipartPart(r, s3a.uploadFiler(bucket, object)), filePath, dataReader, bucket, "", partID, 0, nil, false, s3a.toFilerPath(bucket, object))
 	if errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectPart: putToFiler failed with error code %v for bucket=%s, object=%s, partNumber=%d",
@@ -559,6 +568,11 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 
 	glog.V(2).Infof("PutObjectPart: SUCCESS - bucket=%s, object=%s, partNumber=%d, etag=%s, sseType=%s",
 		bucket, object, partID, etag, sseMetadata.SSEType)
+	logTsNs, size := commit.noted()
+	s3a.publishObjectEvent(r, s3notification.Event{
+		Name: s3notification.EventMultipartUploadPartUploaded, Bucket: bucket, Key: object, LogTsNs: logTsNs,
+		UploadID: uploadID, PartNumber: int32(partID), PartSize: size, PartETag: etag,
+	})
 
 	setEtag(w, etag)
 

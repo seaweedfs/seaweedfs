@@ -36,6 +36,8 @@ type PlacementIntent struct {
 
 // PlacementIntentStore persists one placement intent per volume.
 type PlacementIntentStore struct {
+	// rev counts committed changes (Revision).
+	rev                  changeCount
 	mu                   sync.Mutex
 	dir                  string
 	writeErr             error // failed persistence requires reopen before another mutation
@@ -81,6 +83,7 @@ func OpenPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 	}
 	for volume, rec := range s.records {
 		s.published.Store(volume, copyPlacementIntent(rec))
+		s.rev.bump()
 	}
 	return s, nil
 }
@@ -107,6 +110,7 @@ func (s *PlacementIntentStore) ApplyPlan(plan PlacementPlan) (PlacementIntent, e
 	}
 	s.records[intent.VolumeID] = intent
 	s.published.Store(intent.VolumeID, copyPlacementIntent(intent))
+	s.rev.bump()
 	return copyPlacementIntent(intent), nil
 }
 
@@ -126,6 +130,7 @@ func (s *PlacementIntentStore) DeletePlacement(volumeID string) error {
 	}
 	delete(s.records, volumeID)
 	s.published.Delete(volumeID)
+	s.rev.bump()
 	return nil
 }
 
@@ -314,6 +319,7 @@ func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
 		intent := changed[id]
 		s.records[id] = intent
 		s.published.Store(id, copyPlacementIntent(intent))
+		s.rev.bump()
 	}
 	return nil
 }

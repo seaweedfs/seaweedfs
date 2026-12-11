@@ -97,6 +97,11 @@ var ErrClosed = errors.New("metadata cache is shut down")
 type MetadataResponseApplyOptions struct {
 	NotifyDirectories bool
 	InvalidateEntries bool
+	// OldEntryIs, when set, has the event vacate its old path only while the
+	// entry cached there passes it, checked under the lock the removal runs
+	// under: a removal no log position gates would otherwise take a file
+	// another event put at the path since.
+	OldEntryIs func(cached *filer_pb.Entry) bool
 	// renamedTo is where a rename moved its file when the event is the delete
 	// half split off it (see splitRenameDestination): alone, the half reads as
 	// an unlink.
@@ -118,8 +123,10 @@ type directoryBuildState struct {
 	// removals the rebuild wipe declined as being of another file than the
 	// one cached; the replay checks them again against what it finds
 	declinedRemovals map[*filer_pb.SubscribeMetadataResponse]struct{}
-	// where the rename went of each delete half split off one
-	renamedTo map[*filer_pb.SubscribeMetadataResponse]util.FullPath
+	// what a buffered event's replay keeps of the options it came with: the
+	// check of the entry it vacates, and where the rename went of a delete
+	// half split off one
+	replayOptions map[*filer_pb.SubscribeMetadataResponse]MetadataResponseApplyOptions
 	// discarded is set when the listing can no longer be trusted, for example
 	// after the mount's filer grant narrowed: the build must not publish it
 	discarded bool
@@ -1241,7 +1248,7 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
 	if len(bufferedEvents) == 0 {
-		err := mc.applyMetadataResponseDirect(ctx, resp, options, false)
+		_, err := mc.applyMetadataResponseDirect(ctx, resp, options, false)
 		if err != nil {
 			mc.dropListingsOf(resp, options)
 		}
@@ -1250,7 +1257,7 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	var immediateErr error
 	for _, immediateEvent := range immediateEvents {
-		if immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{renamedTo: splitRenameDestination(resp, immediateEvent)}, false); immediateErr != nil {
+		if _, immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, replayOptionsOf(resp, immediateEvent, options), false); immediateErr != nil {
 			break
 		}
 	}
@@ -1271,14 +1278,14 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 		}
 		state.bufferedEvents = append(state.bufferedEvents, events...)
 		for _, event := range events {
-			if renamedTo := splitRenameDestination(resp, event); renamedTo != "" {
-				if state.renamedTo == nil {
-					state.renamedTo = make(map[*filer_pb.SubscribeMetadataResponse]util.FullPath)
+			if replayOptions := replayOptionsOf(resp, event, options); replayOptions.OldEntryIs != nil || replayOptions.renamedTo != "" {
+				if state.replayOptions == nil {
+					state.replayOptions = make(map[*filer_pb.SubscribeMetadataResponse]MetadataResponseApplyOptions)
 				}
-				state.renamedTo[event] = renamedTo
+				state.replayOptions[event] = replayOptions
 			}
 		}
-		for _, declined := range mc.vacateDuringWipe(ctx, events) {
+		for _, declined := range mc.vacateDuringWipe(ctx, events, options.OldEntryIs) {
 			if state.declinedRemovals == nil {
 				state.declinedRemovals = make(map[*filer_pb.SubscribeMetadataResponse]struct{})
 			}
@@ -1302,9 +1309,10 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 // there, and a removal earlier than the snapshot may still arrive, so the
 // event is left to the replay again.
 //
-// It returns the removals it declined as being of another file, which an
-// unversioned listing would otherwise replay over the entry the wipe kept.
-func (mc *MetaCache) vacateDuringWipe(ctx context.Context, events []*filer_pb.SubscribeMetadataResponse) (declined []*filer_pb.SubscribeMetadataResponse) {
+// It returns the removals it declined as being of another file, by the entry
+// they name or by oldEntryIs, which an unversioned listing would otherwise
+// replay over the entry the wipe kept.
+func (mc *MetaCache) vacateDuringWipe(ctx context.Context, events []*filer_pb.SubscribeMetadataResponse, oldEntryIs func(cached *filer_pb.Entry) bool) (declined []*filer_pb.SubscribeMetadataResponse) {
 	mc.Lock()
 	defer mc.Unlock()
 	for _, event := range events {
@@ -1330,7 +1338,7 @@ func (mc *MetaCache) vacateDuringWipe(ctx context.Context, events []*filer_pb.Su
 		if err != nil || cached == nil {
 			continue
 		}
-		if !isCachedFile(old, cached) {
+		if !isCachedFile(old, cached) || (oldEntryIs != nil && !oldEntryIs(cached.ToProtoEntry())) {
 			declined = append(declined, event)
 			continue
 		}
@@ -1349,13 +1357,22 @@ func (mc *MetaCache) vacateDuringWipe(ctx context.Context, events []*filer_pb.Su
 
 // declinedRemovalForReplay returns the removal the wipe declined, or only the
 // name it puts in place if the entry the replay finds there is still another
-// file. Earlier buffered events may have replaced the one the wipe saw.
-func (mc *MetaCache) declinedRemovalForReplay(ctx context.Context, event *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
+// file. Earlier buffered events may have replaced the one the wipe saw, and
+// the listing may have put another file there since. A removal checked by
+// oldEntryIs also gives up a path that holds nothing: there is no file of its
+// own left there to report gone.
+func (mc *MetaCache) declinedRemovalForReplay(ctx context.Context, event *filer_pb.SubscribeMetadataResponse, oldEntryIs func(cached *filer_pb.Entry) bool) *filer_pb.SubscribeMetadataResponse {
 	mc.Lock()
 	defer mc.Unlock()
 	oldDir, _ := metadataOldParentDir(event)
 	old := event.EventNotification.OldEntry
 	cached, err := mc.localStore.FindEntry(ctx, oldDir.Child(old.Name))
+	if oldEntryIs != nil {
+		if err != nil || cached == nil || !oldEntryIs(cached.ToProtoEntry()) {
+			return metadataCreateFragment(event)
+		}
+		return event
+	}
 	if err != nil || cached == nil || isCachedFile(old, cached) {
 		return event
 	}
@@ -1377,12 +1394,17 @@ func isCachedFile(old *filer_pb.Entry, cached *filer.Entry) bool {
 	return attributes.Crtime == 0 || attributes.Crtime == cached.Attr.Crtime.Unix()
 }
 
-func (mc *MetaCache) applyMetadataResponseDirect(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) error {
-	if _, err := mc.applyMetadataResponseLocked(ctx, resp, options, allowUncachedInsert); err != nil {
-		return err
+// applyMetadataResponseDirect returns the event as it applied: resp, or what
+// is left of it once the store refused its removal.
+func (mc *MetaCache) applyMetadataResponseDirect(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (*filer_pb.SubscribeMetadataResponse, error) {
+	applied, err := mc.applyMetadataResponseLocked(ctx, resp, options, allowUncachedInsert)
+	if err != nil {
+		return nil, err
 	}
-	mc.applyMetadataSideEffects(resp, options)
-	return nil
+	if applied != nil {
+		mc.applyMetadataSideEffects(applied, options)
+	}
+	return applied, nil
 }
 
 func (mc *MetaCache) applyMetadataSideEffects(resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions) {
@@ -1447,11 +1469,12 @@ func (mc *MetaCache) WaitForEntryInvalidationsWithin(timeout time.Duration) bool
 	}
 }
 
-func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (metadataResponseSideEffects, error) {
+func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (*filer_pb.SubscribeMetadataResponse, error) {
 	message := resp.GetEventNotification()
 	if message == nil {
-		return metadataResponseSideEffects{}, nil
+		return resp, nil
 	}
+	applied := resp
 
 	var oldPath util.FullPath
 	var newPath util.FullPath
@@ -1503,6 +1526,12 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 			}
 		}
 	}
+	if oldPath != "" && options.OldEntryIs != nil {
+		if cached, err := mc.localStore.FindEntry(ctx, oldPath); err != nil || cached == nil || !options.OldEntryIs(cached.ToProtoEntry()) {
+			oldPath = ""
+			applied = metadataCreateFragment(resp)
+		}
+	}
 	// Only foreign churn counts toward section invalidation: this mount's own
 	// writes are ground truth for its cache.
 	if options.InvalidateEntries {
@@ -1539,9 +1568,9 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	}
 	mc.Unlock()
 	if err != nil {
-		return metadataResponseSideEffects{}, err
+		return nil, err
 	}
-	return metadataResponseSideEffects{}, nil
+	return applied, nil
 }
 
 func (mc *MetaCache) beginDirectoryBuildNow(dirPath util.FullPath) error {
@@ -1605,9 +1634,12 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 	mc.Unlock()
 
 	for i, event := range state.bufferedEvents {
-		// Decided here for the invalidations below too.
-		if _, declined := state.declinedRemovals[event]; declined {
-			event = mc.declinedRemovalForReplay(ctx, event)
+		replayOptions := state.replayOptions[event]
+		// Decided here for the invalidations below too, including for an
+		// event the listing already covers.
+		_, declined := state.declinedRemovals[event]
+		if declined || (replayOptions.OldEntryIs != nil && event.GetEventNotification().GetOldEntry() != nil) {
+			event = mc.declinedRemovalForReplay(ctx, event, replayOptions.OldEntryIs)
 			state.bufferedEvents[i] = event
 			if event == nil {
 				continue
@@ -1621,9 +1653,11 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		if snapshotTsNs != 0 && event.TsNs != 0 && event.TsNs <= snapshotTsNs {
 			continue
 		}
-		if err := mc.applyMetadataResponseDirect(ctx, event, MetadataResponseApplyOptions{renamedTo: state.renamedTo[event]}, true); err != nil {
+		applied, err := mc.applyMetadataResponseDirect(ctx, event, replayOptions, true)
+		if err != nil {
 			return err
 		}
+		state.bufferedEvents[i] = applied
 	}
 
 	mc.markCachedFn(dirPath)
@@ -1638,7 +1672,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		if event.TsNs < snapshotTsNs {
 			event.TsNs = snapshotTsNs
 		}
-		mc.applyMetadataSideEffects(event, MetadataResponseApplyOptions{InvalidateEntries: true, renamedTo: state.renamedTo[event]})
+		mc.applyMetadataSideEffects(event, MetadataResponseApplyOptions{InvalidateEntries: true, renamedTo: state.replayOptions[event].renamedTo})
 	}
 	return nil
 }
@@ -1714,10 +1748,18 @@ func metadataDeleteFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 	if resp.GetEventNotification() == nil || resp.EventNotification.OldEntry == nil {
 		return nil
 	}
+	oldEntry := proto.Clone(resp.EventNotification.OldEntry).(*filer_pb.Entry)
+	// A rename's own answer names only the entry that left; the moved one
+	// keeps its attributes, so it says which file the half removes, as it
+	// does for the whole event (see collectEntryInvalidations).
+	if moved := resp.EventNotification.NewEntry; oldEntry.Attributes == nil && moved.GetAttributes() != nil {
+		oldEntry.Attributes = proto.Clone(moved.Attributes).(*filer_pb.FuseAttributes)
+		oldEntry.HardLinkId = moved.HardLinkId
+	}
 	return &filer_pb.SubscribeMetadataResponse{
 		Directory: resp.Directory,
 		EventNotification: &filer_pb.EventNotification{
-			OldEntry:   proto.Clone(resp.EventNotification.OldEntry).(*filer_pb.Entry),
+			OldEntry:   oldEntry,
 			Signatures: resp.EventNotification.Signatures,
 		},
 		TsNs: resp.TsNs,
@@ -1736,6 +1778,19 @@ func splitRenameDestination(resp, half *filer_pb.SubscribeMetadataResponse) util
 		return ""
 	}
 	return newDir.Child(resp.EventNotification.NewEntry.Name)
+}
+
+// replayOptionsOf returns what of options applies to part, resp itself or a
+// half routeMetadataResponse split off it, when it is applied apart from
+// resp's side effects: the check of the entry it vacates, and where a split
+// delete half's rename went.
+func replayOptionsOf(resp, part *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions) MetadataResponseApplyOptions {
+	var replayOptions MetadataResponseApplyOptions
+	if part.GetEventNotification().GetOldEntry() != nil {
+		replayOptions.OldEntryIs = options.OldEntryIs
+	}
+	replayOptions.renamedTo = splitRenameDestination(resp, part)
+	return replayOptions
 }
 
 func metadataCreateFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {

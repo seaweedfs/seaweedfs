@@ -3410,11 +3410,15 @@ type StreamRenameEntryRequest struct {
 	Signatures   []int32                `protobuf:"varint,5,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
 	// Set on a rename forwarded to the source's write owner, so it is not
 	// forwarded again.
-	IsMoved       bool   `protobuf:"varint,6,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
-	LockName      string `protobuf:"bytes,7,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
-	LockToken     string `protobuf:"bytes,8,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	IsMoved   bool   `protobuf:"varint,6,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"`
+	LockName  string `protobuf:"bytes,7,opt,name=lock_name,json=lockName,proto3" json:"lock_name,omitempty"` // see UpdateEntryRequest.lock_name
+	LockToken string `protobuf:"bytes,8,opt,name=lock_token,json=lockToken,proto3" json:"lock_token,omitempty"`
+	// Fail with ErrEntryAlreadyExists, before anything moves, if the target
+	// exists (RENAME_NOREPLACE). A filer that checks it reports
+	// "rename-noreplace" in GetFilerConfigurationResponse.capabilities.
+	FailIfTargetExists bool `protobuf:"varint,9,opt,name=fail_if_target_exists,json=failIfTargetExists,proto3" json:"fail_if_target_exists,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *StreamRenameEntryRequest) Reset() {
@@ -3503,13 +3507,23 @@ func (x *StreamRenameEntryRequest) GetLockToken() string {
 	return ""
 }
 
+func (x *StreamRenameEntryRequest) GetFailIfTargetExists() bool {
+	if x != nil {
+		return x.FailIfTargetExists
+	}
+	return false
+}
+
 type StreamRenameEntryResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Directory         string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
 	EventNotification *EventNotification     `protobuf:"bytes,2,opt,name=event_notification,json=eventNotification,proto3" json:"event_notification,omitempty"`
 	TsNs              int64                  `protobuf:"varint,3,opt,name=ts_ns,json=tsNs,proto3" json:"ts_ns,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Set on every response of a rename whose fail_if_target_exists the
+	// filer checked.
+	FailIfTargetExistsChecked bool `protobuf:"varint,4,opt,name=fail_if_target_exists_checked,json=failIfTargetExistsChecked,proto3" json:"fail_if_target_exists_checked,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *StreamRenameEntryResponse) Reset() {
@@ -3561,6 +3575,13 @@ func (x *StreamRenameEntryResponse) GetTsNs() int64 {
 		return x.TsNs
 	}
 	return 0
+}
+
+func (x *StreamRenameEntryResponse) GetFailIfTargetExistsChecked() bool {
+	if x != nil {
+		return x.FailIfTargetExistsChecked
+	}
+	return false
 }
 
 type AssignVolumeRequest struct {
@@ -8090,7 +8111,7 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"lock_token\x18\t \x01(\tR\tlockToken\"0\n" +
 	"\x19AtomicRenameEntryResponse\x12\x13\n" +
-	"\x05ts_ns\x18\x01 \x01(\x03R\x04tsNs\"\x91\x02\n" +
+	"\x05ts_ns\x18\x01 \x01(\x03R\x04tsNs\"\xc4\x02\n" +
 	"\x18StreamRenameEntryRequest\x12#\n" +
 	"\rold_directory\x18\x01 \x01(\tR\foldDirectory\x12\x19\n" +
 	"\bold_name\x18\x02 \x01(\tR\aoldName\x12#\n" +
@@ -8102,11 +8123,13 @@ const file_filer_proto_rawDesc = "" +
 	"\bis_moved\x18\x06 \x01(\bR\aisMoved\x12\x1b\n" +
 	"\tlock_name\x18\a \x01(\tR\blockName\x12\x1d\n" +
 	"\n" +
-	"lock_token\x18\b \x01(\tR\tlockToken\"\x9a\x01\n" +
+	"lock_token\x18\b \x01(\tR\tlockToken\x121\n" +
+	"\x15fail_if_target_exists\x18\t \x01(\bR\x12failIfTargetExists\"\xdc\x01\n" +
 	"\x19StreamRenameEntryResponse\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12J\n" +
 	"\x12event_notification\x18\x02 \x01(\v2\x1b.filer_pb.EventNotificationR\x11eventNotification\x12\x13\n" +
-	"\x05ts_ns\x18\x03 \x01(\x03R\x04tsNs\"\xdd\x02\n" +
+	"\x05ts_ns\x18\x03 \x01(\x03R\x04tsNs\x12@\n" +
+	"\x1dfail_if_target_exists_checked\x18\x04 \x01(\bR\x19failIfTargetExistsChecked\"\xdd\x02\n" +
 	"\x13AssignVolumeRequest\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\x05R\x05count\x12\x1e\n" +
 	"\n" +

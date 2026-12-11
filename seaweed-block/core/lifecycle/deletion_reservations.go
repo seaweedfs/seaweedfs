@@ -49,6 +49,8 @@ type DeletionReservation struct {
 
 // DeletionReservationStore persists the reservations as one JSON document.
 type DeletionReservationStore struct {
+	// rev counts committed changes (Revision).
+	rev     changeCount
 	mu      sync.Mutex
 	dir     string
 	records map[string]DeletionReservation
@@ -129,6 +131,8 @@ func (s *DeletionReservationStore) publishLocked() {
 		m[k] = r
 	}
 	s.snap.Store(&m)
+	// After the snapshot: a reader that sees the new count sees the new records.
+	s.rev.bump()
 }
 
 // ReservedSnapshot is Reserved without the store mutex, for the lease

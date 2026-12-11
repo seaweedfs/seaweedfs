@@ -31,10 +31,12 @@ import (
 // server no longer serves leaves after the freshness window. A registered
 // server with no entry reads level 0: unknown counts as old.
 type readsLevels struct {
-	mu     sync.Mutex
-	window time.Duration
-	now    func() time.Time
-	procs  map[string]map[string]procLevel // server -> volume -> report
+	mu sync.Mutex
+	// changes counts every entry revision bump, across servers (changeCount).
+	changes uint64
+	window  time.Duration
+	now     func() time.Time
+	procs   map[string]map[string]procLevel // server -> volume -> report
 }
 
 type procLevel struct {
@@ -62,8 +64,42 @@ func (r *readsLevels) note(server, volume, process string, level uint32) {
 	}
 	if !known || previous.level != level || previous.process != process {
 		revision.Add(1)
+		r.changes++
 	}
 	r.procs[server][volume] = procLevel{level: level, process: process, seen: r.now(), revision: revision}
+}
+
+// changeCount is the count of entry changes on every server: a new or
+// changed report, a forgotten server, a pruned entry.
+func (r *readsLevels) changeCount() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.changes
+}
+
+// nextPrune is the earliest time an entry of servers whose volume its server
+// does not serve leaves (its last report plus the window): liveLocked prunes
+// it then, with no report. served gives a server's served volumes; it is read
+// before the lock, as servedBy takes other locks. Zero: no such entry.
+func (r *readsLevels) nextPrune(served func(server string) map[string]bool, servers []string) time.Time {
+	byServer := make(map[string]map[string]bool, len(servers))
+	for _, server := range servers {
+		byServer[server] = served(server)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var at time.Time
+	for server, sv := range byServer {
+		for v, e := range r.procs[server] {
+			if sv[v] {
+				continue
+			}
+			if t := e.seen.Add(r.window); at.IsZero() || t.Before(at) {
+				at = t
+			}
+		}
+	}
+	return at
 }
 
 // forget drops every entry of server (a retired host).
@@ -73,6 +109,7 @@ func (r *readsLevels) forget(server string) {
 	for _, e := range r.procs[server] {
 		if e.revision != nil {
 			e.revision.Add(1)
+			r.changes++
 		}
 	}
 	delete(r.procs, server)
@@ -87,6 +124,7 @@ func (r *readsLevels) liveLocked(server string, served map[string]bool) map[stri
 		if e.seen.Before(cutoff) && !served[v] {
 			if e.revision != nil {
 				e.revision.Add(1)
+				r.changes++
 			}
 			delete(r.procs[server], v)
 		}

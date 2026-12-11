@@ -45,10 +45,7 @@ func electBalancer(t *testing.T, b *MessageQueueBroker) {
 // when it is set.
 func startBroker(t *testing.T, filer pb.ServerAddress, serve func(*MessageQueueBroker) mq_pb.SeaweedMessagingServer) (*MessageQueueBroker, string) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenGrpc(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &MessageQueueBroker{
 		option:            &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port},

@@ -1084,8 +1084,15 @@ impl Store {
 
     /// Delete all volumes in a collection.
     pub fn delete_collection(&mut self, collection: &str) -> Result<(), VolumeError> {
+        // A disk that cannot remove its volumes must not stop the others.
+        let mut first_error = None;
         for loc in &mut self.locations {
-            loc.delete_collection(collection)?;
+            if let Err(e) = loc.delete_collection(collection) {
+                first_error.get_or_insert(e);
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
         crate::metrics::delete_collection_metrics(collection);
         Ok(())
@@ -4082,6 +4089,39 @@ mod tests {
                 "{ext} survived"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_collection_goes_on_past_a_disk_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp1 = TempDir::new().unwrap();
+        let tmp2 = TempDir::new().unwrap();
+        let dir1 = tmp1.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir1, tmp2.path().to_str().unwrap()]);
+        add_spread_test_volume(&mut store, 1, "books");
+        add_spread_test_volume(&mut store, 2, "books");
+        let (stuck, other) = if location_of(&store, 1) == Some(0) {
+            (1, 2)
+        } else {
+            (2, 1)
+        };
+        assert_eq!(location_of(&store, other), Some(1));
+
+        std::fs::set_permissions(dir1, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(tmp1.path().join("probe"), b"").is_ok() {
+            std::fs::set_permissions(dir1, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("directory permissions are not enforced here");
+            return;
+        }
+        let failed = store.delete_collection("books");
+        std::fs::set_permissions(dir1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert!(store.has_volume(VolumeId(stuck)));
+        assert!(
+            !store.has_volume(VolumeId(other)),
+            "a failing disk stopped the delete on the next one"
+        );
     }
 
     /// Writes, overwrites and deletes that land while the copy is parked

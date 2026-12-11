@@ -25,6 +25,8 @@ type journalIsolation struct {
 	mu        sync.Mutex
 	self      storeident.Identity
 	colocated map[string]storeident.Identity // server id -> its reported identity
+	// changes counts changes of colocated (changeCount).
+	changes uint64
 }
 
 func newJournalIsolation(self storeident.Identity) *journalIsolation {
@@ -37,6 +39,9 @@ func (j *journalIsolation) observe(server string, id storeident.Identity) (bool,
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if !j.self.SameFileSystem(id) {
+		if _, was := j.colocated[server]; was {
+			j.changes++
+		}
 		delete(j.colocated, server)
 		return false, ""
 	}
@@ -44,7 +49,15 @@ func (j *journalIsolation) observe(server string, id storeident.Identity) (bool,
 		return true, ""
 	}
 	j.colocated[server] = id
+	j.changes++
 	return true, fmt.Sprintf("blockmaster: node %s shares the authority store's file system (machine %s, dev %d): its fsyncs share the authority journal", server, id.MachineID, id.Dev)
+}
+
+// changeCount is the count of changes of the co-located set.
+func (j *journalIsolation) changeCount() uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.changes
 }
 
 func (j *journalIsolation) isColocated(server string) bool {

@@ -66,6 +66,8 @@ type VolumeRecord struct {
 
 // FileStore persists one JSON record per volume ID.
 type FileStore struct {
+	// rev counts committed changes (Revision).
+	rev                  changeCount
 	mu                   sync.Mutex
 	dir                  string
 	writeErr             error // a failed put requires reopen before another mutation
@@ -84,6 +86,8 @@ func (s *FileStore) publishLocked() {
 		m[k] = r
 	}
 	s.snap.Store(&m)
+	// After the snapshot: a reader that sees the new count sees the new records.
+	s.rev.bump()
 }
 
 // GetVolumeSnapshot is GetVolume without the store mutex, for the lease

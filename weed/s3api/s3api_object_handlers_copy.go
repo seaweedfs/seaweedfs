@@ -89,9 +89,10 @@ func hasPrefixFold(s, prefix string) bool {
 // prefixObjectSource presents the object stored on a key that other keys are nested
 // under as the plain object that key names. The entry itself stays a directory - it
 // is where those keys live - so a caller that copies or moves the object works off
-// this view and leaves the directory, and everything under it, alone.
-func prefixObjectSource(entry *filer_pb.Entry) *filer_pb.Entry {
-	if entry == nil || !entry.IsPrefixObject() {
+// this view and leaves the directory, and everything under it, alone. The "dir/"
+// key names the directory itself, not that object.
+func prefixObjectSource(entry *filer_pb.Entry, object string) *filer_pb.Entry {
+	if entry == nil || !entry.IsPrefixObject() || strings.HasSuffix(object, "/") {
 		return entry
 	}
 	flattened := proto.Clone(entry).(*filer_pb.Entry)
@@ -281,7 +282,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
-	entry = prefixObjectSource(entry)
+	entry = prefixObjectSource(entry, srcObject)
 	if errCode := classifyCopySourceError(entry, err); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -290,6 +291,14 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	if errCode := s3a.recheckCopySourcePolicy(r, srcBucket, srcObject, srcVersionId, entry.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	// A "dir/" key is kept as the directory's own entry, which holds a marker's
+	// inline body but not an object's data: a copy onto one came out an empty
+	// directory, and the chunks copied for it were left unreferenced.
+	if strings.HasSuffix(dstObject, "/") {
+		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
 		return
 	}
 
@@ -389,7 +398,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			} else {
 				rawEntry, currentErr = s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 			}
-			currentEntry := prefixObjectSource(rawEntry)
+			currentEntry := prefixObjectSource(rawEntry, srcObject)
 			if errCode := classifyCopySourceError(currentEntry, currentErr); errCode != s3err.ErrNone {
 				return errCode
 			}
@@ -1370,9 +1379,16 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	publishPartCopied := func(etag string, size, logTsNs int64) {
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventMultipartUploadPartCopied, Bucket: dstBucket, Key: dstObject, LogTsNs: logTsNs,
+			UploadID: uploadID, PartNumber: int32(partID), PartSize: size, PartETag: etag,
+		})
+	}
 	// Inline-Content sources have no chunks for the raw-byte path to copy;
 	// the plaintext stream serves their range instead.
 	if uploadEntryHasSSE(uploadEntry) || sourceEntryIsEncrypted(entry) || uploadEntryHasChecksum(uploadEntry) || len(entry.Content) > 0 {
+		r, commit := withObjectCommit(r)
 		etag, sseMetadata, errCode := copyPartReencrypt(s3a, r, entry, startOffset, endOffset, dstBucket, dstObject, uploadID, partID, uploadEntry)
 		if errCode != s3err.ErrNone {
 			keepAlive.writeError(errCode)
@@ -1383,6 +1399,8 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 			keepAlive.writeError(code)
 			return
 		}
+		logTsNs, size := commit.noted()
+		publishPartCopied(etag, size, logTsNs)
 		keepAlive.writeSuccess(func() {
 			setEtag(w, etag)
 			// Mirror PutObjectPartHandler: write x-amz-server-side-encryption /
@@ -1469,6 +1487,8 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 
 	// Calculate ETag for the part
 	etag := copyEntryETag(dstEntry)
+	// mkFile returns no filer stamp, so the event takes the gateway's clock
+	publishPartCopied(etag, int64(dstEntry.Attributes.FileSize), 0)
 	keepAlive.writeSuccess(func() { setEtag(w, etag) }, buildCopyPartResult(etag, t, SSEResponseMetadata{}))
 }
 

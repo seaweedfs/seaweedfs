@@ -1434,7 +1434,7 @@ func parsePartNumber(fileName string) (int, error) {
 	return strconv.Atoi(partNumberString)
 }
 
-func (s3a *S3ApiServer) abortMultipartUpload(input *s3.AbortMultipartUploadInput) (output *s3.AbortMultipartUploadOutput, code s3err.ErrorCode) {
+func (s3a *S3ApiServer) abortMultipartUpload(input *s3.AbortMultipartUploadInput) (freed bool, code s3err.ErrorCode) {
 
 	glog.V(2).Infof("abortMultipartUpload input %v", input)
 
@@ -1444,39 +1444,43 @@ func (s3a *S3ApiServer) abortMultipartUpload(input *s3.AbortMultipartUploadInput
 	// that does not exist (NoSuchUpload on AWS), not one this call discarded
 	if err != nil {
 		if isFilerNotFound(err) {
-			return nil, s3err.ErrNoSuchUpload
+			return false, s3err.ErrNoSuchUpload
 		}
 		glog.Errorf("bucket %s abort upload %s: %v", *input.Bucket, *input.UploadId, err)
-		return nil, s3err.ErrInternalError
+		return false, s3err.ErrInternalError
 	}
 	if uploadEntry == nil {
-		return nil, s3err.ErrNoSuchUpload
+		return false, s3err.ErrNoSuchUpload
 	}
 
 	object := string(uploadEntry.Extended[s3_constants.ExtMultipartObjectKey])
 	if object == "" && input.Key != nil {
 		object = *input.Key
 	}
-	return &s3.AbortMultipartUploadOutput{}, s3a.withObjectWriteLock(*input.Bucket, object, nil, func() s3err.ErrorCode {
-		return s3a.removeUploadDir(*input.Bucket, *input.UploadId, object)
+	code = s3a.withObjectWriteLock(*input.Bucket, object, nil, func() s3err.ErrorCode {
+		var removeCode s3err.ErrorCode
+		freed, removeCode = s3a.removeUploadDir(*input.Bucket, *input.UploadId, object)
+		return removeCode
 	})
+	return freed, code
 }
 
 // removeUploadDir removes a leftover upload directory under the object write
 // lock: a directory that outlived the object it completed into shares chunks
 // with it and goes metadata-only; anything else frees the parts' chunks.
-func (s3a *S3ApiServer) removeUploadDir(bucket, uploadId, object string) s3err.ErrorCode {
+// freed reports the latter, an upload that was still open.
+func (s3a *S3ApiServer) removeUploadDir(bucket, uploadId, object string) (freed bool, code s3err.ErrorCode) {
 	completed, err := s3a.uploadCompleted(bucket, uploadId, object)
 	if err != nil {
 		glog.Errorf("bucket %s remove upload %s completed check: %v", bucket, uploadId, err)
-		return s3err.ErrInternalError
+		return false, s3err.ErrInternalError
 	}
 	if completed != nil {
 		if err := s3a.uploadFiler(bucket, object).rm(context.Background(), s3a.genUploadsFolder(bucket), uploadId, false, true); err != nil {
 			glog.V(1).Infof("bucket %s remove upload %s: %v", bucket, uploadId, err)
-			return s3err.ErrInternalError
+			return false, s3err.ErrInternalError
 		}
-		return s3err.ErrNone
+		return false, s3err.ErrNone
 	}
 	return s3a.routedUploadDirDelete(bucket, uploadId, object)
 }
@@ -1486,27 +1490,36 @@ func (s3a *S3ApiServer) removeUploadDir(bucket, uploadId, object string) s3err.E
 // fails its upload-exists precondition afterwards or has already stamped the
 // object — the condition then rejects the data delete and it falls back to
 // metadata-only. With no owner there is no routed commit to exclude, and the
-// caller's object write lock already serializes the mkFile fallback.
-func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) s3err.ErrorCode {
+// caller's object write lock already serializes the mkFile fallback. An upload
+// a concurrent abort already removed is not freed again.
+func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (freed bool, code s3err.ErrorCode) {
 	uploadsFolder := s3a.genUploadsFolder(bucket)
-	rmUploadDir := func(isDeleteData bool) s3err.ErrorCode {
+	rmUploadDir := func(isDeleteData bool) (bool, s3err.ErrorCode) {
 		if err := s3a.uploadFiler(bucket, object).rm(context.Background(), uploadsFolder, uploadId, isDeleteData, true); err != nil {
 			glog.V(1).Infof("bucket %s remove upload %s: %v", bucket, uploadId, err)
-			return s3err.ErrInternalError
+			return false, s3err.ErrInternalError
 		}
-		return s3err.ErrNone
+		return isDeleteData, s3err.ErrNone
 	}
-	if object == "" {
-		return rmUploadDir(true)
+	var owner pb.ServerAddress
+	if object != "" {
+		owner = s3a.objectWriteOwner(bucket, object)
 	}
-	owner := s3a.objectWriteOwner(bucket, object)
 	if owner == "" {
+		entry, err := s3a.uploadFiler(bucket, object).getEntry(uploadsFolder, uploadId)
+		if err != nil && !isFilerNotFound(err) {
+			glog.Errorf("bucket %s abort upload %s: %v", bucket, uploadId, err)
+			return false, s3err.ErrInternalError
+		}
+		if entry == nil {
+			return false, s3err.ErrNone
+		}
 		return rmUploadDir(true)
 	}
 	commitPath, err := s3a.uploadCommitPath(bucket, object)
 	if err != nil {
 		glog.Errorf("bucket %s abort upload %s: %v", bucket, uploadId, err)
-		return s3err.ErrInternalError
+		return false, s3err.ErrInternalError
 	}
 	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
 		LockKey:      commitPath,
@@ -1523,20 +1536,26 @@ func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) s
 			Name:         uploadId,
 			IsDeleteData: true,
 			IsRecursive:  true,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_EXISTS,
+			}}},
 		}},
 	})
 	if err != nil {
 		glog.Errorf("bucket %s abort upload %s transaction: %v", bucket, uploadId, err)
-		return s3err.ErrInternalError
+		return false, s3err.ErrInternalError
 	}
 	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		if resp.FailedMutation != nil {
+			return false, s3err.ErrNone
+		}
 		return rmUploadDir(false)
 	}
 	if resp.Error != "" {
 		glog.Errorf("bucket %s abort upload %s transaction: %s", bucket, uploadId, resp.Error)
-		return s3err.ErrInternalError
+		return false, s3err.ErrInternalError
 	}
-	return s3err.ErrNone
+	return true, s3err.ErrNone
 }
 
 // uploadCommitPath is the path a routed completion of object locks: the

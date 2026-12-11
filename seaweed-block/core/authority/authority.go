@@ -119,6 +119,8 @@ type Publisher struct {
 	dir Directive
 
 	nextSubID atomic.Uint64
+	// stateChanges counts writes of state (setStateLocked): StateRevision.
+	stateChanges atomic.Uint64
 
 	// incarnationOf is the latest process incarnation a replica reports
 	// (SetIncarnationSource); its own lock, never taken under mu.
@@ -788,6 +790,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 // setStateLocked records the state of key k and indexes it under its
 // volume. It is the only writer of p.state. p.mu held.
 func (p *Publisher) setStateLocked(k subKey, st assignmentState) {
+	p.stateChanges.Add(1)
 	if !st.present {
 		delete(p.state, k)
 		delete(p.replicas[k.volumeID], k.replicaID)
@@ -932,3 +935,10 @@ func VolumeBridge(ctx context.Context, pub *Publisher, consumer AssignmentConsum
 	}
 	wg.Wait()
 }
+
+// StateRevision is the count of writes of the publisher's assignment state
+// (every line it mints, moves or drops) and of the lease view derived from
+// it. The view is written after the state and counted again then, so a
+// reader that saw a count before the view moved sees a newer one after: the
+// same count twice means the same lines in between.
+func (p *Publisher) StateRevision() uint64 { return p.stateChanges.Load() }

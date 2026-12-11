@@ -104,9 +104,9 @@ func TestEventRecordValue(t *testing.T) {
 }
 
 func TestRemovalRecordValueLeavesSizeAndETagNull(t *testing.T) {
-	for _, name := range []string{EventObjectRemovedDelete, EventObjectRemovedDeleteMarkerCreated} {
+	for _, name := range []string{EventObjectRemovedDelete, EventObjectRemovedDeleteMarkerCreated, EventMultipartUploadPartUploaded, EventMultipartUploadPartCopied, EventMultipartUploadAborted} {
 		r := (&Event{Name: name, Bucket: "b", Key: "k", Size: 7, ETag: "abc", LogTsNs: 1}).RecordValue("id")
-		for _, null := range []string{"object_size", "object_etag", "object_version_id"} {
+		for _, null := range []string{"object_size", "object_etag", "object_version_id", "upload_id", "part_number", "part_size", "part_etag"} {
 			if _, ok := r.Fields[null]; ok {
 				t.Errorf("%s: %s set, want null", name, null)
 			}
@@ -120,6 +120,11 @@ func TestRemovalRecordValueLeavesSizeAndETagNull(t *testing.T) {
 
 func TestRenderMatchesTheAwsShape(t *testing.T) {
 	removed := &Event{Name: EventObjectRemovedDelete, Region: "us-east-1", Bucket: "orders", Key: "a+b/c", Principal: "anonymous", SourceIP: "127.0.0.1", LogTsNs: goldenStamp}
+	part := &Event{Name: EventMultipartUploadPartUploaded, Region: "us-east-1", Bucket: "orders", Key: "big.bin", Principal: "alice", SourceIP: "10.0.3.17", LogTsNs: goldenStamp,
+		UploadID: "UP1", PartNumber: 3, PartSize: 5242880, PartETag: `"e1"`}
+	aborted := &Event{Name: EventMultipartUploadAborted, Region: "us-east-1", Bucket: "orders", Key: "big.bin", Principal: "alice", SourceIP: "10.0.3.17", LogTsNs: goldenStamp, UploadID: "UP1"}
+	completed := goldenCreated()
+	completed.Name, completed.UploadID = EventObjectCreatedCompleteMultipartUpload, "UP1"
 	for _, tc := range []struct {
 		name   string
 		record *schema_pb.RecordValue
@@ -129,6 +134,12 @@ func TestRenderMatchesTheAwsShape(t *testing.T) {
 			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"ObjectCreated:Put","userIdentity":{"principalId":"alice"},"requestParameters":{"sourceIPAddress":"10.0.3.17"},"responseElements":{"x-amz-request-id":"REQ1"},"s3":{"s3SchemaVersion":"1.0","configurationId":"orders-created","bucket":{"name":"orders","ownerIdentity":{"principalId":"owner-id"},"arn":"arn:aws:s3:::orders"},"object":{"key":"2026/11/red+flower.jpg","size":1024,"eTag":"d41d8cd98f00b204e9800998ecf8427e","versionId":"v1","sequencer":"18ECE9662E21FA60"}}}]}`},
 		{"removed", removed.RecordValue("gone"),
 			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"ObjectRemoved:Delete","userIdentity":{"principalId":"anonymous"},"requestParameters":{"sourceIPAddress":"127.0.0.1"},"responseElements":{},"s3":{"s3SchemaVersion":"1.0","configurationId":"gone","bucket":{"name":"orders","ownerIdentity":{"principalId":""},"arn":"arn:aws:s3:::orders"},"object":{"key":"a%2Bb/c","sequencer":"18ECE9662E21FA60"}}}]}`},
+		{"part uploaded", part.RecordValue("parts"),
+			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"MultipartUpload:PartUploaded","userIdentity":{"principalId":"alice"},"requestParameters":{"sourceIPAddress":"10.0.3.17"},"responseElements":{},"s3":{"s3SchemaVersion":"1.0","configurationId":"parts","bucket":{"name":"orders","ownerIdentity":{"principalId":""},"arn":"arn:aws:s3:::orders"},"object":{"key":"big.bin","sequencer":"18ECE9662E21FA60"},"multipartUploadEventData":{"uploadId":"UP1","partNumber":3,"partSize":5242880,"partETag":"e1"}}}]}`},
+		{"aborted", aborted.RecordValue("parts"),
+			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"MultipartUpload:Aborted","userIdentity":{"principalId":"alice"},"requestParameters":{"sourceIPAddress":"10.0.3.17"},"responseElements":{},"s3":{"s3SchemaVersion":"1.0","configurationId":"parts","bucket":{"name":"orders","ownerIdentity":{"principalId":""},"arn":"arn:aws:s3:::orders"},"object":{"key":"big.bin","sequencer":"18ECE9662E21FA60"},"multipartUploadEventData":{"uploadId":"UP1"}}}]}`},
+		{"completed", completed.RecordValue("orders-created"),
+			`{"Records":[{"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2026-11-30T19:29:36.483Z","eventName":"ObjectCreated:CompleteMultipartUpload","userIdentity":{"principalId":"alice"},"requestParameters":{"sourceIPAddress":"10.0.3.17"},"responseElements":{"x-amz-request-id":"REQ1"},"s3":{"s3SchemaVersion":"1.0","configurationId":"orders-created","bucket":{"name":"orders","ownerIdentity":{"principalId":"owner-id"},"arn":"arn:aws:s3:::orders"},"object":{"key":"2026/11/red+flower.jpg","size":1024,"eTag":"d41d8cd98f00b204e9800998ecf8427e","versionId":"v1","sequencer":"18ECE9662E21FA60"},"multipartUploadEventData":{"uploadId":"UP1"}}}]}`},
 		{"test event", TestEventRecord("orders", "REQ", goldenStamp),
 			`{"Service":"Amazon S3","Event":"s3:TestEvent","Time":"2026-11-30T19:29:36.483Z","Bucket":"orders","RequestId":"REQ","HostId":""}`},
 	} {

@@ -312,6 +312,12 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	if !fh.dirtyMetadata {
 		return nil
 	}
+	// Rename marks under these locks too, so a deferred flush that waited
+	// for a rename reads how it ended. With the outcome unknown neither name
+	// is safe to publish under, so the close's changes go to recovery.
+	if publication.deferred && fh.isRenamed.Load() {
+		return fmt.Errorf("%s: a rename's outcome is unknown, not published", fileFullPath)
+	}
 	if fh.linkRefresh != nil {
 		linkCtx, end := commit.begin(ctx)
 		err := wfs.adoptStoredLink(linkCtx, fh, util.NewFullPath(dir, name), fh.linkRefresh)

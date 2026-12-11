@@ -1,12 +1,14 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -146,5 +148,204 @@ func TestExclusiveCreateFailsOnNameAnotherMountCreated(t *testing.T) {
 	defer fake.mu.Unlock()
 	if fake.creates != 2 {
 		t.Fatalf("CreateEntry calls = %d, want 2", fake.creates)
+	}
+}
+
+// UpdateEntry stores the entry, as the filer does for the source of a link.
+func (s *exclusiveCreateFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[util.NewFullPath(r.Directory, r.Entry.Name)] = proto.Clone(r.Entry).(*filer_pb.Entry)
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+// symlink(2) on a name another mount created, which this mount has not seen,
+// fails: the peer's file stays, and the next lookup reads the name again.
+func TestSymlinkFailsOnNameAnotherMountCreated(t *testing.T) {
+	fake := newExclusiveCreateFiler()
+	storePeerFile(t, fake, "shared", 5)
+	wfs := peerMount(t, fake)
+
+	st := wfs.Symlink(make(chan struct{}), &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}}, "target", "shared", &fuse.EntryOut{})
+	if st != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("Symlink = %v, want EEXIST", st)
+	}
+	if got := fake.stored("/shared"); got.GetAttributes().GetFileSize() != 5 || got.GetAttributes().GetSymlinkTarget() != "" {
+		t.Fatalf("stored %v, want the peer's file kept", got)
+	}
+	if wfs.inodeToPath.IsChildrenCached("/") {
+		t.Fatal("the parent's cached listing should be dropped, so a lookup finds the peer's file")
+	}
+}
+
+// linkSource stores a plain file at name and makes it known to wfs the way a
+// kernel lookup does, returning its node id.
+func linkSource(t *testing.T, wfs *WFS, fake *exclusiveCreateFiler, name string) uint64 {
+	t.Helper()
+	_, inode := linkTestSource(t, wfs, name, 4242)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	fake.entries[util.FullPath("/").Child(name)] = &filer_pb.Entry{
+		Name:       name,
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: 12, Inode: 4242, Crtime: 1, Mtime: 1, Uid: 99, Gid: 100},
+	}
+	return inode
+}
+
+func linkAs(wfs *WFS, oldNodeId uint64, name string) fuse.Status {
+	return wfs.Link(make(chan struct{}), &fuse.LinkIn{
+		InHeader:  fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 99, Gid: 100}}},
+		Oldnodeid: oldNodeId,
+	}, name, &fuse.EntryOut{})
+}
+
+// linkedTo reports whether the filer stores src as a link counted twice, and
+// the link at name, when given, as a name of the same file.
+func linkedTo(fake *exclusiveCreateFiler, src, name util.FullPath) bool {
+	s := fake.stored(src)
+	if len(s.GetHardLinkId()) == 0 || s.GetHardLinkCounter() != 2 {
+		return false
+	}
+	return name == "" || bytes.Equal(fake.stored(name).GetHardLinkId(), s.GetHardLinkId())
+}
+
+// link(2) on a name another mount created fails, keeps the peer's file, and
+// takes back the count the source was given for the new name.
+func TestLinkFailsOnNameAnotherMountCreated(t *testing.T) {
+	fake := newExclusiveCreateFiler()
+	storePeerFile(t, fake, "shared", 5)
+	wfs := peerMount(t, fake)
+	src := linkSource(t, wfs, fake, "src")
+
+	if st := linkAs(wfs, src, "shared"); st != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("Link = %v, want EEXIST", st)
+	}
+	if got := fake.stored("/shared"); got.GetAttributes().GetFileSize() != 5 || len(got.GetHardLinkId()) != 0 {
+		t.Fatalf("stored %v, want the peer's file kept", got)
+	}
+	if got := fake.stored("/src"); len(got.GetHardLinkId()) != 0 || got.GetHardLinkCounter() != 0 {
+		t.Fatalf("source stored as link %x counted %d, want the plain file back", got.GetHardLinkId(), got.GetHardLinkCounter())
+	}
+	// No subscription runs here, as none brings back the mount's own events
+	// under -writebackCache: the rollback itself has to reach the cache.
+	if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/src"); err != nil || len(cached.HardLinkId) != 0 || cached.HardLinkCounter != 0 {
+		t.Fatalf("cached source %v (err %v), want the plain file back", cached, err)
+	}
+	if wfs.inodeToPath.IsChildrenCached("/") {
+		t.Fatal("the parent's cached listing should be dropped, so a lookup finds the peer's file")
+	}
+}
+
+// lostLinkAnswer stores a create of name, then answers it with err. A
+// failing lookup of name answers lookupErr instead of the entry.
+type lostLinkAnswer struct {
+	*exclusiveCreateFiler
+	name      string
+	store     bool
+	err       error
+	lookupErr error
+	answered  bool
+	lookups   int
+}
+
+func (s *lostLinkAnswer) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.mu.Lock()
+	first := r.Entry.Name == s.name && !s.answered
+	if first {
+		s.answered = true
+	}
+	s.mu.Unlock()
+	if !first {
+		return s.exclusiveCreateFiler.CreateEntry(ctx, r)
+	}
+	if s.store {
+		if _, err := s.exclusiveCreateFiler.CreateEntry(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	return nil, s.err
+}
+
+func (s *lostLinkAnswer) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if r.Name == s.name {
+		s.mu.Lock()
+		s.lookups++
+		s.mu.Unlock()
+		if s.lookupErr != nil {
+			return nil, s.lookupErr
+		}
+	}
+	return s.exclusiveCreateFiler.LookupDirectoryEntry(ctx, r)
+}
+
+// The link's create stores the name, its answer is lost, and the retry is
+// refused over that name: the link stands, and the source keeps its count.
+func TestLinkWhoseAnswerWasLostKeepsItsCount(t *testing.T) {
+	// An Unavailable that carries details keeps the cached channel, as a
+	// lost answer does, and is retried on it.
+	lost, _ := status.New(codes.Unavailable, "answer lost after commit").WithDetails(&errdetails.ErrorInfo{Reason: "ANSWER_LOST"})
+	fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", store: true, err: lost.Err()}
+	wfs := peerMount(t, fake.exclusiveCreateFiler)
+	startFakeFiler(t, wfs, fake)
+	src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
+
+	if st := linkAs(wfs, src, "lnk"); st != fuse.OK {
+		t.Fatalf("Link = %v, want OK: the name holds the link", st)
+	}
+	if !linkedTo(fake.exclusiveCreateFiler, "/src", "/lnk") {
+		t.Fatalf("stored src %v, lnk %v: want both names of one file counted twice", fake.stored("/src"), fake.stored("/lnk"))
+	}
+	if paths := wfs.inodeToPath.GetAllPaths(src); len(paths) != 2 {
+		t.Fatalf("source node has paths %v, want src and lnk", paths)
+	}
+}
+
+// A create that fails with an open outcome is read back before the source's
+// count goes back: a name holding the link stands, an empty name takes the
+// count back, and a name that cannot be read keeps it. A definite refusal
+// takes the count back without the read.
+func TestLinkReadsTheNameBackBeforeTakingTheCountBack(t *testing.T) {
+	undetermined := status.Error(codes.Unknown, "commit result undetermined")
+	lost, _ := status.New(codes.Unavailable, "answer lost after commit").WithDetails(&errdetails.ErrorInfo{Reason: "ANSWER_LOST"})
+	unreadable := status.Error(codes.Internal, "store read failed")
+	cases := []struct {
+		name       string
+		err        error
+		store      bool
+		lookupErr  error
+		want       fuse.Status
+		wantLinked bool
+		wantRead   bool
+	}{
+		{"stored", undetermined, true, nil, fuse.OK, true, true},
+		{"not stored", undetermined, false, nil, fuse.EIO, false, true},
+		{"unreadable", undetermined, true, unreadable, fuse.EIO, true, true},
+		{"refused over its own name, unreadable", lost.Err(), true, unreadable, fuse.EIO, true, true},
+		{"refused for good", status.Error(codes.PermissionDenied, "no hard link here"), false, nil, fuse.EPERM, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &lostLinkAnswer{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "lnk", store: tc.store, err: tc.err, lookupErr: tc.lookupErr}
+			wfs := peerMount(t, fake.exclusiveCreateFiler)
+			startFakeFiler(t, wfs, fake)
+			src := linkSource(t, wfs, fake.exclusiveCreateFiler, "src")
+
+			if st := linkAs(wfs, src, "lnk"); st != tc.want {
+				t.Fatalf("Link = %v, want %v", st, tc.want)
+			}
+			fake.mu.Lock()
+			read := fake.lookups > 0
+			fake.mu.Unlock()
+			if read != tc.wantRead {
+				t.Fatalf("name read back: %v, want %v", read, tc.wantRead)
+			}
+			if got := linkedTo(fake.exclusiveCreateFiler, "/src", ""); got != tc.wantLinked {
+				s := fake.stored("/src")
+				t.Fatalf("source stored as link %x counted %d, want linked=%v", s.GetHardLinkId(), s.GetHardLinkCounter(), tc.wantLinked)
+			}
+			if tc.lookupErr != nil && wfs.inodeToPath.IsChildrenCached("/") {
+				t.Fatal("the parent's cached listing should be dropped: the name may hold the link")
+			}
+		})
 	}
 }

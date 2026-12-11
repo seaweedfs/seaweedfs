@@ -35,6 +35,9 @@ type ObservationStore struct {
 	observations map[string]Observation // key: ServerID
 	revision     uint64
 	onMutation   func()
+	// changes counts what onMutation reports: a content change, a removal or
+	// a passed deadline; a timestamp-only refresh is not one (ChangeCount).
+	changes uint64
 
 	// volServers: the servers reporting a slot of each volume (a volume
 	// two servers report is ordered by timestamps in a build).
@@ -479,6 +482,7 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 	if changed {
 		// A heartbeat that refreshes only timestamps wakes no rebuild: its
 		// expiry is a deadline (NextDeadline) the host wakes at.
+		s.changes++
 		fn = s.onMutation
 	}
 	s.mu.Unlock()
@@ -716,6 +720,7 @@ func (s *ObservationStore) GC(retain time.Duration) int {
 	}
 	if removed > 0 {
 		s.revision++
+		s.changes++
 		fn = s.onMutation
 	}
 	s.mu.Unlock()
@@ -724,4 +729,15 @@ func (s *ObservationStore) GC(retain time.Duration) int {
 		fn()
 	}
 	return removed
+}
+
+// ChangeCount is the count of the store's changes a build reads: a slot's
+// content (process identity included), a server's or slot's expiry, the
+// pending grace's end, or a removal. A heartbeat that refreshes only
+// timestamps leaves it unchanged; a reader that sees the same count, before
+// NextDeadline, sees the same build inputs.
+func (s *ObservationStore) ChangeCount() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.changes
 }

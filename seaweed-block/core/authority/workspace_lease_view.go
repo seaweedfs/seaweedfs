@@ -77,6 +77,8 @@ func (p *Publisher) refreshLeaseViewLocked(volume string) {
 		p.leaseViews[volume] = lv
 	}
 	lv.d = d
+	// The view PublishedAuthorityLines reads moved: count it (leaseMu held).
+	p.stateChanges.Add(1)
 }
 
 // publishIssuedLeaseLocked publishes an issued move's derived view (the new
@@ -93,6 +95,7 @@ func (p *Publisher) publishIssuedLeaseLocked(volume string, deadline time.Time) 
 		p.leaseViews[volume] = lv
 	}
 	lv.d = d
+	p.stateChanges.Add(1)
 	if deadline.After(lv.deadline) {
 		lv.deadline = deadline
 	}
@@ -118,6 +121,7 @@ func (p *Publisher) setLeaseDeadlineLocked(volume string, t time.Time, raise boo
 	if lv == nil {
 		lv = &leaseView{d: d}
 		p.leaseViews[volume] = lv
+		p.stateChanges.Add(1)
 	}
 	if !raise || t.After(lv.deadline) {
 		lv.deadline = t

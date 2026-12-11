@@ -1487,6 +1487,43 @@ func CountExistingEcShardsForVolumes(topologyInfo *master_pb.TopologyInfo, volum
 	return counts
 }
 
+// ErasureCodedVolumes lists the volumes whose largest EC generation holds every
+// shard, the state in which the erasure_coding detection takes over their plain
+// replicas and removes them once read-only and covered by the .ecx. A replica
+// repair must leave covered ones alone (see NeedlesMissingFromEc): a volume
+// server does not load a .dat beside a valid EC volume, so a copy made there
+// vanishes on the next restart. A partial shard set, such as a failed encode's
+// leftovers, does not make the volume encoded, nor does a writable plain
+// replica: a failed encode rolls its sources back to writable, they may take
+// writes the shards lack, and the detection keeps them.
+func ErasureCodedVolumes(topologyInfo *master_pb.TopologyInfo) map[EcVolumeKey]bool {
+	volumes := make(map[EcVolumeKey]struct{})
+	writable := make(map[EcVolumeKey]bool)
+	for _, dc := range topologyInfo.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, dn := range rack.GetDataNodeInfos() {
+				for _, disk := range dn.GetDiskInfos() {
+					for _, shards := range disk.GetEcShardInfos() {
+						volumes[EcVolumeKey{VolumeId: shards.Id, Collection: shards.Collection}] = struct{}{}
+					}
+					for _, v := range disk.GetVolumeInfos() {
+						if !v.ReadOnly {
+							writable[EcVolumeKey{VolumeId: v.Id, Collection: v.Collection}] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	encoded := make(map[EcVolumeKey]bool)
+	for key, count := range CountExistingEcShardsForVolumes(topologyInfo, volumes) {
+		if count >= erasure_coding.TotalShardsCount && !writable[key] {
+			encoded[key] = true
+		}
+	}
+	return encoded
+}
+
 // LargestEcGenerationHolders returns the addresses of the nodes holding shards
 // of the generation CountExistingEcShardsForVolume counts, or nil when no
 // generation is strictly largest and so none can be named the EC volume.
