@@ -16,17 +16,20 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 )
 
 // doRename tries the streaming mux first, falling back to unary on transport
-// errors. source is the entry being renamed as the mount knew it before the
-// rename, nil if unknown: when an attempt lost its answer and the rename then
-// fails, it tells whether that attempt moved the file after all.
+// errors. source is the entry being renamed as the mount knew it when the
+// rename was sent (see renameSource), nil if unknown: when an attempt lost
+// its answer and the rename then fails, it tells whether that attempt moved
+// the file after all.
 // sourceInode is the inode this mount had for the old name when the rename
 // began, 0 if none.
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
@@ -274,13 +277,14 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 }
 
 // sameRenamedFile reports whether moved, found at a rename's destination, is
-// the file source was. A rename keeps an entry's attributes, so the stored
+// the file source was. A rename keeps an entry's attributes whole. The stored
 // inode and creation time tell the file apart from one put there by anyone
-// else; only a file created at the same path in the same second, with the
-// source gone for another reason, could pass for it. An entry stored without
-// an inode, as S3 and the HTTP API write them, proves nothing: its creation
-// time has one-second steps, and small files of one job, empty markers above
-// all, share their content.
+// else, but for one created at the same path in the same second, which gets
+// the same two; its own write time, to the nanosecond, and size tell that one
+// apart. A destination written since the move fails the test as well, and the
+// rename keeps its failure. An entry stored without an inode proves nothing:
+// its creation time has one-second steps, and small files of one job, empty
+// markers above all, share their content.
 func sameRenamedFile(source, moved *filer_pb.Entry) bool {
 	if source == nil || moved == nil || source.IsDirectory || moved.IsDirectory {
 		return false
@@ -291,7 +295,29 @@ func sameRenamedFile(source, moved *filer_pb.Entry) bool {
 	}
 	return a.Inode != 0 && a.Inode == b.Inode && a.Crtime == b.Crtime &&
 		os.FileMode(a.FileMode)&os.ModeType == os.FileMode(b.FileMode)&os.ModeType &&
-		bytes.Equal(source.HardLinkId, moved.HardLinkId)
+		bytes.Equal(source.HardLinkId, moved.HardLinkId) &&
+		a.Mtime == b.Mtime && a.MtimeNs == b.MtimeNs && filer.FileSize(source) == filer.FileSize(moved)
+}
+
+// renameSource is the entry a rename of oldPath moves, as this mount knows it
+// once the flushes the rename waited for are done: the cached one, the base
+// of a handle open on the file in a directory not cached, or else loaded,
+// read before them. A replay of the rename knows the moved file by it.
+func (wfs *WFS) renameSource(oldPath util.FullPath, inode uint64, loaded *filer_pb.Entry) *filer_pb.Entry {
+	if loaded == nil || loaded.IsDirectory {
+		return loaded
+	}
+	if cached, _, found := wfs.cachedEntrySince(oldPath, 0); found {
+		return cached.ToProtoEntry()
+	}
+	if inode != 0 {
+		if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+			if base := fh.baseEntry.Load(); base != nil {
+				return proto.Clone(base).(*filer_pb.Entry)
+			}
+		}
+	}
+	return loaded
 }
 
 /** Rename a file
@@ -663,7 +689,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// after the drains above, which wait for flushes that take them.
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath)()
-		err := wfs.doRename(context.Background(), request, oldPath, newPath, oldEntry, mappedSourceInode, &newPathLock)
+		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
+		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
 		if err == nil && markTarget != nil {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark and leaves the new content

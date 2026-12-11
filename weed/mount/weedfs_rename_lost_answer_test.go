@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -762,6 +763,13 @@ func TestSameRenamedFile(t *testing.T) {
 	}{
 		{"same file", file(nil), file(nil), true},
 		{"content changed since, same inode", file(nil), file(func(e *filer_pb.Entry) { e.Content = []byte("rewritten") }), true},
+		// The same path in the same second: inode and creation time match.
+		{"written at another time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Mtime++ }), false},
+		{"written at another time within the second", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.MtimeNs = 1 }), false},
+		{"another size", file(nil), file(func(e *filer_pb.Entry) {
+			e.Content = []byte("other")
+			e.Attributes.FileSize = 5
+		}), false},
 		{"other inode", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Inode++ }), false},
 		{"other creation time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
 		{"inode on one side only", inodeless(nil), file(nil), false},
@@ -928,4 +936,56 @@ func TestRenameReplayGivesANameTakenSinceToTheOtherFile(t *testing.T) {
 	if local, _, err := wfs.metaCache.FindEntry(context.Background(), "/final"); err != nil || local == nil || local.Inode != lostRenameInode+5 {
 		t.Fatalf("local /final = %v (%v), want the other client's file", local, err)
 	}
+}
+
+// The lost attempt never reached the store. Meanwhile another client deleted
+// the old name, created a file there in the same second, which gets the same
+// inode and creation time, and renamed that one to the new name. The retry
+// finds no source and the destination holds a file that looks like it, but
+// was written at its own time: the rename keeps its failure.
+func TestRenameReplayDoesNotTakeAFileRecreatedInTheSameSecond(t *testing.T) {
+	store := newLostRenameStore()
+	stalled := &lostRenameFiler{renameRaceFiler: store}
+	stalled.lose.Store(1)
+	healthy := &lostRenameFiler{renameRaceFiler: store}
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.Attributes.MtimeNs = 1000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{stalled, healthy}, source)
+	stalled.onLost = func() {
+		recreated := lostRenameFile("final", lostRenameInode)
+		recreated.Attributes.MtimeNs = 2000
+		store.mu.Lock()
+		delete(store.entries, "/tmp")
+		store.entries["/final"] = recreated
+		store.mu.Unlock()
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.Status(syscall.ENOENT) {
+		t.Fatalf("rename = %v, want ENOENT: the file at the new name is another's", code)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/final"); ok && got == lostRenameInode {
+		t.Fatal("the source's inode was moved to the other client's file")
+	}
+}
+
+// A file written since it was read: the rename publishes it before it sends
+// the rename, so what the filer moves is the published entry, not the one the
+// rename read first. The replay knows the moved file by the published one.
+func TestRenameWhoseAnswerWasLostSucceedsForAFileItPublishedFirst(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake})
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	out := createDeferredFile(t, wfs, 1, "tmp")
+	markWritten(wfs, out, 9)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the first attempt moved the file", code)
+	}
+	if moved := store.stored("/final"); moved == nil || moved.Attributes.FileSize != 9 {
+		t.Fatalf("store /final = %v, want the published file", moved)
+	}
+	checkMovedLocally(t, wfs, "tmp", "final", out.NodeId)
 }
