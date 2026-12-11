@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -288,7 +289,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		// Attribute changes made since the base go out after the record:
 		// the ordinary flush publishes them over the adopted entry, with no
 		// chunk of its own to place.
-		reapplyPendingAttrs(fh, entry, pending)
+		reapplyPendingAttrs(fh, base, entry, pending)
 		if err == nil {
 			return false, nil
 		}
@@ -305,8 +306,10 @@ const pendingXattr uint32 = 1 << 31
 
 // reapplyPendingAttrs puts the attribute changes pending names back from
 // wanted, the handle's entry before the append, onto the adopted entry, and
-// leaves the handle dirty for the ordinary flush that publishes them.
-func reapplyPendingAttrs(fh *FileHandle, wanted *filer_pb.Entry, pending uint32) {
+// leaves the handle dirty for the ordinary flush that publishes them. Only the
+// extended attributes wanted changed over base are put back, so a peer's
+// changes to the others stay.
+func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending uint32) {
 	w := wanted.GetAttributes()
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		if pending&fuse.FATTR_MODE != 0 {
@@ -322,7 +325,19 @@ func reapplyPendingAttrs(fh *FileHandle, wanted *filer_pb.Entry, pending uint32)
 			e.Attributes.Mtime, e.Attributes.MtimeNs = w.GetMtime(), w.GetMtimeNs()
 		}
 		if pending&pendingXattr != 0 {
-			e.Extended = proto.Clone(wanted).(*filer_pb.Entry).Extended
+			for k, v := range wanted.GetExtended() {
+				if old, found := base.GetExtended()[k]; !found || !bytes.Equal(old, v) {
+					if e.Extended == nil {
+						e.Extended = make(map[string][]byte)
+					}
+					e.Extended[k] = bytes.Clone(v)
+				}
+			}
+			for k := range base.GetExtended() {
+				if _, found := wanted.GetExtended()[k]; !found {
+					delete(e.Extended, k)
+				}
+			}
 		}
 	})
 	fh.pendingAttrs = pending
@@ -340,6 +355,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	if err != nil {
 		return true, &appendOutcomeError{err: err}
 	}
+	base := fh.baseEntry.Load()
 	var wanted *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
 	pending := fh.pendingAttrs
@@ -348,7 +364,7 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
 	if pending != 0 {
-		reapplyPendingAttrs(fh, wanted, pending)
+		reapplyPendingAttrs(fh, base, wanted, pending)
 	}
 	if wrote {
 		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
