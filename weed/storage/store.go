@@ -310,6 +310,7 @@ func (s *Store) AddVolume(volumeId needle.VolumeId, collection string, needleMap
 }
 
 func (s *Store) DeleteCollection(collection string) (e error) {
+	var errs []error
 	for _, location := range s.Locations {
 		deleted, err := location.DeleteCollectionFromDiskLocation(collection)
 		// Name every volume destroyed. Waiting for the next heartbeat to say so
@@ -330,11 +331,15 @@ func (s *Store) DeleteCollection(collection string) (e error) {
 				ReadOnlyCanDelete: readOnlyCanDelete,
 			}
 		}
+		// A disk that cannot remove its volumes must not stop the others.
 		if err != nil {
-			return err
+			errs = append(errs, err)
 		}
-		stats.DeleteCollectionMetrics(collection)
 	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	stats.DeleteCollectionMetrics(collection)
 	return
 }
 
