@@ -505,28 +505,30 @@ func (sc *SealedChunk) addMasked(ranges []fileRange) {
 }
 
 // readUnmaskedAt lays the bytes the chunk holds over p, except in its masked
-// ranges, where p keeps what it has: the stored copy, written later.
+// ranges, where p keeps what it has: the stored copy, written later. Masked
+// bytes are not read at all, so an unreadable copy of them fails nothing.
 func (sc *SealedChunk) readUnmaskedAt(p []byte, off int64, tsNs int64) (maxStop int64, err error) {
 	stop := off + int64(len(p))
 	for _, r := range sc.masked {
-		if r.start <= off && stop <= r.stop {
-			return 0, nil // later chunks wrote all of it
+		if r.start >= stop {
+			break
 		}
-	}
-	type keptBytes struct {
-		at   int64
-		data []byte
-	}
-	var kept []keptBytes
-	for _, r := range sc.masked {
-		lo, hi := max(r.start, off), min(r.stop, stop)
-		if lo < hi {
-			kept = append(kept, keptBytes{lo, append([]byte(nil), p[lo-off:hi-off]...)})
+		if r.stop <= off {
+			continue
 		}
+		if off < r.start {
+			gapStop, gapErr := sc.chunk.ReadDataAt(p[:r.start-off], off, tsNs)
+			maxStop = max(maxStop, gapStop)
+			if gapErr != nil {
+				return maxStop, gapErr
+			}
+		}
+		next := min(r.stop, stop)
+		p, off = p[next-off:], next
 	}
-	maxStop, err = sc.chunk.ReadDataAt(p, off, tsNs)
-	for _, k := range kept {
-		copy(p[k.at-off:], k.data)
+	if off < stop {
+		gapStop, gapErr := sc.chunk.ReadDataAt(p, off, tsNs)
+		maxStop, err = max(maxStop, gapStop), gapErr
 	}
 	return maxStop, err
 }

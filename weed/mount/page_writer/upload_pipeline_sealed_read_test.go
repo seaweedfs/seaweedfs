@@ -261,6 +261,31 @@ func TestMaybeReadDataAt_ThreeSealsFinishingNewestFirst(t *testing.T) {
 	}
 }
 
+// A read that reaches past an earlier swap chunk's masked bytes does not read
+// those: the stored copy has them, and the swap file may no longer hold them.
+func TestMaybeReadDataAt_DoesNotReadMaskedBytes(t *testing.T) {
+	saver := newGatedSave(t, 10, 0)
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 2*1024*1024, saver.save, 16, t.TempDir(), nil)
+	defer up.Shutdown()
+
+	up.SaveDataAt(bytes.Repeat([]byte{'a'}, 90), 10, false, 1)
+	checkChunkKind(t, up, false)
+	sealIndex0(up)
+	saver.waitStarted(t, 10)
+	up.SaveDataAt(bytes.Repeat([]byte{'b'}, 100), 0, true, 2)
+	checkChunkKind(t, up, true)
+	sealIndex0(up)
+	saver.waitStarted(t, 0)
+	saver.open(0)
+	waitSealedAt0(t, up, 1)
+
+	// every byte of the earlier chunk is masked now: make them unreadable
+	if err := up.swapFile.file.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	checkRead(t, up, saver, append(bytes.Repeat([]byte{'b'}, 100), 0))
+}
+
 // A chunk whose upload is done frees its buffer, and the write budget it
 // holds, even while an earlier chunk of its index still uploads: what keeps
 // memory bounded is that every finished upload gives back what it sealed.
