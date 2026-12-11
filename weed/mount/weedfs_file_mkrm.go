@@ -563,13 +563,14 @@ func createStampNs(t time.Time) int32 {
 // what the create sent (storedBySend), down to the nanoseconds the create
 // stamped; an entry without the stamp could be another create's of the same
 // second. The read takes the cached channel: the refusal it follows came over
-// one that works.
+// one that works. A read that does not finish within one filer call keeps the
+// refusal.
 func (wfs *WFS) ownExclusiveCreate(dir util.FullPath, sent *filer_pb.Entry) (stored *filer_pb.Entry, tsNs int64) {
 	if sent.GetAttributes().GetInode() == 0 || sent.GetAttributes().GetMtimeNs() == 0 {
 		return nil, 0
 	}
-	entry, tsNs, _, err := filer_pb.GetEntry(context.Background(), wfs, dir.Child(sent.GetName()))
-	if err != nil || !storedBySend(entry, sent, sent) {
+	entry, tsNs := wfs.lookupRefusedEntry(context.Background(), string(dir), sent.GetName())
+	if !storedBySend(entry, sent, sent) {
 		return nil, 0
 	}
 	return entry, tsNs

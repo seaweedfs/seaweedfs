@@ -577,7 +577,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
 			continue
 		}
-		stored := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+		stored, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
 		if stored == nil {
 			return resp, nil, err
 		}
@@ -601,19 +601,20 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	}
 }
 
-// lookupRefusedEntry reads the entry a refused create ran into, within one
-// filer call: a read that stalls must not hold or replay the refusal.
-func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry) {
+// lookupRefusedEntry reads the entry a refused create ran into, with its log
+// position, within one filer call: a read that stalls must not hold or replay
+// the refusal.
+func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry, tsNs int64) {
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
 	_ = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err == nil {
-			stored = found.Entry
+			stored, tsNs = found.Entry, found.LogTsNs
 		}
 		return err
 	})
-	return stored
+	return stored, tsNs
 }
 
 // ownLostCreate returns the entry that refused an unpublished create when a

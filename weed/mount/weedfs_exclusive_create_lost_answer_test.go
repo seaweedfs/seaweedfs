@@ -30,6 +30,9 @@ type lostExclusiveCreate struct {
 	// refused answers the first send with the refusal instead of losing it,
 	// as when another create stored the same entry first.
 	refused bool
+	// lookupStalls holds every read of name after the create until the
+	// caller gives up.
+	lookupStalls bool
 }
 
 func (s *lostExclusiveCreate) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -57,6 +60,10 @@ func (s *lostExclusiveCreate) CreateEntry(ctx context.Context, r *filer_pb.Creat
 func (s *lostExclusiveCreate) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if s.lookupFails && r.Name == s.name {
 		return nil, status.Error(codes.Internal, "store read failed")
+	}
+	if s.lookupStalls && r.Name == s.name {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return s.exclusiveCreateFiler.LookupDirectoryEntry(ctx, r)
 }
@@ -219,6 +226,20 @@ func TestExclusiveCreateRefusedOnItsOnlySendKeepsEEXIST(t *testing.T) {
 			t.Fatalf("Create = %v, want EEXIST", st)
 		}
 	})
+}
+
+// A filer that refused the retry and then stops answering reads does not
+// hold the mkdir past one filer call: it keeps EEXIST.
+func TestMkdirWhoseAnswerWasLostDoesNotWaitOnAStalledRead(t *testing.T) {
+	fake := &lostExclusiveCreate{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "out", lookupStalls: true}
+	wfs := lostExclusiveCreateMount(t, fake)
+	start := time.Now()
+	if st := wfs.Mkdir(make(chan struct{}), mkdirIn(), "out", &fuse.EntryOut{}); st != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("Mkdir = %v, want EEXIST", st)
+	}
+	if took := time.Since(start); took > 10*wfs.filerRPCWait() {
+		t.Fatalf("Mkdir took %v behind a stalled read, want about one filer call (%v)", took, wfs.filerRPCWait())
+	}
 }
 
 // A create's stamp is never 0, which is how an entry made without one looks.
