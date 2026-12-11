@@ -989,3 +989,49 @@ func TestRenameWhoseAnswerWasLostSucceedsForAFileItPublishedFirst(t *testing.T) 
 	}
 	checkMovedLocally(t, wfs, "tmp", "final", out.NodeId)
 }
+
+// Another client removes the new name while the mount reads the rename's
+// outcome. The removal reaches the mount while no inode here has the name, so
+// no handle, and its tombstone keeps the replay's older entry out. The moved
+// handle then gets the removal from the replay and is marked deleted, as an
+// unlink marks it, so its flushes publish nothing.
+func TestRenameReplayGivesARemovalSinceToTheMovedHandle(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wireLostRenameView(t, wfs, nil, source)
+	inode, _ := wfs.inodeToPath.GetInode("/tmp")
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory:         "/",
+				TsNs:              6000,
+				EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "final"}},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the other client's removal: %v", err)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the move landed", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	if !fh.isDeleted {
+		t.Fatal("the moved handle missed the removal of its name: its flush would publish there")
+	}
+	if local, _, err := wfs.metaCache.FindEntry(context.Background(), "/final"); err == nil && local != nil {
+		t.Fatalf("local /final = %v, want the name removed", local)
+	}
+}
